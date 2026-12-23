@@ -9,9 +9,10 @@ pub struct Spot {
     /// The branch the counted changes are measured against. Empty when they are the uncommitted ones.
     against: str
     ask: TreeAsk
+    pick: RefPick
 }
 
-pub fn Spot.new() -> Spot { Spot { fresh: false, tree: "", tree_branch: "", base: "", origin: true, refs: [], against: "", ask: TreeAsk.new() } }
+pub fn Spot.new() -> Spot { Spot { fresh: false, tree: "", tree_branch: "", base: "", origin: true, refs: [], against: "", ask: TreeAsk.new(), pick: RefPick.new() } }
 
 /// Reads how new worktrees start from the server's settings.
 pub fn App.place_config(mut s: App, set: std.json.Cursor) fails { std.json.Bad } {
@@ -41,12 +42,14 @@ pub fn App.base_ref(s: App) -> str {
 pub fn App.base_away(s: App) -> bool {
     let base = s.base_ref()
     for r in s.menus.spot.refs { if r.name == base { return r.away } }
+    for r in s.menus.spot.pick.list { if r.name == base { return r.away } }
     false
 }
 
 /// What the branch button says.
 pub fn App.branch_said(s: App) -> str {
     let p: view Spot = s.menus.spot
+    if !p.pick.soon.is_empty() { return p.pick.soon.clone() }
     if !s.open.is_empty() { return if s.branch.is_empty() { "Select ref" } else { s.branch.clone() } }
     if !p.tree.is_empty() { return if p.tree_branch.is_empty() { "Select ref" } else { p.tree_branch.clone() } }
     if !p.fresh { return if s.branch.is_empty() { "Select ref" } else { s.branch.clone() } }
@@ -72,18 +75,13 @@ priv fn App.last_tree(s: App) -> u64 {
 /// The projects of the picker over a new thread, those whose name fits what is typed.
 priv fn App.place_goals(s: App) -> Vec<Goal> { let find = seek_fold(s.menus.find.trim()); [g.clone() for g in s.goals_real() if find.is_empty() || seek_fold(g.kin.name).contains(find)] }
 
-priv fn App.shown_refs(s: App) -> Vec<Ref> {
-    let find = lower(s.menus.find.trim())
-    let list: Vec<Ref> = []
-    for r in s.menus.spot.refs { if find.is_empty() || lower(r.name).contains(find) { list.push(r.clone()) } }
-    list
-}
+pub fn App.shown_refs(s: App) -> Vec<Ref> { [r.clone() for r in s.menus.spot.pick.list if ref_fits(r.name, s.menus.find)] }
 
 /// A name typed into the branch search that is no branch yet.
 priv fn App.new_ref(s: App) -> str {
-    let name = s.menus.find.trim().replace(" ", "-")
-    if name.is_empty() || (s.open.is_empty() && s.menus.spot.fresh) { return "" }
-    for r in s.menus.spot.refs { if r.name == name { return "" } }
+    let name = ref_named(s.menus.find)
+    if name.is_empty() || (s.open.is_empty() && s.menus.spot.fresh) || !s.may_here("source-control:write") || (!s.open.is_empty() && !s.may_here("orchestration:operate")) { return "" }
+    for r in s.menus.spot.pick.list { if r.name == name { return "" } }
     name
 }
 
@@ -112,7 +110,7 @@ pub fn App.heard_refs(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
 }
 
 /// The branch the picker marks as chosen.
-priv fn App.picked_ref(s: App) -> str {
+pub fn App.picked_ref(s: App) -> str {
     let p: view Spot = s.menus.spot
     if s.open.is_empty() { if !p.tree.is_empty() { return p.tree_branch.clone() }; if p.fresh { return s.base_ref() } }
     s.branch.clone()
@@ -131,31 +129,8 @@ pub fn App.settle_on(mut s: App, branch: str, tree: str) {
 }
 
 priv fn App.pick_ref(mut s: App, name: str) {
-    s.menus_close()
-    if name.starts_with("#") { s.take_open(name[1..name.len()].clone()); return }
-    if name.starts_with("+") {
-        let _ = s.ask("menus:made", "vcs.createRef", "{\"cwd\":${quote(s.root())},\"refName\":${quote(name[1..name.len()].clone())},\"switchRef\":true}")
-        return
-    }
-    if s.open.is_empty() && s.menus.spot.fresh { s.menus.spot.base = name.clone(); return }
-    let p = s.project(s.project_open())
-    let main = if p == std.u64.MAX { "" } else { s.projects[p].root.clone() }
-    for r in s.menus.spot.refs {
-        if r.name != name { continue }
-        if !r.tree.is_empty() { let tree = if r.tree == main { "" } else { r.tree.clone() }; s.settle_on(name, tree); return }
-        let _ = s.ask("menus:switched", "vcs.switchRef", "{\"cwd\":${quote(s.root())},\"refName\":${quote(name)}}")
-        return
-    }
-}
-
-/// The checkout moved to another branch, so the thread moves with it.
-pub fn App.heard_branch(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
-    let name = ""
-    text(v, "refName", mut name)?
-    if name.is_empty() { return }
-    let i = s.thread_at(s.open)
-    let tree = if i == std.u64.MAX { s.menus.spot.tree.clone() } else { s.threads[i].worktree.clone() }
-    s.settle_on(name, tree)
+    if name.starts_with("#") { s.menus_close(); s.take_open(name[1..name.len()].clone()); return }
+    if name.starts_with("+") { s.ref_create(name[1..name.len()].clone()) } else { s.ref_take(name) }
 }
 
 pub fn App.place_event(mut s: App, name: str, id: str) -> bool {
@@ -163,7 +138,7 @@ pub fn App.place_event(mut s: App, name: str, id: str) -> bool {
         "menu-project" => { s.menus_open("menus:project", ""); s.goals_stay(); s.menus.hover = s.home.clone(); s.menus.focus = "menus-find" },
         "menu-run-on" => { s.menus_open("menus:run-on", id); s.host_begin(id); s.menus.focus = "" },
         "menus-run-on" => s.host_take(id),
-        "menu-refs" => { s.menus_open("menus:refs", id); s.ask_refs(); s.git_glance(); s.menus.focus = "menus-find" },
+        "menu-refs" => { s.menus_open("menus:refs", id); s.ref_open(); s.git_glance(); s.menus.focus = "menus-find" },
         "menu-space" => { s.menus_open("menus:space", id); s.ask_refs(); s.menus.focus = ""; if id == "narrow" { s.host_begin("") } else { s.menus.hover = if s.menus.spot.fresh { "worktree" } else { "local" } } },
         "menu-context" => { s.menus_open("menus:context", ""); s.ask_refs(); s.menus.focus = "" },
         "menu-editor" => { s.menus_open("menus:editor", id); s.menus.focus = "" },
@@ -228,6 +203,7 @@ pub fn App.place_key(mut s: App, key: str) -> bool {
 pub fn App.place_found(mut s: App) {
     if s.kit.layer == "menus:filter" { s.filter_found(); return }
     if s.kit.layer != "menus:project" && s.kit.layer != "menus:refs" && s.kit.layer != "menus:code" { return }
+    s.ref_typed()
     let ids = s.place_ids()
     s.menus.hover = if ids.is_empty() { "" } else { ids[0].clone() }
 }
@@ -295,18 +271,19 @@ pub fn App.place_layer(s: App) -> str {
             if !pull.is_empty() { rows.push(marked(p_menus_ref("#$pull", "@", "false", s.take_row()), s.lit("#$pull", false))); count += 2 }
             for r in s.shown_refs() {
                 let note = if r.now { "current" } else if !r.tree.is_empty() { "worktree" } else if r.away { "remote" } else if r.usual { "default" } else { "" }
-                rows.push(marked(p_menus_ref(r.name, "@", yes(r.name == picked), p_menus_ref_name(r.name, split_name(r.name), note)), s.lit(r.name, r.name == picked)))
+                let off = if s.ref_off(r) { " data-disabled=\"\" aria-disabled=\"true\"" } else { "" }
+                rows.push(marked(p_menus_ref(r.name, "@", yes(r.name == picked), p_menus_ref_name(r.name, split_name(r.name), note)), "${s.lit(r.name, r.name == picked)} data-menu=\"menu-ref-copy\"$off"))
                 count += 1
             }
             let made = s.new_ref()
             if !made.is_empty() { rows.push(marked(p_menus_ref("+$made", "@", "false", "<span class=\"truncate\">Create new ref \"${esc(made)}\"</span>"), s.lit("+$made", false))); count += 1 }
-            if count == 0 { rows = "<div class=\"p-2 text-center text-base text-muted-foreground sm:text-sm\">No refs found.</div>"; count = 1 }
+            if count == 0 { rows = "<div class=\"p-2 text-center text-base text-muted-foreground sm:text-sm\">${if !m.spot.pick.wrong.is_empty() { esc(m.spot.pick.wrong) } else if m.spot.pick.wait == "first" && !m.spot.pick.heard { "Loading refs..." } else { "No refs found." }}</div>"; count = 1 }
             let foot = s.open.is_empty() && m.spot.fresh && m.spot.tree.is_empty()
             let on = m.spot.origin
             let switch = if !foot { "" } else if on { p_menus_origin("true") } else { p_menus_origin("false").replace("data-checked=\"\"", "data-unchecked=\"\"") }
-            let tall = 43 + 24 + (if count * 28 > 224 { 224 } else { count * 28 }) + (if foot { 33 } else { 0 })
+            let tall = 43 + 24 + (if count * 28 > 224 { 224 } else { count * 28 }) + (if foot { 33 } else { 0 }) + s.ref_foot_tall()
             let place = if card { "${s.near(tall, .Below, false)};width:262px" } else { "${s.near(tall, .Above, true)};width:320px" }
-            let list = p_menus_refs(rows, switch)
+            let list = s.ref_list(p_menus_refs(rows, "$switch${s.ref_foot()}"))
             v_layer(place, if card { list.replace("w-80", "w-full") } else { list })
         },
         "menus:space" => if s.kit.about == "narrow" { v_layer(s.near(138 + s.host_tall(false), .Below, false), s.v_spaces(true).replace(p_menus_context_label(), "${s.host_rows(false, true)}$H_LINE${p_menus_context_label()}")) } else { v_layer(s.near(140, .Below, false), s.v_spaces(false)) },
@@ -343,7 +320,7 @@ pub fn App.v_strip_menus(s: App) -> str {
     let from = rest.find("<svg") ?? 0
     let to = (rest.find("</svg>") ?? 0) + 6
     let out = "${strip[0..cut]}data-act=\"menu-space\"${s.opened("menus:space", "")} ${rest[0..from]}${s.space_icon("size-3")}${rest[to..rest.len()]}"
-    out.replace("aria-label=\"Branch: main\"", "aria-label=\"Branch: ${esc(branch)}\" data-act=\"menu-refs\" data-id=\"strip\"${s.opened("menus:refs", "strip")}").replace("aria-label=\"Permissions: Full access\"", "aria-label=\"Permissions: ${access_name(mode)}\" data-act=\"menu-access\"${s.opened("menus:access", "")}")
+    out.replace("aria-label=\"Branch: main\"", "aria-label=\"Branch: ${esc(branch)}\" data-menu=\"menu-ref-copy\" data-act=\"menu-refs\" data-id=\"strip\"${s.opened("menus:refs", "strip")}").replace("aria-label=\"Permissions: Full access\"", "aria-label=\"Permissions: ${access_name(mode)}\" data-act=\"menu-access\"${s.opened("menus:access", "")}")
 }
 
 /// A branch with changes of its own counts all of them, committed or not. Otherwise the uncommitted ones count.
@@ -359,7 +336,7 @@ pub fn App.branch_sum(mut s: App, local: std.json.Cursor) fails { std.json.Bad }
 
 /// The details card's checkout and branch rows open their menus.
 pub fn App.menus_units(s: App, units: str) -> str {
-    let out = units.replace("aria-label=\"Branch: main\"", "aria-label=\"Branch: ${esc(s.branch_said())}\" data-act=\"menu-refs\" data-id=\"card\"${s.opened("menus:refs", "card")}")
+    let out = units.replace("aria-label=\"Branch: main\"", "aria-label=\"Branch: ${esc(s.branch_said())}\" data-menu=\"menu-ref-copy\" data-act=\"menu-refs\" data-id=\"card\"${s.opened("menus:refs", "card")}")
     out = out.replace("data-act=\"machine\" title=\"Switch machine\"", "data-act=\"menu-run-on\" data-id=\"card\" title=\"Run on\"${s.opened("menus:run-on", "card")}")
     out = s.with_acts(out).replace("class=\"lucide lucide-file-diff", "data-changes=\"\" class=\"lucide lucide-file-diff")
     // The row of changes opens the diff.

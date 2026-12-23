@@ -1,0 +1,265 @@
+/// The branches of the picker: read page by page and searched on the server, and what choosing one does to the checkout.
+namespace hemo
+
+/// `find` is the search the lines answer, `turn` counts the questions so a late answer is dropped, `next` is where the next page starts or -1.
+/// `sure` is the branch whose worktree is looked at before it is taken, `seat` where the choice was made, `soon` the branch the button names while Git still switches.
+pub struct RefPick { list: Vec<Ref>, find: str, turn: i64, next: i64, total: i64, wait: str, wrong: str, heard: bool, sure: Option<Ref>, seat: str, soon: str, tree: str }
+
+pub fn RefPick.new() -> RefPick { RefPick { list: [], find: "", turn: 0, next: -1, total: 0, wait: "", wrong: "", heard: false, sure: .None, seat: "", soon: "", tree: "" } }
+
+/// What is typed as a branch would be named: no blanks around it, dashes for those inside.
+pub fn ref_named(t: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let gap = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { gap = out.len() > 0; continue }
+        if gap { out.push_byte('-'); gap = false }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether a branch belongs under what is typed.
+pub fn ref_fits(name: str, find: str) -> bool {
+    let t = lower(find.trim())
+    if t.is_empty() { return true }
+    let n = lower(name)
+    n.contains(t) || n.contains(lower(ref_named(find)))
+}
+
+priv fn ref_inside(path: str, folder: str) -> bool { path == folder || (!folder.is_empty() && path.starts_with(if folder.ends_with("/") { folder.clone() } else { "$folder/" })) }
+
+/// Where Git switches, and the worktree the thread is in afterwards ("" is the project's own folder). The third: the branch is checked out there already. The fourth: that is where the thread is.
+pub fn ref_target(root: str, top: str, tree: str, r: Ref) -> (str, str, bool, bool) {
+    if !r.tree.is_empty() {
+        // Until the checkout's own folder is known, one that holds the project counts as the project's.
+        let own = if top.is_empty() { ref_inside(root, r.tree) } else { r.tree == top }
+        let next = if own { "" } else { r.tree.clone() }
+        let stays = next == tree
+        return (r.tree.clone(), next, true, stays)
+    }
+    // The default branch belongs to the project's folder.
+    let next = if r.usual { "" } else { tree.clone() }
+    let stays = next == tree
+    (if next.is_empty() { root.clone() } else { next.clone() }, next, false, stays)
+}
+
+/// The project's folder, its checkout's folder and the worktree the thread is in.
+priv fn App.ref_places(s: App) -> (str, str, str) {
+    let p = s.project(s.project_open())
+    let i = s.thread_at(s.open)
+    let tree = if i == std.u64.MAX { s.menus.spot.tree.clone() } else { s.threads[i].worktree.clone() }
+    if p == std.u64.MAX { ("", "", tree) } else { (s.projects[p].root.clone(), s.projects[p].top.clone(), tree) }
+}
+
+/// A new worktree starts from the picked branch; nothing is switched.
+priv fn App.ref_bases(s: App) -> bool { s.open.is_empty() && s.menus.spot.fresh }
+
+priv fn App.ref_writes(s: App) -> bool { s.may_here("source-control:write") }
+
+priv fn App.ref_moves(s: App) -> bool { s.open.is_empty() || s.may_here("orchestration:operate") }
+
+/// A turn that runs keeps the thread in its worktree.
+priv fn App.ref_stuck(s: App, next: str) -> bool {
+    let i = s.thread_at(s.open)
+    if i == std.u64.MAX || s.threads[i].worktree == next { return false }
+    run_goes(s.threads[i].runs_as()) || !s.running().is_empty()
+}
+
+pub fn App.ref_off(s: App, r: Ref) -> bool {
+    if !s.ref_moves() { return true }
+    if s.ref_bases() { return false }
+    let (root, top, tree) = s.ref_places()
+    let (_, next, there, _) = ref_target(root, top, tree, r)
+    (!there && !s.ref_writes()) || s.ref_stuck(next)
+}
+
+// Reading
+
+priv fn App.ref_ask(mut s: App, next: bool) {
+    let root = s.root()
+    if root.is_empty() { return }
+    let find = ref_named(s.menus.find)
+    if !next { s.menus.spot.pick.turn += 1; s.menus.spot.pick.find = find.clone() }
+    s.menus.spot.pick.wait = if next { "more" } else { "first" }
+    s.menus.spot.pick.wrong = ""
+    let from = s.menus.spot.pick.next
+    let turn = s.menus.spot.pick.turn
+    let _ = s.ask("comp:refs:$turn:${if next { "more" } else { "first" }}", "vcs.listRefs", "{\"cwd\":${quote(root)}${if find.is_empty() { "" } else { ",\"query\":${quote(find)}" }}${if next { ",\"cursor\":$from" } else { "" }},\"limit\":100}")
+}
+
+/// The picker opens. What it listed for the same folder stays until the answer is there.
+pub fn App.ref_open(mut s: App) {
+    let root = s.root()
+    if s.menus.spot.pick.tree != root { let turn = s.menus.spot.pick.turn; s.menus.spot.pick = RefPick { turn, tree: root, ..RefPick.new() } }
+    s.ref_ask(false)
+}
+
+/// Another search asks the server again.
+pub fn App.ref_typed(mut s: App) { if s.kit.layer == "menus:refs" && ref_named(s.menus.find) != s.menus.spot.pick.find { s.ref_ask(false) } }
+
+priv fn App.ref_more(mut s: App) { if s.kit.layer == "menus:refs" && s.menus.spot.pick.next >= 0 && s.menus.spot.pick.wait.is_empty() { s.ref_ask(true) } }
+
+priv fn ref_read(raw: str) -> Ref {
+    let tree = json_text(raw, "worktreePath")
+    Ref { name: json_text(raw, "name"), away: json_at(raw, "isRemote") == "true", now: json_at(raw, "current") == "true", usual: json_at(raw, "isDefault") == "true", tree }
+}
+
+/// One page. `first` starts the list anew.
+pub fn App.ref_page(mut s: App, raw: str, first: bool) {
+    let list: Vec<Ref> = if first { [] } else { [r.clone() for r in s.menus.spot.pick.list] }
+    let names: Map<str, bool> = Map.new()
+    for r in list { names.insert(r.name.clone(), true) }
+    for (_, one) in json_each(json_at(raw, "refs")) { let r = ref_read(one); if !r.name.is_empty() && !names.contains(r.name) { names.insert(r.name.clone(), true); list.push(r) } }
+    // The unfiltered start also tells which branch is the default one.
+    if first && s.menus.spot.pick.find.is_empty() { s.menus.spot.refs = [r.clone() for r in list] }
+    let next = json_at(raw, "nextCursor")
+    let total = json_i64(raw, "totalCount")
+    s.menus.spot.pick.list = list
+    s.menus.spot.pick.wait = ""
+    s.menus.spot.pick.heard = true
+    s.menus.spot.pick.next = if next.is_empty() || next == "null" { -1 } else { std.num.parse_i64(next) ?? -1 }
+    if first || total > s.menus.spot.pick.total { s.menus.spot.pick.total = total }
+    // Too few lines to scroll: the next page comes by itself.
+    if s.shown_refs().len() < 12 { s.ref_more() }
+    if s.kit.layer == "menus:refs" && first { s.place_found() }
+}
+
+// Choosing
+
+priv fn App.ref_seat(s: App) -> str { let p: view Spot = s.menus.spot; "${s.open}\n${s.project_open()}\n${if s.open.is_empty() { "${p.fresh}\n${p.tree}" } else { "" }}" }
+
+pub fn App.ref_take(mut s: App, name: str) {
+    let at = std.u64.MAX
+    for i in 0..s.menus.spot.pick.list.len() { if s.menus.spot.pick.list[i].name == name { at = i; break } }
+    if at == std.u64.MAX || !s.menus.spot.pick.soon.is_empty() { return }
+    let r = s.menus.spot.pick.list[at].clone()
+    if s.ref_off(r) { return }
+    s.menus_close()
+    s.menus.spot.pick.sure = .None
+    if s.ref_bases() { s.menus.spot.base = name.clone(); return }
+    s.menus.spot.pick.seat = s.ref_seat()
+    if r.tree.is_empty() { s.ref_switch(r); return }
+    // The list can be older than what an agent did there itself, so the worktree is asked first.
+    s.menus.spot.pick.sure = .Some(r.clone())
+    let _ = s.ask("comp:ref-sure:$name", "vcs.listRefs", "{\"cwd\":${quote(r.tree)},\"query\":${quote(name)},\"refKind\":\"local\",\"limit\":1}")
+}
+
+/// Whether the worktree still has the branch checked out.
+pub fn ref_still(raw: str, r: Ref) -> bool {
+    for (_, one) in json_each(json_at(raw, "refs")) { let x = ref_read(one); if x.name == r.name && !x.away && (x.now || x.tree == r.tree) { return true } }
+    false
+}
+
+priv fn App.ref_sure(mut s: App, name: str, raw: str) {
+    let .Some(r) = s.menus.spot.pick.sure.clone() else { return }
+    if r.name != name { return }
+    s.menus.spot.pick.sure = .None
+    if s.menus.spot.pick.seat != s.ref_seat() { return }
+    s.ref_switch(if ref_still(raw, r) { r } else { Ref { tree: "", ..r } })
+}
+
+priv fn App.ref_denied(mut s: App) -> bool {
+    if s.ref_writes() && s.ref_moves() { return false }
+    s.work_tell("Action unavailable\nThis connection cannot change the thread's branch.", "error")
+    true
+}
+
+priv fn App.ref_switch(mut s: App, r: Ref) {
+    let (root, top, tree) = s.ref_places()
+    let (cwd, next, there, stays) = ref_target(root, top, tree, r)
+    if s.ref_stuck(next) { return }
+    if there && !(stays && s.ref_writes()) { s.ref_settle(r.name, next); return }
+    if s.ref_denied() { return }
+    s.menus.spot.pick.soon = if r.away { let cut = r.name.find("/") ?? 0; r.name[(if cut == 0 { 0 } else { cut + 1 })..r.name.len()].clone() } else { r.name.clone() }
+    s.menus.spot.pick.tree = next
+    let _ = s.ask("comp:ref-switch:${if r.away { "" } else { r.name }}", "vcs.switchRef", "{\"cwd\":${quote(cwd)},\"refName\":${quote(r.name)}}")
+}
+
+/// A new branch from what is typed, checked out where the thread is.
+pub fn App.ref_create(mut s: App, name: str) {
+    if name.is_empty() || !s.menus.spot.pick.soon.is_empty() { return }
+    s.menus_close()
+    if s.ref_denied() { return }
+    let (_, _, tree) = s.ref_places()
+    s.menus.spot.pick.sure = .None
+    s.menus.spot.pick.seat = s.ref_seat()
+    s.menus.spot.pick.soon = name.clone()
+    s.menus.spot.pick.tree = tree
+    let _ = s.ask("comp:ref-made:", "vcs.createRef", "{\"cwd\":${quote(s.root())},\"refName\":${quote(name)},\"switchRef\":true}")
+}
+
+/// Puts the thread on the branch. An agent that already runs in another folder has to start again there.
+priv fn App.ref_settle(mut s: App, name: str, tree: str) {
+    let i = s.thread_at(s.open)
+    if i != std.u64.MAX && s.threads[i].worktree != tree { let _ = s.ask("menus:sessions:${s.open}", "orchestration.getThreadProjection", "{\"threadId\":${quote(s.open)},\"fields\":[\"providerSessions\"]}") }
+    let fresh = s.menus.spot.fresh
+    s.settle_on(name, tree)
+    if s.open.is_empty() && tree.is_empty() { s.menus.spot.tree_branch = ""; s.menus.spot.fresh = fresh }
+}
+
+/// `comp:refs:`, `comp:ref-sure:`, `comp:ref-switch:` and `comp:ref-made:`. False when the answer is for someone else.
+pub fn App.ref_heard(mut s: App, kind: str, ok: bool, raw: str) -> bool {
+    if kind.starts_with("comp:refs:") {
+        let first = kind.ends_with(":first")
+        if !kind.starts_with("comp:refs:${s.menus.spot.pick.turn}:") { return true }
+        if ok { s.ref_page(raw, first) } else { s.menus.spot.pick.wait = ""; s.menus.spot.pick.wrong = if raw.is_empty() { "Failed to load refs." } else { raw.clone() } }
+        return true
+    }
+    if kind.starts_with("comp:ref-sure:") { s.ref_sure(kind[14..kind.len()].clone(), if ok { raw.clone() } else { "" }); return true }
+    let made = kind.starts_with("comp:ref-made:")
+    if !made && !kind.starts_with("comp:ref-switch:") { return false }
+    let soon = s.menus.spot.pick.soon.clone()
+    let tree = s.menus.spot.pick.tree.clone()
+    let same = s.menus.spot.pick.seat == s.ref_seat()
+    s.menus.spot.pick.soon = ""
+    s.menus.spot.pick.tree = ""
+    if !ok { s.work_tell("${if made { "Failed to create and switch ref." } else { "Failed to switch ref." }}\n${if raw.is_empty() { "An error occurred." } else { raw }}", "error"); return true }
+    let name = if !made && kind.len() > 16 { kind[16..kind.len()].clone() } else { json_text(raw, "refName") }
+    if name.is_empty() { name = soon }
+    if same { s.branch = name.clone(); s.ref_settle(name, tree) }
+    true
+}
+
+pub fn App.ref_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "ref-more" => s.ref_more(),
+        "menu-ref-copy" => { let b = if s.kit.layer != "menus:refs" && one_of("strip card", id) { s.picked_ref() } else { id.clone() }; if !b.is_empty() { s.show_layer("menu:ref-copy", b) } },
+        "ref-copy" => { let b = s.kit.about.clone(); s.close_layer(); s.copy_plain(b, "branch name", "branch name") },
+        _ => { return false },
+    }
+    true
+}
+
+// How it looks
+
+/// Under the lines: why some cannot be taken, and how many there are.
+pub fn App.ref_foot(s: App) -> str {
+    let p: view RefPick = s.menus.spot.pick
+    let line = "<div role=\"status\" aria-live=\"polite\" aria-atomic=\"true\" data-slot=\"combobox-status\" class=\"px-3 py-2 font-medium text-muted-foreground text-xs empty:m-0 empty:p-0\">"
+    let out = ""
+    let stuck = false
+    if !s.ref_bases() { let (root, top, tree) = s.ref_places(); for r in p.list { let (_, next, _, _) = ref_target(root, top, tree, r); if s.ref_stuck(next) { stuck = true; break } } }
+    if stuck { out.push("${line}Stop the current turn to switch worktrees.</div>") }
+    if p.wait == "more" { out.push("${line}Loading more refs...</div>") } else if p.next >= 0 { out.push("${line}Showing ${p.list.len()} of ${p.total} refs</div>") }
+    out
+}
+
+/// The height the lines under the list take.
+pub fn App.ref_foot_tall(s: App) -> i64 { let n: i64 = 0; for _ in s.ref_foot().split("data-slot=\"combobox-status\"") { n += 1 }; (n - 1) * 32 }
+
+/// The list says whether more can be had, and turns a wheel while it waits.
+pub fn App.ref_list(s: App, html: str) -> str {
+    let p: view RefPick = s.menus.spot.pick
+    let out = if p.next >= 0 { html.replace("style=\"overflow: auto; overflow-anchor: none;\"", "style=\"overflow: auto; overflow-anchor: none;\" data-ref-more=\"yes\"") } else { html.clone() }
+    if p.wait.is_empty() || (p.wait == "first" && p.heard) { return out }
+    out.replace("data-input=\"menus-find\"></span></div>", "data-input=\"menus-find\"></span></div><span class=\"pointer-events-none absolute top-1.75 end-0 inline-flex\">${icon("loader-circle", "motion-safe:animate-spin size-3.5 text-muted-foreground")}</span>")
+}
+
+pub fn App.v_ref_copy(s: App) -> str {
+    let k: view Kit = s.kit
+    let rows = v_entries([entry("copy", "Copy branch name", "copy")], "", "").replace("data-act=\"menus-do\"", "data-act=\"ref-copy\"")
+    let top = if k.y + 40 > k.tall { k.tall - 40 } else { k.y }
+    "<div class=\"z-[130]\" style=\"position:fixed;pointer-events:none;width:max-content;left:${k.x}px;top:${top}px\">${p_menus_context(rows, "0", "")}</div>"
+}
