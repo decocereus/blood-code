@@ -134,7 +134,7 @@ document.addEventListener('mouseup', e => { if (held) { poke({ ...held, ...(spot
 // Which cell of the text the mouse rests on: Blood knows whether a link is there. A click without a selection opens it.
 let over = ''
 document.addEventListener('mousemove', e => { if (e.buttons) return; const p = spot(e); if (!p) { if (over) { const id = over.split('\n')[0]; over = ''; app.event('panel-term-over', id, '999999 0') } return } const at = `${p.id}\n${Math.floor((e.clientY - p.page.getBoundingClientRect().top) / 18)} ${p.col}`; if (at !== over) { over = at; app.event('panel-term-over', p.id, at.split('\n')[1]) } })
-document.addEventListener('click', e => { const p = spot(e); if (p && !dragged && (p.page.dataset.mouse === '0' || e.metaKey || e.ctrlKey)) app.event('panel-term-link', p.id) })
+document.addEventListener('click', e => { const p = spot(e); if (p && !dragged && (p.page.dataset.mouse === '0' || e.metaKey || e.ctrlKey)) app.event('panel-term-link', p.id, e.metaKey || e.ctrlKey ? 'out' : '') })
 let turned = 0
 document.addEventListener('wheel', e => { const p = spot(e); if (!p || p.page.dataset.alt !== 'true' && p.page.dataset.mouse === '0') return; e.preventDefault(); turned += e.deltaY; const n = Math.trunc(turned / 18); if (!n) return; turned -= n * 18; if (p.page.dataset.mouse !== '0') for (let i = 0; i < Math.min(5, Math.abs(n)); i++) poke(p, n < 0 ? 64 : 65); else app.event('panel-term-wheel', p.id, String(Math.max(-10, Math.min(10, n)))) }, { passive: false })
 // Dragging an edge. The page follows the pointer; Blood hears where it ended.
