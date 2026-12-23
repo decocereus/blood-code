@@ -57,8 +57,6 @@ function draw(t) {
     for (const s of gpu.steps) pass(...s); pass(gpu.show, gpu.last, gpu.ctx.getCurrentTexture().createView()); d.queue.submit([e.finish()])
   }
   c.style.transform = `translate3d(0,${top}px,0)`; c.style.height = deep + 'px'
-  // The names of the machines hang on the picture, not on the page.
-  const names = c.nextElementSibling?.children ?? []; for (let i = 0; i < names.length && i < 8; i++) { const at = `translate3d(0,${f[8 + i * 2].toFixed(1)}px,0)${f[9 + i * 2] ? ' translateY(-100%)' : ''}`; if (names[i].at !== at) names[i].style.transform = names[i].at = at }
   const m = c.closest('[data-fleet]'); if (nv + nb && !('drawn' in m.dataset)) m.dataset.drawn = ''
   frames++; spent += performance.now() - from; if (more) requestAnimationFrame(draw); else running = false
 }
