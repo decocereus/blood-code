@@ -1,0 +1,352 @@
+/// What a thread is doing, by T3's own rules: who has to act, whether its machine can be reached, what it waits for, and what is new in it.
+namespace hemo
+
+/// What only the rules here need from a thread, and what the other threads and machines say about it.
+@derive(Default)
+pub struct Facts {
+    /// The run that is still at work after the last one; `-` when the server says there is none, empty when it says nothing.
+    ran: str, ran_at: i64, dated: bool
+    /// The last run said nothing worth a mark. The request can only be answered by the reader. A step of its provider, not of a run.
+    quiet: bool, only: bool, native: bool
+    snoozed_at: i64, act_at: i64, planning: bool, from: str
+    /// Learned from the others: what a helper or side chat asks, its machine's connection, work on another machine, and that another row stands for it.
+    child: str, line: str, far: bool, gone: bool, woke: i64
+}
+
+@derive(Copy)
+pub enum Stance { Approval, Input, Action, Request, Connecting, Reconnecting, Offline, Preparing, Working, Waiting, Failed, Limited, Ready }
+
+priv fn fact_time(c: std.json.Cursor, key: str, mut into: i64) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.get_field(key)? else { return false }
+    into = if v.kind()? is .Str { iso_ms(v.as_str()?) } else { 0 }
+    true
+}
+
+/// Reads the fields that are there, from a whole thread or a patch.
+pub fn Facts.read(mut f: Facts, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.get_field("activityRunStatus")? is .Some(v) { f.ran = if v.kind()? is .Str { v.as_str()? } else { "-" } }
+    if fact_time(c, "activityRunStartedAt", mut f.ran_at)? { f.dated = true }
+    let _ = fact_time(c, "snoozedAt", mut f.snoozed_at)?
+    f.quiet = c.bool_or("latestRunQuiet", f.quiet)?
+    if c.get_field("creationSource")? is .Some(v) { f.native = v.kind()? is .Str && v.as_str()? == "provider" }
+    if c.get_field("interactionMode")? is .Some(v) { f.planning = v.kind()? is .Str && v.as_str()? == "plan" }
+    if c.get_field("delegatedFrom")? is .Some(v) { f.from = if v.kind()? is .Object { "${v.str_or("environmentId", "")?}\t${v.str_or("threadId", "")?}" } else { "" } }
+    if c.get_field("pendingRuntimeRequest")? is .Some(r) { f.only = r.kind()? is .Object && r.bool_or("userOnly", false)? }
+    if c.get_field("pendingBackgroundTasks")? is .Some(v) {
+        f.act_at = 0
+        if v.kind()? is .Array { while v.next_elem()? is .Some(x) { if x.bool_or("needsUserAction", false)? { let at = iso_ms(x.str_or("needsUserActionAt", "")?); if at > f.act_at { f.act_at = at } } } }
+    }
+}
+
+/// The run as the list reads it: `idle` while its turn is over and work it waits for goes on.
+pub fn Thread.runs_as(t: Thread) -> str {
+    if t.status != "failed" && t.holds() { return "idle" }
+    if t.facts.ran.is_empty() || t.facts.ran == "-" { t.status.clone() } else { t.facts.ran.clone() }
+}
+
+priv fn run_goes(r: str) -> bool { one_of("preparing queued starting running waiting", r) }
+
+priv fn Thread.wants_act(t: Thread) -> bool { t.pending.contains("\"needsUserAction\":true") }
+
+/// What it asks of the reader itself: `approval`, `user_input` or nothing.
+priv fn Thread.own_ask(t: Thread) -> str { if t.request.is_empty() || t.request == "auth_refresh" { "" } else if t.request == "user_input" { "user_input" } else { "approval" } }
+
+pub fn Thread.stance(t: Thread) -> Stance {
+    let own = t.own_ask()
+    if own == "approval" || t.facts.child == "approval" { return .Approval }
+    if own == "user_input" || t.facts.child == "user_input" { return .Input }
+    if t.wants_act() { return .Action }
+    if t.guests > 0 { return .Request }
+    let run = t.runs_as()
+    if run_goes(run) || run == "idle" && t.holds() { match t.facts.line { "connecting" => return .Connecting, "reconnecting" => return .Reconnecting, "offline" => return .Offline, _ => {} } }
+    if run == "running" && t.waits { return .Waiting }
+    if run == "preparing" { return .Preparing }
+    if run_goes(run) { return .Working }
+    if run == "idle" && t.holds() { return .Waiting }
+    if t.facts.far { return .Working }
+    if run == "failed" || run == "error" {
+        // A failure the reader has seen rests like anything else that is done.
+        if t.woe.class == "usage_limit" { return .Limited }
+        if t.status == "failed" && !t.fails_unseen() { return .Ready }
+        return .Failed
+    }
+    .Ready
+}
+
+pub fn Thread.fails_unseen(t: Thread) -> bool {
+    if t.status != "failed" { return false }
+    let at = if t.finished > 0 { t.finished } else if t.started > 0 { t.started } else { t.asked }
+    t.visited == 0 || at == 0 || at > t.visited
+}
+
+/// The last run ended after the reader last looked, and it has something to say.
+pub fn Thread.is_news(t: Thread) -> bool { t.finished > 0 && !one_of("interrupted cancelled", t.status) && !t.facts.quiet && t.visited > 0 && t.finished > t.visited }
+
+/// It woke from its snooze and the reader has not looked since.
+pub fn Thread.is_woke(t: Thread) -> bool { t.facts.woke > 0 && (t.visited == 0 || t.visited < t.facts.woke) && !t.settled }
+
+/// Whether a row steps back: it is busy, or read and without news.
+pub fn Thread.recedes(t: Thread, open: str) -> bool {
+    if t.id == open { return false }
+    match t.stance() { .Preparing => true, .Working => true, .Waiting => true, .Ready => !t.is_news() && !t.is_woke(), .Approval => !t.is_news() && !t.is_woke(), _ => false }
+}
+
+/// Since when it works.
+priv fn Thread.works_since(t: Thread) -> i64 { if t.facts.dated { t.facts.ran_at } else if t.run.is_empty() || t.finished > 0 && t.finished >= t.started { 0 } else if t.started > 0 { t.started } else { t.asked } }
+
+// Snooze
+
+priv fn Thread.asked_at(t: Thread) -> i64 { let own = if t.request == "user_input" { t.word.asked } else { 0 }; if t.facts.act_at > own { t.facts.act_at } else { own } }
+
+/// When it failed: -1 when it did not, 0 when nobody knows.
+priv fn Thread.fell_at(t: Thread) -> i64 { let run = t.runs_as(); if run != "failed" && run != "error" { -1 } else if t.status == "failed" { t.finished } else { t.updated } }
+
+/// Only a request to the reader or a fresh failure ends a snooze early.
+pub fn Thread.raised(t: Thread) -> bool {
+    if !t.request.is_empty() && t.request != "user_input" { return true }
+    let slept = t.facts.snoozed_at
+    if t.request == "user_input" || t.wants_act() { let at = t.asked_at(); if slept == 0 || at == 0 || at > slept { return true } }
+    if !t.facts.child.is_empty() || t.guests > 0 { return true }
+    let fell = t.fell_at()
+    fell >= 0 && (slept == 0 || fell > slept)
+}
+
+pub fn Thread.sleeps(t: Thread, now: i64) -> bool { t.snoozed_until > now && !t.raised() }
+
+/// When it woke, or 0.
+pub fn Thread.woke_at(t: Thread, now: i64) -> i64 {
+    if t.snoozed_until == 0 { return 0 }
+    if !t.raised() { return if t.snoozed_until <= now { t.snoozed_until } else { 0 } }
+    let slept = t.facts.snoozed_at
+    let fell = t.fell_at()
+    let asked = t.asked_at()
+    let fresh_fall = fell > 0 && (slept == 0 || fell > slept)
+    let fresh_ask = asked > 0 && slept > 0 && asked > slept
+    if fresh_fall && (!fresh_ask || fell >= asked) { return fell }
+    if fresh_ask { return asked }
+    if t.updated > 0 { t.updated } else { slept }
+}
+
+/// Whether it can be put to sleep. What waits for the reader would wake at once.
+pub fn Thread.can_nap(t: Thread, now: i64) -> bool {
+    if t.request != "user_input" && !t.request.is_empty() || !t.facts.child.is_empty() || t.guests > 0 { return false }
+    if one_of("preparing queued starting", t.runs_as()) { return false }
+    // A message no run has taken up yet.
+    if t.said == 0 || now - t.said > 120000 || t.said - now > 120000 { return true }
+    t.asked >= t.said || t.started >= t.said || t.finished >= t.said
+}
+
+// How it looks
+
+priv const NEEDS: str = "text-indigo-600 dark:text-indigo-300"
+
+/// A thread's status as T3 names it: the word, its mark, its colour and since when it lasts. No word when there is none.
+pub fn status_look(t: Thread) -> (str, str, str, i64) {
+    match t.stance() {
+        .Preparing => ("Setting up", "working", "text-info-foreground", t.works_since()),
+        .Working => (if t.goal.contains("\"status\":\"active\"") { "Goal" } else { "Working" }, "working", "text-info-foreground", t.works_since()),
+        .Waiting => ("Waiting", "waiting", "text-muted-foreground", t.finished),
+        .Approval => ("Approval", "approval", "text-warning-foreground", 0),
+        .Input => ("Input", "input", NEEDS, 0),
+        .Action => ("Needs you", "action", NEEDS, 0),
+        .Request => ("Request", "request", "text-guest-foreground", 0),
+        .Limited => ("Limited", "failed", "text-warning-foreground", 0),
+        .Failed => ("Failed", "failed", "text-error-foreground", 0),
+        .Connecting => ("Connecting", "connection", "text-muted-foreground", 0),
+        .Reconnecting => ("Reconnecting", "connection", "text-muted-foreground", 0),
+        .Offline => ("Offline", "connection", "text-muted-foreground", 0),
+        .Ready => if t.is_woke() { ("Woke", "woke", "text-info-foreground", 0) } else if t.is_news() { ("Done", "done", "text-success-foreground", 0) } else { ("", "", "", 0) },
+    }
+}
+
+/// How urgent it is for the heading of its closed group. Nine says nothing.
+pub fn Thread.urgency(t: Thread) -> i64 {
+    match t.stance() { .Input => 0, .Approval => 1, .Request => 2, .Limited => 2, .Failed => 3, .Preparing => 4, .Working => 4, .Waiting => 5, .Ready => if t.is_news() { 6 } else { 9 }, _ => 9 }
+}
+
+/// Whether it belongs in the Working section.
+pub fn Thread.at_work(t: Thread) -> bool {
+    if t.guests > 0 || !t.own_ask().is_empty() || t.wants_act() || !t.facts.child.is_empty() { return false }
+    if t.facts.far { return true }
+    let run = t.runs_as()
+    if !run_goes(run) && !(run == "idle" && t.holds()) { return false }
+    !(t.facts.planning && t.plan && !run_goes(t.status))
+}
+
+/// The most urgent of what a folder hides: 1 it needs the reader, 2 failed, 3 working, 4 done, 0 nothing.
+pub fn Thread.folder_mark(t: Thread) -> i64 {
+    match t.stance() { .Input => 1, .Action => 1, .Approval => 1, .Request => 1, .Limited => 1, .Failed => 2, .Preparing => 3, .Working => 3, .Waiting => 3, .Ready => if t.is_news() { 4 } else { 0 }, _ => 0 }
+}
+
+/// What the row's own colours are: open, busy, at rest, or with something for the reader.
+pub fn row_tone(t: Thread, open: str) -> str {
+    if t.id == open { return "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2" }
+    if !t.recedes(open) { return "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover" }
+    let busy = match t.stance() { .Preparing => true, .Working => true, _ => false }
+    "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground${if busy { " opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none" } else { "" }}"
+}
+
+/// The same, with the warm tint of a row that has something unsent.
+pub fn row_tone_with(t: Thread, open: str, pen: bool) -> str { let tone = row_tone(t, open); if !pen || t.id == open { return tone }; tone.replace("text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground", "bg-warning/4 hover:bg-warning/8 text-sidebar-foreground").replace("bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover", "bg-warning/4 hover:bg-warning/8 text-sidebar-foreground") }
+
+/// A row steps back unless it is open, asks something of the reader or has news.
+pub fn Thread.weight(t: Thread, open: str) -> str {
+    if t.titling { return "relative text-muted-foreground ${if t.recedes(open) { "font-normal" } else { "font-medium" }}" }
+    if t.recedes(open) { return "font-normal text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground" }
+    if t.stance() is .Failed { if !t.is_news() && !t.is_woke() { return "font-medium text-sidebar-foreground/95" } }
+    "font-medium text-sidebar-foreground"
+}
+
+/// The words of a title, with light moving over them while a new one is being written.
+pub fn row_words(t: Thread) -> str { if t.titling { "${esc(t.title)}${v_shine(esc(t.title))}<span role=\"status\" class=\"sr-only\">Regenerating title</span>" } else { esc(t.title) } }
+
+/// What a row is called: its title, what it does, and its project.
+pub fn row_label(t: Thread, project: str) -> str { let (word, _, _, _) = status_look(t); let h = t.title.clone(); if !word.is_empty() { h.push(", $word") }; if !project.is_empty() { h.push(", $project") }; h }
+
+/// When a sleeping thread wakes: whole minutes, hours or days, rounded up.
+pub fn wake_label(until: i64, now: i64) -> str {
+    if until - now > 86400000 * 36500 { return "∞" }
+    if until <= now { return "now" }
+    let m = until / 60000 - now / 60000
+    if m < 1 { m = 1 }
+    if m < 60 { "${m}m" } else if m < 1440 { "${(m + 59) / 60}h" } else { "${(m + 1439) / 1440}d" }
+}
+
+priv const SLIM_BUTTON: str = "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100"
+priv const SLIM_ICON: str = "opacity-40 grayscale group-focus-within/sidebar-row:opacity-100 group-focus-within/sidebar-row:grayscale-0 group-hover/sidebar-row:opacity-100 group-hover/sidebar-row:grayscale-0"
+
+/// What a row under Snoozed or Settled says at its end: when it wakes, that it woke, or when it was settled.
+pub fn aside_word(t: Thread, asleep: bool, shared: bool, now: i64) -> str {
+    if asleep && !shared { return "<span class=\"inline-flex items-center gap-1 text-xs text-info-foreground tabular-nums\">${icon("alarm-clock", "size-3")}${wake_label(t.snoozed_until, now)}</span>" }
+    if t.stance() is .Ready { if t.is_woke() { return status_of(t, now).replace("gap-1 font-medium", "gap-1 text-xs font-medium") } }
+    "<span class=\"text-xs\">${ago(if !asleep && t.settled_at > 0 { t.settled_at } else { t.active_at() }, now)}</span>"
+}
+
+/// The button that brings it back.
+pub fn aside_act(t: Thread, asleep: bool, grouped: bool) -> str {
+    "<button type=\"button\" aria-label=\"${if asleep { "Wake thread now" } else { "Un-settle thread" }}\"${if asleep { "" } else { " title=\"Un-settle thread\"" }} class=\"$SLIM_BUTTON${if grouped { " group-any-hover/sidebar-row:static" } else { "" }}\" data-act=\"unsettle\" data-id=\"${esc(t.id)}\">${if asleep { icon("alarm-clock-off", "mb-px size-3") } else { icon("undo-2", "mb-px size-3.5") }}</button>"
+}
+
+/// A thread put aside, on one line.
+pub fn App.v_row_aside(s: App, t: Thread, asleep: bool) -> str {
+    let p = s.project(t.project)
+    let on = t.id == s.open
+    let name = if p == std.u64.MAX { "No project" } else { s.projects[p].title.clone() }
+    let mark = if p == std.u64.MAX { icon("square-dashed", "size-4 shrink-0 text-icon-muted") } else { project_mark(s.projects[p], false) }
+    let calm = t.recedes(s.open)
+    let tone = if t.titling { "relative text-muted-foreground" } else if calm { "text-secondary-label" } else if on || t.is_woke() || match t.stance() { .Input => true, .Action => true, .Request => true, _ => false } { "text-foreground" } else if t.is_news() { "text-muted-foreground" } else { "text-secondary-label/70" }
+    let shade = if asleep || on { "" } else { "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label " }
+    "<li data-sidebar-section=\"${if asleep { "snoozed" } else { "settled" }}\" class=\"list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]\" data-k=\"${esc(t.id)}\"><div role=\"button\" tabindex=\"0\" aria-label=\"${esc(row_label(t, name))}\"${if on { " aria-current=\"page\"" } else { "" }} class=\"group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring $shade${row_tone_with(t, s.open, s.holds_words(t.id))} flex h-9 items-center gap-2.5 px-2.5\" data-act=\"open\" data-id=\"${esc(t.id)}\"><div class=\"contents\">${if row_has(s.pages.settings.live.row.hidden, "projectIcon") { "" } else { "<span class=\"flex shrink-0 items-center transition-opacity ${if on && asleep { "" } else { SLIM_ICON }}\">$mark</span>" }}${if s.holds_words(t.id) { pen_mark() } else { "" }}<span class=\"min-w-12 basis-0 grow-[100] text-start text-sm transition-opacity motion-reduce:transition-none ${if calm { "font-normal" } else { "font-medium" }} truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground $tone\" dir=\"ltr\">${row_words(t)}</span>${row_pin(t)}${s.v_load_mark(t)}<span class=\"relative flex h-6 shrink-0 items-center justify-end ml-auto min-w-8\"><span class=\"inline-flex justify-end tabular-nums text-secondary-label transition-opacity group-any-hover/sidebar-row:opacity-0\">${aside_word(t, asleep, false, s.now)}</span>${aside_act(t, asleep, false)}</span></div></div></li>"
+}
+
+pub fn row_pin(t: Thread) -> str {
+    if !t.pinned { return "" }
+    "<button type=\"button\" aria-label=\"Unpin thread\" class=\"group/unpin inline-flex cursor-pointer items-center rounded-sm text-muted-foreground/65 outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\" data-act=\"live-unpin\" data-id=\"${esc(t.id)}\">${icon("pin", "size-3 shrink-0 group-hover/unpin:hidden group-focus-visible/unpin:hidden")}${icon("pin-off", "hidden size-3 shrink-0 group-hover/unpin:block group-focus-visible/unpin:block")}</button>"
+}
+
+/// The menu of a row's clock: when to sleep until, and first how to put the word Woke away.
+pub fn App.nap_menu(s: App, id: str) -> Vec<Entry> {
+    let list: Vec<Entry> = []
+    for e in s.row_menu(id) { if e.id == "snooze" { list = e.kids.clone() } }
+    let at = s.thread_at(id)
+    if at == std.u64.MAX || list.is_empty() || !(s.threads[at].stance() is .Ready && s.threads[at].is_woke()) { return list }
+    list[0].line = true
+    let out = [entry("woke-gone", "Dismiss Woke notification", "")]
+    for e in list { out.push(e.clone()) }
+    out
+}
+
+/// The reader knows that it woke.
+pub fn App.woke_done(mut s: App, id: str) {
+    let at = s.thread_at(id)
+    if at == std.u64.MAX || s.threads[at].facts.woke == 0 { return }
+    let when = s.threads[at].facts.woke
+    s.threads[at].visited = when
+    s.command("thread.visit", id.clone(), ",\"visitedAt\":\"${iso(when)}\"")
+}
+
+// What the others say
+
+priv fn ask_rank(a: str) -> i64 { match a { "approval" => 3, "only" => 2, "user_input" => 1, _ => 0 } }
+
+/// Its own run goes on, so it can answer a helper itself.
+priv fn Thread.runs_now(t: Thread) -> bool { if t.facts.ran.is_empty() { one_of("preparing starting running waiting", t.status) } else { t.facts.ran != "-" } }
+
+/// What a helper asks past the thread that sent it: `only` when nobody but the reader can answer.
+priv fn helper_plea(t: Thread) -> str {
+    if t.facts.native { return "" }
+    let own = if t.runs_now() || t.facts.only { t.own_ask() } else { "" }
+    let ask = if own.is_empty() && t.wants_act() { "user_input" } else { own }
+    if ask == "user_input" && (t.facts.only || t.wants_act()) { "only" } else { ask }
+}
+
+/// The run that will answer the helper has not begun yet.
+priv fn wakes_soon(t: Thread, asked: i64) -> bool { t.status == "queued" || !(t.asked >= asked || one_of("interrupted cancelled", t.status) && t.finished >= asked) }
+
+/// How a machine's connection stands for a thread at work there: nothing while it is fine.
+priv fn App.line_of(s: App, host: str) -> str {
+    let c = s.conn_of(host)
+    if c.phase.is_empty() || c.phase == "up" { return "" }
+    if s.connect.offline || c.phase == "blocked" { "offline" } else if c.phase == "connecting" && !c.failed && c.attempt <= 1 && c.away == 0 { "connecting" } else { "reconnecting" }
+}
+
+/// Lets every thread know what its helpers ask, how its machine is reached and whether it woke. Runs before the list is drawn.
+pub fn App.rows_learn(mut s: App) {
+    let at: Map<str, u64> = Map.new()
+    let asks: Vec<(u64, str)> = []
+    let lines: Map<str, str> = Map.new()
+    for i in 0..s.threads.len() {
+        let t: view Thread = s.threads[i]
+        at.insert(t.id.clone(), i)
+        if (t.relation == "side" || t.relation == "subagent") && !t.archived {
+            let plea = if t.relation == "side" { let own = t.own_ask(); if own.is_empty() && t.wants_act() { "user_input" } else { own } } else { helper_plea(t) }
+            if !plea.is_empty() { asks.push((i, plea)) }
+        }
+        if (lines.lookup(t.host) ?? "?") == "?" { lines.insert(t.host.clone(), s.line_of(t.host)) }
+    }
+    let told: Map<str, str> = Map.new()
+    for (i, plea) in asks {
+        let t: view Thread = s.threads[i]
+        let up = t.parent.clone()
+        if t.relation == "side" { if ask_rank(plea) > ask_rank(told.lookup(up) ?? "") { told.insert(up, plea.clone()) }; continue }
+        if plea == "user_input" && t.word.asked > 0 { let k = at.lookup(up) ?? std.u64.MAX; if k != std.u64.MAX && wakes_soon(s.threads[k], t.word.asked) { continue } }
+        for _turn in 0..8 {
+            if up.is_empty() { break }
+            let k = at.lookup(up) ?? std.u64.MAX
+            // A thread at work answers its helpers itself; one at rest needs the reader.
+            if plea == "user_input" && (k == std.u64.MAX || s.threads[k].runs_now()) { break }
+            if ask_rank(plea) > ask_rank(told.lookup(up) ?? "") { told.insert(up, plea.clone()) }
+            if k == std.u64.MAX { break }
+            up = if one_of("subagent side", s.threads[k].relation) { s.threads[k].parent.clone() } else { "" }
+        }
+    }
+    // Work sent to another machine, and the rows another row stands for.
+    let far: Vec<str> = []
+    let gone: Vec<str> = []
+    let own = s.machine_id()
+    for t in s.threads {
+        if t.archived { continue }
+        if !t.facts.from.is_empty() {
+            let cut = t.facts.from.find("\t") ?? 0
+            let host: str = t.facts.from[0..cut].clone()
+            let id: str = t.facts.from[cut + 1..t.facts.from.len()].clone()
+            let here = if t.host.is_empty() { own.clone() } else { t.host.clone() }
+            let k = at.lookup(id) ?? std.u64.MAX
+            if k != std.u64.MAX && !s.threads[k].archived { gone.push(t.id.clone()) }
+            if host != here && run_goes(t.runs_as()) && !t.waits { far.push(id) }
+        }
+        if t.woe.handoff.contains("\"departed\"") && field(t.woe.handoff, "state") == "departed" { let to = field(t.woe.handoff, "threadId"); if to != t.id { let k = at.lookup(to) ?? std.u64.MAX; if k != std.u64.MAX && !s.threads[k].archived { gone.push(t.id.clone()) } } }
+    }
+    for i in 0..s.threads.len() {
+        let child = told.lookup(s.threads[i].id) ?? ""
+        let line = lines.lookup(s.threads[i].host) ?? ""
+        let away = far.contains(s.threads[i].id)
+        let hid = gone.contains(s.threads[i].id)
+        s.threads[i].facts.child = if child == "only" { "user_input" } else { child }
+        s.threads[i].facts.line = line
+        s.threads[i].facts.far = away
+        s.threads[i].facts.gone = hid
+        let woke = if s.threads[i].snoozed_until == 0 { 0 } else { s.threads[i].woke_at(s.now) }
+        s.threads[i].facts.woke = woke
+    }
+}

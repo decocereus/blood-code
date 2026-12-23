@@ -31,6 +31,7 @@ Object.assign(extra, {
   hunt: v => { hunted = JSON.parse(v); requestAnimationFrame(() => mark(true)) },
   'hunt-row': id => { const go = n => { const e = find(`[data-r="row:${CSS.escape(id)}"]`); if (e) e.scrollIntoView({ block: 'center' }); else if (n) setTimeout(go, 60, n - 1) }; requestAnimationFrame(() => go(20)) },
   'keep-scopes': v => localStorage.setItem('blood:scopes', v),
+  'keep-hides': v => localStorage.setItem('blood:hides', v),
   'keep-editor': v => localStorage.setItem('blood:editor', v),
   'keep-model': v => localStorage.setItem('blood:model', v),
 })
@@ -142,8 +143,8 @@ document.addEventListener('keydown', e => {
 }, true)
 // A right click on a thread's row opens its menu there.
 document.addEventListener('contextmenu', e => {
-  const row = e.target.closest('[data-act=open][data-id]'); if (!row || e.target.matches('input')) return
-  e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-thread', row.dataset.id)
+  const row = e.target.closest('[data-act=open][data-id],[data-act=menu-unsent-open]'); if (!row || e.target.matches('input')) return
+  e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(row.dataset.act === 'open' ? 'menu-thread' : 'menu-unsent-menu', row.dataset.id)
 })
 // A right click on a group's heading, the same.
 document.addEventListener('contextmenu', e => {
@@ -162,6 +163,7 @@ document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app
 // What the reader set on this device.
 const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
 const scopes = localStorage.getItem('blood:scopes'); if (scopes) app.event('menus-scopes', '', scopes)
+const hides = localStorage.getItem('blood:hides'); if (hides) app.event('menus-hides', '', hides)
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
 document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && find('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
@@ -176,7 +178,7 @@ document.addEventListener('click', e => { if (e.target.closest?.('[aria-label="T
 extra.sidebar = toggle
 const editor = localStorage.getItem('blood:editor'); if (editor) app.event('menus-editor-is', editor)
 // Said again to a machine that is in use from now on.
-hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes']]) { const v = localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })
+hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })
 // A list that scrolls fades at its cut ends and shows a slim bar while it moves, as T3 Code's scroll areas do.
 let moving
 const area = v => {
@@ -185,7 +187,7 @@ const area = v => {
   Object.assign(bar.style, { position: 'absolute', top: 0, bottom: 0, insetInlineEnd: 0, touchAction: 'none', display: v.scrollHeight > v.clientHeight ? '' : 'none' })
   const thumb = bar.firstElementChild, room = bar.clientHeight, size = Math.max(16, room * v.clientHeight / v.scrollHeight); if (!thumb) return
   thumb.style.height = size + 'px'; thumb.style.transform = `translate3d(0, ${(room - size) * v.scrollTop / Math.max(1, v.scrollHeight - v.clientHeight)}px, 0)`
-}, areas = '[data-r=layer] [data-slot=scroll-area-viewport]'
+}, areas = '[data-r=layer] [data-slot=scroll-area-viewport],[data-slot=sidebar] [data-slot=scroll-area-viewport]'
 new MutationObserver(all => { if (all.some(m => m.target.closest?.('[data-r=layer]'))) document.querySelectorAll(areas).forEach(area) }).observe(document.getElementById('root'), { childList: true, subtree: true })
 document.addEventListener('scroll', e => { const v = e.target; if (!v.matches?.(areas)) return; area(v); const bar = v.parentElement.querySelector(':scope > [data-slot=scroll-area-scrollbar]'); bar?.setAttribute('data-scrolling', ''); clearTimeout(moving); moving = setTimeout(() => bar?.removeAttribute('data-scrolling'), 500) }, true)
 

@@ -1,0 +1,81 @@
+namespace hemo
+
+priv const RS_NOW: str = "2026-12-23T08:00:00.000Z"
+
+priv fn rs_row(id: str, more: str) -> str { "{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"$id\",\"createdAt\":\"2026-12-23T06:00:00.000Z\",\"latestRunId\":\"r\",\"lastVisitedAt\":\"2026-12-23T07:00:00.000Z\"$more}" }
+
+priv fn rs_with(rows: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms(RS_NOW), 0)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[],\"threads\":[$rows]}}]}"))?
+    s.rows_learn()
+    s
+}
+
+priv fn rs_word(more: str) -> str fails { std.json.Bad } { let s = rs_with(rs_row("t", more))?; let (word, _, _, _) = status_look(s.threads[s.thread_at("t")]); word }
+
+test "a row says what its thread does in T3's words" {
+    assert rs_word(",\"status\":\"preparing\"")? == "Setting up"
+    assert rs_word(",\"status\":\"queued\"")? == "Working"
+    assert rs_word(",\"status\":\"starting\"")? == "Working"
+    assert rs_word(",\"status\":\"running\",\"goal\":{\"status\":\"active\"}")? == "Goal"
+    assert rs_word(",\"status\":\"running\",\"blockedOnThreadWait\":true")? == "Waiting"
+    assert rs_word(",\"status\":\"running\",\"pendingRuntimeRequest\":{\"id\":\"q\",\"kind\":\"command\"}")? == "Approval"
+    // Signing in again is the app's own business.
+    assert rs_word(",\"status\":\"running\",\"pendingRuntimeRequest\":{\"id\":\"q\",\"kind\":\"auth_refresh\"}")? == "Working"
+    assert rs_word(",\"status\":\"completed\",\"pendingGuestMessageCount\":2")? == "Request"
+    assert rs_word(",\"status\":\"failed\",\"lastErrorClass\":\"usage_limit\",\"latestRunCompletedAt\":\"2026-12-23T07:30:00.000Z\"")? == "Limited"
+    // The last run is over and another activity goes on.
+    assert rs_word(",\"status\":\"completed\",\"activityRunStatus\":\"running\"")? == "Working"
+}
+
+test "only what the reader has not seen is news" {
+    let late = ",\"latestRunCompletedAt\":\"2026-12-23T07:30:00.000Z\""
+    let early = ",\"latestRunCompletedAt\":\"2026-12-23T06:30:00.000Z\""
+    assert rs_word(",\"status\":\"completed\"$late")? == "Done"
+    assert rs_word(",\"status\":\"completed\"$early")? == ""
+    assert rs_word(",\"status\":\"interrupted\"$late")? == ""
+    assert rs_word(",\"status\":\"completed\",\"latestRunQuiet\":true$late")? == ""
+    assert rs_word(",\"status\":\"failed\"$late")? == "Failed"
+    assert rs_word(",\"status\":\"failed\"$early")? == ""
+}
+
+test "a snooze ends at its time, or when the thread asks for the reader" {
+    let nap = ",\"status\":\"completed\",\"snoozedAt\":\"2026-12-23T07:10:00.000Z\",\"snoozedUntil\":"
+    let s = rs_with("${rs_row("over", "$nap\"2026-12-23T07:50:00.000Z\"")},${rs_row("deep", "$nap\"2026-12-24T07:50:00.000Z\"")},${rs_row("old", "$nap\"2026-12-24T07:50:00.000Z\",\"pendingRuntimeRequest\":{\"id\":\"q\",\"kind\":\"user_input\",\"createdAt\":\"2026-12-23T07:05:00.000Z\"}")},${rs_row("new", "$nap\"2026-12-24T07:50:00.000Z\",\"pendingRuntimeRequest\":{\"id\":\"q\",\"kind\":\"user_input\",\"createdAt\":\"2026-12-23T07:20:00.000Z\"}")}")?
+    let (word, _, _, _) = status_look(s.threads[s.thread_at("over")])
+    assert word == "Woke"
+    assert s.threads[s.thread_at("deep")].shelf(s.now) is .Snoozed
+    // Put to sleep with the question open, it means later; a question asked since then does not wait.
+    assert s.threads[s.thread_at("old")].shelf(s.now) is .Snoozed
+    assert s.threads[s.thread_at("new")].shelf(s.now) is .Active
+    assert wake_label(s.threads[s.thread_at("deep")].snoozed_until, s.now) == "24h"
+    assert s.v_row_aside(s.threads[s.thread_at("deep")], true).contains("Wake thread now")
+}
+
+test "a helper's question reaches the thread above only when that one cannot answer" {
+    let kid = "\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"t\"}"
+    let asks = ",\"status\":\"running\",\"pendingRuntimeRequest\":{\"id\":\"q\",\"kind\":\"KIND\",\"createdAt\":\"2026-12-23T07:20:00.000Z\"},$kid"
+    let busy = rs_row("t", ",\"status\":\"running\",\"activeRunId\":\"r\"")
+    let rests = rs_row("t", ",\"status\":\"completed\",\"latestRunRequestedAt\":\"2026-12-23T07:30:00.000Z\"")
+    let s = rs_with("$busy,${rs_row("k", asks.replace("KIND", "user_input"))}")?
+    assert s.threads[s.thread_at("t")].stance() is .Working
+    s = rs_with("$busy,${rs_row("k", asks.replace("KIND", "command"))}")?
+    assert s.threads[s.thread_at("t")].stance() is .Approval
+    s = rs_with("$rests,${rs_row("k", asks.replace("KIND", "user_input"))}")?
+    assert s.threads[s.thread_at("t")].stance() is .Input
+    assert !s.threads[s.thread_at("t")].can_nap(s.now)
+}
+
+test "a row at work says when its machine cannot be reached" {
+    let s = rs_with("${rs_row("t", ",\"status\":\"running\"")},${rs_row("still", ",\"status\":\"completed\"")}")?
+    let _ = s.connect_event("conn-up", "", "")
+    let _ = s.connect_event("conn-lost", "", "")
+    s.rows_learn()
+    assert s.threads[s.thread_at("t")].stance() is .Reconnecting
+    assert s.threads[s.thread_at("still")].stance() is .Ready
+    let _ = s.connect_event("conn-net", "", "off")
+    s.rows_learn()
+    assert s.threads[s.thread_at("t")].stance() is .Offline
+}

@@ -1,5 +1,6 @@
 // The sidebar's search box: its keys, its focus, the pause after typing, and what was searched for before. What happens is decided in src/seek_side.blood.
 import { extra } from './main.js'
+import './faces.js'
 const app = window.hemo, PAST = 't3code:thread-search-history:v1', box = () => document.querySelector('[data-input=search]'), soon = {}
 extra['seek-soon'] = v => { const [w, ms] = v.split(' '); clearTimeout(soon[w]); soon[w] = setTimeout(() => app.event('menus-seek-ask', w), +ms) }
 extra['seek-lock'] = v => { const [w, ms] = v.split(' '); setTimeout(() => app.event('menus-seek-lock', w), +ms) }
@@ -22,3 +23,37 @@ document.addEventListener('focusout', e => { if (e.target !== box() && !e.target
 document.addEventListener('pointerdown', e => { if (e.target.closest?.('[data-seek],[data-seek-keep]')) e.preventDefault() })
 document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-seek],[data-seek-keep]')) e.preventDefault() })
 document.addEventListener('mousemove', e => { const n = e.target.closest?.('[data-seek]'); if (n && n.getAttribute('aria-selected') !== 'true') app.event('menus-seek-over', n.dataset.seek) })
+// The list starts at its top when other projects or machines are shown.
+extra['side-top'] = () => { const v = document.querySelector('ul[data-r=list]')?.closest('[data-slot=scroll-area-viewport]'); if (v) v.scrollTop = 0 }
+// The settings of a project in the filter: a right click on it, or the menu key.
+const scoped = e => e.target.closest?.('[data-act=menus-scope][data-id]')
+document.addEventListener('contextmenu', e => { const r = scoped(e); if (!r || ['+', '*'].includes(r.dataset.id)) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-settings', r.dataset.id) }, true)
+document.addEventListener('keydown', e => { if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && e.target.dataset?.input === 'menus-find' && document.querySelector('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-settings') } }, true)
+// A list of projects or branches that scrolls keeps room for its bar and fades at the ends that are cut.
+const FADE = ['[--virtualized-scroll-fade-mask:linear-gradient(to_bottom,transparent,black_var(--fade-size))]', '[--virtualized-scroll-fade-mask:linear-gradient(to_bottom,black_calc(100%-var(--fade-size)),transparent)]', '[--virtualized-scroll-fade-mask:linear-gradient(to_bottom,transparent,black_var(--fade-size),black_calc(100%-var(--fade-size)),transparent)]']
+const LISTS = '[data-r=layer] [data-slot=combobox-list] > .overscroll-y-contain', faded = v => {
+  const up = v.scrollTop > 0, down = v.scrollHeight - v.clientHeight - v.scrollTop > 1, cut = v.scrollHeight > v.clientHeight, on = (e, c, y) => { if (e && e.classList.contains(c) !== y) e.classList.toggle(c, y) }, in_ = v.firstElementChild
+  on(v, 'scrollbar-gutter-stable', cut); on(v, 'virtualized-scroll-fade', up || down); on(v, '[--fade-size:1.5rem]', up || down); FADE.forEach((c, i) => on(v, c, i === (up && down ? 2 : up ? 0 : down ? 1 : -1)))
+  on(in_, 'ps-1', cut); on(in_, 'pe-0', cut); on(in_, 'px-1', !cut)
+}
+new MutationObserver(all => { if (all.some(m => m.target.closest?.('[data-r=layer]'))) document.querySelectorAll(LISTS).forEach(faded) }).observe(document.getElementById('root'), { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
+document.addEventListener('scroll', e => { if (e.target.matches?.(LISTS)) faded(e.target) }, true)
+document.addEventListener('click', e => { const b = e.target.closest?.('[data-act=new][aria-label="New thread"]'); if (b) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-new', e.shiftKey ? 'here' : '') } }, true)
+// The filter closed with a key gives the focus back to its button.
+document.addEventListener('keydown', e => { if (!['Escape', 'Enter'].includes(e.key) || e.target.dataset?.input !== 'menus-find' || !document.querySelector('[data-r=layer] [data-act=menus-scope]')) return; setTimeout(() => { if (!document.querySelector('[data-r=layer]')?.firstElementChild) document.querySelector('[data-act=menu-scope]')?.focus() }, 30) }, true)
+// A right click beside the title above a conversation opens the title's menu at the pointer.
+document.addEventListener('contextmenu', e => { if (e.defaultPrevented || !e.target.closest?.('[data-r=crumb]') || e.target.matches('input')) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-title-at') })
+// A double click on a row or on the open thread's title renames it.
+document.addEventListener('dblclick', e => {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+  const title = e.target.closest?.('[data-act=menu-title]'), row = e.target.closest?.('[data-slot=sidebar] [data-act=open][data-id]')
+  if (title ? e.target.closest('[data-thread-title-chevron]') : !row || (e.target.closest('button,a,input') ?? row) !== row) return
+  e.preventDefault(); app.event('menus-rename', title ? '' : row.dataset.id)
+})
+document.addEventListener('keydown', e => { if (e.key !== 'F2' || !e.target.matches?.('[data-slot=sidebar] [data-act=open][data-id]')) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', e.target.dataset.id) }, true)
+// The row of the thread that was opened comes into view, unless the pointer is on it.
+extra['side-reveal'] = id => requestAnimationFrame(() => { const r = document.querySelector(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(id)}"]`); if (r?.getClientRects().length && !r.matches(':hover')) (r.closest('li') ?? r).scrollIntoView({ block: 'nearest' }) })
+// The list's ends fade as soon as it is longer than its place, not only once it moves.
+const sized = new ResizeObserver(all => { for (const e of all) e.target.closest('[data-slot=scroll-area-viewport]')?.dispatchEvent(new Event('scroll', { bubbles: false })) })
+const size = () => { const v = document.querySelector('ul[data-r=list]')?.closest('[data-slot=scroll-area-viewport]'); if (!v) return false; for (const e of [v, v.querySelector('ul[data-r=list]')]) sized.observe(e); return true }
+if (!size()) { const o = new MutationObserver(() => size() && o.disconnect()); o.observe(document.getElementById('root'), { childList: true, subtree: true }) }

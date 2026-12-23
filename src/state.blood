@@ -3,8 +3,27 @@ namespace hemo
 
 
 /// `host` is the machine a project or a thread is on, empty for the one in use.
-/// `raw` is the project as its server wrote it; `pic` the address of the picture its files hold.
-pub struct Project { id: str, title: str, root: str, icon: Icon, pinned: bool, host: str, raw: str, pic: str }
+/// `raw` is the project as its server wrote it. `key` to `top` say which repository it is, `face` and `lent` are its picture: its own file, or what another checkout of it shows.
+@derive(Default)
+pub struct Project { id: str, title: str, root: str, icon: Icon, pinned: bool, host: str, raw: str, archived: bool, custom: bool, key: str, tag: str, name: str, top: str, made: i64, touched: i64, favicon: str, face: str, lent: Icon }
+
+/// Which repository a project is, when the server has found that out.
+pub fn Project.learn(mut p: Project, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(r) = c.opt_field("repositoryIdentity")? else { return }
+    if !(r.kind()? is .Object) { return }
+    p.key = r.str_or("canonicalKey", "")?
+    p.tag = r.str_or("displayName", "")?
+    p.name = r.str_or("name", "")?
+    p.top = r.str_or("rootPath", "")?
+    if r.opt_field("origin")? is .Some(o) { if o.kind()? is .Object { let key = o.str_or("canonicalKey", "")?; if !key.is_empty() { p.tag = o.str_or("displayName", key)?; p.key = key } } }
+}
+
+/// What a newer record of the same folder does not say about its repository stays.
+pub fn Project.keep(mut p: Project, old: Project) {
+    if p.root != old.root { return }
+    if p.key.is_empty() { p.key = old.key.clone(); p.tag = old.tag.clone(); p.name = old.name.clone(); p.top = old.top.clone() }
+    if p.favicon == old.favicon { p.face = old.face.clone(); p.lent = old.lent.clone() }
+}
 
 @derive(Default)
 pub struct Icon { kind: str, name: str, color: str }
@@ -24,9 +43,9 @@ pub struct Thread {
     /// When this reader last opened it, what they typed to find it, and the last message a person wrote in it.
     looked: i64, picks: Vec<SeekPick>, wrote: i64
     /// A new title is being written, and it never settles by itself.
-    titling: bool, stays: bool
+    titling: bool, stays: bool, retitled: str
     /// Work that goes on after its turn, and its goal, as the server wrote them; empty when there is none.
-    word: Word, maker: str, host: str, pending: str, goal: str, woe: Woe, guests: i64
+    word: Word, maker: str, host: str, pending: str, goal: str, woe: Woe, guests: i64, facts: Facts
 }
 
 /// One row of a conversation. `drawn` bytes of `text` are settled on the page.
@@ -56,7 +75,9 @@ priv fn read_icon(c: std.json.Cursor) -> Icon fails { std.json.Bad } {
 
 pub fn read_project(c: std.json.Cursor) -> Project fails { std.json.Bad } {
     let icon: Icon = if c.opt_field("projectIcon")? is .Some(i) { read_icon(i)? } else { Icon.none() }
-    Project { id: c.str_or("id", "")?, title: c.str_or("title", "")?, root: c.str_or("workspaceRoot", "")?, icon, pinned: c.opt_field("pinnedAt")? is .Some(_), host: "", raw: std.text.from_utf8_lossy(c.raw()?), pic: "" }
+    let p = Project { id: c.str_or("id", "")?, title: c.str_or("title", "")?, root: c.str_or("workspaceRoot", "")?, icon, pinned: !c.str_or("pinnedAt", "")?.is_empty(), host: "", raw: std.text.from_utf8_lossy(c.raw()?), archived: !c.str_or("archivedAt", "")?.is_empty(), custom: c.bool_or("hasCustomTitle", false)?, key: "", tag: "", name: "", top: "", made: iso_ms(c.str_or("createdAt", "")?), touched: iso_ms(c.str_or("updatedAt", "")?), favicon: c.str_or("faviconPath", "")?, face: "", lent: Icon.none() }
+    p.learn(c)?
+    p
 }
 
 priv fn read_picks(o: std.json.Cursor) -> Vec<SeekPick> fails { std.json.Bad } {
@@ -70,6 +91,7 @@ pub fn Thread.read(mut t: Thread, c: std.json.Cursor) fails { std.json.Bad } {
     text(c, "projectId", mut t.project)?
     t.word.read(c)?
     t.woe.read(c)?
+    t.facts.read(c)?
     text(c, "title", mut t.title)?
     text(c, "creationSource", mut t.maker)?
     text(c, "providerInstanceId", mut t.agent)?
@@ -108,6 +130,7 @@ pub fn Thread.read(mut t: Thread, c: std.json.Cursor) fails { std.json.Bad } {
         t.selection = std.text.from_utf8_lossy(m.raw()?)
     }
     if c.get_field("titleRegeneration")? is .Some(v) { t.titling = !(v.kind()? is .Null) }
+    if c.opt_field("lastTitleRegeneration")? is .Some(v) { if v.kind()? is .Object { t.retitled = "${v.str_or("requestId", "")?}\t${v.str_or("status", "")?}\t${v.str_or("message", "")?}" } }
     if c.get_field("autoSettleDisabledAt")? is .Some(v) { t.stays = !(v.kind()? is .Null) }
     when(c, "latestUserAuthoredMessageAt", mut t.wrote)?
     if t.wrote == 0 && c.get_field("latestUserAuthoredMessageAt")? is .Some(_) { t.wrote = -1 }
@@ -149,7 +172,7 @@ pub fn Thread.holds(t: Thread) -> bool { !t.pending.is_empty() && (t.pending.con
 
 pub fn Thread.mood(t: Thread) -> Mood {
     if t.request == "user_input" || (t.request.is_empty() && t.pending.contains("\"needsUserAction\":true")) { return .Question }
-    if !t.request.is_empty() { return .Approval }
+    if !t.request.is_empty() && t.request != "auth_refresh" { return .Approval }
     if t.status == "running" { return if t.waits { .Waiting } else { .Working } }
     if t.status == "waiting" { return .Working }
     if t.status == "preparing" || t.status == "starting" || t.status == "queued" { return .Connecting }
@@ -166,9 +189,9 @@ pub fn Thread.mood(t: Thread) -> Mood {
 pub enum Shelf { Pinned, Active, Snoozed, Settled, Hidden }
 
 pub fn Thread.shelf(t: Thread, now: i64) -> Shelf {
-    if t.archived || t.relation == "subagent" || t.relation == "side" { return .Hidden }
-    if t.snoozed_until > now && !(t.mood() is .Approval) { return .Snoozed }
-    if t.settled && t.guests == 0 { return .Settled }
+    if t.archived || t.relation == "subagent" || t.relation == "side" || t.facts.gone { return .Hidden }
+    if t.sleeps(now) { return .Snoozed }
+    if t.settled { return .Settled }
     if t.pinned { .Pinned } else { .Active }
 }
 

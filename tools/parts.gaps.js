@@ -23,7 +23,7 @@ export const parts = [
   { name: 'gaps_key', from: pal, find: (d) => row('Go to file')(d).lastElementChild.firstElementChild, holes: [['self', 'html', 'key']] },
   { name: 'gaps_foot', from: pal, find: one('[data-slot=command-footer] [data-slot=kbd-group]', 1), holes: [['kbd', 'text', 'key'], ['span', 'text', 'what']] },
   { name: 'gaps_foot_move', from: pal, find: one('[data-slot=command-footer] [data-slot=kbd-group]') },
-  { name: 'gaps_pin', from: 'gaps-newin.html', find: (d) => row('lighthouse')(d).querySelector('.group\\/pin'), set: [['button', 'data-act', 'menus-pal-pin']], holes: [['self', 'class+:opacity-0 pointer-coarse:opacity-100|', 'shown'], ['button', 'attr:data-id', 'id'], ['button', 'attr:aria-label', 'label'], ['button', 'html', 'icon']] },
+  { name: 'gaps_pin', from: 'gaps-newin.html', find: (d) => row('lighthouse')(d).querySelector('.group\\/pin'), set: [['button', 'data-act', 'menus-pal-pin']], holes: [['self', 'class+:opacity-0 pointer-coarse:opacity-100|', 'shown'], ['button', 'attr:data-id', 'id'], ['button', 'attr:title', 'label'], ['button', 'html', 'icon']] },
   { name: 'gaps_check', from: 'gaps-addnew.html', find: one(box + ' [data-slot=checkbox]'), drop: ['input'], holes: [['self', 'attr:aria-checked', 'on'], ['self', 'attr:data-mark', 'mark'], ['self', 'html', 'body']] },
   { name: 'gaps_new_sum', from: 'gaps-addnew.html', find: one(box + ' .p-2.pb-0'), holes: [['.truncate', 'text', 'name'], ['.text-xs', 'text', 'about']] },
   { name: 'gaps_clone_sum', from: 'gaps-addclone.html', find: one(box + ' .shrink-0.p-2.pb-0'), holes: [['span.flex', 'html', 'icon'], ['.truncate', 'text', 'name'], ['.text-xs.truncate', 'text', 'about']] },
