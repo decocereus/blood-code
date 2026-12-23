@@ -6,7 +6,6 @@ const css = new CSSStyleSheet(); document.adoptedStyleSheets.push(css); css.repl
 [data-r=graft]:has([data-graft-box]){position:static;translate:none}[data-graft-box]{z-index:140}
 body:has([data-r=notice]>*) [data-r=graft]{top:7.25rem}
 [data-graft]>i{flex:none;width:9px;height:9px;border-radius:50%;background:oklch(.64 .23 24)}[data-graft=off]>i,[data-graft=wait]>i{background:oklch(.78 .16 75)}
-[data-graft=work]>i{animation:g-beat 1s infinite}@keyframes g-beat{0%,45%,100%{scale:1;box-shadow:0 0 0 0 oklch(.64 .23 24/.5)}10%{scale:1.35}20%{scale:1}30%{scale:1.2;box-shadow:0 0 0 7px oklch(.64 .23 24/0)}}
 [data-graft-box] :is(textarea,input){display:block;width:100%;margin:8px 0;padding:8px 10px;resize:none;border-radius:8px;border:1px solid var(--input);background:var(--background);color:var(--foreground);line-height:1.45}
 [data-graft-box] :is(textarea,input,button):focus-visible{outline:2px solid var(--ring);outline-offset:0}[data-graft-box] ::placeholder{color:var(--placeholder)}
 [data-graft-box] .g-row{display:flex;align-items:center;gap:6px}[data-graft-box] .g-row>span{flex:1;min-width:0}[data-graft-box] .g-row>button:first-of-type{margin-left:auto}
@@ -15,7 +14,7 @@ body:has([data-r=notice]>*) [data-r=graft]{top:7.25rem}
 #graft-ring b{position:absolute;left:-2px;top:calc(100% + 6px);padding:2px 8px;border-radius:6px;font:600 12px/18px var(--font-sans,system-ui);white-space:nowrap;background:oklch(.5 .2 24);color:#fff}#graft-ring.up b{top:auto;bottom:calc(100% + 6px)}
 #graft-ring.live{background:none;transition:none;animation:g-live 1s 2 ease-in-out both}@keyframes g-live{0%,100%{opacity:0;scale:1.06}35%{opacity:1;scale:1}}
 html.g-picking,html.g-picking *{cursor:crosshair!important}
-@media(prefers-reduced-motion:reduce){[data-graft=work]>i{animation:none}#graft-ring{transition:none}#graft-ring.live{animation:g-calm 2s both}@keyframes g-calm{0%,80%{opacity:1}100%{opacity:0}}}`)
+@media(prefers-reduced-motion:reduce){#graft-ring{transition:none}#graft-ring.live{animation:g-calm 2s both}@keyframes g-calm{0%,80%{opacity:1}100%{opacity:0}}}`)
 
 // The smallest thing under the pointer that has a name, or else the thing itself.
 const NAMED = '[data-act],[aria-label],[data-input],button,a,input,textarea,[role=button],[data-slot]', OURS = '[data-r=graft],#graft-ring'
@@ -60,9 +59,9 @@ addEventListener('keydown', e => {
 }, true)
 
 // A build that holds a change says so in its page. T3 Code reloads by itself when served by tools/dev.mjs; everywhere else this does.
-const stamp = d => { const m = d.querySelector('meta[name=graft]'); return m ? { live: m.content, liveTitle: m.dataset.title, liveState: m.dataset.state, at: m.dataset.at } : {} }, mine = stamp(document)
+const stamp = d => { const m = d.querySelector('meta[name=graft]'); return m ? { live: m.content, at: m.dataset.at } : {} }, mine = stamp(document)
 let clock
-const watch = () => { clearInterval(clock); const k = kept(); if (!/^(work|undo|done)$/.test(k?.step)) return; const from = Date.now()
+const watch = () => { clearInterval(clock); const k = kept(); if (!/^(work|done)$/.test(k?.step)) return; const from = Date.now()
   clock = setInterval(async () => { try { const s = stamp(new DOMParser().parseFromString(await (await fetch('./index.html', { cache: 'no-store' })).text(), 'text/html')); if (Date.now() - from > 9e5) clearInterval(clock); if (s.live && s.live === kept()?.id && s.at !== mine.at) { clearInterval(clock); location.reload() } } catch { } }, 1000) }
 Object.assign(extra, {
   'graft-pick': v => { off(); if (v) { on = true; document.documentElement.classList.add('g-picking') } },
