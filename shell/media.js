@@ -1,5 +1,6 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
+import { drawing } from './draw.js'
 import { extra, hello } from './main.js'
 const app = window.hemo, find = s => document.querySelector(s), bridge = window.desktopBridge
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
@@ -86,7 +87,8 @@ document.addEventListener('auxclick', e => { if (e.button === 1 && filed(e)) e.p
 // The large preview: fits the window, grows to eight times around a point.
 const box = () => find('[data-media-zoom]')
 let zoom = 1, drag, moved = false, pressed = false
-const room = () => ({ w: innerWidth * .92 - (innerWidth >= 640 ? 96 : 0), h: Math.max(1, Math.min(innerHeight * .86, innerHeight - 160)) })
+// Under 768 px the drawing buttons stand below the picture, in two rows.
+const room = () => ({ w: innerWidth * .92 - (innerWidth >= 640 ? 96 : 0), h: Math.max(1, Math.min(innerHeight * .86, innerHeight - 160 - (drawing() && innerWidth < 768 ? 128 : 0))) })
 function fit(img) {
   const b = img.closest('[data-media-zoom]'); if (!b) return
   const w = img.naturalWidth || 1, h = img.naturalHeight || 1, r = room(), f = Math.min(b.dataset.mediaZoom === 'vector' ? Infinity : 1, r.w / w, r.h / h) * zoom
@@ -101,7 +103,7 @@ function grow(to, x, y) {
 }
 const pan = k => { const b = box(); if (!b || zoom <= 1 || (/Left|Right/.test(k) && b.scrollWidth <= b.offsetWidth)) return false; if (k === 'ArrowLeft') b.scrollLeft -= 40; else if (k === 'ArrowRight') b.scrollLeft += 40; else if (k === 'ArrowUp') b.scrollTop -= 40; else if (k === 'ArrowDown') b.scrollTop += 40; else return false; return true }
 const refit = () => { zoom = 1; const i = box()?.firstElementChild; if (i) fit(i) }
-addEventListener('resize', refit)
+addEventListener('resize', refit); extra.refit = refit
 document.addEventListener('wheel', e => { const b = e.target.closest?.('[data-media-zoom]'); if (!b || !e.ctrlKey || !e.deltaY) return; e.preventDefault(); grow(zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? b.clientHeight : 1) * .01), e.clientX, e.clientY) }, { passive: false })
 document.addEventListener('pointerdown', e => {
   pressed = e.target.matches?.('[data-media-empty]'); const b = e.target.closest?.('[data-media-zoom]'); if (!b) return; moved = false
@@ -110,12 +112,12 @@ document.addEventListener('pointerdown', e => {
 })
 document.addEventListener('pointermove', e => { if (!drag || drag.id !== e.pointerId) return; if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 4) moved = true; drag.b.scrollLeft = drag.l - e.clientX + drag.x; drag.b.scrollTop = drag.t - e.clientY + drag.y })
 for (const k of ['pointerup', 'pointercancel']) document.addEventListener(k, () => { if (drag) { drag.b.style.cursor = zoom > 1 ? 'grab' : 'zoom-in'; drag = undefined } })
-document.addEventListener('click', e => { if (e.target.closest?.('[data-media-zoom]')) { if (!moved && e.detail < 2) grow(zoom > 1 ? 1 : 2, e.clientX, e.clientY) } else if (pressed && e.target.matches?.('[data-media-empty]')) app.event('media-close') })
+document.addEventListener('click', e => { if (e.target.closest?.('[data-media-zoom]')) { if (!drawing() && !moved && e.detail < 2) grow(zoom > 1 ? 1 : 2, e.clientX, e.clientY) } else if (pressed && e.target.matches?.('[data-media-empty]')) app.event('media-close') })
 addEventListener('keydown', e => {
   const view = find('[data-media-view]'); if (!view || e.isComposing) return
   const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }, plain = !e.ctrlKey && !e.metaKey && !e.altKey
   if (e.key === 'Escape') { stop(); return app.event('layer-close') }
-  if (e.key === 'Tab') { stop(); const all = [...view.querySelectorAll('button:not(:disabled),a,[data-media-zoom]')], i = all.indexOf(document.activeElement); return all.at((i + (e.shiftKey ? i < 0 ? 0 : -1 : 1)) % all.length)?.focus() }
+  if (e.key === 'Tab') { stop(); const all = [...view.querySelectorAll('button:not(:disabled),a,input,[data-media-zoom]')], i = all.indexOf(document.activeElement); return all.at((i + (e.shiftKey ? i < 0 ? 0 : -1 : 1)) % all.length)?.focus() }
   if (!plain || e.target.localName === 'video') return
   if (pan(e.key)) return stop()
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { stop(); return app.event(e.key === 'ArrowLeft' ? 'media-before' : 'media-after') }
