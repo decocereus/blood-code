@@ -1,0 +1,228 @@
+/// A message shows in the conversation the moment it is sent, and stands there until the server's own copy takes its place. After T3 Code (MIT, T3 Tools Inc.).
+namespace hemo
+
+/// How long a message may stand here that the server took but never told of again.
+priv const SENT_MOST: i64 = 60000
+
+priv fn sent_squeezes(t: str) -> bool { let x = lower(t.trim()); x == "/compact" || x.starts_with("/compact ") || x.starts_with("/compact\n") }
+
+/// A message goes out. `rest` is what it carries beside its words, `way` how it is delivered; both are parts of the request itself.
+pub fn App.sent_out(mut s: App, id: str, text: str, rest: str, way: str) {
+    s.queue_out(id, text)
+    let at = s.talk.small.queue.out.len() - 1
+    if way.contains("queue_after_active") { return }
+    s.talk.small.queue.out[at].way = if way.contains("\"deliveryIntent\":\"steer\"") { "steer" } else { "start" }
+    s.talk.small.queue.out[at].raw = "{\"text\":${quote(text)}$rest}"
+    s.talk.small.queue.out[at].agent = s.pick_now().agent.clone()
+    s.sent_shots(at)
+}
+
+// The pictures of a message, which the reader's own copies stand in for until the server's are here
+
+priv fn App.sent_asset(s: App, id: str) -> u64 { if s.asset_for(Shot.of("t3-file:$id", "")) is .Some((key, _)) { s.media.keys.lookup(key) ?? std.u64.MAX } else { std.u64.MAX } }
+
+priv fn App.sent_shots(mut s: App, at: u64) {
+    let mine: Vec<(str, str)> = []
+    for h in s.menus.held {
+        if h.up.is_empty() || !h.url.starts_with("blob:") { continue }
+        mine.push((h.up.clone(), h.url.clone()))
+        let .Some((key, fresh)) = s.asset_for(Shot.of("t3-file:${h.up}", h.name)) else { continue }
+        let i = s.keep(key, fresh)
+        if s.media.all[i].url.is_empty() { s.media.all[i].url = h.url.clone(); s.media.all[i].asked = s.now; s.media.all[i].bad = false }
+        if s.url_of(h.up).is_empty() { s.talk.urls.insert(h.up.clone(), h.url.clone()) }
+    }
+    s.talk.small.queue.out[at].shots = move mine
+}
+
+/// Whether a file of a message on its way can be looked at already.
+pub fn App.sent_shows(s: App, file: str) -> bool { s.talk.small.queue.out.any { o => o.shots.any({ x => x.0 == file }) } }
+
+/// The server has the message: its own addresses are asked for, and take the place of these when they come.
+priv fn App.sent_handed(mut s: App, shots: Vec<(str, str)>) {
+    for (id, url) in shots {
+        let i = s.sent_asset(id)
+        if i != std.u64.MAX && s.media.all[i].url == url { s.media.all[i].asked = 0; s.media.all[i].tries = 0 }
+        if s.talk.urls.lookup(id) == .Some(url.clone()) { s.url_again(id) }
+    }
+}
+
+/// The message is gone from the page without the server's copy: nothing may go on showing what only this message had.
+priv fn App.sent_freed(mut s: App, shots: Vec<(str, str)>) {
+    for (id, url) in shots {
+        let i = s.sent_asset(id)
+        if i != std.u64.MAX && s.media.all[i].url == url { s.again(i) }
+        if s.talk.urls.lookup(id) == .Some(url.clone()) { let _ = s.talk.urls.remove(id) }
+    }
+}
+
+// What the server tells
+
+/// The server has these messages.
+priv fn App.sent_told(mut s: App, ids: Vec<str>) {
+    let shots: Vec<(str, str)> = []
+    for o in s.talk.small.queue.out { if ids.contains(o.id) { for x in o.shots { shots.push(x.clone()) } } }
+    s.talk.small.queue.out.retain { o => !ids.contains(o.id) }
+    s.sent_handed(shots)
+    // One without an answer when the connection broke needs none any more.
+    let here = [o.id.clone() for o in s.comp.out if o.cut != 0 && ids.contains(s.sent_name(o))]
+    if !here.is_empty() { s.comp.out.retain { o => !here.contains(o.id) } }
+}
+
+/// What the server calls a message. The words of a refusal become a message named after the request they refuse; another client can have
+/// refused the same one, so the words are a part of the name here.
+priv fn App.sent_name(s: App, o: Sent) -> str { if o.id.starts_with("feed-") { sent_plea(s.comp.pleas.get(o.id) ?? "", o.text) } else { o.id.clone() } }
+
+priv fn sent_plea(request: str, words: str) -> str { "approval-feedback:$request\n${words.trim()}" }
+
+priv fn sent_called(id: str, words: str) -> str { if id.starts_with("approval-feedback:") { sent_plea(id[18..id.len()], words) } else { id.clone() } }
+
+/// Keeps which request a refusal is for. This is called in the same step it went out in, when that request is still the one in front.
+priv fn App.sent_pleas(mut s: App) {
+    for k in s.comp.pleas.keys() { if !s.comp.out.any({ o => o.id == k }) { let _ = s.comp.pleas.remove(k) } }
+    for id in [o.id.clone() for o in s.comp.out if o.cut == 0 && o.thread == s.open && o.id.starts_with("feed-")] {
+        if s.comp.pleas.contains(id) { continue }
+        if s.waiting_on() is .Some(request) { s.comp.pleas.insert(id.clone(), request.clone()) }
+    }
+}
+
+/// The thread told whole. It settles what became of the messages that had no answer when the connection broke, by the name each of them went out with.
+/// What this browser kept of the thread from before says nothing about them.
+pub fn App.sent_shot(mut s: App, p: std.json.Cursor) fails { std.json.Bad } {
+    if s.talk.small.queue.out.is_empty() && s.comp.out.is_empty() { return }
+    let ids: Vec<str> = []
+    if p.opt_field("turnItems")? is .Some(all) {
+        if all.kind()? is .Array {
+            while all.next_elem()? is .Some(x) {
+                if x.str_or("type", "")? != "user_message" { continue }
+                let id = ""
+                text(x, "messageId", mut id)?
+                if !id.is_empty() { ids.push(sent_called(id, x.str_or("text", "")?)) }
+            }
+        }
+    }
+    // One that waits for its turn is no item of the thread yet.
+    if p.opt_field("messages")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { let id = x.str_or("id", "")?; if !id.is_empty() { ids.push(sent_called(id, x.str_or("text", "")?)) } } } }
+    s.sent_told(ids)
+    if s.lost || s.connect.replays { return }
+    for i in 0..s.comp.out.len() { if s.comp.out[i].cut > 0 && s.comp.out[i].thread == s.open { s.comp.out[i].cut = -1 } }
+}
+
+pub fn App.sent_heard(mut s: App, what: str, e: std.json.Cursor) fails { std.json.Bad } {
+    if (what != "turn-item.updated" && what != "message.updated") || (s.talk.small.queue.out.is_empty() && s.comp.out.is_empty()) { return }
+    let x = e.field("payload")?
+    let id = ""
+    if what == "message.updated" { id = x.str_or("id", "")? } else if x.str_or("type", "")? == "user_message" { text(x, "messageId", mut id)? }
+    if !id.is_empty() { s.sent_told([sent_called(id, x.str_or("text", "")?)]) }
+}
+
+// What stands on the page. The words of a message that may come back are kept apart from this, in `Comp.out`.
+
+/// Takes messages off the page. The pictures of one that comes back into the box are kept there, by `Held`.
+pub fn App.sent_drop(mut s: App, gone: Vec<str>) {
+    if gone.is_empty() { return }
+    let shots: Vec<(str, str)> = []
+    for o in s.talk.small.queue.out { if gone.contains(o.id) { for x in o.shots { shots.push(x.clone()) } } }
+    s.talk.small.queue.out.retain { o => !gone.contains(o.id) }
+    s.sent_freed(shots)
+    s.stale.push("queue:")
+}
+
+/// Another thread is open: what stood in the one before does not come back with it.
+pub fn App.sent_leave(mut s: App) { s.sent_drop([o.id.clone() for o in s.talk.small.queue.out if o.thread != s.open]) }
+
+/// The connection is gone: only the server can say what became of these.
+pub fn App.sent_offline(mut s: App) { s.sent_drop([o.id.clone() for o in s.talk.small.queue.out]) }
+
+/// Called before every paint. A message stands here only while its thread is open and connected, and not forever.
+pub fn App.sent_tidy(mut s: App) {
+    s.sent_pleas()
+    if s.talk.small.queue.out.is_empty() { return }
+    if s.lost { s.sent_offline(); return }
+    s.sent_leave()
+    let old: Vec<str> = []
+    for o in s.talk.small.queue.out { if s.now - o.born >= (if o.way == "queue" { QUEUE_MOST } else { SENT_MOST }) && !s.comp.out.any({ c => c.id == o.id }) { old.push(o.id.clone()) } }
+    s.sent_drop(old)
+}
+
+/// The messages of the open thread that go `way` and that the server has not told of, as places in the list.
+priv fn App.sent_new(s: App, way: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.talk.small.queue.out.len() {
+        let o: view QOut = s.talk.small.queue.out[i]
+        if o.thread != s.open || o.way != way || sent_squeezes(o.text) { continue }
+        if s.now - o.born < SENT_MOST || s.comp.out.any({ c => c.id == o.id }) { out.push(i) }
+    }
+    out
+}
+
+/// Whether the page has a message to show although the thread is still empty.
+pub fn App.sent_any(s: App) -> bool { !s.sent_new("start").is_empty() || !s.sent_new("steer").is_empty() }
+
+/// A message that starts a turn stands over the line that says the turn works.
+pub fn App.sent_starts(s: App, mut out: Vec<Row>) {
+    let new = s.sent_new("start")
+    if new.is_empty() { return }
+    for i in new { out.push(Row { id: "sent:${s.talk.small.queue.out[i].id}", kind: .Tool, at: i }) }
+    out.push(Row { id: "sent-work:", kind: .Tool, at: new[0] })
+    // Once the run is here it has a line of its own.
+    let at = s.run_at(s.last_run())
+    if at == std.u64.MAX || s.runs[at].finished > 0 { out.push(Row { id: "sent-think:", kind: .Tool, at: new[new.len() - 1] }) }
+}
+
+/// A steer has no answer yet: what the agent does now stays together over it.
+pub fn App.sent_steers(s: App, mut out: Vec<Row>) { for i in s.sent_new("steer") { out.push(Row { id: "sent:${s.talk.small.queue.out[i].id}", kind: .Tool, at: i }) } }
+
+/// The rows that change by themselves.
+pub fn App.sent_paint(mut s: App) { if !s.talk.small.queue.out.is_empty() { s.stale.push("sent-work:"); s.stale.push("sent-think:") } }
+
+pub fn App.v_sent_row(s: App, r: Row) -> str {
+    if r.at >= s.talk.small.queue.out.len() { return "" }
+    let o: view QOut = s.talk.small.queue.out[r.at]
+    match r.id {
+        "sent-work:" => p_working(r.id, if s.now - o.born < 1000 { "0s" } else { span(s.now - o.born) }),
+        "sent-think:" => s.v_thinking(s.starting_next(o.agent), 0),
+        _ => s.v_sending(o),
+    }
+}
+
+/// The card of a file that is on its way: nothing to open and nothing to save yet.
+priv fn sent_card(corner: str, a: str) -> str {
+    let name = field(a, "name")
+    let save = v_button("ghost-muted:icon-xs", "", "", "disabled=\"\" aria-label=\"Sending attachment\"", icon("download", "")).replace(" data-act=\"\" data-id=\"\"", "")
+    "<div class=\"flex w-64 max-w-full items-center gap-1 rounded-2xl bg-message py-2 ps-2 pe-1 text-message-foreground $corner\"><div class=\"flex min-w-0 flex-1 items-center gap-3\"><span class=\"flex size-9 shrink-0 items-center justify-center rounded-lg bg-background/60\">${file_icon(name, "size-4")}</span><span class=\"min-w-0 flex-1\"><span class=\"block truncate text-sm font-medium group-hover/file:underline\" dir=\"auto\">${esc(name)}</span><span class=\"block text-xs text-muted-foreground tabular-nums\">Sending…</span></span></div>$save</div>"
+}
+
+priv fn App.v_sending(s: App, o: QOut) -> str {
+    let id = "sent:${o.id}"
+    let all = members(inner(o.raw, "attachments"))
+    let words = !o.text.trim().is_empty() && !(all.len() > 0 && !all.any { a => sent_kind(a) != "file" } && names_only(o.text))
+    let (files, more) = s.sent_files(id, all)
+    let cards = ""
+    for i in 0..files.len() { cards.push(sent_card(if words && more.is_empty() && i + 1 == files.len() { "rounded-br-md" } else { "" }, files[i])) }
+    let sounds = v_sent_sounds(all, words)
+    let lead = v_sent(all, words, false, false)
+    if !cards.is_empty() { lead.push("<div class=\"relative flex max-w-[80%] flex-col items-end gap-1\">${if lead.is_empty() { YOU } else { "" }}$cards$more</div>") }
+    let led = words && !lead.is_empty()
+    if !words && !sounds.is_empty() { lead.push("<div class=\"relative max-w-[80%]\">${if lead.is_empty() { YOU } else { "" }}$sounds</div>") }
+    let html = p_talk_user(id, if words { "" } else { "display:none" }, s.chips_in(o.text, o.raw, true), s.said_at(o.born), "${steer_mark(o.way, "", false)}$lead", "")
+    if words && !sounds.is_empty() { html = html.replace("<div dir=\"ltr\" class=\"\"><div><div>", "<div dir=\"ltr\" class=\"\">$sounds<div><div>") }
+    if lead.contains(YOU) {
+        let at = html.find("data-user-message-bubble") ?? 0
+        let to = html.find_from(YOU, at) ?? html.len()
+        if to < html.len() { html = "${html[0..to]}${html[to + YOU.len()..html.len()]}" }
+    }
+    if led { html = html.replace("text-message-foreground [&amp;_[data-slot=context-chip]]:", "text-message-foreground rounded-tr-md [&amp;_[data-slot=context-chip]]:") }
+    html = s.long_said(id, quotes_in(html))
+    if !words { return no_copy(html, id) }
+    // A link leads to a message the server has. The words can be copied already.
+    let link = html.find("aria-label=\"Copy prompt link\"") ?? return html
+    let from = html[0..link].rfind("<button") ?? return html
+    let to = html.find_from("</button>", link) ?? return html
+    "${html[0..from]}${html[to + 9..html.len()]}".replace("data-act=\"copy\" data-id=\"${esc(id)}\"", "data-act=\"talk-sent-copy\" data-id=\"${esc(o.id)}\"")
+}
+
+pub fn App.sent_copy(mut s: App, id: str) {
+    for o in s.talk.small.queue.out { if o.id == id { s.dom.tell('Y', o.text, ""); return } }
+    // The server's copy took its place in the meantime.
+    for i in s.items { if field(s.fact_raw(i.id), "messageId") == id { s.dom.tell('Y', i.text, ""); return } }
+}

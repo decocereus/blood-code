@@ -1,0 +1,104 @@
+namespace hemo
+
+priv fn led(run: str, status: str, agent: str, more: str) -> str { "{\"id\":\"$run\",\"status\":\"$status\",\"modelSelection\":{\"instanceId\":\"$agent\",\"model\":\"m1\"}$more}" }
+
+priv fn led_app() -> App fails { std.json.Bad } {
+    let s = app_thread("{\"id\":\"i\",\"runId\":\"r\",\"type\":\"command_execution\",\"ordinal\":2,\"status\":\"completed\",\"input\":\"pwd\"}")?
+    for id in ["codex", "codex2", "claudeAgent"] { s.menus.agents.push(Agent { limits: "", plan: "", id: id.clone(), driver: if id == "claudeAgent" { "claudeAgent" } else { "codex" }, name: id.clone(), enabled: true, ready: true, modes: [], cards: [], hears: [] }) }
+    s.menus.waiting.insert("t", Pick { agent: "codex", model: "gpt", ids: [], values: [] })
+    s
+}
+
+test "another agent for the next message is told before it goes" {
+    let s = led_app()?
+    assert s.hands_over() is .None
+    s.led_heard("r", led("r", "completed", "claudeAgent", ",\"startedAt\":\"2026-12-23T07:59:00.000Z\""))
+    let v = s.v_hands_over()
+    assert v.contains("Context handoff pending") && v.contains(">m1</span>") && v.contains(">gpt</span>")
+    assert [r.id.clone() for r in s.rows()].contains("handoff:")
+    // A message that waits says nothing yet about who has the conversation.
+    s.led_heard("r2", led("r2", "queued", "codex", ""))
+    assert s.hands_over() is .Some(_)
+    s.led_heard("r2", led("r2", "starting", "codex", ",\"contextHandoffId\":\"h\""))
+    assert s.hands_over() is .None
+    s.led_heard("r2", led("r2", "rolled_back", "codex", ",\"startedAt\":\"2026-12-23T07:59:30.000Z\""))
+    assert s.hands_over() is .Some(_)
+}
+
+test "nothing is handed to a fresh session, nor between accounts that share it" {
+    let s = led_app()?
+    s.led_heard("r", led("r", "completed", "claudeAgent", ",\"startedAt\":\"2026-12-23T07:59:00.000Z\""))
+    s.led_heard("r2", led("r2", "queued", "codex", ",\"freshContext\":true"))
+    assert s.hands_over() is .None
+    let two = led_app()?
+    two.led_heard("r", led("r", "completed", "codex2", ",\"startedAt\":\"2026-12-23T07:59:00.000Z\""))
+    assert two.hands_over() is .Some(_)
+    for id in ["codex", "codex2"] { let x = Stand.new(); x.more = "{\"continuation\":{\"groupKey\":\"home\"}}"; two.comp.stands.insert(id.clone(), move x) }
+    assert two.hands_over() is .None
+    two.menus.fill.fresh = true
+    assert two.hands_over() is .None
+}
+
+/// A thread with two turns: `r` in the conversation p1 and `r2` in p2, which another agent began right after it.
+priv const BACK_BOTH: str = "{\"kind\":\"snapshot\",\"projection\":{\"thread\":{\"id\":\"t\",\"activeProviderThreadId\":\"p2\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"}},\"providerSessions\":[{\"id\":\"s1\",\"capabilities\":{\"threads\":{\"canRollbackThread\":false},\"turns\":{}}},{\"id\":\"s2\",\"capabilities\":{\"threads\":{\"canRollbackThread\":true},\"turns\":{}}}],\"providerThreads\":[{\"id\":\"p1\",\"providerSessionId\":\"s1\",\"providerInstanceId\":\"claudeAgent\",\"firstRunOrdinal\":1},{\"id\":\"p2\",\"providerSessionId\":\"s2\",\"providerInstanceId\":\"codex\",\"firstRunOrdinal\":2}],\"runs\":[{\"id\":\"r\",\"ordinal\":1,\"status\":\"failed\",\"providerThreadId\":\"p1\",\"checkpointId\":null,\"activeAttemptId\":\"a1\",\"startedAt\":\"2026-12-23T07:58:00.000Z\",\"completedAt\":\"2026-12-23T07:59:00.000Z\"},{\"id\":\"r2\",\"ordinal\":2,\"status\":\"completed\",\"providerThreadId\":\"p2\",\"checkpointId\":null,\"activeAttemptId\":\"a2\",\"startedAt\":\"2026-12-23T07:59:10.000Z\",\"completedAt\":\"2026-12-23T07:59:30.000Z\"}],\"attempts\":[{\"id\":\"a1\",\"runId\":\"r\",\"providerTurnId\":\"l1\"}],\"providerTurns\":[{\"id\":\"l1\",\"runAttemptId\":\"a1\",\"ordinal\":1,\"providerThreadId\":\"p1\",\"status\":\"failed\"}],\"checkpointScopes\":[{\"id\":\"c\"}],\"checkpoints\":[{\"id\":\"k0\",\"scopeId\":\"c\",\"runId\":null,\"status\":\"ready\",\"ordinalWithinScope\":0,\"appRunOrdinal\":null},{\"id\":\"k1\",\"scopeId\":\"c\",\"runId\":null,\"status\":\"missing\",\"ordinalWithinScope\":1,\"appRunOrdinal\":null,\"conversationOnly\":true}],\"contextHandoffs\":[{\"id\":\"h\",\"targetRunId\":\"r2\",\"fromProviderThreadIds\":[\"p1\"],\"toProviderThreadId\":\"p2\",\"coveredRunOrdinals\":{\"from\":1,\"to\":1},\"strategy\":\"full_thread_summary\",\"status\":\"ready\",\"delivery\":{\"status\":\"inline\"}}],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"status\":\"completed\",\"text\":\"Hi\"},{\"id\":\"u2\",\"runId\":\"r2\",\"type\":\"user_message\",\"ordinal\":2,\"status\":\"completed\",\"text\":\"Again\"}]}}"
+
+/// Which of the two messages can be edited from.
+priv fn back_which(s: App) -> str {
+    let out = ""
+    for i in 0..s.items.len() { if s.items[i].kind == "user_message" && s.v_user(i).contains("Edit from here") { out.push("${s.items[i].id} ") } }
+    out
+}
+
+priv fn back_told(told: str) -> str fails { std.json.Bad } { let s = led_app()?; app_frame(mut s, told)?; back_which(s) }
+
+test "a handed over conversation can be edited from where the other agent failed" {
+    assert back_told(BACK_BOTH)? == "u u2 "
+    // Each of these alone takes the second away: the handover is not to this conversation, not from that one, not up to that turn, not whole,
+    // not ready or not read yet; the turn did not fail, was kept, or was in this very conversation; or the state is of a repository, stale, or not of the chat alone.
+    for (from, to) in [
+        ("\"toProviderThreadId\":\"p2\"", "\"toProviderThreadId\":\"p3\""), ("\"fromProviderThreadIds\":[\"p1\"]", "\"fromProviderThreadIds\":[\"p0\"]"), ("\"from\":1,\"to\":1", "\"from\":1,\"to\":3")
+        ("full_thread_summary", "delta"), ("\"status\":\"ready\",\"delivery\"", "\"status\":\"pending\",\"delivery\""), ("\"status\":\"inline\"", "\"status\":\"pending\"")
+        ("\"ordinal\":1,\"status\":\"failed\"", "\"ordinal\":1,\"status\":\"completed\""), ("\"providerThreadId\":\"p1\",\"checkpointId\":null", "\"providerThreadId\":\"p1\",\"checkpointId\":\"k1\""), ("\"providerThreadId\":\"p1\",\"checkpointId\":null", "\"providerThreadId\":\"p2\",\"checkpointId\":null")
+        ("\"firstRunOrdinal\":2", "\"firstRunOrdinal\":3"), ("\"status\":\"missing\"", "\"status\":\"stale\""), (",\"conversationOnly\":true", ""), ("\"id\":\"k1\",\"scopeId\":\"c\"", "\"id\":\"k1\",\"scopeId\":\"repo\"")
+    ] {
+        let told = BACK_BOTH.replace(from, to).replace("[{\"id\":\"c\"}]", "[{\"id\":\"c\"},{\"id\":\"repo\",\"repositoryPath\":\"/w/mole\"}]")
+        assert told != BACK_BOTH && back_told(told)? == "u "
+    }
+}
+
+test "nothing can be edited from without the agent's own open conversation" {
+    for (from, to) in [
+        ("\"activeProviderThreadId\":\"p2\"", "\"activeProviderThreadId\":null"), ("\"activeProviderThreadId\":\"p2\"", "\"activeProviderThreadId\":\"p9\""), ("\"providerSessionId\":\"s2\"", "\"providerSessionId\":null")
+        ("\"modelSelection\":{\"instanceId\":\"codex\"", "\"modelSelection\":{\"instanceId\":\"claudeAgent\""), ("\"canRollbackThread\":true", "\"canRollbackThread\":false")
+    ] { assert back_told(BACK_BOTH.replace(from, to))? == "" }
+}
+
+test "a turn can be gone back to when the conversation in use had it" {
+    // One conversation, and a state kept for its first turn.
+    let one = BACK_BOTH.replace("\"status\":\"failed\",\"providerThreadId\":\"p1\"", "\"status\":\"completed\",\"providerThreadId\":\"p2\"").replace("\"ordinal\":1,\"providerThreadId\":\"p1\"", "\"ordinal\":1,\"providerThreadId\":\"p2\"").replace("\"firstRunOrdinal\":2", "\"firstRunOrdinal\":1").replace("{\"id\":\"k1\",\"scopeId\":\"c\",\"runId\":null,\"status\":\"missing\",\"ordinalWithinScope\":1,\"appRunOrdinal\":null,\"conversationOnly\":true}", "{\"id\":\"k1\",\"scopeId\":\"c\",\"runId\":\"r\",\"status\":\"ready\",\"ordinalWithinScope\":1,\"appRunOrdinal\":1}")
+    assert back_told(one)? == "u u2 "
+    // Kept files alone are not enough: the turn was in another conversation, or nobody knows in which.
+    assert back_told(one.replace("\"ordinal\":1,\"providerThreadId\":\"p2\"", "\"ordinal\":1,\"providerThreadId\":\"p1\""))? == "u "
+    assert back_told(one.replace("\"activeAttemptId\":\"a1\"", "\"activeAttemptId\":null"))? == "u "
+    assert back_told(one.replace("\"runId\":\"r\",\"status\":\"ready\"", "\"runId\":\"r\",\"status\":\"stale\""))? == "u "
+    // The try names its turn when no turn names the try.
+    assert back_told(one.replace("\"runAttemptId\":\"a1\"", "\"runAttemptId\":null"))? == "u u2 "
+    // The newest state of the turn counts, but not one of a repository beside it.
+    let s = led_app()?
+    app_frame(mut s, one)?
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"checkpoint-scope.created\",\"payload\":{\"id\":\"repo\",\"repositoryPath\":\"/w/mole\"}}}")?
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"checkpoint.captured\",\"payload\":{\"id\":\"k2\",\"scopeId\":\"repo\",\"runId\":\"r\",\"status\":\"ready\",\"ordinalWithinScope\":1,\"appRunOrdinal\":1}}}")?
+    let _ = sent_drain(mut s)
+    s.event("talk-back-chat", "u2", "")
+    assert sent_drain(mut s).contains("\"checkpointId\":\"k1\"")
+    // The thread goes on in another conversation, then with another agent.
+    let next = "{\"kind\":\"event\",\"event\":{\"type\":\"provider-thread.updated\",\"payload\":{\"id\":\"p5\",\"appThreadId\":\"t\",\"status\":\"not_loaded\",\"providerInstanceId\":\"codex\",\"providerSessionId\":null,\"nativeThreadRef\":null,\"firstRunOrdinal\":null}}}"
+    app_frame(mut s, next)?
+    assert back_which(s) == "u u2 "
+    app_frame(mut s, next.replace("not_loaded", "active").replace("\"providerSessionId\":null", "\"providerSessionId\":\"s2\""))?
+    assert back_which(s) == "u "
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"thread.metadata-updated\",\"payload\":{\"id\":\"t\",\"activeProviderThreadId\":\"p2\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"}}}}")?
+    assert back_which(s) == "u u2 "
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"thread.metadata-updated\",\"payload\":{\"id\":\"t\",\"activeProviderThreadId\":\"p2\",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"m\"}}}}")?
+    assert back_which(s) == ""
+}

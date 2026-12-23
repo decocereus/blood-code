@@ -1,0 +1,125 @@
+/// The last line of a thread whose next message goes to another agent: the conversation so far is handed over with it.
+namespace hemo
+
+/// What a run was started with. `place` is its number in the thread, `kept` the state its end was kept as, `held` the provider's conversation it is in. `home` is the agent that has it now, `turn` the try it is at. `began`: its agent has it, or is starting on it with the conversation handed over.
+pub struct RunLed { run: str, agent: str, model: str, home: str, turn: str, began: bool, fresh: bool, back: bool, place: i64, kept: str, held: str }
+
+/// A run as the server tells it.
+pub fn App.led_heard(mut s: App, run: str, raw: str) {
+    if run.is_empty() { return }
+    let (status, picked) = (json_text(raw, "status"), json_at(raw, "modelSelection"))
+    let started = !json_text(raw, "startedAt").is_empty()
+    let handed = json_text(raw, "contextHandoffId")
+    let one = RunLed {
+        run: run.clone(), agent: json_text(picked, "instanceId"), model: json_text(picked, "model"), home: json_text(raw, "providerInstanceId"), turn: json_text(raw, "activeAttemptId")
+        began: started || (status == "starting" && !handed.is_empty() && handed != "null")
+        fresh: json_at(raw, "freshContext") == "true" && !started && one_of("preparing queued starting", status), back: status == "rolled_back"
+        place: json_i64(raw, "ordinal"), kept: json_text(raw, "checkpointId"), held: json_text(raw, "providerThreadId")
+    }
+    for i in 0..s.talk.small.led.len() { if s.talk.small.led[i].run == run { s.talk.small.led[i] = move one; return } }
+    s.talk.small.led.push(move one)
+}
+
+/// Whether two agents go on with the same conversation, as two accounts of one provider can.
+priv fn App.led_same(s: App, a: str, b: str) -> bool {
+    if a == b { return true }
+    let (i, j) = (s.agent_at(a), s.agent_at(b))
+    if i == std.u64.MAX || j == std.u64.MAX || s.menus.agents[i].driver != s.menus.agents[j].driver { return false }
+    let one = if s.comp.stands.get_view(a) is .Some(x) { json_text(json_at(x.more, "continuation"), "groupKey") } else { "" }
+    let two = if s.comp.stands.get_view(b) is .Some(x) { json_text(json_at(x.more, "continuation"), "groupKey") } else { "" }
+    !one.is_empty() && one == two
+}
+
+/// From which agent and model to which the next message takes the conversation, or nothing.
+pub fn App.hands_over(s: App) -> Option<(str, str, str, str)> {
+    if s.open.is_empty() || s.menus.fill.fresh || s.items.is_empty() { return .None }
+    let pick = s.pick_now()
+    let at = s.agent_at(pick.agent)
+    if at == std.u64.MAX || !s.menus.agents[at].enabled { return .None }
+    if s.comp.stands.get_view(pick.agent) is .Some(x) { if json_text(x.more, "availability") == "unavailable" { return .None } }
+    let last = true
+    let i = s.talk.small.led.len()
+    while i > 0 {
+        i -= 1
+        let r: view RunLed = s.talk.small.led[i]
+        if r.back { continue }
+        // A new session starts without what was said. An automation's own one leaves the thread's in place.
+        if last && r.fresh && !s.led_task(r.run) { return .None }
+        last = false
+        if !r.began { continue }
+        return if r.agent.is_empty() || s.led_same(r.agent, pick.agent) { .None } else { .Some((r.agent.clone(), r.model.clone(), pick.agent.clone(), pick.model.clone())) }
+    }
+    .None
+}
+
+priv fn App.led_task(s: App, run: str) -> bool { for i in s.items { if i.run == run && i.kind == "user_message" && !field(s.fact_raw(i.id), "scheduledTaskId").is_empty() { return true } }; false }
+
+pub fn App.v_hands_over(s: App) -> str {
+    let .Some((from, was, to, next)) = s.hands_over() else { return "" }
+    s.v_handed("Context handoff pending", "<span class=\"inline-flex min-w-0 items-center\">${s.maker(from, was)}</span>", s.maker(to, next), icon("arrow-right-left", "block size-4 shrink-0 stroke-2"), false)
+}
+
+// What the server tells about conversations taken along
+
+/// What was said in one thread, taken to another.
+pub struct TalkCarry { id: str, from: str, to: str, status: str }
+
+/// What one provider's conversation `to` got from others: `whole` when it was all that was said up to run number `upto`, `told` once it has it as its own words.
+pub struct Handed { id: str, to: str, from: Vec<str>, upto: i64, whole: bool, told: bool }
+
+pub fn App.carry_shot(mut s: App, p: std.json.Cursor) fails { std.json.Bad } {
+    s.talk.small.carries = []
+    s.talk.small.handed = []
+    if p.opt_field("contextTransfers")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.carry_put(x)? } } }
+    if p.opt_field("contextHandoffs")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.handed_put(x)? } } }
+}
+
+pub fn App.carry_heard(mut s: App, what: str, e: std.json.Cursor) fails { std.json.Bad } {
+    match what {
+        "context-transfer.created" | "context-transfer.updated" => { s.carry_put(e.field("payload")?)?; s.talk.kin.dirty = true },
+        "context-handoff.updated" => { s.handed_put(e.field("payload")?)?; s.back_stale() },
+        _ => {},
+    }
+}
+
+priv fn App.carry_put(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let status = x.str_or("status", "")?
+    // A fork takes the conversation along with its first turn; until then it is idle and does not wait.
+    if status == "pending" && x.str_or("type", "")? == "fork" { status = "idle" }
+    let one = TalkCarry { id: x.str_or("id", "")?, from: x.str_or("sourceThreadId", "")?, to: x.str_or("targetThreadId", "")?, status }
+    for i in 0..s.talk.small.carries.len() { if s.talk.small.carries[i].id == one.id { s.talk.small.carries[i] = move one; return } }
+    s.talk.small.carries.push(move one)
+}
+
+priv fn App.handed_put(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let whole = x.str_or("status", "")? == "ready" && x.str_or("strategy", "")? == "full_thread_summary"
+    let told = false
+    if x.opt_field("delivery")? is .Some(d) { if d.kind()? is .Object { told = d.str_or("status", "")? == "inline" } }
+    let from: Vec<str> = []
+    if x.opt_field("fromProviderThreadIds")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(f) { if f.kind()? is .Str { from.push(f.as_str()?) } } } }
+    let upto: i64 = -1
+    if x.opt_field("coveredRunOrdinals")? is .Some(c) { if c.kind()? is .Object { upto = c.i64_or("to", -1)? } }
+    let one = Handed { id: x.str_or("id", "")?, to: x.str_or("toProviderThreadId", "")?, from, upto, whole, told }
+    for i in 0..s.talk.small.handed.len() { if s.talk.small.handed[i].id == one.id { s.talk.small.handed[i] = move one; return } }
+    s.talk.small.handed.push(move one)
+}
+
+/// How far a conversation taken from or to `thread` is, "" when there is none. The last one said counts.
+pub fn App.taken_far(s: App, thread: str) -> str {
+    let i = s.talk.small.carries.len()
+    while i > 0 {
+        i -= 1
+        let c: view TalkCarry = s.talk.small.carries[i]
+        if (c.from == s.open && c.to == thread) || (c.from == thread && c.to == s.open) { return c.status.clone() }
+    }
+    ""
+}
+
+/// Whether the conversation `seat`, which began right after the failed run `r`, got everything up to that run from the one the run was in.
+/// The first handover that fits is the one that counts.
+pub fn App.handed_whole(s: App, seat: BackSeat, r: RunLed) -> bool {
+    let at = s.run_at(r.run)
+    if at == std.u64.MAX || s.runs[at].status != "failed" || !r.kept.is_empty() || r.held.is_empty() || r.held == seat.id || seat.first != r.place + 1 { return false }
+    for h in s.talk.small.handed { if h.whole && h.to == seat.id && h.upto == r.place && h.from.contains(r.held) { return h.told } }
+    false
+}

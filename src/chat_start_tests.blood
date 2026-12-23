@@ -1,0 +1,85 @@
+namespace hemo
+
+/// A client on a thread whose run `r` of agent `claudeAgent` has this status, with these sessions, turns and further items.
+priv fn start_app(status: str, seats: str, laps: str, items: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"One\"}]}}]}"))?
+    s.menus.agents.push(Agent { limits: "", plan: "", id: "claudeAgent", driver: "claudeAgent", name: "Claude", enabled: true, ready: true, modes: [], cards: [], hears: [] })
+    s.event("open", "t", "")
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"providerSessions\":[$seats],\"providerTurns\":[$laps],\"runs\":[{\"id\":\"r\",\"status\":\"$status\",\"startedAt\":\"2026-12-23T07:59:00.000Z\",\"providerInstanceId\":\"claudeAgent\",\"activeAttemptId\":\"r-1\"}],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\",\"providerTurnId\":null}$items]}}")?
+    s
+}
+
+priv fn start_seat_of(status: str, more: str) -> str { "{\"id\":\"s\",\"driver\":\"claudeAgent\",\"providerInstanceId\":\"claudeAgent\",\"status\":\"$status\"$more}" }
+
+priv fn start_lap_at(n: i64, status: str) -> str { "{\"id\":\"l$n\",\"runAttemptId\":\"r-1\",\"ordinal\":$n,\"status\":\"$status\"}" }
+
+/// The last line of the turn as the page has it, empty when there is none.
+priv fn start_line(s: App) -> str { for r in s.rows() { if r.id == "think:r" { return s.v_row(r) } }; "" }
+
+priv fn start_event(mut s: App, what: str, payload: str) fails { std.json.Bad } { app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"$what\",\"payload\":$payload}}")? }
+
+test "an agent that starts says which step it is at, under its own mark" {
+    let s = start_app("running", "", "", "")?
+    let v = start_line(s)
+    assert v.contains(">Starting Claude</span>") && v.contains(whole_mark("claudeAgent")) && !v.contains("Thinking")
+    for (phase, words) in [("plugins", "Loading Claude plugins"), ("mcp", "Starting Claude MCP servers"), ("hooks", "Loading Claude hooks"), ("skills", "Loading Claude rules and skills"), ("resume", "Resuming Claude session"), ("connecting", "Connecting to Claude"), ("tea", "Starting Claude")] {
+        start_event(mut s, "provider-session.updated", start_seat_of("starting", ",\"startupPhase\":\"$phase\""))?
+        assert start_line(s).contains(">$words</span>")
+        assert s.stale.contains("think:r") || s.stale.is_empty()
+    }
+    // A session that is ready and reports no step goes to work at once.
+    start_event(mut s, "provider-session.updated", start_seat_of("ready", ""))?
+    assert start_line(s).contains(">Thinking</span>")
+    // It is gone again.
+    start_event(mut s, "provider-session.detached", "{\"providerSessionId\":\"s\"}")?
+    assert start_line(s).contains(">Starting Claude</span>")
+}
+
+test "a step that is still told of after the turn opened stands until the first output" {
+    let s = start_app("running", start_seat_of("running", ",\"startupPhase\":\"mcp\""), start_lap_at(1, "running"), "")?
+    assert start_line(s).contains(">Starting Claude MCP servers</span>")
+    start_event(mut s, "turn-item.updated", "{\"id\":\"c\",\"runId\":\"r\",\"type\":\"command_execution\",\"ordinal\":2,\"status\":\"declined\",\"input\":\"ls\",\"providerTurnId\":\"l1\"}")?
+    assert start_line(s).contains(">Thinking</span>")
+    let quiet = start_app("running", start_seat_of("starting", ""), start_lap_at(1, "running"), "")?
+    assert start_line(quiet).contains(">Thinking</span>")
+}
+
+test "only what the provider gave in a turn of its own is output" {
+    let seat = start_seat_of("running", ",\"startupPhase\":\"mcp\"")
+    // An item without a provider turn, of a kind nobody knows, or in another run says nothing.
+    for (item, spoke) in [("{\"id\":\"x\",\"runId\":\"r\",\"type\":\"handoff\",\"ordinal\":2,\"providerTurnId\":null}", false), ("{\"id\":\"x\",\"runId\":\"r\",\"type\":\"tea_break\",\"ordinal\":2}", false), ("{\"id\":\"x\",\"runId\":\"r0\",\"type\":\"assistant_message\",\"ordinal\":2,\"text\":\"a\",\"providerTurnId\":\"l0\"}", false), ("{\"id\":\"x\",\"runId\":\"r\",\"type\":\"tea_break\",\"ordinal\":2,\"providerTurnId\":\"l1\"}", true)] {
+        let told = start_app("running", seat, start_lap_at(1, "running"), ",$item")?
+        assert start_line(told).contains(">Starting Claude MCP servers</span>") != spoke
+        let heard = start_app("running", seat, start_lap_at(1, "running"), "")?
+        start_event(mut heard, "turn-item.updated", item)?
+        assert start_line(heard).contains(">Starting Claude MCP servers</span>") != spoke
+    }
+}
+
+test "a step of a shared session is told only in the thread it is about" {
+    let s = start_app("running", start_seat_of("ready", ",\"startupPhase\":\"resume\",\"startupPhaseThreadId\":\"other\""), "", "")?
+    assert start_line(s).contains(">Thinking</span>")
+    let mine = start_app("running", start_seat_of("ready", ",\"startupPhase\":\"resume\",\"startupPhaseThreadId\":\"t\""), "", "")?
+    assert start_line(mine).contains(">Resuming Claude session</span>")
+}
+
+test "nobody thinks once the provider's turn is over, whatever the run says" {
+    let s = start_app("running", start_seat_of("ready", ""), start_lap_at(1, "running"), "")?
+    assert !start_line(s).is_empty()
+    start_event(mut s, "provider-turn.updated", start_lap_at(1, "completed"))?
+    assert start_line(s).is_empty() && s.turn_ended("r")
+    // The newest turn of the try counts.
+    start_event(mut s, "provider-turn.updated", start_lap_at(2, "running"))?
+    assert start_line(s).contains(">Thinking</span>")
+}
+
+test "a provider nobody knows only starts" {
+    assert start_words("mcp", "") == "Starting" && start_words("", "Pi") == "Starting Pi"
+    let s = start_app("running", "{\"id\":\"s\",\"driver\":\"\",\"providerInstanceId\":\"claudeAgent\",\"status\":\"starting\"}", "", "")?
+    s.menus.agents = []
+    let v = start_line(s)
+    assert v.contains(">Starting</span>") && v.contains(icon("brain", "block size-4 shrink-0 stroke-2"))
+}

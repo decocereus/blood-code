@@ -57,3 +57,97 @@ test "the line under a conversation counts what goes on by kind" {
     assert duty_title([one("command", "npm run dev")]) == "Running · npm run dev"
     assert duty_title([one("command", "a"), one("command", "b"), one("monitor", "c")]) == "Running 2 commands and 1 monitor"
 }
+
+priv fn watch(id: str) -> Duty { let d = one("monitor", "PR"); d.id = id.clone(); d }
+
+test "several watched pull requests are one in the line" {
+    assert duty_names([watch("pull-request-watch:a/b#1"), one("command", "npm test"), watch("pull-request-watch:a/b#22"), watch("pull-request-watch:a/b#3")]) == ["Watching pull requests #1, #22 and #3", "npm test"]
+    // The same number in two repositories needs the repositories.
+    assert duty_names([watch("pull-request-watch:a/b#1"), watch("pull-request-watch:c/d#1")]) == ["Watching pull requests a/b#1 and c/d#1"]
+    assert duty_names([watch("pull-request-watch:a/b#1"), one("monitor", "logs")]) == ["PR", "logs"]
+    assert duty_names([watch("pull-request-watch:a/b#1"), watch("pull-request-watch:a/b")]) == ["PR", "PR"]
+}
+
+test "a thread the conversation was taken to stands among the relatives" {
+    let s = kin_with("")?
+    let other = kin_shell("o1", ",\"status\":\"completed\"")
+    let mine = "{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"T\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T06:00:00.000Z\"}"
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[],\"threads\":[$mine,$other]}}]}"))?
+    s.select("t")
+    assert !s.v_lineage().contains("Open context transfer in this chat")
+    let told = "{\"payload\":{\"id\":\"x\",\"type\":\"handoff\",\"sourceThreadId\":\"t\",\"targetThreadId\":\"o1\",\"status\":\"pending\"}}"
+    s.carry_heard("context-transfer.created", std.json.Cursor.new(std.bytes.of_str(told)))?
+    let v = s.v_lineage()
+    assert v.contains("Open context transfer in this chat") && v.contains(">Queued<") && v.contains("data-act=\"open\" data-id=\"o1\"")
+    s.carry_heard("context-transfer.updated", std.json.Cursor.new(std.bytes.of_str(told.replace("pending", "failed"))))?
+    assert s.v_lineage().contains(">Failed<")
+    // A fork's transfer waits for its first turn without being queued.
+    s.carry_shot(std.json.Cursor.new(std.bytes.of_str("{\"contextTransfers\":[{\"id\":\"y\",\"type\":\"fork\",\"sourceThreadId\":\"o1\",\"targetThreadId\":\"t\",\"status\":\"pending\"}]}")))?
+    assert s.v_lineage().contains(">Idle<")
+}
+
+/// What the server says a thread that is not in the list is called.
+priv fn name_told(mut s: App, id: str, value: str) fails { std.json.Bad } {
+    let ask = ""
+    for k in s.kit.asks.keys() { if (s.kit.asks.get(k) ?? "") == "$TITLE_ASK$id" { ask = k.clone() } }
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$ask\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}"))?
+}
+
+test "a thread that is not in the list stands among the relatives once it has a name" {
+    let s = kin_with("")?
+    s.select("t")
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[],\"contextTransfers\":[{\"id\":\"x\",\"type\":\"handoff\",\"sourceThreadId\":\"t\",\"targetThreadId\":\"o1\",\"status\":\"completed\"},{\"id\":\"y\",\"type\":\"handoff\",\"sourceThreadId\":\"o2\",\"targetThreadId\":\"t\",\"status\":\"completed\"}]}}")?
+    // The frame drew the page, which asks for both, once.
+    let out = sent_drain(mut s)
+    assert out.contains("orchestration.getThreadTitles") && out.contains("{\"threadIds\":[\"o1\"]}") && out.contains("{\"threadIds\":[\"o2\"]}")
+    s.kin_family()
+    assert !sent_drain(mut s).contains("getThreadTitles")
+    assert !s.v_lineage().contains("Open context transfer in this chat")
+    // The second was deleted: the server has no name for it.
+    name_told(mut s, "o1", "{\"o1\":\"Far away\"}")?
+    name_told(mut s, "o2", "{}")?
+    let v = s.v_lineage()
+    assert v.contains(">Far away<") && v.contains("Open context transfer in this chat") && v.contains("data-act=\"open\" data-id=\"o1\"") && !v.contains("data-id=\"o2\"")
+    // Whether it is on a hidden machine nobody can tell.
+    s.menus.hides = ["m"]
+    assert !s.v_lineage().contains("Far away")
+}
+
+priv fn eye_link(n: i64, more: str) -> str { "{\"host\":\"GitHub.com\",\"repository\":\"A/b\",\"number\":$n,\"url\":\"https://github.com/a/b/pull/$n\",\"source\":\"agent\",\"snapshot\":{\"state\":\"open\"}$more}" }
+
+/// A thread at work whose agent watches these pull requests.
+priv fn eye_app(links: str, runs: str, roster: str) -> App fails { std.json.Bad } {
+    let s = kin_with(",\"activeRunId\":\"r2\"")?
+    s.select("t")
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"thread\":{\"id\":\"t\",\"activeProviderThreadId\":\"p\",\"pullRequests\":[$links]},\"providerThreads\":[{\"id\":\"p\",\"pendingBackgroundTasks\":[$roster]}],\"runs\":[$runs{\"id\":\"r2\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:00.000Z\"}],\"turnItems\":[]}}")?
+    s.now_paint()
+    s
+}
+
+priv const EYE_OVER: str = "{\"id\":\"r1\",\"status\":\"completed\",\"startedAt\":\"2026-12-23T07:00:00.000Z\",\"completedAt\":\"2026-12-23T07:01:00.000Z\"},"
+
+test "a watched pull request is told of while a turn runs" {
+    let on = ",\"watch\":{\"startedAt\":\"2026-12-23T07:00:00.000Z\"}"
+    let rests = ",\"watch\":{\"checksPending\":false}"
+    let s = eye_app("${eye_link(12, on)},${eye_link(13, "")},${eye_link(14, on).replace("\"agent\"", "\"stack-dismissed\"")}", EYE_OVER, "")?
+    assert s.talk.kin.duties.len() == 1
+    let d = s.talk.kin.duties[0].clone()
+    assert d.id == "pull-request-watch:github.com/a/b#12" && d.label == "Watching pull request #12" && d.kind == "monitor" && d.awaited
+    // Every check ended: it goes on without holding the thread, unless the agent waits for the merge or it is merged.
+    assert !eye_app(eye_link(12, rests), EYE_OVER, "")?.talk.kin.duties[0].awaited
+    assert eye_app(eye_link(12, rests.replace("false", "false,\"until\":\"merged\"")), EYE_OVER, "")?.talk.kin.duties[0].awaited
+    assert eye_app(eye_link(12, rests).replace("\"open\"", "\"merged\""), EYE_OVER, "")?.talk.kin.duties[0].awaited
+    // The provider told of the same watch.
+    let both = eye_app(eye_link(12, on), EYE_OVER, "{\"taskId\":\"pull-request-watch:github.com/a/b#12\",\"kind\":\"monitor\",\"description\":\"Old\"},{\"taskId\":\"w\",\"kind\":\"command\",\"description\":\"npm run dev\"}")?
+    assert [x.label.clone() for x in both.talk.kin.duties] == ["npm run dev", "Watching pull request #12"]
+    // It is there in a thread's first turn and after going back, but not while the turn before is still open.
+    assert eye_app(eye_link(12, on), "", "")?.talk.kin.duties.len() == 1
+    assert eye_app(eye_link(12, on), EYE_OVER.replace("completed\"", "rolled_back\""), "")?.talk.kin.duties.len() == 1
+    // The watch ends, and a new list of the thread's own counts whole.
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"thread.pull-request-link-updated\",\"payload\":${eye_link(12, "")}}}")?
+    s.now_paint()
+    assert s.talk.kin.duties.is_empty()
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"thread.metadata-updated\",\"payload\":{\"id\":\"t\",\"pullRequests\":[${eye_link(15, on)}]}}}")?
+    s.now_paint()
+    assert s.talk.kin.duties.len() == 1 && s.talk.kin.duties[0].label == "Watching pull request #15"
+}

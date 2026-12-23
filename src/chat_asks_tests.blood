@@ -61,3 +61,123 @@ test "a card waits for its answer, and says why it was refused" {
     s.asks_theirs(raw)
     assert !s.asks_fill("k")
 }
+
+priv fn asks_sourced() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.open = "t"
+    s.lost = false
+    s.shell = 1
+    let raw = "{\"id\":\"q\",\"type\":\"secret_request\",\"label\":\"API_KEY\",\"reason\":\"r\",\"secretStatus\":\"pending\"}"
+    s.hear_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
+    s.put_item(read_item(std.json.Cursor.new(std.bytes.of_str(raw)))?)
+    s
+}
+
+priv fn asks_told(mut s: App, raw: str) fails { std.json.Bad } { s.card_heard(std.json.Cursor.new(std.bytes.of_str(raw)))? }
+
+priv const ASKS_FROM: str = "{\"work\":{\"kind\":\"one_password\",\"label\":\"Work vault\",\"config\":{\"account\":\"acme.1password.com\"}}}"
+
+test "a card with one value can point at a secret provider" {
+    let s = asks_sourced()?
+    // It asks for the providers only while a card waits.
+    s.card_needs()
+    assert s.talk.asks.seeks && s.talk.card.line == s.shell
+    asks_told(mut s, "{\"type\":\"snapshot\",\"config\":{\"environment\":{},\"featureFlags\":{\"secretProviders\":true},\"settings\":{\"secretProviders\":$ASKS_FROM}}}")?
+    // A server that takes no reference as an answer keeps the card as it was.
+    assert !s.v_ask_secret("q", s.fact_raw("q")).contains("API_KEY source")
+    asks_told(mut s, "{\"type\":\"snapshot\",\"config\":{\"environment\":{},\"featureFlags\":{\"secretProviders\":true},\"secretRequestReferences\":true,\"settings\":{\"secretProviders\":$ASKS_FROM}}}")?
+    let v = s.v_ask_secret("q", s.fact_raw("q"))
+    assert v.contains("aria-label=\"API_KEY source\"") && v.contains("Paste the secret") && !v.contains("op://vault")
+    assert s.asks_event("talk-ask-text:q|0", "", "s3cret")
+    assert !s.v_ask_secret("q", s.fact_raw("q")).contains("s3cret")
+    s.stale = []
+    s.set_typed("ask:q@from", "work")
+    s.card_needs()
+    assert s.stale.contains("q")
+    let w = s.v_ask_secret("q", s.fact_raw("q"))
+    // The field for a reference is another one than the field for a value, and nothing on its way into that goes on.
+    assert v.contains("<input id=\"ask-q|0\"") && v.contains("for=\"ask-q|0\"") && w.contains("<input id=\"ask-ref-q\"") && w.contains("for=\"ask-ref-q\"") && !w.contains("ask-q|0")
+    let told = sent_drain(mut s)
+    assert told.contains("ask-unput") && !told.contains("s3cret")
+    assert w.contains("placeholder=\"op://vault/item/field\"") && w.contains("Work vault") && !w.contains("Paste the secret")
+    assert w.contains("disabled=\"\">Save securely")
+    // A pasted key does not go into a card that points at a provider.
+    assert !s.asks_fill("k")
+    assert s.asks_event("talk-ask-text:q|ref", "", "vault/item")
+    assert !s.v_ask_secret("q", s.fact_raw("q")).contains("disabled=\"\">Save securely")
+    assert s.asks_event("talk-ask-save:q", "", "")
+    assert s.v_ask_secret("q", s.fact_raw("q")).contains("Use a 1Password reference like op://vault/item/field.") && !s.talk.asks.busy.contains("q")
+    assert s.asks_event("talk-ask-text:q|ref", "", " op://vault/item/field ")
+    assert !s.talk.asks.wrong.contains("q")
+    assert s.asks_event("talk-ask-save:q", "", "")
+    assert s.talk.asks.busy.contains("q")
+    s.asks_ended("q", "socket", false)
+    // Back at the typed value, what was typed goes into the field and never into the page's text. The error is gone.
+    let _ = sent_drain(mut s)
+    s.set_typed("ask:q@from", "")
+    s.card_needs()
+    assert sent_drain(mut s).contains("q|0\ns3cret")
+    let x = s.v_ask_secret("q", s.fact_raw("q"))
+    assert !x.contains("s3cret") && !x.contains(" value=") && !x.contains("Could not answer") && !x.contains("op://vault")
+    assert !x.contains("disabled=\"\">Save securely")
+    s.card_needs()
+    assert !sent_drain(mut s).contains("s3cret")
+    s.asks_ended("q", "", true)
+    assert !s.talk.asks.typed.contains("q|ref") && !s.talk.asks.typed.contains("q|0")
+}
+
+test "what is sent for a secret is the answer and nothing else" {
+    let s = asks_sourced()?
+    asks_told(mut s, "{\"type\":\"snapshot\",\"config\":{\"environment\":{},\"featureFlags\":{\"secretProviders\":true},\"secretRequestReferences\":true,\"settings\":{\"secretProviders\":$ASKS_FROM}}}")?
+    s.card_needs()
+    assert s.asks_event("talk-ask-text:q|0", "", " s3cret ")
+    let _ = sent_drain(mut s)
+    assert s.asks_event("talk-ask-save:q", "", "")
+    let out = sent_drain(mut s)
+    assert out.contains("\"tag\":\"secrets.answerRequest\"") && out.contains("\"payload\":{\"threadId\":\"t\",\"turnItemId\":\"q\",\"answer\":{\"type\":\"save\",\"secret\":\"s3cret\"}}")
+    s.asks_ended("q", "socket", false)
+    s.set_typed("ask:q@from", "work")
+    s.card_needs()
+    assert s.asks_event("talk-ask-text:q|ref", "", " op://vault/item/field ")
+    let _ = sent_drain(mut s)
+    assert s.asks_event("talk-ask-save:q", "", "")
+    let ref = sent_drain(mut s)
+    assert ref.contains("\"payload\":{\"threadId\":\"t\",\"turnItemId\":\"q\",\"answer\":{\"type\":\"reference\",\"reference\":{\"provider\":\"work\",\"reference\":\"op://vault/item/field\"}}}") && !ref.contains("s3cret")
+}
+
+test "what was typed is forgotten with the thread, and when the card was answered elsewhere" {
+    let s = asks_sourced()?
+    s.card_needs()
+    assert s.asks_event("talk-ask-text:q|0", "", "s3cret")
+    s.card_needs()
+    assert s.talk.asks.typed.contains("q|0")
+    s.set_typed("ask:q@from", "work")
+    s.open = "w"
+    // Without a connection as well.
+    s.lost = true
+    s.card_needs()
+    assert s.talk.asks.typed.is_empty() && s.typed("ask:q@from", "").is_empty()
+    let two = asks_sourced()?
+    two.card_needs()
+    assert two.asks_event("talk-ask-text:q|0", "", "s3cret")
+    two.hear_item(std.json.Cursor.new(std.bytes.of_str("{\"id\":\"q\",\"type\":\"secret_request\",\"label\":\"API_KEY\",\"reason\":\"r\",\"secretStatus\":\"saved\"}")))?
+    let _ = sent_drain(mut two)
+    two.card_needs()
+    assert two.talk.asks.typed.is_empty() && sent_drain(mut two).contains("ask-gone")
+}
+
+test "only a provider that is still set up can be chosen" {
+    let s = asks_sourced()?
+    asks_told(mut s, "{\"type\":\"snapshot\",\"config\":{\"environment\":{},\"featureFlags\":{\"secretProviders\":true},\"secretRequestReferences\":true,\"settings\":{\"secretProviders\":$ASKS_FROM}}}")?
+    s.set_typed("ask:q@from", "work")
+    assert s.v_ask_secret("q", s.fact_raw("q")).contains("op://vault")
+    asks_told(mut s, "{\"type\":\"settingsPatched\",\"payload\":{\"set\":{\"secretProviders\":{}}}}")?
+    let v = s.v_ask_secret("q", s.fact_raw("q"))
+    assert !v.contains("op://vault") && !v.contains("API_KEY source") && v.contains("Paste the secret")
+    // Another part of the settings leaves them.
+    asks_told(mut s, "{\"type\":\"settingsPatched\",\"payload\":{\"set\":{\"secretProviders\":$ASKS_FROM}}}")?
+    asks_told(mut s, "{\"type\":\"settingsPatched\",\"payload\":{\"set\":{\"enablePreviewTunnel\":true}}}")?
+    assert s.v_ask_secret("q", s.fact_raw("q")).contains("API_KEY source")
+    // Fields are always typed.
+    assert !s.v_ask_secret("q", "{\"label\":\"Login\",\"fields\":[{\"name\":\"a\",\"label\":\"A\"}]}").contains("source\"")
+}

@@ -16,6 +16,45 @@ pub fn App.hear_roster(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
     if raw.len() > 2 { s.talk.kin.rosters.insert(id, raw) } else { let _ = s.talk.kin.rosters.remove(id) }
 }
 
+/// A pull request of the open thread. `on` while an agent watches it, `holds` while the thread waits for what comes of that.
+pub struct Eye { key: str, number: i64, on: bool, holds: bool }
+
+priv fn eye_of(raw: str) -> Eye {
+    let (watch, n) = (json_at(raw, "watch"), json_i64(raw, "number"))
+    let on = watch.starts_with("{") && json_text(raw, "source") != "stack-dismissed"
+    // Once every check ended, a person moves it next, unless the agent waits for it to be merged.
+    let rests = json_at(watch, "checksPending") == "false" && json_text(watch, "until") != "merged" && json_text(raw, "snapshot.state") != "merged"
+    Eye { key: "${lower(json_text(raw, "host"))}/${lower(json_text(raw, "repository"))}#$n", number: n, on, holds: !rests }
+}
+
+/// The pull requests of the thread as the server tells the thread.
+pub fn App.eyes_shot(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    s.talk.small.eyes = []
+    s.talk.kin.dirty = true
+    if x.opt_field("pullRequests")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(l) { s.talk.small.eyes.push(eye_of(std.text.from_utf8_lossy(l.raw()?))) } } }
+}
+
+/// One of them changed. The thread's own word adds and removes them.
+pub fn App.eyes_heard(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let one = eye_of(std.text.from_utf8_lossy(x.raw()?))
+    s.talk.kin.dirty = true
+    let done = false
+    let keep: Vec<Eye> = []
+    for e in s.talk.small.eyes { if e.key != one.key { keep.push(e.clone()) } else if !done { done = true; keep.push(one.clone()) } }
+    s.talk.small.eyes = move keep
+}
+
+/// Adds the pull requests that are watched to what goes on. One the provider told of as well is one task.
+priv fn App.eyes_join(s: App, mut out: Vec<Duty>) {
+    for e in s.talk.small.eyes {
+        if !e.on { continue }
+        let d = Duty { id: "pull-request-watch:${e.key}", kind: "monitor", label: "Watching pull request #${e.number}", child: "", forced: false, awaited: e.holds, item: std.u64.MAX, said: "", mono: false, since: 0 }
+        let k: u64 = 0
+        while k < out.len() && out[k].id != d.id { k += 1 }
+        if k < out.len() { out[k] = move d } else { out.push(move d) }
+    }
+}
+
 priv fn read_duty(raw: str) -> Duty {
     let kind = field(raw, "kind")
     let said = field(raw, "description").trim()
@@ -68,6 +107,8 @@ priv fn App.duties_now(s: App) -> Vec<Duty> {
             if r.status == "queued" || r.status == "preparing" || r.status == "starting" || r.status == "running" { live.push(r.id.clone()) }
             else { last = r.status.clone(); if r.status == "rolled_back" { undone.push(r.id.clone()) } }
         }
+        // Going back in the chat leaves what is watched.
+        if last.is_empty() || last == "rolled_back" { s.eyes_join(mut out); return out }
         if !(last == "cancelled" || last == "completed" || last == "failed" || last == "interrupted" || last == "waiting") { return out }
         let mine: Vec<str> = []
         for k in s.talk.kin.rosters.keys() { if s.talk.kin.provider.is_empty() || k == s.talk.kin.provider { for raw in members(s.talk.kin.rosters.get(k) ?? "") { mine.push(raw.clone()) } } }
@@ -96,6 +137,7 @@ priv fn App.duties_now(s: App) -> Vec<Duty> {
             s.duty_from(mut d, "")
             out.push(d)
         }
+        s.eyes_join(mut out)
     }
     // Two tasks given to one thread are one agent.
     let kids: Vec<str> = []
@@ -136,6 +178,31 @@ pub fn duty_title(all: Vec<Duty>) -> str {
         if n > 0 { parts.push("$n ${duty_noun(kind)}${if n == 1 { "" } else { "s" }}") }
     }
     "${if waits { "Waiting on" } else { "Running" }} ${duty_list(parts)}"
+}
+
+/// What each of them is called on the line. Several watched pull requests are one: "Watching pull requests #12 and #15".
+pub fn duty_names(all: Vec<Duty>) -> Vec<str> {
+    let refs: Vec<str> = []
+    let whole: Vec<str> = []
+    for d in all { let n = duty_pull(d); if !n.is_empty() && !whole.contains(d.id) { refs.push(n); whole.push(d.id.clone()) } }
+    if refs.len() < 2 { return [d.label.clone() for d in all] }
+    let twice = false
+    for i in 0..refs.len() { for j in 0..i { if refs[i] == refs[j] { twice = true } } }
+    if twice { refs = [t[(t.find(":") ?? 0) + 1..t.len()].clone() for t in whole] }
+    let list = ""
+    for i in 0..refs.len() { if i > 0 { list.push(if i + 1 == refs.len() { " and " } else { ", " }) }; list.push(refs[i]) }
+    let out: Vec<str> = []
+    for d in all { if d.id == whole[0] { out.push("Watching pull requests $list") } else if !whole.contains(d.id) { out.push(d.label.clone()) } }
+    out
+}
+
+/// "#12" for a monitor that watches a pull request.
+priv fn duty_pull(d: Duty) -> str {
+    if d.kind != "monitor" || !d.id.starts_with("pull-request-watch:") { return "" }
+    let at = d.id.rfind("#") ?? return ""
+    if at + 1 == d.id.len() { return "" }
+    for i in at + 1..d.id.len() { if !digit(d.id.byte(i)) { return "" } }
+    d.id[at..d.id.len()].clone()
 }
 
 priv const NOW_LINE: str = "mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) gap-1.5 px-1 pb-2 text-xs text-muted-foreground [&amp;_svg]:size-3.5 [&amp;_svg]:shrink-0 items-baseline"
@@ -189,8 +256,7 @@ priv fn App.duty_line(s: App, all: Vec<Duty>, forced: bool, stop: bool) -> str {
     let key = if forced { "user" } else { "work" }
     let open = s.talk.kin.shown.contains(key)
     let title = if forced { "Waiting on you" } else if all.len() == 1 && all[0].mono { let t = duty_title(all); let cut = t.find(" · ") ?? 0; "${t[0..cut]} · <span class=\"font-mono\">${esc(all[0].label)}</span>" } else { esc(duty_title(all)) }
-    let names: Vec<str> = []
-    for d in all { names.push(d.label.clone()) }
+    let names = duty_names(all)
     let about = ""
     if forced || all.len() > 1 { for i in 0..names.len() { if i > 0 { about.push(", ") }; about.push(names[i]) } } else if all[0].item != std.u64.MAX && s.items[all[0].item].kind == "subagent" { about = all[0].said.clone() }
     let acts = ""

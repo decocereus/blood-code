@@ -2,8 +2,94 @@
 namespace hemo
 
 /// A state the server can go back to: what stood after `turn` turns, 0 for the start.
-/// `files` are the ones that turn changed; `more` says the server left some out.
-pub struct Mark { id: str, scope: str, run: str, turn: i64, ready: bool, chat_only: bool, files: Vec<str>, more: bool }
+/// `files` are the ones that turn changed; `more` says the server left some out. `own` is one the run itself was kept as.
+pub struct Mark { id: str, scope: str, run: str, turn: i64, ready: bool, chat_only: bool, files: Vec<str>, more: bool, own: bool }
+
+/// A conversation as a provider holds it: the session it is open in, whose it is, and the number of its first run (0 for none).
+pub struct BackSeat { id: str, session: str, agent: str, first: i64 }
+
+/// What says how far the chat can go back: the agent the thread is set to, its provider conversations (`Kin.provider` is the one in use), the provider
+/// turn each try names, and the scopes that keep a repository beside the thread's own folder.
+pub struct BackIn { agent: str, seats: Vec<BackSeat>, turns: Map<str, str>, repos: Vec<str> }
+
+pub fn BackIn.new() -> BackIn { BackIn { agent: "", seats: [], turns: Map.new(), repos: [] } }
+
+// What is heard
+
+/// The button under each message is looked at again.
+pub fn App.back_stale(mut s: App) { for i in s.items { if i.kind == "user_message" { s.stale.push(i.id.clone()) } } }
+
+pub fn App.back_shot(mut s: App, p: std.json.Cursor) fails { std.json.Bad } {
+    s.talk.small.back = BackIn.new()
+    s.talk.small.eyes = []
+    if p.opt_field("thread")? is .Some(x) { if x.kind()? is .Object { s.back_thread(x)?; s.eyes_shot(x)? } }
+    if p.opt_field("providerThreads")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { let _ = s.back_seat(x)? } } }
+    if p.opt_field("attempts")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { let _ = s.back_turn(x)? } } }
+    if p.opt_field("checkpointScopes")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.back_scope(x)? } } }
+}
+
+pub fn App.back_heard(mut s: App, what: str, e: std.json.Cursor) fails { std.json.Bad } {
+    match what {
+        "provider-thread.updated" | "provider-thread.created" => {
+            let x = e.field("payload")?
+            let new = s.back_seat(x)?
+            // One made for a message that still waits is not in use.
+            let idle = x.str_or("status", "")? == "not_loaded" && x.i64_or("firstRunOrdinal", 0)? == 0 && !back_has(x, "nativeThreadRef")? && !back_has(x, "providerSessionId")?
+            let id = x.str_or("id", "")?
+            if x.str_or("appThreadId", "")? == s.open && !idle && s.talk.kin.provider != id { s.talk.kin.provider = id; new = true }
+            if new { s.back_stale() }
+        },
+        "run-attempt.created" | "run-attempt.updated" => { if s.back_turn(e.field("payload")?)? { s.back_stale() } },
+        "checkpoint-scope.created" => { s.back_scope(e.field("payload")?)?; s.back_stale() },
+        "run.created" | "run.updated" | "provider-session.attached" | "provider-session.updated" | "provider-session.detached" => s.back_stale(),
+        "thread.pull-request-link-updated" => s.eyes_heard(e.field("payload")?)?,
+        _ => {
+            if !what.starts_with("thread.") { return }
+            let x = e.field("payload")?
+            if !(x.kind()? is .Object) || x.str_or("id", "")? != s.open { return }
+            s.back_thread(x)?
+            s.eyes_shot(x)?
+            if x.opt_field("activeProviderThreadId")? is .Some(_) { let id = ""; text(x, "activeProviderThreadId", mut id)?; s.talk.kin.provider = id }
+            s.back_stale()
+        },
+    }
+}
+
+priv fn back_has(x: std.json.Cursor, key: str) -> bool fails { std.json.Bad } { if x.opt_field(key)? is .Some(v) { !(v.kind()? is .Null) } else { false } }
+
+priv fn App.back_thread(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    if x.opt_field("modelSelection")? is .Some(m) { if m.kind()? is .Object { s.talk.small.back.agent = m.str_or("instanceId", "")? } }
+}
+
+/// True when it says something new.
+priv fn App.back_seat(mut s: App, x: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let session = ""
+    text(x, "providerSessionId", mut session)?
+    let one = BackSeat { id: x.str_or("id", "")?, session, agent: x.str_or("providerInstanceId", "")?, first: x.i64_or("firstRunOrdinal", 0)? }
+    for i in 0..s.talk.small.back.seats.len() {
+        if s.talk.small.back.seats[i].id != one.id { continue }
+        let was: view BackSeat = s.talk.small.back.seats[i]
+        if was.session == one.session && was.agent == one.agent && was.first == one.first { return false }
+        s.talk.small.back.seats[i] = move one
+        return true
+    }
+    s.talk.small.back.seats.push(move one)
+    true
+}
+
+priv fn App.back_turn(mut s: App, x: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let (id, turn) = (x.str_or("id", "")?, "")
+    text(x, "providerTurnId", mut turn)?
+    if (s.talk.small.back.turns.get(id) ?? "") == turn { return false }
+    s.talk.small.back.turns.insert(id, turn)
+    true
+}
+
+priv fn App.back_scope(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let (id, path) = (x.str_or("id", "")?, "")
+    text(x, "repositoryPath", mut path)?
+    if !path.is_empty() && !s.talk.small.back.repos.contains(id) { s.talk.small.back.repos.push(id) }
+}
 
 pub fn App.hear_mark(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
     let id = c.str_or("id", "")?
@@ -14,24 +100,61 @@ pub fn App.hear_mark(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
     let files: Vec<str> = []
     if c.opt_field("files")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(f) { files.push(f.str_or("path", "")?) } } }
     let more = c.opt_field("filesTotal")? is .Some(_)
-    s.talk.marks.retain { m => m.id != id }
+    let run = c.str_or("runId", "")?
+    let own = turn >= 0 && !run.is_empty()
     // One without a turn counts when it is the start, or keeps the chat alone.
     if turn < 0 && (within == 0 || chat_only) { turn = within }
-    if state == "stale" || turn < 0 { return }
-    for i in s.items { if i.kind == "user_message" { s.stale.push(i.id.clone()) } }
-    s.talk.marks.push(Mark { id, scope: c.str_or("scopeId", "")?, run: c.str_or("runId", "")?, turn, ready: state == "ready", chat_only, files, more })
+    s.back_stale()
+    if state == "stale" || turn < 0 { s.talk.marks.retain { m => m.id != id }; return }
+    let one = Mark { id, scope: c.str_or("scopeId", "")?, run, turn, ready: state == "ready", chat_only, files, more, own }
+    // The newest counts where two are for one turn, so one that is told again keeps its place.
+    for i in 0..s.talk.marks.len() { if s.talk.marks[i].id == one.id { s.talk.marks[i] = move one; return } }
+    s.talk.marks.push(move one)
+}
+
+// What can be gone back to. After `deriveAvailableRevertTurnCounts` and `findRevertCheckpoint` of T3 Code (MIT, T3 Tools Inc.).
+
+/// The state kept after run number `turn`, 0 for the start. What a repository beside the thread was like is none.
+priv fn App.mark_at(s: App, turn: i64) -> u64 {
+    let k = s.talk.marks.len()
+    while k > 0 { k -= 1; if s.talk.marks[k].turn == turn && !s.talk.small.back.repos.contains(s.talk.marks[k].scope) { return k } }
+    std.u64.MAX
+}
+
+/// The provider's conversation in use, when it is open and with the agent the thread is set to. Nothing can be gone back to without one.
+priv fn App.back_now(s: App) -> Option<BackSeat> {
+    if s.talk.kin.provider.is_empty() { return .None }
+    for x in s.talk.small.back.seats { if x.id == s.talk.kin.provider { return if x.session.is_empty() || x.agent != s.talk.small.back.agent || !s.start_rolls(x.session) { .None } else { .Some(x.clone()) } } }
+    .None
+}
+
+/// Whether that conversation can go back to the end of run `r`: the run was in it, or it began after it with everything that was said.
+priv fn App.back_to(s: App, seat: BackSeat, r: RunLed) -> bool {
+    if s.handed_whole(seat, r) { let k = s.mark_at(r.place); if k != std.u64.MAX && s.talk.marks[k].chat_only { return true } }
+    if r.turn.is_empty() || !s.talk.marks.any({ m => m.own && m.run == r.run }) { return false }
+    // Kept files alone do not bring the conversation back.
+    s.start_thread(r.turn, s.talk.small.back.turns.get(r.turn) ?? "") == seat.id
 }
 
 /// The state before the turn that message `i` started.
 priv fn App.mark_before(s: App, i: u64) -> u64 {
+    let none = std.u64.MAX
     let run: view str = s.items[i].run
-    if !s.talk.rolls || s.items[i].kind != "user_message" || s.is_steer(i) || !s.ended(run) || s.talk_waits(run) { return std.u64.MAX }
+    if s.items[i].kind != "user_message" || s.items[i].order < 0 || s.is_steer(i) || !s.ended(run) || s.talk_waits(run) { return none }
+    let .Some(seat) = s.back_now() else { return none }
+    // The turn before it is the one that said something last. What a fork took over belongs to the other thread.
     let j = i
     let last = ""
-    while j > 0 && last.is_empty() { j -= 1; if s.items[j].run != run && !s.undone(s.items[j].run) { last = s.items[j].run.clone() } }
-    let k = s.talk.marks.len()
-    while k > 0 { k -= 1; let m: view Mark = s.talk.marks[k]; if if last.is_empty() { m.turn == 0 } else { s.home_turn(m.run) == last && m.turn > 0 } { return k } }
-    std.u64.MAX
+    while j > 0 && last.is_empty() {
+        j -= 1
+        let it: view Item = s.items[j]
+        if it.order < 0 || it.run.is_empty() || it.run == run || s.undone(it.run) || !one_of("user_message assistant_message notification", it.kind) { continue }
+        last = s.own_turn(j)
+    }
+    // The first message here is the first of all only when nothing before it is left out.
+    if last.is_empty() { return if s.window_past() && !s.items.any({ x => x.kind == "fork" }) { none } else { s.mark_at(0) } }
+    for r in s.talk.small.led { if r.run == last { return if r.place > 0 && s.back_to(seat, r) { s.mark_at(r.place) } else { none } } }
+    none
 }
 
 /// Adds the button under a message when there is a state to go back to.

@@ -1,0 +1,316 @@
+namespace hemo
+
+/// A client on a thread at rest that has one finished turn. It talks to `claudeAgent`.
+priv fn sent_app(live: bool) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"One\",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"m\"}},{\"id\":\"w\",\"projectId\":\"p\",\"title\":\"Two\"}]}}]}"))?
+    s.menus.agents.push(Agent { limits: "", plan: "", id: "claudeAgent", driver: "claudeAgent", name: "Claude", enabled: true, ready: true, modes: [], cards: [], hears: [] })
+    s.event("open", "t", "")
+    let k = s.thread_at("t")
+    if live { s.threads[k].run = "r" }
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"providerSessions\":[{\"id\":\"s\",\"driver\":\"claudeAgent\",\"providerInstanceId\":\"claudeAgent\",\"status\":\"ready\",\"capabilities\":{\"turns\":{\"supportsActiveSteering\":true}}}],\"runs\":[{\"id\":\"r\",\"status\":\"${if live { "running" } else { "completed" }}\",\"startedAt\":\"2026-12-23T07:58:00.000Z\"${if live { "" } else { ",\"completedAt\":\"2026-12-23T07:59:00.000Z\"" }}}],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"},{\"id\":\"a\",\"runId\":\"r\",\"type\":\"assistant_message\",\"ordinal\":2,\"status\":\"completed\",\"text\":\"Hello\"}]}}")?
+    s
+}
+
+priv fn sent_ids(s: App) -> Vec<str> { [if r.id.starts_with("sent:") { "sent" } else { r.id.clone() } for r in s.rows()] }
+
+priv fn sent_draw(s: App, id: str) -> str { for r in s.rows() { if r.id == id || (id == "sent" && r.id.starts_with("sent:")) { return s.v_row(r) } }; "" }
+
+priv fn sent_message(s: App) -> str { s.talk.small.queue.out[0].id.clone() }
+
+/// What the server says about the message that was asked for last.
+priv fn sent_reply(mut s: App, exit: str) fails { std.json.Bad } {
+    let id = ""
+    for k in s.kit.asks.keys() { if (s.kit.asks.get(k) ?? "").starts_with("comp:sent:") { id = k.clone() } }
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":$exit}"))?
+}
+
+test "a sent message stands in the conversation before the server knows of it" {
+    let s = sent_app(false)?
+    assert sent_ids(s) == ["u", "a"] || sent_ids(s) == ["u", "turn:r", "a"]
+    s.event("draft", "", "Fix **this**")
+    s.event("send", "", "")
+    let had = sent_ids(s)
+    assert had[had.len() - 3..had.len()].clone() == ["sent", "sent-work:", "sent-think:"]
+    let v = sent_draw(s, "sent")
+    assert v.contains("data-message-role=\"user\"") && v.contains("<strong>this</strong>") && v.contains("aria-label=\"Copy message\"") && !v.contains("Copy prompt link")
+    assert sent_draw(s, "sent-work:").contains("Working for <span class=\"tabular-nums\">0s</span>")
+    assert sent_draw(s, "sent-think:").contains(">Thinking</span>")
+    s.tick(s.now + 3000, 330)
+    assert sent_draw(s, "sent-work:").contains(">3s</span>")
+    assert !s.queue_shows()
+    // An agent that is not there yet starts first.
+    s.talk.small.start.seats = []
+    assert sent_draw(s, "sent-think:").contains(">Starting Claude</span>")
+}
+
+test "the server's own copy takes its place, once" {
+    let s = sent_app(false)?
+    s.event("draft", "", "Fix this")
+    s.event("send", "", "")
+    let id = sent_message(s)
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"run.created\",\"payload\":{\"id\":\"r2\",\"status\":\"running\",\"startedAt\":\"2026-12-23T08:00:00.000Z\"}}}")?
+    // The run may come first: its own line says what goes on.
+    let had = sent_ids(s)
+    assert had[had.len() - 3..had.len()].clone() == ["sent", "sent-work:", "think:r2"]
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":{\"id\":\"u2\",\"runId\":\"r2\",\"type\":\"user_message\",\"messageId\":\"$id\",\"ordinal\":3,\"text\":\"Fix this\"}}}")?
+    let now = sent_ids(s)
+    assert now[now.len() - 3..now.len()].clone() == ["u2", "working:r2", "think:r2"] && !now.contains("sent")
+    // The late answer to the request changes nothing.
+    sent_reply(mut s, "{\"_tag\":\"Success\",\"value\":{}}")?
+    assert sent_ids(s) == now && !s.comp_busy()
+}
+
+test "a thread told anew has the message already" {
+    let s = sent_app(false)?
+    s.event("draft", "", "Fix this")
+    s.event("send", "", "")
+    let id = sent_message(s)
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"}]}}")?
+    assert sent_ids(s).contains("sent")
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[{\"id\":\"u2\",\"runId\":\"r2\",\"type\":\"user_message\",\"messageId\":\"$id\",\"ordinal\":3,\"text\":\"Fix this\"}]}}")?
+    assert sent_ids(s) == ["u2"]
+}
+
+test "a refused message leaves the conversation and is in the box again" {
+    let s = sent_app(false)?
+    let was = sent_ids(s)
+    s.event("draft", "", "Fix this")
+    s.event("send", "", "")
+    assert s.draft.is_empty() && sent_ids(s).contains("sent")
+    sent_reply(mut s, "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"No room\"}}]}")?
+    assert sent_ids(s) == was && s.draft == "Fix this" && s.pages.work.said == "Message not sent" && s.pages.work.said_more == "No room"
+}
+
+test "a steer stands under what the agent does now, and a queued message with the others that wait" {
+    let s = sent_app(true)?
+    s.event("draft", "", "Rather that")
+    s.menus.follow = "steer"
+    s.event("send", "", "")
+    let had = sent_ids(s)
+    assert had[had.len() - 2..had.len()].clone() == ["think:r", "sent"]
+    assert sent_draw(s, "sent").contains("data-user-message-intent=\"steer\"") && !had.contains("sent-work:")
+    let wait = sent_app(true)?
+    wait.menus.follow = "queue"
+    wait.event("draft", "", "Then this")
+    wait.event("send", "", "")
+    assert !sent_ids(wait).contains("sent") && wait.queue_shows() && wait.v_queue().contains("Then this")
+}
+
+test "it belongs to its thread, and does not come back once that was left" {
+    let s = sent_app(false)?
+    s.event("draft", "", "Fix this")
+    s.event("send", "", "")
+    s.render()
+    assert s.sent_any()
+    s.event("open", "w", "")
+    s.render()
+    assert !sent_ids(s).contains("sent") && !s.sent_any() && s.talk.small.queue.out.is_empty()
+    // Its words are still kept for the case that it did not arrive.
+    assert s.comp.out.len() == 1
+    s.event("open", "t", "")
+    s.render()
+    assert !s.sent_any()
+}
+
+test "what nobody tells of again is let go of, not only hidden" {
+    let s = sent_app(false)?
+    s.event("draft", "", "Fix this")
+    s.event("send", "", "")
+    s.heard = s.now + 61000
+    s.tick(s.now + 61000, 330)
+    s.render()
+    // It is still on its way.
+    assert s.sent_any()
+    sent_reply(mut s, "{\"_tag\":\"Success\",\"value\":{}}")?
+    s.render()
+    assert !s.sent_any() && s.talk.small.queue.out.is_empty()
+    s.queue_out("m-q", "Later")
+    s.render()
+    assert s.talk.small.queue.out.len() == 1
+    s.heard = s.now + 5000
+    s.tick(s.now + 5000, 330)
+    assert s.talk.small.queue.out.is_empty()
+}
+
+/// The connection breaks with a message on its way, and a new one opens the thread again.
+priv fn sent_broken(mut s: App) {
+    s.lost = true
+    s.render()
+    s.start("again")
+    s.lost = false
+    s.heard = s.now + 10000
+    s.tick(s.now + 10000, 330)
+    s.render()
+}
+
+test "without a connection nothing stands there, and the words are kept until the thread is told whole" {
+    let s = sent_app(false)?
+    s.event("draft", "", "Hi")
+    s.event("send", "", "")
+    let id = sent_message(s)
+    sent_broken(mut s)
+    assert !s.sent_any() && s.talk.small.queue.out.is_empty()
+    // The thread holds a message with the same words. That one is not this one.
+    assert s.comp.out.len() == 1 && s.draft.is_empty()
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"messageId\":\"other\",\"ordinal\":1,\"text\":\"Hi\"}]}}")?
+    s.render()
+    assert s.comp.out.is_empty() && s.draft == "Hi" && s.pages.work.said == "Message may not have been sent" && s.pages.work.said_more == "The connection was lost."
+    let two = sent_app(false)?
+    two.event("draft", "", "Hi")
+    two.event("send", "", "")
+    let mine = sent_message(two)
+    assert mine != "" && id != ""
+    sent_broken(mut two)
+    app_frame(mut two, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[{\"id\":\"u2\",\"runId\":\"r\",\"type\":\"user_message\",\"messageId\":\"$mine\",\"ordinal\":1,\"text\":\"Hi\"}]}}")?
+    two.render()
+    assert two.comp.out.is_empty() && two.draft.is_empty() && two.pages.work.said.is_empty()
+}
+
+test "a message of files alone is found by its name, also while it waits" {
+    let pic = Held { key: "k", name: "shot.jpg", mime: "image/jpeg", size: 9, url: "blob:a", image: true, chip: false, seen: false, up: "up", pct: -1, bad: "", source: "" }
+    // Another message without words is no sign of it.
+    for (known, back) in [("other", true), ("m-1", false)] {
+        for queued in [false, true] {
+            let s = sent_app(false)?
+            s.comp.out.push(Sent { id: "m-1", thread: "t", text: "", held: [pic.clone()], refs: [], cut: 0 })
+            sent_broken(mut s)
+            assert s.comp.out.len() == 1
+            let item = if queued { "\"messages\":[{\"id\":\"$known\",\"runId\":\"r2\",\"role\":\"user\",\"text\":\"\"}],\"turnItems\":[]" } else { "\"turnItems\":[{\"id\":\"x\",\"runId\":\"r2\",\"type\":\"user_message\",\"messageId\":\"$known\",\"ordinal\":1,\"text\":\"\"}]" }
+            app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r2\",\"status\":\"queued\",\"queuePosition\":1}],$item}}")?
+            s.render()
+            assert s.comp.out.is_empty() && (s.menus.held.len() == 1) == back
+        }
+    }
+}
+
+test "a message of another thread waits until that one is told whole" {
+    let s = sent_app(false)?
+    s.comp.out.push(Sent { id: "m-w", thread: "w", text: "There", held: [], refs: [], cut: 0 })
+    sent_broken(mut s)
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[]}}")?
+    s.render()
+    assert s.comp.out.len() == 1
+    s.event("open", "w", "")
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[]}}")?
+    s.render()
+    assert s.comp.out.is_empty() && s.draft == "There"
+}
+
+priv fn sent_asks(one: str, two: str, more: str) -> str { "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:58:00.000Z\"}],\"turnItems\":[{\"id\":\"q1\",\"runId\":\"r\",\"type\":\"approval_request\",\"ordinal\":1,\"requestId\":\"R1\",\"requestKind\":\"command\",\"prompt\":\"rm x\",\"status\":\"$one\"},{\"id\":\"q2\",\"runId\":\"r\",\"type\":\"approval_request\",\"ordinal\":2,\"requestId\":\"R2\",\"requestKind\":\"command\",\"prompt\":\"rm y\",\"status\":\"$two\"}$more]}}" }
+
+test "the words of a refusal are settled by the request they were for" {
+    let said = ",{\"id\":\"m\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":3,\"messageId\":\"approval-feedback:R1\",\"text\":\"Use trash\"}"
+    for (told, back) in [
+        // They reached the first, and a second waits now.
+        (sent_asks("completed", "waiting", said), false)
+        // Both are over, but these words were heard by neither, only by the other one, or came from somebody else.
+        (sent_asks("completed", "completed", ""), true), (sent_asks("completed", "completed", said.replace("R1", "R2")), true), (sent_asks("completed", "waiting", said.replace("Use trash", "No")), true)
+        (sent_asks("waiting", "waiting", ""), true)
+    ] {
+        let s = sent_app(true)?
+        app_frame(mut s, sent_asks("waiting", "waiting", ""))?
+        s.event("draft", "", "Use trash")
+        s.event("send", "", "")
+        assert s.comp.out.len() == 1 && (s.comp.pleas.get(s.comp.out[0].id) ?? "") == "R1" && s.draft.is_empty()
+        sent_broken(mut s)
+        app_frame(mut s, told)?
+        s.render()
+        assert s.comp.out.is_empty() && (s.draft == "Use trash") == back && s.comp.pleas.is_empty()
+    }
+}
+
+test "files that did not arrive wait for the box beside a newer draft" {
+    let pic = Held { key: "k", name: "shot.jpg", mime: "image/jpeg", size: 9, url: "blob:a", image: true, chip: false, seen: false, up: "up", pct: -1, bad: "", source: "" }
+    let s = sent_app(false)?
+    s.menus.held = [pic.clone()]
+    s.menus.fill.refs = ["ref"]
+    s.event("send", "", "")
+    assert s.comp.out.len() == 1 && s.comp.out[0].text.is_empty() && s.menus.held.is_empty()
+    s.event("draft", "", "Newer")
+    sent_broken(mut s)
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[]}}")?
+    assert s.draft == "Newer" && s.menus.held.is_empty() && s.pages.work.said_more == "Your new draft was kept."
+    assert s.comp.lost.len() == 1 && s.comp.lost[0].held.len() == 1 && s.comp.lost[0].held[0].url == "blob:a" && s.comp.lost[0].refs == ["ref"]
+    // Another thread's empty box is not theirs.
+    s.event("open", "w", "")
+    assert s.menus.held.is_empty() && s.comp.lost.len() == 1
+    s.event("open", "t", "")
+    assert s.draft == "Newer" && s.comp.lost.len() == 1
+    // The newer one goes first.
+    s.event("send", "", "")
+    assert s.menus.held.is_empty() && s.comp.lost.len() == 1
+    sent_reply(mut s, "{\"_tag\":\"Success\",\"value\":{}}")?
+    assert s.comp.lost.is_empty() && s.menus.held.len() == 1 && s.menus.held[0].up == "up" && s.menus.fill.refs == ["ref"]
+}
+
+test "a refused message takes its pictures off the page and keeps them in the box" {
+    let s = sent_app(false)?
+    s.menus.held = [Held { key: "k", name: "shot.jpg", mime: "image/jpeg", size: 9, url: "blob:a", image: true, chip: false, seen: false, up: "up", pct: -1, bad: "", source: "" }]
+    s.event("draft", "", "Look")
+    s.event("send", "", "")
+    let at = s.media.keys.get("t3-file:up")?
+    assert s.media.all[at].url == "blob:a" && s.url_of("up") == "blob:a"
+    sent_reply(mut s, "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"No room\"}}]}")?
+    assert s.media.all[at].url.is_empty() && s.url_of("up").is_empty() && s.talk.small.queue.out.is_empty()
+    assert s.draft == "Look" && s.menus.held.len() == 1 && s.menus.held[0].url == "blob:a"
+}
+
+priv const SENT_CHIPS: str = ",\"attachments\":[{\"type\":\"file\",\"id\":\"f\",\"name\":\"plan.pdf\",\"mimeType\":\"application/pdf\",\"sizeBytes\":2048},{\"type\":\"image\",\"id\":\"up\",\"name\":\"shot.jpg\",\"mimeType\":\"image/jpeg\",\"sizeBytes\":9}],\"context\":{\"version\":1,\"records\":[{\"kind\":\"file\",\"contextId\":\"file_a\",\"attachmentId\":\"f\",\"name\":\"plan.pdf\",\"sizeBytes\":2048},{\"kind\":\"image\",\"contextId\":\"image_k\",\"attachmentId\":\"up\",\"name\":\"shot.jpg\",\"sizeBytes\":9}]}"
+
+test "a link that nothing opens stays as it was written" {
+    let s = sent_app(false)?
+    assert s.with_chips("hello](t3-context://v1/file/x)", "{}").contains("hello](t3-context://v1/file/x)")
+    for t in ["](t3-context://v1/", "](t3-context://v1/file/x)", "](t3-context://v1/file/x", "é😀](t3-context://v1/file/x)", "[a](t3-context://v1/file/x", "日本](t3-context://v1/file/x)](t3-context://v1/file/y)"] { assert !s.with_chips(t, "{}").is_empty() }
+    // A good one after it is a chip.
+    let v = s.with_chips("é](t3-context://v1/file/x) and [plan.pdf](t3-context://v1/file/file_a) 😀", "{\"text\":\"\"$SENT_CHIPS}")
+    assert v.contains("é](t3-context://v1/file/x) and ") && v.contains("data-act=\"talk-file\" data-id=\"f\"") && v.contains("😀")
+    // The same words, sent.
+    s.event("draft", "", "hello](t3-context://v1/file/x)")
+    s.event("send", "", "")
+    s.render()
+    assert sent_draw(s, "sent").contains("hello](t3-context://v1/file/x)")
+}
+
+test "a file in the words cannot be opened before the server has it, a picture shows the reader's own copy" {
+    let s = sent_app(false)?
+    s.menus.held = [Held { key: "k", name: "shot.jpg", mime: "image/jpeg", size: 9, url: "blob:a", image: true, chip: false, seen: false, up: "up", pct: -1, bad: "", source: "" }]
+    s.sent_out("m-1", "See [plan.pdf](t3-context://v1/file/file_a) and [shot.jpg](t3-context://v1/image/image_k)", SENT_CHIPS, ",\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}")
+    let v = sent_draw(s, "sent")
+    assert v.contains("aria-label=\"File attachment, plan.pdf, Sending…\"") && v.contains("disabled=\"\"><svg") && !v.contains("data-act=\"talk-file\"") && !v.contains("data-act=\"talk-chip\"")
+    assert v.contains("data-id=\"t3-file:up\"")
+    let at = s.media.keys.get("t3-file:up")?
+    assert s.media.all[at].url == "blob:a" && s.url_of("up") == "blob:a" && s.url_of("f").is_empty()
+    // The server's own address is asked for once it has the message, and the copy stands until it is here.
+    let _ = sent_drain(mut s)
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":{\"id\":\"u2\",\"runId\":\"r2\",\"type\":\"user_message\",\"messageId\":\"m-1\",\"ordinal\":3,\"text\":\"x\"}}}")?
+    assert s.media.all[at].url == "blob:a" && s.media.all[at].asked == 0 && s.talk.small.queue.out.is_empty()
+    assert sent_drain(mut s).contains("\"attachmentId\":\"up\"")
+    // Without the server's copy nothing goes on showing it.
+    let two = sent_app(false)?
+    two.menus.held = [Held { key: "k", name: "shot.jpg", mime: "image/jpeg", size: 9, url: "blob:a", image: true, chip: false, seen: false, up: "up", pct: -1, bad: "", source: "" }]
+    two.sent_out("m-1", "See", SENT_CHIPS, ",\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}")
+    two.sent_offline()
+    let k = two.media.keys.get("t3-file:up")?
+    assert two.media.all[k].url.is_empty() && two.url_of("up").is_empty()
+}
+
+test "files on their way can be neither opened nor saved, and the words can be copied" {
+    let s = sent_app(false)?
+    s.sent_out("m-1", "Look", ",\"attachments\":[{\"type\":\"file\",\"id\":\"f\",\"name\":\"plan.pdf\",\"mimeType\":\"application/pdf\",\"sizeBytes\":2048}]", ",\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}")
+    let v = sent_draw(s, "sent")
+    assert v.contains("aria-label=\"Sending attachment\"") && v.contains("Sending…") && v.contains("plan.pdf") && !v.contains("data-act=\"talk-file\"") && !v.contains("Download plan.pdf")
+    assert v.contains("data-act=\"talk-sent-copy\" data-id=\"m-1\"")
+    let _ = sent_drain(mut s)
+    s.event("talk-sent-copy", "m-1", "")
+    assert sent_drain(mut s).contains("Look")
+}
+
+priv fn sent_drain(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}

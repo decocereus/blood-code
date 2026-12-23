@@ -1,0 +1,172 @@
+/// What an agent does before its first words: the step it reports while it starts, under its own mark. After T3 Code (MIT, T3 Tools Inc.).
+namespace hemo
+
+/// A session with a provider. `phase` is the step its start is at, empty when it reports none or the step is about another thread; `rolls` whether it can go back in a conversation.
+priv struct StartSeat { id: str, agent: str, driver: str, status: str, phase: str, rolls: bool }
+
+/// One turn of a provider, for the try `of` of a run, in the provider's conversation `thread`.
+priv struct StartLap { id: str, of: str, place: i64, status: str, thread: str }
+
+/// Which try each run is at, and which agent it runs with, stand in `RunLed`. `spoke` are the runs whose provider said or did something.
+pub struct StartIn { seats: Vec<StartSeat>, laps: Vec<StartLap>, spoke: Vec<str> }
+
+pub fn StartIn.new() -> StartIn { StartIn { seats: [], laps: [], spoke: [] } }
+
+// What is heard
+
+pub fn App.start_shot(mut s: App, p: std.json.Cursor) fails { std.json.Bad } {
+    s.talk.small.start = StartIn.new()
+    if p.opt_field("providerSessions")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.start_seat(x)? } } }
+    if p.opt_field("providerTurns")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.start_lap(x)? } } }
+    if p.opt_field("turnItems")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { let _ = s.start_said_by(x)? } } }
+}
+
+/// Keeps that the provider of a run gave something, which only an item of one of its own turns shows. True when that is new.
+priv fn App.start_said_by(mut s: App, x: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let (run, turn) = ("", "")
+    text(x, "providerTurnId", mut turn)?
+    if turn.is_empty() || x.str_or("type", "")? == "user_message" { return false }
+    text(x, "runId", mut run)?
+    if run.is_empty() || s.talk.small.start.spoke.contains(run) { return false }
+    s.talk.small.start.spoke.push(run)
+    true
+}
+
+pub fn App.start_heard(mut s: App, what: str, e: std.json.Cursor) fails { std.json.Bad } {
+    match what {
+        "provider-session.attached" | "provider-session.updated" => s.start_seat(e.field("payload")?)?,
+        "provider-session.detached" => { let gone = e.field("payload")?.str_or("providerSessionId", "")?; s.talk.small.start.seats.retain { x => x.id != gone } },
+        "provider-turn.updated" => s.start_lap(e.field("payload")?)?,
+        "turn-item.updated" => { if !s.start_said_by(e.field("payload")?)? { return } },
+        _ => { return },
+    }
+    s.stale.push("think:${s.last_run()}")
+}
+
+priv fn App.start_seat(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let (phase, of) = ("", "")
+    text(x, "startupPhase", mut phase)?
+    text(x, "startupPhaseThreadId", mut of)?
+    if !of.is_empty() && of != s.open { phase = "" }
+    let one = StartSeat { id: x.str_or("id", "")?, agent: x.str_or("providerInstanceId", "")?, driver: x.str_or("driver", "")?, status: x.str_or("status", "")?, phase, rolls: true }
+    if x.opt_field("capabilities")? is .Some(can) { if can.kind()? is .Object { if can.opt_field("threads")? is .Some(t) { if t.kind()? is .Object { one.rolls = t.bool_or("canRollbackThread", false)? } } } }
+    for i in 0..s.talk.small.start.seats.len() { if s.talk.small.start.seats[i].id == one.id { s.talk.small.start.seats[i] = move one; return } }
+    s.talk.small.start.seats.push(move one)
+}
+
+priv fn App.start_lap(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let (of, thread) = ("", "")
+    text(x, "runAttemptId", mut of)?
+    text(x, "providerThreadId", mut thread)?
+    let one = StartLap { id: x.str_or("id", "")?, of, place: x.i64_or("ordinal", 0)?, status: x.str_or("status", "")?, thread }
+    for i in 0..s.talk.small.start.laps.len() { if s.talk.small.start.laps[i].id == one.id { s.talk.small.start.laps[i] = move one; return } }
+    s.talk.small.start.laps.push(move one)
+    s.back_stale()
+}
+
+// What it means
+
+/// What a step is called. A step nobody knows keeps the plain words.
+pub fn start_words(phase: str, who: str) -> str {
+    if who.is_empty() { return "Starting" }
+    match phase {
+        "plugins" => "Loading $who plugins",
+        "mcp" => "Starting $who MCP servers",
+        "hooks" => "Loading $who hooks",
+        "skills" => "Loading $who rules and skills",
+        "resume" => "Resuming $who session",
+        "connecting" => "Connecting to $who",
+        _ => "Starting $who",
+    }
+}
+
+priv fn start_driver(driver: str) -> str {
+    match driver {
+        "antigravity" => "Antigravity", "codex" => "Codex", "claudeAgent" => "Claude", "cursor" => "Grok Build", "grok" => "Grok Build (legacy ACP)",
+        "fx" => "fx", "kiro" => "Kiro", "muse" => "Muse Code", "acpRegistry" => "ACP Registry", "pi" => "Pi", "opencode" => "OpenCode",
+        _ => "",
+    }
+}
+
+/// The session of an agent, as a place in the list: the last one counts.
+priv fn StartIn.seat(t: StartIn, agent: str) -> u64 {
+    let i = t.seats.len()
+    while i > 0 { i -= 1; if t.seats[i].agent == agent { return i } }
+    std.u64.MAX
+}
+
+/// The mark and the words for an agent that starts.
+priv fn App.start_said(s: App, agent: str) -> (str, str) {
+    let (i, at) = (s.talk.small.start.seat(agent), s.agent_at(agent))
+    let (driver, phase) = if i == std.u64.MAX { ("", "") } else { (s.talk.small.start.seats[i].driver.clone(), s.talk.small.start.seats[i].phase.clone()) }
+    let who = ""
+    if at != std.u64.MAX { who = s.menus.agents[at].name.trim().clone(); if driver.is_empty() { driver = s.menus.agents[at].driver.clone() } }
+    if who.is_empty() { who = start_driver(driver) }
+    (driver, start_words(phase, who))
+}
+
+/// Whether a message to this agent waits for it to start.
+priv fn App.start_waits(s: App, agent: str) -> bool {
+    let i = s.talk.small.start.seat(agent)
+    if i == std.u64.MAX { return true }
+    let x: view StartSeat = s.talk.small.start.seats[i]
+    !x.phase.is_empty() || !one_of("ready running waiting", x.status)
+}
+
+/// The provider's conversation the newest turn of a try is in; `named` is the turn the try names itself. Empty when neither is known.
+pub fn App.start_thread(s: App, turn: str, named: str) -> str {
+    let (best, at) = (std.i64.MIN, "")
+    for l in s.talk.small.start.laps { if l.of == turn && l.place > best { best = l.place; at = l.thread.clone() } }
+    if best > std.i64.MIN { return at }
+    if !named.is_empty() { for l in s.talk.small.start.laps { if l.id == named { return l.thread.clone() } } }
+    ""
+}
+
+/// Whether this session can go back in a conversation. One nobody told of is taken to.
+pub fn App.start_rolls(s: App, session: str) -> bool { for x in s.talk.small.start.seats { if x.id == session { return x.rolls } }; true }
+
+/// How the newest provider turn of the try a run is at stands, empty when it has none.
+priv fn App.start_lap_of(s: App, turn: str) -> str {
+    let (best, how) = (std.i64.MIN, "")
+    if turn.is_empty() { return how }
+    for l in s.talk.small.start.laps { if l.of == turn && l.place > best { best = l.place; how = l.status.clone() } }
+    how
+}
+
+/// Whether the agent of a run said or did anything yet.
+priv fn App.start_spoke(s: App, run: str) -> bool { s.talk.small.start.spoke.contains(run) }
+
+/// The provider is done with this run, though the run itself is not over: its files are being kept.
+pub fn App.turn_ended(s: App, run: str) -> bool {
+    let at = s.run_at(run)
+    if at == std.u64.MAX || !one_of("preparing starting running waiting", s.runs[at].status) { return false }
+    for r in s.talk.small.led { if r.run == run { let how = s.start_lap_of(r.turn); return !how.is_empty() && how != "pending" && how != "running" } }
+    false
+}
+
+/// The mark and the words of the agent of this run while it starts. A run counts as running before its agent is there, which can take minutes.
+pub fn App.starting(s: App, run: str) -> Option<(str, str)> {
+    let at = s.run_at(run)
+    if at == std.u64.MAX || !one_of("preparing starting running waiting", s.runs[at].status) { return .None }
+    for r in s.talk.small.led {
+        if r.run != run || r.home.is_empty() { continue }
+        let i = s.talk.small.start.seat(r.home)
+        let step = i != std.u64.MAX && !s.talk.small.start.seats[i].phase.is_empty()
+        let how = s.start_lap_of(r.turn)
+        let on = if how.is_empty() { one_of("starting running", s.runs[at].status) && s.start_waits(r.home) } else { (how == "pending" || how == "running") && step && !s.start_spoke(run) }
+        return if on { .Some(s.start_said(r.home)) } else { .None }
+    }
+    .None
+}
+
+/// The same for a message the server does not have yet.
+pub fn App.starting_next(s: App, agent: str) -> Option<(str, str)> { if agent.is_empty() || !s.start_waits(agent) { .None } else { .Some(s.start_said(agent)) } }
+
+/// The last line of a turn at work: what its agent does while nothing else says it.
+pub fn App.v_thinking(s: App, start: Option<(str, str)>, agents: u64) -> str {
+    let line = match start {
+        .Some((driver, words)) => if driver.is_empty() { thinking("brain", esc(words)) } else { thinking_as(whole_mark(driver), whole_mark(driver), esc(words)) },
+        .None => if agents == 0 { thinking("brain", "Thinking") } else { thinking("bot", if agents == 1 { "Waiting on a subagent" } else { "Waiting on $agents subagents" }) },
+    }
+    "<div class=\"pb-2\">$line</div>"
+}
