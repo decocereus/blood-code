@@ -1,0 +1,84 @@
+/// Asks before a project's own worktree commands run for the first time, or after they changed. After T3's worktreeLayoutApproval.ts.
+namespace hemo
+
+/// Whether sending now would make a worktree.
+priv fn App.lay_makes(s: App) -> bool {
+    if !s.open.is_empty() || s.home.is_empty() { return false }
+    let p: view Spot = s.menus.spot
+    if s.fan_on() { return !s.base_ref().is_empty() }
+    p.fresh && p.tree.is_empty() && (!s.base_ref().is_empty() || (s.no_repo() && s.tree_modes()))
+}
+
+priv fn App.lay_words(s: App) -> str { "${s.home}\n${s.draft}\n${[h.key.clone() for h in s.menus.held].len()}" }
+
+/// True while the message waits for this: the commands are read, the reader is asked, or the approval is on its way.
+pub fn App.lay_busy(s: App) -> bool { let a = s.menus.spot.ask.state; a == "reads" || a == "saves" || (a == "asks" && s.kit.layer == "menu:tree-lay") }
+
+/// Before a send: true when it has to wait. The server refuses commands nobody approved, so a read that fails lets the send go on to that answer.
+pub fn App.lay_holds(mut s: App) -> bool {
+    if s.menus.spot.ask.state == "yes" {
+        s.menus.spot.ask.state = ""
+        if s.menus.spot.ask.sent == s.lay_words() { return false }
+        s.comp_woe("", "Draft changed while preparing this message. Review it and send again.")
+        return true
+    }
+    if s.lay_busy() { return true }
+    if !s.lay_makes() || !s.may_here("filesystem:read") { return false }
+    s.menus.spot.ask.state = "reads"
+    s.menus.spot.ask.sent = s.lay_words()
+    s.menus.spot.ask.left = ""
+    let _ = s.ask("comp:tree-lay:${s.home}", "workspace.layoutCommands", "{\"projectId\":${quote(s.home)}}")
+    true
+}
+
+/// The message goes on. Another page may be open by now; then it stays where it is.
+priv fn App.lay_go(mut s: App) {
+    if !s.open.is_empty() || !s.menus.spot.ask.sent.starts_with("${s.home}\n") { s.menus.spot.ask.state = ""; return }
+    s.menus.spot.ask.state = "yes"
+    s.submit()
+}
+
+/// The server answered one of the two questions, or refused.
+pub fn App.lay_heard(mut s: App, kind: str, ok: bool, raw: str) -> bool {
+    if kind.starts_with("comp:tree-folders:") { if ok && kind.ends_with(":${s.home}") { s.menus.spot.ask.folders = raw.clone() }; return true }
+    if kind.starts_with("comp:tree-ok:") {
+        if s.menus.spot.ask.state != "saves" { return true }
+        if ok { s.lay_go() } else { s.menus.spot.ask.state = ""; s.comp_woe("", if raw.is_empty() { "Could not approve the worktree layout command." } else { raw }) }
+        return true
+    }
+    if !kind.starts_with("comp:tree-lay:") { return false }
+    if s.menus.spot.ask.state != "reads" { return true }
+    let left: Vec<str> = if ok { [c.clone() for (_, c) in json_each(json_at(raw, "commands")) if json_at(c, "approved") != "true"] } else { [] }
+    if left.is_empty() || !s.policy_no("worktreeLayoutCommands", "project worktree layout commands").is_empty() { s.lay_go(); return true }
+    s.menus.spot.ask.state = ""
+    if !s.open.is_empty() || !s.menus.spot.ask.sent.starts_with("${s.home}\n") { return true }
+    if !s.may_here("terminal:operate") { s.comp_woe("", "This project sets up worktrees with its own command, which nobody has approved as it is written now. This connection cannot approve it: approve it from a client that can use the terminal."); return true }
+    s.menus.spot.ask.left = "[${joined(left, ",")}]"
+    s.menus.spot.ask.state = "asks"
+    s.show_layer("menu:tree-lay", "")
+    true
+}
+
+pub fn App.lay_approve(mut s: App) {
+    if s.menus.spot.ask.state != "asks" { return }
+    s.close_layer()
+    s.menus.spot.ask.state = "saves"
+    let list = ["{\"kind\":${json_at(c, "kind")},\"command\":${json_at(c, "command")}}" for (_, c) in json_each(s.menus.spot.ask.left)]
+    let home = field_of(s.menus.spot.ask.sent.replace("\n", "\t"), 0)
+    let _ = s.ask("comp:tree-ok:$home", "workspace.approveLayoutCommands", "{\"projectId\":${quote(home)},\"approvals\":[${joined(list, ",")}]}")
+}
+
+pub fn App.v_lay_ask(s: App) -> str {
+    let p = s.project(s.home)
+    let name = if p == std.u64.MAX { "" } else { esc(s.projects[p].title) }
+    let rows = ""
+    for (_, c) in json_each(s.menus.spot.ask.left) {
+        rows.push("<div class=\"flex min-w-0 flex-col gap-1\"><span class=\"text-xs text-muted-foreground\">${if json_text(c, "kind") == "create" { "Runs when a worktree thread starts, and when its folder is restored" } else { "Runs when a thread's worktree is removed" }}</span><pre class=\"max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere rounded-md border bg-muted/40 px-3 py-2 font-mono text-xs\">${esc(json_text(c, "command"))}</pre></div>")
+    }
+    let html = v_ask("Let this project run its worktree commands?", "\u{1}", "Approve and continue", "tree-lay-yes", "", false)
+    // The commands stand under the words, inside the same head.
+    let at = html.find("\u{1}") ?? return ""
+    let end = at + (html[at..html.len()].find(">") ?? return "") + 1
+    let about = "$name sets up worktree threads with its own commands from <code>t3.json</code>. They run on this environment's machine with your permissions, outside any agent sandbox. You are asked again whenever their text changes."
+    "${html[0..at]}$about${html[at + 1..end]}<div class=\"flex flex-col gap-3 pt-2 text-left\">$rows</div>${html[end..html.len()]}".replace("max-w-lg", "max-w-2xl").replace("data-act=\"layer-close\" data-id=\"\" >Cancel", "data-act=\"tree-lay-no\" data-id=\"\" >Cancel")
+}

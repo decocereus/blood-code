@@ -1,0 +1,198 @@
+/// The repositories a new worktree thread works in, for a project that holds several. After T3's WorktreeRepositoriesControl.tsx and threadRepositories.ts.
+namespace hemo
+
+/// What is known about the new thread's project: its folders as the server lists them, and for whom they were asked.
+/// `state` follows the question about a project's own worktree commands, see tree_ask.blood.
+pub struct TreeAsk { asked: str, folders: str, state: str, sent: str, left: str }
+
+pub fn TreeAsk.new() -> TreeAsk { TreeAsk { asked: "", folders: "", state: "", sent: "", left: "" } }
+
+/// A repository that can have a worktree. `rel` is its folder from the project's, when it lies inside.
+pub struct TreeRepo { path: str, name: str, rel: str }
+
+/// As many as T3's server takes by itself.
+priv const TREE_ALL: u64 = 8
+
+/// The tracked repositories. One without a commit has nothing to check out.
+pub fn tree_choices(raw: str, root: str) -> Vec<TreeRepo> {
+    let out: Vec<TreeRepo> = []
+    let home = "${tree_slashed(root)}/"
+    for (_, f) in json_each(json_at(raw, "folders")) {
+        if json_text(f, "state") != "git" || json_at(f, "hasCommits") == "false" { continue }
+        let path = json_text(f, "path")
+        let full = tree_slashed(path)
+        out.push(TreeRepo { path, name: json_text(f, "name"), rel: if home.len() > 1 && full.starts_with(home) { full[home.len()..full.len()].clone() } else { "" } })
+    }
+    out
+}
+
+priv fn tree_slashed(path: str) -> str { let t = path.replace("\\", "/"); if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t } }
+
+/// The chosen ones, what the button says, and whether there are too many to take them all unasked. `chosen` is empty before the first choice.
+pub fn tree_picked(all: Vec<TreeRepo>, chosen: str) -> (Vec<str>, str, bool) {
+    let want: Vec<str> = [unquoted(v) for (_, v) in json_each(chosen)]
+    let few = all.len() <= TREE_ALL
+    let on: Vec<str> = [r.path.clone() for r in all if if chosen.is_empty() { few } else { want.contains(r.path) }]
+    let asks = chosen.is_empty() && !few
+    let n = on.len()
+    let said = if asks { "Choose repositories" } else if n == 0 { "No repositories" } else if n != 1 && n == all.len() { "All repositories" } else if n == 1 { "1 repository" } else { "$n repositories" }
+    (on, said, asks)
+}
+
+priv fn App.tree_key(s: App) -> str { "${s.machine_id()}\u{0}${s.home}" }
+
+/// What this device keeps about the project: `chosenByProject` or `baseBranchByProject`, as T3 keeps it.
+priv fn App.tree_kept(s: App, what: str) -> str {
+    let key = s.tree_key()
+    for (k, v) in json_each(json_at(s.set_raw("d:@repos"), "state.$what")) { if k == key { return v.clone() } }
+    ""
+}
+
+priv fn App.tree_keep(mut s: App, what: str, value: str) {
+    let key = s.tree_key()
+    let parts: Vec<str> = []
+    for group in ["chosenByProject", "baseBranchByProject"] {
+        let list: Vec<str> = []
+        for (k, v) in json_each(json_at(s.set_raw("d:@repos"), "state.$group")) { if group != what || k != key { list.push("${quote(k)}:$v") } }
+        if group == what { list.push("${quote(key)}:$value") }
+        parts.push("\"$group\":{${joined(list, ",")}}")
+    }
+    s.set_put("d:@repos", "{\"state\":{${joined(parts, ",")}},\"version\":0}")
+}
+
+/// The branch its repositories start from where they have it.
+pub fn App.tree_base(s: App) -> str { unquoted(s.tree_kept("baseBranchByProject")) }
+
+/// Whether the project has a repository besides its own folder. Until the server has said, it decides.
+pub fn App.tree_tracks(s: App) -> bool {
+    if !s.tracks_folders(s.home) { return false }
+    let raw = s.menus.spot.ask.folders.clone()
+    if raw.is_empty() { return true }
+    for (_, f) in json_each(json_at(raw, "folders")) { if json_text(f, "state") == "git" { return true } }
+    false
+}
+
+/// Whether a new thread here can choose where it works: a repository, or a folder with some in it.
+pub fn App.tree_modes(s: App) -> bool { !s.no_repo() || (!s.root().is_empty() && s.tree_tracks()) }
+
+/// The part of a launch that names the chosen repositories. Before a choice the server takes its own.
+pub fn App.tree_named(s: App) -> str {
+    let chosen = s.tree_kept("chosenByProject")
+    if chosen.is_empty() || !s.tracks_folders(s.home) { return "" }
+    let list: Vec<str> = []
+    if s.menus.spot.ask.folders.is_empty() { for (_, v) in json_each(chosen) { list.push(unquoted(v)) } } else { let (on, _, _) = tree_picked(s.tree_list(), chosen); list = on.clone() }
+    ",\"repositories\":[${joined(["{\"path\":${quote(p)}}" for p in list], ",")}]"
+}
+
+priv fn App.tree_list(s: App) -> Vec<TreeRepo> {
+    let p = s.project(s.home)
+    tree_choices(s.menus.spot.ask.folders, if p == std.u64.MAX { "" } else { s.projects[p].root.clone() })
+}
+
+/// Asks for the folders of a new thread's project, once for each project and connection.
+pub fn App.tree_needs(mut s: App) {
+    if s.lost || s.shell == 0 || !s.open.is_empty() || s.home.is_empty() || !s.tracks_folders(s.home) { return }
+    let who = "${s.shell} ${s.home}"
+    if s.menus.spot.ask.asked == who { return }
+    if !s.menus.spot.ask.asked.ends_with(" ${s.home}") { s.menus.spot.ask.folders = "" }
+    s.menus.spot.ask.asked = who
+    let _ = s.ask("comp:tree-folders:${s.home}", "workspace.listFolders", "{\"projectId\":${quote(s.home)}}")
+}
+
+// The button and its list
+
+/// The line under a new thread with the button for its repositories, and without what a plain folder cannot offer.
+pub fn App.tree_strip(s: App, strip: str) -> str {
+    if !s.tree_modes() { return tree_bare(strip) }
+    let spot: view Spot = s.menus.spot
+    if !spot.fresh || !spot.tree.is_empty() { return strip.clone() }
+    let list = s.tree_list()
+    let at = strip.find("<div class=\"flex items-center gap-1 min-w-0 flex-initial justify-end @xl/composer-surface:ml-auto\">") ?? return strip.clone()
+    let end = strip[at..strip.len()].find("<button type=\"button\" class=\"relative inline-flex cursor-pointer select-none items-center justify-center") ?? return strip.clone()
+    let tail: str = strip[at + end..strip.len()].clone()
+    let branch: str = strip[at..at + end].clone()
+    let ours = ""
+    if !list.is_empty() {
+        let (_, said, asks) = tree_picked(list, s.tree_kept("chosenByProject"))
+        let class_at = tail.find("class=\"") ?? 0
+        let class_end = tail.find_from("\"", class_at + 7) ?? class_at + 7
+        let class: str = tail[class_at + 7..class_end].clone()
+        class = "${class.replace(" ms-auto min-w-0 shrink-0", "").replace(" justify-center", "")} min-w-0 flex-initial justify-start${if asks { " text-warning-foreground dark:text-warning-foreground" } else { "" }}"
+        let on = s.kit.layer == "menu:work-tree-repos"
+        ours = "<button type=\"button\" class=\"$class\" data-k=\"tree-repos\" aria-label=\"Repositories in the new worktree: $said\" data-composer-context-control=\"true\" tabindex=\"0\" aria-haspopup=\"menu\" aria-expanded=\"${yes(on)}\"${if on { " data-popup-open=\"\" data-pressed=\"\"" } else { "" }} data-slot=\"menu-trigger\" data-act=\"menu-tree-repos\">${icon("folder-git-2", "size-3 shrink-0")}<span data-composer-label=\"true\" class=\"min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0\"><span data-composer-label-motion=\"true\" class=\"block w-full min-w-0 truncate [text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible max-w-[240px] transition-opacity duration-180 ease-drawer group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none\">$said</span></span></button>"
+    }
+    if s.no_repo() {
+        let base = s.tree_base()
+        branch = "<span class=\"min-w-0 flex-initial truncate px-1.75 @xl/composer-surface:ml-auto\" data-composer-context-control=\"true\">${if base.is_empty() { "Each repository starts from its own default branch" } else { "Repositories start from ${esc(base)} where they have it" }}</span>"
+    }
+    "${strip[0..at]}$ours$branch$tail"
+}
+
+/// The same line for a folder without a repository: only its machine and what the agent may do.
+pub fn tree_bare(strip: str) -> str {
+    let near = strip.find("<div class=\"contents @xl/composer-surface:hidden\">") ?? return strip.clone()
+    let mark = "@xl/composer-surface:flex flex-1\">"
+    let wide = (strip.find(mark) ?? return strip.clone()) + mark.len()
+    let space = strip.find("aria-label=\"Workspace\"") ?? return strip.clone()
+    let last = strip.find("aria-label=\"Permissions:") ?? return strip.clone()
+    if wide > space || space > last || near > wide { return strip.clone() }
+    let from = strip[0..space].rfind("<button ") ?? return strip.clone()
+    let to = strip[0..last].rfind("<button ") ?? return strip.clone()
+    let own: str = if from > wide { strip[wide..from].clone() } else { "" }
+    let line = own.find("<div role=\"separator\"") ?? own.len()
+    let box = if line == 0 { "" } else { "<div class=\"min-h-7 min-w-10 items-center gap-1 sm:min-h-6 flex flex-1\">${own[0..line]}</div>" }
+    "${strip[0..near]}$box${strip[to..strip.len()]}"
+}
+
+priv fn v_tree_field(key: str, value: str, hint: str, name: str) -> str { "<label class=\"block min-w-0 shrink-0 cursor-text px-2 pt-1.5 pb-1\"><div class=\"relative -translate-y-px border-b border-border/70 pb-1.5 transition-colors focus-within:border-ring\">${icon("search", "pointer-events-none absolute top-1.5 left-0 size-4 shrink-0 text-muted-foreground/55")}<input data-slot=\"input\" data-k=\"in:$key\" data-set=\"$key\" data-live=\"\" type=\"text\" autocomplete=\"off\" spellcheck=\"false\" dir=\"${if key == "tree:base" { "ltr" } else { "auto" }}\" aria-label=\"$name\" placeholder=\"$hint\" class=\"h-6.5 w-full min-w-0 bg-transparent pl-5 text-sm leading-6.5 outline-none placeholder:text-placeholder\" value=\"${esc(value)}\"></div></label>" }
+
+pub fn App.v_tree_repos(s: App) -> str {
+    let list = s.tree_list()
+    let (on, _, asks) = tree_picked(list, s.tree_kept("chosenByProject"))
+    let many = list.len() > 8
+    let find = seek_fold(s.typed("tree:find", "").trim())
+    let label = "px-2 py-1.5 font-medium text-muted-foreground text-xs"
+    let line = "<div role=\"separator\" aria-orientation=\"horizontal\" class=\"mx-2 my-1 h-px bg-border\" data-slot=\"menu-separator\"></div>"
+    let rows = ""
+    let tall: i64 = 28 + 56 + 9 + 8
+    for r in list {
+        let short = if r.rel.is_empty() { r.path.clone() } else { r.rel.clone() }
+        if !find.is_empty() && !seek_fold(r.name).contains(find) && !seek_fold(short).contains(find) { continue }
+        tall += 28
+        rows.push(w_check("tree-repo", r.path, on.contains(r.path), "<span data-slot=\"menu-item-label\" class=\"min-w-0 truncate\" dir=\"auto\">${esc(r.name)}</span>${if r.rel.is_empty() || r.rel == r.name { "" } else { "<span class=\"ms-auto shrink-0 ps-4 text-secondary-label tabular-nums\" data-slot=\"menu-item-detail\">${esc(r.rel)}</span>" }}").replace("items-center gap-2\"><span data-slot=\"menu-item-label\"", "items-baseline gap-2\"><span data-slot=\"menu-item-label\""))
+    }
+    if rows.is_empty() { rows = w_none("No repositories match"); tall += 28 }
+    let base = ""
+    if s.no_repo() { base = "$line<div role=\"group\"><div class=\"$label\" data-slot=\"menu-label\">Start from this branch where a repository has it</div>${v_tree_field("tree:base", s.tree_base(), "Each repository's default branch", "Base branch")}</div>"; tall += 75 }
+    if many { tall += 40 }
+    let all = "<div role=\"menuitem\" tabindex=\"-1\" data-slot=\"menu-item\" class=\"${p_work_c_item()}\" ${if on.len() == list.len() { "aria-disabled=\"true\" data-disabled=\"\"" } else { "data-act=\"tree-repo-all\"" }}>Select all</div>"
+    let none = "<div role=\"menuitem\" tabindex=\"-1\" data-slot=\"menu-item\" class=\"${p_work_c_item()}\" ${if on.is_empty() && !s.tree_kept("chosenByProject").is_empty() { "aria-disabled=\"true\" data-disabled=\"\"" } else { "data-act=\"tree-repo-none\"" }}>Select none</div>"
+    let body = "${if many { v_tree_field("tree:find", s.typed("tree:find", ""), "Filter repositories", "Filter repositories") } else { "" }}<div role=\"group\"><div class=\"$label\" data-slot=\"menu-label\">${if asks { "Choose the repositories this thread works on" } else { "Each gets its own worktree on the thread's branch" }}</div>$rows</div>$base$line$all$none"
+    "<div class=\"z-[130]\" style=\"${s.near(tall, .Above, false)};--available-height:${s.menus.ay / 100 - 16}px\">${p_menus_popup(body).replace("data-align=\"end\"", "data-align=\"start\"")}</div>"
+}
+
+pub fn App.tree_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-tree-repos" => {
+            if s.kit.layer == "menu:work-tree-repos" { s.close_layer(); return true }
+            s.type_off("tree:")
+            // They are read again each time, as a repository may have come since.
+            s.menus.spot.ask.asked = " ${s.home}"
+            s.show_layer("menu:work-tree-repos", "")
+            s.dom.tell('J', "set-focus", "tree:find")
+        },
+        "tree-repo" | "tree-repo-all" | "tree-repo-none" => {
+            let list = s.tree_list()
+            let (on, _, _) = tree_picked(list, s.tree_kept("chosenByProject"))
+            let next: Vec<str> = [r.path.clone() for r in list if if name == "tree-repo" { (r.path == id) != on.contains(r.path) } else { name == "tree-repo-all" }]
+            s.tree_keep("chosenByProject", std.json.encode<Vec<str>>(next))
+        },
+        "tree-lay-yes" => s.lay_approve(),
+        "tree-lay-no" => { s.menus.spot.ask.state = ""; s.close_layer() },
+        _ => return false,
+    }
+    true
+}
+
+/// The branch was typed.
+pub fn App.tree_typed(mut s: App, value: str) { s.tree_keep("baseBranchByProject", quote(value.trim())) }
