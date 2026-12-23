@@ -1,0 +1,622 @@
+/// The card beside a conversation, put together as T3 Code does: the blocks the reader switched on, in the reader's
+/// order, and in a low window only as much of them as fits. The sections that only this card has are drawn here too:
+/// the automations that write to the thread, the agent's tasks and what is left of its plan.
+namespace hemo
+
+/// A task list of the open thread. `by` is the turn that changed it last, empty when the server does not say.
+pub struct TaskList { id: str, run: str, by: str, status: str, steps: str }
+
+pub struct CardIn {
+    /// "full", "compact" or "essential", and for which content and heights that was found.
+    fit: str, fit_for: str, tall: i64, low: i64
+    lists: Vec<TaskList>, tasks_open: bool
+    /// Which limits are folded, as the browser keeps them, by agent.
+    shut: Map<str, str>
+    /// What the machine says about its agents and hubs, and on which connection that was asked.
+    agents: str, hubs: str, line: u64, stream: u64
+    /// The same for the list of automations.
+    tasks_line: u64, tasks_stream: u64
+    /// The automation something is being done with.
+    busy: str
+    /// The agent whose usage may be read, once that is asked, and whether the answer is on its way.
+    ask: str, allows: bool, saving: bool
+}
+
+pub fn CardIn.new() -> CardIn { CardIn { fit: "full", fit_for: "", tall: 0, low: 0, lists: [], tasks_open: false, shut: Map.new(), agents: "", hubs: "", line: 0, stream: 0, tasks_line: 0, tasks_stream: 0, busy: "", ask: "", allows: true, saving: false } }
+
+/// Another thread was opened: only its own part is forgotten.
+pub fn App.card_leave(mut s: App) { s.talk.card.lists = []; s.talk.card.tasks_open = false; s.talk.card.busy = "" }
+
+// Which blocks, and in which order
+
+/// Id, the group whose section it shares with its neighbours, and its name.
+priv const CARD_BLOCKS: str = "environment|Workspace|Environment\nworkspace|Workspace|Local checkout or worktree\nopenIn|Workspace|Open in editor\nscripts|Workspace|Project scripts\nbranch|Version Control|Branch and pull request\ngit|Version Control|Git actions\nrepositories|Version Control|Repositories\nservers||Servers\nautomations||Automations\nrelationships||Lineage and side chats\ntasks||Agent tasks\nusage||Usage limits\ncontext||Context window\nmachineLoad||Machine load"
+
+priv fn card_ids() -> Vec<str> { [l[0..l.find("|") ?? 0].clone() for l in CARD_BLOCKS.split("\n")] }
+
+priv fn card_about(id: str) -> (str, str) {
+    for l in CARD_BLOCKS.split("\n") { let p = l.split("|"); if p[0] == id { return (p[1].clone(), p[2].clone()) } }
+    ("", id.clone())
+}
+
+priv fn card_place(all: Vec<str>, id: str) -> u64 { for i in 0..all.len() { if all[i] == id { return i } }; std.u64.MAX }
+
+/// The saved order first. A block it does not mention, one that came later, stands after its usual neighbour.
+pub fn App.card_order(s: App) -> Vec<str> {
+    let usual = card_ids()
+    let out: Vec<str> = []
+    for (_, v) in json_each(s.set_raw("d:threadDetailsOrder")) { let id = unquoted(v); if usual.contains(id) && !out.contains(id) { out.push(id) } }
+    for i in 0..usual.len() {
+        if out.contains(usual[i]) { continue }
+        let to = if i == 0 { 0u64 } else { card_place(out, usual[i - 1]) + 1 }
+        out.insert(to, usual[i].clone()) ?? {}
+    }
+    out
+}
+
+/// Moves a block to where another one is. The usual order is kept as none.
+pub fn App.card_move(mut s: App, id: str, to: str) {
+    let all = s.card_order()
+    let from = card_place(all, id)
+    let at = card_place(all, to)
+    if from == std.u64.MAX || at == std.u64.MAX || from == at { return }
+    let it = all.remove(from) ?? id.clone()
+    all.insert(at, it) ?? {}
+    let raw = ""
+    if all != card_ids() { for a in all { raw.push("${if raw.is_empty() { "" } else { "," }}${quote(a)}") } }
+    s.set_put("d:threadDetailsOrder", "[$raw]")
+}
+
+pub fn App.card_usual(s: App) -> bool { s.card_order() == card_ids() }
+
+/// Everything as it was at first, also what the retired switch in Labs turned on.
+pub fn App.card_reset(mut s: App) {
+    s.set_put("d:threadDetailsItems", "{}")
+    s.set_put("d:threadDetailsOrder", "[]")
+    s.set_put("d:threadDetailsUsageEnabled", "false")
+}
+
+// How much fits
+
+/// What decides the height, apart from lists that scroll.
+pub fn App.card_key(s: App) -> str {
+    let out = s.open.clone()
+    for id in s.card_order() { out.push(",$id") }
+    for id in ["environment", "workspace", "openIn", "scripts", "branch", "gitActions", "repositories", "changes", "servers", "automations", "lineage", "sideChats", "tasks", "usage", "context", "machineLoad"] { out.push(if s.detail_on(id) { "1" } else { "0" }) }
+    for f in s.talk.kin.folds { out.push("-$f") }
+    out
+}
+
+priv fn App.card_fits(s: App, key: str) -> str { if s.talk.card.fit_for == key { s.talk.card.fit.clone() } else { "full" } }
+
+pub fn App.card_whole(s: App) -> bool { s.card_fits(s.card_key()) == "full" }
+
+/// The browser measured the card as it was drawn: how high it is, and how high it may be.
+pub fn App.card_measured(mut s: App, key: str, value: str) {
+    let p = value.split(" ")
+    if p.len() != 3 || key != s.card_key() { return }
+    if s.talk.card.fit_for != key { s.talk.card.fit_for = key.clone(); s.talk.card.fit = "full"; s.talk.card.tall = 0; s.talk.card.low = 0 }
+    let high = p[1].parse_i64() ?? 0
+    let room = p[2].parse_i64() ?? 0
+    if p[0] == "full" { s.talk.card.tall = high } else if p[0] == "compact" { s.talk.card.low = high }
+    s.talk.card.fit = card_density(room, s.talk.card.tall, s.talk.card.low)
+}
+
+pub fn card_density(room: i64, full: i64, compact: i64) -> str { if full == 0 || full <= room { "full" } else if compact == 0 || compact <= room { "compact" } else { "essential" } }
+
+// Putting it together
+
+/// What stands in a block of T3's own markup.
+priv fn card_inside(units: str, id: str) -> str {
+    let open = "<div data-thread-details-block=\"true\">"
+    let from = (units.find_from(open, units.find("data-thread-details-block-id=\"$id\"") ?? return "") ?? return "") + open.len()
+    let at = from
+    let deep: i64 = 1
+    for _ in 0..100000u64 {
+        let shut = units.find_from("</div>", at) ?? return ""
+        let more = units.find_from("<div", at) ?? units.len()
+        if more < shut { deep += 1; at = more + 4; continue }
+        deep -= 1
+        if deep == 0 { return units[from..shut].clone() }
+        at = shut + 6
+    }
+    ""
+}
+
+priv const CARD_UNIT: str = "<div data-thread-details-unit=\"true\" class=\"not-has-[[data-thread-details-block]&gt;*]:hidden"
+priv const CARD_LINED: str = " border-border/65 [[data-thread-details-unit]:has([data-thread-details-block]&gt;*)~&amp;]:border-t"
+priv const CARD_GRIP: str = "z-10 flex h-8 w-2.5 cursor-grab touch-none items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 outline-none hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring group-hover/block:opacity-100 active:cursor-grabbing data-dragging:opacity-100 pointer-coarse:hidden"
+
+priv fn block_row(id: str, name: str, alone: bool, body: str) -> str {
+    let grip = "<button type=\"button\" tabindex=\"0\" aria-roledescription=\"sortable\" aria-describedby=\"card-grips\" aria-label=\"Move $name\" data-card-grip=\"$id\" class=\"$CARD_GRIP ${if alone { "start-0 top-2 group-has-[[data-thread-details-compact-rows]]/block:h-6" } else { "-start-2 top-0" }}\" style=\"position: absolute;\">${icon("grip-vertical", "size-3")}</button>"
+    "<div data-k=\"block:$id\" data-thread-details-block-id=\"$id\" class=\"group/block relative has-[&gt;div:last-child:empty]:hidden has-[&gt;button[data-dragging]]:opacity-40\">$grip<div data-thread-details-block=\"true\">$body</div></div>"
+}
+
+priv fn App.card_block(s: App, id: str, units: str, fit: str) -> str {
+    let full = fit == "full"
+    let thread = full && !s.open.is_empty()
+    match id {
+        "environment" | "workspace" => if full && s.detail_on(id) { card_inside(units, id) } else { "" },
+        "openIn" => if fit != "essential" && s.detail_on(id) { card_inside(units, id) } else { "" },
+        "scripts" | "branch" => if s.detail_on(id) { card_inside(units, id) } else { "" },
+        "repositories" => if fit != "essential" { card_inside(units, id) } else { "" },
+        "servers" => if thread && s.detail_on(id) { s.v_servers() } else { "" },
+        "automations" => if thread && s.detail_on(id) { s.v_card_automations() } else { "" },
+        "relationships" => if thread { s.v_lineage() } else { "" },
+        "tasks" => if s.detail_on(id) { s.v_card_tasks(full) } else { "" },
+        "usage" => if s.detail_on(id) { s.v_card_usage() } else { "" },
+        _ => card_inside(units, id),
+    }
+}
+
+/// The card's content from the blocks T3's markup came with and those drawn here. Sections with a name fold under it.
+pub fn App.card_laid(s: App, units: str) -> str {
+    let key = s.card_key()
+    let fit = s.card_fits(key)
+    let out = ""
+    let group = ""
+    let rows = ""
+    let nth: Map<str, i64> = Map.new()
+    let ids = s.card_order()
+    ids.push("")
+    for id in ids {
+        let (own, name) = card_about(id)
+        let body = if id.is_empty() { "" } else { s.card_block(id, units, fit) }
+        if body.is_empty() && !id.is_empty() { continue }
+        if !rows.is_empty() && own != group {
+            let n = nth.get(group) ?? 0
+            nth.insert(group.clone(), n + 1)
+            let shut = s.talk.kin.folds.contains(group)
+            // A low window has no room for the names.
+            let line = if fit == "full" || shut { "<div data-thread-details-block=\"true\" class=\"flex min-w-0\">${card_head(group, group, "", shut)}</div>" } else { "" }
+            out.push("$CARD_UNIT${if group == "Version Control" && fit != "full" { "" } else { CARD_LINED }}\" data-k=\"$group-$n\"><section aria-label=\"$group\" class=\"px-2 pt-2 pb-2.5 has-[&gt;div:last-child:empty]:hidden\">$line${if shut { "" } else { "<div class=\"flex flex-col\">$rows</div>" }}</section></div>")
+            rows = ""
+        }
+        if id.is_empty() { break }
+        group = own.clone()
+        if own.is_empty() { out.push("$CARD_UNIT$CARD_LINED\" data-k=\"$id\">${block_row(id, name, true, body)}</div>") } else { rows.push(block_row(id, name, false, body)) }
+    }
+    "<div class=\"contents\" data-card-key=\"${esc(key)}\" data-card-fit=\"$fit\">$out</div>"
+}
+
+/// The card around it, with what its grips say and the button that is there when it shows nothing.
+pub fn App.v_card_frame(s: App, units: str) -> str {
+    let room = if s.roomy() { "calc(100dvh - 76px)" } else { "calc(100dvh - 6.5rem)" }
+    p_details_card(s.card_laid(units)).replace("max-height: 824px;", "max-height: $room;").replace("<div style=\"display: none;\">To pick", "<div id=\"card-grips\" style=\"display: none;\">To pick").replace("<div role=\"status\" aria-live=\"assertive\"", "<div role=\"status\" data-card-says aria-live=\"assertive\"").replace("/details-items:hidden\"><button type=\"button\"", "/details-items:hidden\"><button type=\"button\" data-act=\"menus-card\"")
+}
+
+/// "Show in thread details", from a right click on the card.
+pub fn App.v_card_menu(s: App) -> str {
+    let rows = "<div role=\"group\"><div data-slot=\"menu-label\" class=\"px-2 py-1.5 font-medium text-muted-foreground text-xs\">Show in thread details</div>"
+    let same = s.card_usual()
+    for (id, name, on) in s.details_list() { rows.push(w_check("menus-card-item", id, s.detail_on(id), esc(name))); if s.detail_on(id) != on { same = false } }
+    rows.push("</div>${p_menus_item_line()}${marked(p_menus_item("menus-card-reset", "@", "Reset to default").replace("data-act=\"menus-do\"", "data-act=\"menus-card-reset\""), if same { "data-disabled=\"\" aria-disabled=\"true\"" } else { "" })}")
+    let tall: i64 = 524
+    // It opens to the left of the pointer where the right has no room for it.
+    let turned = s.menus.wide - s.menus.ax < 23800
+    "<div class=\"z-[130]\" style=\"${s.near(tall, .Below, turned)}\">${p_menus_popup(rows)}</div>"
+}
+
+// The agent's tasks
+
+pub fn App.card_shot(mut s: App, p: std.json.Cursor) fails { std.json.Bad } {
+    s.talk.card.lists = []
+    if p.opt_field("plans")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.card_plan(x)? } } }
+}
+
+pub fn App.card_plan(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    if x.str_or("kind", "")? != "todo_list" { return }
+    let (run, by, steps) = ("", "", "[]")
+    text(x, "runId", mut run)?
+    text(x, "reportedByRunId", mut by)?
+    if x.opt_field("steps")? is .Some(v) { steps = std.text.from_utf8_lossy(v.raw()?) }
+    let it = TaskList { id: x.str_or("id", "")?, run, by, status: x.str_or("status", "")?, steps }
+    for i in 0..s.talk.card.lists.len() { if s.talk.card.lists[i].id == it.id { s.talk.card.lists[i] = it; return } }
+    s.talk.card.lists.push(it)
+}
+
+priv fn card_lives(status: str) -> bool { one_of("preparing queued starting running waiting", status) }
+
+/// The steps of the newest list: words, state and how long each took. A step that was under way when its turn ended has not started.
+pub fn App.card_steps(s: App) -> Vec<(str, str, str, i64)> {
+    let best = std.u64.MAX
+    let rank: i64 = -2
+    for i in 0..s.talk.card.lists.len() {
+        let l: view TaskList = s.talk.card.lists[i]
+        if l.status == "superseded" { continue }
+        let at = s.run_at(l.run)
+        let n: i64 = if at == std.u64.MAX { -1 } else { at.to_i64() }
+        if n >= rank { best = i; rank = n }
+    }
+    let out: Vec<(str, str, str, i64)> = []
+    if best == std.u64.MAX { return out }
+    let l: view TaskList = s.talk.card.lists[best]
+    let at = s.run_at(if l.by.is_empty() { l.run } else { l.by })
+    let live = at == std.u64.MAX || card_lives(s.runs[at].status)
+    if !live && l.by.is_empty() { for r in s.runs { if card_lives(r.status) { live = true } } }
+    for (_, x) in json_each(l.steps) {
+        let state = json_text(x, "status")
+        if !live && state == "running" { state = "pending" }
+        out.push((json_text(x, "id"), json_text(x, "text"), state, if json_at(x, "durationMs").is_empty() { -1 } else { json_i64(x, "durationMs") }))
+    }
+    out
+}
+
+/// Folded, or in a low window, only the step it is at.
+pub fn App.v_card_tasks(s: App, full: bool) -> str {
+    let steps = s.card_steps()
+    if s.open.is_empty() || steps.is_empty() { return "" }
+    let done: u64 = 0
+    let now = std.u64.MAX
+    for i in 0..steps.len() { if steps[i].2 == "completed" { done += 1 }; if now == std.u64.MAX && steps[i].2 == "running" { now = i } }
+    if now == std.u64.MAX { for i in 0..steps.len() { if steps[i].2 == "pending" { now = i; break } } }
+    let count = "<span class=\"text-2xs font-medium tabular-nums ${if done == steps.len() { "text-success-foreground" } else { "text-muted-foreground" }}\">$done/${steps.len()}</span>"
+    if !full {
+        let label = if now == std.u64.MAX { "All done" } else { esc(steps[now].1) }
+        return "<section aria-label=\"Tasks\" data-thread-details-compact-rows=\"true\" class=\"px-2 pt-2 pb-2.5\"><div class=\"flex h-6 min-w-0 items-center gap-2 px-2.5 text-xs\"><span class=\"shrink-0 text-muted-foreground\">Tasks</span><span class=\"min-w-0 flex-1 truncate text-left text-foreground/80\" dir=\"auto\">$label</span>$count</div></section>"
+    }
+    let open = s.talk.card.tasks_open
+    let rows = if !open && now == std.u64.MAX { "<li class=\"px-2.5 py-1 text-muted-foreground/60\">All done</li>" } else { "" }
+    for i in 0..steps.len() {
+        if !open && i != now { continue }
+        let (id, words, state, ms) = steps[i].clone()
+        let (ink, glyph, said, name) = match state {
+            "completed" => ("text-success", "check", "text-muted-foreground/60", "Completed"),
+            "running" => ("text-primary", "circle-dot", "text-foreground/90", "Running"),
+            _ => ("text-muted-foreground/40", "circle", "text-muted-foreground", "Pending"),
+        }
+        rows.push("<li data-k=\"${esc(id)}\" class=\"flex min-w-0 items-start gap-2 px-2.5 py-1\"><span aria-hidden=\"true\" class=\"flex h-4 shrink-0 items-center [&amp;&gt;svg]:size-3.5 $ink\">${icon(glyph, "")}</span><span class=\"min-w-0 flex-1 wrap-anywhere $said\"><span class=\"sr-only\">$name: </span>${esc(words)}</span>${if ms < 0 { "" } else { "<span class=\"shrink-0 text-3xs/4 text-muted-foreground/50 tabular-nums\">${took(ms)}</span>" }}</li>")
+    }
+    let fold = v_button("ghost-muted:micro", "talk-card-tasks", "", "aria-expanded=\"$open\" aria-label=\"${if open { "Collapse" } else { "Expand" }} tasks, $done of ${steps.len()} completed\"", "$count${icon("chevron-down", "size-3 shrink-0 transition-transform${if open { "" } else { " -rotate-90" }}")}")
+    "<section aria-labelledby=\"card-tasks\" class=\"px-2 pt-2 pb-2.5\"><div class=\"mb-1 flex min-h-8 min-w-0 items-center justify-between gap-2 px-2.5\"><h3 id=\"card-tasks\" class=\"min-w-0 truncate text-2xs font-medium text-muted-foreground select-none\">Tasks</h3><div class=\"flex shrink-0 items-center gap-1\">$fold</div></div><ul data-thread-details-task-list class=\"relative flex max-h-48 flex-col overflow-y-auto text-xs\">$rows</ul></section>"
+}
+
+// Automations that write to this thread
+
+/// "Daily at 9:00 AM GMT+5:30 · next in 5m". The words after the point say what holds it back.
+priv fn App.card_plan_said(s: App, t: str, zone: str) -> str {
+    let held = json_text(t, "blockedByPolicy")
+    let next = json_text(t, "nextRunAt")
+    let on = json_at(t, "enabled") == "true"
+    "${s.task_plan_said(t, zone)}${if !held.is_empty() { " · $held" } else if on && !next.is_empty() { " · next ${task_near(next, s.now)}" } else if on { "" } else { " · paused" }}"
+}
+
+pub fn App.v_card_automations(s: App) -> str {
+    let raw = s.set_data("tasks")
+    let wrong = s.pages.settings.wrong.get("tasks") ?? ""
+    let may = s.may_here("orchestration:operate")
+    let rows = ""
+    let n: u64 = 0
+    for (_, t) in json_each(json_at(raw, "tasks")) {
+        if json_text(t, "threadId") != s.open { continue }
+        n += 1
+        let id = json_text(t, "id")
+        let title = json_text(t, "title")
+        let on = json_at(t, "enabled") == "true"
+        let ran = task_ran(t)
+        let dot = match ran { "running" => "bg-sky-500", "queued" => "bg-amber-500", "succeeded" => "bg-emerald-500", "failed" => "bg-destructive", _ => "bg-muted-foreground/40" }
+        let said = esc(s.card_plan_said(t, json_text(raw, "timeZone")))
+        let off = !may || !s.talk.card.busy.is_empty()
+        let run = if json_text(t, "schedule.type") == "webhook" { "" } else { "<button type=\"button\" class=\"$CARD_CTL$CARD_ICON border-transparent bg-transparent text-foreground/80 hover:bg-black/[0.035] dark:hover:bg-white/[0.08]\" aria-label=\"Run ${esc(title)} now\" title=\"Run now\" data-act=\"talk-card-run\" data-id=\"${esc(id)}\"${if off || json_text(t, "lastRunStatus") == "running" { " disabled" } else { "" }}>${icon("play", "size-3.5")}</button>" }
+        rows.push("<li data-k=\"${esc(id)}\" class=\"group flex items-center rounded-lg py-1.5 gap-2.5 px-2.5 text-left\"><span class=\"relative inline-flex size-4 shrink-0 items-center justify-center\">${icon("calendar-clock", "size-4 shrink-0 text-muted-foreground")}<span class=\"absolute -right-1 -top-1 size-1.5 rounded-full $dot\" aria-hidden=\"true\"></span></span><div class=\"min-w-0 flex-1\" title=\"${esc(title)}\n$said\"><span class=\"block truncate text-sm font-medium text-foreground/80\" dir=\"auto\">${esc(title)}</span><p class=\"truncate text-2xs text-muted-foreground\">$said</p></div><button type=\"button\" class=\"$CARD_CTL$CARD_ICON border-transparent bg-transparent text-foreground/80 hover:bg-black/[0.035] dark:hover:bg-white/[0.08]\" aria-label=\"Edit ${esc(title)}\" title=\"Edit automation\" data-act=\"talk-card-edit\" data-id=\"${esc(id)}\">${icon("pencil", "size-3.5")}</button>$run${v_switch(on, "${if on { "Pause" } else { "Resume" }} $title", "talk-card-flip", id, off)}</li>")
+    }
+    if n == 0 && wrong.is_empty() { return "" }
+    let manage = "<button type=\"button\" class=\"$CARD_CTL$CARD_ICON border-transparent bg-transparent text-foreground/80 hover:bg-black/[0.035] dark:hover:bg-white/[0.08]\" aria-label=\"Manage scheduled tasks\" title=\"Manage scheduled tasks\" data-act=\"talk-card-manage\">${icon("settings-2", "size-3.5")}</button>"
+    let bad = if wrong.is_empty() { "" } else { "<p class=\"px-2.5 py-1.5 text-2xs text-destructive\">Could not load automations: ${esc(wrong)}</p>" }
+    s.card_part("Automations", "Automations", "$n", manage, "<ul class=\"m-0 max-h-[13.5rem] list-none overflow-y-auto p-0\">$rows</ul>$bad")
+}
+
+/// Called on every paint: what the sections follow while they are switched on.
+pub fn App.card_needs(mut s: App) {
+    if s.lost || s.shell == 0 { return }
+    let tasks = s.details && s.detail_on("automations")
+    if tasks && s.talk.card.tasks_line != s.shell {
+        s.talk.card.tasks_line = s.shell
+        s.talk.card.tasks_stream = s.ask("talk:card-tasks", "scheduledTasks.subscribe", "{}")
+    } else if !tasks && s.talk.card.tasks_line == s.shell {
+        let id = s.talk.card.tasks_stream
+        s.talk.card.tasks_line = 0
+        s.hang_up(id)
+    }
+    let wants = s.details && s.detail_on("usage")
+    if wants && s.talk.card.line != s.shell {
+        s.talk.card.line = s.shell
+        s.talk.card.stream = s.ask("talk:card-plans", "subscribeServerConfig", PLANS_SLIM)
+    } else if !wants && s.talk.card.line == s.shell {
+        let id = s.talk.card.stream
+        s.talk.card.line = 0
+        s.hang_up(id)
+    }
+}
+
+/// The machine told about its agents or its hubs.
+pub fn App.card_heard(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    for name in ["config", "payload"] {
+        if v.opt_field(name)? is .Some(load) {
+            if !(load.kind()? is .Object) { continue }
+            if load.opt_field("providers")? is .Some(list) { s.talk.card.agents = slim_agents(mut list)? }
+            for hubs in ["usageLimitSources", "sources"] { if load.opt_field(hubs)? is .Some(list) { s.talk.card.hubs = std.text.from_utf8_lossy(list.raw()?) } }
+        }
+    }
+}
+
+/// A request of the card is over. `why` is empty when it went well.
+pub fn App.card_ended(mut s: App, what: str, why: str) {
+    if what == "plans" { return }
+    if what == "tasks" { if !why.is_empty() { s.pages.settings.wrong.insert("tasks", why.clone()) }; return }
+    if what == "access" {
+        s.talk.card.saving = false
+        if why.is_empty() { s.menus_close() } else { s.work_tell("Could not save usage access\n$why", "error") }
+        return
+    }
+    s.talk.card.busy = ""
+    if !why.is_empty() { s.work_tell("Could not ${if what == "run" { "run" } else { "update" }} automation\n$why", "error") }
+}
+
+// What is left of the agent's plan
+
+/// One line of the limits. `until` is the share of time left before some of it comes back, `gives` how much that is.
+priv struct CardLimit {
+    key: str, id: str, kind: str, label: str, left: i64, pace: str, time: i64, until: i64, ends: i64, gives: i64
+    accounts: u64, from: str, name: str, mail: bool, parts: Vec<CardLimit>
+}
+
+priv struct CardLimits { driver: str, who: str, count: u64, pool: bool, rows: Vec<CardLimit> }
+
+priv fn card_span(w: LimSpan, now: i64) -> CardLimit {
+    let gone = w.gone(now)
+    let time = w.time_left(now)
+    CardLimit { key: "${w.kind}:${w.id}", id: w.id.clone(), kind: w.kind.clone(), label: w.label.clone(), left: w.left(), pace: if gone < 0 { "" } else { lim_pace(clamp_used(w.used), gone) }, time, until: time, ends: w.ends, gives: 0, accounts: 1, from: "", name: "", mail: false, parts: [] }
+}
+
+priv fn card_sources(all: Vec<LimAccount>) -> str {
+    let out: Vec<str> = []
+    let signed = false
+    for a in all { if a.source.is_empty() { signed = true } else if !out.contains(a.source) { out.push(a.source.clone()) } }
+    if signed { out.push("Signed-in accounts") }
+    joined(out, ", ")
+}
+
+priv fn card_pooled(p: LimPool, w: LimWindow, now: i64) -> CardLimit {
+    let many = w.members.len() > 1
+    let (until, ends, gives) = (-1i64, 0i64, 0i64)
+    for r in w.resets { if r.at > now && (!many || r.restores > 0) { until = w.members[r.member].span.time_left(now); ends = r.at; gives = r.restores; break } }
+    let parts: Vec<CardLimit> = []
+    let left = w.left
+    if w.kind == "weekly" && w.columns.len() > 1 {
+        let used: i64 = 0
+        for m in w.members {
+            let one = card_span(m.span, now)
+            let a: view LimAccount = p.accounts[m.who]
+            one.key = "${w.kind}:${w.id}/${a.key}"
+            one.name = if a.name.is_empty() { a.email.clone() } else { a.name.clone() }
+            one.mail = one.name.contains("@")
+            one.from = card_sources([p.accounts[m.who].clone()])
+            used += m.span.used
+            parts.push(one)
+        }
+        if !parts.is_empty() { left = (100000000000 - used / parts.len().to_i64() + 500000000) / 1000000000 }
+    }
+    CardLimit { key: "${w.kind}:${w.id}", id: w.id.clone(), kind: w.kind.clone(), label: w.label.clone(), left, pace: w.pace.clone(), time: w.time_left, until, ends, gives, accounts: w.members.len(), from: card_sources([p.accounts[m.who].clone() for m in w.members]), name: "", mail: false, parts }
+}
+
+priv fn CardLimit.ahead(w: CardLimit) -> bool { w.pace == "ahead" && w.left > 0 && w.until >= 0 && w.left < w.until && w.until < 100 }
+
+priv fn CardLimit.tone(w: CardLimit) -> str { if w.left <= 10 { "error" } else if w.left <= 20 || w.ahead() { "warning" } else { "" } }
+
+priv fn limit_ink(tone: str) -> str { match tone { "error" => "text-error-foreground", "warning" => "text-warning-foreground", _ => "text-foreground" } }
+
+/// The accounts of a hub that serve a model: those that list it, else all of the agent.
+priv fn card_routes(hubs: Vec<str>, driver: str, model: str) -> Vec<str> {
+    let full = if lower(model).ends_with("[1m]") { model[0..model.len() - 4].clone() } else { model.clone() }
+    let cut = if full.ends_with(")") { full.rfind("(") ?? full.len() } else { full.len() }
+    let base: str = full[0..cut].clone()
+    let all: Vec<str> = []
+    for h in hubs { for (_, a) in json_each(json_at(h, "accounts")) { all.push(a.clone()) } }
+    let listed = all.any({ a => card_lists(a, base) })
+    let slug = if listed { base } else { full }
+    let serving: Vec<str> = []
+    for a in all { if card_lists(a, slug) { serving.push(json_text(a, "driver")) } }
+    let out: Vec<str> = []
+    for a in all {
+        let models = json_at(a, "models")
+        let known = models.starts_with("[")
+        let own = json_text(a, "driver")
+        let ok = if serving.is_empty() { own == driver && !(known && json_each(models).is_empty()) } else if known { card_lists(a, slug) } else { serving.contains(own) || own == driver }
+        if ok { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn card_lists(account: str, id: str) -> bool { if id.is_empty() { return false }; for (_, m) in json_each(json_at(account, "models")) { if unquoted(m) == id { return true } }; false }
+
+/// The agent this thread runs on, as the machine tells about it.
+priv fn App.card_agent(s: App) -> str {
+    let id = s.pick_now().agent
+    for (_, p) in json_each(s.talk.card.agents) { if json_text(p, "instanceId") == id { return p.clone() } }
+    ""
+}
+
+/// The limits to show, and the reason when there are none. "access" when the reader has to allow reading them first.
+priv fn App.card_limits(s: App) -> (Vec<CardLimits>, str) {
+    let out: Vec<CardLimits> = []
+    let p = s.card_agent()
+    if p.is_empty() { return (out, "") }
+    let driver = json_text(p, "driver")
+    let limits = json_at(p, "usageLimits")
+    let why = if limits.starts_with("{") { lim_notice(limits) } else { "" }
+    let end = json_text(p, "auth.endpoint")
+    let hubs: Vec<str> = []
+    if !end.is_empty() { for (_, h) in json_each(s.talk.card.hubs) { if json_text(h, "origin") == end { hubs.push(h.clone()) } } }
+    if limits.starts_with("{") && !why.is_empty() && !hubs.is_empty() {
+        // An agent that is sent to a hub has no limits of its own; the hub's accounts are what it spends.
+        let served = card_routes(hubs, driver, s.pick_now().model)
+        let good: Vec<str> = []
+        for a in served { if lim_notice(json_at(a, "usageLimits")).is_empty() { good.push(a.clone()) } }
+        if !good.is_empty() {
+            let kept = ""
+            for h in hubs { let list = ""; for (_, a) in json_each(json_at(h, "accounts")) { if served.contains(a) { list.push("${if list.is_empty() { "" } else { "," }}$a") } }; kept.push("${if kept.is_empty() { "" } else { "," }}${json_put(h, "accounts", "[$list]")}") }
+            let own = ""
+            for (_, q) in json_each(s.talk.card.agents) {
+                let mail = lower(json_text(q, "auth.email"))
+                let same = false
+                for a in good { if json_text(a, "driver") == json_text(q, "driver") && json_text(a, "workspaceId") == json_text(q, "auth.workspaceId") && !mail.is_empty() && lower(json_text(a, "email")) == mail { same = true } }
+                if same { own.push("${if own.is_empty() { "" } else { "," }}$q") }
+            }
+            let accounts = lim_accounts([LimPlace { id: "card", label: "", agents: "[$own]", hubs: "[$kept]" }])
+            for pool in lim_pools(accounts, s.now) {
+                let rows = [card_pooled(pool, w, s.now) for w in pool.shown()]
+                let count: u64 = 1
+                for w in pool.windows { if w.columns.len() > count { count = w.columns.len() } }
+                if !rows.is_empty() { out.push(CardLimits { driver: pool.driver.clone(), who: "", count, pool: true, rows }) }
+            }
+            if !out.is_empty() { why = "" }
+        }
+    } else if limits.starts_with("{") && why.is_empty() { out.push(CardLimits { driver: driver.clone(), who: "", count: 1, pool: false, rows: [card_span(w, s.now) for w in lim_spans(limits)] }) }
+    let id = json_text(p, "instanceId")
+    for (_, h) in json_each(s.talk.card.hubs) {
+        if json_text(h, "kind") != "http" { continue }
+        for (_, a) in json_each(json_at(h, "quotaAccounts")) {
+            if json_text(a, "providerInstanceId") != id { continue }
+            let rows: Vec<CardLimit> = []
+            for w in lim_spans(a) { let one = card_span(w, s.now); one.key = "${json_text(h, "id")}/${json_text(a, "id")}/${w.id}"; rows.push(one) }
+            if !rows.is_empty() { out.push(CardLimits { driver: driver.clone(), who: json_text(a, "label"), count: 1, pool: false, rows }) }
+        }
+    }
+    (out, if json_at(limits, "needsUsageAccess") == "true" { "access" } else { why })
+}
+
+priv fn App.v_card_limit(s: App, w: CardLimit, who: str) -> str {
+    let used = s.lim_used()
+    let shown = if used { 100 - w.left } else { w.left }
+    let tone = w.tone()
+    let many = w.accounts > 1
+    let word = "$shown% ${if used { "used" } else { "left" }}"
+    let title = "${w.label}: $word${if many { " across ${w.accounts} accounts" } else { "" }}"
+    let more: Vec<str> = []
+    if !w.pace.is_empty() && w.time >= 0 { more.push("${match w.pace { "ahead" => "Ahead of pace", "under" => "Under pace", _ => "On pace" }} · ${w.time}% of the window left") }
+    if w.ends > s.now { let left = left_said(w.ends - s.now); let at = s.comes_at(w.ends); more.push(if many { "+${w.gives}% in $left · $at" } else { "Resets in $left · $at" }) }
+    if !w.from.is_empty() { more.push("From ${w.from}") }
+    let account = if w.mail { "Account ${chip_letters(w.name)}" } else if w.name.is_empty() { who.clone() } else { w.name.clone() }
+    let tip = title.clone()
+    if !account.is_empty() { tip.push("\n$account") }
+    for m in more { tip.push("\n$m") }
+    let said = "${if many { title } else { "${w.label}: $word" }}"
+    for m in more { said.push(". $m") }
+    if !account.is_empty() { said.push(". $account") }
+    let wide = !w.name.is_empty() || w.label.len() > 9 || w.label.contains("·")
+    let tick = if w.time < 0 { "" } else { "<span class=\"absolute inset-y-0 w-px border-y-5 border-foreground/50\" style=\"inset-inline-start:clamp(3px, ${if used { 100 - w.time } else { w.time }}%, calc(100% - 4px))\"></span>" }
+    let name = if w.mail { v_mail_chip(w.name) } else if w.name.is_empty() { "" } else { "<span class=\"truncate text-muted-foreground\">${esc(w.name)}</span>" }
+    "<a href=\"/usage\" data-k=\"${esc(w.key)}\" data-act=\"talk-card-usage\" data-work-side=\"left\" title=\"${esc(tip)}\nOpen usage\" aria-label=\"${esc(said)}\" class=\"relative isolate flex min-h-8 min-w-[min(7rem,100%)] grow items-center justify-between gap-1 rounded-md px-2 py-1 text-foreground/80 outline-none hover:text-foreground hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-black/[0.06] dark:hover:bg-white/[0.08] dark:active:bg-white/[0.12] ${if wide { "basis-full" } else { "basis-[45%]" }}\"><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[inherit] bg-foreground/[0.035] dark:bg-foreground/[0.055]\"><span class=\"absolute inset-y-0 start-0 ${match tone { "error" => "bg-error/15", "warning" => "bg-warning/15", _ => "bg-foreground/10" }}\" style=\"width:$shown%\"></span>$tick</span><span class=\"flex min-w-0 items-center gap-1.5 wrap-anywhere\">${esc(w.label)}$name</span><span class=\"inline-flex shrink-0 items-center gap-0.5 font-medium tabular-nums ${limit_ink(tone)}${if tone.is_empty() { "" } else { " light:brightness-85" }}\">${if w.ahead() { icon("trending-up", "size-3") } else { "" }}$shown%</span></a>"
+}
+
+priv fn App.card_shut_key(s: App) -> str { "[${quote(s.menus.place)},${quote(s.pick_now().agent)}]" }
+
+/// Folded or not, as the reader left it. A list from an older version named only those that are shut.
+priv fn App.card_shut(s: App, group: str, usual: bool) -> bool {
+    let raw = s.talk.card.shut.get(s.card_shut_key()) ?? ""
+    if raw.starts_with("[") { for (_, v) in json_each(raw) { if unquoted(v) == group { return true } }; return false }
+    for (k, v) in json_each(raw) { if k == group { return v == "true" } }
+    usual
+}
+
+priv fn CardLimits.group(g: CardLimits) -> str { "[${if g.driver.is_empty() { "null" } else { quote(g.driver) }},${if g.who.is_empty() { "null" } else { quote(g.who) }}]" }
+
+/// The general weekly limits. Claude's own list also has some for single models.
+priv fn CardLimits.weekly(g: CardLimits) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.rows.len() { if g.rows[i].kind == "weekly" && (!g.who.is_empty() || g.driver != "claudeAgent" || g.rows[i].id == "seven_day") { out.push(i) } }
+    out
+}
+
+pub fn App.v_card_usage(s: App) -> str {
+    let (groups, why) = s.card_limits()
+    if groups.is_empty() && why.is_empty() { return "" }
+    let used = s.lim_used()
+    let p = s.card_agent()
+    let rows = ""
+    if why == "access" {
+        let set = if s.may_here("providers:manage") { v_button("outline:micro", "menus-card-access", json_text(p, "instanceId"), "", "Set up") } else { "<span class=\"text-muted-foreground\">Unavailable</span>" }
+        rows = "<div class=\"col-span-3 grid h-6 grid-cols-subgrid items-center px-2.5\"><span class=\"text-muted-foreground\">Limits</span><span class=\"col-span-2 text-end\">$set</span></div>"
+    } else if !why.is_empty() && groups.is_empty() {
+        rows = "<a href=\"/usage\" data-act=\"talk-card-usage\" data-work-side=\"left\" title=\"${esc(why)}\nOpen usage\" aria-label=\"Limits: Unavailable. ${esc(why)}\" class=\"col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.08] group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]\"><span class=\"max-w-28 truncate text-muted-foreground group-hover:text-foreground\">Limits</span><span class=\"text-end font-medium whitespace-nowrap tabular-nums col-span-2 text-muted-foreground\">Unavailable</span></a>"
+    }
+    for g in groups {
+        let weekly = g.weekly()
+        let some: Vec<u64> = if !weekly.is_empty() { [weekly[0]] } else if g.rows.len() > 3 { [0, 1] } else { [i for i in 0..g.rows.len()] }
+        let over = (if weekly.is_empty() { g.rows.len() } else { weekly.len() }) - some.len()
+        let own = json_text(p, "displayName").trim()
+        let label = if g.driver == json_text(p, "driver") && !g.pool && !own.is_empty() { own } else if g.driver.is_empty() { "Usage limits" } else { lim_driver_name(g.driver) }
+        let key = g.group()
+        let open = !s.card_shut(key, !weekly.is_empty())
+        let sum = ""
+        for i in some { let w: view CardLimit = g.rows[i]; sum.push("<span class=\"${limit_ink(w.tone())}\">${if weekly.is_empty() { "<span class=\"sr-only\">${esc(w.label)} </span>" } else { "" }}${if used { 100 - w.left } else { w.left }}%</span>") }
+        if over > 0 { sum.push("<span class=\"text-muted-foreground\">+$over</span>") }
+        let beside = if weekly.is_empty() || open { "" } else { "<span class=\"truncate text-xs font-normal text-muted-foreground\">${esc(g.rows[weekly[0]].label)}</span>" }
+        if !g.who.is_empty() { beside.push("<span class=\"truncate text-xs font-normal text-muted-foreground\">${esc(g.who)}</span>") } else if g.count > 1 && open { beside.push("<span class=\"truncate text-xs font-normal text-muted-foreground\">${g.count} accounts</span>") }
+        let body = ""
+        if open { for w in g.rows { if w.parts.is_empty() { body.push(s.v_card_limit(w, g.who)) } else { for m in w.parts { body.push(s.v_card_limit(m, g.who)) } } } }
+        rows.push("<div data-k=\"${esc(key)}\" data-slot=\"collapsible\" class=\"col-span-3 min-w-0\"><button type=\"button\" class=\"$CARD_CTL$CARD_ROW border-transparent bg-transparent hover:bg-black/[0.035] dark:hover:bg-white/[0.08]\" aria-expanded=\"$open\" data-slot=\"collapsible-trigger\" data-act=\"talk-card-limits\" data-id=\"${esc(key)}\">${v_face(g.driver, "", "", "", "size-4", "var(--card)")}<span class=\"flex min-w-0 items-baseline gap-1.5\"><span class=\"truncate\">${esc(label)}</span>$beside</span><span class=\"ms-auto flex shrink-0 items-center gap-2\">${if open { "" } else { "<span class=\"flex items-center text-xs tabular-nums ${if weekly.is_empty() { "gap-3" } else { "gap-1.5" }}\">$sum</span><span class=\"sr-only\">${if used { "Used" } else { "Left" }}</span>" }}${icon("chevron-down", "size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none${if open { "" } else { " -rotate-90" }}")}</span></button>${if open { "<div class=\"mx-px flex flex-wrap gap-x-3 gap-y-1 px-2.5 pt-0.5\">$body</div>" } else { "" }}</div>")
+    }
+    "<section aria-label=\"Usage limits\"${if why == "access" || groups.is_empty() { " data-thread-details-compact-rows=\"true\"" } else { "" }} class=\"px-2 pt-2 pb-2.5\"><div class=\"grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-1 text-xs\">$rows</div></section>"
+}
+
+/// Folds or opens the limits of one agent and keeps it in the browser, where T3 Code keeps it.
+priv fn App.card_fold(mut s: App, group: str) {
+    let (groups, _) = s.card_limits()
+    let raw = ""
+    for g in groups {
+        let key = g.group()
+        let shut = s.card_shut(key, !g.weekly().is_empty())
+        if key == group { shut = !shut } else if !(s.talk.card.shut.get(s.card_shut_key()) ?? "").contains(quote(key)) { continue }
+        raw.push("${if raw.is_empty() { "" } else { "," }}${quote(key)}:$shut")
+    }
+    let at = s.card_shut_key()
+    s.talk.card.shut.insert(at.clone(), "{$raw}")
+    s.dom.tell('J', "card-shut", "$at\n{$raw}")
+}
+
+/// "Show agent usage?" for the agent of this thread.
+pub fn App.v_card_access(s: App) -> str {
+    let p = s.card_agent()
+    let driver = json_text(p, "driver")
+    let name = json_text(p, "displayName")
+    if name.is_empty() { name = lim_driver_name(driver) }
+    let busy = s.talk.card.saving
+    let on = s.talk.card.allows
+    let off = if busy { "disabled=\"\"" } else { "" }
+    let row = "<div class=\"flex items-center gap-3 px-3.5 py-3\">${v_face(driver, json_text(p, "accentColor"), "", "", "size-5", "var(--card)")}<div class=\"flex min-w-0 flex-1 flex-col gap-0.5\"><span class=\"text-sm font-medium\">${esc(name)}</span><span class=\"text-xs text-muted-foreground\">${usage_reads(driver)}</span></div>${v_switch(on, name, "menus-card-allow", "", busy)}</div>"
+    v_form("Show agent usage?", "T3 Code reads these from each agent, system-wide. Pick which agents to allow.", v_card(row), "${v_button("outline:default", "menus-card-answer", "no", off, "Don't allow")}${v_button("default:default", "menus-card-answer", "yes", if busy || !on { "disabled=\"\"" } else { "" }, "Allow selected")}")
+}
+
+// What the reader did
+
+pub fn App.card_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "talk-card-fit" => s.card_measured(id, value),
+        "talk-card-move" => s.card_move(id, value),
+        "talk-card-shut" => { s.talk.card.shut.insert(id.clone(), value.clone()) },
+        "talk-card-tasks" => { s.talk.card.tasks_open = !s.talk.card.tasks_open },
+        "talk-card-limits" => s.card_fold(id),
+        "talk-card-usage" => { s.set_put("d:@usage", json_put(if s.set_raw("d:@usage").starts_with("{") { s.set_raw("d:@usage") } else { "{}" }, "metric", "\"limits\"")); s.page_to("usage") },
+        "talk-card-manage" => s.page_to("settings/scheduled-tasks"),
+        "talk-card-edit" => { s.page_to("settings/scheduled-tasks"); let _ = s.task_event("menu-set-task-edit", id, "") },
+        "talk-card-run" => { if s.talk.card.busy.is_empty() && s.may_here("orchestration:operate") { s.talk.card.busy = id.clone(); let _ = s.ask("talk:card-run", "scheduledTasks.runNow", "{\"id\":${quote(id)}}") } },
+        "talk-card-flip" => { if s.talk.card.busy.is_empty() && s.may_here("orchestration:operate") { let on = json_at(s.task_of(id), "enabled") == "true"; s.talk.card.busy = id.clone(); let _ = s.ask("talk:card-flip", "scheduledTasks.setEnabled", "{\"id\":${quote(id)},\"enabled\":${!on}}") } },
+        "menus-card" => s.menus_open("menus:card", ""),
+        "menus-card-item" => { let on = s.detail_on(id); s.detail_put(id, !on) },
+        "menus-card-reset" => { s.menus_close(); s.card_reset() },
+        "menus-card-access" => { s.talk.card.ask = id.clone(); s.talk.card.allows = true; s.talk.card.saving = false; s.show_layer("menus:card-access", "") },
+        "menus-card-allow" => { s.talk.card.allows = !s.talk.card.allows },
+        "menus-card-answer" => {
+            let who = s.talk.card.ask.clone()
+            let word = if id == "yes" && s.talk.card.allows { "allowed" } else { "denied" }
+            let base = json_at(s.set_raw("s:providerInstances"), who)
+            let next = json_put(if base.starts_with("{") { base } else { "{\"driver\":${quote(json_text(s.card_agent(), "driver"))}}" }, "usageAccess", quote(word))
+            s.talk.card.saving = true
+            let _ = s.ask("talk:card-access", "server.updateSettings", "{\"patch\":{},\"providerInstanceMutation\":{\"operation\":\"upsert\",\"instanceId\":${quote(who)},\"instance\":$next}}")
+        },
+        _ => { return false },
+    }
+    true
+}

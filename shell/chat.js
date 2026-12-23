@@ -1,5 +1,5 @@
 // What only the browser knows about the conversation: which text is cut off, and where a running command's output is scrolled to.
-import './chat_cite.js'; import './chat_asks.js'
+import './chat_cite.js'; import './chat_asks.js'; import './card.js'
 const all = s => document.querySelectorAll(s)
 // Output stays at its end while the reader is there.
 const left = new WeakSet(), high = new WeakMap(), SLACK = 8
