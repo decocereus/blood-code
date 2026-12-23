@@ -119,40 +119,107 @@ pub fn App.theme_wear(mut s: App, side: str, id: str) {
 
 // What is kept
 
-/// Keeps a theme: in the place of the one with its id, or at the end. Entries this version cannot read stay as they are.
-pub fn App.theme_keep(mut s: App, theme: str) {
-    let id = json_text(theme, "id")
-    let raw = s.set_raw("d:@themes")
-    let out: Vec<str> = []
-    let done = false
-    if raw.starts_with("[") { for (_, t) in json_each(raw) { if json_text(t, "id") != id { out.push(t.clone()) } else if !done { out.push(theme.clone()); done = true } } }
-    if !done { out.push(theme.clone()) }
-    s.theme_put([("@themes", "[${joined(out, ",")}]")])
+/// Whether the stored custom themes JSON is malformed / unreadable (matching T3's `readCustomThemeLibrarySnapshot`).
+pub fn App.themes_unreadable(s: App) -> bool {
+    let raw = s.set_raw("d:@themes").trim().clone()
+    if raw.is_empty() { return false }
+    if !raw.starts_with("[") { return true }
+    let ok = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        if !(c.kind()? is .Array) { false } else {
+            c.skip_value()?
+            c.at_end()
+        }
+    } catch { std.json.Bad { .. } => false }
+    !ok
 }
 
-/// Keeps a whole collection in the place of what it had. Gives why not, or nothing.
-pub fn App.themes_keep(mut s: App, group: str, all: Vec<str>) -> str {
-    if all.is_empty() { return "A theme collection cannot be empty." }
-    let ids: Vec<str> = []
-    for t in all { let id = json_text(t, "id"); if ids.contains(id) || theme_kept(t).is_empty() || json_text(json_at(t, "collection"), "id") != group { return "That theme collection is invalid." }; ids.push(id) }
+/// Whether `id` is kept in the reader's library and has at least one selectable palette.
+pub fn App.theme_can_select(s: App, id: str) -> bool {
+    if id.is_empty() { return false }
+    let kept = false
+    for t in s.own_themes() { if json_text(t, "id") == id { kept = true; break } }
+    kept && !theme_sides(s.theme_of(id)).is_empty()
+}
+
+/// Computes the next `@themes` JSON with `theme` validated/inserted (and optional `drop_id` removed) WITHOUT mutating storage.
+/// Returns `(next_themes_json, canonical_theme_json, error_message)`.
+pub fn App.theme_next_library(s: App, theme: str, drop_id: str) -> (str, str, str) {
+    if s.themes_unreadable() { return ("", "", "Installed themes could not be read.") }
+    let kept = theme_kept(theme)
+    if kept.is_empty() { return ("", "", "That theme file is invalid.") }
+    let id = json_text(kept, "id")
     let raw = s.set_raw("d:@themes")
     let out: Vec<str> = []
     let done = false
     if raw.starts_with("[") {
         for (_, t) in json_each(raw) {
-            if json_text(json_at(t, "collection"), "id") == group { if !done { for x in all { out.push(x.clone()) }; done = true }; continue }
+            let tid = json_text(t, "id")
+            if !drop_id.is_empty() && tid == drop_id && tid != id { continue }
+            if tid != id { out.push(t.clone()) } else if !done { out.push(kept.clone()); done = true }
+        }
+    }
+    if !done { out.push(kept.clone()) }
+    ("[${joined(out, ",")}]", kept, "")
+}
+
+/// Computes the selection key-value updates for activating `kept` in a single atomic `theme_put()` transaction.
+pub fn App.theme_use_changes(s: App, kept: str) -> Vec<(str, str)> {
+    let id = json_text(kept, "id")
+    let mode = s.theme_mode()
+    if id == "blood" { return [("@look", "null")] }
+    let sides = theme_sides(kept)
+    if sides.len() == 1 {
+        let halves = s.set_raw("d:@halves")
+        if !halves.starts_with("{") { halves = "{}" }
+        let next = json_put(halves, sides[0], quote(id))
+        return [("@look", "\"t3\""), ("@mode", quote(mode)), ("@halves", next)]
+    }
+    [("@look", "\"t3\""), ("@mode", quote(mode)), ("@halves", "null"), ("@theme", quote(if id.is_empty() { mode } else { id }))]
+}
+
+/// Validates the existing library and canonicalizes `theme` before mutating storage. Returns an error message or `""`.
+pub fn App.theme_keep_checked(mut s: App, theme: str) -> str {
+    let (next_lib, _, err) = s.theme_next_library(theme, "")
+    if !err.is_empty() { return err }
+    s.theme_put([("@themes", next_lib)])
+    ""
+}
+
+/// Keeps a theme: in the place of the one with its id, or at the end. Refuses unreadable libraries or invalid themes.
+pub fn App.theme_keep(mut s: App, theme: str) { let _ = s.theme_keep_checked(theme) }
+
+/// Keeps a whole collection in the place of what it had. Gives why not, or nothing.
+pub fn App.themes_keep(mut s: App, group: str, all: Vec<str>) -> str {
+    if s.themes_unreadable() { return "Installed themes could not be read." }
+    if all.is_empty() { return "A theme collection cannot be empty." }
+    let ids: Vec<str> = []
+    let kept_all: Vec<str> = []
+    for t in all {
+        let one = theme_kept(t)
+        let id = json_text(one, "id")
+        if one.is_empty() || ids.contains(id) || json_text(json_at(one, "collection"), "id") != group { return "That theme collection is invalid." }
+        ids.push(id)
+        kept_all.push(one)
+    }
+    let raw = s.set_raw("d:@themes")
+    let out: Vec<str> = []
+    let done = false
+    if raw.starts_with("[") {
+        for (_, t) in json_each(raw) {
+            if json_text(json_at(t, "collection"), "id") == group { if !done { for x in kept_all { out.push(x.clone()) }; done = true }; continue }
             let id = json_text(t, "id")
-            for x in all { if json_text(x, "id") == id { return "A theme named \"${json_text(x, "label")}\" is already installed." } }
+            for x in kept_all { if json_text(x, "id") == id { return "A theme named \"${json_text(x, "label")}\" is already installed." } }
             out.push(t.clone())
         }
     }
-    if !done { for x in all { out.push(x.clone()) } }
+    if !done { for x in kept_all { out.push(x.clone()) } }
     s.theme_put([("@themes", "[${joined(out, ",")}]")])
     ""
 }
 
 /// Takes themes out. What was worn falls back to the plain look, and the other side keeps what it wears.
-priv fn App.themes_drop(mut s: App, ids: Vec<str>) {
+pub fn App.themes_drop(mut s: App, ids: Vec<str>) {
     let change: Vec<(str, str)> = []
     let base = s.theme_base()
     let loses = ids.contains(base)

@@ -95,7 +95,7 @@ pub fn App.clean_mode(s: App) -> str {
 }
 
 priv fn App.clean_mode_of(s: App, a: Aim) -> str {
-    let own = json_at(json_at(s.aim_base(a, "projectSettingsOverrides"), a.project), "worktreeCleanup")
+    let own = scope_json_key(scope_json_key(s.aim_base(a, "projectSettingsOverrides"), a.project), "worktreeCleanup")
     if own.starts_with("{") { json_text(own, "mode") } else { "inherit" }
 }
 
@@ -139,19 +139,70 @@ pub fn cleans(rules: str, own: str) -> bool {
     false
 }
 
-/// The machines of the page that can run a cleanup, those in use first.
-priv fn App.cleaners(s: App) -> Vec<Aim> { [a.clone() for a in s.aims_up() if a.spot == "own" || s.spot_conf(a.spot, "environment.capabilities.storageCleanupRun") == "true"] }
+/// The machines of the page that can run a cleanup, remote machines first and serving machine last (matching T3).
+priv fn App.cleaners(s: App) -> Vec<Aim> {
+    let all: Vec<Aim> = [a.clone() for a in s.aims_up() if s.spot_conf(a.spot, "environment.capabilities.storageCleanupRun") == "true"]
+    let out: Vec<Aim> = [a.clone() for a in all if a.spot != "own"]
+    for a in all { if a.spot == "own" { out.push(a.clone()) } }
+    out
+}
 
 priv fn cleanup_slot(spot: str) -> str { if spot == "own" { "cleanup" } else { "cleanup@$spot" } }
 
-/// Asks each machine once for its last run.
-pub fn App.cleanup_needs(mut s: App) {
-    if s.aims().any({ a => a.spot == "own" }) { s.set_need("cleanup", "server.getStorageCleanupReport", "{}") }
-    for a in s.cleaners() {
-        if a.spot == "own" || s.pages.settings.asked.contains("cleanup@${a.spot}") { continue }
-        s.pages.settings.asked.push("cleanup@${a.spot}")
-        s.fleet_ask(a.link, "set:cleanup\t${a.spot}", "server.getStorageCleanupReport", "{}")
+/// Cancels an active remote cleanup report stream on link `k`.
+priv fn App.cleanup_hang_remote(mut s: App, k: u64) {
+    let id = s.fleet.links[k].id.clone()
+    let target = "set:cleanup\t$id"
+    for (n, w) in s.fleet.links[k].asks.entries() {
+        if w != target { continue }
+        let _ = s.fleet.links[k].asks.remove(n)
+        s.dom.tell('J', "fleetSend", "$id\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}")
     }
+}
+
+/// Hangs up local and remote cleanup report streams and clears cached failure flags
+/// (called when leaving Maintenance or on fresh socket reconnect).
+pub fn App.cleanup_leave(mut s: App) {
+    if s.pages.settings.flows.remove("cleanup") is .Some(fid) {
+        if fid > 0 { s.hang_up(fid) }
+    }
+    let _ = s.pages.settings.wrong.remove("cleanup")
+    for k in 0..s.fleet.links.len() {
+        s.cleanup_hang_remote(k)
+        let _ = s.pages.settings.wrong.remove("cleanup@${s.fleet.links[k].id}")
+    }
+}
+
+/// Subscribes each in-scope capable machine to its last-run stream and cancels any out-of-scope streams.
+/// Temporarily enables `settings.at` so calls from `across_far` (where `at` is false between paints) still see all chosen machines.
+pub fn App.cleanup_needs(mut s: App) {
+    let was = s.pages.settings.at
+    s.pages.settings.at = true
+    let wanted = s.cleaners()
+    if !wanted.any({ a => a.spot == "own" }) {
+        if s.pages.settings.flows.remove("cleanup") is .Some(fid) {
+            if fid > 0 { s.hang_up(fid) }
+        }
+    }
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        if !wanted.any({ a => a.spot == id }) { s.cleanup_hang_remote(k) }
+    }
+    for a in wanted {
+        let slot = cleanup_slot(a.spot)
+        if a.spot == "own" {
+            // Reconcile stored flow handle against live `kit.asks` so a dropped local socket resubscribes cleanly.
+            let fid = s.pages.settings.flows.get("cleanup") ?? 0
+            if fid > 0 && !s.kit.asks.contains("$fid") { let _ = s.pages.settings.flows.remove("cleanup") }
+            if !s.pages.settings.wrong.contains(slot) { s.set_follow("cleanup", "server.getStorageCleanupReport", "{}") }
+            continue
+        }
+        let what = "set:cleanup\t${a.spot}"
+        if s.pages.settings.wrong.contains(slot) || s.far_asked(a.link, what) { continue }
+        s.pages.settings.data.insert("across:far", "1")
+        s.fleet_ask(a.link, what, "server.getStorageCleanupReport", "{}")
+    }
+    s.pages.settings.at = was
 }
 
 /// "2 removed, 1 kept" of a cleanup.
@@ -229,7 +280,7 @@ pub fn App.v_cleanup_run(s: App) -> str {
         if left > 0 { rows.push("$small${esc(a.label)}: ${commas(left)} more ${if left == 1 { "result" } else { "results" }}.</p>") } else if !had { rows.push("$small${esc(a.label)}: Nothing needed cleanup.</p>") }
     }
     if told.is_empty() { return "" }
-    "<section id=\"storage-cleanup-last-run\" tabindex=\"-1\" style=\"margin-top:-6px\" class=\"outline-none\"><div data-slot=\"collapsible\" class=\"relative overflow-visible text-foreground rounded-xl border border-border/60 bg-card/40 shadow-xs/5\"><div class=\"flex flex-wrap items-center gap-x-4 px-3 sm:px-4\"><button type=\"button\" aria-expanded=\"${yes(open)}\" data-slot=\"collapsible-trigger\" data-act=\"set-fold\" data-id=\"cleanup\" class=\"cursor-pointer flex min-h-11 min-w-0 flex-1 basis-auto items-center gap-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-md\">${icon("chevron-right", "size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")}<span class=\"shrink-0 text-sm font-medium\">Last run</span><span class=\"min-w-10 grow truncate text-xs text-muted-foreground contain-inline-size\">${esc(cleanups_said(told, s.aims_up().len()))}</span></button></div>${if open { "<div class=\"border-t border-border/50 *:not-first:border-t *:not-first:border-border/50\">$rows</div>" } else { "" }}</div></section>"
+    "<section id=\"storage-cleanup-last-run\" tabindex=\"-1\" style=\"margin-top:-6px\" class=\"outline-none\"><div data-slot=\"collapsible\" class=\"relative overflow-visible text-foreground rounded-xl border border-border/60 bg-card/40 shadow-xs/5\"><div class=\"flex flex-wrap items-center gap-x-4 px-3 sm:px-4\"><button type=\"button\" aria-expanded=\"${yes(open)}\" data-slot=\"collapsible-trigger\" data-act=\"set-fold\" data-id=\"cleanup\" class=\"cursor-pointer flex min-h-11 min-w-0 flex-1 basis-auto items-center gap-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-md\">${icon("chevron-right", "size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")}<span class=\"shrink-0 text-sm font-medium\">Last run</span><span class=\"min-w-10 grow truncate text-xs text-muted-foreground contain-inline-size\">${esc(cleanups_said(told, s.cleaners().len()))}</span></button></div>${if open { "<div class=\"border-t border-border/50 *:not-first:border-t *:not-first:border-border/50\">$rows</div>" } else { "" }}</div></section>"
 }
 
 pub fn App.cleanup_go(mut s: App) {
@@ -249,11 +300,21 @@ pub fn App.cleanup_did(mut s: App, spot: str, raw: str) {
     for (_, e) in json_each(json_at(raw, "entries")) { if json_text(e, "outcome") == "failed" { s.work_tell("Cleanup failed on ${s.spot_label(spot)}\n${json_text(e, "reason")}", "error"); return } }
 }
 
-/// Another machine answered about its cleanup, or did not.
+/// Another machine answered about its cleanup, or did not. Accepts both report JSON and explicit `null`.
 pub fn App.cleanup_far(mut s: App, name: str, spot: str, ok: bool, raw: str) -> bool {
     if name != "cleanup" && name != "cleaning" { return false }
     let slot = cleanup_slot(spot)
-    if ok && name == "cleanup" { s.pages.settings.data.insert(slot, raw.clone()) } else if ok { s.cleanup_did(spot, raw) } else if name == "cleanup" { s.pages.settings.wrong.insert(slot, raw.clone()) } else {
+    if ok && name == "cleanup" {
+        let _ = s.pages.settings.wrong.remove(slot)
+        s.pages.settings.data.insert("across:far", "1")
+        let val = raw.trim().clone()
+        s.pages.settings.data.insert(slot, if val.is_empty() { "null" } else { val })
+    } else if ok {
+        s.cleanup_did(spot, raw)
+    } else if name == "cleanup" {
+        s.pages.settings.data.insert("across:far", "1")
+        s.pages.settings.wrong.insert(slot, raw.clone())
+    } else {
         s.pages.settings.busy.retain { b => b != slot }
         s.work_tell("Could not run cleanup on ${s.spot_label(spot)}\n$raw", "error")
     }

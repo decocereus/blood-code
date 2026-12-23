@@ -125,7 +125,7 @@ const seek = names => {
 }
 let was = ''
 Object.assign(extra, {
-  'theme-seek': v => { if (v === was) return; was = v; watch?.(); watch = null; seeking = null; if (v.startsWith('?')) watch = seeking = seek(JSON.parse(v.slice(1))); else if (v) watch = mark(v.split(' ')) },
+  'theme-seek': v => { if (v === was) return; was = v; watch?.(); watch = null; seeking = null; if (v.startsWith('?')) { try { watch = seeking = seek(JSON.parse(v.slice(1))) } catch {} } else if (v) watch = mark(v.split(' ')) },
   'theme-focus': k => setTimeout(() => find(`${PANEL} [data-theme-field="${k}"]`)?.focus()),
   'theme-reveal': role => requestAnimationFrame(() => find(`${PANEL} [data-theme-color-role="${CSS.escape(role)}"]`)?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' })),
 })

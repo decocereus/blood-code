@@ -93,3 +93,119 @@ test "another machine is asked for its last cleanup once it has said what it can
     // The machine in use is kept in parts, the others whole: both answer.
     assert !s.aims_lack("agentFeedback") && s.aims_lack("storageCleanupRun")
 }
+
+test "maint-all: remote cleanup requests fire when settings.at is false, list serving machine last, and match T3 tooltip/row markup" {
+    let s = age_place()
+    s.machine = "Studio"
+    s.now = 1798027200000
+    s.machines.list = [
+        Machine { id: "lab", label: "Studio", about: "", on: true, ours: true, off: false, relay: false },
+        Machine { id: "env-a", label: "Workshop", about: "", on: false, ours: true, off: false, relay: false },
+        Machine { id: "env-b", label: "Garden", about: "", on: false, ours: true, off: false, relay: false },
+    ]
+    let la = Tether.new("env-a", "Workshop")
+    la.tie = .Up
+    let lb = Tether.new("env-b", "Garden")
+    lb.tie = .Up
+    s.fleet.links = [la, lb]
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{\"storageCleanupRun\":true}}")
+    s.pages.settings.vals.insert("s:storageCleanup", "{\"logsAfterDays\":3,\"browserArtifactsAfterDays\":2}")
+    // Simulate real browser state after settings_paint: settings.at is false between paints.
+    s.pages.settings.at = false
+    let snap = "{\"type\":\"snapshot\",\"config\":{\"environment\":{\"capabilities\":{\"storageCleanupRun\":true}},\"settings\":{\"storageCleanup\":{\"logsAfterDays\":3,\"browserArtifactsAfterDays\":2}}}}"
+    assert s.across_far("dconf", "env-a", snap)
+    assert s.across_far("dconf", "env-b", snap)
+    assert s.far_asked(0, "set:cleanup\tenv-a") && s.far_asked(1, "set:cleanup\tenv-b")
+    assert !s.pages.settings.at
+    // Deliver last-run reports for all three machines.
+    let rep = "{\"finishedAt\":\"2026-12-23T11:52:00.000Z\",\"bytesFreed\":0,\"counts\":{\"removed\":0,\"kept\":0,\"failed\":0},\"entries\":[]}"
+    s.pages.settings.data.insert("cleanup", rep.clone())
+    assert s.cleanup_far("cleanup", "env-a", true, rep.clone())
+    assert s.cleanup_far("cleanup", "env-b", true, rep)
+    s.pages.settings.at = true
+    let line = s.v_cleanup_line("storage-cleanup-run", "Delete now")
+    assert !line.contains("Loading last run")
+    let i_w = line.find("Workshop: Last run") ?? 999999
+    let i_g = line.find("Garden: Last run") ?? 999999
+    let i_s = line.find("Studio: Last run") ?? 999999
+    assert i_w < i_g && i_g < i_s
+    let run_html = s.v_cleanup_run()
+    assert run_html.contains("0 removed, 0 kept on every machine")
+    // Background policy details uses tooltip-trigger; switchdays rows are wrapped in <div> like T3 AnimatedHeight.
+    let page = s.v_set_table("maintenance")
+    assert page.contains("data-slot=\"tooltip-trigger\"") && page.contains("aria-label=\"Background policy details\"") && page.contains("data-say=\"This shared policy gates")
+    assert page.contains("<div><div data-k=\"row:Delete old browser artifacts\"") && page.contains("<div><div data-k=\"row:Delete old rotated logs\"")
+}
+
+test "cleanup stream lifecycle: capability gate, set_follow, null chunk, failure suppression, reconnect, and close" {
+    let s = age_place()
+    s.machine = "Studio"
+    s.now = 1798027200000
+    s.machines.list = [
+        Machine { id: "lab", label: "Studio", about: "", on: true, ours: true, off: false, relay: false },
+        Machine { id: "env-a", label: "Workshop", about: "", on: false, ours: true, off: false, relay: false },
+    ]
+    let la = Tether.new("env-a", "Workshop")
+    la.tie = .Up
+    s.fleet.links = [la]
+    // Local machine without storageCleanupRun is excluded and does NOT subscribe.
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{}}")
+    s.cleanup_needs()
+    assert !s.pages.settings.flows.contains("cleanup")
+    assert s.v_cleanup_line("storage-cleanup-run", "Delete now").is_empty()
+    // Enabling storageCleanupRun locally subscribes via set_follow.
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{\"storageCleanupRun\":true}}")
+    s.cleanup_needs()
+    assert s.pages.settings.flows.contains("cleanup")
+    // Remote snapshot subscribes remote cleanup stream; accepts both report JSON and explicit "null".
+    let snap = "{\"type\":\"snapshot\",\"config\":{\"environment\":{\"capabilities\":{\"storageCleanupRun\":true}},\"settings\":{\"storageCleanup\":{\"logsAfterDays\":3}}}}"
+    assert s.across_far("dconf", "env-a", snap)
+    assert s.far_asked(0, "set:cleanup\tenv-a")
+    assert s.cleanup_far("cleanup", "env-a", true, "null")
+    assert s.set_data("cleanup@env-a") == "null"
+    s.pages.settings.vals.insert("s:storageCleanup", "{\"logsAfterDays\":3}")
+    assert s.v_cleanup_line("storage-cleanup-run", "Delete now").contains("Workshop: Cleanup hasn't run yet.")
+    let rep = "{\"finishedAt\":\"2026-12-23T11:52:00.000Z\",\"bytesFreed\":1024,\"counts\":{\"removed\":1,\"kept\":0,\"failed\":0},\"entries\":[]}"
+    assert s.cleanup_far("cleanup", "env-a", true, rep)
+    assert s.v_cleanup_line("storage-cleanup-run", "Delete now").contains("Workshop: Last run")
+    // Failure suppresses automatic per-event retries until a reconnect snapshot arrives.
+    s.fleet.links[0].asks = Map.new()
+    assert s.cleanup_far("cleanup", "env-a", false, "boom")
+    s.cleanup_needs()
+    assert !s.far_asked(0, "set:cleanup\tenv-a")
+    // Reconnect delivers fresh dconf snapshot -> clears error and resubscribes cleanly.
+    assert s.across_far("dconf", "env-a", snap)
+    assert s.far_asked(0, "set:cleanup\tenv-a")
+    // Switching scope to remote hangs up local cleanup flow; switching to own hangs up remote stream.
+    s.pages.settings.data.insert("across:on", "env-a")
+    s.cleanup_needs()
+    assert !s.pages.settings.flows.contains("cleanup") && s.far_asked(0, "set:cleanup\tenv-a")
+    s.pages.settings.data.insert("across:on", "own")
+    s.cleanup_needs()
+    assert s.pages.settings.flows.contains("cleanup") && !s.far_asked(0, "set:cleanup\tenv-a")
+    // Window close (across_quiet) interrupts any active remote cleanup stream and clears state.
+    let _ = s.pages.settings.data.remove("across:on")
+    s.cleanup_needs()
+    assert s.far_asked(0, "set:cleanup\tenv-a")
+    s.across_quiet()
+    assert !s.far_asked(0, "set:cleanup\tenv-a") && s.set_data("cleanup@env-a").is_empty() && !s.pages.settings.wrong.contains("cleanup@env-a")
+
+    // Local cleanup failure is cleared by across_quiet even without across:far, and cleanup_leave + kit.asks reconciliation work.
+    s.pages.settings.wrong.insert("cleanup", "local err")
+    s.across_quiet()
+    assert !s.pages.settings.wrong.contains("cleanup")
+    s.cleanup_needs()
+    let fid1 = s.pages.settings.flows.get("cleanup") ?? 0
+    assert fid1 > 0 && s.kit.asks.contains("$fid1")
+    // Simulate dropped local socket removing fid1 from kit.asks -> next cleanup_needs reconciles and resubscribes.
+    let _ = s.kit.asks.remove("$fid1")
+    s.cleanup_needs()
+    let fid2 = s.pages.settings.flows.get("cleanup") ?? 0
+    assert fid2 > fid1 && s.kit.asks.contains("$fid2")
+    // cleanup_leave hangs up both local and remote cleanup streams and clears failure entries.
+    s.pages.settings.wrong.insert("cleanup", "err")
+    s.pages.settings.wrong.insert("cleanup@env-a", "err")
+    s.cleanup_leave()
+    assert !s.pages.settings.flows.contains("cleanup") && !s.kit.asks.contains("$fid2") && !s.far_asked(0, "set:cleanup\tenv-a")
+    assert !s.pages.settings.wrong.contains("cleanup") && !s.pages.settings.wrong.contains("cleanup@env-a")
+}

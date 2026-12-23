@@ -25,6 +25,197 @@ priv fn file_default(top: str) -> str { match top { "defaultThreadEnvMode" => "\
 
 priv fn of_rules(key: str) -> bool { key.starts_with("s:storageCleanup.worktree") }
 
+/// Validates a complete JSON value with no trailing tokens.
+pub fn json_valid(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(t))
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// The JSON value at a literal top-level key of an object (safe for keys containing `.`),
+/// preserving explicit JSON `null` as `"null"` (unlike `json_at`, which drops `null`).
+pub fn scope_json_key(raw: str, key: str) -> str {
+    let out = ""
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        if c.kind()? is .Object {
+            if c.get_field(key)? is .Some(next) { out = std.text.from_utf8_lossy(next.raw()?) }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+/// The JSON value at a dotted path inside an object, preserving explicit JSON `null` as `"null"` at every segment.
+pub fn scope_json_path(raw: str, path: str) -> str {
+    let cur = raw.clone()
+    if path.is_empty() { return cur }
+    for part in path.split(".") {
+        cur = scope_json_key(cur, part)
+        if cur.is_empty() { return "" }
+    }
+    cur
+}
+
+/// Copies a project's lightweight scope metadata without cloning its full `raw` JSON or `favicon`.
+priv fn slim_project(p: Project, host: str) -> Project {
+    Project { id: p.id.clone(), title: p.title.clone(), root: p.root.clone(), icon: p.icon.clone(), pinned: p.pinned, host: host.clone(), raw: "", archived: p.archived, custom: p.custom, key: p.key.clone(), tag: p.tag.clone(), name: p.name.clone(), top: p.top.clone(), made: p.made, touched: p.touched, favicon: "", face: p.face.clone(), lent: p.lent.clone() }
+}
+
+/// Looks up a checkout's root directory for `(spot, project)` without cloning `Project` records.
+priv fn App.checkout_root(s: App, spot: str, project: str) -> str {
+    if spot == "own" {
+        for p in s.projects { if p.id == project && p.host.is_empty() { return p.root.clone() } }
+        for p in s.projects { if p.id == project { return p.root.clone() } }
+        return ""
+    }
+    let k = s.link_of(spot)
+    if k != std.u64.MAX && !s.fleet.links[k].projects.is_empty() {
+        for p in s.fleet.links[k].projects { if p.id == project { return p.root.clone() } }
+    }
+    for p in s.projects { if p.id == project && p.host == spot { return p.root.clone() } }
+    ""
+}
+
+/// One project group across connected machines, preserving per-machine checkouts even when two machines share project IDs.
+pub struct ScopeGroup { key: str, name: str, lead: Project, all: Vec<Project>, ids: Vec<str>, gone: bool }
+
+/// Every checkout across all connected machines in T3 environment order (remote machines first, serving machine last),
+/// stripped of heavy `raw` / `favicon` payloads.
+pub fn App.scope_projects(s: App) -> Vec<Project> {
+    let out: Vec<Project> = []
+    let seen: Vec<str> = []
+    for m in s.machines.list {
+        if m.on { continue }
+        seen.push(m.id.clone())
+        let k = s.link_of(m.id)
+        if k != std.u64.MAX && !s.fleet.links[k].projects.is_empty() {
+            for p in s.fleet.links[k].projects { out.push(slim_project(p, m.id)) }
+        } else {
+            for p in s.projects { if p.host == m.id { out.push(slim_project(p, p.host)) } }
+        }
+    }
+    for p in s.projects { if p.host.is_empty() { out.push(slim_project(p, "")) } }
+    for p in s.projects { if !p.host.is_empty() && !seen.contains(p.host) { out.push(slim_project(p, p.host)) } }
+    out
+}
+
+/// Unsorted project groups across all connected machines (used for lookup without paying sort cost).
+pub fn App.scope_groups_raw(s: App) -> Vec<ScopeGroup> {
+    let all = s.scope_projects()
+    let way = s.kin_way()
+    let folders: Vec<str> = []
+    let records: Vec<Vec<u64>> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..all.len() {
+        let at = s.kin_folder(all[i])
+        let k = seen.lookup(at) ?? std.u64.MAX
+        if k == std.u64.MAX { seen.insert(at.clone(), folders.len()); folders.push(at); records.push([i]) } else { records[k].push(i) }
+    }
+    let out: Vec<ScopeGroup> = []
+    let known: Map<str, u64> = Map.new()
+    let from: Vec<Vec<Project>> = []
+    for list in records {
+        let best = list[0]
+        for i in list { let a: view Project = all[i]; let b: view Project = all[best]; if a.touched > b.touched || (a.touched == b.touched && a.id > b.id) { best = i } }
+        let who = best
+        if all[best].key.is_empty() { for i in list { if !all[i].key.is_empty() && (who == best || all[i].touched > all[who].touched) { who = i } } }
+        let key = s.kin_key(way, all[best], all[who], false)
+        let told = Project { key: all[who].key.clone(), tag: all[who].tag.clone(), name: all[who].name.clone(), top: all[who].top.clone(), ..all[best].clone() }
+        let at = known.lookup(key) ?? std.u64.MAX
+        if at == std.u64.MAX { at = out.len(); known.insert(key.clone(), at); out.push(ScopeGroup { key, name: "", lead: all[best].clone(), all: [], ids: [], gone: true }); from.push([]) }
+        out[at].all.push(all[best].clone())
+        for i in list { out[at].ids.push(all[i].id.clone()) }
+        if !all[best].archived { out[at].gone = false }
+        from[at].push(told)
+    }
+    for n in 0..out.len() {
+        let open = [p.clone() for p in out[n].all if out[n].gone || !p.archived]
+        let lead = if open.is_empty() { out[n].all[0].clone() } else { open[0].clone() }
+        for p in open { if p.is_top() { lead = p.clone(); break } }
+        out[n].name = if s.kin_loose(lead) && (!lead.custom || lead.title == "No project") { "No project" } else if out[n].all.len() > 1 { kin_name(out[n].key, lead, from[n]) } else { lead.title.clone() }
+        out[n].lead = move lead
+    }
+    out
+}
+
+/// Project groups across all connected machines, ordered alphabetically by display name and then by machine order.
+pub fn App.scope_groups(s: App) -> Vec<ScopeGroup> {
+    let out = s.scope_groups_raw()
+    let ranked: Vec<(u64, ScopeGroup)> = []
+    for i in 0..out.len() { ranked.push((i, out[i].clone())) }
+    ranked.sort_by { a, b =>
+        let c = lower(a.1.name).cmp(lower(b.1.name))
+        if c == .Equal { a.0.cmp(b.0) } else { c }
+    }
+    [r.1.clone() for r in ranked]
+}
+
+/// Clears the selected project scope and its cross-machine group key.
+pub fn App.scope_clear(mut s: App) {
+    s.pages.settings.scope = ""
+    let _ = s.pages.settings.data.remove("across:key")
+    let _ = s.pages.settings.data.remove("across:in")
+}
+
+/// Selects a project scope (`"id\tgroup_key"` or legacy bare `"id"`), keeping `across:key` in sync.
+pub fn App.scope_pick(mut s: App, id: str) {
+    let tab = id.find("\t") ?? id.len()
+    if id.is_empty() {
+        s.scope_clear()
+    } else if tab < id.len() {
+        s.pages.settings.scope = id[0..tab].clone()
+        s.pages.settings.data.insert("across:key", id[tab + 1..id.len()].clone())
+        let _ = s.pages.settings.data.remove("across:in")
+    } else {
+        s.pages.settings.scope = id.clone()
+        let _ = s.pages.settings.data.remove("across:key")
+        let _ = s.pages.settings.data.remove("across:in")
+    }
+    s.pages.settings.drafts = Map.new()
+}
+
+/// Picks the selected project group out of a pre-built `groups` list (avoids rebuilding `scope_groups_raw`).
+priv fn App.scope_selected_in(s: App, groups: Vec<ScopeGroup>) -> Option<ScopeGroup> {
+    let scope = s.pages.settings.scope.clone()
+    if scope.is_empty() { return .None }
+    let key = s.set_data("across:key")
+    if !key.is_empty() {
+        for g in groups { if g.key == key { return .Some(g.clone()) } }
+        return .None
+    }
+    let idx = s.project(scope)
+    if idx != std.u64.MAX {
+        let p: view Project = s.projects[idx]
+        let host = p.host.clone()
+        let pkey = s.kin_key(s.kin_way(), p, p, false)
+        for g in groups { if g.key == pkey && g.all.any({ c => c.id == scope && c.host == host }) { return .Some(g.clone()) } }
+        for g in groups { if g.all.any({ c => c.id == scope && c.host == host }) { return .Some(g.clone()) } }
+    }
+    for g in groups { if g.key == scope || g.ids.contains(scope) { return .Some(g.clone()) } }
+    .None
+}
+
+/// The selected project group. When `across:key` is set, requires an exact group-key match (never falls back
+/// to another machine's bare project ID). For legacy bare IDs, resolves via the actual project's host and group key.
+pub fn App.scope_selected(s: App) -> Option<ScopeGroup> {
+    if s.pages.settings.scope.is_empty() { return .None }
+    s.scope_selected_in(s.scope_groups_raw())
+}
+
+/// Which machines (`""` for own, else host id) hold the currently selected project, or `[]` when a keyed group disappeared.
+pub fn App.scope_spots(s: App) -> Vec<str> {
+    let scope = s.pages.settings.scope.clone()
+    if scope.is_empty() { return [""] }
+    if s.scope_selected() is .Some(g) { return [p.host.clone() for p in g.all] }
+    if !s.set_data("across:key").is_empty() { return [] }
+    [""]
+}
+
 /// Where the page's settings are kept.
 pub fn App.aims(s: App) -> Vec<Aim> {
     let own = Aim { spot: "own", label: s.machine.clone(), link: std.u64.MAX, up: !s.lost, project: "" }
@@ -35,16 +226,20 @@ pub fn App.aims(s: App) -> Vec<Aim> {
     let on = if aim_one(page) { s.one_on() } else { s.spot_on() }
     if w.scope.is_empty() {
         if on == "own" { return [own] }
-        for p in s.spots_picked() { out.push(s.aim_at(p, "")) }
+        for p in s.spots_for([""], false) { if on == "*" || p.id == on { out.push(s.aim_at(p, "")) } }
         return out
     }
-    // A project this app does not know is taken for one of the machine in use.
-    if s.project(w.scope) == std.u64.MAX { return [Aim { project: w.scope.clone(), ..own }] }
+    // If a keyed cross-machine group disappeared, return no writable aims rather than falling back to `own`.
+    let .Some(group) = s.scope_selected() else {
+        if !(w.data.get("across:key") ?? "").is_empty() { return [] }
+        if on != "*" && on != "own" { return [] }
+        return [Aim { project: w.scope.clone(), ..own }]
+    }
     let one = w.data.get("across:in") ?? ""
-    for p in s.spots() {
+    let spots = s.spots_for([p.host.clone() for p in group.all], true)
+    for p in spots {
         if on != "*" && p.id != on { continue }
-        for i in s.project_kin(w.scope) {
-            let c: view Project = s.projects[i]
+        for c in group.all {
             if (if c.host.is_empty() { "own" } else { c.host.clone() }) != p.id || (!one.is_empty() && c.id != one) { continue }
             out.push(s.aim_at(p, c.id))
         }
@@ -71,21 +266,32 @@ pub fn App.aim(s: App) -> Aim {
 
 /// A setting of the machine itself, as JSON.
 pub fn App.aim_base(s: App, a: Aim, top: str) -> str {
-    let v = if a.spot == "own" { s.pages.settings.vals.get("s:$top") ?? "" } else { json_at(s.set_data("far:sets@${a.spot}"), top) }
-    if v.is_empty() { json_at(set_defaults(true), top) } else { v }
+    let v = if a.spot == "own" { s.pages.settings.vals.get("s:$top") ?? "" } else { scope_json_key(s.set_data("far:sets@${a.spot}"), top) }
+    if v.is_empty() {
+        let d = scope_json_key(set_defaults(true), top)
+        if d.is_empty() { "null" } else { d }
+    } else { v }
 }
 
 /// What the project holds for itself there, or nothing.
 priv fn App.aim_over(s: App, a: Aim, top: str) -> str {
     if a.project.is_empty() { return "" }
-    json_at(json_at(s.aim_base(a, "projectSettingsOverrides"), a.project), top)
+    scope_json_key(scope_json_key(s.aim_base(a, "projectSettingsOverrides"), a.project), top)
+}
+
+/// Cache slot for a repository's `t3.json` (qualified by `(spot, project)` for remote machines while preserving local `t3file:<project>`).
+priv fn t3file_slot(spot: str, project: str) -> str {
+    if spot == "own" { "t3file:$project" } else { "t3file@$spot:$project" }
 }
 
 /// What the repository's t3.json says about it, or nothing.
 priv fn App.aim_file(s: App, a: Aim, top: str) -> str {
     if a.project.is_empty() || file_default(top).is_empty() { return "" }
-    let told = s.set_data("t3file:${a.project}")
-    let v = if told.is_empty() || json_at(told, "truncated") == "true" { "" } else { json_text(json_text(told, "contents"), top) }
+    let told = s.set_data(t3file_slot(a.spot, a.project))
+    if told.is_empty() || json_at(told, "truncated") == "true" { return "" }
+    let contents = json_text(told, "contents")
+    if !json_valid(contents) { return "" }
+    let v = json_text(contents, top)
     if one_of(if top == "worktreeSubmodules" { "recursive top-level none" } else { "local worktree" }, v) { quote(v) } else { "" }
 }
 
@@ -120,7 +326,7 @@ pub fn App.aim_raw(s: App, a: Aim, key: str) -> str {
     let rest = rest_of(key)
     let top = if of_rules(key) { s.aim_rules(a) } else { s.aim_top(a, top_of(key)) }
     if rest.is_empty() { return if top.is_empty() { "null" } else { top } }
-    let v = json_at(top, rest)
+    let v = scope_json_path(top, rest)
     if v.is_empty() { set_default(key) } else { v }
 }
 
@@ -161,7 +367,7 @@ pub fn App.jobs_over(s: App, mut jobs: Vec<Job>, a: Aim, own: str) {
     jobs.push(Job { spot: a.spot.clone(), label: a.label.clone(), link: a.link, top: "projectSettingsOverrides", next: json_put(old, a.project, entry), old, patch: json_put("{}", a.project, told) })
 }
 
-pub fn App.aim_entry(s: App, a: Aim) -> str { let own = json_at(s.aim_base(a, "projectSettingsOverrides"), a.project); if own.starts_with("{") { own } else { "{}" } }
+pub fn App.aim_entry(s: App, a: Aim) -> str { let own = scope_json_key(s.aim_base(a, "projectSettingsOverrides"), a.project); if own.starts_with("{") { own } else { "{}" } }
 
 /// Changes a server setting everywhere the page is about, each from what it holds itself.
 pub fn App.aim_put(mut s: App, key: str, value: str) {
@@ -200,9 +406,12 @@ priv fn App.entry_without(s: App, a: Aim, key: str) -> str {
     let own = s.aim_entry(a)
     let rest = rest_of(key)
     let base = s.aim_base(a, top)
-    if !rest.is_empty() && !of_rules(key) && !json_at(base, rest).is_empty() {
-        let kept = json_put(json_at(own, top), rest, json_at(base, rest))
-        if !json_same(kept, base) { return json_put(own, top, kept) }
+    if !rest.is_empty() && !of_rules(key) {
+        let base_val = scope_json_path(base, rest)
+        if !base_val.is_empty() {
+            let kept = json_put(scope_json_key(own, top), rest, base_val)
+            if !json_same(kept, base) { return json_put(own, top, kept) }
+        }
     }
     json_put(own, top, "")
 }
@@ -301,11 +510,11 @@ priv fn App.save_lost(s: App, spot: str) -> str {
     "This environment does not support this setting. Update T3 Code on it."
 }
 
-/// The machines as the lists show them, those kept at the top first.
+/// The machines as the lists show them, those kept at the top first, serving machine last.
 priv fn App.spots_listed(s: App) -> Vec<str> {
     let own = s.machine_id()
-    let ids: Vec<str> = [if m.on { own.clone() } else { m.id.clone() } for m in s.machines.list]
-    if !ids.contains(own) { ids.insert(0, own.clone()) ?? {} }
+    let ids: Vec<str> = [m.id.clone() for m in s.machines.list if !m.on]
+    ids.push(own.clone())
     [if i == own { "own" } else { i.clone() } for i in s.pins_first(ids)]
 }
 
@@ -323,22 +532,26 @@ pub fn App.aim_needs(mut s: App) {
     let page = s.set_page()
     if aim_free(page) || page == "devices" { return }
     s.across_listen(false)
-    let want: Vec<Aim> = [a.clone() for a in s.aims() if !a.project.is_empty() && one_of("threads worktrees", page)]
+    if s.pages.settings.scope.is_empty() || !one_of("threads worktrees", page) { return }
+    let want: Vec<Aim> = [a.clone() for a in s.aims() if !a.project.is_empty()]
+    if want.is_empty() { return }
     for a in want {
-        let i = s.project(a.project)
-        if i == std.u64.MAX { continue }
-        let name = "t3file:${a.project}"
-        let load = "{\"cwd\":${quote(s.projects[i].root)},\"relativePath\":\"t3.json\"}"
-        if a.spot == "own" { s.set_need(name, "projects.readFile", load); continue }
-        if !a.up || s.pages.settings.data.contains(name) || s.pages.settings.wrong.contains("$name@${a.spot}") || s.far_asked(a.link, "set:$name\t${a.spot}") { continue }
-        s.fleet_ask(a.link, "set:$name\t${a.spot}", "projects.readFile", load)
+        let root = s.checkout_root(a.spot, a.project)
+        if root.is_empty() { continue }
+        let slot = t3file_slot(a.spot, a.project)
+        let load = "{\"cwd\":${quote(root)},\"relativePath\":\"t3.json\"}"
+        if a.spot == "own" { s.set_need(slot, "projects.readFile", load); continue }
+        let req = "t3file:${a.project}"
+        if !a.up || s.pages.settings.data.contains(slot) || s.pages.settings.wrong.contains(slot) || s.far_asked(a.link, "set:$req\t${a.spot}") { continue }
+        s.pages.settings.data.insert("across:far", "1")
+        s.fleet_ask(a.link, "set:$req\t${a.spot}", "projects.readFile", load)
     }
 }
 
 // Why a row is as it is
 
 /// A project that holds its own value of a setting.
-pub struct Own { spot: str, project: str, name: str }
+pub struct Own { spot: str, project: str, key: str, name: str }
 
 /// The projects that hold their own value, on the machines of the page.
 pub fn App.owns(s: App, key: str) -> Vec<Own> {
@@ -346,14 +559,21 @@ pub fn App.owns(s: App, key: str) -> Vec<Own> {
     let top = top_of(key)
     if !s.pages.settings.scope.is_empty() || !of_project(top) { return out }
     let rest = rest_of(key)
+    let hits: Vec<(str, str)> = []
     for a in s.aims_up() {
         let base = s.aim_base(a, top)
         for (id, entry) in json_each(s.aim_base(a, "projectSettingsOverrides")) {
-            let v = json_at(entry, top)
-            if v.is_empty() || (!rest.is_empty() && json_same(json_at(v, rest), json_at(base, rest))) { continue }
-            let i = s.project(id)
-            if i == std.u64.MAX || (if s.projects[i].host.is_empty() { "own" } else { s.projects[i].host.clone() }) != a.spot { continue }
-            out.push(Own { spot: a.spot.clone(), project: id.clone(), name: if s.kin_named(id) is .Some(k) { k.name.clone() } else { s.projects[i].title.clone() } })
+            let v = scope_json_key(entry, top)
+            if v.is_empty() || (!rest.is_empty() && json_same(scope_json_path(v, rest), scope_json_path(base, rest))) { continue }
+            hits.push((a.spot.clone(), id.clone()))
+        }
+    }
+    if hits.is_empty() { return out }
+    let groups = s.scope_groups_raw()
+    for (spot, id) in hits {
+        for g in groups {
+            let hit = g.all.any({ p => p.id == id && (if p.host.is_empty() { "own" } else { p.host.clone() }) == spot })
+            if hit { out.push(Own { spot: spot.clone(), project: id.clone(), key: g.key.clone(), name: g.name.clone() }); break }
         }
     }
     out
@@ -370,9 +590,9 @@ pub fn App.set_state(s: App, key: str) -> (str, str, bool) {
     for a in all {
         let (v, who) = s.aim_held(a, top)
         let base = s.aim_base(a, top)
-        if who == "project" && !rest.is_empty() && json_same(json_at(v, rest), json_at(base, rest)) { who = "environment" }
+        if who == "project" && !rest.is_empty() && json_same(scope_json_path(v, rest), scope_json_path(base, rest)) { who = "environment" }
         if !from.contains(who) { from.push(who) }
-        let mine = if rest.is_empty() { base } else { json_at(base, rest) }
+        let mine = if rest.is_empty() { base } else { scope_json_path(base, rest) }
         if !mine.is_empty() && !json_same(mine, if of_rules(key) { "null" } else { set_default(key) }) { custom = true }
     }
     let one = if from.len() == 1 { from[0].clone() } else { "" }
@@ -401,7 +621,16 @@ pub fn App.set_lock(s: App, key: str) -> str {
     for a in up { let rule = if a.spot == "own" { s.set_data("config.managedPolicy") } else { s.spot_conf(a.spot, "managedPolicy") }; if !rule.is_empty() { let why = policy_locks(rule, key[2..key.len()].clone()); if !why.is_empty() { return why } } }
     if up.is_empty() {
         for a in all { if a.link != std.u64.MAX && s.fleet.links[a.link].tie == .Up && !s.pages.settings.wrong.contains("dconf@${a.spot}") { return "Loading…" } }
-        return if all.is_empty() { "" } else { "Reconnect the selected environment to change this setting." }
+        if all.is_empty() {
+            let on = s.spot_on()
+            if on != "*" && on != "own" && !s.machines.list.any({ m => m.id == on }) { return "This environment is no longer available." }
+            if !s.pages.settings.scope.is_empty() {
+                if s.scope_selected() is .None { return "This project is no longer available." }
+                if on != "*" { return "This project has no checkout on this environment." }
+            }
+            return ""
+        }
+        return "Reconnect the selected environment to change this setting."
     }
     let no: Vec<str> = []
     for a in up { if !s.save_no(a.spot).is_empty() && !no.contains(a.label) { no.push(a.label.clone()) } }
@@ -479,15 +708,16 @@ pub fn value_said(key: str, raw: str) -> str {
     }
 }
 
-priv fn rest_at(raw: str, rest: str) -> str { if rest.is_empty() || !raw.starts_with("{") { raw.clone() } else { json_at(raw, rest) } }
+priv fn rest_at(raw: str, rest: str) -> str { if rest.is_empty() || !raw.starts_with("{") { raw.clone() } else { scope_json_path(raw, rest) } }
 
 /// Where a value can come from, strongest first: name, value, whether it counts, whether anything is set there.
 pub fn App.set_layers(s: App, a: Aim, key: str) -> Vec<(str, str, bool, bool)> {
     let top = top_of(key)
     let rest = rest_of(key)
     let (now, who) = s.aim_held(a, top)
-    let base = rest_at(s.aim_base(a, top), rest)
     let first = set_default(key)
+    let base_raw = rest_at(s.aim_base(a, top), rest)
+    let base = if base_raw.is_empty() { first.clone() } else { base_raw }
     if who == "project" && !rest.is_empty() && json_same(rest_at(now, rest), base) { who = "environment" }
     let set = !json_same(base, first)
     let out: Vec<(str, str, bool, bool)> = []
@@ -548,8 +778,7 @@ pub fn App.v_source(s: App, key: str) -> str {
             for (n, v, on, _) in layers { if on { from = n.clone(); value = v.clone() } }
             let names = ""
             for a in list {
-                let i = if a.project.is_empty() { std.u64.MAX } else { s.project(a.project) }
-                let where = if i == std.u64.MAX { "" } else { path_tail(s.projects[i].root) }
+                let where = if a.project.is_empty() { "" } else { path_tail(s.checkout_root(a.spot, a.project)) }
                 names.push("<span class=\"flex min-w-0 max-w-full items-center gap-1\">${s.spot_mark(a.spot, "size-3 shrink-0")}<span dir=\"auto\" class=\"truncate\">${esc(a.label)}${if where.is_empty() { "" } else { " · ${esc(where)}" }}</span></span>")
             }
             let open = s.pages.settings.folds.contains("source:$g")
@@ -560,11 +789,13 @@ pub fn App.v_source(s: App, key: str) -> str {
             let fold = many && here.len() > 3
             let open = !fold || s.pages.settings.folds.contains("source:own:$g")
             let head = if fold { "<button type=\"button\" aria-expanded=\"${yes(open)}\" ${if open { "data-panel-open=\"\" " } else { "" }}data-act=\"set-fold\" data-id=\"source:own:$g\" class=\"${esc(css("inline_why"))}\">${icon("chevron-right", "size-3 [[data-panel-open]_&]:rotate-90")}Overridden by</button>" } else { "<span>Overridden by</span>" }
-            let clear = if s.set_lock(key).is_empty() { "<button type=\"button\" data-act=\"set-owns-off\" data-id=\"${esc(key)}\t${std.text.join([o.project.clone() for o in here], " ")}\" class=\"${esc(css("inline_why").replace("text-muted-foreground hover:text-foreground", "text-foreground"))}\">${if here.len() == 1 { "Reset it" } else { "Reset all" }}</button>" } else { "" }
+            let pairs: Vec<str> = []
+            for o in here { pairs.push(o.spot.clone()); pairs.push(o.project.clone()) }
+            let clear = if s.set_lock(key).is_empty() { "<button type=\"button\" data-act=\"set-owns-off\" data-id=\"${esc(key)}\t${esc(std.text.join(pairs, "\t"))}\" class=\"${esc(css("inline_why").replace("text-muted-foreground hover:text-foreground", "text-foreground"))}\">${if here.len() == 1 { "Reset it" } else { "Reset all" }}</button>" } else { "" }
             let rows = ""
             for o in here {
                 let v = s.owned(o, key)
-                rows.push("<li class=\"grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-2 py-1\"><span class=\"flex min-w-0 flex-col items-start\"><button type=\"button\" data-act=\"set-own-open\" data-id=\"${esc(o.project)}\" class=\"${esc(css("inline_why").replace("text-muted-foreground hover:text-foreground", "text-foreground"))} min-w-0 max-w-full justify-start\"><span class=\"truncate\" dir=\"auto\">${esc(o.name)}</span></button>${if many { "<span dir=\"auto\" class=\"max-w-full truncate text-xs text-muted-foreground\">${esc(s.spot_label(o.spot))}</span>" } else { "" }}</span><span dir=\"ltr\" class=\"max-w-32 truncate text-muted-foreground tabular-nums\">${esc(value_said(key, v))}</span></li>")
+                rows.push("<li class=\"grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-2 py-1\"><span class=\"flex min-w-0 flex-col items-start\"><button type=\"button\" data-act=\"set-own-open\" data-id=\"${esc("${o.project}\t${o.key}")}\" class=\"${esc(css("inline_why").replace("text-muted-foreground hover:text-foreground", "text-foreground"))} min-w-0 max-w-full justify-start\"><span class=\"truncate\" dir=\"auto\">${esc(o.name)}</span></button>${if many { "<span dir=\"auto\" class=\"max-w-full truncate text-xs text-muted-foreground\">${esc(s.spot_label(o.spot))}</span>" } else { "" }}</span><span dir=\"ltr\" class=\"max-w-32 truncate text-muted-foreground tabular-nums\">${esc(value_said(key, v))}</span></li>")
             }
             body.push("<div class=\"mt-2 border-t border-border/60 pt-2\"><div class=\"flex items-center justify-between gap-3 px-2 text-xs text-muted-foreground\">$head$clear</div>${if open { "<ul role=\"list\" class=\"mt-0.5 text-sm${if fold { " max-h-48 overflow-y-auto" } else { "" }}\">$rows</ul>" } else { "" }}</div>")
         }
@@ -574,9 +805,9 @@ pub fn App.v_source(s: App, key: str) -> str {
 }
 
 priv fn App.owned(s: App, o: Own, key: str) -> str {
-    let v = json_at(json_at(s.aim_base(Aim { spot: o.spot.clone(), label: "", link: 0, up: true, project: "" }, "projectSettingsOverrides"), o.project), top_of(key))
+    let v = scope_json_key(scope_json_key(s.aim_base(Aim { spot: o.spot.clone(), label: "", link: 0, up: true, project: "" }, "projectSettingsOverrides"), o.project), top_of(key))
     let rest = rest_of(key)
-    if rest.is_empty() { v } else { json_at(v, rest) }
+    if rest.is_empty() { v } else { scope_json_path(v, rest) }
 }
 
 // The sentence above a page and its lists
@@ -585,18 +816,24 @@ priv fn App.owned(s: App, o: Own, key: str) -> str {
 pub fn App.v_set_scope(s: App, page: str) -> str {
     if aim_free(page) { return "" }
     let scope = s.pages.settings.scope.clone()
-    let i = if scope.is_empty() { std.u64.MAX } else { s.project(scope) }
-    let who = if scope.is_empty() { "All projects" } else if i == std.u64.MAX { "Unavailable project" } else if s.kin_named(scope) is .Some(k) { k.name.clone() } else { s.projects[i].title.clone() }
+    let groups = s.scope_groups_raw()
+    let picked: Option<ScopeGroup> = if scope.is_empty() { .None } else { s.scope_selected_in(groups.clone()) }
+    let who = if scope.is_empty() { "All projects" } else if picked is .Some(g) { g.name.clone() } else { "Unavailable project" }
     let one = aim_one(page)
     let on = if one { s.one_on() } else { s.spot_on() }
     let place = if on == "*" { "All environments" } else { s.spot_label(on) }
-    let mark = if i == std.u64.MAX { "" } else { project_mark(s.projects[i], true) }
-    let list = s.checkouts()
+    let mark = if picked is .Some(g) { project_mark(g.lead, true) } else { "" }
+    let list = if picked is .Some(g) { s.checkouts_in(g, on) } else { [] }
     let inside = if list.is_empty() { "" } else {
         let at = s.set_data("across:in")
         v_scope("in", if at.is_empty() { "All checkouts" } else { s.checkout_name(at) }, "Checkout scope", "menu-set-checkout", icon("folder", "size-3.5 shrink-0"), list.len() > 6)
     }
-    "<p class=\"flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4\">${v_scope("Applying settings for", who, "Project scope", "menu-set-scope", mark, s.kins(false, true).len() > 6)}${v_scope(if on == "*" { "across" } else { "on" }, place, "Environment scope", "menu-set-machine", if on == "*" { "" } else { s.spot_mark(on, "size-3.5 shrink-0") }, s.machines.list.len() > 6)}$inside</p>"
+    "<p class=\"flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4\">${v_scope("Applying settings for", who, "Project scope", "menu-set-scope", mark, groups.len() > 6)}${v_scope(if on == "*" { "across" } else { "on" }, place, "Environment scope", "menu-set-machine", if on == "*" { "" } else { s.spot_mark(on, "size-3.5 shrink-0") }, s.machines.list.len() > 6)}$inside</p>"
+}
+
+priv fn App.checkouts_in(s: App, g: ScopeGroup, on: str) -> Vec<Project> {
+    let out: Vec<Project> = [p.clone() for p in g.all if on == "*" || (if p.host.is_empty() { "own" } else { p.host.clone() }) == on]
+    if out.len() < 2 || out.any({ p => p.host != out[0].host }) { [] } else { out }
 }
 
 priv fn v_scope(lead: str, name: str, about: str, act: str, mark: str, long: bool) -> str {
@@ -604,6 +841,14 @@ priv fn v_scope(lead: str, name: str, about: str, act: str, mark: str, long: boo
 }
 
 /// The checkouts to choose among: only when the chosen project has several on one machine.
+pub fn App.scope_checkouts(s: App) -> Vec<Project> {
+    let none: Vec<Project> = []
+    let .Some(g) = s.scope_selected() else { return none }
+    let on = if aim_one(s.set_page()) { s.one_on() } else { s.spot_on() }
+    s.checkouts_in(g, on)
+}
+
+/// The checkouts to choose among as indices into `s.projects` (kept for compatibility).
 pub fn App.checkouts(s: App) -> Vec<u64> {
     let none: Vec<u64> = []
     let scope = s.pages.settings.scope.clone()
@@ -616,10 +861,16 @@ pub fn App.checkouts(s: App) -> Vec<u64> {
 
 /// A checkout's folder, or its whole path when another has a folder of that name.
 pub fn App.checkout_name(s: App, id: str) -> str {
-    let i = s.project(id)
-    if i == std.u64.MAX { return "Unavailable checkout" }
-    let name = folder_name(s.projects[i].root)
-    for k in s.checkouts() { if k != i && folder_name(s.projects[k].root) == name { return s.projects[i].root.clone() } }
+    let list = s.scope_checkouts()
+    let found = ""
+    for p in list { if p.id == id { found = p.root.clone(); break } }
+    if found.is_empty() {
+        let i = s.project(id)
+        if i == std.u64.MAX { return "Unavailable checkout" }
+        found = s.projects[i].root.clone()
+    }
+    let name = folder_name(found)
+    for p in list { if p.id != id && folder_name(p.root) == name { return found } }
     name
 }
 
@@ -667,8 +918,8 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
     let whole = Way { id: "", name: "", about: "", mark: "", off: false, pin: "", line: false }
     if layer == "menu:set-checkout" {
         list.push(Way { name: "All checkouts", ..whole.clone() })
-        let mine = s.checkouts()
-        for i in 0..mine.len() { let p: view Project = s.projects[mine[i]]; list.push(Way { id: p.id.clone(), name: folder_name(p.root), about: p.root.clone(), line: i == 0, ..whole.clone() }) }
+        let mine = s.scope_checkouts()
+        for i in 0..mine.len() { let p: view Project = mine[i]; list.push(Way { id: p.id.clone(), name: folder_name(p.root), about: p.root.clone(), line: i == 0, ..whole.clone() }) }
         return s.v_ways("set-checkout", s.set_data("across:in"), list, "Search checkouts")
     }
     if layer == "menu:set-machine" {
@@ -677,7 +928,8 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
         if !one { list.push(Way { name: "All environments", mark: icon("layers", "size-3.5 shrink-0"), ..whole.clone() }) }
         let spots = s.spots()
         let ids: Vec<str> = []
-        for m in s.machines.list { let id = if m.on { "own" } else { m.id.clone() }; if spots.any({ p => p.id == id }) { ids.push(if m.on { own.clone() } else { m.id.clone() }) } }
+        for m in s.machines.list { if !m.on && spots.any({ p => p.id == m.id }) { ids.push(m.id.clone()) } }
+        if spots.any({ p => p.id == "own" }) { ids.push(own.clone()) }
         if ids.is_empty() { ids.push(own.clone()) }
         let sorted = s.pins_first(ids)
         for i in 0..sorted.len() {
@@ -685,7 +937,7 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
             let spot: str = if id == own { "own" } else { sorted[i].clone() }
             for p in spots {
                 if p.id != spot || (one && spot != "own" && s.set_page() != "providers") { continue }
-                let about = if s.machines.list.len() < 2 { "" } else { p.about.replace("https://", "").replace("http://", "") }
+                let about = if s.machines.list.len() < 2 { "" } else { strip_url_host(p.about) }
                 list.push(Way { id: spot.clone(), name: p.label.clone(), about, mark: s.spot_mark(spot, "size-3.5 shrink-0"), off: !(if spot == "own" { !s.lost } else { p.up }), pin: s.v_pin(id, p.label), line: !one && (i == 0 || (s.pinned(sorted[i - 1]) && !s.pinned(id))) })
             }
         }
@@ -694,32 +946,52 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
     }
     list.push(Way { name: "All projects", ..whole.clone() })
     let on = if aim_one(s.set_page()) { "*" } else { s.spot_on() }
-    let scope = s.pages.settings.scope.clone()
+    let selected = s.scope_selected()
     let now = ""
-    let kins = s.kins(false, true)
-    kins.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
-    for k in kins {
+    let groups = s.scope_groups()
+    let visible: Vec<(ScopeGroup, str)> = []
+    for g in groups {
         let there = on == "*"
         let far: Vec<str> = []
-        for i in k.all {
-            let spot = if s.projects[i].host.is_empty() { "own" } else { s.projects[i].host.clone() }
+        for p in g.all {
+            let spot = if p.host.is_empty() { "own" } else { p.host.clone() }
             if spot == on { there = true }
-            let name = "${s.kin_label(s.projects[i])}"
+            let name = s.kin_label(p)
             if !far.contains(name) { far.push(name) }
         }
         if !there { continue }
-        let lead: view Project = s.projects[k.lead]
-        if k.ids.contains(scope) { now = lead.id.clone() }
-        let twin = kins.any({ o => o.name == k.name && o.key != k.key })
-        let where = if twin { std.text.join(far, ", ") } else if s.machines.list.len() > 1 { lead.root.clone() } else { "" }
-        list.push(Way { id: lead.id.clone(), name: k.name.clone(), about: if k.gone { if where.is_empty() { "Archived" } else { "Archived · $where" } } else { where }, mark: project_mark(lead, true), line: list.len() == 1, ..whole.clone() })
+        visible.push((g.clone(), std.text.join(far, ", ")))
+    }
+    for i in 0..visible.len() {
+        let g: view ScopeGroup = visible[i].0
+        let machines = visible[i].1.clone()
+        let opt_id = "${g.lead.id}\t${g.key}"
+        if selected is .Some(sel) && sel.key == g.key { now = opt_id.clone() }
+        let twin = false
+        let twin_same_machine = false
+        for j in 0..visible.len() {
+            if j == i { continue }
+            if visible[j].0.name == g.name {
+                twin = true
+                if visible[j].1 == machines { twin_same_machine = true }
+            }
+        }
+        let where = if !twin { if s.machines.list.len() > 1 { g.lead.root.clone() } else { "" } } else if twin_same_machine { "$machines · ${g.lead.root}" } else { machines.clone() }
+        list.push(Way { id: opt_id, name: g.name.clone(), about: if g.gone { if where.is_empty() { "Archived" } else { "Archived · $where" } } else { where }, mark: project_mark(g.lead, true), line: list.len() == 1, ..whole.clone() })
     }
     s.v_ways("set-scope", now, list, "Search projects")
 }
 
+priv fn strip_url_host(url: str) -> str {
+    let s = url.replace("https://", "").replace("http://", "")
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '/' { n -= 1 }
+    s[0..n].clone()
+}
+
 /// A machine by name and address.
 priv fn App.kin_label(s: App, p: Project) -> str {
-    for m in s.machines.list { if (m.on && p.host.is_empty()) || (!m.on && m.id == p.host) { let at = m.about.replace("https://", "").replace("http://", ""); return if at.is_empty() { m.label.clone() } else { "${m.label} · $at" } } }
+    for m in s.machines.list { if (m.on && p.host.is_empty()) || (!m.on && m.id == p.host) { let at = strip_url_host(m.about); return if at.is_empty() { m.label.clone() } else { "${m.label} · $at" } } }
     if p.host.is_empty() { s.machine.clone() } else { s.machine_name(p.host) }
 }
 
@@ -727,24 +999,44 @@ pub fn App.scope_event(mut s: App, name: str, id: str) -> bool {
     match name {
         "menu-set-scope" | "menu-set-machine" | "menu-set-checkout" => { s.type_off("scope:"); s.show_layer("menu:${name[5..name.len()]}", ""); s.dom.tell('J', "panel-focus", "[data-set=\"scope:find\"]") },
         "set-clean-mode" => s.clean_mode_put(id),
-        "set-scope" => { s.pages.settings.scope = id.clone(); let _ = s.pages.settings.data.remove("across:in"); s.pages.settings.drafts = Map.new(); s.close_layer() },
+        "set-scope" => { s.scope_pick(id); s.close_layer() },
         "set-across" => { let _ = s.pages.settings.data.remove("across:in"); if id.is_empty() || id == "*" { let _ = s.pages.settings.data.remove("across:on") } else { s.pages.settings.data.insert("across:on", id.clone()) }; s.pages.settings.drafts = Map.new(); s.close_layer() },
         "set-checkout" => {
             s.close_layer()
             s.pages.settings.drafts = Map.new()
-            let i = s.project(id)
-            if i == std.u64.MAX { let _ = s.pages.settings.data.remove("across:in"); return true }
-            let spot = if s.projects[i].host.is_empty() { "own" } else { s.projects[i].host.clone() }
+            let spot = ""
+            for p in s.scope_checkouts() { if p.id == id { spot = if p.host.is_empty() { "own" } else { p.host.clone() }; break } }
+            if spot.is_empty() {
+                let i = s.project(id)
+                if i == std.u64.MAX { let _ = s.pages.settings.data.remove("across:in"); return true }
+                spot = if s.projects[i].host.is_empty() { "own" } else { s.projects[i].host.clone() }
+            }
             s.pages.settings.data.insert("across:in", id.clone())
             s.pages.settings.data.insert("across:on", spot)
         },
         "menu-set-source" => { s.pages.settings.folds.retain { f => !f.starts_with("source:") }; s.show_layer("menu:set-source", id) },
-        "set-own-open" => { s.pages.settings.scope = id.clone(); let _ = s.pages.settings.data.remove("across:in"); s.pages.settings.drafts = Map.new(); s.close_layer() },
+        "set-own-open" => { s.scope_pick(id); s.close_layer() },
         "set-owns-off" => {
-            let key = field_of(id, 0)
-            let ids: Vec<str> = [w.clone() for w in field_of(id, 1).split(" ")]
+            let parts: Vec<str> = [w.clone() for w in id.split("\t")]
+            if parts.len() < 3 { return true }
+            let key = parts[0].clone()
+            let targets: Vec<(str, str)> = []
+            let idx: u64 = 1
+            while idx + 1 < parts.len() {
+                targets.push((parts[idx].clone(), parts[idx + 1].clone()))
+                idx += 2
+            }
+            let owned_all = s.owns(key)
             let jobs: Vec<Job> = []
-            for a in s.aims_up() { for p in ids { if !s.owns(key).any({ o => o.project == p && o.spot == a.spot }) { continue }; let one = Aim { project: p.clone(), ..a.clone() }; let next = s.entry_without(one, key); s.jobs_over(mut jobs, one, next) } }
+            for a in s.aims_up() {
+                for (t_spot, t_proj) in targets {
+                    if t_spot != a.spot { continue }
+                    if !owned_all.any({ o => o.spot == a.spot && o.project == t_proj }) { continue }
+                    let one = Aim { project: t_proj.clone(), ..a.clone() }
+                    let next = s.entry_without(one, key)
+                    s.jobs_over(mut jobs, one, next)
+                }
+            }
             if jobs.is_empty() { s.work_tell("Setting not saved\nConnect the environments to reset these overrides.", "warning") } else { s.jobs_send(jobs) }
         },
         _ => return false,

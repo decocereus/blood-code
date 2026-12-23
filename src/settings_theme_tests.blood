@@ -109,3 +109,109 @@ test "a search that could not read any theme says so" {
     let (none, quiet) = vsx_results("[]")
     assert none.is_empty() && quiet.is_empty()
 }
+
+test "themed4: add/conflict/back, canonical VSX collection storage, and unreadable library errors" {
+    let s = wardrobe()
+    s.event("settings-device", "", "{\"@look\":\"t3\",\"@theme\":\"dark\",\"@mode\":\"dark\",\"@themes\":[],\"@halves\":{}}")
+    // Open add dialog, submit invalid JSON -> stays open with error.
+    let _ = s.themeadd_event("menu-set-theme", "", "")
+    assert s.kit.layer == "menu:set-theme"
+    s.themeadd_typed("json", "{\"version\":1,")
+    let _ = s.themeadd_event("theme-add", "", "")
+    assert s.kit.layer == "menu:set-theme" && !s.pages.settings.adding.wrong.is_empty()
+    // Submit valid light theme -> closes dialog, stores theme, sets light half.
+    s.themeadd_typed("json", "{\"version\":1,\"name\":\"Zz one\",\"appearance\":\"light\",\"colors\":{\"canvas\":\"#ffffff\"}}")
+    let _ = s.themeadd_event("theme-add", "", "")
+    assert s.kit.layer.is_empty()
+    assert s.theme_half("light") == "zz-one" && s.own_themes().len() == 1
+    // Submit same name again -> shows conflict (`twice`), Back clears it.
+    let _ = s.themeadd_event("menu-set-theme", "", "")
+    s.themeadd_typed("json", "{\"version\":1,\"name\":\"Zz one\",\"appearance\":\"light\",\"colors\":{\"canvas\":\"#fffff0\"}}")
+    let _ = s.themeadd_event("theme-add", "", "")
+    assert s.pages.settings.adding.twice.len() == 1
+    let _ = s.themeadd_event("theme-back", "", "")
+    assert s.pages.settings.adding.twice.is_empty()
+    // Canonical VSX collection storage via themes_keep preserves parseStoredTheme key order.
+    let col = "{\"id\":\"open-vsx:dracula-theme.theme-dracula\",\"label\":\"Dracula\"}"
+    let raw_vsx = "{\"id\":\"ovx-theme-123456789abc\",\"label\":\"Dracula\",\"appearance\":\"dark\",\"collection\":$col,\"colors\":{\"canvas\":\"#282a36\"},\"syntax\":{\"dark\":{\"comment\":{\"color\":\"#6272a4\"}}}}"
+    assert s.themes_keep("open-vsx:dracula-theme.theme-dracula", [raw_vsx]).is_empty()
+    let stored = s.set_raw("d:@themes")
+    let i_syn = stored.find("\"syntax\"") ?? 999999
+    let i_col = stored.find("\"collection\"") ?? 0
+    assert i_syn < i_col
+    // Malformed stored themes reports "Installed themes could not be read." for both manual add and VSX install.
+    s.pages.settings.vals.insert("d:@themes", "{not-an-array")
+    assert s.themes_unreadable()
+    s.themeadd_typed("json", "{\"version\":1,\"name\":\"New Two\",\"appearance\":\"dark\",\"colors\":{\"canvas\":\"#111111\"}}")
+    let _ = s.themeadd_event("theme-add", "", "")
+    assert s.pages.settings.adding.wrong == "Installed themes could not be read."
+    s.pages.settings.adding.found = ["{\"id\":\"dracula-theme.theme-dracula\",\"collectionId\":\"open-vsx:dracula-theme.theme-dracula\",\"name\":\"Dracula\",\"manifestUrl\":\"https://open-vsx.org/m\"}"]
+    let _ = s.themeadd_event("vsx-install", "dracula-theme.theme-dracula", "")
+    assert s.pages.settings.adding.seek_wrong == "Installed themes could not be read."
+}
+
+test "theme review fixes: complete array validation, invalid keep refusal, vsx_read type fallback, and edit failure rollback" {
+    let s = wardrobe()
+    s.event("settings-device", "", "{\"@look\":\"t3\",\"@theme\":\"dark\",\"@mode\":\"dark\",\"@themes\":[],\"@halves\":{}}")
+    // Truncated array and trailing garbage both report unreadable library and refuse writes.
+    s.pages.settings.vals.insert("d:@themes", "[{\"id\":\"a\"}")
+    assert s.themes_unreadable()
+    assert s.theme_keep_checked("{\"id\":\"x\",\"label\":\"X\",\"appearance\":\"dark\",\"colors\":{\"canvas\":\"#111111\"}}") == "Installed themes could not be read."
+    s.pages.settings.vals.insert("d:@themes", "[] trailing")
+    assert s.themes_unreadable()
+    // Valid library refuses invalid theme without mutating storage.
+    s.pages.settings.vals.insert("d:@themes", "[]")
+    assert !s.themes_unreadable()
+    assert s.theme_keep_checked("{\"id\":\"dark\",\"label\":\"Bad\",\"appearance\":\"dark\",\"colors\":{\"canvas\":\"#111111\"}}") == "That theme file is invalid."
+    assert s.set_raw("d:@themes") == "[]"
+
+    // vsx_read without manifest uiTheme preserves "type" from the theme JSON file.
+    let found = "{\"id\":\"acme.sun\",\"collectionId\":\"open-vsx:acme.sun\",\"name\":\"Sun\",\"publisher\":\"acme\",\"version\":\"1.0.0\",\"license\":\"MIT\"}"
+    let manifest = "{\"publisher\":\"acme\",\"name\":\"sun\",\"version\":\"1.0.0\",\"license\":\"MIT\",\"contributes\":{\"themes\":[{\"label\":\"Sun Light\",\"path\":\"./themes/sun.json\"}]}}"
+    let have: Map<str, str> = Map.new()
+    have.insert("extension/themes/sun.json", "{\"type\":\"light\",\"colors\":{\"editor.background\":\"#222222\",\"editor.foreground\":\"#eeeeee\"}}")
+    let (vsx_out, want, why) = vsx_read(found, manifest, have)
+    assert want.is_empty() && why.is_empty() && vsx_out.len() == 1
+    assert json_text(vsx_out[0], "appearance") == "light"
+
+    // Edit failure on unreadable library preserves existing theme and active selection (never deletes via themes_drop).
+    let (rose, rwhy) = theme_import("{\"version\":1,\"name\":\"Rosewood\",\"appearance\":\"dark\",\"colors\":{\"canvas\":\"#1a1014\",\"accent\":\"#d946ef\"}}")
+    assert rwhy.is_empty() && s.theme_keep_checked(rose).is_empty()
+    s.theme_use("rosewood")
+    assert s.theme_half("dark") == "rosewood"
+    let saved_before = s.set_raw("d:@themes")
+    s.themer_open("rosewood", "", "")
+    // Corrupt library before saving -> themer_save refuses without dropping rosewood or clearing selection.
+    s.pages.settings.vals.insert("d:@themes", "[{\"id\":\"rosewood\"")
+    s.themer_save()
+    assert s.pages.settings.themer.on && s.pages.settings.themer.wrong == "Installed themes could not be read."
+    assert s.theme_half("dark") == "rosewood"
+    // Restore valid library, verify invalid edit (empty name) also leaves rosewood intact.
+    s.pages.settings.vals.insert("d:@themes", saved_before)
+    s.pages.settings.themer.name = "   "
+    s.themer_save()
+    assert s.pages.settings.themer.on && s.pages.settings.themer.wrong == "Name your theme first."
+    assert s.own_themes().len() == 1 && json_text(s.own_themes()[0], "id") == "rosewood" && s.theme_half("dark") == "rosewood"
+
+    // Atomic single-transaction theme_put for both single-theme import and editor merge.
+    let s2 = wardrobe()
+    s2.event("settings-device", "", "{\"@look\":\"t3\",\"@theme\":\"dark\",\"@mode\":\"dark\",\"@themes\":[],\"@halves\":{}}")
+    let _ = s2.themeadd_event("menu-set-theme", "", "")
+    s2.themeadd_typed("json", "{\"version\":1,\"name\":\"Atomic One\",\"appearance\":\"dark\",\"colors\":{\"canvas\":\"#101018\",\"accent\":\"#3b82f6\"}}")
+    let _ = theme_told(mut s2)
+    let _ = s2.themeadd_event("theme-add", "", "")
+    let dev_out = theme_told(mut s2)
+    assert dev_out.split("set-device").len() == 2 && dev_out.contains("\"@themes\"") && dev_out.contains("\"@halves\"")
+    // Merge a second theme into Atomic One (adding light palette and deleting source theme) in ONE set-device call.
+    let (other, owhy) = theme_import("{\"version\":1,\"name\":\"Merge Src\",\"appearance\":\"light\",\"colors\":{\"canvas\":\"#fafafa\",\"accent\":\"#2563eb\"}}")
+    assert owhy.is_empty() && s2.theme_keep_checked(other).is_empty()
+    s2.themer_open("merge-src", "", "")
+    s2.themer_typed("name", "Atomic One", false)
+    let _ = theme_told(mut s2)
+    s2.themer_save()
+    let merge_out = theme_told(mut s2)
+    assert merge_out.split("set-device").len() == 2 && merge_out.contains("\"@themes\"") && merge_out.contains("\"@theme\":\"atomic-one\"") && !merge_out.contains("merge-src")
+    assert s2.own_themes().len() == 1 && theme_sides(s2.own_themes()[0]).len() == 2
+}
+
+priv fn theme_told(mut s: App) -> str { let out: Vec<u8> = []; for _ in 0..s.dom.pending() { out.push(0u8) }; s.dom.drain(mut out); std.text.from_utf8_lossy(out) }

@@ -56,3 +56,67 @@ test "a whole pairing link fills both fields" {
     assert pair_fields("box.ts.net") is .None
     assert pair_fields("") is .None
 }
+
+test "map2: trailing slash normalization, technical reconnect error, and serving machine excluded from list" {
+    assert normalize_route_url("http://127.0.0.1:9") == "http://127.0.0.1:9/"
+    assert normalize_route_url("http://127.0.0.1:53035/") == "http://127.0.0.1:53035/"
+    assert normalize_route_url("https://env.example/api") == "https://env.example/api"
+    let saved = places_read("[{\"id\":\"env-c\",\"label\":\"Attic\",\"routes\":[{\"id\":\"r1\",\"kind\":\"direct\",\"url\":\"http://127.0.0.1:9\"}]}]")
+    assert saved.len() == 1 && saved[0].routes[0].url == "http://127.0.0.1:9/" && saved[0].via(false) == "http://127.0.0.1:9/"
+
+    let s = App.new()
+    s.machines.list = [
+        Machine { id: "lab", label: "Studio", about: "http://127.0.0.1:53033", on: true, ours: true, off: false, relay: false },
+        Machine { id: "env-c", label: "Attic", about: "http://127.0.0.1:9", on: false, ours: true, off: false, relay: false },
+    ]
+    s.places.list = saved
+    let c = Conn.default()
+    c.phase = "backoff"
+    c.failed = true
+    c.miss = miss_of("{\"step\":\"host\",\"kind\":\"network\",\"via\":\"direct\"}", "Attic")
+    s.connect.all.insert("env-c", c.clone())
+    let (word, bad) = s.place_status_of("env-c", c, false)
+    assert bad && word == "Reconnecting: Failed to fetch remote environment endpoint http://127.0.0.1:9/.well-known/t3/environment (HttpClientError: Transport error (GET http://127.0.0.1:9/.well-known/t3/environment))."
+    // List view excludes serving machine Studio (`m.on == true`) and shows normalized trailing slash on Attic.
+    s.map.list = true
+    let list_html = s.v_environments()
+    assert list_html.contains("Attic") && list_html.contains("http://127.0.0.1:9/") && !list_html.contains("Studio")
+}
+
+test "places review fixes: origin endpoint resolution, saved-remote-active seat, and single paired remote" {
+    // Path-bearing URLs resolve /.well-known/t3/environment against origin, never concatenating after path.
+    assert normalize_route_url("https://host?x=1") == "https://host/?x=1"
+    assert well_known_endpoint_url("https://host/api") == "https://host/.well-known/t3/environment"
+    assert well_known_endpoint_url("https://host:8443/sub/path?a=1") == "https://host:8443/.well-known/t3/environment"
+
+    let s = App.new()
+    s.machines.list = [
+        Machine { id: "lab", label: "Studio", about: "http://127.0.0.1:53033", on: false, ours: true, off: false, relay: false },
+        Machine { id: "env-a", label: "Workshop", about: "https://host/api", on: true, ours: true, off: false, relay: false },
+    ]
+    s.places.list = places_read("[{\"id\":\"env-a\",\"label\":\"Workshop\",\"routes\":[{\"id\":\"r1\",\"kind\":\"direct\",\"url\":\"https://host/api\"}]}]")
+    s.place_set_primary("lab")
+    let c = Conn.default()
+    c.phase = "backoff"
+    c.failed = true
+    c.miss = miss_of("{\"step\":\"host\",\"kind\":\"network\",\"via\":\"direct\"}", "Workshop")
+    let (word, bad) = s.place_status_of("env-a", c, false)
+    assert bad && word.contains("https://host/.well-known/t3/environment") && !word.contains("/api.well-known")
+    // Explicit failed URL overrides route-derived endpoint.
+    s.place_set_failed_url("env-a", "https://alt.example:9443/.well-known/t3/environment")
+    let (word2, _) = s.place_status_of("env-a", c, false)
+    assert word2.contains("https://alt.example:9443/.well-known/t3/environment")
+
+    // Active saved remote (`Workshop.on == true`) stays visible in List view while primary (`Studio`) stays hidden.
+    s.map.list = true
+    let active_html = s.v_environments()
+    assert active_html.contains("Workshop") && !active_html.contains("Studio")
+
+    // Single paired-machine fixture (only 1 saved remote, currently active, no primary_id) is NOT hidden.
+    let solo = App.new()
+    solo.machines.list = [Machine { id: "env-c", label: "Attic", about: "http://127.0.0.1:9", on: true, ours: true, off: false, relay: false }]
+    solo.places.list = places_read("[{\"id\":\"env-c\",\"label\":\"Attic\",\"routes\":[{\"id\":\"r1\",\"kind\":\"direct\",\"url\":\"http://127.0.0.1:9\"}]}]")
+    solo.map.list = true
+    let solo_html = solo.v_environments()
+    assert solo_html.contains("Attic") && !solo_html.contains("No saved remote environments")
+}

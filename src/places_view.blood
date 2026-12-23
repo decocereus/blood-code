@@ -14,9 +14,29 @@ pub struct Places {
     pairing: str, cutting: str, leaving: str, naming: str
     /// The machines and how each stood when the list was last asked for.
     seen: str
+    /// Stable ID of the app's primary/local serving environment (distinct from `m.on`, which follows active seat).
+    primary_id: str
+    /// Optional explicit failed endpoint URLs reported by the shell transport for diagnostics.
+    failed_urls: Map<str, str>
 }
 
-pub fn Places.new() -> Places { Places { list: [], open: [], kinds: false, marks: Map.new(), ends: Map.new(), alone: [], busy: false, wrong: "", before: [], pairing: "", cutting: "", leaving: "", naming: "", seen: "" } }
+pub fn Places.new() -> Places { Places { list: [], open: [], kinds: false, marks: Map.new(), ends: Map.new(), alone: [], busy: false, wrong: "", before: [], pairing: "", cutting: "", leaving: "", naming: "", seen: "", primary_id: "", failed_urls: Map.new() } }
+
+/// Records the stable ID of the primary/local serving environment.
+pub fn App.place_set_primary(mut s: App, id: str) { s.places.primary_id = id.clone() }
+
+/// Records an explicit failed endpoint URL reported by the transport for machine `id`.
+pub fn App.place_set_failed_url(mut s: App, id: str, url: str) {
+    if url.is_empty() { let _ = s.places.failed_urls.remove(id) } else { s.places.failed_urls.insert(id.clone(), url.clone()) }
+}
+
+/// Whether `m` is the app's primary/local serving environment (independent of `m.on`, which changes on seat switch).
+pub fn App.is_primary_place(s: App, m: Machine) -> bool {
+    if m.about == "This device" { return true }
+    if !s.places.primary_id.is_empty() { return m.id == s.places.primary_id }
+    // Before `primary_id` is explicitly populated, treat an active host that is NOT a saved remote as the local primary.
+    m.on && !s.places.list.any({ p => p.id == m.id })
+}
 
 pub fn App.saved_place(s: App, id: str) -> Saved { for p in s.places.list { if p.id == id { return p.clone() } }; Saved { id: id.clone(), label: s.machine_name(id), routes: [] } }
 
@@ -96,21 +116,53 @@ pub fn place_status(c: Conn, off: bool, offline: bool) -> (str, bool) {
     }
 }
 
-pub fn App.v_place(s: App, m: Machine) -> str {
+/// The direct HTTP(S) base URL of a machine, with a trailing `/`, or empty.
+priv fn App.place_direct_url(s: App, id: str) -> str {
+    for r in s.saved_place(id).routes {
+        if r.way == "direct" && !r.url.is_empty() { return normalize_route_url(r.url) }
+    }
+    for m in s.machines.list {
+        if m.id == id && (m.about.starts_with("http://") || m.about.starts_with("https://")) { return normalize_route_url(m.about) }
+    }
+    ""
+}
+
+/// The state in a few words, with the technical fetch error when a direct environment endpoint could not be reached.
+pub fn App.place_status_of(s: App, id: str, c: Conn, off: bool) -> (str, bool) {
+    let (word, bad) = place_status(c, off, s.connect.offline)
+    if !off && c.failed && c.miss.reason == "network" && c.miss.hop == "server" && c.miss.via != "relay" && c.miss.detail == "The environment could not be reached." {
+        let failed = s.places.failed_urls.get(id) ?? ""
+        let ep = if !failed.is_empty() {
+            if failed.contains("/.well-known/") { failed } else { well_known_endpoint_url(failed) }
+        } else {
+            well_known_endpoint_url(s.place_direct_url(id))
+        }
+        if !ep.is_empty() {
+            let tech = "Failed to fetch remote environment endpoint $ep (HttpClientError: Transport error (GET $ep))."
+            return (word.replace("The environment could not be reached.", tech), bad)
+        }
+    }
+    (word, bad)
+}
+
+pub fn App.v_place(s: App, m: Machine) -> str { s.v_place_in(m, false) }
+
+pub fn App.v_place_in(s: App, m: Machine, map_detail: bool) -> str {
     let id = m.id.clone()
     let p = s.saved_place(id)
     let c = if m.off { Conn.default() } else { s.conn_of(id) }
     let up = !m.off && c.phase == "up"
     let fail = if m.off || up { "" } else { s.v_conn_failure(id) }
-    let (word, bad) = place_status(c, m.off, s.connect.offline)
+    let (word, bad) = s.place_status_of(id, c, m.off)
     let (update, progress) = if up { s.v_up_server(id) } else { ("", "") }
-    let bits: Vec<str> = [if p.routes.is_empty() { m.about.clone() } else { p.via(up) }]
+    let bits: Vec<str> = [if p.routes.is_empty() { normalize_route_url(m.about) } else { p.via(up) }]
     if fail.is_empty() { bits.push(word) }
     if up && !update.is_empty() { if s.up_place(id) is .Some(u) { bits.push(u.version()) } }
-    let (ways, may) = (s.places.open.contains("routes:$id"), s.places.open.contains("may:$id"))
+    let ways = if map_detail { !s.places.open.contains("map-shut:$id") } else { s.places.open.contains("routes:$id") }
+    let may = s.places.open.contains("may:$id")
     let n = p.routes.len()
     let dot = "<span aria-hidden=\"true\" class=\"shrink-0\">·</span>"
-    let sub = "<span class=\"flex min-w-0 flex-wrap items-center gap-x-1\"><span class=\"min-w-0 truncate${if bad && fail.is_empty() { " text-destructive" } else { "" }}\" title=\"${esc(if m.off { "Switched off" } else { conn_status(c, s.connect.offline) })}\">${esc(joined(bits, " · "))}</span>$dot${fold_link(if n > 1 { "$n routes" } else { "Routes" }, "place-routes", id, ways)}$dot${fold_link("Permissions", "place-may", id, may)}</span>"
+    let sub = "<span class=\"flex min-w-0 flex-wrap items-center gap-x-1\"><span class=\"min-w-0 truncate${if bad && fail.is_empty() { " text-destructive" } else { "" }}\" title=\"${esc(if m.off { "Switched off" } else { conn_status(c, s.connect.offline) })}\">${esc(joined(bits, " · "))}</span>$dot${fold_link(if n > 1 { "$n routes" } else { "Routes" }, if map_detail { "place-map-routes" } else { "place-routes" }, id, ways)}$dot${fold_link("Permissions", "place-may", id, may)}</span>"
     let below = "$fail${if progress.is_empty() { "" } else { "<div class=\"mt-1 max-w-md\">$progress</div>" }}"
     let detail = "${if ways { s.v_routes(p, up) } else { "" }}${if may { s.v_place_may(id, up) } else { "" }}"
     let leaving = s.places.leaving == id
@@ -129,7 +181,8 @@ pub fn v_switch_small(on: bool, name: str, act: str, id: str, off: bool) -> str 
 
 pub fn App.v_environments(s: App) -> str {
     let map = s.map_on()
-    let ids: Vec<str> = [m.id.clone() for m in s.machines.list if m.about != "This device"]
+    // Exclude the local/serving primary machine from the remote list (matching T3's `listedEnvironments`).
+    let ids: Vec<str> = [m.id.clone() for m in s.machines.list if !s.is_primary_place(m)]
     ids = s.pins_first(ids)
     let rows = ""
     let some = false
@@ -304,8 +357,14 @@ pub fn App.place_ways(mut s: App, id: str, ways: Vec<str>) {
 
 pub fn App.places_event(mut s: App, name: str, id: str, value: str) -> bool {
     match name {
-        "places" => s.places.list = places_read(value),
+        "places" => {
+            s.places.list = places_read(value)
+            for (_, m) in json_each(value) { if json_at(m, "primary") == "true" { let pid = json_text(m, "id"); if !pid.is_empty() { s.places.primary_id = pid } } }
+        },
+        "place-primary" => s.place_set_primary(id),
+        "place-failed-url" => s.place_set_failed_url(id, value),
         "place-routes" => { if s.kit.layer == "up:place" { s.close_layer() }; s.place_fold("routes:$id") },
+        "place-map-routes" => { if s.kit.layer == "up:place" { s.close_layer() }; s.place_fold("map-shut:$id") },
         "place-may" => s.place_fold("may:$id"),
         "menu-place" => { s.places.kinds = false; if s.kit.layer == "up:place" && s.kit.about == id { s.close_layer() } else { s.show_layer("up:place", id) } },
         "menu-place-here" => { s.places.kinds = false; s.show_layer("up:place-here", id) },

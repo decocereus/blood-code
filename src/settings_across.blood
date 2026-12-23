@@ -4,16 +4,19 @@ namespace hemo
 
 pub struct Site { id: str, label: str, about: str, link: u64, up: bool }
 
-/// Every machine, the one in use first. With a project chosen, those it has a checkout on.
+/// Every machine, with the one in use first for slot compatibility (UI lists place the serving machine last). With a project chosen, those it has a checkout on.
 pub fn App.spots(s: App) -> Vec<Site> {
     let scope: view str = s.pages.settings.scope
-    let known = !scope.is_empty() && s.project(scope) != std.u64.MAX
-    let mine: Vec<str> = if known { [s.projects[i].host.clone() for i in s.project_kin(scope)] } else { [""] }
+    s.spots_for(s.scope_spots(), !scope.is_empty())
+}
+
+/// Builds the machine list for a pre-resolved set of checkout hosts (`mine`) without re-running `scope_selected()`.
+pub fn App.spots_for(s: App, mine: Vec<str>, scoped: bool) -> Vec<Site> {
     let own = Site { id: "own", label: s.machine.clone(), about: "", link: std.u64.MAX, up: !s.lost && s.shell > 0 }
     let out: Vec<Site> = []
     for m in s.machines.list {
         if m.on { own.about = m.about.clone(); continue }
-        if !scope.is_empty() && !mine.contains(m.id) { continue }
+        if scoped && !mine.contains(m.id) { continue }
         let k = s.link_of(m.id)
         out.push(Site { id: m.id.clone(), label: m.label.clone(), about: m.about.clone(), link: k, up: k != std.u64.MAX && s.fleet.links[k].tie == .Up })
     }
@@ -25,10 +28,10 @@ pub fn App.spots(s: App) -> Vec<Site> {
 }
 
 /// The machine the reader chose, or "*" for all.
+/// Preserves explicit selection even if that machine lost its checkout or disappeared (never falls back to "*").
 pub fn App.spot_on(s: App) -> str {
     let on = s.set_data("across:on")
-    if !on.is_empty() { for p in s.spots() { if p.id == on { return on } } }
-    "*"
+    if on.is_empty() || on == "*" { "*" } else { on }
 }
 
 pub fn App.spots_picked(s: App) -> Vec<Site> { let on = s.spot_on(); [p.clone() for p in s.spots() if on == "*" || p.id == on] }
@@ -37,14 +40,14 @@ pub fn App.spots_picked(s: App) -> Vec<Site> { let on = s.spot_on(); [p.clone() 
 pub fn App.spots_up(s: App) -> Vec<Site> { [p.clone() for p in s.spots_picked() if p.up && !s.spot_sets(p.id).is_empty()] }
 
 /// The one the page reads single values from.
-pub fn App.spot_first(s: App) -> str { let on = s.spot_on(); if on != "*" { return on }; let all = s.spots(); if all.is_empty() || all[0].id == "own" { "own" } else { all[0].id.clone() } }
+pub fn App.spot_first(s: App) -> str { let on = s.spot_on(); if on != "*" { return on }; let all = s.spots(); if all.is_empty() || all.any({ p => p.id == "own" }) { "own" } else { all[0].id.clone() } }
 
 priv fn App.spot_sets(s: App, id: str) -> str { if id == "own" { s.set_data("config") } else { s.set_data("far:sets@$id") } }
 
 /// One setting of a machine, as JSON.
 pub fn App.spot_raw(s: App, id: str, key: str) -> str {
     if id == "own" { let v = s.pages.settings.vals.get("s:$key") ?? ""; return if v.is_empty() { set_default("s:$key") } else { v } }
-    let v = json_at(s.set_data("far:sets@$id"), key)
+    let v = scope_json_key(s.set_data("far:sets@$id"), key)
     if v.is_empty() { set_default("s:$key") } else { v }
 }
 
@@ -102,17 +105,25 @@ pub fn App.far_asked(s: App, link: u64, what: str) -> bool { for (_, w) in s.fle
 /// The window closed: the others need not tell any more.
 pub fn App.across_quiet(mut s: App) {
     let _ = s.pages.settings.data.remove("across:on")
+    let _ = s.pages.settings.wrong.remove("cleanup")
+    s.scope_clear()
     if !s.pages.settings.data.contains("across:far") { return }
     let _ = s.pages.settings.data.remove("across:far")
     for k in 0..s.fleet.links.len() {
         let id = s.fleet.links[k].id.clone()
         for (n, w) in s.fleet.links[k].asks.entries() {
-            if !w.starts_with("set:dconf\t") && !w.starts_with("set:devs\t") { continue }
+            if !w.starts_with("set:dconf\t") && !w.starts_with("set:devs\t") && !w.starts_with("set:cleanup\t") { continue }
             let _ = s.fleet.links[k].asks.remove(n)
             s.dom.tell('J', "fleetSend", "$id\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}")
         }
-        for name in ["far:sets", "far:conf", "far:agents", "devices"] { let _ = s.pages.settings.data.remove("$name@$id") }
-        for name in ["dconf", "devs"] { let _ = s.pages.settings.wrong.remove("$name@$id") }
+        for name in ["far:sets", "far:conf", "far:agents", "devices", "cleanup"] { let _ = s.pages.settings.data.remove("$name@$id") }
+        for name in ["dconf", "devs", "cleanup"] { let _ = s.pages.settings.wrong.remove("$name@$id") }
+        let file_prefix = "t3file@$id:"
+        let drop_data: Vec<str> = [key.clone() for key in s.pages.settings.data.keys() if key.starts_with(file_prefix)]
+        for key in drop_data { let _ = s.pages.settings.data.remove(key) }
+        let drop_wrong: Vec<str> = [key.clone() for key in s.pages.settings.wrong.keys() if key.starts_with(file_prefix)]
+        for key in drop_wrong { let _ = s.pages.settings.wrong.remove(key) }
+        s.pages.settings.asked.retain { a => a != "cleanup@$id" }
     }
 }
 
@@ -130,9 +141,12 @@ pub fn App.across_far(mut s: App, name: str, id: str, raw: str) -> bool {
                     let keep = "{}"
                     for k in ["featureFlags", "secretReferences", "environment", "managedPolicy", "observability"] { let v = json_at(all, k); if !v.is_empty() { keep = json_put(keep, k, v) } }
                     s.pages.settings.data.insert("far:conf@$id", keep)
-                    s.pages.settings.data.insert("far:sets@$id", json_at(all, "settings"))
+                    let sets = json_at(all, "settings")
+                    if sets.is_empty() { sets = json_at(all, "sparseSettings") }
+                    s.pages.settings.data.insert("far:sets@$id", sets)
                     let agents = json_at(all, "providers")
                     if !agents.is_empty() { s.pages.settings.data.insert("far:agents@$id", agents_slim(agents)) }
+                    let _ = s.pages.settings.wrong.remove("cleanup@$id")
                     // Only now it is known whether this machine can tell its last cleanup.
                     if s.kit.page == "settings/maintenance" { s.cleanup_needs() }
                 },
@@ -151,7 +165,14 @@ pub fn App.across_far(mut s: App, name: str, id: str, raw: str) -> bool {
             if name.starts_with("one:") { s.one_heard(name[4..name.len()].clone(), id, true, raw); return true }
             if s.cleanup_far(name, id, true, raw) { return true }
             if name.starts_with("saved:") { s.save_in(name[6..name.len()].clone(), true, raw); return true }
-            if name.starts_with("t3file:") { s.pages.settings.data.insert(name.clone(), raw.clone()); return true }
+            if name.starts_with("t3file:") {
+                let proj: str = name[7..name.len()].clone()
+                let slot = "t3file@$id:$proj"
+                let _ = s.pages.settings.wrong.remove(slot)
+                s.pages.settings.data.insert("across:far", "1")
+                s.pages.settings.data.insert(slot, raw.clone())
+                return true
+            }
             if !name.starts_with("dev:") { return false }
             let op: str = name[4..name.len()].clone()
             if op.ends_with("@check") { s.pages.settings.busy.retain { b => b != name }; s.pages.settings.data.insert(name.clone(), raw.clone()) } else { s.run_in(op, id, true, raw) }
@@ -165,7 +186,12 @@ pub fn App.across_far_not(mut s: App, name: str, id: str, why: str) -> bool {
     if s.cleanup_far(name, id, false, why) { return true }
     if name == "devs" || name == "dconf" { s.pages.settings.wrong.insert("$name@$id", why.clone()); return true }
     if name.starts_with("saved:") { s.save_in(name[6..name.len()].clone(), false, why); return true }
-    if name.starts_with("t3file:") { s.pages.settings.wrong.insert("$name@$id", why.clone()); return true }
+    if name.starts_with("t3file:") {
+        let proj: str = name[7..name.len()].clone()
+        s.pages.settings.data.insert("across:far", "1")
+        s.pages.settings.wrong.insert("t3file@$id:$proj", why.clone())
+        return true
+    }
     if !name.starts_with("dev:") { return false }
     let op: str = name[4..name.len()].clone()
     if op.ends_with("@check") { s.pages.settings.busy.retain { b => b != name }; s.pages.settings.wrong.insert(name.clone(), why.clone()) } else { s.run_in(op, id, false, why) }
@@ -210,4 +236,9 @@ pub fn App.run_bad(s: App, op: str) -> Vec<(str, str)> {
     out
 }
 
-pub fn App.spot_label(s: App, id: str) -> str { for p in s.spots() { if p.id == id { return p.label.clone() } }; id.clone() }
+pub fn App.spot_label(s: App, id: str) -> str {
+    for p in s.spots() { if p.id == id { return p.label.clone() } }
+    if id == "own" { return s.machine.clone() }
+    for m in s.machines.list { if m.id == id { return m.label.clone() } }
+    id.clone()
+}
