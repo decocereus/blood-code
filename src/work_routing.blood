@@ -1,0 +1,673 @@
+/// Pull requests answered by another machine this device trusts, when their own cannot answer or the other is nearer.
+/// The rules are those of T3's `pullRequestRouting.ts`: credentials stay on their machine, only a verified host and account cross over,
+/// and an action that may have been carried out is never sent twice.
+namespace hemo
+
+/// One request of the page that is held back while it is decided who answers it. A machine is named by its id, the one in use by "".
+pub struct RouteJob {
+    /// The number the page knows the request by. `origin` is the machine the pull request belongs to; for one that is not in use `kind` is what its answer goes to.
+    n: u64, origin: str, kind: str, method: str, load: str, write: bool
+    /// Asking: "own" (the origin, strictly), "probe", "ident", "send" or "plain" (as if nothing were routed).
+    /// Reading what is trusted before going on: "trust" (whether to route at all), "visit" (before `seat` is asked who it is), "grant" (before it is asked to answer).
+    stage: str
+    /// The readings of what is trusted that it waits for: the machine and the number of the reading.
+    need: Vec<(str, u64)>
+    /// Whose account the origin reads the repository with.
+    who: str
+    /// Machines still to try. `seat` is asked now, `ticket` is what its answer comes back with.
+    left: Vec<str>, seat: str, ticket: u64, asks: str, until: i64
+    /// How the origin failed, whether it only ran out of time, and whether the plain request was made.
+    bad: str, late: bool, plain: bool
+}
+
+/// Who answered about one pull request of `origin`. `refer` is it, with the host that was verified.
+pub struct RouteUse { origin: str, refer: str, seats: Vec<str> }
+
+/// What trust in a machine is tied to, "" when that cannot be told, and whether it is reached over this device's own network interface.
+pub struct RouteTie { id: str, key: str, near: bool }
+
+/// An answer for the page.
+pub struct RouteOut { n: u64, origin: str, kind: str, exit: str }
+
+/// How often one machine's trust was read from what this device keeps, how many of those readings arrived, and up to which one they are out of date.
+@derive(Copy)
+pub struct RouteReads { sent: u64, got: u64, old: u64 }
+
+/// A choice on its way: what is to be kept, and the reading that shows whether it was.
+pub struct RouteSave { want: str, at: u64 }
+
+pub struct Routing {
+    jobs: Vec<RouteJob>, tickets: u64, used: Vec<RouteUse>, ties: Vec<RouteTie>
+    /// What this device keeps about each machine, as stored; the machines it was asked for; the readings; and what is being saved.
+    kept: Map<str, str>, seen: str, reads: Map<str, RouteReads>, saving: Map<str, RouteSave>
+    /// Repositories whose host a machine does not know, while the connection to it lasts.
+    blind: Vec<(str, str)>, session: u64, own: str
+    out: Vec<RouteOut>
+}
+
+pub fn Routing.new() -> Routing { Routing { jobs: [], tickets: 0, used: [], ties: [], kept: Map.new(), seen: "", reads: Map.new(), saving: Map.new(), blind: [], session: 0, own: "", out: [] } }
+
+/// T3's own name for what is stored, so both frontends keep and revoke the same trust.
+pub const ROUTE_KEPT: str = "t3code:github-routing:"
+
+const ROUTE_READS: str = "summary stack detail preview checks activity artifacts threadComments diffFileContents filesViewed changeBreakdown reviewerCandidates labelCandidates"
+const ROUTE_WRITES: str = "setFilesViewed runAction update comment updateComment submitReview replyToThread setReaction setThreadResolution requestReviewers setLabels"
+
+/// Whether a request can be routed: "read", "write" or "".
+pub fn route_way(method: str) -> str {
+    if !method.starts_with("pullRequests.") { return "" }
+    let name = method[13..method.len()].clone()
+    if one_of(ROUTE_READS, name) { "read" } else if one_of(ROUTE_WRITES, name) { "write" } else { "" }
+}
+
+// What trust is tied to
+
+priv fn route_digits(t: str) -> bool { if t.is_empty() { return false }; for i in 0..t.len() { let c = t.byte(i); if c < '0' || c > '9' { return false } }; true }
+
+/// A host a browser leaves as it is. Names it would rewrite, such as other ways to write an IP address, are none.
+priv fn route_host_plain(host: str) -> bool {
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() < 4 { return false }
+        let inner: str = host[1..host.len() - 1].clone()
+        let (n, gaps) = (0i64, inner.contains("::"))
+        for part in inner.split(":") {
+            if part.is_empty() { continue }
+            n += 1
+            if part.len() > 4 || (part.len() > 1 && part.starts_with("0")) { return false }
+            for i in 0..part.len() { let c = part.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+        }
+        // The longest run of zeros is left out, and only one of two or more.
+        return !inner.contains(":::") && !":$inner:".contains(":0:0:") && (if gaps { n < 7 } else { n == 8 })
+    }
+    let labels: Vec<str> = [l.clone() for l in host.split(".")]
+    for l in labels {
+        if l.is_empty() || l.starts_with("xn--") { return false }
+        for i in 0..l.len() { let c = l.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '-' || c == '_') { return false } }
+    }
+    let last: view str = labels[labels.len() - 1]
+    if !route_digits(last) && !last.starts_with("0x") { return true }
+    if labels.len() != 4 { return false }
+    for l in labels { if !route_digits(l) || l.len() > 3 || (l.len() > 1 && l.starts_with("0")) || (l.parse_i64() ?? 256) > 255 { return false } }
+    true
+}
+
+/// An address as `new URL(…).href` writes it, without its last slashes. Empty when it is not of `schemes`, holds a name or a password, or
+/// is written so that a browser would change more than its case and its usual port: what cannot be told for certain is not trusted.
+pub fn route_href(url: str, schemes: str) -> str {
+    let at = url.find("://") ?? return ""
+    let scheme = lower(url[0..at])
+    if !one_of(schemes, scheme) || scheme.is_empty() { return "" }
+    let rest: str = url[at + 3..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host = lower(rest[0..end])
+    let path: str = rest[end..rest.len()].clone()
+    let colon = host.rfind(":") ?? std.u64.MAX
+    if colon != std.u64.MAX && !host.ends_with("]") {
+        let port: str = host[colon + 1..host.len()].clone()
+        if !route_digits(port) || port.len() > 5 || port.starts_with("0") || (port.parse_i64() ?? 65536) > 65535 { return "" }
+        if port == (if scheme == "http" || scheme == "ws" { "80" } else { "443" }) { host = host[0..colon].clone() }
+    }
+    let name: str = if host.ends_with("]") { host.clone() } else { host[0..host.rfind(":") ?? host.len()].clone() }
+    if !route_host_plain(name) { return "" }
+    for i in 0..path.len() { let c = path.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || "/-_.~!$$&'()*+,;=:@".contains(std.text.from_scalar(c.to_u32()))) { return "" } }
+    for part in path.split("/") { if part == "." || part == ".." { return "" } }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    "$scheme://$host$path"
+}
+
+/// The raw value of a field, null when it is not there.
+priv fn route_raw(raw: str, key: str) -> str { let v = json_at(raw, key); if v.is_empty() { "null" } else { v } }
+
+/// One saved way to a machine, as T3's `routeConnectionKey` names it. Empty for none.
+priv fn route_key_one(target: str, profile: str) -> str {
+    let (tag, id) = (json_text(target, "_tag"), json_text(target, "environmentId"))
+    if id.is_empty() { return "" }
+    let kind = json_text(profile, "_tag")
+    if tag == "RelayConnectionTarget" { return "[${quote(tag)},${quote(id)}]" }
+    if tag == "SshConnectionTarget" {
+        if kind != "SshConnectionProfile" { return "" }
+        let t = json_at(profile, "target")
+        return "[${quote(tag)},${quote(id)},${route_raw(t, "alias")},${route_raw(t, "hostname")},${route_raw(t, "username")},${route_raw(t, "port")}]"
+    }
+    let from: str = if tag == "PrimaryConnectionTarget" { target.clone() } else if kind == "BearerConnectionProfile" { profile.clone() } else { return "" }
+    let (web, wire) = (route_href(json_text(from, "httpBaseUrl"), "http https"), route_href(json_text(from, "wsBaseUrl"), "ws wss"))
+    if web.is_empty() || wire.is_empty() { "" } else { "[${quote(tag)},${quote(id)},${quote(web)},${quote(wire)}]" }
+}
+
+priv fn route_local(target: str, profile: str) -> bool {
+    let from: str = if json_text(target, "_tag") == "PrimaryConnectionTarget" { target.clone() } else if json_text(profile, "_tag") == "BearerConnectionProfile" { profile.clone() } else { return false }
+    let web = route_href(json_text(from, "httpBaseUrl"), "http https")
+    let host: str = web[(web.find("://") ?? return false) + 3..web.len()].clone()
+    for name in ["localhost", "127.0.0.1", "[::1]"] { if host == name || host.starts_with("$name:") || host.starts_with("$name/") { return true } }
+    false
+}
+
+/// T3's `pullRequestRoutingConnectionKey` for every machine: every way someone saved, never only the id a server claims. Another order keeps
+/// the trust, a new or changed address ends it. `raw` is a list of `{target, profile}` as T3's catalog holds them, the preferred way first.
+pub fn route_ties(raw: str) -> Vec<RouteTie> {
+    let out: Vec<RouteTie> = []
+    let ways: Vec<(str, str, str)> = [(json_text(w, "target.environmentId"), json_at(w, "target"), json_at(w, "profile")) for (_, w) in json_each(raw)]
+    for (id, target, profile) in ways {
+        if id.is_empty() || out.any({ t => t.id == id }) { continue }
+        let keys: Vec<str> = []
+        let whole = true
+        for (of, t, p) in ways {
+            if of != id || (json_text(p, "_tag") == "BearerConnectionProfile" && json_at(p, "learned") == "true") { continue }
+            let one = route_key_one(t, p)
+            if one.is_empty() { whole = false } else { keys.push(one) }
+        }
+        let key = ""
+        if whole && keys.len() == 1 { key = keys[0].clone() } else if whole && keys.len() > 1 {
+            keys.sort_by { a, b => if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+            key = "[${joined([quote(k) for k in keys], ",")}]"
+        }
+        out.push(RouteTie { id: id.clone(), key, near: route_local(target, profile) })
+    }
+    out
+}
+
+// Trust
+
+priv fn App.route_id(s: App, seat: str) -> str { if seat.is_empty() { s.machine_id() } else { seat.clone() } }
+
+/// What trust in a machine is tied to. Empty while this app was not told how it is reached: then it is not trusted.
+pub fn App.route_key_of(s: App, id: str) -> str { for t in s.routing.ties { if t.id == id { return t.key.clone() } }; "" }
+
+/// What a machine is trusted with: "off", "read" or "read-write".
+pub fn App.route_trust(s: App, id: str) -> str {
+    let raw = s.routing.kept.get(id) ?? ""
+    let key = s.route_key_of(id)
+    if key.is_empty() || json_text(raw, "environmentId") != id || json_text(raw, "connectionKey") != key { return "off" }
+    match json_text(raw, "permission") { "read" => "read", "read-write" => "read-write", _ => "off" }
+}
+
+priv fn App.route_known(s: App, id: str) -> bool { for m in s.machines.list { if m.id == id { return !m.off && s.conn_of(id).miss.reason != "unsupported" } }; false }
+
+/// Both machines have to be trusted: for an action, with acting. `origin` and `seat` are two machines, "" for the one in use.
+pub fn App.route_allowed(s: App, origin: str, seat: str, write: bool) -> bool {
+    let (from, to) = (s.route_id(origin), s.route_id(seat))
+    if from.is_empty() || to.is_empty() || !s.route_known(from) || !s.route_known(to) { return false }
+    let (a, b) = (s.route_trust(from), s.route_trust(to))
+    if write { a == "read-write" && b == "read-write" } else { a != "off" && b != "off" }
+}
+
+priv fn App.route_near(s: App, seat: str) -> bool { let id = s.route_id(seat); for t in s.routing.ties { if t.id == id { return t.near } }; false }
+
+/// The connected machines that may answer in place of `origin`.
+priv fn App.route_others(s: App, origin: str, method: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let own = s.machine_id()
+    let from = s.route_id(origin)
+    for m in s.machines.list {
+        let seat: str = if m.id == own { "" } else { m.id.clone() }
+        if m.id == from || !s.up_on(m.id) || !s.route_allowed(origin, seat, route_way(method) == "write") { continue }
+        if method == "pullRequests.checks" { let can = if s.up_place(m.id) is .Some(p) { json_at(p.env, "capabilities.pullRequestChecks") == "true" } else { false }; if !can { continue } }
+        out.push(seat)
+    }
+    out
+}
+
+// Reading what is trusted
+
+priv fn App.route_reads(s: App, id: str) -> RouteReads { s.routing.reads.get(id) ?? RouteReads { sent: 0, got: 0, old: 0 } }
+
+/// Reads anew what is kept about a machine and gives the number of that reading. They arrive in the order they were asked for.
+priv fn App.route_recall(mut s: App, id: str) -> u64 {
+    let r = s.route_reads(id)
+    r.sent += 1
+    s.routing.reads.insert(id.clone(), r)
+    s.dom.tell('J', "comp-recall", "$ROUTE_KEPT$id")
+    r.sent
+}
+
+/// Trusts a machine with nothing from now on. What was read before this no longer counts, also when it is still on its way here.
+priv fn App.route_suspend(mut s: App, id: str) {
+    let _ = s.routing.kept.remove(id)
+    let r = s.route_reads(id)
+    r.old = r.sent
+    s.routing.reads.insert(id.clone(), r)
+}
+
+priv fn App.route_recalled(mut s: App, id: str, value: str) {
+    let r = s.route_reads(id)
+    r.got += 1
+    if r.got > r.sent { r.sent = r.got }
+    s.routing.reads.insert(id.clone(), r)
+    if r.got > r.old { s.routing.kept.insert(id.clone(), value.clone()) }
+    if s.routing.saving.get_view(id) is .Some(w) {
+        if r.got >= w.at { let lost = w.want != value; let _ = s.routing.saving.remove(id); if lost { s.work_tell("Could not save pull request routing permission", "error") } }
+    }
+    let ready: Vec<u64> = [j.n for j in s.routing.jobs if !j.need.is_empty() && !j.need.any({ w => s.route_reads(w.0).got < w.1 })]
+    for n in ready { if s.route_at(n) != std.u64.MAX { s.route_read(n) } }
+}
+
+/// Goes on with a job once what is trusted was read again for the origin and for those that may take its place.
+priv fn App.route_await(mut s: App, n: u64, stage: str, seats: Vec<str>) {
+    let i = s.route_at(n)
+    let need: Vec<(str, u64)> = []
+    let origin = s.routing.jobs[i].origin.clone()
+    let ids: Vec<str> = [s.route_id(origin)]
+    for seat in seats { ids.push(s.route_id(seat)) }
+    for id in ids { let at = s.route_recall(id); need.push((id.clone(), at)) }
+    s.routing.jobs[i].stage = stage.clone()
+    s.routing.jobs[i].need = need
+    s.routing.jobs[i].until = s.now + 2000
+}
+
+/// What is trusted was read: both machines have to be trusted still.
+priv fn App.route_read(mut s: App, n: u64) {
+    let i = s.route_at(n)
+    s.routing.jobs[i].need = []
+    s.routing.jobs[i].until = 0
+    let j = s.routing.jobs[i].clone()
+    if j.stage == "trust" {
+        if s.route_others(j.origin, j.method).is_empty() { s.route_plain(n) } else if !j.write && s.route_near(j.origin) { s.route_own(n) } else { s.route_probe(n) }
+        return
+    }
+    if !s.up_on(s.route_id(j.seat)) || !s.route_allowed(j.origin, j.seat, j.write) { s.route_next(n); return }
+    if j.stage == "grant" { s.route_ask(n, "send", j.seat, j.method, route_load(j), if j.write { 0 } else { 30000 }); return }
+    // An older server would drop the account it is told to use, so it has to name it first.
+    s.route_ask(n, "ident", j.seat, "pullRequests.routingIdentity", "{\"host\":${json_at(j.who, "host")},\"repository\":${json_at(j.load, "repository")}}", 2000)
+}
+
+// Deciding
+
+/// An object with some of its fields replaced, in one pass. A field without a value is left out.
+priv fn route_patch(raw: str, with: Vec<(str, str)>) -> str {
+    let out = "{"
+    let good = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        while c.next_field()? is .Some(e) {
+            let name = std.text.from_utf8_lossy(e.key_raw)
+            if with.any({ w => w.0 == name }) { continue }
+            if out.len() > 1 { out.push(",") }
+            out.push("\"$name\":${std.text.from_utf8_lossy(e.value.raw()?)}")
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !good { return raw.clone() }
+    for (k, v) in with { if !v.is_empty() { if out.len() > 1 { out.push(",") }; out.push("${quote(k)}:$v") } }
+    out.push("}")
+    out
+}
+
+/// Only what names a pull request.
+priv fn route_refer(load: str, host: str) -> str {
+    let h = if host.is_empty() { json_text(load, "host") } else { host.clone() }
+    "{\"projectId\":${json_at(load, "projectId")}${if h.is_empty() { "" } else { ",\"host\":${quote(h)}" }},\"repository\":${json_at(load, "repository")},\"number\":${json_at(load, "number")}}"
+}
+
+priv fn route_blind_key(load: str) -> str { "${json_text(load, "projectId")}\n${lower(json_text(load, "host"))}\n${lower(json_text(load, "repository"))}" }
+
+priv fn route_meets(refer: str, load: str) -> bool {
+    let host = lower(json_text(load, "host"))
+    json_text(refer, "projectId") == json_text(load, "projectId") && lower(json_text(refer, "repository")) == lower(json_text(load, "repository")) && json_at(refer, "number") == json_at(load, "number") && (host.is_empty() || host == lower(json_text(refer, "host")))
+}
+
+/// A failure made here. With a tag it is one of T3's own that say that nothing was sent; without one what was sent may have been done.
+priv fn route_bad(tag: str, why: str) -> str { "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{${if tag.is_empty() { "" } else { "\"_tag\":${quote(tag)}," }}\"message\":${quote(why)}}}]}" }
+
+const ROUTE_LATE: str = "The environment did not respond to the PR request."
+
+/// What waited for the last connection of the machine in use is over: each such question failed, once. When another machine is in use, nothing of the last one goes on.
+priv fn App.route_fresh(mut s: App) {
+    let own = s.machine_id()
+    if s.routing.session == s.shell && s.routing.own == own { return }
+    let turned = s.routing.own != own
+    s.routing.session = s.shell
+    s.routing.own = own
+    s.routing.blind.retain { b => !b.0.is_empty() && !turned }
+    if turned { s.routing.used = [] }
+    let old: Vec<str> = [n.clone() for (n, k) in s.kit.asks.entries() if k.starts_with("route:")]
+    for n in old { let _ = s.kit.asks.remove(n) }
+    let lost: Vec<u64> = [j.n for j in s.routing.jobs if turned || (j.seat.is_empty() && j.ticket > 0)]
+    for n in lost { if s.route_at(n) != std.u64.MAX { if turned { s.route_done(n, route_bad("", ROUTE_LATE)) } else { s.route_step(n, route_bad("", ROUTE_LATE)) } } }
+}
+
+/// Holds a request of the machine in use back to route it, and gives the number the page knows it by. 0 for those the caller sends as they are.
+pub fn App.route_takes(mut s: App, method: str, load: str) -> u64 { s.route_holds("", "", method, load) }
+
+/// The same for a pull request of another machine. Its answer goes to `kind` as if that machine had given it. False for what the caller sends as it is.
+pub fn App.route_intercept_far(mut s: App, origin: str, kind: str, method: str, payload: str) -> bool {
+    !origin.is_empty() && origin != s.machine_id() && s.route_holds(origin, kind, method, payload) > 0
+}
+
+priv fn App.route_holds(mut s: App, origin: str, kind: str, method: str, load: str) -> u64 {
+    if !method.starts_with("pullRequests.") { return 0 }
+    s.route_fresh()
+    if method == "pullRequests.invalidate" { s.route_forget(origin, load); return 0 }
+    let way = route_way(method)
+    if way.is_empty() || json_text(load, "projectId").is_empty() || json_text(load, "repository").is_empty() || json_at(load, "number").is_empty() { return 0 }
+    let others = if s.routing.blind.contains((origin.clone(), route_blind_key(load))) { [] } else { s.route_others(origin, method) }
+    // An action that nobody else can take still tells those who read the pull request before.
+    if others.is_empty() && (way == "read" || !s.routing.used.any({ u => u.origin == origin })) { return 0 }
+    s.next += 1
+    let n = s.next
+    s.routing.jobs.push(RouteJob { n, origin: origin.clone(), kind: kind.clone(), method: method.clone(), load: load.clone(), write: way == "write", stage: "", need: [], who: "", left: [], seat: origin.clone(), ticket: 0, asks: "", until: 0, bad: "", late: false, plain: false })
+    // What was read of them before is only a reason to ask: nothing goes to another machine before it was read again.
+    if others.is_empty() { s.route_plain(n) } else { s.route_await(n, "trust", others) }
+    n
+}
+
+priv fn App.route_at(s: App, n: u64) -> u64 { for i in 0..s.routing.jobs.len() { if s.routing.jobs[i].n == n { return i } }; std.u64.MAX }
+
+/// Sends without holding back. False when nothing was sent, because the machine cannot be reached.
+priv fn App.route_put(mut s: App, seat: str, ticket: u64, method: str, load: str) -> bool {
+    if seat.is_empty() {
+        s.next += 1
+        s.kit.asks.insert("${s.next}", "route:$ticket")
+        s.dom.tell('S', "{\"_tag\":\"Request\",\"id\":\"${s.next}\",\"tag\":\"$method\",\"payload\":$load,\"headers\":[]}", "")
+        return true
+    }
+    let k = s.link_of(seat)
+    if k == std.u64.MAX || s.fleet.links[k].tie != .Up { return false }
+    s.fleet_ask(k, "route:$ticket", method, load)
+    true
+}
+
+/// Lets go of a question nobody waits for any more. `quit` tells the machine to stop as well.
+priv fn App.route_drop(mut s: App, seat: str, ticket: u64, quit: bool) {
+    if ticket == 0 || s.routing.jobs.any({ j => j.ticket == ticket }) { return }
+    if seat.is_empty() {
+        // Its end still comes, and is let go then.
+        if quit { let ids: Vec<u64> = [n.parse_u64() ?? 0 for (n, w) in s.kit.asks.entries() if w == "route:$ticket"]; for n in ids { s.quit(n) } }
+        return
+    }
+    let k = s.link_of(seat)
+    if k == std.u64.MAX { return }
+    let ids: Vec<str> = [n.clone() for (n, w) in s.fleet.links[k].asks.entries() if w == "route:$ticket"]
+    for n in ids { let _ = s.fleet.links[k].asks.remove(n); if quit { s.dom.tell('J', "fleetSend", "$seat\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}") } }
+}
+
+/// Asks `seat` for this job. Readers that ask the same of the same machine share one question about who they are.
+priv fn App.route_ask(mut s: App, n: u64, stage: str, seat: str, method: str, load: str, wait: i64) {
+    let i = s.route_at(n)
+    let asks = "$stage\n$seat\n$load"
+    let ticket: u64 = 0
+    let until: i64 = if wait > 0 { s.now + wait } else { 0 }
+    if (stage == "probe" || stage == "ident") && !s.routing.jobs[i].write { for j in s.routing.jobs { if j.n != n && !j.write && j.asks == asks && j.ticket > 0 { ticket = j.ticket; until = j.until } } }
+    let shared = ticket > 0
+    if !shared { s.routing.tickets += 1; ticket = s.routing.tickets }
+    s.routing.jobs[i].stage = stage.clone()
+    s.routing.jobs[i].seat = seat.clone()
+    s.routing.jobs[i].asks = asks
+    s.routing.jobs[i].ticket = ticket
+    s.routing.jobs[i].until = until
+    if !shared && !s.route_put(seat, ticket, method, load) { let name = s.machine_name(seat); s.route_step(n, route_bad("EnvironmentRpcUnavailableError", "$name does not answer.")) }
+}
+
+/// As if there were one machine.
+priv fn App.route_plain(mut s: App, n: u64) {
+    let j = s.routing.jobs[s.route_at(n)].clone()
+    s.routing.jobs[s.route_at(n)].plain = true
+    s.route_ask(n, "plain", j.origin, j.method, j.load, 0)
+}
+
+/// The origin reads anew and in a limited time, so that another can take over.
+priv fn App.route_own(mut s: App, n: u64) {
+    let j = s.routing.jobs[s.route_at(n)].clone()
+    s.route_ask(n, "own", j.origin, j.method, route_patch(j.load, [("allowStale", "false")]), 30000)
+}
+
+priv fn App.route_probe(mut s: App, n: u64) { let j = s.routing.jobs[s.route_at(n)].clone(); s.route_ask(n, "probe", j.origin, "pullRequests.routing", route_refer(j.load, ""), 2000) }
+
+/// What a routed request asks for: the same, of the verified account.
+priv fn route_load(j: RouteJob) -> str {
+    let with: Vec<(str, str)> = [("host", json_at(j.who, "host")), ("expectedAccountId", json_at(j.who, "accountId"))]
+    if !j.write { with.push(("allowStale", "false")) }
+    route_patch(j.load, with)
+}
+
+/// The next machine in line.
+priv fn App.route_next(mut s: App, n: u64) {
+    let i = s.route_at(n)
+    while !s.routing.jobs[i].left.is_empty() {
+        let seat = s.routing.jobs[i].left[0].clone()
+        let _ = s.routing.jobs[i].left.remove(0) ?? ""
+        let j = s.routing.jobs[i].clone()
+        if seat == j.origin {
+            if j.write { s.route_ask(n, "send", seat, j.method, route_load(j), 0); return }
+            if j.bad.is_empty() { s.route_own(n); return }
+            continue
+        }
+        s.routing.jobs[i].seat = seat.clone()
+        s.route_await(n, "visit", [seat])
+        return
+    }
+    s.route_settle(n)
+}
+
+/// Nobody else answers: what the origin said, or for the page's main reads what it still remembers.
+priv fn App.route_settle(mut s: App, n: u64) {
+    let j = s.routing.jobs[s.route_at(n)].clone()
+    let old = (j.method == "pullRequests.summary" || j.method == "pullRequests.detail") && json_at(j.load, "allowStale") != "false"
+    if !j.write && !j.plain && (old || j.bad.is_empty()) { s.route_plain(n) } else { s.route_done(n, if j.bad.is_empty() { route_bad("", ROUTE_LATE) } else { j.bad.clone() }) }
+}
+
+priv fn route_same(who: str, other: str) -> bool {
+    !json_text(other, "accountId").is_empty() && json_text(who, "accountId") == json_text(other, "accountId") && json_text(who, "provider") == json_text(other, "provider") && lower(json_text(who, "host")) == lower(json_text(other, "host"))
+}
+
+/// T3's `rejectedBeforeDispatch`: true when the action was refused before anything was done. Only the tag of the error says so, never its words.
+pub fn route_unsent(exit: str) -> bool {
+    let causes = json_each(json_at(exit, "cause"))
+    for (_, c) in causes {
+        let tag = json_text(c, "error._tag")
+        if json_text(c, "_tag") != "Fail" || !(tag == "EnvironmentRpcUnavailableError" || tag == "EnvironmentNotRegisteredError" || (tag == "PullRequestOperationError" && json_text(c, "error.operation") == "routeIdentity")) { return false }
+    }
+    !causes.is_empty()
+}
+
+/// An answer, with the ticket it answers and all of its exit.
+pub fn App.route_heard(mut s: App, what: str, exit: str) {
+    let ticket = what.parse_u64() ?? 0
+    if ticket == 0 { return }
+    let some: Vec<u64> = [j.n for j in s.routing.jobs if j.ticket == ticket]
+    for n in some { if s.route_at(n) != std.u64.MAX { s.route_step(n, exit) } }
+}
+
+/// The whole exit of a question to another machine, whatever it holds: an action that worked can have no value. `tag` is what `fleet_ask` was given.
+pub fn App.route_far_exit(mut s: App, tag: str, exit: str) { s.route_heard(if tag.starts_with("route:") { tag[6..tag.len()].clone() } else { tag.clone() }, exit) }
+
+/// Hands the page what waits for it. For the end of a frame of another machine; not from within an answer.
+pub fn App.route_drain(mut s: App) { let _ = try { s.route_flush()?; true } catch { std.json.Bad { .. } => false } }
+
+priv fn App.route_step(mut s: App, n: u64, exit: str) {
+    let i = s.route_at(n)
+    let good = json_text(exit, "_tag") == "Success"
+    s.routing.jobs[i].ticket = 0
+    s.routing.jobs[i].asks = ""
+    s.routing.jobs[i].until = 0
+    let j = s.routing.jobs[i].clone()
+    match j.stage {
+        "own" => {
+            if good { if !j.who.is_empty() { s.route_used(j, j.origin) }; s.route_done(n, exit); return }
+            s.routing.jobs[i].bad = exit.clone()
+            if j.who.is_empty() { s.route_probe(n) } else { s.route_next(n) }
+        },
+        "probe" => {
+            let who = if good { json_at(exit, "value") } else { "" }
+            if json_text(who, "accountId").is_empty() || json_text(who, "host").is_empty() {
+                for (_, c) in json_each(json_at(exit, "cause")) { if json_text(c, "error._tag") == "PullRequestUnavailableError" && json_text(c, "error.reason") == "provider-unsupported" { let k = (j.origin.clone(), route_blind_key(j.load)); s.routing.blind.retain { b => b != k }; if s.routing.blind.len() >= 256 { let _ = s.routing.blind.remove(0) ?? ("", "") }; s.routing.blind.push(k) } }
+                // The origin answers only for a host whose account it can verify.
+                if j.write || j.bad.is_empty() || j.late { s.route_plain(n) } else { s.route_settle(n) }
+                return
+            }
+            let own = s.route_near(j.origin)
+            let left: Vec<str> = []
+            let far: Vec<str> = []
+            if j.write && own { left.push(j.origin.clone()) }
+            for seat in s.route_others(j.origin, j.method) { if s.route_near(seat) { left.push(seat.clone()) } else { far.push(seat.clone()) } }
+            if j.write && !own { left.push(j.origin.clone()) }
+            for seat in far { left.push(seat.clone()) }
+            if !j.write { left.push(j.origin.clone()) }
+            s.routing.jobs[i].who = who
+            s.routing.jobs[i].left = move left
+            s.route_next(n)
+        },
+        "ident" => if good && route_same(j.who, json_at(exit, "value")) { s.route_await(n, "grant", [j.seat]) } else { s.route_next(n) },
+        "send" => {
+            if good { s.route_used(j, j.seat); s.route_done(n, if j.seat == j.origin { exit.clone() } else { s.route_ours(j, exit) }); return }
+            if j.write && !route_unsent(exit) { s.route_done(n, exit); return }
+            if j.write || j.seat == j.origin { s.routing.jobs[i].bad = exit.clone() }
+            s.route_next(n)
+        },
+        _ => s.route_done(n, exit),
+    }
+}
+
+/// Another machine's answer in the words of the origin, which is told the state that was seen: the threads linked to the pull request are its own.
+/// The answer can be large, so it is gone through once.
+priv fn App.route_ours(mut s: App, j: RouteJob, exit: str) -> str {
+    let (state, draft, named) = ("", "", false)
+    let out = "{\"_tag\":\"Success\",\"value\":{"
+    let bare = out.len()
+    let skips = if j.method == "pullRequests.detail" { "projectId projectTitle workspaceRoot" } else { "projectId" }
+    let good = try {
+        let .Some(v) = std.json.Cursor.new(std.bytes.of_str(exit)).opt_field("value")? else { return exit.clone() }
+        if !(v.kind()? is .Object) { return exit.clone() }
+        while v.next_field()? is .Some(e) {
+            let name = std.text.from_utf8_lossy(e.key_raw)
+            if name == "projectId" { named = true }
+            if one_of(skips, name) { continue }
+            let raw = std.text.from_utf8_lossy(e.value.raw()?)
+            if name == "state" { state = unquoted(raw) } else if name == "isDraft" { draft = raw.clone() }
+            if out.len() > bare { out.push(",") }
+            out.push("\"$name\":$raw")
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !good { return exit.clone() }
+    if !state.is_empty() && one_of("open closed merged", state) { let _ = s.route_put(j.origin, 0, "pullRequests.reportState", "{\"reference\":${route_refer(j.load, "")},\"state\":${quote(state)}${if draft == "true" || draft == "false" { ",\"isDraft\":$draft" } else { "" }}}") }
+    if !named { return exit.clone() }
+    for k in skips.split(" ") {
+        let v = if k == "projectId" { json_at(j.load, k) } else { json_at(j.who, k) }
+        if v.is_empty() { continue }
+        if out.len() > bare { out.push(",") }
+        out.push("\"$k\":$v")
+    }
+    out.push("}}")
+    out
+}
+
+priv fn App.route_used(mut s: App, j: RouteJob, seat: str) {
+    let refer = route_refer(j.load, json_text(j.who, "host"))
+    for u in mut s.routing.used { if u.origin == j.origin && u.refer == refer { if !u.seats.contains(seat) { u.seats.push(seat.clone()) }; return } }
+    if s.routing.used.len() >= 256 { let _ = s.routing.used.remove(0) ?? RouteUse { origin: "", refer: "", seats: [] } }
+    s.routing.used.push(RouteUse { origin: j.origin.clone(), refer, seats: [seat.clone()] })
+}
+
+/// The page gets its answer as if the origin had given it. It waits in `out` for the end of the frame or tick: handed over from
+/// in here, every handler of an answer would call itself through this.
+priv fn App.route_done(mut s: App, n: u64, exit: str) {
+    let j = s.routing.jobs[s.route_at(n)].clone()
+    s.routing.jobs.retain { x => x.n != n }
+    // Ticking many files can fail half way; every other action changed something only when it worked.
+    if j.write && (j.method == "pullRequests.setFilesViewed" || json_text(exit, "_tag") == "Success") { s.route_stale(j) }
+    s.routing.out.push(RouteOut { n, origin: j.origin, kind: j.kind, exit: exit.clone() })
+}
+
+/// The answers that wait, once.
+pub fn App.route_out(mut s: App) -> Vec<RouteOut> { std.mem.take(mut s.routing.out) }
+
+/// After an action, everyone who read the pull request reads it anew.
+priv fn App.route_stale(mut s: App, j: RouteJob) {
+    let mine: Vec<RouteUse> = [u.clone() for u in s.routing.used if u.origin == j.origin]
+    if mine.is_empty() { return }
+    let ticks = j.method == "pullRequests.setFilesViewed"
+    let more = if ticks { ",\"filesViewedOnly\":true" } else { "" }
+    let out: Vec<(str, str)> = [(j.origin.clone(), route_refer(j.load, ""))]
+    for u in mine { if route_meets(u.refer, j.load) { let seats = u.seats.clone(); if !seats.contains(j.origin) { seats.push(j.origin.clone()) }; for seat in seats { if !out.contains((seat.clone(), u.refer.clone())) { out.push((seat.clone(), u.refer.clone())) } } } }
+    let seats: Vec<str> = []
+    for (seat, refer) in out {
+        if seat != j.origin && !s.route_allowed(j.origin, seat, false) { continue }
+        let _ = s.route_put(seat, 0, "pullRequests.invalidate", "{\"reference\":$refer$more}")
+        if !seats.contains(seat) { seats.push(seat.clone()) }
+    }
+    if !ticks { for seat in seats { let _ = s.route_put(seat, 0, "pullRequests.invalidate", "{}") } }
+}
+
+/// The page wants something of `origin` read anew: so do those who read it in its place.
+priv fn App.route_forget(mut s: App, origin: str, load: str) {
+    let about = json_at(load, "reference")
+    let out: Vec<(str, str)> = []
+    for u in s.routing.used {
+        if u.origin != origin || (!about.is_empty() && !route_meets(u.refer, about)) { continue }
+        for seat in u.seats { if seat != origin && (!about.is_empty() || !out.any({ o => o.0 == seat })) { out.push((seat.clone(), u.refer.clone())) } }
+        if !about.is_empty() && u.refer != about { out.push((origin.clone(), u.refer.clone())) }
+    }
+    for (seat, refer) in out { if seat == origin || s.route_allowed(origin, seat, false) { let _ = s.route_put(seat, 0, "pullRequests.invalidate", if about.is_empty() { load.clone() } else { route_patch(load, [("reference", refer.clone())]) }) } }
+}
+
+// Keeping up
+
+/// Once a second, and after every event: what is trusted, and what waits too long or for a machine that is gone.
+pub fn App.route_tick(mut s: App) {
+    s.route_fresh()
+    let ids: Vec<str> = [m.id.clone() for m in s.machines.list]
+    if ids.len() > 1 {
+        let now = joined(ids, "\n")
+        if s.routing.seen != now { s.routing.seen = now; for id in ids { let _ = s.route_recall(id) } }
+        // How they are reached comes with their addresses.
+        s.places_needs()
+    }
+    if !s.routing.blind.is_empty() { let down: Vec<str> = [b.0.clone() for b in s.routing.blind if !b.0.is_empty() && !s.up_on(b.0)]; s.routing.blind.retain { b => !down.contains(b.0) } }
+    let over: Vec<(u64, str, bool)> = []
+    for j in s.routing.jobs {
+        if j.ticket == 0 && j.need.is_empty() { continue }
+        if j.until > 0 && s.now >= j.until { over.push((j.n, ROUTE_LATE.clone(), true)); continue }
+        if j.seat.is_empty() || j.ticket == 0 { continue }
+        let k = s.link_of(j.seat)
+        // Every exit is told as it comes. A question that is no longer open went with its connection.
+        if k == std.u64.MAX { over.push((j.n, "The environment was removed.", false)) } else if s.fleet.links[k].tie != .Up || !s.far_asked(k, "route:${j.ticket}") { let name = s.machine_name(j.seat); over.push((j.n, "$name does not answer.", false)) }
+    }
+    for (n, why, late) in over {
+        let i = s.route_at(n)
+        if i == std.u64.MAX { continue }
+        if !s.routing.jobs[i].need.is_empty() {
+            // What is trusted could not be read, so nobody else is asked.
+            s.routing.jobs[i].need = []
+            s.routing.jobs[i].until = 0
+            if s.routing.jobs[i].stage == "trust" { s.route_plain(n) } else { s.route_next(n) }
+            continue
+        }
+        let (seat, ticket) = (s.routing.jobs[i].seat.clone(), s.routing.jobs[i].ticket)
+        if late && s.routing.jobs[i].stage == "own" { s.routing.jobs[i].late = true }
+        s.route_step(n, route_bad("", why))
+        s.route_drop(seat, ticket, late)
+    }
+}
+
+/// True when this was about trust only.
+pub fn App.route_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        // How every machine is reached, from T3's catalog: a list of `{target, profile}`. Anything else leaves nobody trusted.
+        "routing-ends" => { s.routing.ties = route_ties(value) },
+        // Another window changed what is kept: `id` is the key, empty for all of them.
+        "routing-trust" => s.route_synced(id),
+        "place-gone" => { s.route_suspend(id); s.dom.tell('J', "comp-drop", "$ROUTE_KEPT$id"); return false },
+        "comp-recalled" if id.starts_with(ROUTE_KEPT) => s.route_recalled(id[ROUTE_KEPT.len()..id.len()].clone(), value),
+        _ => return false,
+    }
+    // An answer this brought is handed on with the next frame, which a ping brings at once.
+    if !s.routing.out.is_empty() { s.dom.tell('S', "{\"_tag\":\"Ping\"}", "") }
+    true
+}
+
+/// What is kept changed elsewhere: it is trusted again only once it was read.
+pub fn App.route_synced(mut s: App, key: str) {
+    if !key.is_empty() && !key.starts_with(ROUTE_KEPT) { return }
+    let ids: Vec<str> = if key.is_empty() { [m.id.clone() for m in s.machines.list] } else { [key[ROUTE_KEPT.len()..key.len()].clone()] }
+    for id in ids { s.route_suspend(id); let _ = s.route_recall(id) }
+}
+
+/// Keeps what a machine is trusted with, and reads it back to know that it was kept. Less than before holds at once.
+pub fn App.route_trusts(mut s: App, id: str, to: str) {
+    let key = s.route_key_of(id)
+    if key.is_empty() || !s.routing.saving.is_empty() || !one_of("off read read-write", to) { return }
+    let next = if to == "off" { "" } else { "{\"environmentId\":${quote(id)},\"connectionKey\":${quote(key)},\"permission\":${quote(to)}}" }
+    if to != "read-write" { s.route_suspend(id) }
+    if next.is_empty() { s.dom.tell('J', "comp-drop", "$ROUTE_KEPT$id") } else { s.dom.tell('J', "comp-keep", "$ROUTE_KEPT$id\n$next") }
+    let at = s.route_recall(id)
+    s.routing.saving.insert(id.clone(), RouteSave { want: next, at })
+}

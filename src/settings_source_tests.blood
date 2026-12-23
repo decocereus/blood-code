@@ -1,0 +1,178 @@
+/// Tests of source control hosts whose credentials are fields, and of trackers with more than one account.
+namespace hemo
+
+priv fn sx_told(mut s: App) -> str { let out: Vec<u8> = []; for _ in 0..s.dom.pending() { out.push(0u8) }; s.dom.drain(mut out); std.text.from_utf8_lossy(out) }
+
+const SX_HOSTS: str = "{\"sourceControlProviders\":[{\"kind\":\"bitbucket\",\"label\":\"Bitbucket\",\"status\":\"available\",\"auth\":{\"status\":\"unknown\"}}]}"
+const SX_LIST: str = "{\"trackers\":[{\"tracker\":\"jira\",\"displayName\":\"Jira\",\"connected\":true,\"account\":\"robin\",\"workspace\":\"Northwind\",\"scopeNoun\":\"project\",\"credential\":{\"label\":\"API token\",\"fields\":[{\"key\":\"site\",\"label\":\"Site\",\"placeholder\":\"example.atlassian.net\"}]},\"fields\":{\"site\":\"northwind.atlassian.net\"},\"scopes\":[]}],\"accounts\":[]}"
+
+priv fn sx_hosts() -> App {
+    let s = App.new()
+    s.tick(1000000, 0)
+    s.pages.settings.data.insert("vcs", SX_HOSTS.clone())
+    s.pages.settings.vals.insert("s:sourceControlHosts", "{\"bitbucket\":{\"accessToken\":\"hidden\"}}")
+    s.pages.settings.folds.push("host:bitbucket")
+    s
+}
+
+priv fn sx_field(s: App, key: str) -> str { json_at(json_key(s.set_raw("s:sourceControlHosts"), "bitbucket"), key) }
+
+/// Answers what was asked of the machine in use under this name, as its server would.
+priv fn sx_ack(mut s: App, kind: str, exit: str) fails { std.json.Bad } {
+    let at = ""
+    for (n, k) in s.kit.asks.entries() { if k == kind { at = n.clone() } }
+    assert !at.is_empty()
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$at\",\"exit\":$exit}"))?
+}
+
+/// Desk is in use and Attic is connected, on the source control page. Each has settings and a saved token of its own.
+priv fn sx_two(on: str) -> App {
+    let s = sx_hosts()
+    s.shell = 1
+    s.kit.page = "settings/source-control"
+    s.machine = "Desk"
+    s.machines.list = [Machine { id: "here", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "far", label: "Attic", about: "", on: false, ours: true, off: false, relay: false }]
+    let l = Tether.new("far", "Attic")
+    l.tie = .Up
+    s.fleet.links = [l]
+    s.pages.settings.data.insert("config", "{}")
+    s.pages.settings.data.insert("far:sets@far", "{\"sourceControlHosts\":{\"gitcafe\":{\"token\":\"hidden\"}}}")
+    s.pages.settings.data.insert("across:on", on.clone())
+    s.pages.settings.at = true
+    s.one_follow()
+    s
+}
+
+const SX_SAVE: str = "settings:did:host-save:bitbucket@own"
+
+test "source: a saved secret of a host can be cleared by itself" {
+    let s = sx_hosts()
+    let html = s.v_hosts()
+    assert html.contains("Clear Access token") && !html.contains("Clear API token") && html.contains("Stored secret, enter a new value to replace") && !html.contains("hidden\"")
+    let _ = sx_told(mut s)
+    let _ = s.source_event("set-host-wipe", "bitbucket\taccessToken\town", "")
+    let said = sx_told(mut s)
+    assert said.contains("\"sourceControlHosts\":{\"bitbucket\":{\"accessToken\":\"\"}}")
+    // It stands there until the server says that it is gone.
+    assert sx_field(s, "accessToken") == "\"hidden\""
+    sx_ack(mut s, SX_SAVE, "{\"_tag\":\"Success\",\"value\":{}}")?
+    assert sx_field(s, "accessToken") == "\"\"" && !s.v_hosts().contains("Clear Access token")
+}
+
+test "source: a typed secret is sent once and does not stay" {
+    let s = sx_hosts()
+    let _ = sx_told(mut s)
+    s.set_typed("host:bitbucket:apiToken/own", " s3cret ")
+    assert sx_told(mut s).contains("{\"apiToken\":\"s3cret\"}")
+    sx_ack(mut s, SX_SAVE, "{\"_tag\":\"Success\",\"value\":{}}")?
+    assert sx_field(s, "apiToken") == "\"hidden\"" && sx_field(s, "accessToken") == "\"hidden\"" && !s.v_hosts().contains("s3cret")
+    let _ = sx_told(mut s)
+    s.set_typed("host:bitbucket:apiToken/own", "")
+    assert !sx_told(mut s).contains("apiToken")
+    s.set_typed("host:bitbucket:email/own", "robin@example.com")
+    assert sx_told(mut s).contains("{\"email\":\"robin@example.com\"}")
+    sx_ack(mut s, SX_SAVE, "{\"_tag\":\"Success\",\"value\":{\"sourceControlHosts\":{\"bitbucket\":{\"email\":\"robin@example.com\"}}}}")?
+    assert sx_field(s, "email") == "\"robin@example.com\""
+}
+
+test "source: a secret of a host can come from a secret provider" {
+    let s = sx_hosts()
+    s.pages.settings.vals.insert("s:secretProviders", "{\"work\":{\"kind\":\"one_password\",\"name\":\"Work\"}}")
+    s.set_typed("host:bitbucket:accessToken/own@from", "work")
+    let _ = sx_told(mut s)
+    s.set_typed("host:bitbucket:accessToken/own@ref", "op://Work/Bitbucket/token")
+    assert sx_told(mut s).contains("op://Work/Bitbucket/token")
+    sx_ack(mut s, SX_SAVE, "{\"_tag\":\"Success\",\"value\":{}}")?
+    assert json_text(sx_field(s, "accessToken"), "provider") == "work" && json_text(sx_field(s, "accessToken"), "reference") == "op://Work/Bitbucket/token"
+    // Back to typing it: what was named is given up.
+    s.set_typed("host:bitbucket:accessToken/own@from", "")
+    sx_ack(mut s, SX_SAVE, "{\"_tag\":\"Success\",\"value\":{}}")?
+    assert sx_field(s, "accessToken") == "\"\""
+}
+
+test "source: a token goes to one machine only, also when the page is about all of them" {
+    // All environments: the page is about the machine in use.
+    let s = sx_two("*")
+    assert s.spot_on() == "*" && s.one_now() == "own"
+    let _ = sx_told(mut s)
+    s.set_typed("host:bitbucket:accessToken/own", "t0ken-desk")
+    let said = sx_told(mut s)
+    assert said.contains("t0ken-desk") && said.split("t0ken-desk").len() == 2 && !said.contains("fleetSend") && s.fleet.links[0].asks.is_empty()
+    // Another one was chosen: it goes there, and the machine in use hears nothing.
+    let s = sx_two("far")
+    assert s.one_now() == "far" && s.v_hosts().contains("host:gitcafe") == s.set_data("vcs").contains("gitcafe")
+    let _ = sx_told(mut s)
+    s.set_typed("host:gitcafe:token/far", "t0ken-attic")
+    let said = sx_told(mut s)
+    assert said.contains("far\n{\"_tag\":\"Request\"") && said.split("t0ken-attic").len() == 2 && s.far_asked(0, "set:one:did:host-save:gitcafe@far\tfar")
+    assert !s.kit.asks.values().any({ k => k.contains("host-save") }) && !json_at(s.set_raw("s:sourceControlHosts"), "bitbucket").contains("t0ken")
+    // A field drawn for one machine that arrives when the page is about another one is let go, as are its buttons.
+    s.set_typed("host:bitbucket:accessToken/own", "t0ken-late")
+    let _ = s.source_event("set-host-wipe", "bitbucket\taccessToken\town", "")
+    let _ = s.source_event("set-host-clear", "bitbucket\town", "")
+    assert !sx_told(mut s).contains("updateSettings")
+}
+
+test "source: the fields of a host rest while they are saved, and it is looked at again only after that" {
+    let s = sx_two("far")
+    s.pages.settings.data.insert("vcs", SX_HOSTS.clone())
+    assert !s.v_hosts().contains("<fieldset disabled")
+    let _ = sx_told(mut s)
+    s.set_typed("host:bitbucket:accessToken/far", "one")
+    let said = sx_told(mut s)
+    assert said.contains("\"one\"") && !said.contains("discoverSourceControl") && s.v_hosts().contains("<fieldset disabled=\"\"")
+    // The rest of the same host waits too, and nothing is sent beside it.
+    s.set_typed("host:bitbucket:email/far", "robin@example.com")
+    let _ = s.source_event("set-host-clear", "bitbucket\tfar", "")
+    assert !sx_told(mut s).contains("updateSettings")
+    s.set_far("one:did:host-save:bitbucket@far\tfar", "{\"sourceControlHosts\":{\"bitbucket\":{\"accessToken\":\"hidden\"}}}")
+    s.pages.settings.at = true
+    let after = sx_told(mut s)
+    assert after.contains("server.discoverSourceControl") && after.contains("far\n") && !s.v_hosts().contains("<fieldset disabled")
+    assert json_text(s.spot_raw("far", "sourceControlHosts"), "bitbucket.accessToken") == "hidden"
+    // Refused: it is said, what is saved stands, and nothing is looked at.
+    s.set_typed("host:bitbucket:accessToken/far", "two")
+    let _ = sx_told(mut s)
+    s.set_far_not("one:did:host-save:bitbucket@far\tfar", "Disk full")
+    s.pages.settings.at = true
+    assert !sx_told(mut s).contains("discoverSourceControl") && "${s.pages.work.said} ${s.pages.work.said_more}".contains("Disk full") && !s.v_hosts().contains("<fieldset disabled")
+}
+
+priv fn sx_trackers(many: bool) -> App {
+    let s = App.new()
+    s.tick(1000000, 0)
+    s.pages.settings.data.insert("trackers", SX_LIST.clone())
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{\"issueTrackerAccounts\":$many}}")
+    s.pages.settings.folds.push("tracker:jira/")
+    s
+}
+
+test "source: another account of a tracker is offered where the server keeps several" {
+    assert !sx_trackers(false).v_trackers().contains("Another account")
+    let s = sx_trackers(true)
+    let html = s.v_trackers()
+    assert html.contains("Another account") && html.contains("Connect a second Jira workspace or user.") && html.contains("Add account")
+    let _ = s.source_event("set-tracker-more", "jira/", "")
+    let open = s.v_trackers()
+    assert open.contains("For the new Jira account.") && !open.contains("Add account")
+}
+
+test "source: another account is asked for beside the first, and its form goes when it is there" {
+    let s = sx_trackers(true)
+    let _ = s.source_event("set-tracker-more", "jira/", "")
+    let _ = sx_told(mut s)
+    // What the first account has is not taken for the new one.
+    s.set_typed("tracker-key:jira/@add", "KEY")
+    assert let_wrong(s, "tracker:jira/@add") == "Enter the site first." && let_wrong(s, "tracker:jira/").is_empty() && !sx_told(mut s).contains("issueTrackers.connect")
+    assert s.v_trackers().contains("Enter the site first.")
+    s.type_put("tracker:jira/@add:site", "second.atlassian.net")
+    s.set_typed("tracker-key:jira/@add", "KEY")
+    let said = sx_told(mut s)
+    assert said.contains("issueTrackers.connect") && said.contains("\"addAccount\":true") && said.contains("second.atlassian.net") && !said.contains("accountId")
+    assert s.v_trackers().contains("<fieldset disabled")
+    s.set_typed("tracker-key:jira/@add", "KEY")
+    assert !sx_told(mut s).contains("issueTrackers.connect")
+    s.pages.settings.busy = []
+    let _ = s.source_did("tracker:jira/@add", "{}")
+    assert s.v_trackers().contains("Add account") && s.typed("tracker:jira/@add:site", "").is_empty()
+}

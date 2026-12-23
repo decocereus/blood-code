@@ -1,0 +1,124 @@
+/// Tests of Sharing & access: letting a device in, taking its access away, and what is said when copying fails.
+namespace hemo
+
+const AX_ALL: str = "[\"access:read\",\"access:write\",\"orchestration:read\",\"filesystem:read\",\"terminal:read\",\"terminal:operate\",\"environment:maintain\"]"
+const AX_SHUT: str = "{\"organization\":\"Example Corp\",\"limits\":{\"clients\":[\"local\"]}}"
+
+/// This device may do what `may` lists on the machine in use; one other device is let in as well.
+priv fn ax_app(may: str) -> App {
+    let s = App.new()
+    s.tick(1000000, 0)
+    s.pages.settings.data.insert("access", "{\"clientSessions\":[{\"sessionId\":\"me\",\"current\":true,\"permissions\":$may},{\"sessionId\":\"tab\",\"current\":false,\"connected\":true,\"permissions\":[\"orchestration:read\"],\"client\":{\"label\":\"Tablet by the door\",\"deviceType\":\"tablet\"}}],\"pairingLinks\":[]}")
+    s.pages.settings.data.insert("base", "http://192.168.1.5:3773")
+    s
+}
+
+priv fn ax_told(mut s: App) -> str { let out: Vec<u8> = []; for _ in 0..s.dom.pending() { out.push(0u8) }; s.dom.drain(mut out); std.text.from_utf8_lossy(out) }
+
+test "access: a link is asked for once, with the permissions that are ticked" {
+    let s = ax_app(AX_ALL)
+    let _ = s.access_event("menu-set-link", "", "")
+    assert s.kit.layer == "menu:set-link"
+    let _ = s.access_event("set-link-some", "read", "")
+    s.type_put("link:label", " Kitchen ")
+    let _ = ax_told(mut s)
+    let _ = s.access_event("set-link-make", "", "")
+    let said = ax_told(mut s)
+    assert said.contains("/api/auth/pairing-token") && said.contains("Kitchen") && said.contains("terminal:read") && !said.contains("terminal:operate")
+    // Nothing changes while it is made, and Enter does not ask again.
+    let was = s.typed("link:scopes", "")
+    let _ = s.access_event("set-link-some", "all", "")
+    let _ = s.access_event("set-link-scope", "access:write", "")
+    let _ = s.access_event("set-link-make", "", "")
+    assert s.typed("link:scopes", "") == was && !ax_told(mut s).contains("pairing-token")
+    let html = s.access_layer("menu:set-link", "")
+    assert html.contains("Creating…") && !html.contains("data-act=\"set-link-scope\"") && html.contains("data-enter=\"set-link-make\" disabled=\"\"")
+}
+
+test "access: without a permission no link is asked for" {
+    let s = ax_app(AX_ALL)
+    let _ = s.access_event("menu-set-link", "", "")
+    s.type_put("link:scopes", "")
+    let _ = ax_told(mut s)
+    let _ = s.access_event("set-link-make", "", "")
+    assert !ax_told(mut s).contains("pairing-token") && s.access_layer("menu:set-link", "").contains("Select at least one permission.")
+    s.type_put("link:scopes", "terminal:operate access:write")
+    let html = s.access_layer("menu:set-link", "")
+    assert html.contains("Terminal commands can read or change files within the server account’s permissions.") && html.contains("This client can create or revoke access for other devices.")
+}
+
+test "access: a policy that keeps other devices out locks the button and says why" {
+    let s = ax_app(AX_ALL)
+    assert s.access_no().is_empty()
+    s.pages.settings.data.insert("config.managedPolicy", AX_SHUT.clone())
+    let why = "Example Corp's policy does not allow connecting from other devices."
+    assert s.access_no() == why && s.v_access().contains(esc(why))
+    let _ = s.access_event("menu-set-link", "", "")
+    assert s.kit.layer.is_empty()
+    s.type_put("link:scopes", "orchestration:read")
+    let _ = ax_told(mut s)
+    let _ = s.access_event("set-link-make", "", "")
+    assert !ax_told(mut s).contains("pairing-token")
+}
+
+test "access: what a request came to is said in T3 Code's words" {
+    let s = ax_app(AX_ALL)
+    for (id, title, more) in [("link", "Could not create pairing URL", "Failed to create pairing URL."), ("unlink:p", "Could not revoke pairing link", "Failed to revoke pairing link."), ("revoke:tab", "Could not revoke client access", "Failed to revoke client access."), ("others", "Could not revoke other clients", "Failed to revoke other clients.")] {
+        let _ = s.access_event("set-http-no", id, "")
+        assert s.pages.work.said == title && s.pages.work.said_more == more
+        let _ = s.access_event("set-http-no", id, "The network is down.")
+        assert s.pages.work.said == title && s.pages.work.said_more == "The network is down."
+    }
+    let _ = s.access_event("set-http", "others", "{\"revokedCount\":1}")
+    assert s.pages.work.said == "Revoked 1 other client" && s.pages.work.said_more == "Other paired clients will need a new pairing link before reconnecting."
+    let _ = s.access_event("set-http", "others", "{\"revokedCount\":3}")
+    assert s.pages.work.said == "Revoked 3 clients"
+}
+
+test "access: a link made after its window was closed leaves another window open" {
+    let s = ax_app(AX_ALL)
+    s.show_layer("menu:share-at", "")
+    let _ = s.access_event("set-http", "link", "{\"id\":\"p1\",\"credential\":\"SECRET\"}")
+    assert s.kit.layer == "menu:share-at" && s.pages.settings.share.newest == "p1"
+}
+
+test "access: a pairing value that cannot be copied is shown, and never put in the notice" {
+    let s = ax_app(AX_ALL)
+    let _ = s.access_event("set-http", "link", "{\"id\":\"p1\",\"credential\":\"SECRET\"}")
+    for what in ["hosted app link", "pairing URL", "pairing code"] {
+        let _ = s.access_event("share-uncopied", "p1\t$what", "SECRET")
+        assert s.kit.layer == "menu:share-show" && s.kit.about == "p1"
+        assert s.pages.work.said == "Could not copy $what" && s.pages.work.said_more == "Failed to copy text to the clipboard."
+        assert !s.notice.contains("SECRET") && s.notice.is_empty()
+    }
+    s.pages.settings.share.can = false
+    let _ = s.access_event("share-uncopied", "p1\tpairing code", "SECRET")
+    assert s.pages.work.said == "Clipboard copy unavailable" && s.pages.work.said_more == "Showing the full value instead."
+}
+
+test "access: the address for agents is copied, or its failure said" {
+    let s = ax_app(AX_ALL)
+    assert s.v_access().contains("Give this URL to an agent that can reach this environment: http://192.168.1.5:3773/mcp")
+    s.pages.settings.data.insert("base", "http://127.0.0.1:3773/")
+    assert s.v_access().contains("Give this URL to an agent running on this machine: http://127.0.0.1:3773/mcp")
+    let _ = ax_told(mut s)
+    let _ = s.access_event("set-mcp-copy", "http://127.0.0.1:3773/mcp", "")
+    assert ax_told(mut s).contains("share-copy")
+    let _ = s.access_event("share-copied", "mcp", "http://127.0.0.1:3773/mcp")
+    assert s.pages.work.said == "MCP URL copied" && s.pages.work.said_more == "Add it to an agent, e.g. claude mcp add --transport http t3 http://127.0.0.1:3773/mcp"
+    let _ = s.access_event("share-uncopied", "mcp", "http://127.0.0.1:3773/mcp")
+    assert s.pages.work.said == "Could not copy MCP URL" && s.pages.work.said_more == "Failed to copy MCP URL to the clipboard." && s.kit.layer.is_empty()
+    s.pages.settings.share.can = false
+    let _ = s.access_event("share-uncopied", "mcp", "x")
+    assert s.pages.work.said_more == "Clipboard API is unavailable while copying MCP URL."
+}
+
+test "access: who may not hand out access sees no way to" {
+    let s = ax_app("[\"access:read\",\"orchestration:read\"]")
+    let html = s.v_access()
+    assert html.contains("Authorized clients") && !html.contains("Create link") && !html.contains("Revoke others")
+    s.type_put("link:scopes", "orchestration:read")
+    let _ = ax_told(mut s)
+    let _ = s.access_event("set-link-make", "", "")
+    assert !ax_told(mut s).contains("pairing-token")
+}

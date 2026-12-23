@@ -21,7 +21,7 @@ pub struct App {
     kit: Kit, recents: Recents, cal: Cal, clones: CloneSays, menus: Menus, talk: Talk, panel: Panel, pages: Pages, desk: Desk
     shader: str, now: i64, zone: i64
     list_old: bool, stale: Vec<str>, blood: bool, living: Living, machines: Machines, fleet: Fleet, graft: Graft, media: Media, room: i64, lane: i64, window: Window, reserve: Reserve, connect: Connect, comp: Comp
-    update: Update, load: Load, places: Places, peers: Peers, map: MapUi
+    update: Update, load: Load, places: Places, peers: Peers, map: MapUi, routing: Routing
 }
 
 pub fn App.new() -> App {
@@ -29,7 +29,7 @@ pub fn App.new() -> App {
         dom: Dom.new(), nonce: "", next: 0, shell: 0, sub: 0, vcs: 0, launch: 0, heard: 0, pinged: 0, lost: false,
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
-        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(),
+        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(),
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), shader: "", now: 0, zone: 0, list_old: true, stale: [], blood: true, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), graft: Graft.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), reserve: Reserve.new(), connect: Connect.new(), comp: Comp.new(),
     }
 }
@@ -68,6 +68,7 @@ pub fn App.access_new(s: App) -> str {
 pub fn quote(t: str) -> str { std.json.encode<str>(t) }
 
 pub fn App.request(mut s: App, tag: str, payload: str) -> u64 {
+    let held = s.route_takes(tag, payload); if held > 0 { return held }
     s.next += 1
     s.dom.tell('S', "{\"_tag\":\"Request\",\"id\":\"${s.next}\",\"tag\":\"$tag\",\"payload\":$payload,\"headers\":[]}", "")
     s.next
@@ -264,7 +265,7 @@ pub fn App.event(mut s: App, name: str, id: str, value: str) {
         // The width of the conversation's area, and how wide its text may get.
         "room" => { let gap = value.find(" ") ?? value.len(); s.room = std.num.parse_i64(value[0..gap]) ?? 0; s.lane = std.num.parse_i64(value[if gap < value.len() { gap + 1 } else { gap }..value.len()]) ?? 0 },
         "details" => { if s.roomy() { s.details = !s.details } else { let _ = s.kit_event("menu-panel-details", id, value) } },
-        _ => { let _ = s.front_event(name, id, value) || s.connect_event(name, id, value) || s.machines_event(name, id, value) || s.kit_event(name, id, value) || s.theme_event(name, id, value) },
+        _ => { let _ = s.route_event(name, id, value) || s.front_event(name, id, value) || s.connect_event(name, id, value) || s.machines_event(name, id, value) || s.kit_event(name, id, value) || s.theme_event(name, id, value) },
     }
     s.sit_home()
     s.render()
@@ -284,6 +285,8 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
     s.up_tick()
     s.load_tick()
     s.peers_tick()
+    s.route_tick()
+    let _ = try { s.route_flush()?; true } catch { std.json.Bad { .. } => false }
     s.reserve_tick()
     if s.shell > 0 && !s.lost {
         if now - s.heard > 15000 { s.lost = true; s.dom.tell('R', "", "") }
@@ -301,7 +304,27 @@ pub fn App.frame(mut s: App, data: [u8]) fails { std.json.Bad } {
     s.heard = s.now
     let c = std.json.Cursor.new(data)
     if c.kind()? is .Array { while c.next_elem()? is .Some(m) { s.message(m)? } } else { s.message(c)? }
+    s.route_flush()?
     s.render()
+}
+
+/// Hands on what was answered about pull requests, by their own machine or by one in its place. Handing one on can bring another.
+pub fn App.route_flush(mut s: App) fails { std.json.Bad } {
+    for _ in 0..8 {
+        let list = s.route_out()
+        if list.is_empty() { return }
+        for one in list {
+            if one.origin.is_empty() {
+                if !s.kit.asks.contains("${one.n}") { continue }
+                let data = std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"${one.n}\",\"exit\":${one.exit}}")
+                s.message(std.json.Cursor.new(data))?
+                continue
+            }
+            let exit = std.json.Cursor.new(std.bytes.of_str(one.exit))
+            if s.who_ended(one.kind, exit.str_or("_tag", "")? == "Success") || s.work_ended(one.kind, exit)? { continue }
+            if exit.opt_field("value")? is .Some(v) { s.work_answer(one.kind, v)? }
+        }
+    }
 }
 
 priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
@@ -313,6 +336,7 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
         if of == "${s.sub}" && s.lk_stopped(std.text.from_utf8_lossy(exit.raw()?)) { return }
         let kind = s.kit.asks.get(of) ?? ""
         if !kind.is_empty() { let _ = s.kit.asks.remove(of) }
+        if kind.starts_with("route:") { s.route_heard(kind[6..kind.len()].clone(), std.text.from_utf8_lossy(exit.raw()?)); return }
         if s.chat_ended(kind, exit)? { return }
         if s.who_ended(kind, exit.str_or("_tag", "")? == "Success") { return }
         // An older server knows nothing about local servers, and some sign-ins may not ask.
@@ -350,9 +374,10 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
             if kind.starts_with("settings:did:use:") { s.settings_refused(kind, if limited { "This sign-in does not cover that." } else { why }); return }
             if of == "${s.launch}" { s.launch = 0; s.born_failed(if limited { "This connection cannot change threads." } else { why }); return }
             if kind.starts_with("settings:saved:@") || kind == "settings:flow:gpt-hand" { s.settings_refused(kind, if limited { "This connection lacks permission to change these settings." } else { why }); return }
+            if kind.starts_with("settings:") && s.one_not(kind, why) { return }
             s.say(if limited { "This sign-in does not cover that. Connect this machine again with a new link." } else if why.is_empty() { "The server refused that." } else { why })
             if kind.starts_with("settings:") { s.settings_refused(kind, why) }
-        } else if !kind.is_empty() { if exit.opt_field("value")? is .Some(v) { s.answer(kind, v)? } }
+        } else if !kind.is_empty() { if exit.opt_field("value")? is .Some(v) { s.answer(kind, v)? } else if kind.starts_with("settings:did:") { s.answer(kind, std.json.Cursor.new(std.bytes.of_str("null")))? } }
         else if of == "${s.scratch}" { s.scratch = 0; s.home = exit.field("value")?.str_or("projectId", "")?; s.list_old = true; s.watch_branch() }
         else if of == "${s.launch}" { s.launch = 0; let id = exit.field("value")?.str_or("threadId", "")?; s.take_links(id); s.born_done(id) }
         return
