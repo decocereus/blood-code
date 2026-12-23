@@ -1,0 +1,190 @@
+namespace hemo
+
+// A reader who clicks, types and opens whatever is on the page, and a server that answers what the app really asks:
+// rightly, wrongly, late, twice or not at all. Whatever stops the app here can stop it for someone.
+
+/// An element of the page that does something. `up` is the element it is in.
+priv struct UsePart { up: u32, does: str, name: str, id: str }
+priv struct UseAsk { id: str, tag: str }
+priv struct UseRoom { d: Dice, parts: Map<u32, UsePart>, asks: Vec<UseAsk>, done: Vec<str>, known: Map<str, Vec<str>>, now: i64, steps: u64 }
+
+/// What happened, so a failure can be read: `blood test --replay TOKEN --show-output`.
+priv fn UseRoom.tell(mut r: UseRoom, what: str) { r.steps += 1; if USE_TELL { let _ = dbg("${r.steps} $what") } }
+priv const USE_TELL: bool = false
+
+priv fn use_known() -> Map<str, Vec<str>> {
+    let m: Map<str, Vec<str>> = Map.new()
+    for l in ANY_ANSWERS.lines() {
+        let cut = l.find("\t") ?? continue
+        let name: str = l[0..cut].clone()
+        let list = m.remove(name) ?? []
+        list.push(l[cut + 1..l.len()].clone())
+        m.insert(name, move list)
+    }
+    m
+}
+
+/// Does what shell.js does with the patches: keeps what can be used, and hears what is sent.
+priv fn use_see(mut r: UseRoom, mut s: App) needs { std.test.Asserts } {
+    let buf: Vec<u8> = []
+    for _ in 0..s.dom.pending() { buf.push(0) }
+    s.dom.drain(mut buf)
+    let at: u64 = 0
+    while at < buf.len() {
+        let tag = buf[at]
+        at += 1
+        if tag == 'n' || tag == 't' {
+            let id = any_num(buf, mut at); let up = any_num(buf, mut at); let prev = any_num(buf, mut at); let _ = any_word(buf, mut at)
+            if !r.parts.contains(up) || (prev > 0u32 && !r.parts.contains(prev)) { std.test.fail_msg("a patch puts something next to what is not there") }
+            r.parts.insert(id, UsePart { up, does: "", name: "", id: "" })
+        } else if tag == 'm' { let id = any_num(buf, mut at); let _ = any_num(buf, mut at); let _ = any_num(buf, mut at); if !r.parts.contains(id) { std.test.fail_msg("a patch moves what is not there") } }
+        else if tag == 'x' { let id = any_num(buf, mut at); let _ = any_word(buf, mut at); if !r.parts.contains(id) { std.test.fail_msg("text for what is not there") } }
+        else if tag == 'a' {
+            let id = any_num(buf, mut at); let name = any_word(buf, mut at); let value = any_word(buf, mut at)
+            let .Some(p) = r.parts.remove(id) else { std.test.fail_msg("an attribute for what is not there"); continue }
+            if name == "data-id" { p.id = move value } else if name == "data-act" || name == "data-input" || name == "data-menu" || name == "data-submit" { p.does = move name; p.name = move value }
+            r.parts.insert(id, move p)
+        } else if tag == 'd' {
+            let id = any_num(buf, mut at); let name = any_word(buf, mut at)
+            let .Some(p) = r.parts.remove(id) else { std.test.fail_msg("an attribute taken from what is not there"); continue }
+            if name == "data-id" { p.id = "" } else if name == p.does { p.does = "" }
+            r.parts.insert(id, move p)
+        } else if tag == 'r' { let id = any_num(buf, mut at); if r.parts.remove(id) is .None { std.test.fail_msg("a patch removes what is not there") } }
+        else {
+            let a = any_word(buf, mut at); let _ = any_word(buf, mut at)
+            if tag == 'S' && a.contains("\"_tag\":\"Request\"") { r.asks.push(UseAsk { id: json_text(a, "id"), tag: json_text(a, "tag") }) }
+            else if tag == 'S' && a.contains("\"_tag\":\"Interrupt\"") { let id = json_text(a, "requestId"); r.asks.retain { x => x.id != id } }
+            else if tag == 'R' { r.asks.clear() }
+        }
+    }
+}
+
+priv fn use_shown(r: UseRoom, id: u32) -> bool {
+    let at = id
+    for _ in 0..400 { if at == 1u32 { return true }; if r.parts.get_view(at) is .Some(p) { at = p.up } else { return false } }
+    false
+}
+
+/// Something on the page that does `does`.
+priv fn use_part(mut r: UseRoom, does: str) -> Option<UsePart> {
+    let ids: Vec<u32> = []
+    for k in r.parts.keys() { if r.parts.get_view(k) is .Some(p) { if p.does == does { ids.push(k) } } }
+    ids.sort()
+    for _ in 0..6 {
+        if ids.is_empty() { return .None }
+        let k = ids[r.d.roll(ids.len())]
+        if use_shown(r, k) { return r.parts.get_cloned(k) }
+        let _ = r.parts.remove(k)
+        ids.retain { x => x != k }
+    }
+    .None
+}
+
+priv fn use_hear(mut s: App, t: str) { let _ = try { s.frame(std.bytes.of_str(t))?; true } catch { std.json.Bad { .. } => false } }
+priv fn use_streams(tag: str) -> bool { tag.contains("ubscribe") || tag.ends_with(".observe") || tag.ends_with(".attach") || tag == "git.runStackedAction" }
+
+/// What a server says to a call: most often one of the right answers.
+priv fn use_value(mut r: UseRoom, tag: str) -> str {
+    if r.d.roll(12) == 0 { return any_json(mut r.d, 4) }
+    if tag == "orchestration.subscribeThread" && r.d.roll(3) > 0 {
+        let from = if r.d.roll(4) == 0 { "orchestration.getThreadProjection" } else { "orchestration.getTurnItem" }
+        let v = use_from(mut r, from)
+        return if from == "orchestration.getThreadProjection" { "{\"kind\":\"snapshot\",\"projection\":$v}" } else { let item = json_at(v, "item"); "{\"kind\":\"event\",\"sequence\":5,\"event\":{\"type\":\"turn-item.updated\",\"payload\":${if item.is_empty() { v } else { item }}}}" }
+    }
+    let v = use_from(mut r, tag)
+    if r.d.roll(14) == 0 && v.len() > 4 {
+        // One value in it is not what it should be.
+        let cut = v.find_from("\":", r.d.roll(v.len())) ?? return v
+        let end = v.find_from(",\"", cut) ?? return v
+        return "${v[0..cut + 2]}${any_json(mut r.d, 1)}${v[end..v.len()]}"
+    }
+    v
+}
+priv fn use_from(mut r: UseRoom, tag: str) -> str { let n = r.d.roll(1000); if r.known.get_view(tag) is .Some(l) { if !l.is_empty() { return l[n % l.len()].clone() } }; "null" }
+
+priv fn use_answer(mut r: UseRoom, mut s: App) needs { std.test.Asserts } {
+    if r.asks.is_empty() { return }
+    // The newest is answered first more often than not.
+    let i = if r.d.roll(3) > 0 { r.asks.len() - 1 } else { r.d.roll(r.asks.len()) }
+    let a = UseAsk { id: r.asks[i].id.clone(), tag: r.asks[i].tag.clone() }
+    let many = use_streams(a.tag)
+    let how = r.d.roll(20)
+    let t = if how == 0 { "{\"_tag\":\"Exit\",\"requestId\":\"${a.id}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":${any_json(mut r.d, 2)}}]}}" }
+        else if how == 1 { "{\"_tag\":\"Exit\",\"requestId\":\"${a.id}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":${quote(any_text(mut r.d, 5))}}}]}}" }
+        else if many { let l: Vec<str> = []; for _ in 0..1 + r.d.roll(3) { l.push(use_value(mut r, a.tag)) }; "{\"_tag\":\"Chunk\",\"requestId\":\"${a.id}\",\"values\":[${joined(l, ",")}]}" }
+        else { "{\"_tag\":\"Exit\",\"requestId\":\"${a.id}\",\"exit\":{\"_tag\":\"Success\",\"value\":${use_value(mut r, a.tag)}}}" }
+    if how == 2 { t = some_of(t, 0, r.d.roll(t.len())) }
+    r.tell("answer ${a.tag} ${some_of(t, 0, 160)}")
+    use_hear(mut s, t)
+    use_see(mut r, mut s)
+    if how == 3 { use_hear(mut s, t) }
+    if !many || how < 2 { r.asks.retain { x => x.id != a.id } }
+    if how == 4 { r.done.push(t) }
+    // Late: something answered long ago comes again, perhaps after a new connection.
+    if how == 5 && !r.done.is_empty() { let old = r.done[r.d.roll(r.done.len())].clone(); use_hear(mut s, old) }
+}
+
+priv const USE_SHELL: str = r##"{"kind":"snapshot","snapshot":{"schemaVersion":2,"snapshotSequence":1,"projects":[{"id":"p1","title":"paper-boat","workspaceRoot":"/tmp/boat"},{"id":"p2","title":"Café","workspaceRoot":"/tmp/café"}],"threads":[{"id":"t1","projectId":"p1","title":"Fold the bow","status":"running","providerInstanceId":"claudeAgent","createdAt":"2026-12-23T07:10:00.000Z"},{"id":"t2","projectId":"p2","title":"Émile's boat 🚤","status":"idle","providerInstanceId":"codex","createdAt":"2026-12-22T07:10:00.000Z","latestRunCompletedAt":"2026-12-23T07:20:00.000Z"},{"id":"t3","projectId":"p1","title":"Sink","status":"idle","createdAt":"2026-12-01T07:10:00.000Z","settledAt":"2026-12-02T07:10:00.000Z","lineage":{"parentThreadId":"t1","relationshipToParent":"subagent","rootThreadId":"t1"}}],"archivedThreads":[]}}"##
+priv const USE_THREAD: str = r##"{"kind":"snapshot","projection":{"runs":[{"id":"r1","status":"completed","startedAt":"2026-12-23T07:10:00.000Z","completedAt":"2026-12-23T07:12:00.000Z"},{"id":"r2","status":"running","startedAt":"2026-12-23T07:58:00.000Z"}],"turnItems":[{"id":"u1","runId":"r1","type":"user_message","ordinal":1,"text":"Fold it, s'il te plaît"},{"id":"i1","runId":"r1","type":"assistant_message","ordinal":2,"status":"completed","text":"# Done\n\n- one `é`\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```ts src/a.ts\nconst x = 1\n```\n"},{"id":"u2","runId":"r2","type":"user_message","ordinal":3,"text":"More"},{"id":"i2","runId":"r2","type":"command_execution","ordinal":4,"status":"running","input":"git status"},{"id":"i3","runId":"r2","type":"assistant_message","ordinal":5,"status":"running","text":"Wor"}]}}"##
+
+priv fn use_room(seed: u64) -> UseRoom {
+    let parts: Map<u32, UsePart> = Map.new()
+    parts.insert(1u32, UsePart { up: 0u32, does: "", name: "", id: "" })
+    UseRoom { d: Dice { n: seed * 104729 + 11 }, parts, asks: [], done: [], known: use_known(), now: iso_ms("2026-12-23T08:00:00.000Z"), steps: 0 }
+}
+
+priv fn use_begin(mut r: UseRoom) -> App needs { std.test.Asserts } {
+    let s = App.new()
+    s.tick(r.now, 330)
+    s.event("look", "", "{\"look\":\"\",\"theme\":\"dark\",\"settings\":{},\"themes\":[[],[]],\"dark\":true}")
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"This Mac\",\"about\":\"This device\",\"on\":true},{\"id\":\"m2\",\"label\":\"Attic\",\"about\":\"\",\"on\":false}]")
+    s.event("room", "", "900 784")
+    s.event("conn-up", "m1", "")
+    s.start("any")
+    use_see(mut r, mut s)
+    use_hear(mut s, "{\"_tag\":\"Chunk\",\"requestId\":\"${s.shell}\",\"values\":[$USE_SHELL]}")
+    s.event("open", "t1", "")
+    use_hear(mut s, "{\"_tag\":\"Chunk\",\"requestId\":\"${s.sub}\",\"values\":[$USE_THREAD]}")
+    use_see(mut r, mut s)
+    s
+}
+
+/// One thing a reader does, or the server, or the clock.
+priv fn use_step(mut r: UseRoom, mut s: App) needs { std.test.Asserts } {
+    let k = r.d.roll(100)
+    if k < 44 {
+        let .Some(p) = use_part(mut r, "data-act") else { return }
+        r.tell("click ${p.name} ${p.id}")
+        s.event("at", "", "${r.d.roll(1200)} ${r.d.roll(800)} 40 20 1200 800")
+        s.event(p.name, p.id, "")
+    } else if k < 54 {
+        let .Some(p) = use_part(mut r, "data-input") else { return }
+        let t = any_text(mut r.d, 6)
+        r.tell("type ${p.name} $t")
+        s.event(p.name, "", t)
+    } else if k < 57 {
+        let .Some(p) = use_part(mut r, "data-menu") else { return }
+        r.tell("menu ${p.name} ${p.id}")
+        s.event(p.name, p.id, "")
+    } else if k < 60 {
+        let name = if use_part(mut r, "data-submit") is .Some(p) { p.name.clone() } else { "send" }
+        r.tell("submit $name")
+        s.event(name, "", "")
+    } else if k < 64 { let key = ["ArrowDown", "ArrowUp", "Enter", "Tab", "Enter"][r.d.roll(5)]; r.tell("key $key"); s.event("layer-key", key, "") }
+    else if k < 66 { r.tell("close"); s.event("layer-close", "", "") }
+    else if k < 90 { use_answer(mut r, mut s) }
+    else if k < 94 { r.now += [1000i64, 16000i64, 61000i64, 3600000i64, 90000000i64][r.d.roll(5)]; r.tell("time"); s.tick(r.now, 330) }
+    else if k < 98 {
+        let what = r.d.roll(5)
+        r.tell("connection $what")
+        if what == 0 { s.event("conn-lost", "m1", ""); r.asks.clear() } else if what == 1 { s.event("conn-net", "", if r.d.roll(2) == 0 { "on" } else { "off" }) } else if what == 2 { s.event("conn-wake", "", "") }
+        else if what == 3 { s.event("conn-miss", "m1", "{\"step\":\"socket\",\"kind\":\"timeout\"}"); r.asks.clear() }
+        else { r.asks.clear(); s.event("conn-up", "m1", ""); s.start("any"); use_see(mut r, mut s); if r.d.roll(4) > 0 { use_hear(mut s, "{\"_tag\":\"Chunk\",\"requestId\":\"${s.shell}\",\"values\":[$USE_SHELL]}") } }
+    } else { let t = any_text(mut r.d, 8); r.tell("frame $t"); use_hear(mut s, if r.d.roll(2) == 0 { t } else { any_json(mut r.d, 4) }) }
+}
+
+test "any: whatever a reader does and a server says, the app goes on" (seed: u64) {
+    let r = use_room(seed)
+    let s = use_begin(mut r)
+    for _ in 0..60 { use_step(mut r, mut s); use_see(mut r, mut s) }
+}
