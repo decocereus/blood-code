@@ -115,10 +115,21 @@ async function renew(id, http, token) {
 }
 
 // Machines connected with a pairing link. T3 Code's sign-ins for this device stay T3 Code's.
-const PAIRS = 'blood:pairs', pairs = () => { try { return JSON.parse(localStorage.getItem(PAIRS)) ?? [] } catch { return [] } }, native = () => window.webkit?.messageHandlers?.blood
+const PAIRS = 'blood:pairs', native = () => window.webkit?.messageHandlers?.blood
+export const pairs = () => { try { return JSON.parse(localStorage.getItem(PAIRS)) ?? [] } catch { return [] } }, keepPairs = list => localStorage.setItem(PAIRS, JSON.stringify(list))
+// The list of machines T3 Code keeps on this device, or nothing outside its desktop app.
+export const catalog = async () => { try { return JSON.parse(await bridge()?.getConnectionCatalog?.() ?? 'null') } catch { return null } }, keepCatalog = c => bridge().setConnectionCatalog(JSON.stringify(c))
+const origin = u => { try { return new URL(u).origin } catch { return '' } }
+// What an address is called in src/places.blood: T3 Code's own name for it.
+export const routeId = t => t._tag === 'RelayConnectionTarget' ? 'relay' : t.connectionId, pairId = p => `bearer:${p.id}:${origin(p.http)}`
+// The address each machine answered at last, and those that refused this device's sign-in (machine, line break, address).
+export const used = new Map(), refused = new Set()
+// Everything this device keeps to sign in to a machine.
+export const forget = id => { for (const k of [KEPT, LENT]) { try { const v = JSON.parse(localStorage.getItem(k)); if (v?.[id]) { delete v[id]; localStorage.setItem(k, JSON.stringify(v)) } } catch { } } localStorage.setItem(OFF, JSON.stringify(off().filter(x => x !== id))); homes.delete(id); used.delete(id) }
 export const unpair = id => localStorage.setItem(PAIRS, JSON.stringify(pairs().filter(p => p.id !== id)))
 // A link, an address with its code, or both apart. The machine says who it is first, so a wrong address never costs the code.
-export async function pair(link) {
+// `want` is the machine the address has to lead to, `fresh` refuses another address of a machine that is saved, `instead` is the address it takes the place of.
+export async function pair(link, { want, fresh, only, more = {}, instead } = {}) {
   const no = detail => wrong('pair', { detail }); let host, code
   if (typeof link === 'object') ({ host, code } = link)
   else {
@@ -133,25 +144,46 @@ export async function pair(link) {
   }
   if (!/^[a-z][a-z\d+-]*:\/\//i.test(host)) host = 'https://' + host.replace(/^\/+/, '')
   try { host = new URL(host.replace(/^ws/i, 'http')).origin } catch { throw no('Backend URL is invalid.') } if (!/^https?:/.test(host)) throw no('Backend URL is invalid.')
-  const env = await known(undefined, host), who = { client_label: 'Blood Code (unofficial)' }, url = new URL('/oauth/token', host).href
+  const env = await known(undefined, host), id = env.environmentId, who = { client_label: 'Blood Code (unofficial)' }, url = new URL('/oauth/token', host).href
+  if (want && id !== want) throw no(`That address reaches ${env.label}, a different machine. Add it as its own environment instead.`)
+  let c = await catalog(); const routes = c?.targets?.filter(t => t.environmentId === id) ?? [], at = [...routes.map(t => c.profiles?.find(p => p.connectionId === t.connectionId)?.httpBaseUrl), ...(routes.length ? [] : pairs().filter(p => p.id === id).map(p => p.http))]
+  if (fresh && at.length && !at.some(u => origin(u) === host)) throw no(`That address claims to be ${routes[0]?.label ?? pairs().find(p => p.id === id).label}, which is already saved. Add it as a route from that environment's settings instead.`)
   // A session tied to this device's key renews itself. That needs a machine that can, and a device that has a key.
   const sign = env.capabilities?.accessTokenRenewal === true ? await proof('POST', url).catch(() => undefined) : undefined
-  const got = await trade(host, code, BOOT, who, sign && { dpop: sign }), until = Date.now() + got.expires_in * 1000
-  if (sign) localStorage.setItem(KEPT, JSON.stringify({ ...keep(), [env.environmentId]: { accessToken: got.access_token, expiresAtEpochMs: until } }))
-  unpair(env.environmentId); localStorage.setItem(PAIRS, JSON.stringify([...pairs(), { id: env.environmentId, label: env.label, http: host, until, ...(sign ? { bound: true } : { token: got.access_token }) }])); return env.environmentId
+  if (only && !sign) throw no('This device could not sign the pairing request.')
+  const got = await trade(host, code, BOOT, who, sign && { dpop: sign }), until = Date.now() + got.expires_in * 1000, route = `bearer:${id}:${host}`
+  if (sign) localStorage.setItem(KEPT, JSON.stringify({ ...keep(), [id]: { accessToken: got.access_token, expiresAtEpochMs: until } }))
+  // A machine of T3 Code's list stays in that list, with the new address first; the order is settled in src/places.blood.
+  c = routes.length ? await catalog() : null
+  if (c?.targets?.some(t => t.environmentId === id)) {
+    const base = { connectionId: route, environmentId: id, label: env.label }, not = list => (list ?? []).filter(x => x.connectionId !== route && x.connectionId !== instead), was = c.targets.findIndex(t => routeId(t) === (instead ?? route)), i = was < 0 ? c.targets.findIndex(t => t.environmentId === id) : was
+    const before = c.targets.slice(0, i).filter(t => routeId(t) !== route && routeId(t) !== instead).length, rest = not(c.targets)
+    c.targets = [...rest.slice(0, before), { _tag: 'BearerConnectionTarget', ...base }, ...rest.slice(before)]
+    c.profiles = [...not(c.profiles), { _tag: 'BearerConnectionProfile', ...base, httpBaseUrl: host + '/', wsBaseUrl: host.replace(/^http/, 'ws') + '/', ...more }]
+    c.credentials = [...not(c.credentials), { connectionId: route, credential: sign ? { _tag: 'DpopConnectionCredential', accessToken: got.access_token, expiresAtEpochMs: until } : { _tag: 'BearerConnectionCredential', token: got.access_token } }]
+    c.disabledEnvironmentIds = (c.disabledEnvironmentIds ?? []).filter(x => x !== id); await keepCatalog(c)
+  } else {
+    const own = pairs(), p = { id, label: env.label, http: host, until, ...(sign ? { bound: true } : { token: got.access_token }) }, i = own.findIndex(p => p.id === id && origin(p.http) === host)
+    if (i >= 0) own[i] = p; else { const j = own.findIndex(p => p.id === id); own.splice(j < 0 ? own.length : j, 0, p) }
+    keepPairs(own.map(p => p.id === id ? { ...p, label: env.label } : p)); localStorage.setItem(OFF, JSON.stringify(off().filter(x => x !== id)))
+  }
+  refused.delete(id + '\n' + route); return { id, route }
 }
-const paired = () => pairs().map(p => ({ id: p.id, label: p.label, ours: true, about: new URL(p.http).host, socket: async () => {
+// Several addresses of one machine are ways to one machine, in the order they are kept in.
+const paired = () => [...new Set(pairs().map(p => p.id))].map(id => { const list = pairs().filter(p => p.id === id), p = list[0]; return { id, label: p.label, ours: true, about: new URL(p.http).host, socket: () => first(id, list.map(p => ({ id: pairId(p), go: () => pairSocket(p) })), '') } })
+async function pairSocket(p) {
   const ws = p.http.replace(/^http/, 'ws'), check = () => known(LAB.test(p.id) ? undefined : p.id, p.http)
   if (!p.bound && p.until < Date.now()) throw wrong('host', { status: 401, body: { _tag: 'EnvironmentAuthInvalidError', reason: 'invalid_credential', credentialFailureReason: 'session_expired' } })
   const [to] = await Promise.all([p.bound ? bound(p.id, p.http).then(t => boundSocket(p.http, ws, t)) : bearerSocket(p.http, ws, p.token), check()]); return to
-} }))
+}
 // Names given by hand in tests, where the id is not the machine's own.
 const LAB = /^[a-z]+$/
 
 // The ways to one machine: the next one starts when the one before failed or has not answered for a second, and the first to answer wins.
-const first = (ways, none) => new Promise((ok, no) => {
-  let n = 0, open = 0, last = wrong('device', { kind: 'authentication', detail: none }), wait
-  const next = () => { clearTimeout(wait); const way = ways[n++]; if (!way) { if (!open) no(last); return } open++; wait = setTimeout(next, 1000); way().then(v => { clearTimeout(wait); n = ways.length; ok(v) }, e => { open--; last = e; next() }) }
+const first = (id, ways, none) => new Promise((ok, no) => {
+  let done, n = 0, open = 0, last = wrong('device', { kind: 'authentication', detail: none }), wait
+  const next = () => { clearTimeout(wait); const way = ways[n++]; if (!way) { if (!open) no(last); return } open++; wait = setTimeout(next, 1000); const key = id + '\n' + way.id
+    way.go().then(v => { refused.delete(key); clearTimeout(wait); n = ways.length; if (!done) { done = true; used.set(id, way.id) } ok(v) }, e => { if (e.why?.status === 401 || (e.why?.kind === 'authentication' && ways.length > 1)) refused.add(key); open--; last = e; next() }) }
   next()
 })
 export async function machines() {
@@ -169,10 +201,10 @@ async function theirs() {
     if (t._tag === 'BearerConnectionTarget' && p) {
       // A token paired over https never goes out in the clear, not even to an address the machine told of itself.
       if (/^http:/.test(p.httpBaseUrl) && lender(t.connectionId) !== t.connectionId && /^https:/.test(c.profiles.find(p => p.connectionId === lender(t.connectionId))?.httpBaseUrl)) continue
-      m.ways.unshift(async () => { const more = { via: 'direct' }, http = p.httpBaseUrl; if (p.authorization === 't3-connect') return borrowed(t.environmentId, relay, { http, ws: p.wsBaseUrl }, more); await known(t.environmentId, http, more); return cred?._tag === 'BearerConnectionCredential' ? bearerSocket(http, p.wsBaseUrl, cred.token) : boundSocket(http, p.wsBaseUrl, await bound(t.environmentId, http, cred), { ...more, bound: true }) })
-    } else if (t._tag === 'RelayConnectionTarget') { m.relay = true; m.ways.push(() => borrowed(t.environmentId, relay, undefined, { via: 'relay' })) }
+      m.ways.push({ id: t.connectionId, go: async () => { const more = { via: 'direct' }, http = p.httpBaseUrl; if (p.authorization === 't3-connect') return borrowed(t.environmentId, relay, { http, ws: p.wsBaseUrl }, more); await known(t.environmentId, http, more); return cred?._tag === 'BearerConnectionCredential' ? bearerSocket(http, p.wsBaseUrl, cred.token) : boundSocket(http, p.wsBaseUrl, await bound(t.environmentId, http, cred), { ...more, bound: true }) } })
+    } else if (t._tag === 'RelayConnectionTarget') { m.relay = true; m.ways.push({ id: 'relay', go: () => borrowed(t.environmentId, relay, undefined, { via: 'relay' }) }) }
   }
-  for (const m of seen.values()) m.socket = () => first(m.ways, 'Blood Code cannot sign in to ' + m.label + ' yet.')
+  for (const m of seen.values()) m.socket = () => first(m.id, m.ways, 'Blood Code cannot sign in to ' + m.label + ' yet.')
   return out
 }
 

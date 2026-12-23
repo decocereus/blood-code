@@ -1,0 +1,371 @@
+/// Settings, Connections: the links of each machine, and the two forms that make them. What happens is in `peer_links.blood`.
+namespace hemo
+
+priv fn peer_day(n: i64) -> str { "Expires in $n ${if n == 1 { "day" } else { "days" }}. Link it again to renew." }
+
+/// How a link is doing in a sentence, and the colour of its dot.
+pub fn peer_status(link: str, now: i64) -> (str, str) {
+    let h = map_health(link, now)
+    match h.kind {
+        "expired" => ("Expired. Link it again with a new pairing code.", "bg-destructive"),
+        "unreachable" => (if h.why.is_empty() { "Not answering right now." } else { h.why.clone() }, "bg-muted-foreground/30"),
+        "failing" => (h.why.clone(), "bg-destructive"),
+        _ => if h.days < 0 { ("Reachable", "bg-success") } else { (peer_day(h.days), "bg-warning") },
+    }
+}
+
+pub fn peer_access(mode: str) -> str { if mode == "read-only" { "Read only" } else { access_name(mode) } }
+priv fn peer_about(mode: str) -> str { if mode == "read-only" { "Read projects and threads. Cannot start, message or change anything." } else { mode_about(mode) } }
+priv fn peer_glyph(mode: str) -> str { if mode == "read-only" { "eye" } else { mode_icon(mode) } }
+priv fn peer_line(html: str) -> str { "<p class=\"text-xs text-muted-foreground\">$html</p>" }
+priv fn peer_head(name: str) -> str { "<span class=\"block text-xs font-medium text-foreground\">$name</span>" }
+
+priv fn peer_row(id: str, left: str, right: str) -> str { "<div data-k=\"peer:${esc(id)}\" class=\"px-3 py-3 sm:px-4\"><div class=\"flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between\"><div class=\"min-w-0 flex-1 space-y-1\">$left</div>$right</div></div>" }
+
+// The lists
+
+pub fn App.v_peers(s: App) -> str {
+    let out = ""
+    let hosts = s.peer_hosts()
+    for host in hosts {
+        let tools = ""
+        if s.peer_may(host).contains(",access:write,") {
+            let many = if s.machines.list.len() > 2 { v_button("outline:xs", "menu-peer-many", host, "aria-haspopup=\"dialog\"", "Link several…") } else { "" }
+            tools = "<div class=\"flex items-center gap-2\">$many${v_button("default:xs", "menu-peer", host, "aria-haspopup=\"dialog\"", "${icon("plus", "size-3")}Link")}</div>"
+        }
+        let name = if hosts.len() > 1 { "Linked environments · ${esc(s.machine_name(host))}" } else { "Linked environments" }
+        out.push(v_part("linked-environments", name, tools, s.v_peer_rows(host), false).replace("id=\"linked-environments\"", "id=\"linked-environments\" data-peers=\"${esc(host)}\""))
+    }
+    out
+}
+
+priv fn App.v_peer_rows(s: App, host: str) -> str {
+    let raw = s.peers.lists.get(host) ?? ""
+    if s.peers.bad.lookup(host) is .Some(why) { return peer_row("bad", "<h3 class=\"text-sm font-medium text-foreground\">Could not load linked environments</h3>${peer_line(esc(why))}", "") }
+    if raw.is_empty() { return peer_row("wait", "<h3 role=\"status\" class=\"text-sm font-medium text-foreground\">Loading linked environments…</h3>", "") }
+    let rows = ""
+    for (_, l) in json_each(raw) {
+        let env = json_text(l, "environmentId")
+        let key = "$host>$env"
+        let (said, dot) = peer_status(l, s.now)
+        let busy = s.peers.forgetting.contains(key)
+        let urls: Vec<str> = [unquoted(u) for (_, u) in json_each(json_at(l, "urls"))]
+        let cut = if s.peer_may(host).contains(",access:write,") { "<div class=\"flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end\">${v_button("destructive-outline:xs", "menu-peer-drop", key, if busy { "disabled=\"\"" } else { "" }, if busy { "Forgetting…" } else { "Forget" })}</div>" } else { "" }
+        rows.push(peer_row(key, "<div class=\"flex min-h-5 items-center gap-1.5\"><span role=\"img\" aria-label=\"${esc(said)}\" title=\"${esc(said)}\" class=\"inline-flex size-2 shrink-0 rounded-full $dot\"></span><h3 class=\"text-sm font-medium text-foreground\" dir=\"auto\">${esc(json_text(l, "label"))}</h3></div>${peer_line("${peer_access(json_text(l, "access"))} · ${esc(said)}")}<p class=\"truncate text-xs text-muted-foreground/80\">${esc(joined(urls, ", "))}</p>", cut))
+    }
+    if rows.is_empty() { peer_row("none", "<h3 class=\"text-sm font-medium text-foreground\">No linked environments</h3>${peer_line("Link another machine running T3 Code, such as a VPS, so agents here can launch and drive threads there.")}", "") } else { rows }
+}
+
+priv fn App.peer_link_name(s: App, key: str) -> str {
+    let (host, env) = peer_pair(key)
+    for (_, l) in json_each(s.peers.lists.get(host) ?? "[]") { if json_text(l, "environmentId") == env { return json_text(l, "label") } }
+    env
+}
+
+// The form for one
+
+/// Every machine the form offers: those this app knows, then those only another machine links to.
+pub fn App.peer_choices(s: App) -> Vec<Linkable> { let out = s.linkables(s.peers.from); for d in s.peer_distant(s.peers.from) { out.push(d.clone()) }; out }
+
+/// What the form would do as it stands.
+pub struct PeerPlan { to: Option<Linkable>, address: bool, way: str, via: str, code: str, ready: bool }
+
+pub fn App.peer_plan(s: App) -> PeerPlan {
+    let all = s.peer_choices()
+    let pick = if s.peers.to.is_empty() && all.is_empty() { "@" } else { s.peers.to.clone() }
+    let to: Option<Linkable> = .None
+    for l in all { if l.id == pick { to = .Some(l.clone()) } }
+    let typed = s.typed("peer:address", "").trim().clone()
+    let address = !pick.is_empty() && if to is .Some(l) { l.urls.is_empty() } else { true }
+    let key = "$pick\n${if address { typed } else { "" }}"
+    // A code was pasted for one machine and never goes to another.
+    let code = if s.peers.code_for == key { s.typed("peer:code", "").trim().clone() } else { "" }
+    let (way, via) = ("paste", "")
+    if to is .Some(l) {
+        way = peer_way(l.way, address, s.peer_may(l.id), s.peers.unminted.contains(l.id), !code.is_empty(), s.peers.by_hand == key)
+        if way != "mint" && code.is_empty() && !s.peers.unled.contains(l.id) {
+            let v = s.peer_through(s.peers.from, l.env)
+            if s.peer_may_give(v) { via = v }
+        }
+    }
+    let ready = !via.is_empty() || (!pick.is_empty() && (!address || !typed.is_empty()) && (way == "mint" || !code.is_empty()))
+    PeerPlan { to: to, address: address, way: way, via: via, code: key, ready: ready }
+}
+
+/// Whether this device's sign-in on `via` covers the access asked for: full access needs more than the rest.
+priv fn App.peer_may_give(s: App, via: str) -> bool { !via.is_empty() && peer_scopes(s.peers.access, s.peer_may(via)) }
+
+priv fn peer_name(l: Linkable) -> str { "<span class=\"flex min-w-0 items-center gap-2\">${machine_mark(l.kind, "size-4 shrink-0 opacity-80")}<span dir=\"auto\" class=\"min-w-0 truncate\">${esc(l.label)}</span></span>" }
+
+priv fn peer_badge(l: Linkable) -> str {
+    let box = "inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-sm border px-1 text-2xs font-medium"
+    if l.linked { "<span class=\"$box border-transparent bg-success/8 text-success-foreground\">Linked</span>" } else if l.way == "up" { "" } else { "<span class=\"$box border-input text-foreground\">${if l.cloud { "T3 Connect" } else { "Not connected" }}</span>" }
+}
+
+priv fn peer_note(title: str, about: str, tool: str, mark: str) -> str {
+    let warn = !mark.is_empty()
+    "<div role=\"status\" class=\"relative flex items-start gap-2 rounded-xl border px-3.5 py-3 text-sm ${if warn { "border-warning/32 bg-warning-surface text-warning-foreground" } else { "bg-transparent text-card-foreground" }}\">${if warn { "<span class=\"flex h-lh items-center text-warning\">${icon(mark, "size-4")}</span>" } else { "" }}<div class=\"min-w-0 flex-1\"><div class=\"font-medium\">$title</div>${if about.is_empty() { "" } else { "<div class=\"break-words ${if warn { "text-warning-foreground/80" } else { "text-muted-foreground" }}\">$about</div>" }}</div>$tool</div>"
+}
+
+/// Why no code can be made there yet, and what helps.
+priv fn peer_wait(l: Linkable, way: str, off: str) -> str {
+    let n = esc(l.label)
+    let tool = if way == "off" { v_button("outline:xs", "machine-switch", l.id, off, "Turn on") } else if way == "failed" || way == "offline" { v_button("outline:xs", "peer-again", l.id, off, "Reconnect") } else { "" }
+    let note = match way {
+        "checking" => peer_note("Checking access on $n…", "", "", ""),
+        "off" => peer_note("$n is turned off in this app.", "Turn it on to link without a pairing code.", tool, "cloud-off"),
+        "connecting" => peer_note("Connecting to $n…", "", "", "cloud-off"),
+        "approval" => peer_note("$n has not approved this device yet.", "", "", "cloud-off"),
+        "failed" => peer_note("Could not connect to $n.", "", tool, "cloud-off"),
+        _ => peer_note("$n is not online in T3 Code.", "Start T3 Code there, then reconnect to link without a pairing code.", tool, "cloud-off"),
+    }
+    "<div class=\"space-y-1.5\">$note${v_button("ghost-muted:xs", "peer-by-hand", "", off, "Use a pairing code instead")}</div>"
+}
+
+/// What agents may do over the link, with a word about it.
+priv fn App.v_peer_access(s: App, off: bool) -> str {
+    let a = s.peers.access.clone()
+    let body = "<span class=\"flex items-center gap-2\">${icon(peer_glyph(a), "size-4")}${peer_access(a)}</span>"
+    "<div class=\"space-y-1.5\">${peer_head("What agents here may do there")}${v_select("What agents here may do there", body, "", "access", off, s.peers.pick == "access").replace("menu-set-pick", "peer-pick")}${peer_line("${peer_about(a)} An agent never gets more access there than its own mode here. Below full access, it can change only threads this link started, not that machine's own threads, projects or settings.")}</div>"
+}
+
+priv fn peer_tick(on: bool, act: str, id: str, off: bool, name: str, about: str) -> str {
+    "<div role=\"checkbox\" tabindex=\"0\" aria-checked=\"${yes(on)}\" ${if off { "aria-disabled=\"true\"" } else { "data-act=\"$act\" data-id=\"${esc(id)}\"" }} class=\"flex items-start gap-2.5 text-sm outline-none ${if off { "opacity-64" } else { "cursor-pointer" }}\">${peer_box(on)}<span class=\"min-w-0 space-y-0.5\"><span class=\"block font-medium text-foreground\">$name</span><span class=\"block text-xs text-muted-foreground\">$about</span></span></div>"
+}
+
+priv fn peer_box(on: bool) -> str { "<span aria-hidden=\"true\" class=\"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-sm border ${if on { "border-primary bg-primary text-primary-foreground" } else { "border-input bg-background" }}\">${if on { icon("check", "size-3") } else { "" }}</span>" }
+
+/// A list that opened inside one of the forms, above everything of the form. A click beside it closes only the list.
+priv fn App.v_peer_open(s: App) -> str {
+    let rows = ""
+    let tall: i64 = 0
+    if s.peers.pick == "machine" {
+        for l in s.peer_choices() { rows.push(v_choice("peer-to", l.id, s.peers.to == l.id, "<span class=\"flex min-w-0 items-center justify-between gap-3\">${peer_name(l)}${peer_badge(l)}</span>")); tall += 32 }
+        rows.push(v_choice("peer-to", "@", s.peers.to == "@", "Another address…"))
+        tall += 40
+    } else if s.peers.pick == "access" {
+        for a in ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] { rows.push(v_choice("peer-access", a, s.peers.access == a, "<span class=\"grid min-w-0 gap-0.5 py-0.5\"><span class=\"inline-flex items-center gap-1.5 font-medium text-foreground\">${icon(peer_glyph(a), "size-3.5 shrink-0 text-muted-foreground")}${peer_access(a)}</span><span class=\"text-xs leading-4 text-muted-foreground\">${peer_about(a)}</span></span>")); tall += 50 }
+    } else { return "" }
+    s.v_choices(rows, tall + 8)
+}
+
+priv fn App.v_peer_input(s: App, key: str, hint: str, off: bool, first: bool) -> str { s.v_typed(key, "", hint, false).replace("<input ", "<input data-k=\"in:$key\" ${if first { "data-place-first=\"\" " } else { "" }}${if off { "disabled=\"\" " } else { "" }}") }
+
+priv fn App.v_peer_one(s: App) -> str {
+    let from = esc(s.machine_name(s.peers.from))
+    let busy = s.peers.busy()
+    let off = if busy { "disabled=\"\"" } else { "" }
+    let p = s.peer_plan()
+    let all = s.peer_choices()
+    let body = ""
+    let title = "Link $from to another machine"
+    let picked = "Choose a machine"
+    if s.peers.to == "@" { picked = "Another address…" }
+    let about = ""
+    if p.to is .Some(l) {
+        title = "Link $from to ${esc(l.label)}"
+        picked = peer_name(l)
+        if l.linked { about.push(peer_line("Already linked. Linking again renews it with the access you pick.")) }
+        if !p.via.is_empty() { about.push(peer_line("${esc(s.machine_name(p.via))} links to ${esc(l.label)} at full access, so it gets the pairing code. No code to paste.")) }
+    }
+    if !all.is_empty() { body.push("<div class=\"space-y-1.5\">${peer_head("Machine")}${v_select("Machine", picked, "", "machine", busy, s.peers.pick == "machine").replace("menu-set-pick", "peer-pick")}</div>") }
+    body.push(about)
+    if p.address && p.via.is_empty() {
+        let more = if p.to is .Some(l) { "<span class=\"block text-xs text-muted-foreground\">This app has no address for ${esc(l.label)} that another machine can reach. Enter its https or Tailscale address.</span>" } else { "" }
+        body.push("<label class=\"block space-y-1.5\">${peer_head("Address")}${s.v_peer_input("peer:address", "https://box.example.ts.net", busy, all.is_empty())}$more</label>")
+        let typed = s.typed("peer:address", "").trim().clone()
+        if !typed.is_empty() { body.push(peer_note("Check this address", "This app cannot confirm it is one of your machines. The pairing code you paste is sent there.<span class=\"block break-all\">${esc(link_leads(typed))}</span>", "", "triangle-alert")) }
+    }
+    let chosen = p.address || p.to is .Some(_)
+    if chosen && p.way != "mint" && p.via.is_empty() {
+        let code = "<label class=\"block space-y-1.5\">${peer_head("Pairing code")}"
+        if p.to is .Some(l) {
+            if p.way != "paste" && p.way != "denied" { body.push(peer_wait(l, p.way, off)) }
+            else { body.push("$code${s.v_peer_input("peer:code", "Paste the code", busy, false)}${if p.way == "denied" { "<span class=\"block text-xs text-muted-foreground\">Your session on ${esc(l.label)} cannot create pairing codes.</span>" } else { "" }}<span class=\"block text-xs text-muted-foreground\">Create a link on ${esc(l.label)}: Settings → Sharing &amp; access → Authorized clients → Create link, then paste its code here.</span></label>") }
+        } else { body.push("$code${s.v_peer_input("peer:code", "From Sharing & access there, or t3 pair", busy, false)}</label>") }
+    }
+    body.push(s.v_peer_access(busy))
+    if p.to is .Some(l) {
+        let back = s.peer_back(s.peers.from, l)
+        if back.is_empty() { body.push(peer_tick(s.peers.back, "peer-back", "", busy, "Also link ${esc(l.label)} back to $from", "Agents on ${esc(l.label)} can then work on $from too.")) } else if back != "-" { body.push(peer_line(esc(back))) }
+    }
+    let foot = "${v_button("outline:default", "layer-close", "", off, "Cancel")}${v_button("default:default", "peer-go", "", "data-place-go=\"\"${if busy || !p.ready { " disabled=\"\"" } else { "" }}", if busy { "Linking…" } else { "Link" })}"
+    "${v_form(title, "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that environment's Sharing & access, where it can be revoked.", "<div class=\"space-y-4\">$body</div>", foot)}${s.v_peer_open()}"
+}
+
+// The form for several
+
+/// The machines that can be ticked now.
+pub fn App.peer_open_ones(s: App) -> Vec<Linkable> {
+    let lists = s.peer_lists(s.peers.from)
+    [l.clone() for l in s.linkables(s.peers.from) if link_blocked(l, s.peer_may(l.id), lists).is_empty() && s.peer_end(l.id) != "linked"]
+}
+
+pub fn App.peer_lists(s: App, from: str) -> str { if s.peers.bad.lookup(from) is .Some(_) { "failed" } else if (s.peers.lists.get(from) ?? "").is_empty() { "loading" } else { "loaded" } }
+
+priv fn App.peer_end(s: App, id: str) -> str { for r in s.peers.runs { if r.id == id { return r.end.clone() } }; "" }
+
+pub fn App.peer_chosen(s: App) -> Vec<Linkable> { [l.clone() for l in s.peer_open_ones() if s.peers.picked.contains(l.id)] }
+
+/// What came of making several at once.
+pub fn peer_sum(runs: Vec<PeerRun>) -> str {
+    let (ok, lost, half) = (0i64, 0i64, 0i64)
+    for r in runs { if r.end == "linked" { ok += 1 } else { lost += 1 }; if r.back_end == "failed" { half += 1 } }
+    let said = if lost == 0 { "Linked $ok ${if ok == 1 { "machine" } else { "machines" }}." } else { "Linked $ok of ${runs.len()}. The ones that failed stay selected, so you can try them again." }
+    "$said${if half > 0 { " $half ${if half == 1 { "machine" } else { "machines" }} could not link back." } else { "" }}"
+}
+
+priv fn App.v_peer_many(s: App) -> str {
+    let from = esc(s.machine_name(s.peers.from))
+    let busy = s.peers.busy()
+    let off = if busy { "disabled=\"\"" } else { "" }
+    let all = s.linkables(s.peers.from)
+    let lists = s.peer_lists(s.peers.from)
+    let (open, chosen) = (s.peer_open_ones(), s.peer_chosen())
+    let body = ""
+    if all.is_empty() { body.push("<p class=\"text-sm text-muted-foreground\">This app knows no other machines. Add them under Environments first.</p>") }
+    else {
+        let rows = ""
+        for l in all {
+            let why = link_blocked(l, s.peer_may(l.id), lists)
+            let run: Option<PeerRun> = .None
+            for r in s.peers.runs { if r.id == l.id { run = .Some(r.clone()) } }
+            let (said, red, more, done) = (why.clone(), false, "", false)
+            if run is .Some(r) {
+                if r.step != "done" { said = "Linking…" }
+                else if r.end == "linked" {
+                    done = true
+                    said = if r.back_end == "linked" { "Linked both ways" } else if r.back_end == "failed" { "Linked one way" } else { "Linked" }
+                    if r.back_end == "failed" { red = true; more = "Could not link back: ${esc(if r.back_why.is_empty() { link_fail_word(r.back_fault) } else { r.back_why })}" }
+                } else { said = link_fail_word(r.fault); red = true; more = esc(r.why) }
+            }
+            let can = !busy && why.is_empty() && !done
+            let on = why.is_empty() && !done && s.peers.picked.contains(l.id)
+            let status = if said.is_empty() { "" } else { "<span class=\"shrink-0 text-xs ${if red { "text-destructive" } else { "text-muted-foreground" }}\">${esc(said)}</span>" }
+            rows.push("<li data-k=\"many:${esc(l.id)}\"><div role=\"checkbox\" tabindex=\"0\" aria-checked=\"${yes(on)}\" ${if can { "data-act=\"peer-tick\" data-id=\"${esc(l.id)}\"" } else { "aria-disabled=\"true\"" }} class=\"flex items-center gap-2.5 px-3 py-2 text-sm outline-none ${if can { "cursor-pointer" } else { "" }}\"><span class=\"${if can { "" } else { "opacity-64" }}\">${peer_box(on).replace("mt-0.5 ", "")}</span>${machine_mark(l.kind, "size-4 shrink-0 text-muted-foreground")}<span class=\"min-w-0 flex-1\"><span dir=\"auto\" class=\"block truncate font-medium\">${esc(l.label)}</span>${if more.is_empty() { "" } else { "<span class=\"block text-xs text-destructive\">$more</span>" }}</span>$status</div></li>")
+        }
+        let note = match lists {
+            "loading" => "<div role=\"status\" class=\"text-xs text-muted-foreground\">Checking which machines are already linked…</div>",
+            "failed" => "<div role=\"status\" class=\"flex items-center justify-between gap-2 text-xs\"><span class=\"text-destructive\">Could not check which machines are already linked, so none can be picked: ${esc(s.peers.bad.get(s.peers.from) ?? "")}</span>${v_button("outline:xs", "peer-list", s.peers.from, if s.peers.asking.contains(s.peers.from) { "disabled=\"\"" } else { "" }, "Retry")}</div>",
+            _ => "",
+        }
+        let every = chosen.len() == open.len() && !open.is_empty()
+        body.push("<div class=\"space-y-1.5\"><div class=\"flex items-center justify-between gap-2\">${peer_head("Machines")}${v_button("ghost-muted:xs", "peer-every", if every { "none" } else { "all" }, if busy || open.is_empty() { "disabled=\"\"" } else { "" }, if every { "Select none" } else { "Select all" })}</div>$note<ul class=\"max-h-72 divide-y overflow-y-auto rounded-lg border\">$rows</ul></div>")
+    }
+    if !s.peers.runs.is_empty() && !busy { body.push("<p role=\"status\" class=\"text-xs text-muted-foreground\">${peer_sum(s.peers.runs)}</p>") }
+    body.push(s.v_peer_access(busy))
+    let can_back = false
+    for l in open { if s.peer_back(s.peers.from, l).is_empty() { can_back = true } }
+    if can_back {
+        let one: i64 = 0
+        for l in chosen { if !s.peer_back(s.peers.from, l).is_empty() { one += 1 } }
+        body.push(peer_tick(s.peers.back, "peer-back", "", busy, "Also link each machine back to $from", "Agents there can then work on $from too.${if s.peers.back && one > 0 { " $one ${if one == 1 { "machine stays" } else { "machines stay" }} one-way." } else { "" }}"))
+    }
+    let n = chosen.len()
+    let go = if !s.peers.runs.is_empty() && !busy && n == 0 { "" } else { v_button("default:default", "peer-go", "many", if busy || n == 0 { "disabled=\"\"" } else { "" }, if busy { "Linking…" } else { "Link $n ${if n == 1 { "machine" } else { "machines" }}" }) }
+    let foot = "${v_button("outline:default", "layer-close", "", off, if s.peers.runs.is_empty() { "Cancel" } else { "Done" })}$go"
+    "${v_form("Link several machines from $from", "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Sharing & access, where it can be revoked.", "<div class=\"space-y-4\">$body</div>", foot)}${s.v_peer_open()}"
+}
+
+pub fn App.peers_layer(s: App) -> str {
+    match s.kit.layer {
+        "up:peer" => s.v_peer_one(),
+        "up:peer-many" => s.v_peer_many(),
+        "up:peer-drop" => { let n = esc(s.peer_link_name(s.kit.about)); v_ask("Forget $n?", "Agents here stop working there, and their session on $n ends too if it answers.", "Forget", "peer-drop", s.kit.about, true) },
+        _ => "",
+    }
+}
+
+/// A list inside a form closes first, and a form stays while its links are being made.
+pub fn App.peer_holds(mut s: App) -> bool {
+    if s.kit.layer != "up:peer" && s.kit.layer != "up:peer-many" { return false }
+    if !s.peers.pick.is_empty() { s.peers.pick = ""; return true }
+    if s.peers.busy() { return true }
+    s.peers_clear()
+    false
+}
+
+priv fn App.peers_clear(mut s: App) {
+    s.type_off("peer:")
+    s.peers.to = ""
+    s.peers.access = "approval-required"
+    s.peers.back = false
+    s.peers.pick = ""
+    s.peers.unminted = []
+    s.peers.unled = []
+    s.peers.by_hand = ""
+    s.peers.code_for = ""
+    s.peers.picked = []
+    s.peers.runs = []
+}
+
+/// The form that links `from`, opened with a machine picked or with several.
+pub fn App.peer_open(mut s: App, from: str, to: Vec<str>, many: bool) {
+    s.peers_clear()
+    s.peers.from = from.clone()
+    if many { s.peers.picked = to.clone() } else if !to.is_empty() { s.peers.to = to[0].clone() }
+    s.show_layer(if many { "up:peer-many" } else { "up:peer" }, from)
+    s.dom.tell('J', "placeFocus", "")
+}
+
+pub fn App.peer_typed(mut s: App, key: str, value: str) {
+    s.type_put(key, value)
+    if key == "peer:address" { if s.peers.to.is_empty() { s.peers.to = "@" } }
+    if key == "peer:code" { s.peers.code_for = s.peer_plan().code }
+}
+
+pub fn App.peers_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menu-peer" => s.peer_open(id, [], false),
+        "menu-peer-many" => s.peer_open(id, [], true),
+        "menu-peer-drop" => s.show_layer("up:peer-drop", id),
+        "peer-drop" => {
+            s.close_layer()
+            let (host, env) = peer_pair(id)
+            if s.peers.forgetting.contains(id) { return true }
+            if s.up_ask(host, "peer:forget\t$id", "peerLinks.unlink", "{\"environmentId\":${quote(env)}}") { s.peers.forgetting.push(id.clone()) } else { s.say("Could not forget the link.") }
+        },
+        "peer-list" => s.peers_list(id),
+        "peer-pick" => s.peers.pick = if s.peers.pick == id { "" } else { id.clone() },
+        "peer-to" => { s.peers.pick = ""; if s.peers.to != id { s.peers.back = false; s.peers.to = id.clone() } },
+        "peer-access" => { s.peers.pick = ""; s.peers.access = id.clone() },
+        "peer-back" => s.peers.back = !s.peers.back,
+        "peer-by-hand" => s.peers.by_hand = s.peer_plan().code,
+        "peer-again" => s.dom.tell('J', "placeAgain", id),
+        "peer-tick" => { if s.peers.picked.contains(id) { s.peers.picked.retain { p => p != id } } else { s.peers.picked.push(id.clone()) } },
+        "peer-every" => { let next: Vec<str> = if id == "all" { [l.id.clone() for l in s.peer_open_ones()] } else { [] }; s.peers.picked = next },
+        "peer-go" => s.peer_go(id == "many"),
+        "link-code" => s.peer_coded(id, value),
+        "link-codeless" => { let (_, at) = place_key(id); s.peer_broke(at, "no_code", if value == "denied" { "Your session there cannot create pairing codes." } else { "" }) },
+        _ => return false,
+    }
+    true
+}
+
+priv fn a_run(l: Linkable, urls: Vec<str>, via: str, code: bool, back: bool) -> PeerRun { PeerRun { id: l.id.clone(), label: l.label.clone(), urls: urls.clone(), via: via.clone(), code: code, back: back, step: "wait", since: 0, got: "", end: "", fault: "", why: "", back_end: "", back_fault: "", back_why: "" } }
+
+priv fn App.peer_go(mut s: App, many: bool) {
+    if s.peers.busy() { return }
+    if many {
+        let runs: Vec<PeerRun> = [r.clone() for r in s.peers.runs if r.end == "linked"]
+        let some = false
+        for l in s.peer_chosen() { some = true; runs.push(a_run(l, l.urls, "", false, s.peers.back && s.peer_back(s.peers.from, l).is_empty())) }
+        if !some { return }
+        s.peers.runs = runs
+    } else {
+        let p = s.peer_plan()
+        if !p.ready { return }
+        let typed: Vec<str> = [s.typed("peer:address", "").trim().clone()]
+        let run = if p.to is .Some(l) { a_run(l, if p.address { typed } else { l.urls }, p.via, p.way != "mint", s.peers.back && s.peer_back(s.peers.from, l).is_empty()) }
+            else { a_run(Linkable { id: "@", env: "", label: link_leads(typed[0]), kind: "server", way: "", cloud: false, linked: false, urls: typed.clone() }, typed, "", true, false) }
+        s.peers.runs = [run]
+    }
+    s.peers_run()
+}
+
+/// Handing out access takes holding it: whether `may` covers what this mode allows.
+pub fn peer_scopes(access: str, may: str) -> bool {
+    let need = match access { "read-only" => "orchestration:read", "full-access" => "orchestration:read orchestration:operate settings:write source-control:write", _ => "orchestration:read orchestration:operate" }
+    for n in need.split(" ") { if !may.contains(",$n,") { return false } }
+    true
+}

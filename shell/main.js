@@ -16,6 +16,7 @@ export const extra = {
   // Playback asks for a frame at a time.
   // Machines: Blood draws the list, the sign-in happens in link.js.
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
+  repick: () => at ? pick() : connect(), hereNow: () => at?.id,
   unpair: id => { unpair(id); if (at?.id === id) location.reload(); else pick().catch(() => { }) },
   // When the next attempt is due, in milliseconds. src/connect.blood decides it.
   redial: ms => { clearTimeout(timer); timer = setTimeout(connect, +ms) },
@@ -106,6 +107,6 @@ if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown'
 // Marks that are pictures, once for the whole page.
 fetch('./marks.svg').then(r => r.ok ? r.text() : '').then(t => document.body.insertAdjacentHTML('beforeend', t)).catch(() => {})
 import('./update.js')
-import('./home.js')
+import('./home.js'); import('./places.js')
 // The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.
 Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) location.reload() }; l.listen(again); a.start(again) })

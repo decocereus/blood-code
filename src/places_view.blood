@@ -1,0 +1,382 @@
+/// Settings, Connections: the machines saved on this device, the addresses each is reached at, and adding another.
+/// The rules are in `places.blood`; `shell/places.js` changes the list and pairs.
+namespace hemo
+
+pub struct Places {
+    list: Vec<Saved>
+    /// What is unfolded: "routes:<machine>" and "may:<machine>"; `kinds` while the menu shows the icons.
+    open: Vec<str>, kinds: bool
+    /// The mark a machine's owner chose for it, the addresses it says it answers at, and those whose organization allows no links.
+    marks: Map<str, str>, ends: Map<str, str>, alone: Vec<str>
+    /// The form that adds: what is under way and what went wrong. `before` are the addresses there were.
+    busy: bool, wrong: str, before: Vec<str>
+    /// The address being paired directly, the one being taken away, and the machine being removed or renamed.
+    pairing: str, cutting: str, leaving: str, naming: str
+    /// The machines and how each stood when the list was last asked for.
+    seen: str
+}
+
+pub fn Places.new() -> Places { Places { list: [], open: [], kinds: false, marks: Map.new(), ends: Map.new(), alone: [], busy: false, wrong: "", before: [], pairing: "", cutting: "", leaving: "", naming: "", seen: "" } }
+
+pub fn App.saved_place(s: App, id: str) -> Saved { for p in s.places.list { if p.id == id { return p.clone() } }; Saved { id: id.clone(), label: s.machine_name(id), routes: [] } }
+
+/// Asks for the list, and again only once a machine came, went or changed its state: the answer is an event too.
+pub fn App.places_needs(mut s: App) {
+    let now = "at"
+    for m in s.machines.list { now.push(" ${m.id}:${if m.off { "off" } else { s.conn_of(m.id).phase }}") }
+    if s.places.seen == now { return }
+    s.places.seen = now
+    s.dom.tell('J', "places", "")
+}
+
+/// What a machine says about itself on the stream of its configuration.
+pub fn App.place_heard(mut s: App, id: str, raw: str) {
+    for part in ["config", "payload"] {
+        let load = json_at(raw, part)
+        if !load.starts_with("{") { continue }
+        for set in ["settings", "set"] { for (k, v) in json_each(json_at(load, set)) { if k == "environmentIcon" { s.places.marks.insert(id.clone(), if v == "null" { "" } else { unquoted(v) }) } } }
+        for (k, v) in json_each(load) {
+            if k == "directEndpoints" { s.places.ends.insert(id.clone(), v.clone()) }
+            if k == "managedPolicy" || part == "config" { s.places.alone.retain { a => a != id } }
+            if k == "managedPolicy" && json_at(v, "limits.linkedEnvironments") == "false" { s.places.alone.push(id.clone()) }
+        }
+        // The name is the machine's own: every device shows what it says.
+        let name = json_text(load, "environment.label")
+        if !name.is_empty() && !s.machine_local(id) { for i in 0..s.machines.list.len() { if s.machines.list[i].id == id && s.machines.list[i].label != name {
+            s.machines.list[i].label = name.clone()
+            for j in 0..s.places.list.len() { if s.places.list[j].id == id { s.places.list[j].label = name.clone() } }
+            s.dom.tell('J', "placeName", "[${quote(id)},${quote(name)}]")
+        } } }
+    }
+}
+
+/// The mark of a machine: the one chosen for it, else what it is.
+pub fn App.place_kind(s: App, id: str) -> str {
+    let own = s.places.marks.get(id) ?? ""
+    if own.is_empty() { s.place_born(id) } else { own }
+}
+
+priv fn App.place_born(s: App, id: str) -> str {
+    let born = if s.up_place(id) is .Some(p) { json_text(p.env, "platform.machine") } else { "" }
+    if born.is_empty() { born = json_text(s.connect.link.seen.get(id) ?? "", "descriptor.platform.machine") }
+    if born.is_empty() { "server" } else { born }
+}
+
+priv fn App.place_up(s: App, id: str) -> bool { for m in s.machines.list { if m.id == id { return !m.off && s.conn_of(id).phase == "up" } }; false }
+
+/// Why this machine's name or mark cannot be changed now, or nothing.
+priv fn App.place_lock(s: App, id: str, name: bool) -> str {
+    if !s.place_up(id) { return if name { "Connect to this environment to rename it." } else { "Connect to this environment to change its icon." } }
+    let .Some(p) = s.up_place(id) else { return "" }
+    if name && !p.env.is_empty() && json_at(p.env, "capabilities.environmentName") != "true" { return "Update T3 Code on this environment to rename it." }
+    if !p.may.is_empty() && !p.can("settings:write") { "Your session on this environment cannot change its settings." } else { "" }
+}
+
+/// The address T3 Connect gives a machine of the account.
+priv fn App.place_cloud(s: App, id: str) -> str { for e in s.connect.acct.environments() { if json_text(e, "environmentId") == id { return json_text(e, "endpoint.httpBaseUrl") } }; "" }
+
+// The list
+
+priv fn fold_link(name: str, act: str, id: str, open: bool) -> str {
+    "<button type=\"button\" aria-expanded=\"${yes(open)}\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring\">$name${icon("chevron-right", "size-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")}</button>"
+}
+
+/// The state in a few words, and whether it is a failure.
+pub fn place_status(c: Conn, off: bool, offline: bool) -> (str, bool) {
+    if off { return ("Off", false) }
+    let why = if c.failed { c.miss.detail.clone() } else { "" }
+    match c.phase {
+        "up" => ("Connected", false),
+        _ => if offline { ("Offline", false) } else { match c.phase {
+            "" => ("Not connected", false),
+            "blocked" => if c.miss.reason == "unsupported" { ("Client not supported", false) } else { (if why.is_empty() { "Connection failed" } else { "Connection failed: $why" }, true) },
+            "connecting" => if c.attempt > 1 { ("Reconnecting", true) } else { ("Connecting", false) },
+            _ => if c.miss.reason == "approval-pending" { (if why.is_empty() { "Waiting for approval" } else { why }, false) } else { (if why.is_empty() { "Reconnecting" } else { "Reconnecting: $why" }, true) },
+        } },
+    }
+}
+
+priv fn App.v_place(s: App, m: Machine) -> str {
+    let id = m.id.clone()
+    let p = s.saved_place(id)
+    let c = if m.off { Conn.default() } else { s.conn_of(id) }
+    let up = !m.off && c.phase == "up"
+    let fail = if m.off || up { "" } else { s.v_conn_failure(id) }
+    let (word, bad) = place_status(c, m.off, s.connect.offline)
+    let (update, progress) = if up { s.v_up_server(id) } else { ("", "") }
+    let bits: Vec<str> = [if p.routes.is_empty() { m.about.clone() } else { p.via(up) }]
+    if fail.is_empty() { bits.push(word) }
+    if up && !update.is_empty() { if s.up_place(id) is .Some(u) { bits.push(u.version()) } }
+    let (ways, may) = (s.places.open.contains("routes:$id"), s.places.open.contains("may:$id"))
+    let n = p.routes.len()
+    let dot = "<span aria-hidden=\"true\" class=\"shrink-0\">·</span>"
+    let sub = "<span class=\"flex min-w-0 flex-wrap items-center gap-x-1\"><span class=\"min-w-0 truncate${if bad && fail.is_empty() { " text-destructive" } else { "" }}\" title=\"${esc(if m.off { "Switched off" } else { conn_status(c, s.connect.offline) })}\">${esc(joined(bits, " · "))}</span>$dot${fold_link(if n > 1 { "$n routes" } else { "Routes" }, "place-routes", id, ways)}$dot${fold_link("Permissions", "place-may", id, may)}</span>"
+    let below = "$fail${if progress.is_empty() { "" } else { "<div class=\"mt-1 max-w-md\">$progress</div>" }}"
+    let detail = "${if ways { s.v_routes(p, up) } else { "" }}${if may { s.v_place_may(id, up) } else { "" }}"
+    let leaving = s.places.leaving == id
+    let off = if leaving { " disabled=\"\"" } else { "" }
+    let pin = s.pinned(id)
+    let mark = if pin { "${icon("pin", "size-3.5 fill-current text-foreground group-hover/pin:hidden")}${icon("pin-off", "hidden size-3.5 group-hover/pin:block")}" } else { icon("pin", "size-3.5 text-muted-foreground/55 group-hover/env-row:text-muted-foreground group-hover/pin:text-foreground") }
+    let name = esc(m.label)
+    let word_pin = if pin { "Unpin" } else { "Pin" }
+    let side = "$update<span class=\"group/pin inline-flex\">${v_button("ghost-muted:icon-xs", "set-pin", id, "aria-pressed=\"${yes(pin)}\" aria-label=\"$word_pin $name\" title=\"$word_pin\"$off", mark)}</span>${v_switch_small(!m.off, "Switch ${if m.off { "on" } else { "off" }} ${m.label}", "machine-switch", id, leaving || c.miss.reason == "unsupported")}${v_button("ghost-muted:icon-xs", "menu-place", id, "aria-haspopup=\"menu\" aria-label=\"More actions for $name\"$off", icon("ellipsis", "size-3.5"))}"
+    let dim = if m.off { " opacity-60" } else { "" }
+    "<div data-k=\"place:${esc(id)}\" class=\"group/env-row grid items-center gap-x-3 px-3 py-2.5 sm:px-4\" style=\"grid-template-columns:auto minmax(0,1fr) auto\">${machine_mark(s.place_kind(id), "size-4 text-muted-foreground$dim")}<div class=\"min-w-0$dim\"><p class=\"truncate text-left text-sm font-medium text-foreground\" dir=\"auto\">$name</p><div class=\"truncate text-xs text-muted-foreground\">$sub</div>$below</div><div class=\"flex shrink-0 items-center gap-1\">$side</div>${if detail.is_empty() { "" } else { "<div class=\"col-span-2 col-start-2 min-w-0\">$detail</div>" }}</div>"
+}
+
+/// The switch of a list's row.
+pub fn v_switch_small(on: bool, name: str, act: str, id: str, off: bool) -> str { v_switch(on, name, act, id, off).replace("data-size=\"default\"", "data-size=\"sm\" title=\"${if on { "Switch off" } else { "Switch on" }}\"") }
+
+pub fn App.v_environments(s: App) -> str {
+    let ids: Vec<str> = [m.id.clone() for m in s.machines.list if m.about != "This device"]
+    ids = s.pins_first(ids)
+    let rows = ""
+    let some = false
+    let rest = false
+    for id in ids {
+        let pin = s.pinned(id)
+        if pin && !some { rows.push(place_heading("Pinned")); some = true }
+        if !pin && some && !rest { rows.push(place_heading("Other environments")); rest = true }
+        for m in s.machines.list { if m.id == id { rows.push(s.v_place(m)) } }
+    }
+    let cloud = s.v_cloud(false)
+    if ids.is_empty() && cloud.is_empty() { cloud = "<div class=\"flex min-h-52 items-center justify-center p-6\">${v_empty("chevrons-left-right-ellipsis", "No saved remote environments", "Click “Add environment” to pair another environment, or connect one from T3 Connect.", "")}</div>" }
+    "${s.v_mac_local()}${v_part("remote-environments", "Environments", v_button("ghost-muted:xs", "menu-place-add", "", "aria-label=\"Add environment\" title=\"Add environment\" aria-haspopup=\"dialog\"", "${icon("plus", "size-3")}<span>Add environment</span>"), "$rows$cloud", false)}"
+}
+
+priv fn place_heading(name: str) -> str { "<div class=\"bg-muted/20 px-3 py-1.5 text-xs font-medium text-muted-foreground sm:px-4\">$name</div>" }
+
+// What unfolds under a row
+
+priv fn App.v_routes(s: App, p: Saved, up: bool) -> str {
+    let rows = ""
+    let over = false
+    for r in p.routes { if r.used && (r.way == "relay" || r.connect) { over = up } }
+    let mints = false
+    if s.up_place(p.id) is .Some(u) { mints = over && json_at(u.env, "capabilities.sessionKeyPairing") == "true" && json_at(u.env, "capabilities.accessTokenRenewal") == "true" }
+    let n: i64 = 0
+    for r in p.routes {
+        n += 1
+        let name = esc(r.name())
+        let at = r.address()
+        let key = "${p.id}\t${r.id}"
+        let marks = "${if up && r.used { "<span class=\"rounded-sm bg-success/12 px-1 text-2xs font-normal text-success-foreground\">In use</span>" } else { "" }}${if r.refused { "<span class=\"rounded-sm bg-destructive/8 px-1 text-2xs font-normal text-destructive-foreground\">Sign-in refused</span>" } else { "" }}"
+        let about = if at.is_empty() { "" } else { "<p class=\"truncate text-2xs text-muted-foreground\">${esc(at)}${if r.learned { " · found automatically" } else { "" }}${if r.direct { " · <span title=\"Removed when you sign out of T3 Connect or switch accounts.\">paired directly</span>" } else { "" }}</p>${if r.refused { "<p class=\"text-2xs text-muted-foreground\">The host refused this device's sign-in. Pair this address again with Add route.</p>" } else { "" }}" }
+        let pair = if mints && r.learned && r.connect { v_button("ghost-muted:xs", "place-direct-go", key, "title=\"Pair this address so it keeps working without T3 Connect. The host lists this device under Sharing &amp; access.\" aria-busy=\"${yes(s.places.pairing == key)}\"${if s.places.pairing.is_empty() { "" } else { " disabled=\"\"" }}", if s.places.pairing == key { "Pairing…" } else { "Pair directly" }) } else { "" }
+        let grip = "<button type=\"button\" data-route-grip=\"\" aria-roledescription=\"sortable\" aria-label=\"Reorder $name, position $n\" class=\"flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground/70 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:cursor-grabbing\">${icon("grip-vertical", "size-3.5")}</button>"
+        let cut = if route_removable(p.routes, r) { v_button("ghost-muted:icon-xs", "menu-place-cut", key, "title=\"Remove route\" aria-label=\"Remove $name route\"${if s.places.cutting.is_empty() { "" } else { " disabled=\"\"" }}", icon("x", "size-3")) } else { "" }
+        rows.push("<li data-k=\"route:${esc(key)}\" data-route=\"${esc(r.id)}\" class=\"flex items-center gap-2 py-2\"><div class=\"min-w-0 flex-1\"><p class=\"flex items-center gap-1.5 text-xs font-medium text-foreground\">$name$marks</p>$about</div>$pair$grip$cut</li>")
+    }
+    "<div class=\"mt-2 border-t border-border/50 py-2\"><ol data-routes=\"${esc(p.id)}\" aria-label=\"Routes to ${esc(p.label)}, preferred first\">$rows</ol><div class=\"-ml-1.5 pt-1\">${v_button("ghost-muted:xs", "menu-place-add", p.id, "aria-haspopup=\"dialog\"", "${icon("plus", "size-3")}Add route")}</div></div>"
+}
+
+priv fn App.v_place_may(s: App, id: str, up: bool) -> str {
+    let may = if s.up_place(id) is .Some(p) { p.may.clone() } else { "" }
+    let body = if !up { "<p class=\"py-3 text-xs text-muted-foreground\">Connect to this environment to view this session’s permissions.</p>" }
+    else if may.is_empty() { "<p class=\"py-3 text-xs text-muted-foreground\">Checking permissions…</p>" }
+    else {
+        let rows = ""
+        for (scope, name, _) in scope_list() { rows.push("<li class=\"flex items-start justify-between gap-3\"><span>$name</span><span class=\"shrink-0 text-muted-foreground\">${if may.contains(",$scope,") { "Allowed" } else { "Not granted" }}</span></li>") }
+        "<div class=\"space-y-3 py-3 text-xs\"><p class=\"text-muted-foreground\">These permissions apply to your active route. Other routes may have different permissions.</p><ul class=\"grid gap-x-6 gap-y-2 sm:grid-cols-2\">$rows</ul></div>"
+    }
+    "<div class=\"mt-2 border-t border-border/50\">$body</div>"
+}
+
+// The menu and the windows
+
+priv fn place_item(act: str, id: str, glyph: str, name: str, look: str) -> str { "<div role=\"menuitem\" tabindex=\"-1\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex min-h-7 cursor-pointer items-center gap-2 whitespace-nowrap rounded-md px-2 py-1 text-sm outline-none hover:bg-accent data-highlighted:bg-accent $look\">$glyph$name</div>" }
+
+priv fn App.v_place_menu(s: App, id: str) -> str {
+    let dim = "size-4 shrink-0 text-muted-foreground"
+    let pin = s.pinned(id)
+    let up = s.place_up(id)
+    let here = s.machine_id() == id
+    let rows = if here { place_item("page", "settings/access", icon("shield", dim), "Sharing &amp; access", "") } else if up { place_item("machine-go", id, icon("arrow-up-right", dim), "Open", "") } else { "" }
+    let n: i64 = if rows.is_empty() { 5 } else { 6 }
+    rows.push(place_item("set-pin", id, icon(if pin { "pin-off" } else { "pin" }, dim), if pin { "Unpin" } else { "Pin" }, ""))
+    rows.push("<div class=\"relative\">${place_item("place-kinds", id, machine_mark(s.place_kind(id), dim), "<span class=\"flex-1\">Icon</span>${icon("chevron-right", "size-3.5 text-muted-foreground")}", if s.places.kinds { "bg-accent" } else { "" }).replace("role=\"menuitem\"", "role=\"menuitem\" aria-haspopup=\"menu\" aria-expanded=\"${yes(s.places.kinds)}\"")}${if s.places.kinds { s.v_place_kinds(id) } else { "" }}</div>")
+    rows.push(place_item("menu-place-name", id, icon("pencil", dim), "Rename…", ""))
+    rows.push(place_item("place-routes", id, icon("route", dim), if s.places.open.contains("routes:$id") { "Hide routes" } else { "Routes" }, ""))
+    if !s.saved_place(id).mcp(s.place_cloud(id)).is_empty() { n += 1; rows.push(place_item("place-mcp", id, "", "Copy MCP URL", "")) }
+    if !s.conn_of(id).miss.trace.is_empty() && !up { n += 1; rows.push(place_item("place-trace", id, "", "Copy trace ID", "")) }
+    rows.push("<div role=\"separator\" class=\"mx-2 my-1 h-px bg-border\"></div>${place_item("menu-place-drop", id, "", "Remove from this device…", "text-destructive-foreground")}")
+    s.v_menu_end("<div data-set-menu=\"\" style=\"min-width:200px\">$rows</div>", n * 29 + 24)
+}
+
+priv fn App.v_place_kinds(s: App, id: str) -> str {
+    let lock = s.place_lock(id, false)
+    let (now, born) = (s.place_kind(id), s.place_born(id))
+    let told = s.up_place(id) is .Some(_)
+    let rows = if lock.is_empty() { "" } else { "<p class=\"px-2 py-1.5 text-xs text-muted-foreground\" style=\"max-width:220px\">${esc(lock)}</p><div role=\"separator\" class=\"mx-2 my-1 h-px bg-border\"></div>" }
+    for (kind, name) in machine_kinds() {
+        let look = "flex min-h-7 items-center gap-2 whitespace-nowrap rounded-md px-2 py-1 text-sm outline-none ${if lock.is_empty() { "cursor-pointer hover:bg-accent data-highlighted:bg-accent" } else { "opacity-64" }}"
+        rows.push("<div role=\"menuitemradio\" tabindex=\"-1\" aria-checked=\"${yes(kind == now)}\" ${if lock.is_empty() { "data-act=\"place-kind\" data-id=\"${esc(id)}\t$kind\"" } else { "aria-disabled=\"true\"" }} class=\"$look\"><span class=\"inline-flex size-4 shrink-0 items-center justify-center\">${if kind == now { icon("check", "size-3.5") } else { "" }}</span>${machine_mark(kind, "size-3.5 shrink-0")}<span class=\"min-w-0 flex-1 truncate\">$name</span>${if kind == born { "<span class=\"shrink-0 text-xs text-muted-foreground\">${if told { "detected" } else { "default" }}</span>" } else { "" }}</div>")
+    }
+    // Beside the menu where there is room, else in it.
+    if s.kit.wide < 520 { "<div class=\"pl-2\">$rows</div>" } else { "<div role=\"menu\" class=\"dropdown-glass absolute rounded-lg border p-1 text-popover-foreground shadow-lg/5\" style=\"right:calc(100% + 6px);top:-5px;min-width:200px;background:var(--popover)\">$rows</div>" }
+}
+
+priv fn App.v_place_name(s: App, id: str) -> str {
+    let lock = s.place_lock(id, true)
+    let now = s.machine_name(id)
+    let to = s.typed("place:name", now).trim().clone()
+    let busy = s.places.naming == id
+    let box = s.v_typed("place:name", now, "Machine name", false).replace("<input ", "<input data-k=\"in:place-name\" data-place-first=\"\" maxlength=\"64\" ${if busy || !lock.is_empty() { "disabled=\"\" " } else { "" }}")
+    v_form("Rename environment", "", "<div class=\"grid gap-1.5\">${v_field("Name", box)}${if lock.is_empty() { "" } else { "<p class=\"text-sm text-muted-foreground\">${esc(lock)}</p>" }}</div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "place-name", id, "data-place-go=\"\"${if busy || !lock.is_empty() || to == now { " disabled=\"\"" } else { "" }}", if busy { "Saving…" } else { "Save" })}").replace("max-w-lg", "max-w-md")
+}
+
+priv fn App.v_place_drop(s: App, id: str) -> str {
+    let name = s.machine_name(id)
+    let relay = false
+    for r in s.saved_place(id).routes { if r.way == "relay" { relay = true } }
+    let about = if !relay { "This forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved." }
+    else if !s.connect.acct.signed() { "This doesn't change your T3 Connect account. To deregister it there, use T3 Connect settings." }
+    else if s.place_cloud(id).is_empty() { "It's no longer on your T3 Connect account." }
+    else { "It stays on your T3 Connect account and keeps its host space. Deregister it in T3 Connect settings to free it." }
+    v_ask("Remove $name from this device?", about, if relay { "Remove from this device" } else { "Remove" }, "place-drop", id, true)
+}
+
+priv fn App.v_place_cut(s: App, key: str) -> str {
+    let (id, way) = place_key(key)
+    for r in s.saved_place(id).routes { if r.id == way { return v_ask("Remove ${r.name()} route?", r.address(), "Remove", "place-cut", key, true) } }
+    ""
+}
+
+pub fn place_key(key: str) -> (str, str) { let cut = key.find("\t") ?? return (key.clone(), ""); (key[0..cut].clone(), key[cut + 1..key.len()].clone()) }
+
+/// The form that adds a machine, or another address of `want`.
+priv fn App.v_place_add(s: App, want: str) -> str {
+    let off = if s.places.busy { "disabled=\"\" " } else { "" }
+    let name = s.machine_name(want)
+    let host = s.v_typed("place:host", "", "backend.example.com", false).replace("<input ", "<input data-k=\"in:place-host\" data-place-first=\"\" dir=\"ltr\" $off")
+    let code = s.v_typed("place:code", "", "PAIRCODE", false).replace("<input ", "<input data-k=\"in:place-code\" $off")
+    let relay = false
+    for r in s.saved_place(want).routes { if r.way == "relay" { relay = true } }
+    let offer = if want.is_empty() || relay || s.place_cloud(want).is_empty() { "" } else { "<div class=\"flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2\"><p class=\"text-xs text-muted-foreground\">This machine is on your T3 Connect account. Use it as a fallback route.</p>${v_button("outline:xs", "link-add", want, if s.connect.link.adding.is_empty() && !s.places.busy { "" } else { "disabled=\"\"" }, if s.connect.link.adding.is_empty() { "Add T3 Connect" } else { "Adding…" })}</div>" }
+    let card = "<div class=\"grid gap-3 sm:grid-cols-2\"><button type=\"button\" aria-pressed=\"true\" data-act=\"place-mode\" data-id=\"remote\" class=\"group flex min-h-24 items-start gap-3 rounded-lg border p-4 text-left border-primary/50 bg-primary/5\"><span class=\"mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md border border-primary/30 bg-primary/10 text-primary\">${icon("chevrons-left-right-ellipsis", "size-4")}</span><span class=\"min-w-0\"><span class=\"block text-sm font-medium text-foreground\">Remote link</span><span class=\"mt-1 block text-xs leading-relaxed text-muted-foreground\">Enter a backend host and pairing code.</span></span></button></div>"
+    let grid = "<div class=\"space-y-3\"><div class=\"grid gap-3\" style=\"grid-template-columns:${if s.kit.wide < 640 { "minmax(0,1fr)" } else { "minmax(0,1fr) 10rem" }}\">${v_field("Host", host)}${v_field("Pairing code", code)}</div><span class=\"mt-1 block text-2xs text-muted-foreground\">Paste a full pairing URL here to fill both fields automatically.</span></div>"
+    let wrong = if s.places.wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"text-xs text-destructive\">${esc(s.places.wrong)}</p>" }
+    let go = v_button("outline:default", "place-add", want, "data-place-go=\"\" style=\"width:100%\"${if s.places.busy { " disabled=\"\"" } else { "" }}", "${icon("plus", "size-3.5")}${if s.places.busy { "Adding…" } else if want.is_empty() { "Add environment" } else { "Add route" }}")
+    v_form(if want.is_empty() { "Add Environment" } else { "Add a route to $name" }, if want.is_empty() { "Pair another environment to this client." } else { "Pair this machine again over another address, such as its Tailscale name. It joins the existing routes instead of adding a second machine." }, "<div class=\"space-y-4\">$card<div class=\"space-y-4\">$offer$grid$wrong$go</div></div>", "").replace("data-slot=\"dialog-footer\"", "style=\"display:none\" data-slot=\"dialog-footer\"")
+}
+
+pub fn App.places_layer(s: App) -> str {
+    let about: view str = s.kit.about
+    match s.kit.layer { "up:place" => s.v_place_menu(about), "up:place-name" => s.v_place_name(about), "up:place-drop" => s.v_place_drop(about), "up:place-cut" => s.v_place_cut(about), "up:place-add" => s.v_place_add(about), _ => "" }
+}
+
+// What the reader does, and what comes of it
+
+/// Pasting a whole link into the host field fills both.
+pub fn App.place_typed(mut s: App, key: str, value: str) {
+    s.places.wrong = ""
+    if key == "place:host" { if pair_fields(value) is .Some(both) { s.dom.tell('J', "placeFill", both.0); s.type_put("place:host", both.0); s.type_put("place:code", both.1); return } }
+    s.type_put(key, value)
+}
+
+priv fn App.place_ways(mut s: App, id: str, ways: Vec<str>) {
+    // The list shows the new order at once; the shell tells what was kept.
+    for i in 0..s.places.list.len() { if s.places.list[i].id == id {
+        let next: Vec<Route> = []
+        for w in ways { for r in s.places.list[i].routes { if r.id == w { next.push(r.clone()) } } }
+        s.places.list[i].routes = next
+    } }
+    let all: Vec<str> = [id.clone()]
+    for w in ways { all.push(w.clone()) }
+    s.dom.tell('J', "placeWays", std.json.encode<Vec<str>>(all))
+}
+
+pub fn App.places_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "places" => s.places.list = places_read(value),
+        "place-routes" => { if s.kit.layer == "up:place" { s.close_layer() }; s.place_fold("routes:$id") },
+        "place-may" => s.place_fold("may:$id"),
+        "menu-place" => { s.places.kinds = false; if s.kit.layer == "up:place" && s.kit.about == id { s.close_layer() } else { s.show_layer("up:place", id) } },
+        "place-kinds" => s.places.kinds = !s.places.kinds,
+        "place-kind" => {
+            let (at, kind) = place_key(id)
+            s.close_layer()
+            if kind == s.place_kind(at) { return true }
+            let next = if kind == s.place_born(at) { "null" } else { quote(kind) }
+            if !s.up_ask(at, "place:icon\t$at", "server.updateSettings", "{\"patch\":{\"environmentIcon\":$next}}") { s.say("Connect to this environment to change its icon.") }
+        },
+        "menu-place-name" => { s.type_off("place:"); s.places.naming = ""; s.show_layer("up:place-name", id); s.dom.tell('J', "placeFocus", "") },
+        "place-name" => {
+            let to = s.typed("place:name", s.machine_name(id)).trim().clone()
+            if !s.places.naming.is_empty() || to == s.machine_name(id) || to.len() > 256 { return true }
+            if s.up_ask(id, "place:name\t$id", "server.updateSettings", "{\"patch\":{\"environmentName\":${quote(to)}}}") { s.places.naming = id.clone() } else { s.say("Connect to this environment to rename it.") }
+        },
+        "place-mcp" => {
+            let url = s.saved_place(id).mcp(s.place_cloud(id))
+            s.close_layer()
+            if !url.is_empty() { s.dom.tell('Y', url, ""); s.say("MCP URL copied. Add it to an agent, e.g. claude mcp add --transport http t3 $url") }
+        },
+        "place-trace" => { let t = s.conn_of(id).miss.trace.clone(); s.close_layer(); s.dom.tell('Y', t, ""); s.say("Copied.") },
+        "menu-place-drop" => s.show_layer("up:place-drop", id),
+        "place-drop" => { s.close_layer(); if s.places.leaving.is_empty() { s.places.leaving = id.clone(); s.dom.tell('J', "placeDrop", id) } },
+        "place-gone" => { s.places.leaving = ""; s.places.list.retain { p => p.id != id } },
+        "place-stays" => { s.places.leaving = ""; s.say("Could not remove backend. ${pair_said(value)}") },
+        "menu-place-cut" => s.show_layer("up:place-cut", id),
+        "place-cut" => {
+            let (at, way) = place_key(id)
+            s.close_layer()
+            let list = s.saved_place(at).routes
+            for r in list { if r.id == way && r.used { s.places.cutting = at.clone() } }
+            s.place_ways(at, routes_without(list, way))
+        },
+        // Dragged, or moved with the arrow keys: `value` is the address and its new place.
+        "place-move" => {
+            let (way, to) = place_key(value)
+            let now: Vec<str> = [r.id.clone() for r in s.saved_place(id).routes]
+            let next = route_moved(now, way, to.parse_i64() ?? 0)
+            if next != now { s.place_ways(id, next) }
+        },
+        // The address in use went away, so the machine is reached at another one from now on.
+        "place-kept" => { if s.places.cutting == id { s.places.cutting = ""; s.dom.tell('J', "placeAgain", id) } },
+        "place-unkept" => { s.places.cutting = ""; s.say("Could not change the routes. ${pair_said(value)}") },
+        "menu-place-add" => { s.type_off("place:"); s.places.wrong = ""; s.places.busy = false; s.show_layer("up:place-add", id); s.dom.tell('J', "placeFocus", "") },
+        "place-mode" => {},
+        "place-add" => {
+            if s.places.busy { return true }
+            let (host, code) = (s.typed("place:host", "").trim().clone(), s.typed("place:code", "").trim().clone())
+            s.places.wrong = if host.is_empty() { "Enter a backend host." } else if code.is_empty() { "Enter a pairing code." } else { "" }
+            if !s.places.wrong.is_empty() { return true }
+            s.places.busy = true
+            s.places.before = [r.id.clone() for r in s.saved_place(id).routes]
+            s.dom.tell('J', "placePair", "{${if id.is_empty() { "" } else { "\"want\":${quote(id)}," }}\"host\":${quote(host)},\"code\":${quote(code)}}")
+        },
+        "place-paired" => {
+            let want = if s.kit.layer == "up:place-add" { s.kit.about.clone() } else { "" }
+            s.places.busy = false
+            s.type_off("place:")
+            if s.kit.layer == "up:place-add" { s.close_layer() }
+            let list = s.saved_place(id).routes
+            if list.len() > 1 && !s.places.before.contains(value) && !s.places.before.is_empty() {
+                let now: Vec<str> = [r.id.clone() for r in list]
+                let next = route_place(list, value)
+                if next != now { s.place_ways(id, next) }
+            }
+            if want.is_empty() { s.say("Backend added. The environment is saved and will reconnect on app startup.") } else { let n = s.machine_name(id); s.say("Route added. $n now has another way to connect.") }
+        },
+        "place-wrong" => { s.places.busy = false; let why = pair_said(value); if s.kit.layer == "up:place-add" { s.places.wrong = why } else { s.say("Could not add backend. $why") } },
+        "place-direct-go" => { if s.places.pairing.is_empty() { s.places.pairing = id.clone(); let (at, way) = place_key(id); s.dom.tell('J', "placeDirect", "[${quote(at)},${quote(way)}]") } },
+        "place-direct" => s.places.pairing = "",
+        "place-undirect" => { s.places.pairing = ""; s.say("Could not pair directly. ${pair_said(value)}") },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.place_fold(mut s: App, key: str) { if s.places.open.contains(key) { s.places.open.retain { o => o != key } } else { s.places.open.push(key.clone()) } }
+
+/// A machine answered to a new name or mark. What it saved comes back on its own stream.
+pub fn App.place_told(mut s: App, what: str) {
+    let (kind, id) = place_key(what)
+    if kind == "name" { s.places.naming = ""; if s.kit.layer == "up:place-name" && s.kit.about == id { s.close_layer() } }
+}
+
+pub fn App.place_not(mut s: App, what: str, why: str) {
+    let (kind, _) = place_key(what)
+    if kind == "name" { s.places.naming = "" }
+    s.say("${if kind == "name" { "Could not rename the environment" } else { "Could not save the setting" }}. ${if why.is_empty() { "The machine did not answer." } else { why.clone() }}")
+}

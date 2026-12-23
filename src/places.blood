@@ -1,0 +1,153 @@
+/// The machines saved on this device and every address each is reached at: what an address is, its name, its place in the order and what goes when it is taken away.
+/// Only rules, after T3's `connection/routes.ts`. The list is kept by `shell/places.js`, drawn in `places_view.blood`.
+namespace hemo
+
+/// One address of a machine. `way` is "relay", "ssh" or "direct". A learned one was told by the machine itself; `connect` signs in over T3 Connect.
+pub struct Route { id: str, way: str, url: str, alias: str, host: str, user: str, port: i64, learned: bool, connect: bool, tailscale: bool, direct: bool, used: bool, refused: bool }
+pub struct Saved { id: str, label: str, routes: Vec<Route> }
+
+/// Reads what `shell/places.js` tells.
+pub fn places_read(raw: str) -> Vec<Saved> {
+    let out: Vec<Saved> = []
+    for (_, m) in json_each(raw) {
+        let routes: Vec<Route> = []
+        for (_, r) in json_each(json_at(m, "routes")) {
+            routes.push(Route { id: json_text(r, "id"), way: json_text(r, "kind"), url: json_text(r, "url"), alias: json_text(r, "ssh.alias"), host: json_text(r, "ssh.host"), user: json_text(r, "ssh.user"), port: json_i64(r, "ssh.port"), learned: json_at(r, "learned") == "true", connect: json_at(r, "connect") == "true", tailscale: json_at(r, "tailscale") == "true", direct: json_at(r, "direct") == "true", used: json_at(r, "used") == "true", refused: json_at(r, "refused") == "true" })
+        }
+        out.push(Saved { id: json_text(m, "id"), label: json_text(m, "label"), routes })
+    }
+    out
+}
+
+/// The name in an address, without its port and brackets.
+pub fn route_host(url: str) -> str {
+    let h = lower(url_host(url))
+    if h.starts_with("[") { return h[1..h.find("]") ?? h.len()].clone() }
+    h = h[0..h.find(":") ?? h.len()].clone()
+    while h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    h
+}
+
+/// The four numbers of such an address, or none.
+priv fn route_ip(host: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in host.split(".") { let n = p.parse_i64() ?? -1; if n < 0 || n > 255 { return [] }; out.push(n) }
+    if out.len() == 4 { out } else { [] }
+}
+
+/// Where a name leads: "loopback", "lan", "tailnet", "vpn" or "public".
+pub fn host_kind(host: str, tailscale: bool) -> str {
+    let ip = route_ip(host)
+    let v6 = host.contains(":")
+    if host == "localhost" || host == "::1" || (!ip.is_empty() && ip[0] == 127) { return "loopback" }
+    if tailscale || host.ends_with(".ts.net") || host.starts_with("fd7a:115c:a1e0:") { return "tailnet" }
+    if !ip.is_empty() {
+        let (a, b) = (ip[0], ip[1])
+        if a == 100 && b >= 64 && b <= 127 { return "vpn" }
+        return if a == 0 || a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 198 && (b == 18 || b == 19)) { "lan" } else { "public" }
+    }
+    if v6 { return if host == "::" || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe8") || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb") { "lan" } else { "public" } }
+    if !host.contains(".") || host == "home.arpa" { return "lan" }
+    for end in [".localhost", ".local", ".home.arpa", ".lan"] { if host.ends_with(end) { return "lan" } }
+    "public"
+}
+
+pub fn Route.kind(r: Route) -> str { match r.way { "relay" => "relay", "ssh" => "ssh", _ => host_kind(route_host(r.url), r.tailscale) } }
+
+pub fn Route.name(r: Route) -> str {
+    match r.kind() {
+        "relay" => "T3 Connect", "loopback" => "This device", "lan" => "LAN", "vpn" => "VPN",
+        "tailnet" => if r.url.starts_with("https:") { "Tailscale HTTPS" } else { "Tailscale" },
+        "ssh" => if r.host.is_empty() { "SSH" } else { "SSH ${if r.user.is_empty() { "" } else { "${r.user}@" }}${r.host}" },
+        _ => { let h = route_host(r.url); if h.is_empty() { "Remote link" } else { h } },
+    }
+}
+
+/// What it leads to, as text; empty for T3 Connect.
+pub fn Route.address(r: Route) -> str { match r.way { "ssh" => r.alias.clone(), "relay" => "", _ => r.url.clone() } }
+
+pub fn route_rank(kind: str) -> i64 { match kind { "loopback" => 0, "lan" => 1, "tailnet" | "vpn" => 2, "public" => 3, "ssh" => 4, _ => 5 } }
+
+/// The order once the address `id` is new: before the first that is slower, and first among its own kind, so its fresh sign-in is the one used.
+pub fn route_place(list: Vec<Route>, id: str) -> Vec<str> {
+    let kind = ""
+    for r in list { if r.id == id { kind = r.kind() } }
+    let out: Vec<str> = []
+    let put = kind.is_empty()
+    for r in list {
+        if r.id == id { continue }
+        if !put && (route_rank(r.kind()) > route_rank(kind) || r.kind() == kind) { out.push(id.clone()); put = true }
+        out.push(r.id.clone())
+    }
+    if !put { out.push(id.clone()) }
+    out
+}
+
+/// What is left without this address. One that was only found, and signs in with what goes, goes along.
+pub fn routes_without(list: Vec<Route>, id: str) -> Vec<str> {
+    let relay = false
+    for r in list { if r.id == id { relay = r.way == "relay" } }
+    [r.id.clone() for r in list if r.id != id && !(r.learned && ((relay && r.connect) || r.id.ends_with("@$id")))]
+}
+
+/// Only an address someone added is taken away, and never the last one: then the machine is.
+pub fn route_removable(list: Vec<Route>, r: Route) -> bool { !r.learned && !routes_without(list, r.id).is_empty() }
+
+/// The list with one entry moved to where another is.
+pub fn route_moved(list: Vec<str>, id: str, to: i64) -> Vec<str> {
+    if !list.contains(id) { return list.clone() }
+    let out: Vec<str> = []
+    let n: i64 = 0
+    for i in list { if i == id { continue }; if n == to { out.push(id.clone()) }; out.push(i.clone()); n += 1 }
+    if out.len() < list.len() { if to < 0 { return route_moved(list, id, 0) }; out.push(id.clone()) }
+    out
+}
+
+/// How a machine is reached, in a few words. `up` is whether it is connected.
+pub fn Saved.via(p: Saved, up: bool) -> str {
+    if p.routes.is_empty() { return "Remote link" }
+    if p.routes.len() > 1 {
+        if up { for r in p.routes { if r.used { return "via ${r.name()}" } } }
+        return p.routes[0].name()
+    }
+    let r: view Route = p.routes[0]
+    match r.way {
+        "relay" => "T3 Connect",
+        "ssh" => { let host = if r.port > 0 && r.host.contains(":") { "[${r.host}]" } else { r.host.clone() }; "SSH ${if r.user.is_empty() { "" } else { "${r.user}@" }}$host${if r.port > 0 { ":${r.port}" } else { "" }}" },
+        _ => r.url.clone(),
+    }
+}
+
+/// The address agents reach the machine at: over T3 Connect when it has that, else the one in use, else the first with an address.
+pub fn Saved.mcp(p: Saved, connect: str) -> str {
+    let url = connect.clone()
+    for used in [true, false] { for r in p.routes { if url.is_empty() && r.way == "direct" && (r.used || !used) { url = r.url.clone() } } }
+    if url.is_empty() { "" } else { "${if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url }}/mcp" }
+}
+
+/// Host and code of a whole pairing link, so that pasting one fills both fields.
+pub fn pair_fields(text: str) -> Option<(str, str)> {
+    let t = text.trim().clone()
+    let inner = t.find("pairingUrl=") ?? t.len()
+    if inner < t.len() { return pair_fields(un_percent(t[inner + 11..t.find_from("&", inner) ?? t.len()].clone())) }
+    if t.starts_with("//") { t = "https:$t" } else if !t.contains("://") { t = "https://$t" }
+    let code = pair_part(t, "token=")
+    if code.is_empty() || url_host(t).is_empty() { return .None }
+    let host = pair_part(t, "host=")
+    .Some((if host.is_empty() { url_origin(t) } else { host }, code))
+}
+
+priv fn pair_part(t: str, name: str) -> str {
+    for lead in ["#", "?", "&"] {
+        let i = t.find("$lead$name") ?? t.len()
+        if i == t.len() { continue }
+        let from = i + 1 + name.len()
+        let end = t.len()
+        for stop in ["&", "#"] { let e = t.find_from(stop, from) ?? end; if e < end { end = e } }
+        return un_percent(t[from..end].clone())
+    }
+    ""
+}
+
+/// What a machine can be marked as, in T3 Code's order.
+pub fn machine_kinds() -> Vec<(str, str)> { [("server", "Server"), ("cloud", "Cloud VM"), ("linux", "Linux/WSL"), ("desktop", "Desktop"), ("laptop", "Laptop"), ("mac-mini", "Mini PC"), ("mac-studio", "Workstation")] }
