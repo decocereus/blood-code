@@ -58,7 +58,7 @@ Object.assign(extra, {
     const e = list[(i + (k === 'ArrowDown' ? 1 : i < 0 ? 0 : -1) + list.length) % list.length]; light(m, e); e.scrollIntoView({ block: 'nearest' })
   },
   workFocus: q => requestAnimationFrame(() => { const e = find(q); e?.focus({ preventScroll: true }); e?.select?.() }),
-  workCopy: v => navigator.clipboard.writeText(v),
+  workCopy: async v => { try { await navigator.clipboard.writeText(v) } catch { app.event('work-copy-bad', '', v) } },
   // Says something once the time after its name is over; a second call starts the wait again.
   workLater: v => { const [name, ms] = v.split(' '); if (name === 'work-unsure') sureOf = pressedAct; clearTimeout(later[name]); waits[name] = +ms; if (+ms) later[name] = setTimeout(() => { if (name === 'work-unsure') sureOf = ''; app.event(name) }, +ms) },
   workLeap: y => requestAnimationFrame(() => { const e = find('[data-watch=work-diff]'); if (e) e.scrollTop = +y }),
@@ -75,8 +75,8 @@ Object.assign(extra, {
   workPeek: v => { const { id, html } = JSON.parse(v); if (peekFor?.isConnected && peekId(peekFor) === id) html ? peekShow(html) : peekHide() },
   // The changes of a pull request are too big for the socket, so T3 Code reads them over HTTP.
   workDiff: async v => {
-    const { key, body } = JSON.parse(v)
-    try { const { api } = await import('./link.js'), r = await (api ?? ((p, o) => fetch(new URL(p, window.hemoServer ?? location.origin), { credentials: 'include', ...o })))('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
+    const { key, seat, body } = JSON.parse(v)
+    try { const { api, apiAt } = await import('./link.js'), r = await (seat ? (p, o) => apiAt(seat, p, o) : api ?? ((p, o) => fetch(new URL(p, window.hemoServer ?? location.origin), { credentials: 'include', ...o })))('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
   },
 })
 document.addEventListener('mouseover', e => {

@@ -1,0 +1,422 @@
+/// Pull requests and issues of every connected machine in one list. A question about one of them goes to the machine its project is on,
+/// a list is asked of each machine and put together, and a repository checked out on several is read by one of them.
+namespace hemo
+
+/// What one machine said about a list: its rows, where they go on, and what went wrong. `seat` is empty for the machine in use.
+pub struct PullPart { seat: str, waiting: bool, error: str, page: PullPage, cursors: str }
+
+pub struct TicketPart { seat: str, waiting: bool, error: str, page: Option<TicketPage> }
+
+/// A question to another machine that will not be answered any more.
+pub struct FarLoss { kind: str, seat: str }
+
+/// Stands for the number of a request that went to another machine.
+pub const ASKED_FAR: u64 = 4000000000
+
+priv fn far_before(a: str, b: str) -> bool { a < b }
+
+/// The machines pull requests and issues are read from, in the order T3 Code reads them. The one in use is always among them.
+pub fn App.work_seats(s: App) -> Vec<str> {
+    let own = s.machine_id()
+    let all: Vec<(str, str)> = [(own, "")]
+    for l in s.fleet.links { if l.tie == .Up && l.known { all.push((l.id.clone(), l.id.clone())) } }
+    all.sort_by { a, b => if far_before(a.0, b.0) { .Less } else if far_before(b.0, a.0) { .Greater } else { .Equal } }
+    [a.1.clone() for a in all]
+}
+
+/// True when rows say which machine they came from.
+pub fn App.work_many(s: App) -> bool { for l in s.fleet.links { if l.tie == .Up && l.known { return true } }; false }
+
+/// The machine a project is on, empty for the one in use.
+pub fn App.seat_of(s: App, project: str) -> str { let i = s.project(project); if i == std.u64.MAX { "" } else { s.projects[i].host.clone() } }
+
+/// False while the connection to a machine is gone.
+pub fn App.seat_up(s: App, seat: str) -> bool { if seat.is_empty() { return true }; let k = s.link_of(seat); k != std.u64.MAX && s.fleet.links[k].tie == .Up }
+
+priv fn App.far_loose(s: App, p: Project) -> bool { p.host.is_empty() && !s.menus.mv.loose.is_empty() && p.root == s.menus.mv.loose }
+
+/// Which machine is asked for pull requests, and for which of its projects. No names means all it has.
+pub fn App.pull_aims(s: App) -> Vec<(str, Vec<str>)> {
+    let none: Vec<str> = []
+    let f: view Prefs = s.pages.work.pulls.prefs
+    let seats = s.work_seats()
+    if seats.len() == 1 { return [("", none)] }
+    if f.projectId is .Some(id) { if s.project(id) != std.u64.MAX { let at = s.seat_of(id); if seats.contains(at) { return [(at, none)] } } }
+    if f.environmentId is .Some(e) { let at = if e == s.machine_id() { "" } else { e.clone() }; if seats.contains(at) { seats = [at] } }
+    if seats.len() == 1 { return [(seats[0].clone(), none)] }
+    // The first machine that can read a repository reads it for all.
+    let owner: Map<str, str> = Map.new()
+    for dark in [false, true] { for at in seats { for p in s.projects {
+        if p.host != at { continue }
+        let home = lower(s.pages.work.homes.get(p.id) ?? "")
+        if home.is_empty() || owner.contains(home) || s.far_dark(at, home) != dark { continue }
+        owner.insert(home.clone(), at.clone())
+    } } }
+    let out: Vec<(str, Vec<str>)> = []
+    for at in seats {
+        let mine: Vec<str> = []
+        let all = true
+        for p in s.projects {
+            if p.host != at || s.far_loose(p) { continue }
+            let home = lower(s.pages.work.homes.get(p.id) ?? "")
+            if home.is_empty() || (owner.get(home) ?? "") == at { mine.push(p.id.clone()) } else { all = false }
+        }
+        if mine.is_empty() { continue }
+        out.push((at.clone(), if all || mine.len() > 100 { none.clone() } else { mine }))
+    }
+    if out.is_empty() { [("", none)] } else { out }
+}
+
+/// True when a machine said that it cannot read this repository's host.
+priv fn App.far_dark(s: App, at: str, home: str) -> bool {
+    for d in s.pages.work.dark { if d.0 == at && home.contains("://${lower(d.1)}/") { return true } }
+    false
+}
+
+pub fn aims_say(aims: Vec<(str, Vec<str>)>) -> str { let out = ""; for a in aims { out.push("${a.0}#${if a.1.is_empty() { "*" } else { joined(a.1, "+") }}|") }; out }
+
+/// A request with one more field before its end.
+pub fn asked_with(what: str, field: str) -> str { if field.is_empty() { what.clone() } else { "${what[0..what.len() - 1]}${if what == "{}" { "" } else { "," }}$field}" } }
+
+priv fn far_names(ids: Vec<str>) -> str { if ids.is_empty() { return "" }; let q: Vec<str> = [quote(i) for i in ids]; "\"projectIds\":[${joined(q, ",")}]" }
+
+/// `@machine` and a new line before what was asked, when it was asked of another machine.
+pub fn seat_kind(kind: str, seat: str, what: str) -> str { if seat.is_empty() { "$kind$what" } else { "$kind@$seat\n$what" } }
+
+pub fn seat_split(rest: str) -> (str, str) {
+    if !rest.starts_with("@") { return ("", rest.clone()) }
+    let cut = rest.find("\n") ?? return ("", rest.clone())
+    (rest[1..cut].clone(), rest[cut + 1..rest.len()].clone())
+}
+
+/// Asks one machine. The answer comes to `work_answer` as if it were this one's.
+pub fn App.ask_at(mut s: App, seat: str, kind: str, method: str, payload: str) -> u64 {
+    if seat.is_empty() { let id = s.request(method, payload); s.kit.asks.insert("$id", kind.clone()); return id }
+    let k = s.link_of(seat)
+    if k == std.u64.MAX || s.fleet.links[k].tie != .Up { s.pages.work.losses.push(FarLoss { kind: kind.clone(), seat: seat.clone() }); return ASKED_FAR }
+    s.fleet_ask(k, kind, method, payload)
+    ASKED_FAR
+}
+
+/// The machine a question of these pages is for, from what it names. Empty for the one in use.
+pub fn App.ask_seat(s: App, kind: str, method: str, payload: str) -> str {
+    if s.fleet.links.is_empty() || kind.starts_with("work:git:") { return "" }
+    if method == "orchestration.dispatchCommand" { return s.host_of(far_name(payload, "threadId")) }
+    let project = far_name(payload, "projectId")
+    if project.is_empty() && kind.starts_with("work:case:") { project = s.pages.work.case.project.clone() }
+    if project.is_empty() && kind.starts_with("work:one:") && method.starts_with("vcs.") { project = s.pages.work.one.project.clone() }
+    if project.is_empty() { "" } else { s.seat_of(project) }
+}
+
+/// The first value of this name in a request.
+priv fn far_name(payload: str, name: str) -> str {
+    let mark = "\"$name\":\""
+    let at = (payload.find(mark) ?? return "") + mark.len()
+    payload[at..(payload.find_from("\"", at) ?? return "")].clone()
+}
+
+/// Rows of several machines asked about at once: each machine gets its own.
+pub fn App.ask_rows(mut s: App, kind: str, method: str, refs: Vec<(str, str)>) {
+    let seats: Vec<str> = []
+    for r in refs { let at = s.seat_of(r.0); if !seats.contains(at) { seats.push(at) } }
+    for at in seats {
+        let own: Vec<str> = []
+        for r in refs { if s.seat_of(r.0) == at { own.push(r.1.clone()) } }
+        let _ = s.ask_at(at, kind, method, "{\"refs\":[${joined(own, ",")}]}")
+    }
+}
+
+/// What the page needs from the other machines while it is open: word of changes there, and the end of what a lost connection left open.
+pub fn App.far_keep(mut s: App) {
+    for k in 0..s.fleet.links.len() {
+        if s.fleet.links[k].tie == .Up {
+            if !is_work(s.place()) || !s.fleet.links[k].known { continue }
+            for (kind, method, ask) in [("work:fresh", "pullRequests.subscribeRefreshes", "{\"scoped\":true}"), ("work:one:links", "pullRequests.subscribeLinkedThreadRefreshes", "{}")] {
+                let kind = if kind == "work:fresh" { "work:fresh:${s.fleet.links[k].id}" } else { kind.clone() }
+                let had = false
+                for (_, w) in s.fleet.links[k].asks.entries() { if w == kind { had = true } }
+                if !had { s.fleet_ask(k, kind, method, ask) }
+            }
+            continue
+        }
+        let gone: Vec<str> = []
+        for (id, w) in s.fleet.links[k].asks.entries() { if w.starts_with("work:") { gone.push(id.clone()); if !w.starts_with("work:fresh") && w != "work:one:links" { s.pages.work.losses.push(FarLoss { kind: w.clone(), seat: s.fleet.links[k].id.clone() }) } } }
+        for id in gone { let _ = s.fleet.links[k].asks.remove(id) }
+    }
+    if s.pages.work.losses.is_empty() { return }
+    let lost = std.mem.replace(mut s.pages.work.losses, [])
+    for l in lost {
+        let name = s.machine_name(l.seat)
+        let _ = try { s.work_ended(l.kind, std.json.Cursor.new("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":${quote("$name does not answer.")}}}]}"))? } catch { std.json.Bad { .. } => false }
+    }
+    s.pages.work.dirty = true
+}
+
+// Pull requests
+
+/// Asks every machine the list is for. What was there stays until the answers come.
+pub fn App.pulls_ask(mut s: App, what: str) {
+    let aims = s.pull_aims()
+    let aim = aims_say(aims)
+    let i = s.pages.work.pulls.at(what)
+    if i != std.u64.MAX && s.pages.work.pulls.asked[i].aim == aim && (s.pages.work.pulls.asked[i].waiting || s.pages.work.pulls.asked[i].id > 0) { return }
+    if i == std.u64.MAX { i = s.pages.work.pulls.asked.len(); s.pages.work.pulls.asked.push(Asked.new(what)) }
+    let parts: Vec<PullPart> = []
+    let first: u64 = 0
+    for (seat, ids) in aims {
+        let had: Option<PullPart> = .None
+        for p in s.pages.work.pulls.asked[i].parts { if p.seat == seat { had = .Some(p.clone()) } }
+        let part = had ?? PullPart { seat: seat.clone(), waiting: true, error: "", page: PullPage.new(), cursors: "" }
+        part.waiting = true
+        parts.push(part)
+        let id = s.ask_at(seat, seat_kind("work:pulls:list:", seat, what), "pullRequests.list", asked_with(what, far_names(ids)))
+        if first == 0 { first = id }
+    }
+    s.pages.work.pulls.asked[i].aim = aim
+    s.pages.work.pulls.asked[i].id = first
+    s.pages.work.pulls.asked[i].waiting = true
+    let less = s.pages.work.pulls.asked[i].parts.len() > parts.len()
+    s.pages.work.pulls.asked[i].parts = parts
+    if less { s.pages.work.pulls.asked[i].join() }
+}
+
+pub fn PullPage.new() -> PullPage { PullPage { providers: [], entries: [], errors: [], truncated: false } }
+
+pub fn Asked.new(what: str) -> Asked { Asked { what: what.clone(), id: 0, waiting: true, error: "", page: PullPage.new(), cursors: Map.new(), aim: "", parts: [], bad_at: "" } }
+
+/// A machine's answer to a list, or why there is none.
+pub fn App.pulls_part(mut s: App, rest: str, page: Option<PullPage>, cursors: str, error: str) {
+    let (seat, what) = seat_split(rest)
+    let i = s.pages.work.pulls.at(what)
+    if i == std.u64.MAX { return }
+    let found = false
+    for p in mut s.pages.work.pulls.asked[i].parts { if p.seat == seat {
+        found = true
+        p.waiting = false
+        p.error = error.clone()
+        if page is .Some(g) { p.page = g.clone(); p.cursors = cursors.clone(); for e in mut p.page.entries { e.seat = .Some(seat.clone()) } }
+    } }
+    if !found { return }
+    // A machine that cannot read a host leaves its repositories to one that can.
+    if page is .Some(g) { if s.work_many() { for f in g.providers { let had = false; for d in s.pages.work.dark { if d.0 == seat && d.1 == f.host { had = true } }; let off = !(f.configured ?? true); if off && !had { s.pages.work.dark.push((seat.clone(), f.host.clone())) } } } }
+    s.pages.work.pulls.asked[i].join()
+    s.pages.work.pulls.refreshing = false
+    s.pulls_sizes(i)
+}
+
+/// Puts the machines' answers together. The first one to list a pull request keeps it, and what a host's projects are on each adds up.
+pub fn Asked.join(mut a: Asked) {
+    let page = PullPage.new()
+    let had: Map<str, bool> = Map.new()
+    let cursors: Map<str, str> = Map.new()
+    a.waiting = false
+    a.error = ""
+    a.bad_at = ""
+    for p in a.parts {
+        if p.waiting { a.waiting = true }
+        if !p.error.is_empty() && a.error.is_empty() { a.error = p.error.clone(); a.bad_at = p.seat.clone() }
+        for f in p.page.providers {
+            let at = std.u64.MAX
+            for k in 0..page.providers.len() { if page.providers[k].host == f.host { at = k } }
+            if at == std.u64.MAX { page.providers.push(f.clone()); continue }
+            let all = (page.providers[at].searchesOnHost ?? false) && (f.searchesOnHost ?? false)
+            if !(page.providers[at].configured ?? true) && (f.configured ?? true) { page.providers[at] = f.clone() }
+            page.providers[at].searchesOnHost = .Some(all)
+        }
+        for e in p.page.entries { if !had.contains(e.url) { had.insert(e.url.clone(), true); page.entries.push(e.clone()) } }
+        for u in p.page.errors { page.errors.push(u.clone()) }
+        if p.page.truncated { page.truncated = true; cursors.insert(p.seat.clone(), if p.cursors.is_empty() { "{}" } else { p.cursors.clone() }) }
+    }
+    if a.parts.len() > 1 { page.entries.sort_by { x, y => iso_ms(y.updatedAt).cmp(iso_ms(x.updatedAt)) } }
+    a.page = page
+    a.cursors = cursors
+}
+
+/// The rows after those on screen, from every machine that has more.
+pub fn App.pulls_onward(mut s: App) {
+    let p: view Pulls = s.pages.work.pulls
+    let what = p.request(p.prefs.state, p.prefs.involvement, true)
+    let i = p.at(what)
+    if i == std.u64.MAX || p.loading { return }
+    let from: Vec<(str, str)> = []
+    for (seat, c) in (if p.more_of == what { p.more_from.clone() } else { p.asked[i].cursors.clone() }).entries() { from.push((seat.clone(), c.clone())) }
+    if from.is_empty() { return }
+    let aims = s.pull_aims()
+    if s.pages.work.pulls.more_of != what {
+        s.pages.work.pulls.more = []
+        s.pages.work.pulls.more_of = what.clone()
+        let start: Map<str, str> = Map.new()
+        for (seat, c) in from { start.insert(seat.clone(), c.clone()) }
+        s.pages.work.pulls.more_from = start
+    }
+    s.pages.work.pulls.loading = true
+    s.pages.work.pulls.loads = from.len().to_i64()
+    let query = what.find(",\"query\":") ?? what.len() - 1
+    for (seat, c) in from {
+        let ids: Vec<str> = []
+        for a in aims { if a.0 == seat { ids = a.1.clone() } }
+        let names = far_names(ids)
+        let _ = s.ask_at(seat, seat_kind("work:pulls:more:", seat, ""), "pullRequests.list", "${what[0..query]}${if names.is_empty() { "" } else { ",$names" }},\"cursors\":$c${what[query..what.len()]}")
+    }
+}
+
+pub fn App.pulls_more_came(mut s: App, rest: str, page: PullPage, cursors: str) {
+    let (seat, _) = seat_split(rest)
+    s.pages.work.pulls.loads -= 1
+    s.pages.work.pulls.loading = s.pages.work.pulls.loads > 0
+    // A machine that failed keeps its place, so the button asks it again.
+    let _ = s.pages.work.pulls.more_from.remove(seat)
+    if !cursors.is_empty() && cursors != "{}" { s.pages.work.pulls.more_from.insert(seat.clone(), cursors.clone()) }
+    for e in page.entries { let one = e.clone(); one.seat = .Some(seat.clone()); s.pages.work.pulls.more.push(one) }
+}
+
+/// The reader's name at the host of a row, on the machine that listed it.
+pub fn Pulls.viewer_of(p: Pulls, e: Pull) -> str {
+    let seat = e.seat.clone() ?? ""
+    if seat.is_empty() { p.viewers.get(e.host) ?? "" } else { p.viewers.get("$seat ${e.host}") ?? p.viewers.get(e.host) ?? "" }
+}
+
+/// The name of the machine a row came from, as rows say it when there are several.
+pub fn App.w_seat(s: App, seat: Option<str>, look: str) -> str { if !s.work_many() { return "" }; "<span dir=\"auto\" class=\"$look truncate\">${esc(s.machine_name(seat ?? ""))}</span>" }
+
+/// The machines the list can be narrowed to: what T3 Code calls them in its settings, their name and picture.
+pub fn App.seat_choices(s: App) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = [("", "All servers", w_icon("layers", "size-3.5"))]
+    for at in s.work_seats() { out.push((if at.is_empty() { s.machine_id() } else { at.clone() }, s.machine_name(at), s.machine_icon(at, "size-3.5"))) }
+    out
+}
+
+// Issues
+
+/// Each machine leaves out what is hidden of its own projects. One with nothing left is not asked.
+pub fn App.ticket_aims(s: App) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for at in s.work_seats() {
+        let place = if at.is_empty() { s.menus.place.clone() } else { at.clone() }
+        let off: Vec<str> = []
+        let n: u64 = 0
+        for p in s.projects { if p.host == at { n += 1; if s.pages.work.tickets.prefs.hides(p.id) { off.push(p.id.clone()) } } }
+        if n > 0 && off.len() == n { continue }
+        // Before the projects are known, the kept choice says what is hidden.
+        if n == 0 { for pair in s.pages.work.tickets.prefs.hideProjects.clone() ?? [] { if pair.len() == 2 && pair[0] == place { off.push(pair[1].clone()) } } }
+        if n == 0 && !at.is_empty() { continue }
+        out.push((at.clone(), off))
+    }
+    out
+}
+
+priv fn far_without(ids: Vec<str>) -> str { if ids.is_empty() { return "" }; let q: Vec<str> = [quote(i) for i in ids]; "\"excludeProjectIds\":[${joined(q, ",")}]" }
+
+pub fn App.tickets_ask(mut s: App, what: str, again: bool) {
+    let aims = s.ticket_aims()
+    let aim = aims_say(aims)
+    let i = s.pages.work.tickets.at(what)
+    if !again && i != std.u64.MAX && s.pages.work.tickets.asked[i].aim == aim && (s.pages.work.tickets.asked[i].waiting || s.pages.work.tickets.asked[i].id > 0) { return }
+    if i == std.u64.MAX { i = s.pages.work.tickets.asked.len(); s.pages.work.tickets.asked.push(TicketAsked.new(what)) }
+    let parts: Vec<TicketPart> = []
+    let first: u64 = 0
+    for (seat, off) in aims {
+        let had: Option<TicketPart> = .None
+        for p in s.pages.work.tickets.asked[i].parts { if p.seat == seat { had = .Some(p.clone()) } }
+        let part = had ?? TicketPart { seat: seat.clone(), waiting: true, error: "", page: .None }
+        part.waiting = true
+        parts.push(part)
+        let ask = asked_with(what, far_without(off))
+        let id = s.ask_at(seat, seat_kind("work:tickets:list:", seat, what), "issues.list", if again { asked_with(ask, "\"refresh\":true") } else { ask })
+        if first == 0 { first = id }
+    }
+    s.pages.work.tickets.asked[i].aim = aim
+    s.pages.work.tickets.asked[i].id = first
+    s.pages.work.tickets.asked[i].waiting = !aims.is_empty()
+    let less = s.pages.work.tickets.asked[i].parts.len() > parts.len()
+    s.pages.work.tickets.asked[i].parts = parts
+    if less { s.pages.work.tickets.asked[i].join() }
+}
+
+pub fn TicketAsked.new(what: str) -> TicketAsked { TicketAsked { what: what.clone(), id: 0, waiting: true, error: "", page: .None, loading: "", failed: "", aim: "", parts: [], bad_at: "" } }
+
+pub fn App.tickets_part(mut s: App, rest: str, page: Option<TicketPage>, error: str) {
+    let (seat, what) = seat_split(rest)
+    let i = s.pages.work.tickets.at(what)
+    if i == std.u64.MAX { return }
+    for p in mut s.pages.work.tickets.asked[i].parts { if p.seat == seat {
+        p.waiting = false
+        p.error = error.clone()
+        if page is .Some(g) { let one = g.clone(); for e in mut one.entries { e.seat = .Some(seat.clone()) }; p.page = .Some(one) }
+    } }
+    if page is .Some(_) { s.pages.work.tickets.asked[i].failed = "" }
+    s.pages.work.tickets.asked[i].join()
+    let busy = false
+    for p in s.pages.work.tickets.asked[i].parts { if p.waiting { busy = true } }
+    if !busy { s.pages.work.tickets.refreshing = false }
+}
+
+/// Puts the machines' answers together. Where a list goes on is kept by machine: `@machine host scope`.
+pub fn TicketAsked.join(mut a: TicketAsked) {
+    let page = TicketPage { trackers: [], entries: [], errors: [], scopes: .Some([]), nextCursors: Map.new() }
+    let scopes: Vec<TicketScope> = []
+    let had: Map<str, bool> = Map.new()
+    let any = false
+    a.waiting = false
+    a.error = ""
+    a.bad_at = ""
+    for p in a.parts {
+        if p.waiting { a.waiting = true }
+        if !p.error.is_empty() && a.error.is_empty() { a.error = p.error.clone(); a.bad_at = p.seat.clone() }
+        let .Some(g) = p.page else { continue }
+        any = true
+        for t in g.trackers {
+            let at = std.u64.MAX
+            for k in 0..page.trackers.len() { if page.trackers[k].host == t.host && page.trackers[k].tracker == t.tracker { at = k } }
+            if at == std.u64.MAX { page.trackers.push(t.clone()); continue }
+            let n = page.trackers[at].projectCount + t.projectCount
+            if !page.trackers[at].configured && t.configured { page.trackers[at] = t.clone() }
+            page.trackers[at].projectCount = n
+        }
+        for e in g.entries { if !had.contains(e.id()) { had.insert(e.id(), true); page.entries.push(e.clone()) } }
+        for u in g.errors { page.errors.push(u.clone()) }
+        for x in g.scopes.clone() ?? [] { scopes.push(x.clone()) }
+        for (k, c) in g.nextCursors.entries() { page.nextCursors.insert(if p.seat.is_empty() { k.clone() } else { "@${p.seat} $k" }, c.clone()) }
+    }
+    page.scopes = .Some(scopes)
+    a.page = if any { .Some(page) } else { .None }
+}
+
+/// The rows after those a host listed. `id` is the host, with `@machine ` before it when another machine listed them.
+pub fn App.tickets_onward(mut s: App, id: str) {
+    let what = s.pages.work.tickets.request()
+    let i = s.pages.work.tickets.at(what)
+    if i == std.u64.MAX || !s.pages.work.tickets.asked[i].loading.is_empty() { return }
+    let seat = if id.starts_with("@") { id[1..(id.find(" ") ?? 1)].clone() } else { "" }
+    let host = if id.starts_with("@") { id[(id.find(" ") ?? 0) + 1..id.len()].clone() } else { id.clone() }
+    let from: Vec<str> = []
+    for p in s.pages.work.tickets.asked[i].parts { if p.seat == seat { if p.page is .Some(g) { for (k, c) in g.nextCursors.entries() { if k.starts_with("$host ") { from.push("${quote(k)}:${quote(c)}") } } } } }
+    let off: Vec<str> = []
+    for a in s.ticket_aims() { if a.0 == seat { off = a.1.clone() } }
+    s.pages.work.tickets.asked[i].loading = id.clone()
+    s.pages.work.tickets.asked[i].failed = ""
+    let _ = s.ask_at(seat, seat_kind("work:tickets:more:", seat, what), "issues.list", asked_with(asked_with(what, far_without(off)), "\"cursors\":{${joined(from, ",")}}"))
+}
+
+pub fn App.tickets_more_came(mut s: App, rest: str, more: TicketPage) {
+    let (seat, what) = seat_split(rest)
+    let i = s.pages.work.tickets.at(what)
+    if i == std.u64.MAX { return }
+    let id = s.pages.work.tickets.asked[i].loading.clone()
+    let host = if id.starts_with("@") { id[(id.find(" ") ?? 0) + 1..id.len()].clone() } else { id.clone() }
+    s.pages.work.tickets.asked[i].loading = ""
+    s.pages.work.tickets.asked[i].failed = ""
+    for part in mut s.pages.work.tickets.asked[i].parts {
+        if part.seat != seat { continue }
+        let .Some(g) = part.page.clone() else { continue }
+        let had: Vec<str> = [e.id() for e in g.entries]
+        for e in more.entries { if !had.contains(e.id()) { let one = e.clone(); one.seat = .Some(seat.clone()); g.entries.push(one) } }
+        for u in more.errors { g.errors.push(u.clone()) }
+        let left: Map<str, str> = Map.new()
+        for (k, c) in g.nextCursors.entries() { if !k.starts_with("$host ") { left.insert(k.clone(), c.clone()) } }
+        for (k, c) in more.nextCursors.entries() { left.insert(k.clone(), c.clone()) }
+        g.nextCursors = left
+        part.page = .Some(g)
+    }
+    s.pages.work.tickets.asked[i].join()
+}

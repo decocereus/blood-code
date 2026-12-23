@@ -1,0 +1,128 @@
+/// Tests of pull requests and issues of several machines: who is asked for what, and how the answers become one list.
+namespace hemo
+
+priv fn far_place(id: str) -> str { "{\"id\":\"$id\",\"title\":\"$id\",\"workspaceRoot\":\"/w/$id\"}" }
+
+/// The machine in use is `m2`; `m1` is read before it and `m3` after it.
+priv fn at_far() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.event("machines", "", "[{\"id\":\"m2\",\"label\":\"Desk\",\"about\":\"\",\"on\":true},{\"id\":\"m1\",\"label\":\"Attic\",\"about\":\"\",\"on\":false},{\"id\":\"m3\",\"label\":\"Barn\",\"about\":\"\",\"on\":false}]")
+    for (id, name) in [("m1", "Attic"), ("m3", "Barn")] { let l = Tether.new(id, name); l.tie = .Up; l.known = true; s.fleet.links.retain { x => x.id != id }; s.fleet.links.push(move l) }
+    s.projects = []
+    for (id, host, home) in [("own", "", "harbor"), ("quay", "", "quay"), ("attic", "m1", "harbor"), ("loft", "m1", "loft"), ("barn", "m3", "quay")] {
+        let p = read_project(std.json.Cursor.new(std.bytes.of_str(far_place(id))))?
+        p.host = host.clone()
+        s.projects.push(p)
+        s.pages.work.homes.insert(id.clone(), "https://git.example.com/northwind/$home")
+    }
+    s
+}
+
+priv fn far_blank(n: i64) -> Pull {
+    Pull { provider: "github", host: "git.example.com", projectId: "p", projectTitle: "harbor", repository: "northwind/harbor", number: n, title: "Row $n", url: "https://git.example.com/northwind/harbor/pull/$n", author: .None, headBranch: "b$n", baseBranch: "main", state: "open", isDraft: false, mergeability: "unknown", additions: 1, deletions: 2, createdAt: "", updatedAt: "", viewerReviewRequested: false, labels: [], reviewDecision: .None, checksState: .None, visibility: .None, stack: .None, seat: .None }
+}
+
+priv fn far_row(n: i64, at: str) -> Pull { let p = far_blank(n); p.url = "https://git.example.com/northwind/harbor/pull/$n"; p.updatedAt = at.clone(); p }
+
+priv fn far_asks(s: App, host: str, kind: str) -> Vec<str> { let out: Vec<str> = []; for l in s.fleet.links { if l.id == host { for (_, w) in l.asks.entries() { if w.starts_with(kind) { out.push(w.clone()) } } } }; out }
+
+test "far: the first machine that has a repository reads it" {
+    let s = at_far()?
+    assert aims_say(s.pull_aims()) == "m1#*|#quay|"
+    // A project or a server narrows it to one machine.
+    s.pages.work.pulls.prefs.projectId = .Some("barn")
+    assert aims_say(s.pull_aims()) == "m3#*|"
+    s.pages.work.pulls.prefs.projectId = .None
+    s.pages.work.pulls.prefs.environmentId = .Some("m2")
+    assert aims_say(s.pull_aims()) == "#*|"
+    s.pages.work.pulls.prefs.environmentId = .None
+    // A machine that cannot read the host leaves its repositories to the others.
+    s.pages.work.dark.push(("m1", "git.example.com"))
+    assert aims_say(s.pull_aims()) == "m1#loft|#*|"
+}
+
+test "far: one machine is asked as ever" {
+    let s = at_far()?
+    s.fleet.links = []
+    assert aims_say(s.pull_aims()) == "#*|"
+    assert !s.work_many() && s.w_seat(.Some(""), "x").is_empty()
+    assert s.ask_seat("work:one:x", "pullRequests.detail", "{\"projectId\":\"barn\"}").is_empty()
+}
+
+test "far: a question goes to the machine of its project" {
+    let s = at_far()?
+    assert s.ask_seat("work:one:x", "pullRequests.detail", "{\"projectId\":\"attic\",\"number\":3}") == "m1"
+    assert s.ask_seat("work:one:x", "pullRequests.detail", "{\"projectId\":\"own\",\"number\":3}").is_empty()
+    s.pages.work.case.project = "barn"
+    assert s.ask_seat("work:case:linked:x", "issues.linkedThreads", "{\"tracker\":\"github\"}") == "m3"
+    let _ = s.ask("work:one:x", "pullRequests.detail", "{\"projectId\":\"attic\",\"number\":3}")
+    assert far_asks(s, "m1", "work:one:x").len() == 1 && far_asks(s, "m3", "work:one:x").is_empty()
+}
+
+test "far: the answers become one list, newest first, each pull request once" {
+    let s = at_far()?
+    let what = s.pages.work.pulls.request("open", "all", true)
+    s.pulls_ask(what)
+    assert far_asks(s, "m1", "work:pulls:list:@m1").len() == 1 && far_asks(s, "m3", "work:pulls:").is_empty()
+    let i = s.pages.work.pulls.at(what)
+    let page = PullPage.new()
+    page.entries = [far_row(1, "2026-12-01T10:00:00.000Z")]
+    page.truncated = true
+    s.pulls_part(seat_kind("", "m1", what), .Some(page.clone()), "{\"a\":1}", "")
+    assert s.pages.work.pulls.asked[i].waiting && s.pages.work.pulls.asked[i].page.entries.len() == 1
+    page.entries = [far_row(2, "2026-12-02T10:00:00.000Z"), far_row(1, "2026-12-01T10:00:00.000Z")]
+    page.truncated = false
+    s.pulls_part(what, .Some(page.clone()), "", "")
+    let a = s.pages.work.pulls.asked[i].clone()
+    assert !a.waiting && a.page.entries.len() == 2 && a.page.entries[0].number == 2
+    assert (a.page.entries[1].seat ?? "") == "m1" && a.page.truncated
+    // Only the machine that has more goes on, and it keeps its place when that fails.
+    assert a.cursors.len() == 1 && (a.cursors.get("m1") ?? "") == "{\"a\":1}"
+    s.pulls_onward()
+    assert s.pages.work.pulls.loading && s.pages.work.pulls.more_from.len() == 1
+    page.entries = [far_row(3, "2026-11-01T10:00:00.000Z")]
+    s.pulls_more_came("@m1\n", page, "")
+    assert !s.pages.work.pulls.loading && s.pages.work.pulls.more_from.len() == 0 && s.pages.work.pulls.more.len() == 1
+}
+
+test "far: a machine that fails is named and the others stay" {
+    let s = at_far()?
+    let what = s.pages.work.pulls.request("open", "all", true)
+    s.pulls_ask(what)
+    let page = PullPage.new()
+    page.entries = [far_row(1, "2026-12-01T10:00:00.000Z")]
+    s.pulls_part(what, .Some(page.clone()), "", "")
+    // The connection goes away before the answer.
+    for l in mut s.fleet.links { if l.id == "m1" { l.tie = .Off } }
+    s.far_keep()
+    let a = s.pages.work.pulls.asked[s.pages.work.pulls.at(what)].clone()
+    assert !a.waiting && a.page.entries.len() == 1 && a.bad_at == "m1"
+    assert a.error.contains("does not answer") && far_asks(s, "m1", "work:").is_empty()
+}
+
+test "far: issues leave out what is hidden on each machine and go on by machine" {
+    let s = at_far()?
+    s.pages.work.tickets.prefs.hideProjects = .Some([["m1", "attic"], ["m3", "barn"]])
+    assert aims_say(s.ticket_aims()) == "m1#attic|#*|"
+    let what = s.pages.work.tickets.request()
+    s.tickets_ask(what, false)
+    let page = TicketPage { trackers: [], entries: [], errors: [], scopes: .None, nextCursors: Map.new() }
+    page.nextCursors.insert("git.example.com northwind/loft", "c1")
+    s.tickets_part(seat_kind("", "m1", what), .Some(page), "")
+    s.tickets_part(what, .Some(TicketPage { trackers: [], entries: [], errors: [], scopes: .None, nextCursors: Map.new() }), "")
+    let i = s.pages.work.tickets.at(what)
+    let .Some(all) = s.pages.work.tickets.asked[i].page.clone() else { assert false; return }
+    assert all.nextCursors.contains("@m1 git.example.com northwind/loft") && !s.pages.work.tickets.asked[i].waiting
+    s.tickets_onward("@m1 git.example.com")
+    assert far_asks(s, "m1", "work:tickets:more:").len() == 1 && s.pages.work.tickets.asked[i].loading == "@m1 git.example.com"
+    s.tickets_more_came(seat_kind("", "m1", what), TicketPage { trackers: [], entries: [], errors: [], scopes: .None, nextCursors: Map.new() })
+    let .Some(then) = s.pages.work.tickets.asked[i].page.clone() else { assert false; return }
+    assert then.nextCursors.len() == 0 && s.pages.work.tickets.asked[i].loading.is_empty()
+}
+
+test "far: rows are asked about on their own machine" {
+    let s = at_far()?
+    s.ask_rows("work:pulls:stats", "pullRequests.stats", [("own", "{\"projectId\":\"own\"}"), ("attic", "{\"projectId\":\"attic\"}")])
+    assert far_asks(s, "m1", "work:pulls:stats").len() == 1 && far_asks(s, "m3", "work:").is_empty()
+}
