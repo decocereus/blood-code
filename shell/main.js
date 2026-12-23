@@ -18,6 +18,7 @@ export const extra = {
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
   repick: () => at ? pick() : connect(), hereNow: () => at?.id,
   unpair: id => { unpair(id); if (at?.id === id) location.reload(); else pick().catch(() => { }) },
+  repick: () => pick().catch(() => { }),
   // When the next attempt is due, in milliseconds. src/connect.blood decides it.
   redial: ms => { clearTimeout(timer); timer = setTimeout(connect, +ms) },
   machineOff: id => switchTo(id, false), machineOn: id => switchTo(id, true),
@@ -86,7 +87,7 @@ async function connect() {
   clearTimeout(timer); let mine
   try {
     await pick(); if (!at) return; mine = at; app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
-    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.thread) { app.event('open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
+    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event('open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
   } catch (e) { if (at !== mine) return; on.E(String(e)); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
 // Takes a socket as the one in use.
@@ -106,5 +107,6 @@ if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown'
 fetch('./marks.svg').then(r => r.ok ? r.text() : '').then(t => document.body.insertAdjacentHTML('beforeend', t)).catch(() => {})
 import('./update.js')
 import('./home.js'); import('./places.js')
+import('./linked.js')
 // The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.
 Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) location.reload() }; l.listen(again); a.start(again) })

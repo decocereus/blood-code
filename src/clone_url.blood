@@ -1,0 +1,156 @@
+/// The address of a repository: as git reads it, over the other protocol, without a login, and the folder a clone of it gets. After T3 Code (MIT, T3 Tools Inc.).
+namespace hemo
+
+pub struct CloneUrl { ssh: bool, host: str, path: str, port: bool, scp: bool }
+
+/// `name@host:22` cut into the host and whether a port was given. Nothing when there is no host.
+priv fn clone_host(front: str) -> (str, bool) {
+    let from = (front.rfind("@") ?? std.u64.MAX).wrapping_add(1)
+    let host = front[from..front.len()].clone()
+    let end = if host.starts_with("[") { host.find("]") ?? return ("", false) } else { 0u64 }
+    let colon = host.find_from(":", end) ?? return (host, false)
+    if all_digits(host[colon + 1..host.len()].clone()) { (host[0..colon].clone(), true) } else { ("", false) }
+}
+
+/// Reads ssh://, https:// and `name@host:path`. A folder is none of them.
+pub fn read_clone_url(url: str) -> Option<CloneUrl> {
+    let t: str = url.trim()
+    if t.len() > 2 && t.byte(1) == ':' && (t.byte(2) == '/' || t.byte(2) == '\\') { return .None }
+    for scheme in ["ssh://", "https://", "http://"] {
+        if !t.starts_with(scheme) { continue }
+        let rest = t[scheme.len()..t.len()].clone()
+        let cut = rest.find("/") ?? return .None
+        let (host, port) = clone_host(rest[0..cut].clone())
+        let path = rest[cut + 1..rest.len()].clone()
+        if host.is_empty() || host.contains(" ") || path.is_empty() { return .None }
+        return .Some(CloneUrl { ssh: scheme == "ssh://", host, path, port, scp: false })
+    }
+    let from = if t.contains("[") { t.find("]") ?? 0 } else { 0u64 }
+    let colon = t.find_from(":", from) ?? return .None
+    let front = t[0..colon].clone()
+    let path = t[colon + 1..t.len()].clone()
+    let at = (front.find("@") ?? std.u64.MAX).wrapping_add(1)
+    let host = front[at..front.len()].clone()
+    if host.is_empty() || front.contains("/") || front.contains(" ") || host.contains("@") || path.is_empty() || path.starts_with("//") { return .None }
+    .Some(CloneUrl { ssh: true, host, path, port: false, scp: true })
+}
+
+priv fn url_parts(path: str) -> Vec<str> { let t = path.clone(); while t.ends_with("/") { t = t[0..t.len() - 1].clone() }; [p.clone() for p in t.split("/")] }
+
+priv fn plain_parts(parts: Vec<str>) -> bool { for p in parts { if p.is_empty() || p.contains("?") || p.contains("#") { return false } }; true }
+
+/// Git sends an ssh:// path's space, `#`, `?` and lone `%` as typed; an https address needs them written out.
+priv fn url_written(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 8)
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let hex = i + 2 < path.len() && url_hex(path.byte(i + 1)) && url_hex(path.byte(i + 2))
+        if c == '%' && !hex { out.push_str("%25") } else if c == '#' { out.push_str("%23") } else if c == '?' { out.push_str("%3F") } else if c == ' ' { out.push_str("%20") } else { out.push_byte(c) }
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn url_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// The same repository over ssh or https, because another machine may only have a key, or only a login. Empty when it cannot be rewritten safely.
+pub fn url_over(url: str, ssh: bool) -> str {
+    let .Some(u) = read_clone_url(url) else { return "" }
+    if u.ssh == ssh { return url.trim() }
+    if u.port || (u.scp && u.path.starts_with("/")) { return "" }
+    if !u.ssh && (url.contains("?") || url.contains("#")) { return "" }
+    let host = lower(u.host)
+    let parts = url_parts(u.path)
+    // Azure has another host for each and puts the repository somewhere else.
+    if u.ssh && (host == "ssh.dev.azure.com" || host == "vs-ssh.visualstudio.com") {
+        if parts.len() != 4 || parts[0] != "v3" || !plain_parts(parts) { return "" }
+        return if host == "ssh.dev.azure.com" { "https://dev.azure.com/${parts[1]}/${parts[2]}/_git/${parts[3]}" } else { "https://${parts[1]}.visualstudio.com/${parts[2]}/_git/${parts[3]}" }
+    }
+    if !u.ssh && (host == "dev.azure.com" || host.ends_with(".visualstudio.com")) {
+        let list = parts.clone()
+        let org = if host == "dev.azure.com" { if list.is_empty() { return "" }; list.remove(0) ?? "" } else { u.host[0..u.host.len() - 17].clone() }
+        if host != "dev.azure.com" && !list.is_empty() && lower(list[0]) == "defaultcollection" { let _ = list.remove(0) ?? "" }
+        let group = if list.len() == 3 && list[1] == "_git" { list[0].clone() } else if list.len() == 2 && list[0] == "_git" { list[1].clone() } else { return "" }
+        let repo = list[list.len() - 1].clone()
+        if org.is_empty() || org.contains(".") && host != "dev.azure.com" || !plain_parts(list) { return "" }
+        return if host == "dev.azure.com" { "git@ssh.dev.azure.com:v3/$org/$group/$repo" } else { "$org@vs-ssh.visualstudio.com:v3/$org/$group/$repo" }
+    }
+    // Bitbucket answers ssh and https at different names.
+    let to = if one_of("bitbucket.org ssh.bitbucket.org altssh.bitbucket.org", host) { if ssh { "ssh.bitbucket.org" } else { "bitbucket.org" } } else { u.host.clone() }
+    if ssh { return "git@$to:${percent_read(u.path)}" }
+    "https://$to/${if u.scp { joined([percent(p) for p in u.path.split("/")], "/") } else { url_written(u.path) }}"
+}
+
+/// The address without a login someone wrote into it. Over ssh the name stays, since git sends it.
+pub fn url_bare(url: str) -> str {
+    let t: str = url.trim()
+    let at = t.find("://") ?? return t
+    let scheme = t[0..at + 3].clone()
+    let rest = t[at + 3..t.len()].clone()
+    let cut = rest.find("/") ?? rest.len()
+    let front = rest[0..cut].clone()
+    let end = (front.rfind("@") ?? std.u64.MAX).wrapping_add(1)
+    let login = if end == 0 { "" } else { front[0..end - 1].clone() }
+    let place = front[end..front.len()].clone()
+    let path = rest[cut..rest.len()].clone()
+    if one_of("ssh:// git+ssh:// ssh+git://", scheme) { let name = login[0..login.find(":") ?? login.len()].clone(); return "$scheme${if name.is_empty() { "" } else { "$name@" }}$place$path" }
+    let q = path.find("?") ?? return "$scheme$place$path"
+    let hash = path.find_from("#", q) ?? path.len()
+    "$scheme$place${path[0..q]}${path[hash..path.len()]}"
+}
+
+priv fn no_git(t: str) -> str { if t.ends_with(".git") { t[0..t.len() - 4].clone() } else { t.clone() } }
+
+/// A folder name that could leave its place, or that some system refuses.
+priv fn odd_folder(t: str) -> bool {
+    if t.is_empty() || t == "." || t == ".." || t.ends_with(" ") || t.ends_with(".") { return true }
+    for i in 0..t.len() { let c = t.byte(i); if c < 32u8 || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return true } }
+    let name = lower(t[0..t.find(".") ?? t.len()].trim())
+    one_of("con prn aux nul", name) || (name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3) >= '0' && name.byte(3) <= '9')
+}
+
+/// The folder a clone gets under its base: `repo`, or `host/owner/repo` for those who keep them that way.
+pub fn clone_folder(url: str, deep: bool) -> str {
+    let t: str = url.trim()
+    if deep { if read_clone_url(t) is .Some(u) {
+        let path = u.path[0..u.path.find("?") ?? u.path.len()].clone()
+        if !u.scp { path = percent_read(path) }
+        let parts: Vec<str> = [u.host.clone()]
+        for p in path.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+        let last = parts.len() - 1
+        parts[last] = no_git(parts[last])
+        let odd = parts.len() < 2
+        for p in parts { if odd_folder(p) { odd = true } }
+        if !odd { return joined(parts, "/") }
+    } }
+    let bare = if t.contains("://") || t.contains("@") { t[0..t.find("?") ?? t.len()].clone() } else { t }
+    let from = if bare.contains("://") { (bare.find("://") ?? 0) + 3 } else { 0u64 }
+    let parts: Vec<str> = []
+    for p in bare[from..bare.len()].clone().replace("\\", "/").replace(":", "/").split("/") { if !p.trim().is_empty() { parts.push(p.trim()) } }
+    let host = from > 0 || bare.contains("@")
+    if parts.is_empty() || (host && parts.len() < 2) { return "" }
+    let last = parts[parts.len() - 1].clone()
+    if host && parts.len() == 2 && all_digits(last) { return "" }
+    let name = no_git(last)
+    if name == "." || name == ".." { "" } else { name }
+}
+
+/// Where clones go when nothing else is said: the folder chosen in settings, or home.
+pub fn clone_base(dir: str) -> str {
+    let t: str = dir.trim()
+    if t.is_empty() { return "~/" }
+    let firm = t == "~" || t.starts_with("/") || t.starts_with("~/") || t.starts_with("./") || t.starts_with("../") || t == "." || t == ".." || t.starts_with("\\\\") || (t.len() > 2 && t.byte(1) == ':')
+    let out = if firm { t } else { "~/$t" }
+    if out.ends_with("/") || out.ends_with("\\") { out } else if out.contains("\\") && !out.contains("/") { "$out\\" } else { "$out/" }
+}
+
+pub fn clone_place(dir: str, folder: str) -> str { let base = clone_base(dir); "$base${if base.ends_with("\\") { folder.replace("/", "\\") } else { folder }}" }
+
+/// The folder of a project under the top of its repository, which is what a clone lands on.
+pub fn under_top(top: str, root: str) -> str {
+    if top.is_empty() { return "" }
+    let t = top.clone()
+    while t.ends_with("/") || t.ends_with("\\") { t = t[0..t.len() - 1].clone() }
+    if !root.starts_with(t) || root.len() <= t.len() + 1 { return "" }
+    let c = root.byte(t.len())
+    if c == '/' || c == '\\' { root[t.len() + 1..root.len()].clone().replace("\\", "/") } else { "" }
+}

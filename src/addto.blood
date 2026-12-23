@@ -1,0 +1,488 @@
+/// Adding a project to another connected machine: its repository is cloned there, and files git does not track are carried over through this client.
+/// The copies outlive the dialog. After T3 Code (MIT, T3 Tools Inc.).
+namespace hemo
+
+pub struct AddFile { path: str, size: i64 }
+
+/// A file read here before the clone began, or why it could not be.
+pub struct AddRead { path: str, text: str, why: str, got: bool }
+
+pub struct AddJob {
+    /// The project over there, the machine, its folder there, and the folder the project has below the top of its repository.
+    key: str, host: str, label: str, title: str, remote: str, place: str, cwd: str, sub: str
+    reads: Vec<AddRead>
+    /// read, start, clone, write or failed. `at` is when the last request went out.
+    step: str, at: i64
+    /// The machine's list of clones, once it came, and when an earlier clone of the same project began.
+    clones: str, known: bool, before: str, old: str, seen: bool
+    next: u64, wrong: Vec<str>
+    /// Whether the last file went to the machine in use: moving there loses the answer, so it goes again.
+    near: bool
+    /// The dialog waits for this one, because a thread moves there next.
+    wait: bool
+}
+
+pub struct Adder {
+    /// The project, the machine chosen, and the thread that moves once the project is there.
+    project: str, host: str, thread: str
+    over: str, place: str, own: bool
+    /// The files git ignores: all, those that match what is searched, and why they could not be listed.
+    list: str, wrong_list: str, find: str, asked: str, find_at: i64, hits: str, wrong_hits: str
+    chosen: Vec<AddFile>, touched: bool
+    busy: bool, wrong: str
+    /// Settings of each machine that say where clones go.
+    ways: Map<str, str>
+    jobs: Vec<AddJob>
+    /// The project to open as soon as it is in the list, and since when it is awaited.
+    go: str, go_host: str, go_at: i64
+}
+
+pub fn Adder.new() -> Adder { Adder { project: "", host: "", thread: "", over: "", place: "", own: false, list: "", wrong_list: "", find: "", asked: "", find_at: 0, hits: "", wrong_hits: "", chosen: [], touched: false, busy: false, wrong: "", ways: Map.new(), jobs: [], go: "", go_host: "", go_at: 0 } }
+
+pub const ADD_FILE_MOST: i64 = 1048576
+const ADD_COUNT_MOST: u64 = 200
+
+/// Env files are what people almost always want on a new machine.
+pub fn env_file(path: str) -> bool { let name = path[(path.rfind("/") ?? std.u64.MAX).wrapping_add(1)..path.len()].clone(); one_of(".env .envrc .dev.vars", name) || (name.starts_with(".env.") && name.len() > 5) }
+
+pub fn add_files(raw: str) -> Vec<AddFile> { [AddFile { path: field(f, "path"), size: number(f, "byteLength") } for f in members(inner(raw, "files"))] }
+
+/// The text of a file as it is on disk: reading takes a mark of three bytes off its front.
+pub fn with_mark(text: str, bytes: i64) -> str { if bytes - text.len().to_i64() == 3 { "\u{FEFF}$text" } else { text.clone() } }
+
+pub fn Adder.drop(mut a: Adder, i: u64) { let _ = a.jobs.remove(i) ?? return }
+
+// Who may get it
+
+priv fn App.add_remote(s: App) -> str { let i = s.project(s.connect.adder.project); if i == std.u64.MAX { "" } else { remote_of(s.projects[i].raw) } }
+
+pub fn remote_of(raw: str) -> str { let own = json_text(raw, "repositoryIdentity.origin.remoteUrl"); url_bare(if own.is_empty() { json_text(raw, "repositoryIdentity.locator.remoteUrl") } else { own }) }
+
+/// Connected machines that do not have this project yet, by name. None when it has no address to clone from.
+pub fn App.add_targets(s: App, project: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = s.project(project)
+    if i == std.u64.MAX || remote_of(s.projects[i].raw).is_empty() { return out }
+    let key = s.project_key(project)
+    for m in s.machines.list {
+        if m.off || m.on || !s.reached(m.id) { continue }
+        let had = false
+        for p in s.projects { if p.host == m.id && s.project_key(p.id) == key { had = true } }
+        if !had { out.push((m.id.clone(), m.label.clone())) }
+    }
+    out.sort_by { a, b => lower(a.1).cmp(lower(b.1)) }
+    out
+}
+
+/// Asks the machine in use or another one. False when that one is not connected.
+priv fn App.add_ask(mut s: App, host: str, what: str, tag: str, payload: str) -> bool {
+    let k = s.link_of(host)
+    if k == std.u64.MAX { if !host.is_empty() && host != s.machine_id() || s.lost { return false }; let _ = s.ask("conn:add:$what", tag, payload); return true }
+    if s.fleet.links[k].tie != .Up { return false }
+    s.fleet_ask(k, "add:$what", tag, payload)
+    true
+}
+
+// The dialog
+
+/// `thread` is the one that moves there afterwards, empty when only the project is wanted.
+pub fn App.add_open(mut s: App, project: str, host: str, thread: str) {
+    let list = s.add_targets(project)
+    if list.is_empty() { return }
+    let to = list[0].0.clone()
+    for (id, _) in list { if id == host { to = id.clone() } }
+    let jobs = std.mem.replace(mut s.connect.adder.jobs, [])
+    let ways = std.mem.replace(mut s.connect.adder.ways, Map.new())
+    s.connect.adder = Adder { project: project.clone(), host: to.clone(), thread: thread.clone(), jobs, ways, ..Adder.new() }
+    let remote = s.add_remote()
+    s.connect.adder.over = match read_clone_url(remote) { .Some(u) => if u.ssh { "ssh" } else { "https" }, .None => "" }
+    s.show_layer("conn:add", project)
+    s.add_way(to)
+    if s.add_lists() { let _ = s.add_ask("", "list", "projects.listIgnoredFiles", "{\"cwd\":${quote(s.add_root())}}") }
+}
+
+priv fn App.add_way(mut s: App, host: str) { if s.connect.adder.ways.get_view(host) is .None { let _ = s.add_ask(host, "way:$host", "server.getSettings", "{}") } }
+
+priv fn App.add_root(s: App) -> str { let i = s.project(s.connect.adder.project); if i == std.u64.MAX { "" } else { s.projects[i].root.clone() } }
+
+priv fn App.add_lists(s: App) -> bool { json_at(s.set_data("config.environment"), "capabilities.ignoredFileListing") == "true" }
+
+priv fn App.add_seeks(s: App) -> bool { s.add_lists() && json_at(s.set_data("config.environment"), "capabilities.ignoredFileSearch") == "true" }
+
+/// The address the other machine clones from.
+priv fn App.add_url(s: App) -> str {
+    let own = s.add_remote()
+    let to = match s.connect.adder.over { "ssh" => url_over(own, true), "https" => url_over(own, false), _ => "" }
+    if to.is_empty() { own } else { to }
+}
+
+priv fn App.add_place(s: App) -> str {
+    let a: view Adder = s.connect.adder
+    if a.own { return a.place.clone() }
+    let way: str = a.ways.get(a.host) ?? ""
+    clone_place(json_text(way, "addProjectBaseDirectory"), clone_folder(s.add_remote(), json_at(way, "ghqCloneLayout") == "true"))
+}
+
+/// What goes along: what was ticked, or the env files until something is.
+pub fn Adder.picked(a: Adder) -> Vec<AddFile> { if a.touched { a.chosen.clone() } else { [f.clone() for f in add_files(a.list) if f.size <= ADD_FILE_MOST && env_file(f.path)] } }
+
+priv fn Adder.shown(a: Adder) -> Vec<AddFile> { add_files(if a.find.trim().is_empty() || a.asked.is_empty() { a.list } else { a.hits }) }
+
+/// Ticks or unticks one file, never more than the server would list at once.
+pub fn Adder.tick(mut a: Adder, path: str) {
+    let now = a.picked()
+    let had = now.any({ f => f.path == path })
+    a.touched = true
+    if had { now.retain { f => f.path != path } } else if now.len() < ADD_COUNT_MOST { for f in a.shown() { if f.path == path && f.size <= ADD_FILE_MOST { now.push(f.clone()) } } }
+    a.chosen = now
+}
+
+/// All of what is shown, or none of it when all of it is ticked.
+pub fn Adder.tick_all(mut a: Adder) {
+    let now = a.picked()
+    let shown = [f.clone() for f in a.shown() if f.size <= ADD_FILE_MOST]
+    let full = shown.all({ f => now.any({ n => n.path == f.path }) })
+    a.touched = true
+    for f in shown { if full { now.retain { n => n.path != f.path } } else if now.len() < ADD_COUNT_MOST && !now.any({ n => n.path == f.path }) { now.push(f.clone()) } }
+    a.chosen = now
+}
+
+/// Before the list is there, sending would leave the env files behind without a word.
+priv fn App.add_ready(s: App) -> bool { let a: view Adder = s.connect.adder; s.project(a.project) != std.u64.MAX && s.add_targets(a.project).any({ t => t.0 == a.host }) && (!s.add_lists() || !a.list.is_empty() || !a.wrong_list.is_empty()) && !s.lost }
+
+priv fn App.add_label(s: App) -> str { s.machine_name(s.connect.adder.host) }
+
+pub fn App.add_send(mut s: App) {
+    if s.connect.adder.busy || !s.add_ready() { return }
+    let place: str = s.add_place().trim()
+    if place.is_empty() { s.connect.adder.wrong = "Choose a folder on the other machine."; return }
+    let i = s.project(s.connect.adder.project)
+    let host = s.connect.adder.host.clone()
+    let job = AddJob {
+        key: s.new_id("project"), host: host.clone(), label: s.add_label(), title: s.projects[i].title.clone(), remote: s.add_url(), place, cwd: ""
+        sub: under_top(json_text(s.projects[i].raw, "repositoryIdentity.rootPath"), s.projects[i].root)
+        reads: [AddRead { path: f.path.clone(), text: "", why: "", got: false } for f in s.connect.adder.picked()]
+        step: "read", at: s.now, clones: "", known: false, before: "", old: "", seen: false, next: 0, wrong: [], near: false, wait: !s.connect.adder.thread.is_empty()
+    }
+    s.connect.adder.busy = true
+    s.connect.adder.wrong = ""
+    let root = s.add_root()
+    let key = job.key.clone()
+    let paths = [r.path.clone() for r in job.reads]
+    s.connect.adder.jobs.push(move job)
+    // Read first, so the copies are the files as they were when this was asked.
+    let n: u64 = 0
+    for p in paths { let _ = s.add_ask("", "read:$key:$n", "projects.readFile", "{\"cwd\":${quote(root)},\"relativePath\":${quote(p)}}"); n += 1 }
+    let _ = s.add_ask(host, "clones:$key", "subscribeProjectClones", "{}")
+}
+
+// The steps after that
+
+priv fn App.job_at(s: App, key: str) -> u64 { for i in 0..s.connect.adder.jobs.len() { if s.connect.adder.jobs[i].key == key { return i } }; std.u64.MAX }
+
+/// Starts the clone once every file is read and it is known what else is being cloned there.
+priv fn App.add_start(mut s: App, i: u64) {
+    let j: view AddJob = s.connect.adder.jobs[i]
+    if j.step != "read" || !j.known { return }
+    for r in j.reads { if !r.got { return } }
+    let host = j.host.clone()
+    let body = "{\"projectId\":${quote(j.key)},\"title\":${quote(j.title)},\"createdAt\":${quote(iso(s.now))},\"remoteUrl\":${quote(j.remote)},\"destinationPath\":${quote(j.place)}${if j.sub.is_empty() { "" } else { ",\"subdirectory\":${quote(j.sub)}" }}}"
+    let what = "start:${j.key}"
+    if !s.add_ask(host, what, "projectClone.start", body) { s.add_broke(i, "${s.connect.adder.jobs[i].label} is not connected."); return }
+    s.connect.adder.jobs[i].step = "start"
+    s.connect.adder.jobs[i].at = s.now
+    s.connect.adder.jobs[i].before = s.connect.adder.jobs[i].clones.clone()
+}
+
+/// Ends with a word in the dialog.
+priv fn App.add_broke(mut s: App, i: u64, why: str) {
+    s.add_unwatch(i)
+    s.connect.adder.drop(i)
+    s.connect.adder.busy = false
+    if s.kit.layer == "conn:add" { s.connect.adder.wrong = why.clone() } else { s.say("Could not start the clone. $why") }
+}
+
+priv fn App.add_unwatch(mut s: App, i: u64) {
+    let host = s.connect.adder.jobs[i].host.clone()
+    let what = "add:clones:${s.connect.adder.jobs[i].key}"
+    let k = s.link_of(host)
+    if k == std.u64.MAX { return }
+    let old = ""
+    for (n, w) in s.fleet.links[k].asks.entries() { if w == what { old = n.clone() } }
+    if old.is_empty() { return }
+    let _ = s.fleet.links[k].asks.remove(old)
+    s.dom.tell('J', "fleetSend", "$host\n{\"_tag\":\"Interrupt\",\"requestId\":\"$old\",\"interruptors\":[]}")
+}
+
+priv fn clone_in(list: str, project: str) -> str { for c in members(list) { if field(c, "projectId") == project { return c.clone() } }; "" }
+
+/// The clone is on its way. The server clones for the project that already owns the folder, so its id may be another one.
+priv fn App.add_began(mut s: App, i: u64, raw: str) {
+    let id = field(raw, "projectId")
+    let host = s.connect.adder.jobs[i].host.clone()
+    s.add_unwatch(i)
+    s.connect.adder.jobs[i].old = field(clone_in(s.connect.adder.jobs[i].before, id), "startedAt")
+    s.connect.adder.jobs[i].key = id.clone()
+    s.connect.adder.jobs[i].cwd = field(raw, "cwd")
+    s.connect.adder.jobs[i].step = "clone"
+    s.connect.adder.jobs[i].at = s.now
+    let wait = s.connect.adder.jobs[i].wait
+    if s.connect.adder.jobs[i].reads.is_empty() && !wait { s.connect.adder.drop(i) } else { let _ = s.add_ask(host, "clones:$id", "subscribeProjectClones", "{}") }
+    if wait { return }
+    s.connect.adder.busy = false
+    if s.kit.layer != "conn:add" { return }
+    s.close_layer()
+    s.connect.adder.go = id
+    s.connect.adder.go_host = host
+    s.connect.adder.go_at = s.now
+    s.add_go()
+}
+
+/// Goes on writing on the other machine, once its list has the project. What was typed comes along.
+priv fn App.add_go(mut s: App) {
+    let id = s.connect.adder.go.clone()
+    if id.is_empty() { return }
+    if s.now - s.connect.adder.go_at > 30000 { s.connect.adder.go = ""; return }
+    if s.project(id) == std.u64.MAX { return }
+    let host = s.connect.adder.go_host.clone()
+    s.connect.adder.go = ""
+    if !s.open.is_empty() { s.event("new", "", "") }
+    if s.link_of(host) != std.u64.MAX { s.sit(host) }
+    s.home = id
+    s.place_reset()
+    s.list_old = true
+    s.watch_branch()
+}
+
+/// What the machine says of this clone, whichever connection it came over.
+priv fn App.job_clone(s: App, i: u64) -> str {
+    let j: view AddJob = s.connect.adder.jobs[i]
+    if s.link_of(j.host) == std.u64.MAX { return s.talk.news.clones.get(j.key) ?? "" }
+    clone_in(j.clones, j.key)
+}
+
+/// One that failed or was cancelled is waited for, since it can be tried again; a thread that wants to move does not wait for that.
+priv fn App.add_look(mut s: App, i: u64) {
+    if s.connect.adder.jobs[i].step != "clone" { return }
+    // Another connection has its own list, which has yet to come: an empty one does not mean the clone is gone.
+    let here = s.link_of(s.connect.adder.jobs[i].host) == std.u64.MAX
+    if s.connect.adder.jobs[i].near != here { s.connect.adder.jobs[i].near = here; s.connect.adder.jobs[i].seen = false; s.connect.adder.jobs[i].at = s.now }
+    let c = s.job_clone(i)
+    if !c.is_empty() && field(c, "startedAt") == s.connect.adder.jobs[i].old { c = "" }
+    let phase = field(c, "phase")
+    if !c.is_empty() { s.connect.adder.jobs[i].seen = true }
+    if phase == "done" { s.connect.adder.jobs[i].step = "write"; s.add_unwatch(i); s.add_write(i); return }
+    let wait = s.connect.adder.jobs[i].wait
+    if wait && !c.is_empty() && phase != "running" { let why = field(c, "error"); s.add_broke(i, if why.is_empty() { "Could not start the clone." } else { why }); return }
+    if c.is_empty() && s.connect.adder.jobs[i].seen { if wait { s.add_broke(i, "Could not start the clone.") } else { s.add_unwatch(i); s.connect.adder.drop(i) } }
+}
+
+/// The next file, or the end.
+priv fn App.add_write(mut s: App, i: u64) {
+    while s.connect.adder.jobs[i].next < s.connect.adder.jobs[i].reads.len() {
+        let r = s.connect.adder.jobs[i].reads[s.connect.adder.jobs[i].next].clone()
+        if !r.why.is_empty() { s.connect.adder.jobs[i].wrong.push("${r.path}: ${r.why}"); s.connect.adder.jobs[i].next += 1; continue }
+        let j: view AddJob = s.connect.adder.jobs[i]
+        let body = "{\"cwd\":${quote(j.cwd)},\"relativePath\":${quote(if j.sub.is_empty() { r.path.clone() } else { "${j.sub}/${r.path}" })},\"contents\":${quote(r.text)}}"
+        let host = j.host.clone()
+        let what = "write:${j.next}:${j.key}"
+        s.connect.adder.jobs[i].at = s.now
+        s.connect.adder.jobs[i].near = s.link_of(host) == std.u64.MAX
+        // Without a connection it is tried again later.
+        let _ = s.add_ask(host, what, "projects.writeFile", body)
+        return
+    }
+    let wrong = s.connect.adder.jobs[i].wrong.clone()
+    if s.connect.adder.jobs[i].wait { s.add_done(i, wrong) }
+    else if wrong.is_empty() { s.connect.adder.drop(i) }
+    else { s.connect.adder.jobs[i].step = "failed"; s.connect.adder.jobs[i].reads = [] }
+}
+
+/// The project is ready for the thread that waited.
+priv fn App.add_done(mut s: App, i: u64, wrong: Vec<str>) {
+    let id = s.connect.adder.jobs[i].key.clone()
+    let host = s.connect.adder.jobs[i].host.clone()
+    s.connect.adder.drop(i)
+    s.connect.adder.busy = false
+    if s.kit.layer != "conn:add" { return }
+    if !wrong.is_empty() { s.connect.adder.wrong = joined(wrong, "\n"); return }
+    let thread = s.connect.adder.thread.clone()
+    s.close_layer()
+    let _ = s.ask("menus:mv-away", "threadHandoff.start", "{\"threadId\":${quote(thread)},\"environmentId\":${quote(host)},\"projectId\":${quote(id)}}")
+}
+
+/// An answer, or with `why` a refusal, to what was asked with `add_ask`.
+pub fn App.add_told(mut s: App, what: str, raw: str, why: str) {
+    let cut = what.find(":") ?? what.len()
+    let rest: str = if cut < what.len() { what[cut + 1..what.len()].clone() } else { "" }
+    match what[0..cut] {
+        "list" => { s.connect.adder.list = raw.clone(); s.connect.adder.wrong_list = why.clone(); return },
+        "find" => { if rest == s.connect.adder.find.trim() { s.connect.adder.asked = rest; s.connect.adder.hits = raw.clone(); s.connect.adder.wrong_hits = why.clone() }; return },
+        "way" => { if why.is_empty() { s.connect.adder.ways.insert(rest, raw.clone()) }; return },
+        _ => {},
+    }
+    // Only what a step waits for has a number in front.
+    let mid = rest.find(":") ?? 0
+    let key: str = match what[0..cut] { "read" => rest[0..rest.rfind(":") ?? rest.len()].clone(), "write" => rest[mid + 1..rest.len()].clone(), _ => rest.clone() }
+    let i = s.job_at(key)
+    if i == std.u64.MAX { return }
+    match what[0..cut] {
+        "read" => {
+            let n = (std.num.parse_i64(rest[key.len() + 1..rest.len()]) ?? 0).to_u64()
+            if n >= s.connect.adder.jobs[i].reads.len() { return }
+            s.connect.adder.jobs[i].reads[n].got = true
+            if !why.is_empty() { s.connect.adder.jobs[i].reads[n].why = why.clone() }
+            else if inner(raw, "truncated") == "true" { s.connect.adder.jobs[i].reads[n].why = "Too large to copy." }
+            else { s.connect.adder.jobs[i].reads[n].text = with_mark(field(raw, "contents"), number(raw, "byteLength")) }
+            s.add_start(i)
+        },
+        "clones" => {
+            if !why.is_empty() { if s.connect.adder.jobs[i].step == "read" { s.add_broke(i, why) }; return }
+            s.connect.adder.jobs[i].clones = raw.clone()
+            s.connect.adder.jobs[i].known = true
+            s.add_start(i)
+            s.add_look(i)
+        },
+        "start" => if why.is_empty() { s.add_began(i, raw) } else { s.add_broke(i, why) },
+        "write" => {
+            let n = (std.num.parse_i64(rest[0..mid]) ?? 0).to_u64()
+            if s.connect.adder.jobs[i].step != "write" || n != s.connect.adder.jobs[i].next { return }
+            if !why.is_empty() { let p = s.connect.adder.jobs[i].reads[n].path.clone(); s.connect.adder.jobs[i].wrong.push("$p: $why") }
+            s.connect.adder.jobs[i].next += 1
+            s.add_write(i)
+        },
+        _ => {},
+    }
+}
+
+/// Once a second: what waits for a list, a connection or an answer that got lost.
+pub fn App.add_tick(mut s: App) {
+    s.add_go()
+    let find: str = s.connect.adder.find.trim()
+    if s.kit.layer == "conn:add" && !find.is_empty() && find != s.connect.adder.asked && s.now - s.connect.adder.find_at > 15000 { s.add_seek() }
+    let i = s.connect.adder.jobs.len()
+    while i > 0 {
+        i -= 1
+        let step = s.connect.adder.jobs[i].step.clone()
+        let late = s.now - s.connect.adder.jobs[i].at
+        let host = s.connect.adder.jobs[i].host.clone()
+        let label = s.connect.adder.jobs[i].label.clone()
+        if (step == "read" || step == "start") && late > 60000 { s.add_broke(i, "$label did not answer."); continue }
+        if step == "write" && (late > 20000 || s.connect.adder.jobs[i].near != (s.link_of(host) == std.u64.MAX)) { s.add_write(i); continue }
+        if step != "clone" { continue }
+        // The connection was new since, so the list is asked for again.
+        let k = s.link_of(host)
+        if k != std.u64.MAX && s.fleet.links[k].tie == .Up {
+            let what = "add:clones:${s.connect.adder.jobs[i].key}"
+            let on = false
+            for (_, w) in s.fleet.links[k].asks.entries() { if w == what { on = true } }
+            if !on { let _ = s.add_ask(host, what[4..what.len()].clone(), "subscribeProjectClones", "{}") }
+        }
+        s.add_look(i)
+    }
+}
+
+priv fn App.add_seek(mut s: App) {
+    let find: str = s.connect.adder.find.trim()
+    s.connect.adder.find_at = s.now
+    if find.is_empty() { s.connect.adder.asked = ""; return }
+    let root = s.add_root()
+    let _ = s.add_ask("", "find:$find", "projects.listIgnoredFiles", "{\"cwd\":${quote(root)},\"query\":${quote(find)}}")
+}
+
+pub fn App.add_chosen(mut s: App, key: str, value: str) { if key == "addto:host" && s.connect.adder.host != value { s.connect.adder.host = value.clone(); s.connect.adder.wrong = ""; s.add_way(value) } }
+
+pub fn App.add_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("addto-") { return false }
+    if name == "addto-gone" { let i = s.job_at(id); if i != std.u64.MAX { s.connect.adder.drop(i) }; return true }
+    if name == "addto-open" { let home = s.project_open(); s.menus_close(); s.add_open(home, id, ""); return true }
+    if s.connect.adder.busy { return true }
+    match name {
+        "addto-over" => { s.connect.adder.over = id.clone(); s.connect.adder.wrong = "" },
+        "addto-place" => { s.connect.adder.place = value.clone(); s.connect.adder.own = true; s.connect.adder.wrong = "" },
+        "addto-find" => { s.connect.adder.find = value.clone(); s.add_seek() },
+        "addto-file" => s.connect.adder.tick(id),
+        "addto-all" => s.connect.adder.tick_all(),
+        "addto-send" => s.add_send(),
+        _ => {},
+    }
+    true
+}
+
+// On the page
+
+priv fn add_side(mark: str, name: str, path: str) -> str { "<div class=\"flex min-w-0 flex-col gap-1\">${if mark.is_empty() { name } else { "<span class=\"flex min-w-0 items-center gap-1.5 font-medium text-sm\">$mark<span class=\"truncate\" dir=\"auto\">$name</span></span>" }}<span class=\"flex min-w-0 font-mono text-muted-foreground text-xs\"><span class=\"truncate\" title=\"$path\">$path</span></span></div>" }
+
+priv fn add_name(text: str, more: str) -> str { "<label class=\"inline-flex items-center gap-2 font-medium text-base/4.5 text-foreground sm:text-sm/4 $more\">$text</label>" }
+
+/// An input that says what is typed in it as `act`.
+priv fn add_input(act: str, name: str, value: str, hint: str, more: str) -> str { "<span data-slot=\"input-control\" class=\"${esc(css("input_box_big"))}\"><input data-slot=\"input\" data-input=\"$act\" id=\"$act\" dir=\"ltr\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"${esc(name)}\" placeholder=\"${esc(hint)}\" class=\"${esc(css("input_big"))}\" value=\"${esc(value)}\" $more></span>" }
+
+priv fn add_row(f: AddFile, on: bool, off: bool) -> str {
+    let big = f.size > ADD_FILE_MOST
+    let dead = big || off
+    "<div role=\"checkbox\" data-k=\"file:${esc(f.path)}\" tabindex=\"${if dead { "-1" } else { "0" }}\" aria-checked=\"${yes(on)}\" ${if dead { "aria-disabled=\"true\"" } else { "data-act=\"addto-file\" data-id=\"${esc(f.path)}\"" }} class=\"flex items-center gap-2 px-2.5 py-1.5 text-sm not-last:border-b outline-none focus-visible:bg-accent ${if dead { "cursor-not-allowed opacity-64" } else { "cursor-pointer" }}\"><span class=\"inline-flex size-4 shrink-0 items-center justify-center rounded-sm border ${if on { "border-primary bg-primary text-primary-foreground" } else { "border-input bg-background" }}\">${if on { icon("check", "size-3") } else { "" }}</span><span class=\"min-w-0 flex-1 truncate font-mono text-xs\">${esc(f.path)}</span><span class=\"shrink-0 text-muted-foreground text-xs tabular-nums\">${if big { "Over 1 MB" } else { bytes_said(f.size) }}</span></div>"
+}
+
+priv fn App.v_add_files(s: App) -> str {
+    let a: view Adder = s.connect.adder
+    let picked = a.picked()
+    let shown = a.shown()
+    let seeking = !a.find.trim().is_empty()
+    let list = if seeking { a.hits.clone() } else { a.list.clone() }
+    let wrong = if seeking { a.wrong_hits.clone() } else { a.wrong_list.clone() }
+    let heard = if seeking { !a.asked.is_empty() } else { !a.list.is_empty() }
+    let cut = inner(list, "truncated") == "true"
+    let fit = [f.clone() for f in shown if f.size <= ADD_FILE_MOST]
+    let full = fit.all({ f => picked.any({ p => p.path == f.path }) })
+    let bytes: i64 = 0
+    for f in picked { bytes += f.size }
+    let head = if fit.is_empty() { "" } else { "<span class=\"text-muted-foreground text-xs\">${picked.len()} of ${members(inner(a.list, "files")).len()}${if bytes > 0 { " · ${bytes_said(bytes)}" } else { "" }}</span>${v_button("ghost:xs", "addto-all", "", "", if full { "None" } else { "All" })}" }
+    let find = if s.add_seeks() && (inner(a.list, "truncated") == "true" || !a.find.is_empty()) { add_input("addto-find", "Search ignored files", a.find, "Search ignored files", "type=\"text\" role=\"searchbox\" enterkeyhint=\"search\" maxlength=\"256\"") } else { "" }
+    let body = if !wrong.is_empty() { "<p class=\"text-destructive-foreground text-xs\">${esc(wrong)}</p>" }
+        else if shown.is_empty() { "<p class=\"text-muted-foreground text-xs\">${if !heard { "Finding ignored files…" } else if seeking { "No ignored files match." } else { "No ignored files to copy." }}</p>" }
+        else { "<div class=\"max-h-52 overflow-y-auto rounded-md border\">${joined([add_row(f, picked.any({ p => p.path == f.path }), picked.len() >= ADD_COUNT_MOST && !picked.any({ p => p.path == f.path })) for f in shown], "")}</div>" }
+    let more = if cut { "<p class=\"text-muted-foreground text-xs\">Showing the first ${shown.len()} files.${if s.add_seeks() { " Search to find the rest." } else { "" }}</p>" } else { "" }
+    "<div class=\"flex flex-col gap-1.5\"><div class=\"flex min-h-6 items-center gap-2\">${add_name("Copy ignored files", "flex-1")}$head</div>$find$body$more<p class=\"text-muted-foreground text-xs\">Files are copied after the clone finishes. Folders git ignores whole, like node_modules, are left out.</p></div>"
+}
+
+pub fn App.v_addto(s: App) -> str {
+    let a: view Adder = s.connect.adder
+    let i = s.project(a.project)
+    if i == std.u64.MAX { return "" }
+    let known = json_text(s.projects[i].raw, "repositoryIdentity.displayName")
+    let list = s.add_targets(a.project)
+    if !a.thread.is_empty() { list.retain { t => t.0 == a.host } }
+    let to = esc(s.add_label())
+    let place = s.add_place()
+    let n = a.picked().len()
+    let own = s.add_remote()
+    let pick = if list.len() > 1 { v_pick("Machine to add the project to", "select", "w-full", "addto:host", a.host, s.add_label(), list) } else { to.clone() }
+    let mark = if list.len() > 1 { "" } else { s.machine_icon(a.host, "size-3.5 shrink-0") }
+    let ways = "<div class=\"grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3\">${add_side(s.machine_icon("", "size-3.5 shrink-0"), esc(s.machine), esc(s.projects[i].root))}<div class=\"flex w-28 flex-col items-center gap-0.5 text-muted-foreground text-xs\"><span>git clone</span><span class=\"flex w-full items-center\"><span class=\"h-px flex-1 bg-border\"></span>${icon("arrow-right", "-ms-1 size-3.5")}</span><span>${if n == 0 { "no files" } else if n == 1 { "+ 1 file" } else { "+ $n files" }}</span></div>${add_side(mark, pick, esc(place))}</div>"
+    let both = !url_over(own, true).is_empty() && !url_over(own, false).is_empty()
+    let tabs = if both { "<div role=\"group\" data-slot=\"toggle-group\" aria-label=\"Clone protocol\" class=\"flex w-fit gap-0.5\">${joined([v_button("ghost:sm", "addto-over", id, "aria-pressed=\"${yes(a.over == id)}\"${if a.over == id { " data-pressed=\"\"" } else { "" }}", name).replace("class=\"", "class=\"data-pressed:bg-accent data-pressed:text-accent-foreground ") for (id, name) in [("ssh", "SSH"), ("https", "HTTPS")]], "")}</div>" } else { "" }
+    let over = "<div class=\"flex flex-col gap-1.5\">${add_name("Clone over", "")}$tabs<span class=\"truncate font-mono text-muted-foreground text-xs\">${esc(s.add_url())}</span></div>"
+    let folder = "<div class=\"flex flex-col gap-1.5\">${add_name("Folder on $to", "").replace("<label", "<label for=\"addto-place\"")}${add_input("addto-place", "Folder on ${s.add_label()}", place, "", if a.busy { "disabled=\"\"" } else { "" })}</div>"
+    let wrong = if a.wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"whitespace-pre-line text-destructive-foreground text-sm\">${esc(a.wrong)}</p>" }
+    let body = "<div class=\"flex flex-col gap-5\">$ways$over$folder${if s.add_lists() { s.v_add_files() } else { "" }}$wrong</div>"
+    v_form("Add to another machine", "Clone ${esc(if known.is_empty() { s.projects[i].title.clone() } else { known })} and bring the local files git does not track.", body, "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "addto-send", "", if a.busy || !s.add_ready() { "disabled=\"\"" } else { "" }, if a.busy { "Starting…" } else { "Clone to $to" })}").replace("max-w-lg", "max-w-xl")
+}
+
+/// Above the message box: files that could not be brought along.
+pub fn App.v_add_news(s: App) -> str {
+    let id = s.project_open()
+    for j in s.connect.adder.jobs { if j.key == id && j.step == "failed" { return v_banner("error", icon("download", ""), "Could not copy ${j.wrong.len()} ${if j.wrong.len() == 1 { "file" } else { "files" }} to ${esc(j.label)}", "<span class=\"whitespace-pre-line\">${esc(joined(j.wrong, "\n"))}</span>", v_button("ghost:xs", "addto-gone", id, "aria-label=\"Dismiss\"", icon("x", ""))) } }
+    ""
+}
+
+/// Why a message cannot go to this project yet: its repository or its files are still on the way.
+pub fn App.add_blocks(s: App) -> str {
+    let id = s.project_open()
+    let c: str = s.talk.news.clones.get(id) ?? ""
+    let phase = field(c, "phase")
+    if phase == "running" { return "Cloning repository" }
+    if !c.is_empty() && phase != "done" { return "Repository not cloned" }
+    for j in s.connect.adder.jobs { if j.key == id && (j.step == "clone" || j.step == "write") { return "Copying files" } }
+    ""
+}

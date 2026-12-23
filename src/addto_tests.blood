@@ -1,0 +1,119 @@
+namespace hemo
+
+priv const REPO: str = "{\"id\":\"p1\",\"title\":\"Site\",\"workspaceRoot\":\"/w/site/apps/web\",\"repositoryIdentity\":{\"canonicalKey\":\"github.com/acme/site\",\"rootPath\":\"/w/site\",\"displayName\":\"acme/site\",\"locator\":{\"remoteUrl\":\"https://me:token@github.com/acme/site.git\"}}}"
+
+priv fn at_add() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"Desk\",\"about\":\"\",\"on\":true},{\"id\":\"m2\",\"label\":\"Attic\",\"about\":\"\",\"on\":false},{\"id\":\"m3\",\"label\":\"Barn\",\"about\":\"\",\"on\":false}]")
+    s.projects.push(read_project(std.json.Cursor.new(std.bytes.of_str(REPO)))?)
+    s.home = "p1"
+    for (id, name) in [("m2", "Attic"), ("m3", "Barn")] { let l = Tether.new(id, name); l.tie = .Up; l.known = true; s.fleet.links.retain { x => x.id != id }; s.fleet.links.push(move l) }
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{\"ignoredFileListing\":true,\"ignoredFileSearch\":true}}")
+    s
+}
+
+test "machines that are connected and lack the project can get it" {
+    let s = at_add()?
+    assert s.add_targets("p1").len() == 2 && s.add_targets("p1")[0].1 == "Attic"
+    s.fleet.links[0].tie = .Off
+    s.fleet.links[0].known = false
+    assert s.add_targets("p1").len() == 1
+    // Without an address there is nothing to clone.
+    s.projects[0].raw = "{\"repositoryIdentity\":null}"
+    assert s.add_targets("p1").is_empty()
+}
+
+test "env files are chosen until something else is" {
+    assert env_file(".env") && env_file("apps/web/.env.local") && env_file(".envrc") && env_file("x/.dev.vars")
+    assert !env_file(".env.") && !env_file("env") && !env_file("a.env") && !env_file("notes.txt")
+    let a = Adder.new()
+    a.list = "{\"files\":[{\"path\":\".env\",\"byteLength\":12},{\"path\":\"notes.txt\",\"byteLength\":5},{\"path\":\"x/.env.big\",\"byteLength\":2000000}],\"truncated\":false}"
+    assert a.picked().len() == 1
+    a.tick("notes.txt")
+    assert a.picked().len() == 2
+    // Too large to be carried over.
+    a.tick("x/.env.big")
+    assert a.picked().len() == 2
+    a.tick_all()
+    assert a.picked().is_empty()
+    a.tick_all()
+    assert a.picked().len() == 2
+}
+
+test "a file keeps the mark at its front" {
+    assert with_mark("ab", 5) == "\u{FEFF}ab" && with_mark("ab", 2) == "ab"
+}
+
+test "files are read first, then the clone starts, then they are written below the project" {
+    let s = at_add()?
+    s.add_open("p1", "m2", "")
+    assert s.kit.layer == "conn:add" && s.connect.adder.over == "https"
+    // Sending waits for the list, or the env files would stay behind.
+    s.add_send()
+    assert !s.connect.adder.busy
+    s.add_told("list", "{\"files\":[{\"path\":\"apps/web/.env\",\"byteLength\":3}],\"truncated\":false}", "")
+    s.add_told("way:m2", "{\"addProjectBaseDirectory\":\"work\",\"ghqCloneLayout\":false}", "")
+    assert s.v_addto().contains("~/work/site") && s.v_addto().contains("+ 1 file") && !s.v_addto().contains("token")
+    s.add_send()
+    let key = s.connect.adder.jobs[0].key.clone()
+    assert s.connect.adder.busy && s.connect.adder.jobs[0].step == "read" && s.connect.adder.jobs[0].sub == "apps/web"
+    s.add_told("clones:$key", "[]", "")
+    assert s.connect.adder.jobs[0].step == "read"
+    s.add_told("read:$key:0", "{\"contents\":\"A=1\",\"byteLength\":3,\"truncated\":false}", "")
+    assert s.connect.adder.jobs[0].step == "start"
+    s.add_told("start:$key", "{\"projectId\":\"q9\",\"cwd\":\"/home/work/site\"}", "")
+    assert s.connect.adder.jobs[0].key == "q9" && s.connect.adder.jobs[0].step == "clone" && s.kit.layer != "conn:add"
+    s.add_told("clones:q9", "[{\"projectId\":\"q9\",\"startedAt\":\"t\",\"phase\":\"running\"}]", "")
+    assert s.connect.adder.jobs[0].step == "clone"
+    s.add_told("clones:q9", "[{\"projectId\":\"q9\",\"startedAt\":\"t\",\"phase\":\"done\"}]", "")
+    assert s.connect.adder.jobs[0].step == "write"
+    s.add_told("write:0:q9", "", "Disk is full")
+    assert s.connect.adder.jobs[0].step == "failed" && s.connect.adder.jobs[0].wrong[0] == "apps/web/.env: Disk is full"
+}
+
+test "going to the machine while it clones keeps the files that follow" {
+    let s = at_add()?
+    s.add_open("p1", "m2", "")
+    s.add_told("list", "{\"files\":[{\"path\":\".env\",\"byteLength\":3}],\"truncated\":false}", "")
+    s.add_send()
+    let key = s.connect.adder.jobs[0].key.clone()
+    s.add_told("clones:$key", "[]", "")
+    s.add_told("read:$key:0", "{\"contents\":\"A=1\",\"byteLength\":3,\"truncated\":false}", "")
+    s.add_told("start:$key", "{\"projectId\":\"q9\",\"cwd\":\"/w\"}", "")
+    s.add_told("clones:q9", "[{\"projectId\":\"q9\",\"startedAt\":\"t\",\"phase\":\"running\"}]", "")
+    s.sit("m2")
+    // Its own list of clones is not here yet.
+    s.add_tick()
+    assert s.connect.adder.jobs.len() == 1 && s.connect.adder.jobs[0].step == "clone"
+    s.talk.news.clones.insert("q9", "{\"projectId\":\"q9\",\"startedAt\":\"t\",\"phase\":\"done\"}")
+    s.add_tick()
+    assert s.connect.adder.jobs[0].step == "write" && s.connect.adder.jobs[0].near
+}
+
+test "a clone that does not start says so in the dialog" {
+    let s = at_add()?
+    s.add_open("p1", "", "")
+    s.add_told("list", "{\"files\":[],\"truncated\":false}", "")
+    s.add_send()
+    let key = s.connect.adder.jobs[0].key.clone()
+    s.add_told("clones:$key", "[]", "")
+    s.add_told("start:$key", "", "The folder is not empty.")
+    assert s.connect.adder.jobs.is_empty() && !s.connect.adder.busy && s.connect.adder.wrong == "The folder is not empty." && s.kit.layer == "conn:add"
+}
+
+test "a thread that moves waits for its project, and hears when that fails" {
+    let s = at_add()?
+    s.add_open("p1", "m2", "t1")
+    s.add_told("list", "{\"files\":[],\"truncated\":false}", "")
+    s.add_send()
+    let key = s.connect.adder.jobs[0].key.clone()
+    s.add_told("clones:$key", "[{\"projectId\":\"$key\",\"startedAt\":\"old\",\"phase\":\"failed\"}]", "")
+    s.add_told("start:$key", "{\"projectId\":\"$key\",\"cwd\":\"/x\"}", "")
+    assert s.kit.layer == "conn:add" && s.connect.adder.busy
+    // An earlier clone of the same project says nothing about this one.
+    s.add_told("clones:$key", "[{\"projectId\":\"$key\",\"startedAt\":\"old\",\"phase\":\"failed\"}]", "")
+    assert s.connect.adder.jobs.len() == 1
+    s.add_told("clones:$key", "[{\"projectId\":\"$key\",\"startedAt\":\"new\",\"phase\":\"failed\",\"error\":\"No access\"}]", "")
+    assert s.connect.adder.jobs.is_empty() && s.connect.adder.wrong == "No access"
+}
