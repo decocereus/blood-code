@@ -1,5 +1,6 @@
 // Finds the machines T3 Code already knows on this device and opens a socket to one of them.
 // Signing in needs WebCrypto and the key T3 Code keeps in IndexedDB, so it lives here and not in Blood.
+import { hash } from './address.js'
 const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, ''), utf8 = s => new TextEncoder().encode(s), json = v => b64(utf8(JSON.stringify(v)))
 const sha = async s => b64(await crypto.subtle.digest('SHA-256', utf8(s))), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined), KEPT = 'blood:tokens', keep = () => { try { return JSON.parse(localStorage.getItem(KEPT)) ?? {} } catch { return {} } }
 const ACCESS = 'urn:ietf:params:oauth:token-type:access_token', BOOT = 'urn:t3:params:oauth:token-type:environment-bootstrap', EARLY = 120_000
@@ -53,7 +54,7 @@ const seat = (socket, how) => { seats.set(socket, how); return socket }
 export const base = () => here?.http ?? ''
 export async function request(path, body, method = 'POST') {
   if (!here) throw Error('This machine cannot be asked from here.')
-  const url = new URL(path, here.http).href, sign = here.bound ? { authorization: 'DPoP ' + here.token, dpop: await proof(method, url, here.token) } : { authorization: 'Bearer ' + here.token }
+  const url = new URL(path, here.http).href, sign = here.cookie ? {} : here.bound ? { authorization: 'DPoP ' + here.token, dpop: await proof(method, url, here.token) } : { authorization: 'Bearer ' + here.token }
   const r = await fetch(url, { method, headers: { ...sign, 'x-t3-orchestration-protocol': '2', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body || undefined, signal: AbortSignal.timeout(12000) })
   if (!r.ok) throw Error(r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : `The machine answered ${r.status}.`)
   return r.text()
@@ -68,7 +69,7 @@ export const apiAt = async (id, path, o) => { const at = seatOf(id); if (!at) th
 export const baseAt = id => seatOf(id)?.http ?? window.hemoServer ?? location.origin
 async function fetchAt(at, path, o = {}) {
   if (!at) return fetch(new URL(path, window.hemoServer ?? location.origin), { credentials: 'include', ...o })
-  const url = new URL(path, at.http).href, sign = at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(o.method ?? 'GET', url, at.token) } : { authorization: 'Bearer ' + at.token }
+  const url = new URL(path, at.http).href, sign = at.cookie ? {} : at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(o.method ?? 'GET', url, at.token) } : { authorization: 'Bearer ' + at.token }
   return fetch(url, { ...o, headers: { ...o.headers, ...sign, 'x-t3-orchestration-protocol': '2' } })
 }
 export async function bearerSocket(http, ws, token) {
@@ -190,8 +191,20 @@ export async function machines() {
   const known = await theirs(), ids = new Set(known.map(m => m.id)), all = [...known, ...paired().filter(p => !ids.has(p.id))]
   for (const m of all) { m.off ??= off().includes(m.id); const open = m.socket; m.socket = async () => { const to = await open(); homes.set(m.id, to); return to } } return all
 }
+// The T3 server that serves this page, signed in to with the browser's own session as T3 Code's page is: a cookie, so nothing is kept here.
+let serving
+export const served = () => serving ??= (async () => {
+  if (bridge() || native() || !/^https?:$/.test(location.protocol)) return
+  try {
+    const r = await fetch('/api/auth/session', { credentials: 'include' }), s = r.ok && r.headers.get('content-type')?.includes('json') && await r.json(); if (!s) return
+    if (!s.authenticated) { if (!/^\/(pair|guest)\/?$/.test(location.pathname)) location.replace('/pair'); return }
+    const d = await known(undefined, location.origin), to = new URL('/ws', location.origin.replace(/^http/, 'ws'))
+    to.searchParams.set('orchestrationProtocol', '2'); to.searchParams.set('clientCapabilities', 'settingsSecretReferences')
+    return { id: d.environmentId, label: d.label, local: true, socket: async () => { await known(d.environmentId, location.origin); return seat(to.href, { http: location.origin, cookie: true }) } }
+  } catch { }
+})()
 async function theirs() {
-  const out = [], b = bridge(); if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
+  const out = [], b = bridge(), own = await served(); if (own) return [own]; if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
   for (const e of b.getLocalEnvironmentBootstraps?.() ?? []) if (e.httpBaseUrl && e.bootstrapToken) out.push({ id: e.id, label: e.label ?? 'This device', local: true, socket: async () => bearerSocket(e.httpBaseUrl, e.wsBaseUrl, (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token) })
   let c; try { c = JSON.parse(await b.getConnectionCatalog?.() ?? 'null') } catch { } if (!c) return out
   const seen = new Map()
@@ -211,7 +224,7 @@ async function theirs() {
 
 // T3 Code's address is #/<machine>/<thread>, so what was open there says where to start here.
 // A thread of a linked machine is at #/linked/<machine>/<its machine>/<thread>.
-export const place = () => { const [, machine, thread] = location.hash.match(/^#\/(?:threads\/)?([^/?]+)(?:\/([^/?]+))?/) ?? []; const far = location.hash.match(/^#\/linked\/([^/?]+)\/([^/?]+\/[^/?]+)/); return far ? { machine: decodeURIComponent(far[1]), thread: '', far: far[2] } : { machine: decodeURIComponent(machine ?? ''), thread: thread ?? '' } }
+export const place = () => { const at = hash(), [, machine, thread] = at.match(/^#\/(?:threads\/)?([^/?]+)(?:\/([^/?]+))?/) ?? []; const far = at.match(/^#\/linked\/([^/?]+)\/([^/?]+\/[^/?]+)/); return far ? { machine: decodeURIComponent(far[1]), thread: '', far: far[2] } : { machine: decodeURIComponent(machine ?? ''), thread: thread ?? '' } }
 
 // Switching a machine off keeps it saved but leaves it alone. T3 Code's own list says so for its machines, a list of ours for the rest.
 const OFF = 'blood:off', off = () => { try { return JSON.parse(localStorage.getItem(OFF)) ?? [] } catch { return [] } }

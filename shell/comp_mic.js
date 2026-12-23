@@ -1,5 +1,5 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
-import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js''./menus.js'; import { pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null

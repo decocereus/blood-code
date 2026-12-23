@@ -1,4 +1,4 @@
-import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, sit, unpair } from './link.js'; import * as page from './front.js'
+import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 const errors = window.hemoErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 const draft = () => find('[data-input=draft]'), scroller = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
@@ -7,9 +7,9 @@ const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight
 export const hello = []
 export const extra = {
   // The address keeps the open thread, so a reload comes back to it.
-  here: id => { if (at) history.replaceState(null, '', '#/' + encodeURIComponent(at.id) + (id ? '/' + id : '')) },
+  here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + id : '')) },
   // And the page open in place of it or over it.
-  page: p => { const at = location.hash.split('?')[0]; history.replaceState(null, '', (p ? (at || '#') + '?' + p : at) || location.pathname) },
+  page: p => { const at = hash().split('?')[0]; write(p ? (at || '#') + '?' + p : at) },
   // After sleep the socket may only look open: it is let go and made again at once.
   afresh: () => { const was = ws; ws = undefined; was?.close(); clearTimeout(timer); connect() },
   base: () => ws ? new URL(ws.url.replace(/^ws/, 'http')).origin : location.origin,
@@ -41,6 +41,8 @@ const on = {
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
+// Served by a T3 server, the page is that server's own: its addresses and its sign-in.
+if (await served()) usePaths()
 const front = page.front.name, guest = front === 'guest' ? await import('./guest.js') : undefined
 const app = window.hemo = await boot(await (await fetch('./hemo.wasm')).arrayBuffer(), { root: document.getElementById('root'), send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
 const stick = f => { const end = near(); f(); if (end) bottom() }
@@ -77,7 +79,7 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'n') { e.preventDefault(); app.event('new') }
 })
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
-let list = [], at, seat = place(), timer, first = location.hash.split('?')[1] ?? ''
+let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
 async function pick() {
   list = await machines(); const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
   at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
@@ -93,7 +95,7 @@ async function connect() {
 // Takes a socket as the one in use.
 function adopt(s) { ws = s; s.up ||= s.readyState === 1; sit(s.url); window.hemoServer = new URL(s.url).origin.replace(/^ws/, 'http'); s.onmessage = e => { if (ws === s) stick(() => app.frame(e.data)) }; s.onclose = () => { if (ws !== s) return; ws = undefined; s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' })) } }
 // A machine that is switched off leaves the page. When it was the one in use, the next one takes over.
-async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); location.hash = ''; location.reload() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
+async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); location.reload() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
 addEventListener('online', () => app.event('conn-net', '', 'on')); addEventListener('offline', () => app.event('conn-net', '', 'off')); if (!navigator.onLine) app.event('conn-net', '', 'off')
 document.addEventListener('visibilitychange', () => { if (!document.hidden) app.event('conn-wake') }); window.desktopBridge?.onSystemResume?.(() => app.event('conn-wake'))
 hello.push(look, () => app.event('panel-server', '', window.hemoServer ?? ''))

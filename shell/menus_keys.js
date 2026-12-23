@@ -1,5 +1,5 @@
 // Keys that work everywhere. Which key does what is in src/menus_keys.blood; this says what was pressed and where the caret is, does the few things only a page can do, and keeps the way back.
-import { extra } from './main.js'
+import { extra } from './main.js'; import { hash } from './address.js'
 const app = window.hemo, find = s => document.querySelector(s), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const SIGNS = { Backquote: '`', Backslash: '\\', BracketLeft: '[', BracketRight: ']', Comma: ',', Equal: '=', Minus: '-', Period: '.', Quote: "'", Semicolon: ';', Slash: '/' }, WRITES = 'input,textarea,select,[contenteditable=""],[contenteditable=true],[contenteditable=plaintext-only],[role=textbox]'
 let table = new Set(), did = '', claims = false, ends = 0
@@ -49,10 +49,10 @@ const step = by => {
 
 // Back and forward go through the threads and pages that were open; the address keeps one for each.
 let walks = false, fresh = true
-for (const k of ['here', 'page']) { const put = extra[k]; extra[k] = v => { const from = location.href, bare = !location.hash; put(v); const to = location.href; if (to === from || walks) return; if (bare || fresh) { fresh = false; return } history.replaceState(null, '', from); history.pushState(null, '', to) } }
+for (const k of ['here', 'page']) { const put = extra[k]; extra[k] = v => { const from = location.href, bare = !hash(), was = history.state; put(v); const to = location.href, now = history.state; if (to === from || walks) return; if (bare || fresh) { fresh = false; return } history.replaceState(was, '', from); history.pushState(now, '', to) } }
 setTimeout(() => { fresh = false }, 1500)
 addEventListener('popstate', () => {
-  const [path, page = ''] = location.hash.slice(1).split('?'), thread = decodeURIComponent(path.split('/')[2] ?? ''); walks = true
+  const [path, ...rest] = hash().slice(1).split('?'), page = rest.join('?'), thread = decodeURIComponent(path.split('/')[2] ?? ''); walks = true
   try { if (find('[data-r=layer]')?.firstElementChild) app.event('layer-close'); app.event('menus-walk', thread, page) } finally { walks = false }
 })
 Object.assign(extra, {

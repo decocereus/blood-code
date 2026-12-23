@@ -1,5 +1,5 @@
 // The sidebar's search box: its keys, its focus, the pause after typing, and what was searched for before. What happens is decided in src/seek_side.blood.
-import { extra } from './main.js'
+import { extra } from './main.js'; import { hash } from './address.js'
 import './faces.js'
 const app = window.hemo, PAST = 't3code:thread-search-history:v1', box = () => document.querySelector('[data-input=search]'), soon = {}
 extra['seek-soon'] = v => { const [w, ms] = v.split(' '); clearTimeout(soon[w]); soon[w] = setTimeout(() => app.event('menus-seek-ask', w), +ms) }
@@ -54,7 +54,7 @@ document.addEventListener('keydown', e => { if (e.key !== 'F2' || !e.target.matc
 // A click on the row of the open thread puts the focus elsewhere, so F2 as the next key still renames it.
 let ready = ''
 document.addEventListener('pointerdown', () => { ready = '' }, true)
-document.addEventListener('click', e => { const r = e.target.closest?.('[data-slot=sidebar] [data-act=open][data-id]'); ready = r && decodeURIComponent(location.hash).endsWith('/' + r.dataset.id) && (e.target.closest('button,a,input,[role=button]') ?? r) === r ? r.dataset.id : '' }, true)
+document.addEventListener('click', e => { const r = e.target.closest?.('[data-slot=sidebar] [data-act=open][data-id]'); ready = r && decodeURIComponent(hash()).endsWith('/' + r.dataset.id) && (e.target.closest('button,a,input,[role=button]') ?? r) === r ? r.dataset.id : '' }, true)
 document.addEventListener('keydown', e => { const id = ready; ready = ''; if (e.key !== 'F2' || !id || e.defaultPrevented) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', id) }, true)
 // The row of the thread that was opened comes into view, unless the pointer is on it.
 extra['side-reveal'] = id => requestAnimationFrame(() => { const r = document.querySelector(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(id)}"]`); if (r?.getClientRects().length && !r.matches(':hover')) (r.closest('li') ?? r).scrollIntoView({ block: 'nearest' }) })
