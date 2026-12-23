@@ -21,6 +21,8 @@ Object.assign(extra, {
   again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.hemoServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return null } })); app.event('menus-held-back', '', JSON.stringify(all.filter(Boolean))) },
   // The draft with its links drawn as chips.
   'draft-chips': h => { const p = pen(); if (!p) return; p.set(p.known(h)); extra['chips-again'](); p.tell(); p.end() },
+  // A message that waits elsewhere now: its files are kept for it.
+  unsend: () => { for (const [k, f] of sent?.files ?? []) { held.set(k, f); stow(k, f) } },
   undraft: () => { const p = pen(); if (!sent || !p?.empty()) return; for (const [k, f] of sent.files) { held.set(k, f); stow(k, f) } p.set(sent.text); extra['chips-again'](); p.tell() },
   // The palette's input holds what its view starts with, and the caret goes behind it.
   pal: v => requestAnimationFrame(() => { const e = find('[data-input=menus-pal]'); if (!e) return; if (e.value !== v) e.value = v; e.focus({ preventScroll: true }); e.setSelectionRange(v.length, v.length); extra['pal-top']() }),
