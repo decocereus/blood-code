@@ -1,6 +1,74 @@
 /// Messages that wait for the running turn: shown under it, edited in the message box, moved, sent now or removed.
 namespace hemo
 
+/// What the queue needs to know beside its messages. `busy` is the run a request is on its way for: one at a time.
+/// Runs that need a turn of their own, that the server holds back, and that it queued by itself.
+pub struct QueueIn { busy: str, own: Vec<str>, held: Vec<str>, auto: Vec<str>, knows: bool, out: Vec<QOut> }
+
+/// A message that was sent into the queue and that the server has not confirmed.
+pub struct QOut { id: str, thread: str, text: str, names: Vec<str>, born: i64 }
+
+/// How the first message of the queue can go before its turn: not at all, as a turn of its own, by stopping a compaction, into the turn.
+enum QWay { Shut, Start, Skip, Steer }
+
+pub fn QueueIn.new() -> QueueIn { QueueIn { busy: "", own: [], held: [], auto: [], knows: false, out: [] } }
+
+// What is heard
+
+/// The thread is told anew: whatever was on its way has ended one way or the other.
+pub fn App.queue_shot(mut s: App) {
+    let out = s.talk.small.queue.out.clone()
+    s.talk.small.queue = QueueIn.new()
+    s.talk.small.queue.out = out
+    s.talk.held = false
+}
+
+/// A run as the server tells it. False when its message is not one a person waits for.
+pub fn App.queue_run(mut s: App, run: str, queued: bool, raw: str) -> bool {
+    s.talk.small.queue.own.retain { r => r != run }
+    s.talk.small.queue.held.retain { r => r != run }
+    if queued {
+        if json_at(raw, "queueHeld") == "true" { s.talk.small.queue.held.push(run.clone()) }
+        if json_at(raw, "freshContext") == "true" || !json_at(raw, "outputSchema").is_empty() { s.talk.small.queue.own.push(run.clone()) }
+    }
+    s.talk.held = !s.talk.small.queue.held.is_empty()
+    !s.talk.small.queue.auto.contains(run)
+}
+
+/// The words of a queued run. What a helper or a notice reports back is no message that waits.
+pub fn App.queue_letter(mut s: App, run: str, raw: str) {
+    let id = field(raw, "id")
+    s.talk.small.queue.out.retain { o => o.id != id }
+    if json_at(raw, "delegatedCompletion").is_empty() && json_at(raw, "notification").is_empty() { s.sender_heard(raw); return }
+    if !s.talk.small.queue.auto.contains(run) { s.talk.small.queue.auto.push(run.clone()) }
+    s.talk.queue.retain { q => q.run != run }
+}
+
+/// A message went out to wait. It shows as "Saving" until the server has it.
+pub fn App.queue_out(mut s: App, id: str, text: str) {
+    let names = [h.name.clone() for h in s.menus.held if h.image]
+    s.talk.small.queue.out.push(QOut { id: id.clone(), thread: s.open.clone(), text: text.clone(), names, born: s.now })
+    s.stale.push("queue:")
+}
+
+pub fn App.queue_back(mut s: App, id: str) { s.talk.small.queue.out.retain { o => o.id != id }; s.stale.push("queue:") }
+
+/// The messages of this thread that are not confirmed yet.
+priv fn App.queue_new(s: App) -> Vec<QOut> {
+    let out: Vec<QOut> = []
+    for o in s.talk.small.queue.out {
+        if o.thread != s.open { continue }
+        let on = s.now - o.born < 5000
+        for c in s.comp.out { if c.id == o.id { on = true } }
+        if on { out.push(o.clone()) }
+    }
+    out
+}
+
+pub fn App.queue_shows(s: App) -> bool { !s.talk.queue.is_empty() || !s.queue_new().is_empty() }
+
+// What can be done
+
 pub fn App.queued_text(s: App, run: str) -> str {
     if s.talk.letters.get_view(run) is .Some(m) { return field(m, "text") }
     for i in s.items { if i.run == run && i.kind == "user_message" { return i.text.clone() } }
@@ -19,69 +87,276 @@ pub fn App.running(s: App) -> str {
     ""
 }
 
-priv fn tool(act: str, id: str, label: str, name: str, off: bool) -> str {
-    let b = p_talk_queue_icon(act, id, label, icon(name, ""))
+/// The run that still has the thread: also one the agent is done with while its files are being kept.
+priv fn App.queue_active(s: App) -> u64 {
+    let i = s.runs.len()
+    while i > 0 { i -= 1; if one_of("preparing starting running waiting", s.runs[i].status) { return i } }
+    std.u64.MAX
+}
+
+/// "/context all", not a path like "/src/a.ts".
+pub fn queue_slash(text: str) -> bool {
+    let t = text.trim()
+    if !t.starts_with("/") { return false }
+    let i: u64 = 1
+    while i < t.len() { let c = t.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-') { break }; i += 1 }
+    i > 1 && (i == t.len() || t.byte(i) == ' ' || t.byte(i) == '\n' || t.byte(i) == '\t' || t.byte(i) == '\r')
+}
+
+priv fn App.queue_slashed(s: App, run: str) -> bool {
+    let .Some(m) = s.talk.letters.get_view(run) else { return false }
+    members(inner(m, "attachments")).is_empty() && queue_slash(field(m, "text"))
+}
+
+/// How a queued message can leave the queue now, whatever the message is.
+priv fn App.queue_way(s: App) -> QWay {
+    if !s.folder_gone().is_empty() { return .Shut }
+    let at = s.queue_active()
+    if at == std.u64.MAX { let t = s.thread_at(s.open); return if t != std.u64.MAX && s.threads[t].archived { .Shut } else { .Start } }
+    let run: view Run = s.runs[at]
+    for i in s.items { if i.run == run.id && i.kind == "user_message" { if lower(i.text.trim()) == "/compact" && members(inner(s.fact_raw(i.id), "attachments")).is_empty() { return .Skip }; break } }
+    if run.status == "running" { return if s.talk.steers { .Steer } else { .Shut } }
+    if run.status == "waiting" { return .Shut }
+    if s.talk.steers || !s.talk.small.queue.knows { .Steer } else { .Shut }
+}
+
+/// Whether this message can go now. After Stop a turn takes nothing in any more, though a command still moves to the front.
+priv fn App.queue_goes(s: App, run: str, stop: bool) -> bool {
+    match s.queue_way() {
+        .Shut => false,
+        .Start => true,
+        .Skip => true,
+        .Steer => {
+            if s.talk.small.queue.own.contains(run) { return false }
+            if !stop || s.queue_slashed(run) { return true }
+            let at = s.queue_active()
+            if at == std.u64.MAX { return true }
+            for i in s.items { if i.kind == "run_interrupt_request" && i.run == s.runs[at].id && i.status != "cancelled" { return false } }
+            true
+        },
+    }
+}
+
+/// The key for the last message is left alone when there is nothing it could edit.
+pub fn App.queue_edits(s: App) -> bool {
+    if s.talk.queue.is_empty() || !s.talk.editing.is_empty() || s.edit_saving() || s.asking() || !s.talk.small.queue.busy.is_empty() { return false }
+    !s.queue_guest(s.talk.queue[s.talk.queue.len() - 1].run)
+}
+
+priv fn App.queue_guest(s: App, run: str) -> bool { if s.talk.letters.get_view(run) is .Some(m) { inner(inner(m, "context"), "guest").starts_with("{") } else { false } }
+
+// Shortcuts
+
+/// The keys that start a command where `here` holds, the one that counts first.
+pub fn App.keys_live(s: App, command: str, here: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let taken: Vec<str> = []
+    let i = s.menus.keys.rules.len()
+    while i > 0 {
+        i -= 1
+        let r: view KeyRule = s.menus.keys.rules[i]
+        if taken.contains(r.key) || !key_holds(r.when, here) { continue }
+        taken.push(r.key.clone())
+        if r.command == command { out.push(r.key.clone()) }
+    }
+    out
+}
+
+/// The key for "Send now". ⌃Enter is told instead of ⇧⌘Enter where both do it.
+priv fn App.queue_key(s: App) -> str {
+    let all = s.keys_live("thread.steerQueuedMessage", " isMac ")
+    if all.is_empty() { return "" }
+    if all[0] == "mod+shift+enter" && all.contains("ctrl+enter") { return "ctrl+enter" }
+    all[0].clone()
+}
+
+/// Every key of a shortcut as a cap of its own.
+priv fn queue_caps(keys: str) -> str {
+    let said = keys_said(keys)
+    let caps = ""
+    while said.len() > 3 && (said.starts_with("⌃") || said.starts_with("⌥") || said.starts_with("⇧") || said.starts_with("⌘")) { caps.push(p_talk_kbd(said[0..3].clone())); said = said[3..said.len()].clone() }
+    caps.push(p_talk_kbd(said))
+    "<span aria-hidden=\"true\" class=\"inline-flex pointer-coarse:hidden\"><kbd class=\"inline-flex items-center gap-1\" data-slot=\"kbd-group\">$caps</kbd></span>"
+}
+
+// Drawing
+
+/// A message in plain words, without empty lines around it. What it points at is named; quoted passages stay as they are.
+pub fn queue_plain(text: str) -> str {
+    let t = links_plain(text)
+    let end = t.trim_end()
+    let from: u64 = 0
+    for i in 0..end.len() { let c = end.byte(i); if c == '\n' { from = i + 1 } else if c != ' ' && c != '\t' && c != '\r' { break } }
+    let body: str = end[from..end.len()].clone()
+    if body.contains("\n") && !body.trim().starts_with("/") { body } else { body.trim().clone() }
+}
+
+/// The words of a queued message, quotes and models in them as chips.
+priv fn App.queue_words(s: App, text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '[' && text[at..text.len()].starts_with(CITE) {
+            let end = text.find_from(")", at) ?? break
+            let chip = cite_chip(text[at..end + 1].clone())
+            let a = chip.find("<span data-slot=\"context-chip\"") ?? chip.len()
+            let b = chip.find("<button type=\"button\" data-slot=\"context-chip-action\"") ?? 0
+            if a < b { out.push(esc(text[from..at])); out.push("${chip[a..b]}</span>"); at = end + 1; from = at; continue }
+        }
+        if c == 'm' && (at == 0 || " \n\t\r,([\"'".contains(if text.byte(at - 1) < 128 { text[at - 1..at] } else { "x" })) && text[at..text.len()].starts_with("model:") {
+            let (chip, to) = s.model_at(text, at)
+            if !chip.is_empty() { out.push(esc(text[from..at])); out.push(chip); at = to; from = to; continue }
+        }
+        at += 1
+    }
+    out.push(esc(text[from..text.len()]))
+    out
+}
+
+priv fn queue_tip(tip: str, body: str) -> str { "<span class=\"flex shrink-0\" data-work-tip=\"${esc(tip)}\" data-work-side=\"top\">$body</span>" }
+
+priv fn queue_tool(act: str, id: str, label: str, mark: str, off: bool) -> str {
+    let b = p_talk_queue_icon(act, id, label, icon(mark, "")).replace(" title=\"${esc(label)}\"", "")
     if off { b.replace("<button type=\"button\"", "<button type=\"button\" disabled=\"\"") } else { b }
 }
 
-pub fn App.v_queue(s: App) -> str {
+/// The dashed bubble: `who` tells how it is folded and coloured, `pictures` stand over the words.
+priv fn App.v_queue_said(s: App, run: str, who: Sender, words: str, pictures: str, here: bool) -> str {
+    let folds = who.kind == "automation" || who.kind == "agent"
+    let open = !folds || s.unfolded.contains("row:$run")
+    let tone = if here { "border-primary/60 text-foreground" } else if who.kind == "guest" { "border-guest/50 text-muted-foreground" } else { "border-muted-foreground/40 text-muted-foreground" }
+    let over = if who.kind == "t3code" { "<p class=\"me-1 text-2xs text-muted-foreground/70\">Sent by T3 Code</p>" } else if who.kind == "guest" { "<div aria-hidden=\"true\"><p class=\"me-1 text-2xs text-guest-foreground\">${esc(who.name)}</p></div>" } else { "" }
+    let head = if folds { s.v_fold_head(run, who, open) } else { "" }
+    let body = if open { "<div class=\"flex flex-col gap-2${if folds { " max-h-96 overflow-auto px-3 pb-2" } else { "" }}\">${if pictures.is_empty() { "" } else { "<span class=\"flex flex-wrap items-center gap-1\" data-image-gallery=\"\">$pictures</span>" }}${if words.is_empty() { "" } else { "<p class=\"whitespace-pre-wrap wrap-anywhere\" dir=\"auto\">${s.queue_words(words)}</p>" }}</div>" } else { "" }
+    "$over<div class=\"flex min-w-0 max-w-[80%] flex-col rounded-2xl border border-dashed text-sm $tone${if folds { if open { " w-full" } else { "" } } else { " px-3 py-2" }}\">$head$body</div>"
+}
+
+/// The buttons of one message, right of its time.
+priv fn App.v_queue_tools(s: App, i: u64, guest: bool, key: str, way: QWay) -> str {
+    let q: view Waiting = s.talk.queue[i]
     let n = s.talk.queue.len()
+    if s.talk.editing == q.run { return "<span class=\"px-1 text-foreground\">Editing in the composer</span>${v_button("ghost:xs", "talk-queue-cancel", q.run, "aria-label=\"Cancel editing queued message\"${if s.edit_saving() { " disabled=\"\"" } else { "" }}", "Cancel")}" }
+    let busy = !s.talk.small.queue.busy.is_empty()
+    let out = ""
+    if n > 1 && s.may_here("orchestration:operate") {
+        let up = queue_tip("Move up", queue_tool("talk-queue-up", q.run, "Move up", "chevron-up", busy || i == 0))
+        let down = queue_tip("Move down", queue_tool("talk-queue-down", q.run, "Move down", "chevron-down", busy || i + 1 == n))
+        out.push("<span class=\"flex opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100\">$up$down</span>")
+    }
+    if s.queue_goes(q.run, true) {
+        let raw = field(s.talk.letters.get(q.run) ?? "", "text").trim()
+        let first = s.queue_slashed(q.run) && !(raw == "/goal" || raw.starts_with("/goal ") || raw.starts_with("/goal\n") || raw.starts_with("/goal\t"))
+        let about = match way { .Start => "Start a turn with this message", .Skip => "Skip compaction and send this message", _ => if first { "Move this command to the front of the queue" } else { "Send into the current turn" } }
+        let button = p_talk_now(q.run, "").replace(" title=\"\"", if busy { " disabled=\"\"" } else { "" })
+        if i == 0 && !key.is_empty() { about.push(" (${keys_said(key).replace("↵", "Enter")})"); button = button.replace("Send now", "Send now${queue_caps(key)}") }
+        out.push(queue_tip(about, button))
+    }
+    let edit = if s.asking() { "Answer the question to edit queued messages" } else { "Edit in the composer" }
+    if !s.asking() && i + 1 == n { let all = s.keys_live("thread.editQueuedMessage", " isMac composerFocus "); if !all.is_empty() { edit.push(" (${keys_said(all[0])})") } }
+    out.push(queue_tip(edit, queue_tool("talk-queue-edit", q.run, "Edit queued message", "pencil", guest || busy || s.edit_saving() || s.asking())))
+    out.push(queue_tip("Remove from queue", queue_tool("talk-queue-drop", q.run, "Remove queued message", "x", busy)))
+    out
+}
+
+priv fn queue_row(key: str, at: u64, n: u64, here: bool, said: str, foot: str) -> str {
+    "<li aria-label=\"Queued message $at of $n, not sent\" aria-posinset=\"$at\" aria-setsize=\"$n\"${if here { " aria-current=\"true\"" } else { "" }} class=\"group/queued flex w-full flex-col items-end gap-1\" data-k=\"${esc(key)}\">$said<div class=\"flex items-center gap-0.5 pe-1 text-xs text-muted-foreground\">$foot</div></li>"
+}
+
+pub fn App.v_queue(s: App) -> str {
+    let new = s.queue_new()
+    let known = s.talk.queue.len()
+    let n = known + new.len()
     if n == 0 { return "" }
     let many = n > 3
     let shown = if many && !s.talk.all_queued { 2 } else { n }
     let all = ""
-    let can_send = (s.running().is_empty() || s.talk.steers) && s.folder_gone().is_empty()
-    for i in 0..shown {
+    let key = s.queue_key()
+    let way = s.queue_way()
+    for i in 0..std.num.min(shown, known) {
         let q: view Waiting = s.talk.queue[i]
         let here = s.talk.editing == q.run
-        let text = if here { "Editing in the composer" } else { s.queued_text(q.run) }
+        let raw = s.talk.letters.get(q.run) ?? ""
+        let who = if raw.is_empty() { sender_of("{\"text\":${quote(s.queued_text(q.run))}}") } else { sender_of(raw) }
         let pictures = ""
-        if s.talk.letters.get_view(q.run) is .Some(m) {
-            for a in members(inner(m, "attachments")) { if field(a, "type") == "image" { let x = Shot.of("t3-file:${field(a, "id")}", field(a, "name")); x.form = "thumb"; pictures.push(x.place()) } }
-        }
-        if !pictures.is_empty() { pictures = "<span class=\"flex flex-wrap items-center gap-1\" data-image-gallery=\"\">$pictures</span>" }
-        let words = if text.trim().is_empty() && !here { "" } else { "<p class=\"whitespace-pre-wrap wrap-anywhere\" dir=\"ltr\">${esc(text)}</p>" }
-        let tools = ""
-        if here { tools = (if s.edit_saving() { p_talk_button("talk-queue-cancel", q.run, "Cancel").replace("<button ", "<button disabled=\"\" ") } else { p_talk_button("talk-queue-cancel", q.run, "Cancel") }) } else {
-            if n > 1 { tools.push("<span class=\"flex opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100\">${tool("talk-queue-up", q.run, "Move up", "chevron-up", i == 0)}${tool("talk-queue-down", q.run, "Move down", "chevron-down", i + 1 == n)}</span>") }
-            if can_send {
-                let about = if s.running().is_empty() { "Start a turn with this message" } else { "Send into the current turn" }
-                tools.push("<span class=\"flex shrink-0\">${if i == 0 { p_talk_now_first(q.run, "$about (⌃Enter)") } else { p_talk_now(q.run, about) }}</span>")
-            }
-            tools.push("<span class=\"flex shrink-0\">${tool("talk-queue-edit", q.run, if s.asking() { "Answer the question to edit queued messages" } else { "Edit queued message" }, "pencil", s.asking())}</span>${tool("talk-queue-drop", q.run, "Remove queued message", "x", false)}")
-        }
-        all.push(p_talk_queued(q.run, "Queued message ${i + 1} of $n, not sent", yes(here), if here { "border-primary/60 text-foreground" } else { "border-muted-foreground/40 text-muted-foreground" }, "$words$pictures", s.said_at(q.at), tools).replace("aria-posinset=\"1\" aria-setsize=\"2\"", "aria-posinset=\"${i + 1}\" aria-setsize=\"$n\""))
+        for a in members(inner(raw, "attachments")) { if field(a, "type") == "image" { let x = Shot.of("t3-file:${field(a, "id")}", field(a, "name")); x.form = "thumb"; pictures.push(x.place()) } }
+        let task = if who.task.is_empty() { "" } else { "<button type=\"button\" data-slot=\"inline-button\" class=\"$NOW_BTN text-muted-foreground\" data-act=\"page\" data-id=\"${esc(task_address(who.task, s.machine_id()))}\">Open automation</button>" }
+        let sent = iso_ms(field(raw, "createdAt"))
+        let time = if raw.is_empty() { "" } else { "<span class=\"me-1 flex items-center gap-2 px-1 opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100\">$task<span class=\"me-1 shrink-0 whitespace-nowrap rounded-md text-muted-foreground text-xs tabular-nums pointer-events-auto static opacity-100\">${esc(s.said_at(if sent > 0 { sent } else { q.at }))}</span></span>" }
+        all.push(queue_row(q.run, i + 1, n, here, s.v_queue_said(q.run, who, queue_plain(who.text), pictures, here), "$time${s.v_queue_tools(i, who.kind == "guest", key, way)}"))
     }
-    let more = if many { "<div class=\"flex justify-end\">${p_talk_button("talk-queue-all", "", if s.talk.all_queued { "Show fewer" } else { "Show all $n queued" })}</div>" } else { "" }
-    "<section aria-label=\"$n queued message${if n == 1 { "" } else { "s" }}\" data-thread-queue=\"true\" class=\"relative mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 pb-4\"><span class=\"sr-only\" aria-live=\"polite\">$n queued</span><ol class=\"flex flex-col items-end gap-3\">$all</ol>$more</section>"
+    for i in known..std.num.max(shown, known) {
+        let o: view QOut = new[i - known]
+        let who = sender_of("{\"text\":${quote(o.text)}}")
+        let pictures = ""
+        for name in o.names { pictures.push("<button type=\"button\" class=\"size-8 overflow-hidden rounded-md border border-border/70 bg-background enabled:cursor-zoom-in\" aria-label=\"Preview ${esc(name)}\" disabled=\"\" data-act=\"media-open\"><span aria-label=\"${esc(name)}\" class=\"block size-full bg-muted/60\"></span></button>") }
+        let send = if way is .Shut { "" } else { p_talk_now("", "").replace(" title=\"\"", " disabled=\"\"") }
+        let foot = "$send<span class=\"flex items-center gap-1 px-1\">${icon("clock-3", "size-3")}Saving</span>${queue_tool("talk-queue-edit", "", "Edit queued message", "pencil", true)}${queue_tool("talk-queue-drop", "", "Remove queued message", "x", true)}"
+        all.push(queue_row(o.id, i + 1, n, false, s.v_queue_said(o.id, who, queue_plain(who.text), pictures, false), foot))
+    }
+    let more = if many { "<div class=\"self-end pe-1 text-xs pointer-coarse:[&_[data-slot=inline-button]]:relative pointer-coarse:[&_[data-slot=inline-button]]:after:absolute pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-x-1.5 pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-y-3.5\"><button type=\"button\" data-slot=\"inline-button\" class=\"$NOW_BTN text-muted-foreground\" aria-expanded=\"${yes(s.talk.all_queued)}\" aria-controls=\"thread-queue\" data-act=\"talk-queue-all\" data-hold-focus=\"\">${if s.talk.all_queued { "Show fewer" } else { "Show all $n queued" }}${icon("chevron-down", "size-3.5 transition-transform duration-150 motion-reduce:transition-none${if s.talk.all_queued { " rotate-180" } else { "" }}")}</button></div>" } else { "" }
+    "<section aria-label=\"$n queued message${if n == 1 { "" } else { "s" }}\" data-thread-queue=\"true\" class=\"relative mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 pb-4\"><span class=\"sr-only\" aria-live=\"polite\">$n queued</span><ol class=\"flex flex-col items-end gap-3\" id=\"thread-queue\">$all</ol>$more</section>"
+}
+
+// What the buttons do
+
+/// Sends one request about a queued message and waits for its answer before the next one.
+priv fn App.queue_ask(mut s: App, what: str, run: str, kind: str, more: str) {
+    let thread = s.open.clone()
+    if !s.host_of(thread).is_empty() { s.command(kind, thread, more); return }
+    s.talk.small.queue.busy = run.clone()
+    let _ = s.ask("talk:small:$what:$run", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"${s.fresh()}\",\"threadId\":${quote(thread)}$more}")
+}
+
+/// The answer, well or not. A message that could not be removed simply stays.
+pub fn App.queue_ended(mut s: App, what: str, run: str, why: str) {
+    if s.talk.small.queue.busy == run { s.talk.small.queue.busy = "" }
+    s.stale.push("queue:")
+    if why.is_empty() { return }
+    let because = small_why(why, "An error occurred.")
+    if what == "queue-send" { s.work_tell("Could not send queued message\n$because", "error") } else if what == "queue-move" { s.work_tell(because, "error") }
 }
 
 pub fn App.queue_event(mut s: App, name: str, id: str, value: str) -> bool {
     if name == "talk-resume" { s.resume(); return true }
     if !name.starts_with("talk-queue") { return false }
     s.stale.push("queue:")
+    let free = s.talk.small.queue.busy.is_empty()
     if name == "talk-queue-next" {
-        if !s.talk.queue.is_empty() && (s.running().is_empty() || s.talk.steers) && s.talk.queue[0].run != s.talk.editing { let first = s.talk.queue[0].run.clone(); return s.queue_event("talk-queue-now", first, "") }
+        if free && !s.talk.queue.is_empty() && s.talk.queue[0].run != s.talk.editing { let first = s.talk.queue[0].run.clone(); if s.queue_goes(first, true) { return s.queue_event("talk-queue-now", first, "") } }
         return true
     }
     if name == "talk-queue-last" {
-        if !s.talk.queue.is_empty() && s.talk.editing.is_empty() { let last = s.talk.queue[s.talk.queue.len() - 1].run.clone(); return s.queue_event("talk-queue-edit", last, "") }
+        if s.queue_edits() { s.talk.all_queued = true; let last = s.talk.queue[s.talk.queue.len() - 1].run.clone(); s.edit_open(last) }
         return true
     }
+    if name == "talk-queue-all" { s.talk.all_queued = !s.talk.all_queued; return true }
+    if name == "talk-queue-cancel" { if !s.edit_saving() { s.edit_close(true) }; return true }
     let run = quote(id)
     let at = s.queued_at(id)
-    let thread = s.open.clone()
+    let n = s.talk.queue.len()
     match name {
-        "talk-queue-all" => { s.talk.all_queued = !s.talk.all_queued },
-        "talk-queue-cancel" => { if !s.edit_saving() { s.edit_close(true) } },
-        "talk-queue-edit" => { if at != std.u64.MAX { s.edit_open(id) } },
-        "talk-queue-drop" => { if s.talk.editing == id { s.edit_close(true) }; s.command("queued-run.cancel", thread, ",\"runId\":$run") },
-        "talk-queue-now" => {
-            let active = s.running()
-            if active.is_empty() { s.command("queued-run.start", thread, ",\"runId\":$run") } else { s.command("queued-message.promote-to-steer", thread, ",\"queuedRunId\":$run,\"targetRunId\":${quote(active)}") }
+        "talk-queue-edit" => { if at != std.u64.MAX && free && !s.queue_guest(id) { s.edit_open(id) } },
+        "talk-queue-drop" => {
+            // A message that is being edited leaves the queue when it moves to the stash.
+            if !free && s.talk.editing != id { return true }
+            if s.talk.editing == id { s.edit_close(true) }
+            s.queue_ask("queue-drop", id, "queued-run.cancel", ",\"runId\":$run")
         },
-        "talk-queue-up" => { if at != std.u64.MAX && at > 0 { let before = quote(s.talk.queue[at - 1].run); s.command("queued-run.reorder", thread, ",\"runId\":$run,\"beforeRunId\":$before") } },
-        "talk-queue-down" => { if at != std.u64.MAX && at + 1 < s.talk.queue.len() { let before = if at + 2 < s.talk.queue.len() { quote(s.talk.queue[at + 2].run) } else { "null" }; s.command("queued-run.reorder", thread, ",\"runId\":$run,\"beforeRunId\":$before") } },
+        "talk-queue-now" => {
+            if !free || !s.queue_goes(id, false) { return true }
+            let active = s.queue_active()
+            if active == std.u64.MAX { s.queue_ask("queue-send", id, "queued-run.start", ",\"runId\":$run") } else { let into = quote(s.runs[active].id); s.queue_ask("queue-send", id, "queued-message.promote-to-steer", ",\"queuedRunId\":$run,\"targetRunId\":$into") }
+        },
+        "talk-queue-up" => { if free && at != std.u64.MAX && at > 0 { let before = quote(s.talk.queue[at - 1].run); s.queue_ask("queue-move", id, "queued-run.reorder", ",\"runId\":$run,\"beforeRunId\":$before") } },
+        "talk-queue-down" => {
+            if !free || at == std.u64.MAX || at + 1 >= n { return true }
+            // The last one that shows would move out of sight.
+            if n + s.queue_new().len() > 3 && at == 1 { s.talk.all_queued = true }
+            let before = if at + 2 < n { quote(s.talk.queue[at + 2].run) } else { "null" }
+            s.queue_ask("queue-move", id, "queued-run.reorder", ",\"runId\":$run,\"beforeRunId\":$before")
+        },
         _ => { return false },
     }
     true

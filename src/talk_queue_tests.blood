@@ -1,0 +1,119 @@
+namespace hemo
+
+priv const Q_TWO: str = "{\"id\":\"r2\",\"status\":\"queued\",\"queuePosition\":1,\"requestedAt\":\"2026-12-23T07:59:30.000Z\"},{\"id\":\"r3\",\"status\":\"queued\",\"queuePosition\":2,\"requestedAt\":\"2026-12-23T07:59:31.000Z\"}"
+
+priv fn q_turn(status: str) -> str { "{\"id\":\"r\",\"status\":\"$status\",\"startedAt\":\"2026-12-23T07:59:00.000Z\"}" }
+
+priv fn q_say(run: str, text: str, more: str) -> str { "{\"id\":\"m-$run\",\"runId\":\"$run\",\"role\":\"user\",\"text\":${quote(text)},\"createdAt\":\"2026-12-23T07:59:30.000Z\"$more}" }
+
+priv fn q_can(steers: bool) -> str { "{\"id\":\"x\",\"capabilities\":{\"turns\":{\"supportsActiveSteering\":$steers}}}" }
+
+priv fn q_app(runs: str, letters: str, session: str, items: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\",\"workspaceRoot\":\"/tmp/boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"One\"}]}}]}"))?
+    s.event("open", "t", "")
+    app_frame(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"providerSessions\":[$session],\"runs\":[$runs],\"messages\":[$letters],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"}$items]}}")?
+    s.menus.keys.rules.push(KeyRule { key: "mod+shift+enter", command: "thread.steerQueuedMessage", when: "" })
+    s.menus.keys.rules.push(KeyRule { key: "ctrl+enter", command: "thread.steerQueuedMessage", when: "" })
+    s.menus.keys.rules.push(KeyRule { key: "alt+arrowup", command: "thread.editQueuedMessage", when: "" })
+    s
+}
+
+priv fn q_both() -> str { "${q_say("r2", "Then this", "")},${q_say("r3", "And that", "")}" }
+
+test "a queued message goes into a turn that takes it, and into no other" {
+    let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(true), "")?
+    let v = s.v_queue()
+    assert v.contains("Send into the current turn (⌃Enter)") && v.contains("Send into the current turn\"") && v.contains("Edit in the composer (⌥↑)")
+    assert !q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(false), "")?.v_queue().contains("Send now")
+    // Before the agent has said what it can, a turn that is only starting waits for the message.
+    assert q_app("${q_turn("starting")},$Q_TWO", q_both(), "", "")?.v_queue().contains("Send now")
+    assert !q_app("${q_turn("starting")},$Q_TWO", q_both(), q_can(false), "")?.v_queue().contains("Send now")
+    // The agent is done and its files are being kept.
+    assert !q_app("${q_turn("waiting")},$Q_TWO", q_both(), q_can(true), "")?.v_queue().contains("Send now")
+    let idle = q_app("${q_turn("completed").replace("}", ",\"completedAt\":\"2026-12-23T07:59:20.000Z\"}")},$Q_TWO", q_both(), q_can(false), "")?
+    assert idle.v_queue().contains("Start a turn with this message (⌃Enter)")
+    let _ = app_out(mut idle)
+    idle.event("talk-queue-now", "r3", "")
+    assert app_out(mut idle).contains("queued-run.start")
+}
+
+test "after Stop only a command still moves, and a fresh session keeps its own turn" {
+    let halt = ",{\"id\":\"h\",\"runId\":\"r\",\"type\":\"run_interrupt_request\",\"ordinal\":2,\"status\":\"pending\"}"
+    let letters = "${q_say("r2", "Then this", "")},${q_say("r3", "/context all", "")}"
+    let v = q_app("${q_turn("running")},$Q_TWO", letters, q_can(true), halt)?.v_queue()
+    assert !v.contains("Send into the current turn") && v.contains("Move this command to the front of the queue")
+    let own = Q_TWO.replace("\"queuePosition\":1", "\"queuePosition\":1,\"freshContext\":true")
+    let w = q_app("${q_turn("running")},$own", q_both(), q_can(true), "")?.v_queue()
+    assert !w.contains("(⌃Enter)") && w.contains("Send into the current turn\"")
+    assert queue_slash(" /goal clear") && queue_slash("/compact") && !queue_slash("/src/a.ts") && !queue_slash("/") && !queue_slash("say /this")
+}
+
+test "a compaction is skipped by what waits behind it" {
+    let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(false), "")?
+    for i in mut s.items { if i.id == "u" { i.text = " /Compact " } }
+    assert s.v_queue().contains("Skip compaction and send this message (⌃Enter)")
+}
+
+test "one request at a time, and a refusal says why" {
+    let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(true), "")?
+    s.event("talk-queue-down", "r2", "")
+    let v = s.v_queue()
+    assert v.contains("disabled=\"\"") && s.talk.small.queue.busy == "r2"
+    let _ = app_out(mut s)
+    s.event("talk-queue-now", "r3", "")
+    s.event("talk-queue-drop", "r3", "")
+    assert !app_out(mut s).contains("dispatchCommand")
+    assert small_end(mut s, "talk:small:queue-move:r2", "The queue changed.")?
+    assert s.pages.work.said == "The queue changed." && s.talk.small.queue.busy.is_empty()
+    s.event("talk-queue-next", "", "")
+    assert small_end(mut s, "talk:small:queue-send:r2", "")?
+    assert s.pages.work.said == "Could not send queued message" && s.pages.work.said_more == "An error occurred."
+}
+
+test "a queued message says who it is from" {
+    let guest = q_say("r2", "[Ann asks] Look", ",\"context\":{\"guest\":{\"name\":\"Ann\",\"text\":\"Look\"}}")
+    let agent = q_say("r3", "All done\nin full", ",\"createdBy\":\"agent\",\"creationSource\":\"mcp\"")
+    let s = q_app("${q_turn("running")},$Q_TWO", "$guest,$agent", q_can(true), "")?
+    let v = s.v_queue()
+    assert v.contains(">Ann</p>") && v.contains(">Look</p>") && !v.contains("Ann asks") && v.contains("border-guest/50")
+    assert v.contains("aria-expanded=\"false\"") && v.contains(">All done</span>") && !v.contains("in full")
+    s.event("talk-more", "r3", "")
+    assert s.v_queue().contains("in full</p>")
+    s.event("talk-queue-edit", "r2", "")
+    assert s.talk.editing.is_empty() && s.queue_edits()
+}
+
+test "what a helper reports back is not in the queue" {
+    let s = q_app("${q_turn("running")},$Q_TWO", "${q_say("r2", "Then this", "")},${q_say("r3", "Report", ",\"delegatedCompletion\":{\"taskId\":\"k\"}")}", q_can(true), "")?
+    assert s.v_queue().contains("aria-label=\"1 queued message\"") && !s.v_queue().contains("Report")
+}
+
+test "a message being edited keeps its words and says where it is" {
+    let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(true), "")?
+    s.event("talk-queue-last", "", "")
+    let v = s.v_queue()
+    assert s.talk.editing == "r3" && v.contains(">And that</p>") && v.contains("Editing in the composer") && v.contains("aria-label=\"Cancel editing queued message\"") && v.contains("aria-current=\"true\"")
+    assert !s.queue_edits()
+}
+
+test "a long queue shows two and a message on its way says so" {
+    let four = "$Q_TWO,{\"id\":\"r4\",\"status\":\"queued\",\"queuePosition\":3},{\"id\":\"r5\",\"status\":\"queued\",\"queuePosition\":4,\"queueHeld\":true},{\"id\":\"r6\",\"status\":\"queued\",\"queuePosition\":5}"
+    let s = q_app("${q_turn("running")},$four", q_both(), q_can(true), "")?
+    assert s.talk.held
+    s.queue_out("m-new", "One more")
+    assert s.v_queue().contains("Show all 6 queued") && !s.v_queue().contains("Saving")
+    s.event("talk-queue-down", "r3", "")
+    let v = s.v_queue()
+    assert v.contains("Show fewer") && v.contains("Saving") && v.contains(">One more</p>") && v.contains("6 of 6, not sent")
+    app_frame(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"message.updated\",\"payload\":{\"id\":\"m-new\",\"runId\":\"r7\",\"role\":\"user\",\"text\":\"One more\"}}}")?
+    assert !s.v_queue().contains("Saving")
+}
+
+test "references of a queued message are names" {
+    assert queue_plain("\n\nLook at [a.md](t3-context://v1/file/file_k1) now \n") == "Look at a.md now"
+    assert queue_plain("  one\n    two\n") == "  one\n    two" && queue_plain("  /goal\nx") == "/goal\nx"
+    assert links_plain("see [docs](https://a.example) and [b.ts](/x/b.ts)") == "see [docs](https://a.example) and b.ts"
+}

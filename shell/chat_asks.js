@@ -8,7 +8,7 @@ Object.assign(extra, {
   'ask-gone': id => kept.delete(id),
   'ask-fill': v => { const cut = v.indexOf('\n'), e = document.getElementById('ask-' + v.slice(0, cut)); if (e) { put(e, v.slice(cut + 1)); e.focus() } },
 })
-document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-ask-eye]')) e.preventDefault() })
+document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-ask-eye],[data-hold-focus]')) e.preventDefault() })
 // Showing a value keeps the caret where it was.
 document.addEventListener('click', e => {
   const eye = e.target.closest?.('[data-ask-eye]')
