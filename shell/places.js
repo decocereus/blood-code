@@ -1,6 +1,6 @@
 // The machines saved on this device with every address each is reached at. T3 Code's list and Blood Code's own are read and changed here;
 // what an address is called, where it goes in the order and what goes with it is decided in src/places*.blood.
-import { extra } from './main.js'; import { apiAt, catalog, forget, keepCatalog, keepPairs, pair, pairId, pairs, refused, routeId, used } from './link.js'
+import { extra } from './main.js'; import { about, apiAt, bootstrapEnvs, catalog, forget, keepCatalog, keepPairs, pair, pairId, pairs, refused, routeId, served, used } from './link.js'
 const app = window.hemo, find = s => document.querySelector(s), say = (...a) => app.event(...a)
 const text = e => e.why ? JSON.stringify(e.why) : e.message ?? String(e)
 
@@ -15,7 +15,76 @@ export async function places() {
   for (const m of out.values()) { for (const r of m.routes) { r.used = r.id === used.get(m.id); r.refused = refused.has(m.id + '\n' + r.id) } }
   return [...out.values()]
 }
-const tell = async () => say('places', '', JSON.stringify(await places()))
+const normUrl = (raw, ok) => {
+  try {
+    const u = new URL(raw)
+    if (!ok.includes(u.protocol) || u.username || u.password || u.search || u.hash) return ''
+    return u.href.replace(/\/+$/, '')
+  } catch { return '' }
+}
+const cleanTarget = t => {
+  if (!t || typeof t !== 'object') return null
+  if (t._tag === 'PrimaryConnectionTarget') {
+    const httpBaseUrl = normUrl(t.httpBaseUrl, ['http:', 'https:']), wsBaseUrl = normUrl(t.wsBaseUrl, ['ws:', 'wss:'])
+    return t.environmentId && httpBaseUrl && wsBaseUrl ? { _tag: 'PrimaryConnectionTarget', environmentId: t.environmentId, httpBaseUrl, wsBaseUrl } : null
+  }
+  if (t._tag === 'RelayConnectionTarget') return t.environmentId ? { _tag: 'RelayConnectionTarget', environmentId: t.environmentId } : null
+  if (t._tag === 'BearerConnectionTarget' || t._tag === 'SshConnectionTarget') return t.environmentId && t.connectionId ? { _tag: t._tag, environmentId: t.environmentId, connectionId: t.connectionId } : null
+  return null
+}
+const cleanProfile = p => {
+  if (!p || typeof p !== 'object') return null
+  if (p._tag === 'BearerConnectionProfile') {
+    const httpBaseUrl = normUrl(p.httpBaseUrl, ['http:', 'https:']), wsBaseUrl = normUrl(p.wsBaseUrl, ['ws:', 'wss:'])
+    return p.connectionId && httpBaseUrl && wsBaseUrl ? { _tag: 'BearerConnectionProfile', connectionId: p.connectionId, httpBaseUrl, wsBaseUrl, ...(p.learned ? { learned: true } : {}) } : null
+  }
+  if (p._tag === 'SshConnectionProfile' && p.target && typeof p.target === 'object') {
+    const s = p.target
+    return { _tag: 'SshConnectionProfile', connectionId: p.connectionId, target: { alias: s.alias ?? null, hostname: s.hostname ?? null, username: s.username ?? null, port: s.port ?? null } }
+  }
+  return null
+}
+// Exact normalized endpoint identities for PR routing trust, matching T3 Code's pullRequestRoutingPermissions.ts.
+let endsSeq = 0, endsLast = 0, endsWant = 0
+const ends = async (gen = '') => {
+  const gNum = parseInt(gen, 10) || 0
+  if (gNum > endsWant) endsWant = gNum
+  const seq = ++endsSeq
+  const c = await catalog(), T = c?.targets ?? [], out = [], seenIds = new Set()
+  const own = await served()
+  if (own?.id) {
+    const h = normUrl(location.origin, ['http:', 'https:']), w = normUrl(location.origin.replace(/^http/, 'ws'), ['ws:', 'wss:'])
+    if (h && w) { out.push({ target: { _tag: 'PrimaryConnectionTarget', environmentId: own.id, httpBaseUrl: h, wsBaseUrl: w }, profile: null }); seenIds.add(own.id) }
+  }
+  for (const e of window.desktopBridge?.getLocalEnvironmentBootstraps?.() ?? []) {
+    if (!e?.httpBaseUrl || !e?.wsBaseUrl) continue
+    const envId = bootstrapEnvs.get(e.id) ?? about.get(e.id)?.environmentId
+    if (!envId) continue
+    const h = normUrl(e.httpBaseUrl, ['http:', 'https:']), w = normUrl(e.wsBaseUrl, ['ws:', 'wss:'])
+    if (!h || !w) continue
+    seenIds.add(envId)
+    if (e.id === 'primary') out.push({ target: { _tag: 'PrimaryConnectionTarget', environmentId: envId, httpBaseUrl: h, wsBaseUrl: w }, profile: null })
+    else { const cid = `local:${e.id}`; out.push({ target: { _tag: 'BearerConnectionTarget', environmentId: envId, connectionId: cid }, profile: { _tag: 'BearerConnectionProfile', connectionId: cid, httpBaseUrl: h, wsBaseUrl: w } }) }
+  }
+  for (const t of T) {
+    const ct = cleanTarget(t); if (!ct) continue
+    seenIds.add(ct.environmentId)
+    const cp = cleanProfile(c.profiles?.find(p => p.connectionId === t.connectionId))
+    out.push({ target: ct, profile: cp })
+  }
+  for (const p of pairs()) {
+    if (seenIds.has(p.id)) continue
+    const h = normUrl(p.http, ['http:', 'https:']), w = normUrl(p.http.replace(/^http/, 'ws'), ['ws:', 'wss:'])
+    if (!h || !w) continue
+    const cid = pairId(p)
+    out.push({ target: { _tag: 'BearerConnectionTarget', environmentId: p.id, connectionId: cid }, profile: { _tag: 'BearerConnectionProfile', connectionId: cid, httpBaseUrl: h, wsBaseUrl: w } })
+  }
+  if (seq < endsLast) return
+  endsLast = seq
+  say('routing-ends', `${endsWant}:${seq}`, JSON.stringify(out))
+}
+const tell = async () => { await ends(); say('places', '', JSON.stringify(await places())) }
+addEventListener('storage', e => { if (e.key === null || e.key.startsWith('t3code:github-routing:')) say('routing-trust', e.key ?? '', '') })
 const again = async () => { await extra.repick?.(); await tell() }
 
 // Leaves a machine with these addresses in this order. What an address needed goes with it, and nothing left means the machine is forgotten.
@@ -39,6 +108,7 @@ const ask = async (id, path, body) => {
 }
 Object.assign(extra, {
   places: () => tell().catch(() => {}),
+  'routing-ends': g => ends(g).catch(() => { const gNum = parseInt(g, 10) || 0; if (gNum > endsWant) endsWant = gNum; const seq = ++endsSeq; if (seq >= endsLast) { endsLast = seq; say('routing-ends', `${endsWant}:${seq}`, '[]') } }),
   placeWays: async v => { const [id, ...ways] = JSON.parse(v); try { await keep(id, ways); await tell(); say('place-kept', id) } catch (e) { await tell().catch(() => {}); say('place-unkept', id, text(e)) } },
   placeDrop: async id => { try { await keep(id, [], true); say('place-gone', id); await tell(); extra.unpair(id) } catch (e) { say('place-stays', id, text(e)) } },
   // `want` is the machine an address has to lead to. Without it the address may not be one of a machine that is saved already.

@@ -1,5 +1,5 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
-import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { openMic } from './desktop.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
@@ -51,8 +51,8 @@ async function choose(list) {
   return list.find(id => !id || have.some(d => d.deviceId === id)) ?? ''
 }
 async function open(m) {
-  const id = await choose(m.mics), any = () => navigator.mediaDevices.getUserMedia({ audio: true })
-  const s = await (id ? navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: id } } }).catch(e => { if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') throw e; return any() }) : any())
+  const id = await choose(m.mics)
+  const s = await openMic(id, m.cut.signal)
   if (ear !== m) { s.getTracks().forEach(t => t.stop()); return false }
   m.stream = s; const gone = () => bad(m, wrong('microphone-disconnected', 'retry', 'The microphone disconnected.')), late = () => { m.hush ??= setTimeout(gone, 1000) }
   for (const t of s.getTracks()) { t.addEventListener('ended', gone); t.addEventListener('mute', late); t.addEventListener('unmute', () => { clearTimeout(m.hush); m.hush = undefined }); if (t.readyState === 'ended') gone(); else if (t.muted) late() }

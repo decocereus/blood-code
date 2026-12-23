@@ -1,8 +1,9 @@
 // Updates: what this device may do on each machine, and the desktop app's own update. What it means is decided in src/update*.blood.
 import { extra } from './main.js'; import { apiAt } from './link.js'
 const app = window.hemo, bridge = window.desktopBridge, KEPT = 'blood:updated', words = e => e?.message || String(e ?? ''), not = (title, why, else_) => app.event('up-app-not', '', `${title}: ${why || else_}`)
-extra['up-may'] = async id => {
-  try { const mine = document.querySelector('[data-up-here]')?.dataset.upHere ?? '', r = await apiAt(id === mine ? '' : id, '/api/auth/session'), s = await r.json(); app.event('up-may', id, (s.permissions ?? s.scopes ?? []).join()); if (s.authenticated && s.permissions) app.event('life-grants', id, s.permissions.join()) } catch { }
+extra['up-may'] = async raw => {
+  const [id, gen] = String(raw ?? '').split('\t'), back = gen ? `${id}\t${gen}` : id
+  try { const mine = document.querySelector('[data-up-here]')?.dataset.upHere ?? '', r = await apiAt(id === mine ? '' : id, '/api/auth/session'), s = await r.json(); app.event('up-may', back, (s.permissions ?? s.scopes ?? []).join()); if (s.authenticated && s.permissions) app.event('life-grants', id, s.permissions.join()) } catch { app.event('up-may-fail', back, '') }
 }
 const tell = s => { if (s) app.event('up-app', '', JSON.stringify(s)) }
 // An app can refuse to restart after it said yes; it then says so as a later state. When it works, this page is gone.

@@ -1,6 +1,6 @@
 // Files on their way into a message: what kind each is, pictures made small enough, and the uploads. What is taken and
 // what is said about it is decided in src/comp_files.blood.
-import { extra } from './main.js'; import { stow, drop } from './menus_keep.js'
+import { extra, hello } from './main.js'; import { stow, drop } from './menus_keep.js'
 const app = window.hemo, find = q => document.querySelector(q)
 export const held = new Map()
 const GENERIC = /^(|application\/octet-stream|binary\/octet-stream|application\/unknown|video\/mp2t|video\/vnd\.dlna\.mpeg-tts)$/
@@ -77,16 +77,19 @@ extra.hold = hold
 extra['unprep'] = k => making.delete(k)
 
 const going = new Map(), states = new Map()
+hello.push(() => { for (const x of going.values()) x.abort(); going.clear() })
 Object.assign(extra, {
   // Uploads go straight to the server; the address it gave is good for one file.
   upload: v => {
-    const { key, id, url } = JSON.parse(v), f = held.get(key), x = new XMLHttpRequest(), at = performance.now(), from = Date.now(); if (!f) return setTimeout(() => app.event('menus-held-bad', key, 'Original file is no longer available'))
+    const { key, id, url, machine, seq } = JSON.parse(v), f = held.get(key), x = new XMLHttpRequest(), at = performance.now(), from = Date.now()
+    const tag = machine !== undefined && seq !== undefined ? `\t${machine}\t${seq}` : ''
+    if (!f) return setTimeout(() => app.event('menus-held-bad', key, 'Original file is no longer available' + tag))
     let shown = -1; going.get(key)?.abort(); going.set(key, x)
-    const bad = w => { if (going.get(key) === x) { going.delete(key); app.event('menus-held-bad', key, w) } }
+    const bad = w => { if (going.get(key) === x) { going.delete(key); app.event('menus-held-bad', key, w + tag) } }
     x.open('POST', new URL(url, window.hemoServer ?? location.origin)); x.timeout = 30000; x.setRequestHeader('content-type', f.type || 'application/octet-stream')
     // The time runs from the start; every sign of progress moves its end, so a large file may take as long as it needs.
-    x.upload.onprogress = e => { x.timeout = Math.ceil(performance.now() - at) + 30000; const n = e.total ? Math.min(99, Math.floor(e.loaded / e.total * 100)) : 0; if (n !== shown && Date.now() - from > 150) { shown = n; app.event('comp-up', key, String(n)) } }
-    x.onload = () => { if (x.status < 200 || x.status > 299) return bad(`Upload rejected (${x.status})`); if (going.get(key) === x) going.delete(key); app.event('menus-held-up', key, id) }
+    x.upload.onprogress = e => { if (going.get(key) !== x) return; x.timeout = Math.ceil(performance.now() - at) + 30000; const n = e.total ? Math.min(99, Math.floor(e.loaded / e.total * 100)) : 0; if (n !== shown && Date.now() - from > 150) { shown = n; app.event('comp-up', key, String(n) + tag) } }
+    x.onload = () => { if (going.get(key) !== x) return; if (x.status < 200 || x.status > 299) return bad(`Upload rejected (${x.status})`); going.delete(key); app.event('menus-held-up', key, id + tag) }
     x.onerror = () => bad('Upload failed'); x.ontimeout = () => bad('Upload timed out'); x.send(f)
   },
   'drop-file': k => { going.get(k)?.abort(); going.delete(k); held.delete(k); states.delete(k); drop([k]); extra.pen?.()?.cut(raw => raw.includes(`_${k})`)) },

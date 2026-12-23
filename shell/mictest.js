@@ -1,5 +1,5 @@
 // Trying a microphone on the voice page: records ten seconds, shows how loud it is and plays it back. The sound never leaves this page.
-import { extra } from './main.js'
+import { extra } from './main.js'; import { openMic } from './desktop.js'
 const app = window.hemo, find = s => document.querySelector(s), MOST = 10, still = matchMedia('(prefers-reduced-motion: reduce)')
 let take = null, tape = null, state = {}
 const tell = v => { state = v; setTimeout(() => app.event('set-mic-test', '', v.phase || v.wrong ? JSON.stringify(v) : '')) }
@@ -7,7 +7,7 @@ const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(
 const drop = () => { if (!tape) return; tape.sound.pause(); URL.revokeObjectURL(tape.sound.src); tape = null }
 const release = () => { const t = take; take = null; if (!t) return; clearTimeout(t.end); clearInterval(t.beat); if (t.recorder && t.recorder.state !== 'inactive') t.recorder.stop(); t.stream?.getTracks().forEach(x => x.stop()); t.context?.close().catch(() => { }) }
 // The chosen microphone, or any when it is gone.
-const open = async id => { try { return await navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { exact: id } } : true }) } catch (e) { if (!id || !/^(OverconstrainedError|NotFoundError)$/.test(e?.name)) throw e; return navigator.mediaDevices.getUserMedia({ audio: true }) } }
+const open = id => openMic(id)
 const play = () => {
   const { sound, long } = tape, at = Math.min(sound.currentTime, long), part = long > 0 ? at / long * 100 : 0, bar = find('[data-mic-place]'), said = find('[data-mic-clock]')
   if (bar) { bar.value = at; bar.style.background = `linear-gradient(to right, var(--primary) ${part}%, var(--muted) ${part}%)` } if (said) said.textContent = `${clock(sound.currentTime)} / ${clock(long)}`

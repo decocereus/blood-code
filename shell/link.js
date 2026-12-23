@@ -38,12 +38,13 @@ export async function ask(step, url, o = {}, more = {}) {
 const post = (url, headers, form, more) => ask('host', url, { method: 'POST', headers, body: form && new URLSearchParams(form) }, more)
 // Every machine says who it is and which protocol it speaks. It has to be the one that was saved, and one this page understands.
 export async function known(id, http, more) {
-  const d = await ask('host', new URL('/.well-known/t3/environment', http), {}, more)
-  if (id && d.environmentId !== id) throw wrong('other', { ...more, actual: d.environmentId, expected: id })
-  if ((d.orchestrationProtocolVersion ?? 1) !== 2) throw wrong('version', { ...more, body: d })
+  const targetUrl = new URL('/.well-known/t3/environment', http).href
+  const d = await ask('host', targetUrl, {}, { ...more, url: targetUrl })
+  if (id && d.environmentId !== id) throw wrong('other', { ...more, url: targetUrl, actual: d.environmentId, expected: id })
+  if ((d.orchestrationProtocolVersion ?? 1) !== 2) throw wrong('version', { ...more, url: targetUrl, body: d })
   about.set(id ?? d.environmentId, d); return d
 }
-export const about = new Map()
+export const about = new Map(), bootstrapEnvs = new Map()
 const trade = (http, token, type, extra, headers = {}, more) => post(new URL('/oauth/token', http), headers, { grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: token, subject_token_type: type, requested_token_type: ACCESS, ...extra }, more)
 
 // The machine in use, asked over HTTP with the same sign-in. Other machines get sockets too, so main.js says which one it is.
@@ -198,7 +199,7 @@ export const served = () => serving ??= (async () => {
   if (bridge() || native() || !/^https?:$/.test(location.protocol)) return
   try {
     const r = await fetch('/api/auth/session', { credentials: 'include' }), s = r.ok && r.headers.get('content-type')?.includes('json') && await r.json(); if (!s) return
-    if (!s.authenticated) { if (!/^\/(pair|guest)\/?$/.test(location.pathname)) location.replace('/pair'); return }
+    if (!s.authenticated) { if (!/^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname)) location.replace('/pair'); return }
     const d = await known(undefined, location.origin), to = new URL('/ws', location.origin.replace(/^http/, 'ws'))
     to.searchParams.set('orchestrationProtocol', '2'); to.searchParams.set('clientCapabilities', 'settingsSecretReferences')
     return { id: d.environmentId, label: d.label, local: true, socket: async () => { await known(d.environmentId, location.origin); return seat(to.href, { http: location.origin, cookie: true }) } }
@@ -206,7 +207,14 @@ export const served = () => serving ??= (async () => {
 })()
 async function theirs() {
   const out = [], b = bridge(), own = await served(); if (own) return [own]; if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
-  for (const e of b.getLocalEnvironmentBootstraps?.() ?? []) if (e.httpBaseUrl && e.bootstrapToken) out.push({ id: e.id, label: e.label ?? 'This device', local: true, socket: async () => bearerSocket(e.httpBaseUrl, e.wsBaseUrl, (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token) })
+  for (const e of b.getLocalEnvironmentBootstraps?.() ?? []) if (e.httpBaseUrl && e.bootstrapToken) {
+    about.delete(e.id); bootstrapEnvs.delete(e.id)
+    const desc = await known(undefined, e.httpBaseUrl).catch(() => null)
+    if (!desc) continue
+    about.set(e.id, desc); bootstrapEnvs.set(e.id, desc.environmentId)
+    const envId = desc.environmentId
+    out.push({ id: envId, backendId: e.id, label: e.label ?? desc.label ?? 'This device', local: true, primary: e.id === 'primary', socket: async () => { about.delete(e.id); bootstrapEnvs.delete(e.id); const live = await known(envId, e.httpBaseUrl); about.set(e.id, live); bootstrapEnvs.set(e.id, live.environmentId); const tok = e.id === 'primary' ? (await (await import('./desktop.js')).bearer().catch(() => null)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token; return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok) } })
+  }
   let c; try { c = JSON.parse(await b.getConnectionCatalog?.() ?? 'null') } catch { } if (!c) return out
   const seen = new Map()
   for (const t of c.targets ?? []) {

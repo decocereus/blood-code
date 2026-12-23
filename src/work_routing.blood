@@ -11,7 +11,7 @@ pub struct RouteJob {
     /// Reading what is trusted before going on: "trust" (whether to route at all), "visit" (before `seat` is asked who it is), "grant" (before it is asked to answer).
     stage: str
     /// The readings of what is trusted that it waits for: the machine and the number of the reading.
-    need: Vec<(str, u64)>
+    need: Vec<(str, u64)>, need_ends: u64
     /// Whose account the origin reads the repository with.
     who: str
     /// Machines still to try. `seat` is asked now, `ticket` is what its answer comes back with.
@@ -42,10 +42,12 @@ pub struct Routing {
     kept: Map<str, str>, seen: str, reads: Map<str, RouteReads>, saving: Map<str, RouteSave>
     /// Repositories whose host a machine does not know, while the connection to it lasts.
     blind: Vec<(str, str)>, session: u64, own: str
+    /// Monotonic generation for catalog/SSH endpoint revalidation (`routing-ends`).
+    ends_sent: u64, ends_got: u64, ends_js: u64
     out: Vec<RouteOut>
 }
 
-pub fn Routing.new() -> Routing { Routing { jobs: [], tickets: 0, used: [], ties: [], kept: Map.new(), seen: "", reads: Map.new(), saving: Map.new(), blind: [], session: 0, own: "", out: [] } }
+pub fn Routing.new() -> Routing { Routing { jobs: [], tickets: 0, used: [], ties: [], kept: Map.new(), seen: "", reads: Map.new(), saving: Map.new(), blind: [], session: 0, own: "", ends_sent: 0, ends_got: 0, ends_js: 0, out: [] } }
 
 /// T3's own name for what is stored, so both frontends keep and revoke the same trust.
 pub const ROUTE_KEPT: str = "t3code:github-routing:"
@@ -77,7 +79,9 @@ priv fn route_host_plain(host: str) -> bool {
             for i in 0..part.len() { let c = part.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
         }
         // The longest run of zeros is left out, and only one of two or more.
-        return !inner.contains(":::") && !":$inner:".contains(":0:0:") && (if gaps { n < 7 } else { n == 8 })
+        let gap1 = inner.find("::") ?? std.u64.MAX
+        let multi_gap = gap1 != std.u64.MAX && inner[gap1 + 2..inner.len()].contains("::")
+        return !multi_gap && !inner.contains(":::") && !":$inner:".contains(":0:0:") && (if gaps { n < 7 } else { n == 8 })
     }
     let labels: Vec<str> = [l.clone() for l in host.split(".")]
     for l in labels {
@@ -109,7 +113,21 @@ pub fn route_href(url: str, schemes: str) -> str {
     }
     let name: str = if host.ends_with("]") { host.clone() } else { host[0..host.rfind(":") ?? host.len()].clone() }
     if !route_host_plain(name) { return "" }
-    for i in 0..path.len() { let c = path.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || "/-_.~!$$&'()*+,;=:@".contains(std.text.from_scalar(c.to_u32()))) { return "" } }
+    let pi: u64 = 0
+    while pi < path.len() {
+        let c = path.byte(pi)
+        if c == '%' {
+            if pi + 2 >= path.len() { return "" }
+            let (h1, h2) = (path.byte(pi + 1), path.byte(pi + 2))
+            let ok1 = (h1 >= '0' && h1 <= '9') || (h1 >= 'a' && h1 <= 'f') || (h1 >= 'A' && h1 <= 'F')
+            let ok2 = (h2 >= '0' && h2 <= '9') || (h2 >= 'a' && h2 <= 'f') || (h2 >= 'A' && h2 <= 'F')
+            if !ok1 || !ok2 { return "" }
+            pi += 3
+            continue
+        }
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || "/-_.~!$$&'()*+,;=:@".contains(std.text.from_scalar(c.to_u32()))) { return "" }
+        pi += 1
+    }
     for part in path.split("/") { if part == "." || part == ".." { return "" } }
     while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
     "$scheme://$host$path"
@@ -237,7 +255,7 @@ priv fn App.route_recalled(mut s: App, id: str, value: str) {
     if s.routing.saving.get_view(id) is .Some(w) {
         if r.got >= w.at { let lost = w.want != value; let _ = s.routing.saving.remove(id); if lost { s.work_tell("Could not save pull request routing permission", "error") } }
     }
-    let ready: Vec<u64> = [j.n for j in s.routing.jobs if !j.need.is_empty() && !j.need.any({ w => s.route_reads(w.0).got < w.1 })]
+    let ready: Vec<u64> = [j.n for j in s.routing.jobs if (!j.need.is_empty() || j.need_ends > 0) && !j.need.any({ w => s.route_reads(w.0).got < w.1 }) && (s.routing.ends_got >= j.need_ends || ((j.stage == "grant" || j.stage == "visit") && !s.route_allowed(j.origin, j.seat, j.write)))]
     for n in ready { if s.route_at(n) != std.u64.MAX { s.route_read(n) } }
 }
 
@@ -249,8 +267,15 @@ priv fn App.route_await(mut s: App, n: u64, stage: str, seats: Vec<str>) {
     let ids: Vec<str> = [s.route_id(origin)]
     for seat in seats { ids.push(s.route_id(seat)) }
     for id in ids { let at = s.route_recall(id); need.push((id.clone(), at)) }
+    let need_ends: u64 = 0
+    if stage == "grant" || stage == "visit" {
+        s.routing.ends_sent += 1
+        need_ends = s.routing.ends_sent
+        s.dom.tell('J', "routing-ends", "$need_ends")
+    }
     s.routing.jobs[i].stage = stage.clone()
     s.routing.jobs[i].need = need
+    s.routing.jobs[i].need_ends = need_ends
     s.routing.jobs[i].until = s.now + 2000
 }
 
@@ -258,6 +283,7 @@ priv fn App.route_await(mut s: App, n: u64, stage: str, seats: Vec<str>) {
 priv fn App.route_read(mut s: App, n: u64) {
     let i = s.route_at(n)
     s.routing.jobs[i].need = []
+    s.routing.jobs[i].need_ends = 0
     s.routing.jobs[i].until = 0
     let j = s.routing.jobs[i].clone()
     if j.stage == "trust" {
@@ -312,10 +338,10 @@ const ROUTE_LATE: str = "The environment did not respond to the PR request."
 /// What waited for the last connection of the machine in use is over: each such question failed, once. When another machine is in use, nothing of the last one goes on.
 priv fn App.route_fresh(mut s: App) {
     let own = s.machine_id()
-    if s.routing.session == s.shell && s.routing.own == own { return }
+    let disconnected = s.lost
+    if !disconnected && s.routing.session == s.shell && s.routing.own == own { return }
     let turned = s.routing.own != own
-    s.routing.session = s.shell
-    s.routing.own = own
+    if !disconnected { s.routing.session = s.shell; s.routing.own = own }
     s.routing.blind.retain { b => !b.0.is_empty() && !turned }
     if turned { s.routing.used = [] }
     let old: Vec<str> = [n.clone() for (n, k) in s.kit.asks.entries() if k.starts_with("route:")]
@@ -343,7 +369,7 @@ priv fn App.route_holds(mut s: App, origin: str, kind: str, method: str, load: s
     if others.is_empty() && (way == "read" || !s.routing.used.any({ u => u.origin == origin })) { return 0 }
     s.next += 1
     let n = s.next
-    s.routing.jobs.push(RouteJob { n, origin: origin.clone(), kind: kind.clone(), method: method.clone(), load: load.clone(), write: way == "write", stage: "", need: [], who: "", left: [], seat: origin.clone(), ticket: 0, asks: "", until: 0, bad: "", late: false, plain: false })
+    s.routing.jobs.push(RouteJob { n, origin: origin.clone(), kind: kind.clone(), method: method.clone(), load: load.clone(), write: way == "write", stage: "", need: [], need_ends: 0, who: "", left: [], seat: origin.clone(), ticket: 0, asks: "", until: 0, bad: "", late: false, plain: false })
     // What was read of them before is only a reason to ask: nothing goes to another machine before it was read again.
     if others.is_empty() { s.route_plain(n) } else { s.route_await(n, "trust", others) }
     n
@@ -354,6 +380,7 @@ priv fn App.route_at(s: App, n: u64) -> u64 { for i in 0..s.routing.jobs.len() {
 /// Sends without holding back. False when nothing was sent, because the machine cannot be reached.
 priv fn App.route_put(mut s: App, seat: str, ticket: u64, method: str, load: str) -> bool {
     if seat.is_empty() {
+        if s.lost || s.shell == 0 { return false }
         s.next += 1
         s.kit.asks.insert("${s.next}", "route:$ticket")
         s.dom.tell('S', "{\"_tag\":\"Request\",\"id\":\"${s.next}\",\"tag\":\"$method\",\"payload\":$load,\"headers\":[]}", "")
@@ -614,7 +641,7 @@ pub fn App.route_tick(mut s: App) {
     if !s.routing.blind.is_empty() { let down: Vec<str> = [b.0.clone() for b in s.routing.blind if !b.0.is_empty() && !s.up_on(b.0)]; s.routing.blind.retain { b => !down.contains(b.0) } }
     let over: Vec<(u64, str, bool)> = []
     for j in s.routing.jobs {
-        if j.ticket == 0 && j.need.is_empty() { continue }
+        if j.ticket == 0 && j.need.is_empty() && j.need_ends == 0 { continue }
         if j.until > 0 && s.now >= j.until { over.push((j.n, ROUTE_LATE.clone(), true)); continue }
         if j.seat.is_empty() || j.ticket == 0 { continue }
         let k = s.link_of(j.seat)
@@ -624,9 +651,10 @@ pub fn App.route_tick(mut s: App) {
     for (n, why, late) in over {
         let i = s.route_at(n)
         if i == std.u64.MAX { continue }
-        if !s.routing.jobs[i].need.is_empty() {
+        if !s.routing.jobs[i].need.is_empty() || s.routing.jobs[i].need_ends > 0 {
             // What is trusted could not be read, so nobody else is asked.
             s.routing.jobs[i].need = []
+            s.routing.jobs[i].need_ends = 0
             s.routing.jobs[i].until = 0
             if s.routing.jobs[i].stage == "trust" { s.route_plain(n) } else { s.route_next(n) }
             continue
@@ -642,7 +670,20 @@ pub fn App.route_tick(mut s: App) {
 pub fn App.route_event(mut s: App, name: str, id: str, value: str) -> bool {
     match name {
         // How every machine is reached, from T3's catalog: a list of `{target, profile}`. Anything else leaves nobody trusted.
-        "routing-ends" => { s.routing.ties = route_ties(value) },
+        // `id` may be "" (unit tests), "<gen>", or "<gen>:<js_seq>" from shell/places.js.
+        "routing-ends" => {
+            let colon = id.find(":") ?? id.len()
+            let g = id[0..colon].parse_u64() ?? 0
+            let js_seq = if colon < id.len() { id[colon + 1..id.len()].parse_u64() ?? 0 } else { 0 }
+            if js_seq > 0 && js_seq < s.routing.ends_js { return true }
+            if g > 0 && g < s.routing.ends_got { return true }
+            if g == 0 && s.routing.ends_got < s.routing.ends_sent { return true }
+            if js_seq > s.routing.ends_js { s.routing.ends_js = js_seq }
+            if g > s.routing.ends_got { s.routing.ends_got = g }
+            s.routing.ties = route_ties(value)
+            let ready: Vec<u64> = [j.n for j in s.routing.jobs if (!j.need.is_empty() || j.need_ends > 0) && !j.need.any({ w => s.route_reads(w.0).got < w.1 }) && s.routing.ends_got >= j.need_ends]
+            for n in ready { if s.route_at(n) != std.u64.MAX { s.route_read(n) } }
+        },
         // Another window changed what is kept: `id` is the key, empty for all of them.
         "routing-trust" => s.route_synced(id),
         "place-gone" => { s.route_suspend(id); s.dom.tell('J', "comp-drop", "$ROUTE_KEPT$id"); return false },

@@ -270,4 +270,30 @@ setInterval(reread, 5e3); addEventListener('focus', () => reread(true)); documen
 for (const n of ['pointerdown', 'pointermove', 'keydown', 'wheel']) document.addEventListener(n, () => { const was = stirred; stirred = Date.now(); if (stirred - was >= away) reread(true) }, { passive: true })
 // The rest of the changes is asked for when the reader is near their end.
 const rest = new IntersectionObserver(l => { if (l.at(-1).isIntersecting) app.event('work-rest') }, { rootMargin: '240px' })
-const recall = () => { for (const key of ['t3.pullRequests.preferences', 't3.pullRequests.savedViews', 't3.issues.preferences', 't3.issues.savedViews', 't3code:issue-panel-width', 't3code.linkedPullRequestsSort', 't3code:pull-request-comment-filter:v1', 't3code:pull-request-panel-width', 't3code.pullRequestFileTreeOpen', 't3code.diffHideTestFiles', 't3code:diff-file-tree-width', 't3code:pull-request-merge-method']) { const v = localStorage.getItem(key); if (v) app.event('work-kept', key, v) }; app.event('work-kept') }; recall(); hello.push(recall)
+let starWait, starOff
+extra.workStarIdle = ms => {
+  clearTimeout(starWait); starOff?.(); starOff = undefined
+  const delay = parseInt(ms, 10)
+  if (!delay || delay < 0) return
+  const active = () => document.visibilityState === 'visible' && document.hasFocus() && !document.activeElement?.matches?.('iframe, webview')
+  const arm = () => {
+    clearTimeout(starWait)
+    if (active()) starWait = setTimeout(() => { if (!active()) return; starOff?.(); starOff = undefined; app.event('work-star-idle') }, delay)
+  }
+  const onState = () => { if (active()) arm(); else clearTimeout(starWait) }
+  const onAct = () => { if (active()) arm() }
+  const acts = ['pointerdown', 'keydown', 'mousemove', 'wheel']
+  document.addEventListener('visibilitychange', onState)
+  addEventListener('focus', onState)
+  addEventListener('blur', onState)
+  for (const n of acts) addEventListener(n, onAct, { capture: true, passive: true })
+  starOff = () => {
+    clearTimeout(starWait)
+    document.removeEventListener('visibilitychange', onState)
+    removeEventListener('focus', onState)
+    removeEventListener('blur', onState)
+    for (const n of acts) removeEventListener(n, onAct, { capture: true })
+  }
+  arm()
+}
+const recall = () => { for (const key of ['t3.pullRequests.preferences', 't3.pullRequests.savedViews', 't3.issues.preferences', 't3.issues.savedViews', 't3code:issue-panel-width', 't3code.linkedPullRequestsSort', 't3code:pull-request-comment-filter:v1', 't3code:pull-request-panel-width', 't3code.pullRequestFileTreeOpen', 't3code.diffHideTestFiles', 't3code:diff-file-tree-width', 't3code:pull-request-merge-method', 't3code:github-star-prompt:sent', 't3code:github-star-prompt:dismissed']) { const v = localStorage.getItem(key); if (v) app.event('work-kept', key, v) }; app.event('work-kept') }; recall(); hello.push(recall)

@@ -84,16 +84,61 @@ pub fn App.held_back(mut s: App, json: str) fails { std.json.Bad } {
 
 /// The files of the message go to the machine that is in use now.
 pub fn App.held_again(mut s: App) {
+    if s.lost || s.shell == 0 { return }
     for i in 0..s.menus.held.len() {
+        if s.menus.keep.asleep.contains(s.menus.held[i].key) { continue }
         s.menus.held[i].up = ""
         s.held_lift(i)
     }
 }
 
+/// Invalidates foreign attachment IDs and interrupted uploads across active, boxed, and shelved attachments on seat switch.
+pub fn App.held_seat_reset(mut s: App) {
+    s.menus.keep.up_of = Map.new()
+    for i in 0..s.menus.held.len() {
+        s.menus.held[i].up = ""
+        s.menus.held[i].pct = -1
+    }
+    let keys: Vec<str> = [k.clone() for k in s.menus.aid.boxes.keys()]
+    for k in keys {
+        let .Some(b) = s.menus.aid.boxes.remove(k) else { continue }
+        for i in 0..b.held.len() {
+            b.held[i].up = ""
+            b.held[i].pct = -1
+        }
+        s.menus.aid.boxes.insert(k.clone(), move b)
+    }
+    for i in 0..s.comp.rich.shelf.len() {
+        s.comp.rich.shelf[i].up = ""
+        s.comp.rich.shelf[i].pct = -1
+    }
+}
+
+/// Restarts any active held attachments that have no upload ID, no error, and no active upload attempt (excluding sleeping IndexedDB keys).
+pub fn App.held_wake_pending(mut s: App) {
+    if s.lost || s.shell == 0 { return }
+    let wake: Vec<u64> = []
+    for i in 0..s.menus.held.len() {
+        let h: view Held = s.menus.held[i]
+        if h.up.is_empty() && h.bad.is_empty() && !s.menus.keep.asleep.contains(h.key) && !s.menus.keep.up_of.contains(h.key) { wake.push(i) }
+    }
+    for i in wake { s.held_lift(i) }
+}
+
+/// Validates that an upload callback `(key, tag)` matches the current active attempt and machine.
+pub fn App.up_attempt_ok(s: App, key: str, tag: str) -> bool {
+    if tag.is_empty() { return true }
+    let want = s.menus.keep.up_of.get(key) ?? ""
+    !want.is_empty() && want == tag && tag.starts_with("${s.machine_id()}\t")
+}
+
 /// Asks where one file can be sent. A server without uploads takes a picture's bytes instead, and only with its message.
 pub fn App.held_ask(mut s: App, h: Held) {
     if h.image && s.comp2_inline() { s.comp2_anew(h.key); return }
-    let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+    s.menus.keep.up_seq += 1
+    let seq = s.menus.keep.up_seq
+    s.menus.keep.up_of.insert(h.key.clone(), "${s.machine_id()}\t$seq")
+    let _ = s.ask("menus:up:${h.key}\t$seq", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
 }
 
 /// Sends one that is held already.
@@ -107,9 +152,20 @@ pub fn App.held_lift(mut s: App, i: u64) {
 
 /// The server said where to send one.
 pub fn App.held_url(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
-    let key = kind[9..kind.len()].clone()
+    let raw_key: str = kind[9..kind.len()].clone()
+    let cut = raw_key.find("\t") ?? raw_key.len()
+    let key: str = raw_key[0..cut].clone()
+    let seq_str: str = if cut < raw_key.len() { raw_key[cut + 1..raw_key.len()].clone() } else { "" }
+    let machine = s.machine_id()
+    if !seq_str.is_empty() {
+        if !s.up_attempt_ok(key, "$machine\t$seq_str") { return }
+    } else {
+        s.menus.keep.up_seq += 1
+        seq_str = "${s.menus.keep.up_seq}"
+        s.menus.keep.up_of.insert(key.clone(), "$machine\t$seq_str")
+    }
     if s.held_at(key) == std.u64.MAX && !s.rich_has(key) && !s.box_has(key) { return }
-    s.dom.tell('J', "upload", "{\"key\":${quote(key)},\"id\":${quote(v.str_or("attachmentId", "")?)},\"url\":${quote(v.str_or("relativeUrl", "")?)}}")
+    s.dom.tell('J', "upload", "{\"key\":${quote(key)},\"id\":${quote(v.str_or("attachmentId", "")?)},\"url\":${quote(v.str_or("relativeUrl", "")?)},\"machine\":${quote(machine)},\"seq\":${quote(seq_str)}}")
 }
 
 pub fn App.let_go(mut s: App, key: str) {
@@ -117,6 +173,7 @@ pub fn App.let_go(mut s: App, key: str) {
     if i == std.u64.MAX { return }
     let up = s.menus.held[i].up.clone()
     s.menus.held.retain { h => h.key != key }
+    let _ = s.menus.keep.up_of.remove(key)
     s.comp2_unkept(key, false)
     if !up.is_empty() && !s.edit_owns(up) { let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(up)}}") }
     s.dom.tell('J', "drop-file", key)
@@ -127,13 +184,25 @@ pub fn App.files_held_event(mut s: App, name: str, id: str, value: str) -> bool 
     match name {
         "menus-held" => { let _ = try { s.hold(value, id)?; true } catch { std.json.Bad { .. } => false } },
         "menus-held-up" => {
+            let cut = value.find("\t") ?? value.len()
+            let att_id: str = value[0..cut].clone()
+            let tag: str = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+            if !s.up_attempt_ok(id, tag) { return true }
+            let _ = s.menus.keep.up_of.remove(id)
             let i = s.held_at(id)
-            if i == std.u64.MAX { if s.rich_up(id, value, "") || s.box_up(id, value) { return true }; let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(value)}}"); return true }
-            s.menus.held[i].up = value.clone()
+            if i == std.u64.MAX { if s.rich_up(id, att_id, "") || s.box_up(id, att_id) { return true }; let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(att_id)}}"); return true }
+            s.menus.held[i].up = att_id
             s.held_told(i)
             s.comp2_on()
         },
-        "menus-held-bad" => s.held_broke(id, value),
+        "menus-held-bad" => {
+            let cut = value.find("\t") ?? value.len()
+            let why: str = value[0..cut].clone()
+            let tag: str = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+            if !s.up_attempt_ok(id, tag) { return true }
+            let _ = s.menus.keep.up_of.remove(id)
+            s.held_broke(id, why)
+        },
         "menus-other" => { s.menus.alternate = true; s.submit(); if !s.menus.sending { s.menus.alternate = false } },
         "menus-check" => s.held_check(),
         "menus-held-off" => { if s.draft.contains("_$id)") { s.show_layer("menus:unhold", id); s.menus.focus = "@first" } else { s.let_go(id) } },

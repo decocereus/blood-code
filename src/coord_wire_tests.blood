@@ -1,0 +1,348 @@
+/// Integration & cross-file regression tests for `coord-wire` hooks and Astra-identified cross-file fixes.
+namespace hemo
+
+priv fn cw_drain(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "coord-wire: seat switch preserves monotonic routing tickets and retires old remote route asks" {
+    let s = rg_app("read-write", "read-write", "read-write")
+    s.routing.tickets = 5
+    let k3 = s.link_of("m3")
+    s.fleet.links[k3].asks.insert("99", "route:5")
+    s.sit("m1")
+    // Ticket counter must survive sit without resetting to 0.
+    assert s.routing.tickets == 5
+    // Old route:5 ask on m3 must have been retired and interrupted so a late exit cannot collide.
+    let k3_after = s.link_of("m3")
+    assert k3_after != std.u64.MAX
+    assert !s.fleet.links[k3_after].asks.contains("99")
+    let out = cw_drain(mut s)
+    assert out.contains("fleetSend") && out.contains("\"Interrupt\"") && out.contains("\"99\"")
+}
+
+test "coord-wire: local routing write fails once on disconnect and rejects sends while disconnected" {
+    let s = rg_app("read-write", "off", "off")
+    let _ = s.ask("work:look:w1", "pullRequests.comment", RG_REF)
+    // Add a second peer to route so route_holds intercepts, or simulate an active local plain write job:
+    let s2 = rg_app("read-write", "read-write", "off")
+    let n = s2.ask("work:look:w2", "pullRequests.comment", RG_REF)
+    assert n > 0
+    rg_read(mut s2, "read-write", "read-write", "off")
+    // Advance probe -> own local write in flight
+    rg_tell(mut s2, rg_good(RG_WHO))?
+    assert !rg_here(s2).is_empty()
+    let _ = cw_drain(mut s2)
+    // Simulate conn-lost (s.lost = true while s.shell stays 1)
+    s2.lost = true
+    s2.route_tick()
+    assert s2.routing.jobs.is_empty()
+    assert rg_here(s2).is_empty()
+    // Routing output must have completed the failed write once without retrying to m1.
+    let out = s2.route_out()
+    assert out.len() == 1 && out[0].exit.contains("\"Failure\"")
+    assert rg_far(s2, "m1").is_empty()
+}
+
+test "coord-wire: route_href rejects multi-compression IPv6 and accepts percent-encoded paths" {
+    assert route_href("http://[1::2::3]:3773/", "http https").is_empty()
+    assert route_href("http://[::1]:3773/api%20v1/base/", "http https") == "http://[::1]:3773/api%20v1/base"
+    assert route_href("http://example.com/bad%zz", "http https").is_empty()
+}
+
+test "coord-wire: SSH profile change during grant revalidation blocks alternate dispatch and stale gen is ignored" {
+    let s = App.new()
+    s.shell = 1
+    s.tick(1000000, 0)
+    s.event("machines", "", "[{\"id\":\"m2\",\"label\":\"Desk\",\"about\":\"This device\",\"on\":true},{\"id\":\"m1\",\"label\":\"Attic\",\"about\":\"\",\"on\":false}]")
+    let l = Tether.new("m1", "Attic")
+    l.tie = .Up; l.known = true; l.heard = s.now; l.pinged = s.now
+    s.fleet.links.push(move l)
+    let ssh1 = "{\"target\":{\"_tag\":\"SshConnectionTarget\",\"environmentId\":\"m1\",\"label\":\"Attic\",\"connectionId\":\"s1\"},\"profile\":{\"_tag\":\"SshConnectionProfile\",\"connectionId\":\"s1\",\"target\":{\"alias\":\"attic\",\"hostname\":\"10.0.0.4\",\"username\":\"u\",\"port\":22}}}"
+    let ssh2 = "{\"target\":{\"_tag\":\"SshConnectionTarget\",\"environmentId\":\"m1\",\"label\":\"Attic\",\"connectionId\":\"s1\"},\"profile\":{\"_tag\":\"SshConnectionProfile\",\"connectionId\":\"s1\",\"target\":{\"alias\":\"attic\",\"hostname\":\"10.0.0.99\",\"username\":\"u\",\"port\":22}}}"
+    s.event("routing-ends", "1", "[$RG_DESK,$ssh1]")
+    let k1 = s.route_key_of("m1")
+    let k2 = s.route_key_of("m2")
+    assert !k1.is_empty() && !k2.is_empty()
+    s.route_tick()
+    s.event("comp-recalled", "${ROUTE_KEPT}m2", "{\"environmentId\":\"m2\",\"connectionKey\":${quote(k2)},\"permission\":\"read-write\"}")
+    s.event("comp-recalled", "${ROUTE_KEPT}m1", "{\"environmentId\":\"m1\",\"connectionKey\":${quote(k1)},\"permission\":\"read-write\"}")
+    // Start a PR read that falls back to m1 (visit triggers routing-ends refresh)
+    let _ = s.ask("work:look:ssh", "pullRequests.detail", RG_REF)
+    s.event("comp-recalled", "${ROUTE_KEPT}m2", "{\"environmentId\":\"m2\",\"connectionKey\":${quote(k2)},\"permission\":\"read-write\"}")
+    s.event("comp-recalled", "${ROUTE_KEPT}m1", "{\"environmentId\":\"m1\",\"connectionKey\":${quote(k1)},\"permission\":\"read-write\"}")
+    // Local strict own fails -> triggers probe -> probe succeeds -> triggers visit (which requests routing-ends gen >= 1)
+    rg_tell(mut s, rg_bad(RG_NO))?
+    rg_tell(mut s, rg_good(RG_WHO))?
+    assert s.routing.ends_sent > 0
+    let want_gen = s.routing.ends_sent
+    // Deliver fresh SSH profile with CHANGED hostname (invalidating k1!)
+    s.event("routing-ends", "$want_gen", "[$RG_DESK,$ssh2]")
+    // Stale older gen carrying ssh1 must be ignored!
+    if want_gen > 1 { s.event("routing-ends", "${want_gen - 1}", "[$RG_DESK,$ssh1]") }
+    assert s.route_key_of("m1") != k1
+    // Complete trust recalls -> m1 is no longer trusted under ssh2 so nothing is dispatched to m1!
+    s.event("comp-recalled", "${ROUTE_KEPT}m2", "{\"environmentId\":\"m2\",\"connectionKey\":${quote(k2)},\"permission\":\"read-write\"}")
+    s.event("comp-recalled", "${ROUTE_KEPT}m1", "{\"environmentId\":\"m1\",\"connectionKey\":${quote(k1)},\"permission\":\"read-write\"}")
+    assert rg_far(s, "m1").is_empty()
+}
+
+test "coord-wire: ordinary upload completion from previous machine is rejected after seat switch" {
+    let s = App.new()
+    s.shell = 1
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"\",\"on\":false}]")
+    let l = Tether.new("m2", "Two")
+    l.tie = .Up; l.known = true
+    s.fleet.links.push(move l)
+    s.menus.held.push(Held { key: "k1", name: "a.png", mime: "image/png", size: 10, image: true, url: "", chip: false, seen: false, up: "", bad: "", pct: 0, source: "" })
+    let cur = std.json.Cursor.new(std.bytes.of_str("{\"attachmentId\":\"att-from-m1\",\"relativeUrl\":\"/u/1\"}"))
+    s.held_url("menus:up:k1", cur)?
+    let out = cw_drain(mut s)
+    assert out.contains("\"machine\":\"m1\"") && out.contains("\"seq\":\"1\"")
+    // Switch to m2; stale completion from m1 arrives
+    s.sit("m2")
+    let _ = cw_drain(mut s)
+    let _ = s.files_held_event("menus-held-up", "k1", "att-from-m1\tm1\t1")
+    // Must NOT assign m1's attachmentId to m2's draft and must NOT delete on m2!
+    let idx = s.held_at("k1")
+    assert idx != std.u64.MAX && s.menus.held[idx].up.is_empty()
+    assert !cw_drain(mut s).contains("attachments.delete")
+}
+
+test "coord-wire: inline read box-mismatch clears sending and reports draft changed" {
+    let s = App.new()
+    s.shell = 1
+    s.open = "t1"
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{\"attachmentUploads\":false}}")
+    s.menus.held.push(Held { key: "img1", name: "p.png", mime: "image/png", size: 10, image: true, url: "", chip: false, seen: false, up: "", bad: "", pct: -1, source: "" })
+    s.menus.sending = true
+    s.comp2_hold()
+    s.comp2_stow()
+    // User starts editing a queued message while FileReader is still in flight -> comp2_box() changes!
+    s.talk.editing = "q1"
+    s.comp2_read("img1", "data:image/png;base64,AA==")
+    assert !s.menus.sending
+    assert (s.comp.woes.get("t1") ?? "").contains("Draft changed while preparing this message")
+}
+
+test "coord-wire: gpt-stop immediately marks desktop auth flow cancelled and suppresses late callback" {
+    let s = App.new()
+    s.desk.on = true
+    s.kit.page = "settings/providers"
+    s.pages.settings.data.insert("auth:codex", "{\"flowId\":\"f1\",\"authorizationUrl\":\"https://auth.example.com/start\"}")
+    assert s.desk2_auth_open("codex", "f1", "https://auth.example.com/start")
+    let key = s.desk.more.flows[0].key.clone()
+    let _ = cw_drain(mut s)
+    // Click Cancel -> must immediately mark off and emit desk-auth-stop before subscription changes
+    let _ = s.gpt_event("gpt-stop", "codex", "")
+    assert s.desk.more.flows[0].off
+    let out = cw_drain(mut s)
+    assert out.contains("desk-auth-stop") && out.contains(key)
+    // Late callback for cancelled flow must NOT trigger provider.auth.complete
+    let _ = s.desk2_event("desk-auth-back", key, "http://127.0.0.1:9999/cb?code=1")
+    assert !cw_drain(mut s).contains("provider.auth.complete")
+}
+
+test "coord-wire: host-save lock survives closing and reopening settings on same socket" {
+    let s = App.new()
+    s.shell = 7
+    s.kit.page = "settings/source-control"
+    s.pages.settings.at = true
+    s.settings_paint()
+    s.pages.settings.busy.push("host-save:bitbucket@own")
+    s.pages.settings.data.insert("keep-host:lock:bitbucket@own", "1")
+    // Close settings
+    s.kit.page = ""
+    s.settings_paint()
+    // Reopen settings on same socket 7 -> host-save lock must survive!
+    s.kit.page = "settings/source-control"
+    s.settings_paint()
+    assert s.pages.settings.busy.contains("host-save:bitbucket@own")
+    assert s.pages.settings.data.contains("keep-host:lock:bitbucket@own")
+}
+
+test "coord-wire: fleet Chunk forwards null cleanup report and Exit handles void set:one:did: only on Success" {
+    let s = App.new()
+    s.shell = 1
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"Local\",\"about\":\"This device\",\"on\":true},{\"id\":\"m2\",\"label\":\"Far\",\"about\":\"\",\"on\":false}]")
+    let l = Tether.new("m2", "Far")
+    l.tie = .Up; l.known = true
+    l.asks.insert("11", "set:cleanup\tm2")
+    l.asks.insert("12", "set:one:did:logs-open\tm2")
+    s.fleet.links.push(move l)
+    s.pages.settings.data.insert("one:seat", "m2")
+    s.pages.settings.busy.push("logs-open")
+    // Remote cleanup stream sends explicit JSON null value
+    s.far(std.bytes.of_str("m2\n{\"_tag\":\"Chunk\",\"requestId\":\"11\",\"values\":[null]}"))?
+    assert s.pages.settings.data.contains("cleanup@m2")
+    // Remote void Success on logs-open clears busy
+    s.far(std.bytes.of_str("m2\n{\"_tag\":\"Exit\",\"requestId\":\"12\",\"exit\":{\"_tag\":\"Success\"}}"))?
+    assert !s.pages.settings.busy.contains("logs-open")
+}
+
+test "coord-wire: root frame dirty-flagging skips v_frame rebuild on draft typing and invalidates on layout change" {
+    let s = App.new()
+    s.shell = 1
+    s.render()
+    let k1 = s.frame_key.clone()
+    assert !k1.is_empty()
+    let _ = cw_drain(mut s)
+    // Typing in draft must NOT change frame_key or repaint root!
+    s.event("draft", "", "hello blood code")
+    assert s.frame_key == k1
+    // Changing layout (panel.full or kit.page) MUST update frame_key!
+    s.kit.page = "settings/general"
+    s.render()
+    assert s.frame_key != k1
+}
+
+test "coord-wire: Home Widgets subscribes once on page entry and unsubscribes on page exit and settings close" {
+    let s = App.new()
+    s.shell = 1
+    s.kit.page = "settings/home-widgets"
+    s.settings_needs("settings/home-widgets")
+    let first_sub = s.connect.widgets.sub
+    assert first_sub > 0 && s.connect.widgets.want_sub
+    // Second render / settings_needs on same page must NOT interrupt and resubscribe!
+    s.settings_needs("settings/home-widgets")
+    assert s.connect.widgets.sub == first_sub
+    // Leaving to another settings page unsubscribes cleanly.
+    s.settings_needs("settings/general")
+    assert s.connect.widgets.sub == 0 && !s.connect.widgets.want_sub
+    // Re-entering subscribes again, and settings_quiet unsubscribes.
+    s.settings_needs("settings/home-widgets")
+    assert s.connect.widgets.sub > first_sub && s.connect.widgets.want_sub
+    s.settings_quiet()
+    assert s.connect.widgets.sub == 0 && !s.connect.widgets.want_sub
+}
+
+test "coord-wire: remote up-may does not clear active machine pending file access and obsolete socket is ignored" {
+    let s = App.new()
+    s.shell = 5
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"Local\",\"about\":\"\",\"on\":true},{\"id\":\"m2\",\"label\":\"Far\",\"about\":\"\",\"on\":false}]")
+    s.panel_access_pending(true)
+    assert s.file_access_pending()
+    // Remote machine m2's up-may must NOT clear active machine m1's pending access check!
+    let _ = s.up_event("up-may", "m2\t5", "filesystem:read")
+    assert s.file_access_pending()
+    // Obsolete socket response for active machine m1 (socket 4 != 5) must be ignored!
+    let _ = s.up_event("up-may", "m1\t4", "filesystem:read")
+    assert s.file_access_pending()
+    // Matching socket 5 response for active machine m1 clears pending access!
+    let _ = s.up_event("up-may", "m1\t5", "filesystem:read")
+    assert !s.file_access_pending()
+}
+
+test "coord-wire: boxed and shelved uploads invalidate foreign IDs on sit and restart on restore" {
+    let s = App.new()
+    s.shell = 1
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"\",\"on\":false}]")
+    let l = Tether.new("m2", "Two")
+    l.tie = .Up; l.known = true
+    s.fleet.links.push(move l)
+    let h_box = Held { key: "bk1", name: "b.png", mime: "image/png", size: 12, image: true, url: "", chip: false, seen: false, up: "att-m1", bad: "", pct: 100, source: "" }
+    s.menus.aid.boxes.insert("t-other", Box { draft: "hi", held: [h_box], refs: [] })
+    // Switch seat to m2 -> boxed attachment must lose m1's foreign attachmentId
+    s.sit("m2")
+    let boxed = s.menus.aid.boxes.get_view("t-other")
+    assert boxed is .Some(_)
+    // Switch to t-other -> box_turn restores bk1 and restarts its upload on m2!
+    let _ = cw_drain(mut s)
+    s.box_turn("t-other")
+    let idx = s.held_at("bk1")
+    assert idx != std.u64.MAX && s.menus.held[idx].up.is_empty()
+    assert cw_drain(mut s).contains("attachments.createUploadUrl")
+}
+
+test "coord-wire: upload attempt sequence allocated in held_ask rejects stale URL replies" {
+    let s = App.new()
+    s.shell = 1
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true}]")
+    let h = Held { key: "k9", name: "a.png", mime: "image/png", size: 10, image: true, url: "", chip: false, seen: false, up: "", bad: "", pct: -1, source: "" }
+    s.menus.held.push(h.clone())
+    s.held_ask(h.clone())
+    let seq1 = s.menus.keep.up_seq
+    s.held_ask(h)
+    let seq2 = s.menus.keep.up_seq
+    assert seq2 > seq1
+    let _ = cw_drain(mut s)
+    // Stale URL reply for seq1 must be dropped without telling shell to upload!
+    let cur1 = std.json.Cursor.new(std.bytes.of_str("{\"attachmentId\":\"old\",\"relativeUrl\":\"/u/old\"}"))
+    s.held_url("menus:up:k9\t$seq1", cur1)?
+    assert !cw_drain(mut s).contains("\"old\"")
+    // Current URL reply for seq2 proceeds cleanly.
+    let cur2 = std.json.Cursor.new(std.bytes.of_str("{\"attachmentId\":\"new\",\"relativeUrl\":\"/u/new\"}"))
+    s.held_url("menus:up:k9\t$seq2", cur2)?
+    assert cw_drain(mut s).contains("\"new\"")
+}
+
+test "coord-wire: sit advances ends_sent/ends_got and retires remote host-save asks" {
+    let s = rg_app("read-write", "read-write", "read-write")
+    s.routing.ends_sent = 3
+    s.routing.ends_got = 2
+    let k3 = s.link_of("m3")
+    s.fleet.links[k3].asks.insert("88", "set:one:did:host-save:bitbucket@m3\tm3")
+    s.sit("m1")
+    assert s.routing.ends_sent == 4 && s.routing.ends_got == 4
+    // Pre-sit routing-ends gen 3 must be ignored!
+    let prev_ties = s.routing.ties.len()
+    s.event("routing-ends", "3:1", "[]")
+    assert s.routing.ties.len() == prev_ties
+    // Remote host-save ask on m3 must have been retired & interrupted!
+    let k3_after = s.link_of("m3")
+    assert !s.fleet.links[k3_after].asks.contains("88")
+}
+
+test "coord-wire: in-app /new?prompt= opens new draft, renders replacement notice, and handles confirm outside front" {
+    let s = App.new()
+    s.shell = 1
+    s.open = "t-existing"
+    s.draft = "keep in open thread"
+    let dest = s.page_asked("new?prompt=Ship+Blood+Code")
+    assert dest.is_empty() && !s.front_on() && s.open.is_empty() && s.draft == "Ship Blood Code"
+    // Trigger replacement confirmation when new draft already has text
+    let _ = s.page_asked("new?prompt=Second+Prompt")
+    assert s.connect.front.prompt.replace_pending
+    assert s.v_notice().contains("pl-replace-draft") && s.v_notice().contains("pl-keep-draft")
+    s.event("pl-replace-draft", "", "")
+    assert !s.connect.front.prompt.replace_pending && s.draft == "Second Prompt"
+}
+
+test "coord-wire: external Home Widgets subscription is not unsubscribed by entering and leaving Settings" {
+    let s = App.new()
+    s.shell = 1
+    s.home_widgets_subscribe()
+    let ext_sub = s.connect.widgets.sub
+    s.settings_needs("settings/home-widgets")
+    assert !s.pages.settings.data.contains("hw:page")
+    s.settings_needs("settings/general")
+    assert s.connect.widgets.sub == ext_sub && s.connect.widgets.want_sub
+}
+
+test "coord-wire: disconnected seat switch preserves keep.asleep, defers uploads until start()" {
+    let s = App.new()
+    s.shell = 1
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"\",\"on\":false}]")
+    let l = Tether.new("m2", "Two")
+    l.tie = .Off // disconnected!
+    s.fleet.links.push(move l)
+    s.menus.keep.ready = true
+    s.menus.keep.asleep.push("k-sleep")
+    s.menus.keep.up_seq = 7
+    s.menus.held.push(Held { key: "k-awake", name: "a.png", mime: "image/png", size: 10, image: true, url: "", chip: false, seen: false, up: "att-m1", bad: "", pct: 100, source: "" })
+    s.menus.held.push(Held { key: "k-sleep", name: "b.png", mime: "image/png", size: 10, image: true, url: "", chip: false, seen: false, up: "", bad: "", pct: -1, source: "" })
+    let _ = cw_drain(mut s)
+    s.sit("m2")
+    assert s.lost && s.menus.keep.ready && s.menus.keep.asleep.contains("k-sleep") && s.menus.keep.up_seq == 7
+    // Must NOT request upload while disconnected!
+    assert !cw_drain(mut s).contains("attachments.createUploadUrl")
+    // When socket connects via start(), awake attachment wakes & uploads, sleeping key stays deferred!
+    s.start("n2")
+    let out = cw_drain(mut s)
+    assert out.contains("attachments.createUploadUrl") && s.menus.keep.up_of.contains("k-awake") && !s.menus.keep.up_of.contains("k-sleep")
+}
+
+

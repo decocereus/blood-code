@@ -30,6 +30,8 @@ Object.assign(extra, {
   // What a machine's notices leave behind in this browser, by name.
   'comp-recall': k => { let v = ''; try { v = localStorage.getItem(k) ?? '' } catch { } setTimeout(() => app.event('comp-recalled', k, v)) },
   'comp-keep': v => { const n = v.indexOf('\n'); try { localStorage.setItem(v.slice(0, n), v.slice(n + 1)) } catch { } },
+  'comp-drop': k => { try { localStorage.removeItem(k) } catch { } },
+  inline: async k => { const f = held.get(k); app.event('comp-inline', k, f ? await url(f).catch(() => '') : '') },
   'comp-took': () => { took = true },
   'comp-paste-is': v => { paste = v },
   'stash-put': async v => {
@@ -71,7 +73,7 @@ addEventListener('keydown', e => {
 
 // The first words of an answer as the reader sees them, for a reply to it.
 // A question that only takes its choices, or an answer on its way: the box takes no typing.
-extra['comp-still'] = on => { const e = box(); if (!e) return; pen().still(!!on); e.toggleAttribute('aria-disabled', !!on); if (on) e.setAttribute('aria-disabled', 'true'); e.classList.toggle('cursor-not-allowed', !!on); e.classList.toggle('opacity-60', !!on); const add = find('[data-act=menu-attach]'); if (add) (add.closest('.me-2') ?? add).hidden = on === '2' }
+extra['comp-still'] = on => { const e = box(); if (!e) return; pen().still(!!on); e.toggleAttribute('aria-disabled', !!on); if (on) e.setAttribute('aria-disabled', 'true'); e.classList.toggle('cursor-not-allowed', !!on); e.classList.toggle('opacity-60', !!on); const add = find('[data-act=menu-attach],[data-act=menus-attach]'); if (add) (add.closest('.me-2') ?? add).hidden = on === '2' }
 extra['comp-opening'] = id => { const all = (find(`[data-r="text:${CSS.escape(id)}"]`)?.innerText ?? '').replace(/\s+/g, ' ').trim(), text = all.slice(0, 300).replace(/[\ud800-\udbff]$/, '').trimEnd(); app.event('comp-reply', id, JSON.stringify({ text, start: 0, end: text.length, suffix: all.slice(text.length, text.length + 32).trimEnd() })) }
 
 // A long paste becomes a file unless ⇧ is held.

@@ -22,6 +22,7 @@ pub struct App {
     shader: str, now: i64, zone: i64
     list_old: bool, stale: Vec<str>, blood: bool, living: Living, machines: Machines, fleet: Fleet, graft: Graft, media: Media, room: i64, lane: i64, window: Window, reserve: Reserve, connect: Connect, comp: Comp
     update: Update, load: Load, places: Places, peers: Peers, map: MapUi, routing: Routing
+    frame_key: str
 }
 
 pub fn App.new() -> App {
@@ -29,7 +30,7 @@ pub fn App.new() -> App {
         dom: Dom.new(), nonce: "", next: 0, shell: 0, sub: 0, vcs: 0, launch: 0, heard: 0, pinged: 0, lost: false,
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
-        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(),
+        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "",
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), shader: "", now: 0, zone: 0, list_old: true, stale: [], blood: true, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), graft: Graft.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), reserve: Reserve.new(), connect: Connect.new(), comp: Comp.new(),
     }
 }
@@ -104,6 +105,9 @@ pub fn App.start(mut s: App, nonce: str) {
     s.vcs = 0
     s.echo_again(); s.setup_again()
     s.news_start()
+    s.flow_counts_subscribe()
+    s.server_probe()
+    s.held_wake_pending()
     if !s.open.is_empty() { s.follow() }
     s.render()
 }
@@ -156,7 +160,7 @@ priv fn App.seen(mut s: App, opened: bool) {
     s.command("thread.visit", s.open.clone(), ",\"visitedAt\":\"${iso(at)}\"${if opened { ",\"opened\":true${s.seek_pick_said()}" } else { "" }}")
 }
 
-priv fn App.compose(mut s: App) {
+pub fn App.compose(mut s: App) {
     if s.pop_is() { return }
     s.menus.astray = Astray.default()
     s.unsent_leave()
@@ -195,8 +199,9 @@ pub fn App.submit(mut s: App) {
     let text = s.reply_put(s.draft.trim().clone())
     if !s.held_ready() { s.menus.sending = true; s.held_retry_all(); return }
     s.woe_off()
+    if s.tcmd_mode_sync() { return }
     if s.lay_holds() || s.fan_send(text) || s.base_lacks() { return }
-    let id = s.fresh()
+    let id = s.comp2_id()
     let body = quote(text)
     let files = s.held_json()
     let context = s.message_context(text)
@@ -207,8 +212,10 @@ pub fn App.submit(mut s: App) {
         s.take_sends()
         s.launch = s.request("orchestration.launchThread", "{\"commandId\":\"$id\",\"creationSource\":\"web\"${s.launch_id()},\"projectId\":${quote(s.home)},\"title\":${quote(title)},\"generateTitle\":true,\"modelSelection\":${s.pick_now().json()},\"runtimeMode\":\"$access\",\"interactionMode\":\"default\",\"workspaceStrategy\":${s.strategy()},\"initialMessage\":{\"messageId\":\"m-$id\",\"text\":$body$context,\"attachments\":$files}}")
         s.born_sent()
+        s.star_record_prompt()
     } else if !s.comp_decline(text, context) { return } else if s.waiting_on() is .None || !s.comp_feeds() {
         s.comp_send(id, text, "$context,\"attachments\":$files")
+        s.star_record_prompt()
     }
     s.draft = ""
     s.held_sent()
@@ -408,7 +415,12 @@ pub fn App.on_config(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     if v.opt_field("lastEventLoopStall")? is .Some(x) { let stall: str = std.text.from_utf8_lossy(x.raw()?); s.conn_froze("", stall) }
     if v.opt_field("settings")? is .Some(set) { text(set, "environmentIcon", mut s.machines.chosen)? }
     if v.opt_field("settings")? is .Some(set) { text(set, "defaultRuntimeMode", mut s.access)? }
-    if v.opt_field("environment")? is .Some(e) { s.talk.streams = json_at(std.text.from_utf8_lossy(e.raw()?), "capabilities.commandOutputStreaming") == "true" }
+    if v.opt_field("environment")? is .Some(e) {
+        let env_raw = std.text.from_utf8_lossy(e.raw()?)
+        s.talk.streams = json_at(env_raw, "capabilities.commandOutputStreaming") == "true"
+        s.work_set_gitlab_summaries("", json_at(env_raw, "capabilities.gitLabIssueSummaries") == "true")
+        s.git_set_branch_capability(json_at(env_raw, "capabilities.vcsBranchStatus") != "false")
+    }
     if v.opt_field("availableEditors")? is .Some(list) {
         let own: Vec<str> = []
         while list.next_elem()? is .Some(e) { own.push(e.as_str()?) }
@@ -523,6 +535,7 @@ pub fn App.on_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     s.guest_heard(v)?
     s.lk_heard(v)?
     s.kept_hear(v)?
+    if s.work_thread_event(v)? { return }
     let kind = v.str_or("kind", "")?
     if kind == "snapshot" {
         s.window_thread(v)?
@@ -530,6 +543,7 @@ pub fn App.on_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
         s.items = []
         s.runs = []
         let p = v.field("projection")?
+        if p.opt_field("thread")? is .Some(th) { s.work_ties(s.open.clone(), th)? }
         let runs = p.field("runs")?
         while runs.next_elem()? is .Some(r) { s.runs.push(read_run(r)?) }
         for i in s.inherited(p)? { s.put_item(i) }
@@ -586,9 +600,13 @@ pub fn App.put_item(mut s: App, new: Item) {
 // Drawing
 
 pub fn App.render(mut s: App) {
-    if s.front_paint() { return }
+    if s.front_paint() { s.frame_key = ""; return }
     s.comp_step()
-    s.dom.paint("root", graft_frame(s.astray_frame(s.page_frame(s.panel_frame(s.v_frame()).replace("--chat-lane-inset-end: 200px;", "--chat-lane-inset-end: ${s.lane_end()}px;")))))
+    let fkey = "${s.open.is_empty()}|${s.blood}|${s.strip_kept()}|${s.lk_on()}|${s.living_mode()}|${s.asking()}|${s.panel.alone}|${s.pop_is()}|${s.pop_here()}|${s.panel_on()}|${s.panel.full}|${s.lane_end()}|${s.kit.page}|${s.pages.under}|${joined(s.nav_hidden(), ",")}|${s.menus.astray.on}|${s.menus.astray.far}|${s.menus.astray.why}"
+    if s.frame_key != fkey || s.dom.is_blank("root") {
+        s.frame_key = move fkey
+        s.dom.paint("root", graft_frame(s.astray_frame(s.page_frame(s.panel_frame(s.v_frame()).replace("--chat-lane-inset-end: 200px;", "--chat-lane-inset-end: ${s.lane_end()}px;")))))
+    }
     s.dom.paint("notice", s.v_notice())
     s.lk_paint()
     s.dom.paint("machines", s.v_machines())

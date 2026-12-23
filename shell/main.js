@@ -16,9 +16,8 @@ export const extra = {
   // Playback asks for a frame at a time.
   // Machines: Blood draws the list, the sign-in happens in link.js.
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
-  repick: () => at ? pick() : connect(), hereNow: () => at?.id,
+  repick: () => at ? pick().catch(() => { }) : connect(), hereNow: () => at?.id,
   unpair: id => { unpair(id); if (at?.id === id) location.reload(); else pick().catch(() => { }) },
-  repick: () => pick().catch(() => { }),
   // When the next attempt is due, in milliseconds. src/connect.blood decides it.
   redial: ms => { clearTimeout(timer); timer = setTimeout(connect, +ms) },
   machineOff: id => switchTo(id, false), machineOn: id => switchTo(id, true),
@@ -98,6 +97,8 @@ async function pick() {
   if (over) return
   list = await machines(); const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
   at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
+  const primary = list.find(m => m.primary) ?? list.find(m => m.local)
+  if (primary) app.event('place-primary', primary.id)
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
 }
 async function connect() {
@@ -105,8 +106,8 @@ async function connect() {
   clearTimeout(timer); let mine
   try {
     await pick(); if (!at) return; mine = at; app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
-    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
-  } catch (e) { if (at !== mine) return; on.E(String(e)); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
+    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('place-failed-url', mine.id, ''); app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
+  } catch (e) { if (at !== mine) return; on.E(String(e)); if (e.why?.url) app.event('place-failed-url', at?.id ?? '', e.why.url); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
 // Takes a socket as the one in use.
 function adopt(s) { ws = s; s.up ||= s.readyState === 1; sit(s.url); window.hemoServer = new URL(s.url).origin.replace(/^ws/, 'http'); s.onmessage = e => { if (ws === s) stick(() => app.frame(e.data)) }; s.onclose = () => { if (ws !== s) return; ws = undefined; s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' })) } }
