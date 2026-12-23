@@ -1,5 +1,5 @@
 // What the settings window needs from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
-import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
+import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
 const app = window.hemo, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
 // Settings T3 keeps beside its client settings.
 const OWN = { '@pins': 'blood:pins', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1' }
@@ -42,7 +42,6 @@ Object.assign(extra, {
     if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) bare()
     if (Object.keys(rest).length) write(rest).catch(unsaved); else dress()
   },
-  'set-restore': v => { const all = JSON.parse(v); for (const k of ['onboardingCompletedAt', 'favorites', 'providerModelPreferences', 'githubStarPromptDismissed', 'telemetryTier', 'browserProfiles', 'sidebarProjectGroupingOverrides']) delete all[k]; localStorage.removeItem(OWN['@resize']); write(all).then(read) },
   'set-clear': () => { const e = input(); if (e) { e.value = ''; e.focus() } },
   'set-near': () => requestAnimationFrame(() => find('[data-set-hot]')?.scrollIntoView({ block: 'nearest' })),
   // Brings a found setting into view and marks it for a moment.
@@ -58,15 +57,18 @@ Object.assign(extra, {
   'set-notices': async () => { try { const r = await fetch(new URL('/third-party-licenses.json', base() || location.href), { signal: AbortSignal.timeout(30000) }); if (!r.ok) throw Error(`The machine answered ${r.status}.`); notices = (await r.json()).entries; answer('set-http', 'notices', JSON.stringify(notices.map(({ noticeText, ...e }) => e))) } catch (e) { answer('set-http-no', 'notices', e.message) } },
   'set-notice': i => answer('set-http', 'notice:' + i, JSON.stringify(notices[i]?.noticeText ?? '')),
   'set-base': () => answer('set-base', '', base()),
+  'set-copy-version': async v => { try { if (!navigator.clipboard) return answer('set-copied', '', 'Clipboard API is unavailable while copying version.'); await navigator.clipboard.writeText(v); answer('set-copied') } catch { answer('set-copied', '', 'Failed to copy version to the clipboard.') } },
   'set-copy': v => navigator.clipboard.writeText(v),
   // Whether the machine is this computer: then its sign-in can end on its own localhost, unless T3's desktop app catches it here.
   'set-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('set-from', id, here ? 'server' : 'client') },
-  'gpt-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('gpt-from', id, here && !bridge ? 'server' : bridge ? 'desktop' : 'client') },
+  'gpt-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('gpt-from', id, (here && !bridge ? 'server' : bridge ? here ? 'desktop' : 'desktop-far' : 'client') + '\t' + location.href) },
+  'auth-open': v => { try { if (bridge?.openExternal) bridge.openExternal(v).catch(() => app.event('auth-failed', 'open')); else window.open(v, '_blank', 'noreferrer') } catch { app.event('auth-failed', 'open') } },
+  'auth-copy': async v => { try { await navigator.clipboard.writeText(v) } catch { app.event('auth-failed', 'copy') } },
   'gpt-id': name => answer('gpt-id', 'codex_' + crypto.randomUUID(), name),
   'gpt-open': async v => { const [id, flow, url] = v.split('\t'); try { if (!bridge?.receiveProviderAuthCallback) return void window.open(url, '_blank', 'noreferrer'); const back = await bridge.receiveProviderAuthCallback(url); app.event('gpt-back', id + '\t' + flow, back) } catch { app.event('gpt-failed') } },
   'set-open': v => window.open(v, '_blank', 'noreferrer'),
   'set-file': v => { const { name, text } = JSON.parse(v), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text])); a.download = name; a.click() },
-  'set-allow': async mode => { const ok = typeof Notification !== 'undefined' && isSecureContext && await Notification.requestPermission().catch(() => '') === 'granted'; answer('set-allowed', mode, ok ? 'yes' : typeof Notification === 'undefined' || !isSecureContext ? 'none' : 'no') },
+  'set-allow': async mode => { if (typeof Notification === 'undefined' || !isSecureContext) return answer('set-allowed', mode, 'none'); try { answer('set-allowed', mode, await Notification.requestPermission() === 'granted' ? 'yes' : 'no') } catch { answer('set-allowed', mode, 'failed') } },
 })
 document.addEventListener('pointerdown', e => { if (e.target.hasAttribute?.('data-set-back') && !layer()) app.event('page-close') })
 document.addEventListener('keydown', e => {

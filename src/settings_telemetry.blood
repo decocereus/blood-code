@@ -1,0 +1,144 @@
+/// Telemetry of this device and of every machine it reaches, by T3's rules: a choice lowers every machine the reader may change and raises only those they picked.
+/// Blood Code itself sends nothing; the level is the one T3 Code's own app reads on this device, and each machine's own.
+namespace hemo
+
+pub struct TeleHost { id: str, label: str, state: str, tier: str, now: str, paused: bool, lock: str }
+
+/// How much a level sends.
+priv fn tele_rank(tier: str) -> i64 { match tier { "off" => 0, "minimal" => 1, _ => 2 } }
+
+pub fn tele_word(tier: str) -> str { match tier { "off" => "Off", "minimal" => "Minimal", "full" => "Full", _ => "" } }
+
+pub fn tele_about(tier: str) -> str { match tier { "off" => "Sends no usage data, error reports or diagnostics.", "minimal" => "Sends basic usage data, such as the providers and models you use.", _ => "Also sends error reports, performance data and custom model names." } }
+
+/// Why a machine keeps its level, in a few words.
+pub fn TeleHost.note(h: TeleHost) -> str {
+    match h.state { "locked" => if h.lock.is_empty() { "Locked" } else { "Locked by ${h.lock}" }, "read_only" => "Read-only", "offline" => "Offline", "unsupported" => "Older version", _ => if h.paused { "Paused until its login shell answers" } else { "" } }
+}
+
+/// The machines where `tier` sends more than they chose. Each needs the reader's yes. Full never wakes a paused one.
+pub fn tele_raised(tier: str, hosts: Vec<TeleHost>) -> Vec<str> { [h.id.clone() for h in hosts if h.state == "editable" && tele_rank(h.tier) < tele_rank(tier) && !(tier == "full" && h.paused)] }
+
+/// Who is written to. `picked`: the machines the reader chose to raise.
+pub fn tele_writes(tier: str, hosts: Vec<TeleHost>, picked: Vec<str>) -> Vec<str> {
+    [h.id.clone() for h in hosts if h.state == "editable" && h.tier != tier && (tele_rank(h.tier) > tele_rank(tier) || (picked.contains(h.id) && !(tier == "full" && h.paused)))]
+}
+
+/// What a choice needs: "none", "ask" or "go".
+pub fn tele_step(tier: str, here: str, hosts: Vec<TeleHost>) -> str {
+    let up = tele_raised(tier, hosts)
+    let changes = here != tier || !tele_writes(tier, hosts, []).is_empty()
+    if tier == "off" { return if changes { "ask" } else { "none" } }
+    if tier == "full" {
+        if hosts.any({ h => up.contains(h.id) && h.tier == "off" }) { return "ask" }
+        return if changes || !up.is_empty() { "go" } else { "none" }
+    }
+    if tele_rank(here) < tele_rank(tier) || !up.is_empty() { "ask" } else if changes { "go" } else { "none" }
+}
+
+/// Those checked when the question opens: none when this device goes down.
+pub fn tele_first(tier: str, here: str, hosts: Vec<TeleHost>) -> Vec<str> {
+    if tele_rank(tier) < tele_rank(here) { return [] }
+    let up = tele_raised(tier, hosts)
+    [h.id.clone() for h in hosts if up.contains(h.id) && !h.paused]
+}
+
+/// Every machine and its level, whatever the page is about.
+pub fn App.tele_hosts(s: App) -> Vec<TeleHost> {
+    let out: Vec<TeleHost> = []
+    let seen: Vec<(str, str, bool)> = [("own", s.machine.clone(), !s.lost && s.shell > 0)]
+    for m in s.machines.list { if m.on { continue }; let k = s.link_of(m.id); seen.push((m.id.clone(), m.label.clone(), k != std.u64.MAX && s.fleet.links[k].tie == .Up)) }
+    for (id, label, up) in seen {
+        let told = s.spot_conf(id, "observability.telemetry")
+        let ready = if id == "own" { !s.set_data("config").is_empty() } else { !s.set_data("far:sets@$id").is_empty() }
+        let state = if !up || !ready { "offline" } else if told.is_empty() || s.spot_conf(id, "environment.capabilities.telemetryTiers") != "true" { "unsupported" } else if !json_text(told, "lockedBy").is_empty() { "locked" } else if !s.save_no(id).is_empty() { "read_only" } else { "editable" }
+        let tier = unquoted(s.spot_raw(id, "telemetryTier"))
+        let now = if state == "offline" || state == "unsupported" { "" } else { json_text(told, "effectiveTier") }
+        out.push(TeleHost { id: id.clone(), label: label.clone(), state, tier, now, paused: json_at(told, "paused") == "true", lock: json_text(told, "lockDetail") })
+    }
+    out
+}
+
+/// This device's own computer, when something there decides its level. That holds for this device too.
+priv fn App.tele_lock(s: App) -> Option<TeleHost> { for h in s.tele_hosts() { if h.id == "own" && h.state == "locked" { return .Some(h.clone()) } }; .None }
+
+priv fn App.tele_here(s: App) -> str { if s.tele_lock() is .Some(h) { h.now.clone() } else { s.set_text("d:telemetryTier") } }
+
+pub fn App.v_telemetry(s: App, r: SetRow, open: bool) -> str {
+    let here = s.tele_here()
+    let lock = if s.tele_lock() is .Some(h) { h.note() } else { "" }
+    let hosts = s.tele_hosts()
+    let failed = s.typed("tele:failed", "")
+    let rows = ""
+    // Only those that are not at this device's level need a line.
+    for h in hosts { if !h.now.is_empty() && (h.now != here || h.paused) { rows.push("<li class=\"flex items-baseline gap-3 py-0.5\"><span class=\"min-w-0 flex-1 truncate text-foreground\">${esc(h.label)}</span><span class=\"shrink-0 text-muted-foreground\">${esc(h.note())}</span><span class=\"w-14 shrink-0 text-end text-foreground\">${tele_word(h.now)}</span></li>") } }
+    let again = lock.is_empty() && tele_step(here, here, hosts) != "none"
+    let below = if failed.is_empty() && rows.is_empty() && !again { "" } else { "<div class=\"flex flex-col items-start gap-1 pb-2\">${if failed.is_empty() { "" } else { "<p role=\"alert\" class=\"text-xs text-destructive\">Not changed: ${esc(failed)}.</p>" }}${if rows.is_empty() { "" } else { "<ul class=\"w-full text-xs\">$rows</ul>" }}${if again { v_button("outline:xs", "tele-again", here, if s.runs("tele") { "disabled=\"\"" } else { "" }, "Apply everywhere") } else { "" }}</div>" }
+    let link = "<a class=\"underline underline-offset-2 hover:text-foreground\" href=\"https://t3.codes/privacy-policy\" target=\"_blank\" rel=\"noreferrer\">Learn more</a>"
+    v_line(r.id, esc(r.title), "", "${if lock.is_empty() { tele_about(here) } else { "${esc(lock)}." }} $link", "<div class=\"w-full sm:w-40\">${v_select(r.name(), tele_word(here), "w-full min-w-0", r.key, !lock.is_empty(), open)}</div>", if below.is_empty() { " " } else { below }, false)
+}
+
+/// The question before a change that turns telemetry off, or sends more from somewhere.
+pub fn App.v_tele_ask(s: App, tier: str) -> str {
+    let hosts = s.tele_hosts()
+    let up = tele_raised(tier, hosts)
+    let picked: Vec<str> = [p.clone() for p in s.typed("tele:picked", "").split(" ")]
+    let list = ""
+    for h in hosts { if up.contains(h.id) { list.push("<label class=\"flex cursor-pointer items-center gap-2.5 py-1\">${v_check(picked.contains(h.id), "tele-pick", h.id, h.label, "")}<span class=\"min-w-0 flex-1 truncate\">${esc(h.label)}</span><span class=\"shrink-0 text-xs text-muted-foreground\">${esc(h.note())}</span></label>") } }
+    let writes = tele_writes(tier, hosts, picked)
+    let goes: Vec<str> = if s.set_text("d:telemetryTier") == tier { [] } else { ["this device"] }
+    let stays: Vec<str> = []
+    for h in hosts { if writes.contains(h.id) { goes.push(h.label.clone()) } else if !(h.state == "editable" && h.tier == tier) && !up.contains(h.id) { let why = h.note(); stays.push(if why.is_empty() { h.label.clone() } else { "${h.label} ($why)" }) } }
+    let word = tele_word(tier)
+    let html = v_ask(if tier == "off" { "Turn telemetry off?" } else { "Use $word telemetry?" }, if tier == "off" { "T3 Code is open source. Telemetry tells us how many people use it and which providers and models they use." } else { tele_about(tier) }, if tier == "off" { "Turn off" } else { "Use $word" }, "tele-go", tier, false)
+    let body = "<div class=\"flex flex-col gap-3 px-6 pb-4 text-sm\">${if list.is_empty() { "" } else { "<fieldset><legend class=\"pb-1 text-xs text-muted-foreground\">Also send more from</legend>$list</fieldset>" }}<p class=\"text-xs text-muted-foreground\">${if goes.is_empty() { "" } else { "Applies to: ${esc(joined(goes, ", "))}." }}${if stays.is_empty() { "" } else { " Not changed: ${esc(joined(stays, ", "))}." }}</p></div>"
+    let foot = html.find("data-slot=\"alert-dialog-footer\"") ?? return html
+    let cut = html[0..foot].rfind("<div") ?? return html
+    "${html[0..cut]}$body${html[cut..html.len()]}"
+}
+
+/// A level was chosen, or the shown one is to reach everybody.
+pub fn App.tele_choose(mut s: App, tier: str) {
+    s.type_off("tele:failed")
+    let hosts = s.tele_hosts()
+    let here = s.tele_here()
+    match tele_step(tier, here, hosts) {
+        "ask" => { s.type_put("tele:picked", joined(tele_first(tier, here, hosts), " ")); s.show_layer("menu:set-ask", "telemetry\t$tier") },
+        "go" => { let up = if tier == "full" { tele_raised(tier, hosts) } else { [] }; s.tele_apply(tier, up) },
+        _ => {},
+    }
+}
+
+priv fn App.tele_apply(mut s: App, tier: str, picked: Vec<str>) {
+    if s.runs("tele") { return }
+    let hosts = s.tele_hosts()
+    let when = quote(iso(s.now))
+    s.pages.settings.vals.insert("d:telemetryTier", quote(tier))
+    s.pages.settings.vals.insert("d:telemetryTierUpdatedAt", when.clone())
+    s.dom.tell('J', "set-device", "{\"telemetryTier\":${quote(tier)},\"telemetryTierUpdatedAt\":$when}")
+    let asks: Vec<(str, str, str)> = []
+    for id in tele_writes(tier, hosts, picked) {
+        let more = false
+        for h in hosts { if h.id == id { more = tele_rank(h.tier) < tele_rank(tier) } }
+        asks.push((id.clone(), "server.setTelemetryTier", "{\"tier\":${quote(tier)},\"updatedAt\":$when${if more { ",\"raise\":true" } else { "" }}}"))
+    }
+    s.type_put("tele:aim", tier)
+    s.run("tele", asks)
+}
+
+/// Every machine answered. One that kept another level did not change either. `no`: the machines that refused.
+pub fn App.tele_over(mut s: App, no: Vec<str>) {
+    let names: Vec<str> = []
+    for h in s.tele_hosts() { if no.contains(h.id) { names.push(h.label.clone()) } }
+    if names.is_empty() { s.type_off("tele:failed") } else { s.type_put("tele:failed", joined(names, ", ")) }
+}
+
+pub fn App.tele_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "tele-again" => s.tele_choose(id),
+        "tele-pick" => { let now: Vec<str> = [p.clone() for p in s.typed("tele:picked", "").split(" ") if !p.is_empty()]; if now.contains(id) { now.retain { p => p != id } } else { now.push(id.clone()) }; s.type_put("tele:picked", joined(now, " ")) },
+        "tele-go" => { let picked: Vec<str> = [p.clone() for p in s.typed("tele:picked", "").split(" ") if !p.is_empty()]; s.close_layer(); s.tele_apply(id, picked) },
+        _ => return false,
+    }
+    true
+}

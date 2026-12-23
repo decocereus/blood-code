@@ -1,0 +1,144 @@
+/// Tests of the Providers page for another machine, and of what an agent's version asks for.
+namespace hemo
+
+priv fn seat_place() -> App {
+    let s = App.new()
+    s.machine = "Desk"
+    s.shell = 1
+    s.kit.page = "settings/providers"
+    s.pages.settings.data.insert("config", "{}")
+    s.pages.settings.data.insert("config.providers", "[{\"instanceId\":\"codex\",\"driver\":\"codex\",\"version\":\"1.0.0\"}]")
+    s.machines.list = [Machine { id: "here", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "far", label: "Attic", about: "", on: false, ours: true, off: false, relay: false }]
+    let l = Tether.new("far", "Attic")
+    l.tie = .Up
+    s.fleet.links = [l]
+    s.pages.settings.data.insert("far:sets@far", "{\"providerInstances\":{\"codex\":{\"driver\":\"codex\",\"displayName\":\"Theirs\"}}}")
+    s
+}
+
+priv fn seat_asked(s: App, what: str) -> bool { s.far_asked(0, "$what\tfar") }
+
+test "the providers page is about the machine in use until another is chosen" {
+    let s = seat_place()
+    s.providers_needs()
+    assert s.one_now() == "own" && json_text(s.agent_live("codex"), "version") == "1.0.0"
+    assert !seat_asked(s, "set:one:flow:one:config")
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.providers_needs()
+    assert s.one_now() == "far" && seat_asked(s, "set:one:flow:one:config")
+    // Until it told its agents, there is nothing to show, and never the ones of here.
+    assert s.agent_live("codex").is_empty() && s.one_missing().contains("Loading")
+    s.set_far("one:flow:one:config\tfar", "{\"type\":\"snapshot\",\"config\":{\"providers\":[{\"instanceId\":\"codex\",\"driver\":\"codex\",\"version\":\"2.0.0\"}]}}")
+    s.pages.settings.at = true
+    assert json_text(s.agent_live("codex"), "version") == "2.0.0" && s.one_missing().is_empty() && s.agent_called("codex") == "Theirs"
+    // The rest of the app stays with the machine in use.
+    s.pages.settings.at = false
+    assert json_text(s.agent_live("codex"), "version") == "1.0.0"
+}
+
+test "what is done there is asked there, and nothing of it stays when the page is about another machine" {
+    let s = seat_place()
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.set_do("agents", "server.refreshProviders", "{}")
+    s.set_follow("auth:codex", "provider.auth.subscribe", "{}")
+    assert seat_asked(s, "set:one:did:agents") && seat_asked(s, "set:one:flow:auth:codex") && s.set_busy("agents")
+    s.set_far("one:did:agents\tfar", "{\"providers\":[{\"instanceId\":\"codex\",\"driver\":\"codex\",\"version\":\"3.0.0\"}]}")
+    assert !s.set_busy("agents") && json_text(s.set_data("config.providers"), "x").is_empty() && s.set_data("config.providers").contains("1.0.0") && s.set_data("one:agents").contains("3.0.0")
+    s.set_far("one:flow:auth:codex\tfar", "{\"flowId\":\"f\"}")
+    assert !s.set_data("auth:codex").is_empty()
+    let _ = s.pages.settings.data.remove("across:on")
+    s.pages.settings.at = true
+    s.one_follow()
+    assert s.set_data("auth:codex").is_empty() && s.set_data("one:agents").is_empty() && !seat_asked(s, "set:one:flow:auth:codex")
+    // A late answer of the machine that was left changes nothing here.
+    s.set_far("one:did:agents\tfar", "{\"providers\":[]}")
+    assert s.set_data("one:agents").is_empty()
+}
+
+test "a refused change of an agent on another machine is taken back there and leaves this one alone" {
+    let s = seat_place()
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.agent_put("codex", "{\"driver\":\"codex\",\"displayName\":\"New\"}", "upsert")
+    assert s.agent_called("codex") == "New" && seat_asked(s, "set:one:saved:agents") && !s.pages.settings.vals.contains("s:providerInstances")
+    s.set_far_not("one:saved:agents\tfar", "Disk full")
+    s.pages.settings.at = true
+    assert s.agent_called("codex") == "Theirs"
+}
+
+test "a machine that went away says so instead of showing the agents of this one" {
+    let s = seat_place()
+    s.pages.settings.data.insert("across:on", "far")
+    s.fleet.links[0].tie = .Off
+    assert s.v_providers().contains("Reconnect Attic to set up its providers.")
+}
+
+priv fn version_try(more: str) -> Newer { version_news("{\"installed\":true,\"status\":\"ready\"$more}", true) }
+
+test "an agent's version asks for an update, another version or a repair" {
+    let next = ",\"versionAdvisory\":{\"status\":\"behind_latest\",\"latestVersion\":\"2.1.0\",\"updateCommand\":\"npm i -g x\",\"canUpdate\":true}"
+    let n = version_try(next)
+    assert n.title == "Update available" && n.about == "Update available: install v2.1.0." && n.command == "npm i -g x" && n.target.is_empty()
+    assert version_try(",\"versionAdvisory\":{\"status\":\"current\"}").title.is_empty()
+    // The latest one is known to be broken: no update to it.
+    assert version_try("$next,\"compatibilityAdvisory\":{\"status\":\"supported\",\"latestVersionStatus\":\"broken\"}").title.is_empty()
+    let old = version_try("$next,\"compatibilityAdvisory\":{\"status\":\"broken\",\"recommendedVersion\":\"1.9.0\"}")
+    assert old.title == "Known broken version" && old.about == "Use v1.9.0 for full support." && old.target == "1.9.0" && old.command.is_empty() && old.strong
+    let some = version_try("$next,\"compatibilityAdvisory\":{\"status\":\"graceful\",\"message\":\"Old plan mode\"}")
+    assert some.title == "Limited support" && some.about == "Old plan mode" && some.command == "npm i -g x" && !some.strong
+    let hurt = version_news("{\"installed\":true,\"status\":\"error\",\"message\":\"Missing optional dependency @x/darwin\",\"versionAdvisory\":{\"status\":\"unknown\",\"updateCommand\":\"npm i -g x\",\"canUpdate\":true}}", true)
+    assert hurt.again && hurt.title == "Reinstall needed"
+    assert version_fits("{\"compatibilityAdvisory\":{\"status\":\"broken\"}}", true) == "Incompatible" && version_fits("{\"compatibilityAdvisory\":{\"status\":\"broken\"}}", false).is_empty()
+}
+
+test "versions named by their day are shown as a day" {
+    assert version_said("1.2.3") == "v1.2.3" && version_said("nightly") == "nightly" && version_said("").is_empty()
+    assert version_said("agy_acp_server_20260412_3") == "2026-04-12" && version_said("agy_acp_server_20260412_3_rc1") == "2026-04-12 rc1"
+    assert version_said("agy_acp_server_2026041_3") == "agy_acp_server_2026041_3"
+}
+
+test "an agent the machine still looks for is not called missing" {
+    let live = "{\"driver\":\"codex\",\"installed\":false,\"status\":\"warning\",\"auth\":{\"status\":\"unknown\"}}"
+    assert agent_state(live, true).1 == "Checking provider status"
+    assert agent_state(live.replace("warning", "error"), true).1 == "Not found" && agent_state(live.replace("codex", "acpRegistry"), true).1 == "Not found"
+    assert agent_state("{\"driver\":\"claudeAgent\",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\",\"type\":\"customEndpoint\",\"label\":\"x\"}}", true).1 == "Authenticated · Custom API endpoint"
+}
+
+test "a far machine gets its ChatGPT account through the one of this computer" {
+    let s = seat_place()
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.providers_needs()
+    s.type_put("gpt:id", "codex")
+    let _ = s.gpt_event("gpt-from", "codex\tchatgpt", "server\thttp://127.0.0.1/settings/providers")
+    assert seat_asked(s, "set:one:did:gpt-profile") && s.gpt_handing() && !seat_asked(s, "set:one:did:auth")
+    s.set_far("one:did:gpt-profile\tfar", "null")
+    s.pages.settings.at = true
+    assert s.pages.settings.flows.contains("gpt-hand") && !seat_asked(s, "set:one:flow:gpt-hand")
+    s.settings_flow("gpt-hand", "{\"phase\":\"auth\",\"state\":{\"phase\":\"waiting\",\"authorizationUrl\":\"https://a.test/\"}}")
+    assert s.typed("gpt:hand", "") == "seen"
+    s.settings_flow("gpt-hand", "{\"phase\":\"finished\",\"profile\":{\"registration\":{}}}")
+    assert seat_asked(s, "set:one:did:gpt-import")
+    // Refused there: the account is still held, for one more try.
+    s.set_far_not("one:did:gpt-import\tfar", "No")
+    s.pages.settings.at = true
+    assert s.gpt_hand_got() && !s.typed("gpt:hand-lost", "").is_empty()
+    s.gpt_hand_give()
+    s.set_far("one:did:gpt-import\tfar", "{}")
+    assert !s.gpt_handing() && s.set_data("gpt-hand").is_empty() && s.typed("gpt:wait", "") == "hand"
+}
+
+test "a hand-over that ends early says why and leaves nothing behind" {
+    let s = seat_place()
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.type_put("gpt:id", "codex")
+    s.gpt_hand_start("codex", "chatgpt", "")
+    s.set_far("one:did:gpt-profile\tfar", "null")
+    s.pages.settings.at = true
+    s.settings_flow("gpt-hand", "{\"phase\":\"auth\",\"state\":{\"phase\":\"failed\"}}")
+    assert !s.gpt_handing() && let_wrong(s, "auth") == "ChatGPT sign-in could not finish. Try again." && !s.pages.settings.flows.contains("gpt-hand")
+    assert s.one_back("client") == "client" && s.one_back("server") == "client" && s.one_back("desktop") == "desktop"
+}

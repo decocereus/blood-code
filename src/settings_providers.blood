@@ -1,7 +1,11 @@
 /// Providers: the agents of this machine, how each is set up, its models, where usage comes from, and APIs that write short text.
 namespace hemo
 
-pub fn App.providers_needs(mut s: App) { s.set_follow("access", "subscribeAuthAccess", "{}"); s.agent_listen() }
+pub fn App.providers_needs(mut s: App) {
+    s.set_follow("access", "subscribeAuthAccess", "{}")
+    if s.one_now() != "own" { s.set_follow("one:config", "subscribeServerConfig", "{}") }
+    s.agent_listen()
+}
 
 /// Follows the sign-in and the installation of the agent in view.
 priv fn App.agent_listen(mut s: App) {
@@ -26,7 +30,7 @@ pub fn driver_fields(kind: str) -> Vec<str> {
 /// What the settings hold about an agent. One nobody changed has only its kind.
 pub fn App.agent_set(s: App, id: str) -> str { let v = json_at(s.set_raw("s:providerInstances"), id); if v.is_empty() { "{\"driver\":${quote(id)}}" } else { v } }
 
-pub fn App.agent_live(s: App, id: str) -> str { for (_, p) in json_each(s.set_data("config.providers")) { if json_text(p, "instanceId") == id { return p.clone() } }; "" }
+pub fn App.agent_live(s: App, id: str) -> str { for (_, p) in json_each(s.one_agents()) { if json_text(p, "instanceId") == id { return p.clone() } }; "" }
 
 pub fn agent_is_on(set: str) -> bool {
     let kind = json_text(set, "driver")
@@ -61,7 +65,8 @@ pub fn App.agent_here(s: App) -> str {
 
 priv fn agent_name(set: str) -> str { let n = json_text(set, "displayName").trim(); if n.is_empty() { driver_name(json_text(set, "driver")) } else { n } }
 
-priv fn version_said(v: str) -> str { if v.is_empty() { "" } else if v.byte(0) >= '0' && v.byte(0) <= '9' { "v$v" } else { v.clone() } }
+/// Whether the machine still looks for this agent. One that is not there yet reports the same.
+priv fn agent_sought(live: str) -> bool { !live.is_empty() && json_at(live, "installed") != "true" && json_text(live, "status") == "warning" && json_text(live, "auth.status") == "unknown" }
 
 /// How an agent is doing: a word for the dot, the line, and what is behind it.
 pub fn agent_state(live: str, on: bool) -> (str, str, str) {
@@ -72,11 +77,13 @@ pub fn agent_state(live: str, on: bool) -> (str, str, str) {
     let auth = json_text(live, "auth.status")
     let label = json_text(live, "auth.label")
     if label.is_empty() { label = json_text(live, "auth.type") }
+    if json_text(live, "auth.type") == "customEndpoint" { label = "Custom API endpoint" }
     let tail = if label.is_empty() { "" } else { " · $label" }
     if state == "disabled" { return ("off", "Disabled", if told.is_empty() { "This provider is installed but disabled for new sessions in T3 Code." } else { told }) }
+    if agent_sought(live) && json_text(live, "driver") != "acpRegistry" { return (state, "Checking provider status", told) }
     if json_at(live, "installed") != "true" { return (state, "Not found", if told.is_empty() { "CLI not detected on PATH." } else { told }) }
     if auth == "unauthenticated" { return (state, "Not authenticated$tail", told) }
-    if state == "warning" && json_text(live, "driver") == "antigravity" && auth == "unknown" { return ("neutral", "Installed · Sign-in not checked", told) }
+    if state == "warning" && json_text(live, "driver") == "antigravity" && auth == "unknown" && one_of("oauth-personal oauth-business", if json_text(live, "auth.type").is_empty() { "oauth-personal" } else { json_text(live, "auth.type") }) { return ("neutral", "Installed · Sign-in not checked", told) }
     if state == "warning" { return (state, "Needs attention", if told.is_empty() { "The provider is installed, but the server could not fully verify it." } else { told }) }
     if state == "error" { return (state, "Unavailable", if told.is_empty() { "The provider failed its startup checks." } else { told }) }
     if auth == "authenticated" { return (state, "Authenticated$tail", told) }
@@ -90,20 +97,33 @@ priv fn set_agent_mark(set: str) -> str {
     "<span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible h-5 min-w-5\">${set_logo(json_text(set, "driver"), "${if json_text(set, "driver") == "claudeAgent" { "fill-[#d97757]" } else { "fill-current" }} shrink-0 size-4 text-foreground/80")}${if hue.is_empty() { "" } else { "<span class=\"absolute end-0 bottom-0 size-1.5 rounded-full\" style=\"background:${esc(hue)}\"></span>" }}</span>"
 }
 
-/// Whether a newer version is there to install from here.
-priv fn agent_update(live: str) -> str { if json_text(live, "versionAdvisory.status") == "behind_latest" || (!json_text(live, "versionAdvisory.message").is_empty() && json_at(live, "versionAdvisory.canUpdate") == "true") { json_text(live, "versionAdvisory.latestVersion") } else { "" } }
+pub fn App.agent_called(s: App, id: str) -> str { agent_name(s.agent_set(id)) }
+
+/// Whether an agent is on for what the page shows: every project, or the chosen one.
+pub fn App.agent_goes(s: App, id: str) -> bool {
+    let own = s.agent_over_of(id)
+    if own.is_empty() { agent_is_on(s.agent_set(id)) } else { own == "true" }
+}
+
+/// What the chosen project says about it, "" when it says nothing.
+priv fn App.agent_over_of(s: App, id: str) -> str { let p = s.one_project(); if p.is_empty() { "" } else { json_at(s.set_raw("s:projectSettingsOverrides"), "$p.providerInstances.$id.enabled") } }
 
 priv fn App.v_agent_row(s: App, id: str, here: bool) -> str {
     let set = s.agent_set(id)
     let live = s.agent_live(id)
-    let over = json_at(s.set_raw("s:projectSettingsOverrides"), "${s.pages.settings.scope}.providerInstances.$id.enabled")
-    let on = if s.pages.settings.scope.is_empty() || over.is_empty() { agent_is_on(set) } else { over == "true" }
+    let over = s.agent_over_of(id)
+    let on = s.agent_goes(id)
     let name = agent_name(set)
     let (state, line, why) = agent_state(live, on)
     let version = version_said(json_text(live, "version"))
-    let tail = if (state == "warning" || state == "error") && !why.is_empty() { " · $why" } else { "" }
-    let dot = state_dot(state)
-    "<div data-k=\"agent:${esc(id)}\" data-slot=\"settings-row\" class=\"group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4 ${if here { "bg-foreground/[0.06] forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2" } else { "hover:bg-muted/25" }}\"><div class=\"pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity${if !on && !here { " opacity-60 group-hover:opacity-100" } else { "" }}\"><button type=\"button\" class=\"pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\" aria-label=\"Select ${esc(name)}\" aria-pressed=\"${yes(here)}\" data-act=\"set-agent\" data-id=\"${esc(id)}\"></button>${set_agent_mark(set)}<span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-2\"><span dir=\"auto\" class=\"truncate text-sm font-medium text-foreground\">${esc(name)}</span>${if version.is_empty() { "" } else { "<code class=\"max-w-24 shrink-0 truncate text-xs text-muted-foreground\">${esc(version)}</code>" }}</span><span class=\"mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80\">${if dot.is_empty() { "" } else { "<span class=\"flex h-[1.45em] shrink-0 items-center\">$dot</span>" }}<span class=\"pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]\">${esc(line)}${esc(tail)}</span></span></span></div><span class=\"pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto\">${if s.pages.settings.scope.is_empty() || over.is_empty() { "" } else { v_row_icon("set-agent-over", id, "Reset ${esc(name)} enablement to default", "undo-2", false) }}${v_switch(on, "Enable $name", "set-agent-flip", id, json_text(set, "driver") == "grok")}</span></div>"
+    let bad = state == "warning" || state == "error"
+    let fits = version_fits(live, on)
+    let going = s.version_going(id, live)
+    let tail = if !going.is_empty() || !bad { "" } else if !fits.is_empty() { " · $fits" } else if !why.is_empty() { " · $why" } else { "" }
+    if !going.is_empty() { line = "Updating · $going" }
+    let more = if bad && !fits.is_empty() && !why.is_empty() { " tabindex=\"0\" data-say=\"${esc(why)}\"" } else { "" }
+    let dot = if going.is_empty() { state_dot(state) } else { "" }
+    "<div data-k=\"agent:${esc(id)}\" data-slot=\"settings-row\" class=\"group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4 ${if here { "bg-foreground/[0.06] forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2" } else { "hover:bg-muted/25" }}\"><div class=\"pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity${if !on && !here { " opacity-60 group-hover:opacity-100" } else { "" }}\"><button type=\"button\" class=\"pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\" aria-label=\"Select ${esc(name)}\" aria-pressed=\"${yes(here)}\" data-act=\"set-agent\" data-id=\"${esc(id)}\"></button>${set_agent_mark(set)}<span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-2\"><span dir=\"auto\" class=\"truncate text-sm font-medium text-foreground\">${esc(name)}</span>${if version.is_empty() { "" } else { "<code class=\"max-w-24 shrink-0 truncate text-xs text-muted-foreground\">${esc(version)}</code>" }}${s.v_version_mark(id, live, on, true)}</span><span class=\"mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80\">${if dot.is_empty() { "" } else { "<span class=\"flex h-[1.45em] shrink-0 items-center\">$dot</span>" }}<span aria-live=\"polite\"$more class=\"pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]\">${esc(line)}${esc(tail)}</span></span></span></div><span class=\"pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto\">${if over.is_empty() { "" } else { v_row_icon("set-agent-over", id, "Reset ${esc(name)} enablement to default", "undo-2", false) }}${v_switch(on, "Enable $name", "set-agent-flip", id, json_text(set, "driver") == "grok" || !s.one_can("settings:write"))}</span></div>"
 }
 
 /// An address hidden until it is clicked.
@@ -138,23 +158,33 @@ pub fn megas(n: i64) -> str { let t = (n + 50000) / 100000; "${t / 10}.${t % 10}
 pub fn App.v_agent_setup(s: App, id: str, set: str, live: str) -> str {
     let name = agent_name(set)
     let on = agent_is_on(set)
-    let where = v_line("", "Environment", "", "Device that runs this provider.", "<div class=\"flex min-w-0 flex-col gap-2 sm:items-end\"><span class=\"text-muted-foreground [overflow-wrap:anywhere]\">${esc(s.machine)}</span>${if on { "" } else { v_button("outline:sm", "set-agent-flip", id, "", "Enable ${esc(name)}") }}</div>", "", false)
+    let where = v_line("", "Environment", "", "Device that runs this provider.", "<div class=\"flex min-w-0 flex-col gap-2 sm:items-end\"><span class=\"text-muted-foreground [overflow-wrap:anywhere]\">${esc(s.one_name())}</span>${if on { "" } else { v_button("outline:sm", "set-agent-flip", id, "", "Enable ${esc(name)}") }}</div>", "", false)
     if json_at(live, "setup").is_empty() { return "$where${v_line("", "Update required", "", "Update this environment to manage ${esc(name)}.", "", "", false)}" }
     let own = !json_text(set, "config.binaryPath").trim().is_empty()
     let load = s.set_data("install:$id")
     let phase = json_text(load, "phase")
     let busy = one_of("downloading extracting verifying", phase)
     let have = json_at(live, "installed") == "true" || (!own && !json_text(load, "installedVersion").is_empty())
+    let sought = !have && agent_sought(live)
     let size = json_i64(load, "totalBytes")
     let got = json_i64(load, "downloadedBytes")
-    let told = if load.is_empty() { "Checking ${esc(name)}." } else if phase == "downloading" { "Downloading ${megas(got)} MB${if size > 0 { " of ${megas(size)} MB" } else { "" }}." } else if phase == "extracting" { "Extracting ${esc(name)}." } else if phase == "verifying" { "Checking ${esc(name)}." } else if have { "Installed." } else if own { if on { "The configured ${esc(name)} binary is unavailable." } else { "The configured ${esc(name)} binary has not been checked." } } else if size > 0 { "${(size + 999999) / 1000000} MB download." } else { "Not installed." }
+    let told = if load.is_empty() { "Checking ${esc(name)}." } else if phase == "downloading" { "Downloading ${megas(got)} MB${if size > 0 { " of ${megas(size)} MB" } else { "" }}." } else if phase == "extracting" { "Extracting ${esc(name)}." } else if phase == "verifying" { "Checking ${esc(name)}." } else if sought { "Checking ${esc(name)}." } else if have { "Installed." } else if own { if on { "The configured ${esc(name)} binary is unavailable." } else { "The configured ${esc(name)} binary has not been checked." } } else if size > 0 { "${(size + 999999) / 1000000} MB download." } else { "Not installed." }
     let kind = json_text(set, "driver")
-    let can = json_at(live, "setup.canInstall") == "true" && !own && (kind == "antigravity" || !have || (!json_text(load, "installedVersion").is_empty() && kind != "claudeAgent" && kind != "codex"))
+    let can = json_at(live, "setup.canInstall") == "true" && !own && !sought && (kind == "antigravity" || !have || (!json_text(load, "installedVersion").is_empty() && kind != "claudeAgent" && kind != "codex"))
     let act = if busy { v_button("outline:sm", "set-agent-install-stop", id, "", "Cancel installation") } else if can { v_button("outline:sm", "set-agent-install", id, if s.set_busy("install") { "disabled=\"\"" } else { "" }, if !json_text(load, "installedVersion").is_empty() { if !json_text(load, "version").is_empty() && json_text(load, "version") != json_text(load, "installedVersion") { "Update ${esc(name)}" } else { "Reinstall ${esc(name)}" } } else if phase == "failed" || phase == "cancelled" { "Retry installation" } else if have { "Install managed runtime" } else { "Install ${esc(name)}" }) } else { "" }
     let note = if own { "Uses the custom binary path below. Installation keeps that path." } else if !have && json_at(live, "setup.canInstall") != "true" { "Automatic installation unavailable. Set a binary path or use another environment." } else { "" }
     let word = if busy { "" } else { json_text(load, "message") }
     let runtime = v_line("", "Runtime", "", "Install and manage ${esc(name)}.</p><p class=\"pt-0.5 text-xs text-muted-foreground\">${esc(note)}", "<div class=\"flex w-full min-w-0 flex-col gap-2 @min-[32rem]/settings-row:w-56 @min-[32rem]/settings-row:text-right\"><p role=\"status\" class=\"min-h-4 text-muted-foreground tabular-nums\">$told</p><div class=\"h-1\">${if phase == "downloading" && size > 0 { "<div class=\"h-1 w-full overflow-hidden rounded-full bg-muted\"><div class=\"h-1 rounded-full bg-primary\" style=\"width:${got * 100 / size}%\"></div></div>" } else { "" }}</div>${if word.is_empty() || word == told { "" } else { "<p class=\"text-muted-foreground [overflow-wrap:anywhere]\">${esc(word)}</p>" }}<div class=\"grid min-h-7 grid-cols-[1.75rem_minmax(0,1fr)] gap-2\"><div class=\"col-start-2 row-start-1 grid\">$act</div>${if json_at(load, "canRemove") == "true" && !busy { v_button("ghost:icon-sm", "menu-set-ask", "runtime\t$id", "aria-label=\"Remove downloaded runtime\"", icon("trash-2", "size-3.5")) } else { "" }}</div></div>", "", false)
-    "$where$runtime${s.v_agent_account(id, set, live)}"
+    "$where$runtime${s.v_agent_account(id, set, live)}${s.v_setup_wrong(id)}"
+}
+
+/// Why the setup went wrong. When its state could not be had, a button asks again.
+priv fn App.v_setup_wrong(s: App, id: str) -> str {
+    let why = let_wrong(s, "install")
+    let lost = if let_wrong(s, "auth:$id").is_empty() { let_wrong(s, "install:$id") } else { let_wrong(s, "auth:$id") }
+    if why.is_empty() { why = lost.clone() }
+    if why.is_empty() { return "" }
+    "<div class=\"grid gap-2 px-3 py-3 sm:px-4\"><p role=\"alert\" class=\"text-destructive [overflow-wrap:anywhere]\">${esc(why)}</p>${if lost.is_empty() { "" } else { v_button("outline:sm", "set-agent-setup-again", id, "", "Retry setup status").replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-fit ") }}</div>"
 }
 
 /// Signing in and out, as the server says it goes.
@@ -169,22 +199,22 @@ pub fn App.v_agent_account(s: App, id: str, set: str, live: str) -> str {
     let kind = json_text(ask, "type")
     let key = one_of("gemini-api-key agent-platform", json_text(live, "auth.type"))
     let out = !busy && !inside && (json_at(live, "setup.canAuthenticate") == "false" || (json_text(set, "driver") == "acpRegistry" && json_at(auth, "methods") == "[]"))
-    let seek = json_text(set, "driver") == "acpRegistry" && !busy && !inside && json_at(auth, "methods").is_empty()
+    let seek = json_text(set, "driver") == "acpRegistry" && !busy && !inside && json_at(auth, "methods").is_empty() && let_wrong(s, "auth:$id").is_empty()
     let word = json_text(auth, "message")
-    let told = if phase == "starting" && !word.is_empty() { esc(word) } else if busy && phase != "starting" && kind.is_empty() && !word.is_empty() { esc(word) } else if phase == "starting" { if key { "Connecting…" } else { "Starting sign-in…" } } else if phase == "verifying" { if key { "Checking credentials and loading models…" } else { "Checking your account…" } } else if busy { match kind { "terminal" => "Complete sign-in in the terminal below.", "credentials" => "Enter your credentials below.", _ => "Finish signing in in your browser." } } else if inside { "Signed in." } else if seek { "Discovering sign-in methods…" } else if out { "No in-app sign-in advertised. Follow the provider's docs to finish setup." } else if key { "Connect on ${esc(s.machine)} to load models." } else { "Sign in on ${esc(s.machine)}." }
+    let told = if phase == "starting" && !word.is_empty() { esc(word) } else if busy && phase != "starting" && kind.is_empty() && !word.is_empty() { esc(word) } else if phase == "starting" { if key { "Connecting…" } else { "Starting sign-in…" } } else if phase == "verifying" { if key { "Checking credentials and loading models…" } else { "Checking your account…" } } else if busy { match kind { "terminal" => "Complete sign-in in the terminal below.", "credentials" => "Enter your credentials below.", _ => "Finish signing in in your browser." } } else if inside { "Signed in." } else if seek { "Discovering sign-in methods…" } else if out { "No in-app sign-in advertised. Follow the provider's docs to finish setup." } else if key { "Connect on ${esc(s.one_name())} to load models." } else { "Sign in on ${esc(s.one_name())}." }
     let about = if inside && !busy && !mail.is_empty() { "<span>Signed in as ${s.v_mail(mail)}</span>" } else { "<span role=\"status\">$told</span>${if phase == "failed" { "</p><p class=\"pt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]\">${esc(json_text(auth, "message"))}" } else { "" }}" }
     let url = if kind == "browser" || kind == "deviceCode" { json_text(ask, "url") } else { json_text(auth, "authorizationUrl") }
     let ways = json_each(json_at(auth, "methods"))
     let tools = ""
-    let off = if s.set_busy("auth") || auth.is_empty() || seek { "disabled=\"\"" } else { "" }
+    let off = if s.set_busy("auth") || auth.is_empty() || seek || !let_wrong(s, "auth:$id").is_empty() { "disabled=\"\"" } else { "" }
     if !busy && ways.len() > 1 {
         let on = s.typed("agent:way", "")
         let said = "<span class=\"text-placeholder\">Provider default</span>"
         for (_, w) in ways { if json_text(w, "id") == on { said = esc(json_text(w, "name")) } }
         tools.push(v_select("Sign-in method", said, "w-auto min-w-44!", "@agent-way", false, s.kit.layer == "menu:set-pick" && s.kit.about == "@agent-way"))
     }
-    if !url.is_empty() { tools.push("${v_button("outline:sm", "set-agent-browse", id, off, "Open browser")}${v_button("ghost-muted:icon-sm", "set-agent-link", id, "aria-label=\"Copy sign-in link\"", icon("copy", ""))}") }
-    if busy { tools.push(v_button("ghost-muted:sm", "set-agent-stop", id, "aria-label=\"Cancel sign-in\"", "Cancel")) }
+    if !url.is_empty() { tools.push("${v_button("outline:sm", "set-agent-browse", id, off, "Open browser")}${v_button("ghost-muted:icon-sm", "set-agent-link", id, "aria-label=\"Copy sign-in link\" data-say=\"Copy sign-in link\" $off", icon("copy", ""))}") }
+    if busy { tools.push(v_button("ghost-muted:sm", "set-agent-stop", id, "aria-label=\"Cancel sign-in\" $off", "Cancel")) }
     else if out && !json_text(live, "setup.documentationUrl").is_empty() { tools.push("<a href=\"${esc(json_text(live, "setup.documentationUrl"))}\" target=\"_blank\" rel=\"noreferrer\" class=\"${esc(css("outline:sm"))}\" data-slot=\"button\">Open docs</a>") }
     else if !out && json_at(live, "setup.canAuthenticate") != "false" { tools.push(v_button("outline:sm", "set-agent-in", id, if !agent_is_on(set) || json_at(live, "installed") != "true" { "disabled=\"\"" } else { off }, if inside { "Change account" } else if phase == "failed" || phase == "cancelled" { if key { "Retry connection" } else { "Retry sign-in" } } else if key { "Connect" } else { "Sign in" })) }
     let may = json_at(live, "auth.canLogout")
@@ -241,7 +271,10 @@ priv fn App.agent_field(s: App, set: str, line: str) -> str {
         let have = !saved.is_empty() && saved != "\"\""
         let off = if have { v_button("ghost-muted:icon-sm", "set-agent-clear", key, "aria-label=\"Clear ${esc(title)}\"", icon("x", "size-3.5")).replace("[:hover,[data-pressed]]:text-foreground", "[:hover,[data-pressed]]:text-destructive") } else { "" }
         return v_line("", esc(title), "", esc(field_of(line, 2)), "<div class=\"flex w-full min-w-0 items-start gap-2 @min-[32rem]/settings-row:w-80\">${s.v_secret_live("agent:cfg:$key", title, "", saved)}$off</div>", "", false)
-    } else { v_text("agent:cfg:$key", now.clone(), field_of(line, 4), field_of(line, 1), "w-full max-w-full", "") }
+    } else {
+        let bad = s.pages.settings.wrong.get("agent:cfg:$key") ?? ""
+        "${v_text("agent:cfg:$key", if bad.is_empty() { now.clone() } else { bad.clone() }, field_of(line, 4), field_of(line, 1), "w-full max-w-full", if bad.is_empty() { "" } else { "aria-invalid=\"true\"" })}${if bad.is_empty() { "" } else { "<p role=\"alert\" class=\"text-2xs text-destructive\">Enter a valid value. It was not saved.</p>" }}"
+    }
     v_line("", esc(field_of(line, 1)), "", esc(field_of(line, 2)), "<div class=\"flex w-full min-w-0 flex-col gap-1 @min-[32rem]/settings-row:w-56\">$box</div>", "", false)
 }
 
@@ -348,7 +381,7 @@ priv fn App.agent_models(s: App, id: str) -> Vec<ModelRow> {
     out
 }
 
-priv fn model_step(act: str, slug: str, label: str, glyph: str, can: bool) -> str { "<button type=\"button\" ${if can { "" } else { "disabled=\"\" " }}class=\"${esc(css("row_icon"))}\" data-slot=\"button\" data-act=\"$act\" data-id=\"${esc(slug)}\" aria-label=\"$label\">${icon(glyph, "size-3")}</button>" }
+priv fn model_step(act: str, slug: str, label: str, glyph: str, can: bool) -> str { "<button type=\"button\" ${if can { "" } else { "disabled=\"\" " }}class=\"${esc(css("row_icon"))}\" data-slot=\"button\" data-act=\"$act\" data-id=\"${esc(slug)}\" aria-label=\"$label\" data-say=\"${match glyph { "arrow-up" => "Move up", "arrow-down" => "Move down", "pencil" => "Edit name and options", _ => "Remove custom model" }}\">${icon(glyph, "size-3")}</button>" }
 
 priv fn App.v_agent_models(s: App, id: str, set: str) -> str {
     let all = s.agent_models(id)
@@ -368,7 +401,7 @@ priv fn App.v_agent_models(s: App, id: str, set: str) -> str {
         let name = esc(m.name)
         let up = want.is_empty() && i > 0 && all[i - 1].group == m.group
         let down = want.is_empty() && i + 1 < all.len() && all[i + 1].group == m.group
-        rows.push("<div data-k=\"model:${esc(m.slug)}\"><div data-model-slug=\"${esc(m.slug)}\" class=\"grid h-7 grid-cols-[1.5rem_minmax(0,1fr)_auto_minmax(5.5rem,auto)_auto] items-center gap-2 rounded-md px-2 transition-colors hover:bg-muted/30${if off { " opacity-50" } else { "" }}\"><button type=\"button\" class=\"${esc(css("row_icon"))}\" data-slot=\"button\" data-act=\"set-model-fav\" data-id=\"${esc(m.slug)}\" aria-label=\"${if m.group == 0 { "Remove $name from favorites" } else { "Add $name to favorites" }}\">${icon("star", if m.group == 0 { "size-3 fill-current text-warning" } else { "size-3" })}</button><span class=\"flex min-w-0 items-baseline gap-2\"><span class=\"flex min-w-0 items-baseline gap-2 overflow-hidden\"><span dir=\"auto\" class=\"text-xs ${if off { "text-muted-foreground" } else { "text-foreground/90" }} max-w-full shrink-0 truncate\">$name</span>${if m.name == m.slug { "" } else { "<code class=\"truncate font-mono text-2xs text-muted-foreground/70\">${esc(m.slug)}</code>" }}</span>${if m.own { "<span class=\"shrink-0 text-2xs text-muted-foreground/70\">custom</span>" } else { "" }}</span><span class=\"text-2xs text-muted-foreground/70\">${if m.note.is_empty() { "" } else { "<span class=\"hidden sm:inline\">${m.note}</span>" }}</span><span class=\"flex shrink-0 items-center justify-end gap-0.5\">${if off || !want.is_empty() { "" } else { "${model_step("set-model-up", m.slug, "Move $name up", "arrow-up", up)}${model_step("set-model-down", m.slug, "Move $name down", "arrow-down", down)}" }}${if m.own { "${model_step("own-edit", m.slug, "Edit ${esc(m.slug)}", "pencil", true)}${model_step("set-model-drop", m.slug, "Remove ${esc(m.slug)}", "x", true)}" } else { "" }}</span><span class=\"flex shrink-0 items-center\" title=\"${if m.own { "Custom models are always shown in the picker" } else if off { "Hidden from picker" } else { "Shown in picker" }}\">${v_switch(!off, "Show ${m.name} in the model picker", "set-model-flip", m.slug, m.own).replace(esc(css("switch")), esc(css("switch_small"))).replace(esc(css("thumb")), esc(css("thumb_small")))}</span></div>${if m.own && s.typed("own:at", "") == m.slug { s.v_own(m.slug, json_text(set, "driver")) } else { "" }}</div>")
+        rows.push("<div data-k=\"model:${esc(m.slug)}\"><div data-model-slug=\"${esc(m.slug)}\" class=\"grid h-7 grid-cols-[1.5rem_minmax(0,1fr)_auto_minmax(5.5rem,auto)_auto] items-center gap-2 rounded-md px-2 transition-colors hover:bg-muted/30${if off { " opacity-50" } else { "" }}\"><button type=\"button\" class=\"${esc(css("row_icon"))}\" data-slot=\"button\" data-act=\"set-model-fav\" data-id=\"${esc(m.slug)}\" aria-label=\"${if m.group == 0 { "Remove $name from favorites" } else { "Add $name to favorites" }}\" data-say=\"${if m.group == 0 { "Remove from favorites" } else { "Add to favorites" }}\">${icon("star", if m.group == 0 { "size-3 fill-current text-warning" } else { "size-3" })}</button><span class=\"flex min-w-0 items-baseline gap-2\"><span tabindex=\"0\" data-say=\"$name${if m.name == m.slug { "" } else { "\n${esc(m.slug)}" }}\" class=\"flex min-w-0 items-baseline gap-2 overflow-hidden\"><span dir=\"auto\" class=\"text-xs ${if off { "text-muted-foreground" } else { "text-foreground/90" }} max-w-full shrink-0 truncate\">$name</span>${if m.name == m.slug { "" } else { "<code class=\"truncate font-mono text-2xs text-muted-foreground/70\">${esc(m.slug)}</code>" }}</span>${if m.own { "<span class=\"shrink-0 text-2xs text-muted-foreground/70\">custom</span>" } else { "" }}</span><span class=\"text-2xs text-muted-foreground/70\">${if m.note.is_empty() { "" } else { "<span class=\"hidden sm:inline\">${m.note}</span>" }}</span><span class=\"flex shrink-0 items-center justify-end gap-0.5\">${if off || !want.is_empty() { "" } else { "${model_step("set-model-up", m.slug, "Move $name up", "arrow-up", up)}${model_step("set-model-down", m.slug, "Move $name down", "arrow-down", down)}" }}${if m.own { "${model_step("own-edit", m.slug, "Edit ${esc(m.slug)}", "pencil", true)}${model_step("set-model-drop", m.slug, "Remove ${esc(m.slug)}", "x", true)}" } else { "" }}</span><span class=\"flex shrink-0 items-center\" data-say=\"${if m.own { "Custom models are always shown in the picker" } else if off { "Hidden from picker" } else { "Shown in picker" }}\">${v_switch(!off, "Show ${m.name} in the model picker", "set-model-flip", m.slug, m.own).replace(esc(css("switch")), esc(css("switch_small"))).replace(esc(css("thumb")), esc(css("thumb_small")))}</span></div>${if m.own && s.typed("own:at", "") == m.slug { s.v_own(m.slug, json_text(set, "driver")) } else { "" }}</div>")
     }
     if rows.is_empty() { rows = "<p class=\"px-2 py-2 text-xs text-muted-foreground\">${if want.is_empty() { "No models reported for this provider yet." } else { "No models match." }}</p>" }
     let n = all.len()
@@ -402,9 +435,13 @@ priv fn App.v_agent(s: App, id: str) -> str {
     let set = s.agent_set(id)
     let live = s.agent_live(id)
     let kind = json_text(set, "driver")
-    let on = agent_is_on(set)
+    let on = s.agent_goes(id)
     let name = agent_name(set)
     let (state, line, why) = agent_state(live, on)
+    let fits = version_fits(live, on)
+    let more = if (state == "warning" || state == "error") && !fits.is_empty() && !why.is_empty() { " tabindex=\"0\" data-say=\"${esc(why)}\"" } else { "" }
+    if !fits.is_empty() { why = fits }
+    let shut = !s.one_can("orchestration:operate")
     let mail = json_text(live, "auth.email").trim()
     let label = json_text(live, "auth.label")
     let version = version_said(json_text(live, "version"))
@@ -412,9 +449,8 @@ priv fn App.v_agent(s: App, id: str) -> str {
     let first = one_of("codex claudeAgent", id) || id == kind
     let changed = !json_at(s.set_raw("s:providerInstances"), id).is_empty()
     let mark = field_of(driver_line(kind), 3)
-    let tools = "<div class=\"flex shrink-0 items-center gap-1.5\">${if mark.is_empty() { "" } else { "<span class=\"${esc(css("badge"))}\">$mark</span>" }}${if version.is_empty() { "" } else { "<code class=\"text-xs text-muted-foreground\">${esc(version)}</code>" }}<span class=\"inline-flex items-center gap-1 empty:hidden\">${if !changed { "" } else if first { v_row_icon("menu-set-ask", "agent-reset\t$id", "Reset ${esc(name)} provider settings to default", "undo-2", false) } else { v_button("ghost:icon-xs", "menu-set-ask", "agent\t$id", "aria-label=\"Delete instance ${esc(id)}\"", icon("trash-2", "")) }}</span></div>"
-    let next = agent_update(live)
-    let status = "<div class=\"flex min-w-0 flex-wrap items-baseline gap-x-1.5\">${state_dot(state)}${if on && json_text(live, "auth.status") == "authenticated" && !mail.is_empty() { "<span class=\"min-w-0 max-w-full\">Authenticated as ${s.v_mail(mail)}</span>${if label.is_empty() { "" } else { "<span>· ${esc(label)}</span>" }}" } else { "<span>${esc(line)}</span>" }}${if why.is_empty() { "" } else { "<span class=\"min-w-0 [overflow-wrap:anywhere]\">· ${esc(why)}</span>" }}</div>${if next.is_empty() { "" } else { "<div class=\"flex flex-wrap items-center gap-2 pt-1\">${v_button("outline:xs", "set-agent-update", id, if s.set_busy("update:$id") { "disabled=\"\"" } else { "" }, if s.set_busy("update:$id") { "Updating…" } else { "Update to ${esc(version_said(next))}" })}</div>" }}${if json_text(live, "auth.action.url").is_empty() { "" } else { "<div class=\"grid max-w-xl gap-1.5 pt-1 text-xs\"><p>${esc(json_text(live, "auth.action.message"))}</p><code class=\"break-all text-2xs\">${esc(json_text(live, "auth.action.url"))}</code>${v_button("outline:xs", "acp-link", id, "", "${icon("external-link", "")}Continue authentication").replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-fit ")}</div>" }}"
+    let tools = "<div class=\"flex shrink-0 items-center gap-1.5\">${if mark.is_empty() { "" } else { "<span class=\"${esc(css("badge"))}\">$mark</span>" }}${if version.is_empty() { "" } else { "<code class=\"text-xs text-muted-foreground\">${esc(version)}</code>" }}${s.v_version_mark(id, live, on, false)}<span ${if shut { "inert=\"\" " } else { "" }}class=\"inline-flex items-center gap-1 empty:hidden${if shut { " opacity-50" } else { "" }}\">${if !changed { "" } else if first { v_row_icon("menu-set-ask", "agent-reset\t$id", "Reset ${esc(name)} provider settings to default", "undo-2", false) } else { v_button("ghost:icon-xs", "menu-set-ask", "agent\t$id", "aria-label=\"Delete instance ${esc(id)}\"", icon("trash-2", "")) }}</span></div>"
+    let status = "<div$more class=\"flex min-w-0 flex-wrap items-baseline gap-x-1.5\">${state_dot(state)}${if on && json_text(live, "auth.status") == "authenticated" && !mail.is_empty() { "<span class=\"min-w-0 max-w-full\">Authenticated as ${s.v_mail(mail)}</span>${if label.is_empty() { "" } else { "<span>· ${esc(label)}</span>" }}" } else { "<span>${esc(line)}</span>" }}${if why.is_empty() { "" } else { "<span class=\"min-w-0 [overflow-wrap:anywhere]\">· ${esc(why)}</span>" }}</div>${s.v_version_status(id, live, on, shut)}${if json_text(live, "auth.action.url").is_empty() { "" } else { "<div class=\"grid max-w-xl gap-1.5 pt-1 text-xs\"><p>${esc(json_text(live, "auth.action.message"))}</p><code class=\"break-all text-2xs\">${esc(json_text(live, "auth.action.url"))}</code>${v_button("outline:xs", "acp-link", id, "", "${icon("external-link", "")}Continue authentication").replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-fit ")}</div>" }}"
     let hue = json_text(set, "accentColor")
     let dye = s.v_hue("agent:accent", hue, name)
     let naming = v_line("", "Display name", "", "", "<div class=\"flex w-full min-w-0 items-center justify-end gap-2 @min-[32rem]/settings-row:w-auto\">$dye${v_text("agent:name", json_text(set, "displayName"), driver_name(kind), "Display name", "min-w-0 flex-1 @min-[32rem]/settings-row:w-56", "")}</div>", "", false)
@@ -438,20 +474,25 @@ priv fn App.v_agent(s: App, id: str) -> str {
     if !own_key.is_empty() { steps.push(s.v_env_own(set, own_key)) }
     let setup = if steps.is_empty() { "" } else { inner_part("Setup", "", steps) }
     let runtime = if kept { v_folded("runtime", "Runtime", s.pages.settings.folds.contains("runtime"), s.v_gpt_places(id, live)) } else if !known { inner_part("Runtime", "", v_line("", "Driver", "", "This instance uses ${esc(kind)}, which is not available in this build. Its configuration is preserved.", "", "", false)) } else if fields.is_empty() { "" } else { inner_part("Runtime", "", fields) }
-    "$head$setup$runtime${inner_part("Environment", "", "<div>${s.v_agent_vars(set)}</div>")}${s.v_acp(id, live)}${if known { inner_part("Models", "", s.v_agent_models(id, set)) } else { "" }}"
+    let rest = "$setup$runtime${inner_part("Environment", "", "<div>${s.v_agent_vars(set)}</div>")}${s.v_acp(id, live)}${if known { inner_part("Models", "", s.v_agent_models(id, set)) } else { "" }}"
+    if shut { "$head<div inert=\"\" aria-disabled=\"true\" class=\"space-y-6 opacity-50 select-none\">$rest</div>" } else { "$head$rest" }
 }
 
 pub fn App.v_providers(s: App) -> str {
+    let gone = s.one_missing()
+    if !gone.is_empty() { return gone }
+    let shut = !s.one_can("orchestration:operate")
     let at = s.agent_here()
     let rows = ""
     let seen: i64 = 0
     for id in s.agent_list() { rows.push(s.v_agent_row(id, id == at)) }
-    for (_, p) in json_each(s.set_data("config.providers")) { let t = iso_ms(json_text(p, "checkedAt")); if t > seen { seen = t } }
+    for (_, p) in json_each(s.one_agents()) { let t = iso_ms(json_text(p, "checkedAt")); if t > seen { seen = t } }
     let busy = s.set_busy("agents")
     let fade = "[--fade-size:1.5rem]"
     let tools = "<div class=\"-me-2 flex min-w-0 items-center gap-2\">${s.v_up_agents()}${v_button("ghost-muted:xs", "set-agents-again", "", if busy { "disabled=\"\" aria-busy=\"true\"" } else { "aria-busy=\"false\"" }, "${icon("refresh-cw", if busy { "animate-spin" } else { "" })}<span class=\"sr-only\">Refresh provider status</span><span class=\"hidden min-w-0 truncate sm:inline\">${if busy { "Refreshing providers" } else if seen == 0 { "Not checked yet" } else { "Checked ${since(seen, s.now)}" }}</span>")}</div>"
-    let card = "<div data-slot=\"settings-group\" class=\"${esc(css("prov_card"))}\"><div class=\"border-b border-border/60 bg-muted/10 @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0\"><div class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit] $fade @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1\"><div data-slot=\"scroll-area-viewport\" tabindex=\"-1\" class=\"${esc(css("prov_list"))}\"><div class=\"divide-y divide-border/50\">$rows<button type=\"button\" data-act=\"menu-set-agent-new\" class=\"flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground focus-visible:bg-muted/25 focus-visible:text-foreground sm:px-4\">${icon("plus", "size-4 shrink-0")}Add provider</button></div></div></div></div><div data-provider-detail=\"true\" class=\"min-w-0 @min-[48rem]/providers:min-h-0\"><div class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit] $fade @min-[48rem]/providers:h-full\"><div data-slot=\"scroll-area-viewport\" tabindex=\"-1\" data-k=\"detail:${esc(at)}\" class=\"${esc(css("prov_list"))}\"><div class=\"space-y-6 py-4\">${s.v_agent(at)}</div></div></div></div></div>"
-    let list = v_part("providers", "\tProviders", tools, card, true).replace("Providers</span></h2>", "Providers</span></h2>${v_button("ghost-muted:icon-xs", "menu-set-agent-new", "", "aria-label=\"Add provider\"", icon("plus", ""))}")
+    let card = "<div data-slot=\"settings-group\" class=\"${esc(css("prov_card"))}\"><div class=\"border-b border-border/60 bg-muted/10 @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0\"><div class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit] $fade @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1\"><div data-slot=\"scroll-area-viewport\" tabindex=\"-1\" class=\"${esc(css("prov_list"))}\"><div class=\"divide-y divide-border/50\">$rows${if shut { "" } else { "<button type=\"button\" data-act=\"menu-set-agent-new\" class=\"flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground focus-visible:bg-muted/25 focus-visible:text-foreground sm:px-4\">${icon("plus", "size-4 shrink-0")}Add provider</button>" }}</div></div></div></div><div data-provider-detail=\"true\" class=\"min-w-0 @min-[48rem]/providers:min-h-0\"><div class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit] $fade @min-[48rem]/providers:h-full\"><div data-slot=\"scroll-area-viewport\" tabindex=\"-1\" data-k=\"detail:${esc(at)}\" class=\"${esc(css("prov_list"))}\"><div class=\"space-y-6 py-4\">${s.v_agent(at)}</div></div></div></div></div>"
+    if shut { card = "<div data-slot=\"settings-group\" class=\"overflow-hidden rounded-xl border border-border/60 bg-card/40\">${v_line("", "Limited permissions", "", "This session can view ${esc(s.one_name())}'s providers but can't change their settings.", "", "", false)}</div>$card" }
+    let list = v_part("providers", "\tProviders", tools, card, true).replace("Providers</span></h2>", "Providers</span></h2>${if shut { "" } else { v_button("ghost-muted:icon-xs", "menu-set-agent-new", "", "aria-label=\"Add provider\"", icon("plus", "")) }}")
     "<div class=\"@container/providers flex flex-col gap-8\">$list${s.v_sources()}${s.v_writers()}${s.v_agents_deep()}</div>"
 }
 
@@ -524,7 +565,7 @@ priv fn App.v_hub_form(s: App, kind: str) -> str {
     let http = kind == "http"
     let url = s.typed("hub:url", "").trim()
     let ready = s.secret_ok("hub:key") && (if http { hub_url(url) } else { !url.is_empty() && s.secret_state("hub:key") == "new" })
-    v_form(if http { "Add an HTTP quota source" } else { "Add a CLIProxyAPI hub" }, if http { "Read quotas from an endpoint on ${esc(s.machine)}." } else { "Show the quota of every Codex, Claude, and Grok account the hub pools, next to the providers on ${esc(s.machine)}. The key stays on that server." }, "<div class=\"grid gap-4\">${v_labeled(if http { "Endpoint URL" } else { "Hub URL" }, s.v_typed("hub:url", "", "https://hub.example.ts.net:8318", false))}${v_labeled(if http { "Bearer token (optional)" } else { "Management key" }, s.v_secret_from("hub:key", if http { "Bearer token (optional)" } else { "Management key" }, "", s.spot_secrets("own"), s.spot_checks("own"), false))}${v_labeled("Label (optional)", s.v_typed("hub:label", "", "Defaults to the hub's host name", false))}</div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "set-hub-save", kind, if ready { "" } else { "disabled=\"\"" }, if http { "Add source" } else { "Add hub" })}")
+    v_form(if http { "Add an HTTP quota source" } else { "Add a CLIProxyAPI hub" }, if http { "Read quotas from an endpoint on ${esc(s.one_name())}." } else { "Show the quota of every Codex, Claude, and Grok account the hub pools, next to the providers on ${esc(s.one_name())}. The key stays on that server." }, "<div class=\"grid gap-4\">${v_labeled(if http { "Endpoint URL" } else { "Hub URL" }, s.v_typed("hub:url", "", "https://hub.example.ts.net:8318", false))}${v_labeled(if http { "Bearer token (optional)" } else { "Management key" }, s.v_secret_from("hub:key", if http { "Bearer token (optional)" } else { "Management key" }, "", s.spot_secrets("own"), s.spot_checks("own"), false))}${v_labeled("Label (optional)", s.v_typed("hub:label", "", "Defaults to the hub's host name", false))}</div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "set-hub-save", kind, if ready { "" } else { "disabled=\"\"" }, if http { "Add source" } else { "Add hub" })}")
 }
 
 pub fn menu_line(act: str, id: str, name: str, look: str) -> str { "<div role=\"menuitem\" tabindex=\"-1\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex min-h-7 cursor-pointer items-center rounded-md px-2 py-1 text-sm hover:bg-accent $look\">$name</div>" }
@@ -533,6 +574,7 @@ pub fn App.agent_layer(s: App, layer: str, about: str) -> str {
     match layer {
         "menu:set-agent-new" => s.v_adding(),
         "menu:gpt-new" => s.v_gpt_new(),
+        "menu:agent-news" => s.v_version_layer(about),
         "menu:gpt-pick" => s.v_gpt_pick(about),
         "menu:set-hub" => s.v_hub_form(about),
         "menu:set-writer" => s.v_writer_form(about),
@@ -549,10 +591,10 @@ pub fn App.v_agent_ask(s: App, what: str, id: str) -> str {
     match what {
         "agent" => v_ask("Remove the $name provider instance?", "Its saved settings, including any custom binary path, will be removed.", "Confirm", "set-agent-drop", id, true),
         "agent-reset" => v_ask("Reset the $name provider to its defaults?", "Its saved settings, including any custom binary path, will be removed.${if agent_is_on(set) && !agent_is_on("{\"driver\":${quote(json_text(set, "driver"))}}") { " It will also be turned off." } else { "" }}", "Confirm", "set-agent-drop", id, true),
-        "signout" => v_ask("Sign out of $name on ${esc(s.machine)}?", "This stops running threads that share this sign-in. Thread history is kept.", "Confirm", "set-agent-out", id, false),
-        "runtime" => v_ask("Remove the downloaded $name runtime from ${esc(s.machine)}?", "Google sign-in and thread history are kept.", "Confirm", "set-agent-uninstall", id, false),
-        "source" => v_ask("Remove this usage source?", "Its quotas leave the usage page. The key saved for it is deleted.", "Remove", "set-source-drop", id, true),
-        "writer" => v_ask("Remove ${esc(writer_name(json_at(s.set_raw("s:textGenerators"), id)))}?", "This deletes the API key stored on ${esc(s.machine)}. Anything set to use this generator falls back to the text generation model.", "Remove", "set-writer-drop", id, true),
+        "signout" => v_ask("Sign out of $name on ${esc(s.one_name())}?", "This stops running threads that share this sign-in. Thread history is kept.", "Confirm", "set-agent-out", id, false),
+        "runtime" => v_ask("Remove the downloaded $name runtime from ${esc(s.one_name())}?", "Google sign-in and thread history are kept.", "Confirm", "set-agent-uninstall", id, false),
+        "source" => { let x = json_at(s.set_raw("s:usageLimitSources"), id); let label = json_text(x, "label").trim().clone(); v_ask("Remove ${esc(if label.is_empty() { json_text(x, "url") } else { label })}?", "The saved connection and its credentials are removed from this environment.", "Remove", "set-source-drop", id, true) },
+        "writer" => v_ask("Remove ${esc(writer_name(json_at(s.set_raw("s:textGenerators"), id)))}?", "This deletes the API key stored on ${esc(s.one_name())}. Anything set to use this generator falls back to the text generation model.", "Remove", "set-writer-drop", id, true),
         _ => "",
     }
 }
@@ -563,10 +605,13 @@ pub fn App.v_agent_ask(s: App, what: str, id: str) -> str {
 pub fn App.agent_put(mut s: App, id: str, set: str, how: str) {
     let slot = "s:providerInstances"
     let all = s.set_raw(slot)
-    s.pages.settings.was.insert(slot.clone(), all.clone())
-    s.pages.settings.vals.insert(slot.clone(), json_put(all, id, set))
-    let what = "{\"patch\":{},\"providerInstanceMutation\":{\"operation\":${quote(how)},\"instanceId\":${quote(id)}${if set.is_empty() { "" } else { ",\"instance\":$set" }}}}"
-    if how == "create" { s.set_do("agent:new", "server.updateSettings", what) } else { let _ = s.ask("settings:saved:$slot", "server.updateSettings", what) }
+    let far = s.one_now() != "own"
+    if !far { s.pages.settings.was.insert(slot.clone(), all.clone())
+    s.pages.settings.vals.insert(slot.clone(), json_put(all, id, set)) }
+    let clear = if how == "upsert" && json_at(set, "enabled") == "false" && json_text(s.set_raw("s:textGenerationModelSelection"), "instanceId") == id { "{\"textGenerationModelSelection\":${set_default("s:textGenerationModelSelection")}}" } else { "{}" }
+    let what = "{\"patch\":$clear,\"providerInstanceMutation\":{\"operation\":${quote(how)},\"instanceId\":${quote(id)}${if set.is_empty() { "" } else { ",\"instance\":$set" }}}}"
+    if s.one_agent_put(id, set, how, what) { return }
+    if how == "create" { s.set_do("agent:new", "server.updateSettings", what) } else if how == "remove" { s.set_do("agent:drop", "server.updateSettings", what) } else { let _ = s.ask("settings:saved:$slot", "server.updateSettings", what) }
 }
 
 priv fn App.agent_field_put(mut s: App, key: str, value: str) { let id = s.agent_here(); let set = json_put(s.agent_set(id), key, value); s.agent_put(id, set, "upsert") }
@@ -613,6 +658,8 @@ pub fn App.agent_typed(mut s: App, key: str, value: str) {
         let secret = false
         for f in driver_fields(json_text(s.agent_set(s.agent_here()), "driver")) { if field_of(f, 0) == name && field_of(f, 5) == "secret" { secret = true } }
         if name.contains("@") || secret { s.agent_secret(key, value); return }
+        let _ = s.pages.settings.wrong.remove("agent:$key")
+        if !field_takes(name, v) { s.pages.settings.wrong.insert("agent:$key", value.clone()); return }
         if (!secret && v == json_text(s.agent_set(s.agent_here()), "config.$name")) { return }
         s.agent_cfg(name, if v.is_empty() || v == "default" { "" } else { quote(v) })
         return
@@ -684,13 +731,13 @@ priv fn App.agent_answer(mut s: App, answer: str) {
 }
 
 pub fn App.agent_event(mut s: App, name: str, id: str, value: str) -> bool {
-    if s.gpt_event(name, id, value) || s.writer_event(name, id) || s.new_event(name, id) || s.own_event(name, id) { return true }
+    if s.gpt_event(name, id, value) || s.writer_event(name, id) || s.new_event(name, id) || s.own_event(name, id) || s.version_event(name, id) { return true }
     let one = "{\"instanceId\":${quote(id)}}"
     match name {
         "set-agent" => { s.type_off("agent"); s.type_off("own:"); s.pages.settings.folds.retain { f => f != "runtime" && f != "gpt-help" }; let _ = s.pages.settings.wrong.remove("auth"); s.type_put("agent-at", id); s.pages.settings.folds.retain { f => f != "mail" } },
         "set-agent-flip" => {
             let set = s.agent_set(id)
-            let scope = s.pages.settings.scope.clone()
+            let scope = s.one_project()
             if scope.is_empty() { s.agent_put(id, json_put(set, "enabled", yes(!agent_is_on(set))), "upsert") } else { let now = json_at(s.set_raw("s:projectSettingsOverrides"), "$scope.providerInstances.$id.enabled"); s.agent_over(id, yes(!(if now.is_empty() { agent_is_on(set) } else { now == "true" }))) }
         },
         "set-agent-over" => s.agent_over(id, ""),
@@ -701,15 +748,22 @@ pub fn App.agent_event(mut s: App, name: str, id: str, value: str) -> bool {
         "set-agent-key-off" => { let list: Vec<str> = [x.clone() for (_, x) in json_each(json_at(s.agent_set(s.agent_here()), "environment")) if json_text(x, "name") != id]; s.agent_field_put("environment", if list.is_empty() { "" } else { "[${joined(list, ",")}]" }) },
         "set-agent-less" => s.agent_env(id.parse_u64() ?? 0, "drop", ""),
         "set-agent-lock" => s.agent_env(id.parse_u64() ?? 0, "lock", ""),
-        "set-agent-drop" => { s.close_layer(); s.type_off("agent"); s.agent_put(id, "", "remove") },
+        "set-agent-drop" => {
+            let set = s.agent_set(id)
+            s.close_layer()
+            s.type_off("agent")
+            s.agent_put(id, "", "remove")
+            // What was downloaded for it goes with it, unless another agent uses it: the machine decides.
+            if json_text(set, "driver") == "acpRegistry" && json_text(set, "config.source") != "local" { s.type_put("agent:trash", json_text(set, "config.agentId").trim()) }
+        },
         "set-agents-again" => s.set_do("agents", "server.refreshProviders", "{}"),
-        "set-agent-update" => { let kind = json_text(s.agent_set(id), "driver"); s.set_do("update:$id", "server.updateProvider", "{\"provider\":${quote(kind)},\"instanceId\":${quote(id)}}") },
+        "set-agent-setup-again" => for n in ["auth:$id", "install:$id"] { let _ = s.pages.settings.wrong.remove(n); if s.pages.settings.flows.contains(n) { let f = s.pages.settings.flows.get(n) ?? 0; s.hang_up(f); let _ = s.pages.settings.flows.remove(n) } },
         "set-agent-install" => s.set_do("install", "provider.install.start", one),
         "set-agent-install-stop" => { let op = json_at(s.set_data("install:$id"), "operationId"); s.set_do("install", "provider.install.cancel", "{\"instanceId\":${quote(id)},\"operationId\":$op}") },
         "set-agent-uninstall" => { s.close_layer(); s.set_do("install", "provider.install.remove", one) },
         "set-agent-way" => { s.close_layer(); s.type_put("agent:way", id) },
         "set-agent-in" => s.dom.tell('J', "set-from", id),
-        "set-from" => { let way = s.typed("agent:way", ""); s.set_do("auth", "provider.auth.start", "{\"instanceId\":${quote(id)},\"callbackMode\":${quote(value)}${if way.is_empty() { "" } else { ",\"methodId\":${quote(way)}" }}}") },
+        "set-from" => { let value: str = if s.one_back(value) == "server" { "server" } else { "client" }; let way = s.typed("agent:way", ""); s.set_do("auth", "provider.auth.start", "{\"instanceId\":${quote(id)},\"callbackMode\":${quote(value)}${if way.is_empty() { "" } else { ",\"methodId\":${quote(way)}" }}}") },
         "set-agent-arg-more" => s.args_put(99999, "", false),
         "set-agent-arg-less" => s.args_put(number_at(id, 0), "", true),
         "set-agent-stop" => { let flow = json_at(s.set_data("auth:$id"), "flowId"); s.set_do("auth", "provider.auth.cancel", "{\"instanceId\":${quote(id)},\"flowId\":$flow}") },
@@ -719,8 +773,9 @@ pub fn App.agent_event(mut s: App, name: str, id: str, value: str) -> bool {
             let url = json_text(auth, "interaction.url")
             if url.is_empty() { url = json_text(auth, "authorizationUrl") }
             if json_at(auth, "interaction.requiresConsent") == "true" { s.agent_answer("{\"type\":\"browser\",\"action\":\"accept\"}") }
-            if url.starts_with("https://") || url.starts_with("http://") { s.dom.tell('J', if name == "set-agent-browse" { "set-open" } else { "set-copy" }, url) } else { s.say("This sign-in link is not a web address, so it was not opened.") }
+            if url.starts_with("https://") || url.starts_with("http://") { let _ = s.pages.settings.wrong.remove("auth"); s.dom.tell('J', if name == "set-agent-browse" { "auth-open" } else { "auth-copy" }, url) } else { s.pages.settings.wrong.insert("auth", "This sign-in link is not a web address, so it was not opened.") }
         },
+        "auth-failed" => s.pages.settings.wrong.insert("auth", if id == "copy" { "Could not copy the sign-in link." } else { "Could not open the sign-in page. Copy the link and open it in your browser." }),
         "set-agent-back" => { if id.is_empty() { let me = s.agent_here(); return s.agent_event(name, me, value) }; let flow = json_at(s.set_data("auth:$id"), "flowId"); let back = s.typed("agent:back", "").trim(); s.type_off("agent:back"); s.set_do("auth", "provider.auth.complete", "{\"instanceId\":${quote(id)},\"flowId\":$flow,\"callbackUrl\":${quote(back)}}") },
         "set-agent-creds" => { if id.is_empty() { let me = s.agent_here(); return s.agent_event(name, me, value) }; let all = "{"; for (_, f) in json_each(json_at(s.set_data("auth:$id"), "interaction.fields")) { let k = json_text(f, "name"); if all.len() > 1 { all.push(",") }; all.push("${quote(k)}:${quote(s.typed("agent:cred:$k", ""))}") }; s.type_off("agent:cred"); s.agent_answer("{\"type\":\"credentials\",\"values\":$all}}") },
         "set-model-fav" => {
@@ -804,7 +859,7 @@ pub fn App.agent_event(mut s: App, name: str, id: str, value: str) -> bool {
 
 /// Turns an agent on or off for the project in view. Empty: as on the machine.
 priv fn App.agent_over(mut s: App, id: str, on: str) {
-    let scope = s.pages.settings.scope.clone()
+    let scope = s.one_project()
     let all = s.set_raw("s:projectSettingsOverrides")
     let own = json_at(all, scope)
     if own.is_empty() { own = "{}" }
@@ -819,6 +874,7 @@ pub fn App.agent_did(mut s: App, name: str, raw: str) -> bool {
     match name {
         "agents" => { let p = json_at(raw, "providers"); if !p.is_empty() { s.pages.settings.data.insert("config.providers", p) } },
         "agent:new" => s.new_done(),
+        "agent:drop" => { let _ = s.pages.settings.was.remove("s:providerInstances"); let it = s.typed("agent:trash", ""); s.type_off("agent:trash"); if !it.is_empty() { s.set_do("acp:trash", "server.uninstallAcpRegistryManagedBinary", "{\"agentId\":${quote(it)}}") } },
         "acp:get" => s.new_ready(raw),
         "auth" => {
             // The sign-in that was just started: its page opens by itself once the server has an address, unless the reader is far away.
@@ -826,9 +882,17 @@ pub fn App.agent_did(mut s: App, name: str, raw: str) -> bool {
             s.gpt_step()
         },
         "install" => s.gpt_step(),
+        "gpt-profile" | "gpt-import" => s.gpt_hand_did(name, raw),
         "auth-term" => {},
         _ if name.starts_with("acp:") && name != "acp:get" => return s.acp_did(name, raw),
         _ => return s.writer_did(name, raw) || name.starts_with("update:"),
     }
     true
+}
+
+/// Whether a provider's own setting may have this value: only the size to compact after has a rule, 100,000 to 1,000,000 or nothing.
+pub fn field_takes(name: str, value: str) -> bool {
+    if name != "autoCompactWindow" || value.is_empty() || value == "1000000" { return true }
+    let n = value.parse_i64() ?? 0
+    value.len() == 6 && n >= 100000 && value == "$n"
 }
