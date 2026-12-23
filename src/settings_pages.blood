@@ -19,7 +19,7 @@ pub fn App.settings_needs(mut s: App, page: str) {
         "settings/devices" => s.devices_needs(),
         "settings/projects" => s.home_needs(),
         "settings/open-source-licenses" => s.notices_needs(),
-        "settings/maintenance" => { s.set_need("cleanup", "server.getStorageCleanupReport", "{}"); s.room_needs() },
+        "settings/maintenance" => { s.cleanup_needs(); s.room_needs() },
         _ => {},
     }
 }
@@ -29,6 +29,8 @@ pub fn App.settings_quiet(mut s: App) {
     s.mac_needs("")
     s.cron_quiet()
     s.across_quiet()
+    s.pages.settings.scope = ""
+    let _ = s.pages.settings.data.remove("across:in")
     let ids: Vec<u64> = []
     for k in s.pages.settings.flows.keys() { ids.push(s.pages.settings.flows.get(k) ?? 0) }
     for id in ids { s.hang_up(id) }
@@ -40,7 +42,7 @@ pub fn App.settings_did(mut s: App, name: str, raw: str) {
     if s.home_did(name) { return }
     if s.cron_did(name, raw) { return }
     match name {
-        "cleanup" => s.cleanup_did(raw),
+        "cleanup" => s.cleanup_did("own", raw),
         "key" => {
             let keys = json_at(raw, "keybindings")
             if !keys.is_empty() { s.pages.settings.data.insert("config.keybindings", keys) }
@@ -65,8 +67,13 @@ pub fn App.settings_more(mut s: App, name: str, id: str, value: str) -> bool {
         },
         "set-telemetry-off" => { s.close_layer(); s.set_put("d:telemetryTier", "\"off\"") },
         "set-allowed" => { if value == "yes" { s.set_put("d:notificationMode", quote(id)) } else { s.say(if value == "none" { "Notifications need a secure page. Open Blood Code over https or from this computer." } else { "Your browser blocks notifications from this page. Allow them in its settings, then try again." }) } },
+        "set-style-all" => {
+            let text = s.pages.settings.drafts.get("style:all") ?? ""
+            let _ = s.pages.settings.drafts.remove("style:all")
+            if id == "open" { s.pages.settings.drafts.insert("style:all", "") } else if !text.is_empty() { s.style_put("custom", text[1..text.len()].clone().trim()) }
+        },
         "set-dismiss" => s.set_put("d:labsWarningAccepted", "true"),
-        "set-cleanup" => s.set_do("cleanup", "server.runStorageCleanup", "{}"),
+        "set-cleanup" => s.cleanup_go(),
         "menu-set-why" => s.show_layer("menu:set-why", id),
         "set-http" | "set-http-no" if id.starts_with("voice") || id.starts_with("notice") => s.voice_got(id, value, name == "set-http"),
         _ => return s.map_event(name, id, value) || s.snap_event(name, id, value) || s.row_edit(name, id, value) || s.acp_event(name, id) || s.look_event(name, id, value) || s.keys_event(name, id, value) || s.access_event(name, id, value) || s.task_event(name, id, value) || s.project_event(name, id, value) || s.tool_event(name, id, value) || s.agent_event(name, id, value) || s.source_event(name, id, value) || s.health_event(name, id, value) || s.usage_event(name, id, value) || s.voice_event(name, id, value) || s.devices_event(name, id, value) || s.threads_page_event(name, id, value),
@@ -93,6 +100,7 @@ pub fn App.set_typed(mut s: App, key: str, value: str) {
     if key.starts_with("rule:") { s.rule_typed(key[5..key.len()].clone(), value); return }
     if key.starts_with("host:") || key.starts_with("login:") || key.starts_with("tracker-key:") { s.source_typed(key, value); return }
     if key.starts_with("otlp:") { s.health_typed(key[5..key.len()].clone(), value); return }
+    if key == "style:all" { s.pages.settings.drafts.insert("style:all", "+$value"); return }
     if key == "tidy:words" { s.tidy_typed(value); return }
     if key == "project:name" { s.project_typed(value); return }
     if key.starts_with("price:") { s.price_typed(key[6..key.len()].clone(), value); return }
@@ -106,11 +114,15 @@ pub fn App.set_typed(mut s: App, key: str, value: str) {
         for w in r.opts.split(" ") { words.push(w.clone()) }
         let most = words[words.len() - 1].parse_i64() ?? 3650
         let least = words[words.len() - 2].parse_i64() ?? 0
-        if n < least || n > most { s.say("Enter a number of days from $least to $most."); return }
-        if s.set_raw(key) != "$n" { s.set_put(key, "$n") }
+        // Text that is no number leaves the value alone; one outside the limits stops at them.
+        if n < 0 { return }
+        if n < least { n = least }
+        if n > most { n = most }
+        if s.set_raw(key) != "$n" || s.set_mixed(key) { s.set_put(key, "$n") }
         return
     }
-    let clean = if r.kind == "area" { value.clone() } else { value.trim() }
+    let clean = value.trim()
+    if s.set_mixed(key) { if !clean.is_empty() { s.set_put(key, quote(clean)) }; return }
     if s.set_text(key) != clean { s.set_put(key, quote(clean)) }
 }
 
@@ -124,18 +136,28 @@ pub fn App.set_picked(mut s: App, key: str, value: str) {
 /// Switches that do more than change one value.
 pub fn App.set_flip_own(mut s: App, key: str, on: bool) -> bool {
     if s.device_flip(key, on) { return true }
-    if one_of("s:sourceControlWriterModelSelection s:speechPostProcessingModelSelection", key) { s.set_put(key, if on { "null" } else { let base = s.set_raw("s:textGenerationModelSelection"); if base == "null" { set_default("s:textGenerationModelSelection") } else { base } }); return true }
+    if one_of("s:sourceControlWriterModelSelection s:speechPostProcessingModelSelection s:reviewGuideModelSelection", key) {
+        let used = s.set_raw(key) != "null" && !s.set_mixed(key)
+        let base = if key == "s:reviewGuideModelSelection" { s.set_raw("s:sourceControlWriterModelSelection") } else { "null" }
+        if base == "null" { base = s.set_raw("s:textGenerationModelSelection") }
+        s.set_put(key, if used { "null" } else if base == "null" { set_default("s:textGenerationModelSelection") } else { base })
+        return true
+    }
     false
 }
 
 /// Text about a setting that depends on its value.
 pub fn App.set_about(s: App, key: str, about: str) -> str {
     let v = s.set_text(key)
+    if s.set_mixed(key) {
+        if key == "s:agentFeedback.mode" { return "The selected machines use different agent feedback modes." }
+        if one_of("s:branchNamingMode", key) { return about.clone() }
+    }
     match key {
         "s:enableDeviceSupport" | "s:enableAgentDeviceAccess" => s.device_about(key, about),
         "s:backgroundActivity.profile" => match v { "performance" => "Allows scoped background probes while any subscribed client remains connected.", "battery-saver" => "Also pauses background probes when the host or client is on battery.", _ => about.clone() },
         "s:responseStreamingMode" => if v == "turn" { "Text appears once the agent finishes its turn." } else { about.clone() },
-        "s:agentFeedback.mode" => match v { "off" => "Agents send no feedback to the T3 team.", "auto" => "Agents send short reports about T3 Code to the T3 team on their own.", _ => about.clone() },
+        "s:agentFeedback.mode" => match v { "off" => "Agents send no feedback to the T3 team.", "auto" => "Agents also report T3 Code problems they hit on their own, such as a T3 tool that failed.", _ => about.clone() },
         "s:sourceControlWritingStyle.mode" => match v { "conventional_commits" => "Conventional Commit prefixes, with short pull request titles and descriptions.", "custom" => "Your instructions shape commit messages and pull request titles and descriptions.", _ => about.clone() },
         "s:storageCleanup.worktreeKeepWhen" => match v { "any-local-files" => "Includes ignored files, except node_modules.", "tracked-changes" => "Deletes untracked and ignored files, including .env.", _ => about.clone() },
         "s:branchNamingMode" => if v == "semantic" { "$about</p><p class=\"pt-0.5 text-xs text-muted-foreground\">The model chooses a prefix that describes the work, such as feat/add-search, fix/login-timeout, or refactor/auth." } else { about.clone() },
@@ -150,6 +172,38 @@ pub fn App.set_about(s: App, key: str, about: str) -> str {
 
 pub fn App.nav_hidden(s: App) -> Vec<str> { [unquoted(v) for (_, v) in json_each(s.set_raw("d:@nav"))] }
 
+/// A model that is used only once it is switched on.
+priv fn App.v_own_model(s: App, id: str, title: str, about: str, key: str, name: str) -> str {
+    let mixed = s.set_mixed(key)
+    let on = s.set_raw(key) != "null"
+    let pick = if on || mixed { s.v_model_pick(key, title) } else { "" }
+    v_line(id, title, s.v_marks(key, title), about, s.v_locked(key, name, "<div class=\"flex flex-wrap items-center justify-end gap-2\">$pick${switch_as(v_switch(on && !mixed, name, "set-flip", key, false), on && !mixed, mixed)}</div>"), "", false)
+}
+
+/// Both parts of the style of commit texts in one change, wherever the page is about.
+pub fn App.style_put(mut s: App, mode: str, words: str) {
+    let top = "sourceControlWritingStyle"
+    let jobs: Vec<Job> = []
+    for a in s.aims_up() {
+        let next = json_put(json_put(s.aim_top(a, top), "mode", quote(mode)), "customInstructions", quote(words))
+        if a.project.is_empty() { jobs.push(Job { spot: a.spot.clone(), label: a.label.clone(), link: a.link, top: top.clone(), old: s.aim_base(a, top), next: next.clone(), patch: "{\"mode\":${quote(mode)},\"customInstructions\":${quote(words)}}" }) } else { let own = json_put(s.aim_entry(a), top, next); s.jobs_over(mut jobs, a, own) }
+    }
+    if !jobs.is_empty() { s.jobs_send(jobs) }
+}
+
+/// Under the style of commit texts: the instructions, or how to write them for machines that differ.
+pub fn App.v_style_more(s: App) -> str {
+    let key = "s:sourceControlWritingStyle.customInstructions"
+    if !s.set_mixed("s:sourceControlWritingStyle.mode") && !s.set_mixed(key) {
+        return if s.set_text("s:sourceControlWritingStyle.mode") != "custom" { "" } else { "<div class=\"mt-3 max-w-2xl pb-3.5\">${v_area(key, s.set_text(key), area_hint(key, false), "Custom commit and pull request instructions", "4")}</div>" }
+    }
+    let draft = s.pages.settings.drafts.get("style:all") ?? "-"
+    let body = if draft == "-" { v_button("outline:sm", "set-style-all", "open", "", "Write custom instructions for all") } else {
+        "${v_area("style:all", if draft.starts_with("+") { draft[1..draft.len()].clone() } else { "" }, "Write the instructions each selected environment should use.", "Custom commit and pull request instructions for all selected environments", "4").replace("data-set=", "data-live=\"\" data-set=")}${v_button("outline:sm", "set-style-all", "apply", if draft.is_empty() { "disabled=\"\"" } else { "" }, "Apply instructions to all")}"
+    }
+    "<div class=\"mt-3 max-w-2xl space-y-2 pb-3.5\">$body</div>"
+}
+
 /// Rows drawn on their own.
 pub fn App.v_set_own(s: App, r: SetRow, title: str, about: str) -> str {
     match r.key {
@@ -163,13 +217,12 @@ pub fn App.v_set_own(s: App, r: SetRow, title: str, about: str) -> str {
         "d:fontFamilySans" => s.v_fonts("interface-font"),
         "d:fontFamilyCode" => s.v_fonts("code-font"),
         "snooze" => v_line(r.id, title, s.v_marks("s:snoozePresets", title), about, "", s.v_naps(), false),
-        "writer" => {
-            let on = s.set_raw("s:sourceControlWriterModelSelection") != "null"
-            v_line(r.id, title, s.v_marks("s:sourceControlWriterModelSelection", title), about, "<div class=\"flex flex-wrap items-center justify-end gap-2\">${if on { s.v_model_pick("s:sourceControlWriterModelSelection", title) } else { "" }}${v_switch(on, "Use a separate source control writer model", "set-flip", "s:sourceControlWriterModelSelection", false)}</div>", "", false)
-        },
+        "writer" => s.v_own_model(r.id, title, about, "s:sourceControlWriterModelSelection", "Use a separate source control writer model"),
+        "guide" => s.v_own_model(r.id, title, about, "s:reviewGuideModelSelection", "Use a separate review guide model"),
         "cleanup" => s.v_cleanup_line(r.id, title),
+        "cleanmode" => s.v_clean_mode(),
         "profiles" => s.v_who(r.id, title, about),
-        _ => if r.key.starts_with("model:") { let key: str = "s:${r.key[6..r.key.len()]}"; v_line(r.id, title, s.v_marks(key, title), about, s.v_model_pick(key, title), "", false) } else if one_of("version mobile welcome", r.key) { s.v_about_row(r, about) } else { s.v_voice_row(r, title, about) },
+        _ => if r.key.starts_with("model:") { let key: str = "s:${r.key[6..r.key.len()]}"; v_line(r.id, title, s.v_marks(key, title), "$about${if s.set_mixed(key) && key == "s:defaultModelSelection" { "</p><p class=\"pt-0.5 text-xs text-muted-foreground\">Defaults differ. Select one environment or choose a shared model to edit effort." } else { "" }}", s.v_locked(key, title, s.v_model_pick(key, title)), "", false) } else if one_of("version mobile welcome", r.key) { s.v_about_row(r, about) } else { s.v_voice_row(r, title, about) },
     }
 }
 
@@ -229,6 +282,7 @@ pub fn App.v_own_choices(s: App, what: str) -> str {
             rows
         },
         _ if what.starts_with("@rule:") => s.v_rule_choices(what),
+        "@cleanmode" => s.v_clean_modes(),
         "@tools-from" => s.v_tool_choices(),
         "@read-aloud" | "@read-speed" => s.v_voice_choices(what),
         _ if what.starts_with("@voice-") => s.v_voice_choices(what),
@@ -249,7 +303,6 @@ pub fn App.v_own_ask(s: App, what: str) -> str {
         "tool" => v_ask("Remove this server?", "Agents lose its tools at their next session. Secrets saved for it are deleted.", "Remove", "set-tool-drop", id, true),
         "project" => s.v_project_ask(id),
         "task" => v_ask("Delete \"${esc(json_text(s.task_of(id), "title"))}\"?", "This cannot be undone.", "Delete", "set-task-drop", id, true),
-        "cleanup" => v_ask("Delete now?", "Every cleanup rule that is on runs at once. What it deletes cannot be brought back.", "Delete now", "set-cleanup", "", true),
         "acp-session" | "acp-route" => s.v_acp_ask(what[0..cut].clone(), id),
         "agent" | "agent-reset" | "signout" | "runtime" | "source" | "writer" => s.v_agent_ask(what[0..cut].clone(), id),
         "signal" => v_ask("Send ${if id.ends_with("KILL") { "SIGKILL" } else { "SIGINT" }} to this process?", if id.ends_with("KILL") { "The process ends at once, without saving anything." } else { "The process is asked to stop, as Ctrl+C would." }, "Send", "set-signal", id, id.ends_with("KILL")),

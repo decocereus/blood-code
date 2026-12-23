@@ -1,0 +1,120 @@
+/// Tests of whose settings a page shows and changes.
+namespace hemo
+
+priv fn scope_place(mine: Vec<(str, str)>, theirs: str) -> App {
+    let s = App.new()
+    s.machine = "Desk"
+    s.shell = 1
+    s.kit.page = "settings/threads"
+    s.pages.settings.data.insert("config", "{}")
+    for (k, v) in mine { s.pages.settings.vals.insert("s:$k", v.clone()) }
+    s.machines.list = [Machine { id: "here", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "far", label: "Attic", about: "", on: false, ours: true, off: false, relay: false }]
+    let l = Tether.new("far", "Attic")
+    l.tie = .Up
+    s.fleet.links = [l]
+    s.pages.settings.data.insert("far:sets@far", theirs.clone())
+    s
+}
+
+priv fn far_sent(s: App) -> Vec<str> { [w.clone() for (_, w) in s.fleet.links[0].asks.entries() if w.starts_with("set:saved:")] }
+
+test "a change made for all environments reaches each of them" {
+    let s = scope_place([("autoResumeLimitedThreads", "false")], "{\"autoResumeLimitedThreads\":true}")
+    assert s.set_mixed("s:autoResumeLimitedThreads")
+    assert s.set_state("s:autoResumeLimitedThreads").0 == "mixed"
+    s.set_put("s:autoResumeLimitedThreads", "true")
+    assert !s.set_mixed("s:autoResumeLimitedThreads")
+    assert s.set_raw("s:autoResumeLimitedThreads") == "true" && s.spot_raw("far", "autoResumeLimitedThreads") == "true"
+    assert far_sent(s).len() == 1
+}
+
+test "a field of a setting changes from what each machine holds itself" {
+    let s = scope_place([("storageCleanup", "{\"logsAfterDays\":null,\"browserArtifactsAfterDays\":5}")], "{\"storageCleanup\":{\"logsAfterDays\":9,\"browserArtifactsAfterDays\":7}}")
+    s.kit.page = "settings/maintenance"
+    s.set_put("s:storageCleanup.logsAfterDays", "30")
+    assert s.set_raw("s:storageCleanup.browserArtifactsAfterDays") == "5"
+    assert json_at(s.spot_raw("far", "storageCleanup"), "browserArtifactsAfterDays") == "7" && json_at(s.spot_raw("far", "storageCleanup"), "logsAfterDays") == "30"
+}
+
+test "one chosen machine is shown and changed alone, and only by the settings window" {
+    let s = scope_place([("autoResumeLimitedThreads", "false")], "{\"autoResumeLimitedThreads\":true}")
+    s.pages.settings.data.insert("across:on", "far")
+    assert s.set_raw("s:autoResumeLimitedThreads") == "true"
+    s.pages.settings.at = false
+    assert s.set_raw("s:autoResumeLimitedThreads") == "false"
+    s.pages.settings.at = true
+    s.set_put("s:snoozeLimitedThreads", "true")
+    assert (s.pages.settings.vals.get("s:snoozeLimitedThreads") ?? "").is_empty() && s.spot_raw("far", "snoozeLimitedThreads") == "true"
+    // It went away: nothing is written elsewhere in its place.
+    s.fleet.links[0].tie = .Off
+    assert s.set_lock("s:snoozeLimitedThreads") == "Reconnect the selected environment to change this setting."
+    s.set_put("s:snoozeLimitedThreads", "false")
+    assert (s.pages.settings.vals.get("s:snoozeLimitedThreads") ?? "").is_empty()
+    assert s.pages.work.said == "Setting not saved" && s.pages.work.said_more == "Connect Attic to save this setting."
+}
+
+test "a machine that refuses keeps its value and is named" {
+    let s = scope_place([("autoResumeLimitedThreads", "false")], "{\"autoResumeLimitedThreads\":false}")
+    s.set_put("s:autoResumeLimitedThreads", "true")
+    s.save_in("@1/0", true, "{\"autoResumeLimitedThreads\":true}")
+    assert s.pages.work.said.is_empty()
+    s.save_in("@1/1", false, "Disk full")
+    assert s.pages.work.said == "Setting saved on some environments" && s.pages.work.said_more == "Could not save on Attic: Disk full\nSaved on Desk."
+    assert s.spot_raw("far", "autoResumeLimitedThreads") == "false" && s.set_mixed("s:autoResumeLimitedThreads")
+    // An older server answers without having taken it.
+    s.set_put("s:snoozeLimitedThreads", "true")
+    s.save_in("@2/0", true, "{\"snoozeLimitedThreads\":true}")
+    s.save_in("@2/1", true, "{\"snoozeLimitedThreads\":false}")
+    assert s.pages.work.said_more.starts_with("Could not save on Attic: This environment does not support this setting.")
+}
+
+test "a refusal does not undo a later change" {
+    let s = scope_place([], "{}")
+    s.set_put("s:addProjectBaseDirectory", "\"a\"")
+    s.set_put("s:addProjectBaseDirectory", "\"b\"")
+    s.save_in("@1/0", false, "No")
+    assert s.set_text("s:addProjectBaseDirectory") == "b"
+}
+
+test "a project's own value is kept beside its others and given back alone" {
+    let over = "{\"p\":{\"defaultRuntimeMode\":\"auto\",\"sourceControlWritingStyle\":{\"mode\":\"custom\",\"followChangeRequestTemplates\":false}}}"
+    let s = scope_place([("projectSettingsOverrides", over), ("sourceControlWritingStyle", "{\"mode\":\"repo_conventions\",\"followChangeRequestTemplates\":true}")], "{}")
+    s.pages.settings.scope = "p"
+    assert s.set_state("s:defaultRuntimeMode").0 == "overridden" && s.set_text("s:defaultRuntimeMode") == "auto"
+    assert s.set_state("s:defaultAutoPull").1 == "Inherited from Desk"
+    s.set_reset("s:sourceControlWritingStyle.mode")
+    assert s.set_text("s:sourceControlWritingStyle.mode") == "repo_conventions" && s.set_raw("s:sourceControlWritingStyle.followChangeRequestTemplates") == "false"
+    s.set_reset("s:sourceControlWritingStyle.followChangeRequestTemplates")
+    s.set_reset("s:defaultRuntimeMode")
+    assert (s.pages.settings.vals.get("s:projectSettingsOverrides") ?? "") == "{}"
+    // What only a machine can hold is not written for a project.
+    assert s.set_lock("s:autoResumeLimitedThreads") == "Environment-wide setting. Select All projects to change it."
+    s.set_put("s:autoResumeLimitedThreads", "true")
+    assert (s.pages.settings.vals.get("s:autoResumeLimitedThreads") ?? "").is_empty()
+}
+
+test "worktree rules of their own win over the storage settings" {
+    let s = scope_place([("worktreeCleanup", "{\"mode\":\"off\"}"), ("storageCleanup", "{\"worktreeOnMerge\":true,\"worktreeKeepWhen\":\"tracked-changes\"}")], "{}")
+    s.kit.page = "settings/worktrees"
+    assert s.set_raw("s:storageCleanup.worktreeOnMerge") == "false" && s.set_text("s:storageCleanup.worktreeKeepWhen") == "tracked-changes"
+    s.set_put("s:storageCleanup.worktreeOnDelete", "true")
+    assert json_text(s.pages.settings.vals.get("s:worktreeCleanup") ?? "", "mode") == "custom" && s.set_raw("s:storageCleanup.worktreeOnDelete") == "true"
+}
+
+test "the box under a title says who sets a value" {
+    let s = scope_place([("defaultRuntimeMode", "\"auto\"")], "{\"defaultRuntimeMode\":\"auto\"}")
+    let same = s.v_source("s:defaultRuntimeMode")
+    assert same.contains("Same on all machines") && same.contains(">auto<") && same.contains(">full-access<")
+    s.pages.settings.data.insert("far:sets@far", "{}")
+    let two = s.v_source("s:defaultRuntimeMode")
+    assert !two.contains("Same on all machines") && two.contains("Attic") && two.contains("Desk")
+    assert value_said("s:sidebarAutoSettleAfterDays", "null") == "Never" && value_said("s:sidebarAutoSettleAfterDays", "1") == "1 day" && value_said("s:snoozePresets", "[1,2]") == "2 items"
+    assert value_said("s:sourceControlWritingStyle.mode", "\"conventional_commits\"") == "Conventional Commits" && value_said("s:addProjectBaseDirectory", "\"\"") == "Empty"
+}
+
+test "a t3.json speaks when neither project nor machine does" {
+    let s = scope_place([], "{}")
+    s.pages.settings.scope = "p"
+    s.pages.settings.data.insert("t3file:p", "{\"contents\":${quote("{\"defaultThreadEnvMode\":\"worktree\"}")}}")
+    assert s.set_state("s:defaultThreadEnvMode").1 == "Inherited from the repository's t3.json" && s.set_text("s:defaultThreadEnvMode") == "worktree"
+}

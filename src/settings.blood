@@ -20,11 +20,13 @@ pub struct Settings {
     pics: Map<str, str>
     /// Inside T3 Code's desktop app, which can do more.
     desktop: bool
+    /// While a page is drawn or answers, its settings are those of the chosen machines. The rest of the app always reads the machine in use.
+    at: bool, saves: Map<str, Saving>, saved: i64
     socket: u64, stream: u64, flows: Map<str, u64>, busy: Vec<str>, keys: Keys, use: Use, live: Live, cron: Cron, themer: Themer, night: bool, adding: ThemeAdd
 }
 
 pub fn Settings.new() -> Settings {
-    Settings { find: "", hot: 0, to: "", vals: Map.new(), was: Map.new(), scope: "", folds: [], drafts: Map.new(), data: Map.new(), asked: [], wrong: Map.new(), pics: Map.new(), desktop: false, socket: 0, stream: 0, flows: Map.new(), busy: [], keys: Keys.new(), use: Use.new(), live: Live.new(), cron: Cron.new(), themer: Themer.new(), night: true, adding: ThemeAdd.new() }
+    Settings { find: "", hot: 0, to: "", vals: Map.new(), was: Map.new(), scope: "", folds: [], drafts: Map.new(), data: Map.new(), asked: [], wrong: Map.new(), pics: Map.new(), desktop: false, at: true, saves: Map.new(), saved: 0, socket: 0, stream: 0, flows: Map.new(), busy: [], keys: Keys.new(), use: Use.new(), live: Live.new(), cron: Cron.new(), themer: Themer.new(), night: true, adding: ThemeAdd.new() }
 }
 
 // JSON as text
@@ -102,16 +104,16 @@ pub fn raw_of(value: str) -> str { if value == "null" || value == "true" || valu
 
 // Reading
 
-priv fn of_project(key: str) -> bool {
+pub fn of_project(key: str) -> bool {
     one_of("worktreeCleanup defaultProjectScripts defaultModelSelection defaultRuntimeMode defaultThreadEnvMode newWorktreesStartFromOrigin worktreeSubmodules defaultAutoPull enableAgentBrowserAccess enableAgentDeviceAccess textGenerationModelSelection threadTitleInstructions sourceControlWriterModelSelection reviewGuideModelSelection reviewGuideInstructions sourceControlWritingStyle removeAgentCreditsOnMerge branchNamingMode branchNamePrefix branchNameInstructions pullRequestMergeMethod sidebarAutoSettleOnMerge sidebarAutoSettleAfterDays sidebarAutoSettleKeepPullRequests continueThreadsAfterServerUpdate responseStreamingMode speechProjectCustomWords", key)
 }
 
 pub fn top_of(key: str) -> str { let from: str = key[2..key.len()].clone(); from[0..from.find(".") ?? from.len()].clone() }
 
-priv fn rest_of(key: str) -> str { let from: str = key[2..key.len()].clone(); let dot = from.find(".") ?? from.len(); if dot < from.len() { from[dot + 1..from.len()].clone() } else { "" } }
+pub fn rest_of(key: str) -> str { let from: str = key[2..key.len()].clone(); let dot = from.find(".") ?? from.len(); if dot < from.len() { from[dot + 1..from.len()].clone() } else { "" } }
 
 /// Whether the page can show one project's own value of this setting.
-pub fn App.set_scoped(s: App, key: str) -> bool { !s.pages.settings.scope.is_empty() && key.starts_with("s:") && of_project(top_of(key)) }
+pub fn App.set_scoped(s: App, key: str) -> bool { s.pages.settings.at && !s.pages.settings.scope.is_empty() && key.starts_with("s:") && (of_project(top_of(key)) || key.starts_with("s:storageCleanup.worktree")) }
 
 /// The setting's default, as JSON.
 pub fn set_default(key: str) -> str {
@@ -121,14 +123,14 @@ pub fn set_default(key: str) -> str {
 }
 
 priv fn App.set_top(s: App, key: str) -> str {
-    let w: view Settings = s.pages.settings
     let top = top_of(key)
-    if s.set_scoped(key) { let own = json_at(json_at(w.vals.get("s:projectSettingsOverrides") ?? "{}", w.scope), top); if !own.is_empty() { return own } }
-    w.vals.get("${key[0..2]}$top") ?? (if top.starts_with("@") { set_default(key) } else { json_at(set_defaults(key.starts_with("s:")), top) })
+    if key.starts_with("s:") { return s.aim_top(s.aim(), top) }
+    s.pages.settings.vals.get("d:$top") ?? (if top.starts_with("@") { set_default(key) } else { json_at(set_defaults(false), top) })
 }
 
 /// The setting as JSON.
 pub fn App.set_raw(s: App, key: str) -> str {
+    if key.starts_with("s:storageCleanup.worktree") { return s.aim_raw(s.aim(), key) }
     let top = s.set_top(key)
     let rest = rest_of(key)
     if rest.is_empty() { return if top.is_empty() { "null" } else { top } }
@@ -140,8 +142,7 @@ pub fn App.set_text(s: App, key: str) -> str { let v = unquoted(s.set_raw(key));
 
 /// "default", "server" or "project": where the shown value was set.
 pub fn App.set_source(s: App, key: str) -> str {
-    let w: view Settings = s.pages.settings
-    if s.set_scoped(key) && !json_at(json_at(w.vals.get("s:projectSettingsOverrides") ?? "{}", w.scope), top_of(key)).is_empty() { return "project" }
+    if s.set_scoped(key) && s.set_state(key).2 { return "project" }
     if json_same(s.set_raw(key), set_default(key)) { "default" } else { "server" }
 }
 
@@ -160,53 +161,43 @@ pub fn json_same(a: str, b: str) -> bool {
 
 /// Shows the new value at once and saves it where it lives.
 pub fn App.set_put(mut s: App, key: str, value: str) {
+    if key.starts_with("s:") { s.aim_put(key, value); return }
     let top = top_of(key)
     let rest = rest_of(key)
     let old = s.set_top(key)
     let next = if rest.is_empty() { value.clone() } else { json_put(if old.starts_with("{") { old.clone() } else { "{}" }, rest, value) }
     let slot: str = "${key[0..2]}$top"
-    if key.starts_with("d:") {
-        s.pages.settings.vals.insert(slot.clone(), next.clone())
-        s.live_read()
-        s.dom.tell('J', "set-device", "{${quote(top)}:$next}")
-        if top == "telemetryTier" { let _ = s.ask("settings:saved:$slot", "server.setTelemetryTier", "{\"tier\":$next}") }
-        return
-    }
-    if s.set_scoped(key) {
-        let all = s.pages.settings.vals.get("s:projectSettingsOverrides") ?? "{}"
-        let scope = s.pages.settings.scope.clone()
-        let own = json_at(all, scope)
-        s.set_save("projectSettingsOverrides", json_put(all, scope, json_put(if own.is_empty() { "{}" } else { own }, top, next)), "{\"projectSettingsOverrides\":{${quote(scope)}:${json_put(if own.is_empty() { "{}" } else { own }, top, next)}}}")
-        return
-    }
-    let part = !rest.is_empty() && one_of("storageCleanup agentFeedback sourceControlWritingStyle backgroundActivity", top)
-    s.set_save(top, next, "{${quote(top)}:${if part { json_put("{}", rest, value) } else { next }}}")
+    s.pages.settings.vals.insert(slot.clone(), next.clone())
+    s.live_read()
+    s.dom.tell('J', "set-device", "{${quote(top)}:$next}")
+    if top == "telemetryTier" { let _ = s.ask("settings:saved:$slot", "server.setTelemetryTier", "{\"tier\":$next}") }
 }
 
-/// Takes a server setting as saved, and sends the patch that makes it so.
+/// Takes a server setting as saved, and sends the patch that makes it so. `patch` can hold more than `next` may show, such as a key.
+/// The other machines of the page get the same patch and say themselves what became of it.
 pub fn App.set_save(mut s: App, top: str, next: str, patch: str) {
-    let slot = "s:$top"
-    s.pages.settings.was.insert(slot.clone(), s.pages.settings.vals.get(slot) ?? "")
-    s.pages.settings.vals.insert(slot.clone(), next.clone())
-    let _ = s.ask("settings:saved:$slot", "server.updateSettings", "{\"patch\":$patch}")
+    let part = json_at(patch, top)
+    let jobs: Vec<Job> = [Job { spot: "own", label: s.machine.clone(), link: std.u64.MAX, top: top.clone(), old: s.pages.settings.vals.get("s:$top") ?? json_at(set_defaults(true), top), next: next.clone(), patch: part.clone() }]
+    if !aim_one(s.set_page()) && s.pages.settings.at {
+        let all = s.aims_up()
+        jobs.retain { j => all.any({ a => a.spot == j.spot }) }
+        for a in all {
+            if jobs.any({ j => j.spot == a.spot }) { continue }
+            let now = json_at(s.set_data("far:sets@${a.spot}"), top)
+            jobs.push(Job { spot: a.spot.clone(), label: a.label.clone(), link: a.link, top: top.clone(), old: now.clone(), next: now, patch: part.clone() })
+        }
+    }
+    s.jobs_send(jobs)
 }
 
 /// Back to the default, or for a project's own value back to what every project has.
-pub fn App.set_reset(mut s: App, key: str) {
-    if s.set_source(key) == "project" {
-        let all = s.pages.settings.vals.get("s:projectSettingsOverrides") ?? "{}"
-        let scope = s.pages.settings.scope.clone()
-        let own = json_put(json_at(all, scope), top_of(key), "")
-        s.set_save("projectSettingsOverrides", json_put(all, scope, own), "{\"projectSettingsOverrides\":{${quote(scope)}:$own}}")
-        return
-    }
-    s.set_put(key, set_default(key))
-}
+pub fn App.set_reset(mut s: App, key: str) { if s.set_source(key) == "project" { s.aim_clear(key) } else { s.set_put(key, set_default(key)) } }
 
 /// The server said no: the old value comes back. The notice with the reason is already up.
 pub fn App.settings_refused(mut s: App, kind: str, why: str) {
     if kind.starts_with("settings:saved:") {
         let slot: str = kind[15..kind.len()].clone()
+        if slot.starts_with("@") { s.save_in(slot, false, why); return }
         if s.pages.settings.was.contains(slot) { let old = s.pages.settings.was.get(slot) ?? ""; if old.is_empty() { let _ = s.pages.settings.vals.remove(slot) } else { s.pages.settings.vals.insert(slot, old) } }
     }
     let rest: str = if kind.starts_with("settings:") { kind[9..kind.len()].clone() } else { kind.clone() }
@@ -319,6 +310,7 @@ pub fn App.settings_answer(mut s: App, kind: str, v: std.json.Cursor) fails { st
     }
     if rest.starts_with("saved:") {
         let slot: str = rest[6..rest.len()].clone()
+        if slot.starts_with("@") { s.save_in(slot, true, raw); return }
         let _ = s.pages.settings.was.remove(slot)
         return
     }
@@ -329,6 +321,13 @@ pub fn App.settings_answer(mut s: App, kind: str, v: std.json.Cursor) fails { st
 // What the reader did
 
 pub fn App.settings_event(mut s: App, name: str, id: str, value: str) -> bool {
+    s.pages.settings.at = true
+    let mine = s.settings_heard(name, id, value)
+    s.pages.settings.at = !is_window(s.kit.page)
+    mine
+}
+
+priv fn App.settings_heard(mut s: App, name: str, id: str, value: str) -> bool {
     if s.over_event(name, id, value) { return true }
     match name {
         "settings-find" => { s.pages.settings.find = value.clone(); s.pages.settings.hot = 0 },
@@ -345,17 +344,13 @@ pub fn App.settings_event(mut s: App, name: str, id: str, value: str) -> bool {
         "set-fold" => { if s.pages.settings.folds.contains(id) { s.pages.settings.folds.retain { f => f != id } } else { s.pages.settings.folds.push(id.clone()) } },
         "set-flip" => { if s.set_flip(id) {} },
         "menu-set-pick" => s.show_layer("menu:set-pick", id),
-        "menu-set-source" => s.show_layer("menu:set-source", id),
-        "menu-set-scope" => s.show_layer("menu:set-scope", ""),
-        "set-scope" => { s.pages.settings.scope = id.clone(); s.pages.settings.drafts = Map.new(); s.close_layer() },
         "set-pick" => {
             let cut = id.find("\t") ?? id.len()
             let key: str = id[0..cut].clone()
             s.close_layer()
             s.set_picked(key, id[cut + 1..id.len()].clone())
         },
-        "set-reset" => { s.close_layer(); if id.starts_with("@font:") { let both: str = id[6..id.len()].clone(); let keys: Vec<str> = []; for k in both.split(":") { keys.push("d:$k") }; for k in keys { s.set_reset(k) } } else { s.set_reset(id) } },
-        "menu-set-machine" => s.show_layer("menu:set-machine", ""),
+        "set-reset" => { s.close_layer(); if id.starts_with("@font:") { let both: str = id[6..id.len()].clone(); let keys: Vec<str> = []; for k in both.split(":") { keys.push("d:$k") }; for k in keys { s.set_reset(k) } } else if id == "s:sourceControlWritingStyle.mode" && s.pages.settings.scope.is_empty() { s.style_put("repo_conventions", "") } else { s.set_reset(id) } },
         "set-slide" => s.set_put(id, value),
         "set-text" => s.set_typed(id, value),
         "set-step" => { let cut = id.find("\t") ?? id.len(); s.set_typed(id[0..cut].clone(), id[cut + 1..id.len()].clone()) },
@@ -371,7 +366,7 @@ pub fn App.settings_event(mut s: App, name: str, id: str, value: str) -> bool {
             s.looks_adopt()
             s.rows_adopt()
         },
-        _ => return s.live_event(name, id, value) || s.settings_more(name, id, value),
+        _ => return s.scope_event(name, id) || s.age_event(name, id, value) || s.live_event(name, id, value) || s.settings_more(name, id, value),
     }
     true
 }
@@ -418,6 +413,12 @@ pub fn App.set_row(s: App, key: str) -> SetRow {
 // Drawing
 
 pub fn App.settings_paint(mut s: App) {
+    s.pages.settings.at = true
+    s.settings_drawn()
+    s.pages.settings.at = !is_window(s.kit.page)
+}
+
+priv fn App.settings_drawn(mut s: App) {
     if !is_window(s.kit.page) {
         if s.pages.settings.stream > 0 { let id = s.pages.settings.stream; s.hang_up(id); s.pages.settings.stream = 0; s.pages.settings.socket = 0 }
         s.settings_quiet()
@@ -434,6 +435,7 @@ pub fn App.settings_paint(mut s: App) {
         s.dom.tell('J', "set-read", "")
     }
     s.settings_needs(s.kit.page.clone())
+    s.aim_needs()
     s.map_needs()
     if s.kit.page == "usage" { s.usage_paint(); return }
     let nav = s.v_set_nav()

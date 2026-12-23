@@ -74,12 +74,25 @@ document.addEventListener('keydown', e => {
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) || e.target.isContentEditable, box = input()
   if (find('[data-set-record]')) { e.preventDefault(); e.stopPropagation(); return app.event('set-keys-press', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey])) }
   if (e.target === box && box) { if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); app.event('set-find-key', e.key) } return }
+  if (e.target.dataset?.age && !e.isComposing && e.keyCode !== 229 && age(e)) { e.preventDefault(); e.stopPropagation(); return }
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return typing ? e.target.blur() : app.event('page-close') }
   if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); box.focus(); box.select() }
   if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey]))
   if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }
   if ((e.key === ' ' || e.key === 'Enter') && e.target.getAttribute?.('role') === 'switch') { e.preventDefault(); e.target.click() }
 }, true)
+// The days of a rule: what is typed is saved with Enter or when the focus leaves the row, never while it moves to the switch beside it.
+const edited = f => f && f.value !== f.getAttribute('value') ? f.value : ''
+const age = e => { const f = e.target, k = f.dataset.age, side = f.closest('[data-age-row]')
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { side.querySelector(`[data-slot=number-field-${e.key === 'ArrowUp' ? 'increment' : 'decrement'}]`).click(); return true }
+  if (e.key === 'Enter') { app.event('set-age-enter', k, edited(f)); f.value = f.getAttribute('value') ?? f.value; f.select(); return true }
+  if (e.key !== 'Escape' || (!edited(f) && !f.hasAttribute('data-age-new') && !f.held)) return false
+  app.event('set-age-back', k); if (f.isConnected) { f.value = f.getAttribute('value'); f.select() } return true }
+extra['age-focus'] = k => setTimeout(() => { const f = find(`[data-age="${CSS.escape(k)}"]`); f?.focus(); f?.select() }, 20)
+document.addEventListener('beforeinput', e => { if (e.target.dataset?.age && e.data && /[^\d.,\s+-]/.test(e.data)) e.preventDefault() }, true)
+document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-age-row] [role=switch]')) e.preventDefault() })
+document.addEventListener('focusout', e => { const r = e.target.closest?.('[data-age-row]'), f = r?.querySelector('[data-age]'); if (!f) return; const stays = r.contains(e.relatedTarget), text = e.target === f ? edited(f) : ''
+  setTimeout(() => { if (f.isConnected) app.event(stays ? 'set-age-keep' : 'set-age-leave', f.dataset.age, text) }) })
 // Arrow keys, Home, End, Enter and letters work in an open list, as they do in T3's own.
 let letters = '', lettersAt = 0
 addEventListener('keydown', e => {
