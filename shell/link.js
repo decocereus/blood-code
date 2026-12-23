@@ -36,7 +36,7 @@ export async function ask(step, url, o = {}, more = {}) {
 }
 const post = (url, headers, form, more) => ask('host', url, { method: 'POST', headers, body: form && new URLSearchParams(form) }, more)
 // Every machine says who it is and which protocol it speaks. It has to be the one that was saved, and one this page understands.
-async function known(id, http, more) {
+export async function known(id, http, more) {
   const d = await ask('host', new URL('/.well-known/t3/environment', http), {}, more)
   if (id && d.environmentId !== id) throw wrong('other', { ...more, actual: d.environmentId, expected: id })
   if ((d.orchestrationProtocolVersion ?? 1) !== 2) throw wrong('version', { ...more, body: d })
@@ -71,7 +71,7 @@ async function fetchAt(at, path, o = {}) {
   const url = new URL(path, at.http).href, sign = at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(o.method ?? 'GET', url, at.token) } : { authorization: 'Bearer ' + at.token }
   return fetch(url, { ...o, headers: { ...o.headers, ...sign, 'x-t3-orchestration-protocol': '2' } })
 }
-async function bearerSocket(http, ws, token) {
+export async function bearerSocket(http, ws, token) {
   const { ticket } = await post(new URL('/api/auth/websocket-ticket', http), { authorization: 'Bearer ' + token }), w = new URL('/ws', ws)
   w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('clientCapabilities', 'settingsSecretReferences'); w.searchParams.set('wsTicket', ticket); return seat(w.href, { http, token })
 }
@@ -202,7 +202,8 @@ async function theirs() {
       // A token paired over https never goes out in the clear, not even to an address the machine told of itself.
       if (/^http:/.test(p.httpBaseUrl) && lender(t.connectionId) !== t.connectionId && /^https:/.test(c.profiles.find(p => p.connectionId === lender(t.connectionId))?.httpBaseUrl)) continue
       m.ways.push({ id: t.connectionId, go: async () => { const more = { via: 'direct' }, http = p.httpBaseUrl; if (p.authorization === 't3-connect') return borrowed(t.environmentId, relay, { http, ws: p.wsBaseUrl }, more); await known(t.environmentId, http, more); return cred?._tag === 'BearerConnectionCredential' ? bearerSocket(http, p.wsBaseUrl, cred.token) : boundSocket(http, p.wsBaseUrl, await bound(t.environmentId, http, cred), { ...more, bound: true }) } })
-    } else if (t._tag === 'RelayConnectionTarget') { m.relay = true; m.ways.push({ id: 'relay', go: () => borrowed(t.environmentId, relay, undefined, { via: 'relay' }) }) }
+    } else if (t._tag === 'SshConnectionTarget') m.ways.push({ id: t.connectionId, go: async () => (await import('./ssh.js')).sshSocket(t, p, cred) })
+    else if (t._tag === 'RelayConnectionTarget') { m.relay = true; m.ways.push({ id: 'relay', go: () => borrowed(t.environmentId, relay, undefined, { via: 'relay' }) }) }
   }
   for (const m of seen.values()) m.socket = () => first(m.id, m.ways, 'Blood Code cannot sign in to ' + m.label + ' yet.')
   return out

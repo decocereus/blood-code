@@ -11,7 +11,7 @@ export const extra = {
   // And the page open in place of it or over it.
   page: p => { const at = location.hash.split('?')[0]; history.replaceState(null, '', (p ? (at || '#') + '?' + p : at) || location.pathname) },
   // After sleep the socket may only look open: it is let go and made again at once.
-  afresh: () => { const was = ws; ws = undefined; was?.close(); tries = 0; connect() },
+  afresh: () => { const was = ws; ws = undefined; was?.close(); clearTimeout(timer); connect() },
   base: () => ws ? new URL(ws.url.replace(/^ws/, 'http')).origin : location.origin,
   // Playback asks for a frame at a time.
   // Machines: Blood draws the list, the sign-in happens in link.js.

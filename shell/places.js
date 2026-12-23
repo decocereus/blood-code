@@ -71,7 +71,7 @@ Object.assign(extra, {
 })
 // Enter in one of these forms presses its button.
 addEventListener('keydown', e => {
-  if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT') return; const go = e.target.closest('[data-r=layer]')?.querySelector('[data-place-go]'); if (!go) return
+  if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT' || find('[data-ssh-list] [data-highlighted]')) return; const go = e.target.closest('[data-r=layer]')?.querySelector('[data-place-go]'); if (!go) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('set-text', e.target.dataset.set, e.target.value); find('[data-r=layer] [data-place-go]:not([disabled])')?.click()
 }, true)
 // An address is moved by its handle: with the pointer, or with Space, the arrow keys and Space again.
