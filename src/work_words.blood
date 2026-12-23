@@ -1,0 +1,588 @@
+/// The words of a pull request or an issue as its host shows them: links for `#12`, commits and `@people`, `:tada:`, and pictures and videos that only a signed-in request may read, which the server fetches.
+namespace hemo
+
+/// What the words belong to, read from its address: which host, whose repository, and where that is on the web.
+pub struct Words { kind: str, repository: str, home: str, origin: str }
+
+pub fn Words.of(url: str) -> Words {
+    let from = (url.find("://") ?? return Words { kind: "", repository: "", home: "", origin: "" }) + 3
+    let origin: str = url[0..url.find_from("/", from) ?? url.len()].clone()
+    let p = pull_place(url)
+    if p.number == 0 {
+        // An issue: GitLab's uploads still belong to its project.
+        let at = url.find("/-/") ?? url.find("/issues/") ?? url.len()
+        return Words { kind: "", repository: "", home: if at < url.len() { url[0..at].clone() } else { origin.clone() }, origin }
+    }
+    let to = url.len()
+    for m in ["/-/merge_requests/", "/pull/", "/pull-requests/", "/pullrequest/", "/pulls/"] { let i = url.find_from(m, from) ?? url.len(); if i < to { to = i } }
+    Words { kind: p.kind, repository: p.repository, home: url[0..to].clone(), origin }
+}
+
+/// These hosts keep every line break a person typed.
+pub fn Words.breaks(w: Words) -> bool { w.kind == "github" || w.kind == "forgejo" || w.kind == "azure-devops" }
+
+priv fn Words.smiles(w: Words) -> bool { w.kind == "github" || w.kind == "gitlab" || w.kind == "forgejo" }
+
+// Links in text
+
+/// Something a host links in plain text: where it stands, how it is written there and where it leads.
+@derive(Eq)
+pub struct Named { from: u64, to: u64, label: str, url: str, kind: str }
+
+priv fn name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+priv fn hex_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn at_name(t: str, i: u64) -> bool { i < t.len() && name_byte(t.byte(i)) }
+
+/// Where the characters of a repository's name end.
+priv fn name_run(t: str, from: u64) -> u64 { let i = from; while i < t.len() && (name_byte(t.byte(i)) || t.byte(i) == '.' || t.byte(i) == '-') { i += 1 }; i }
+
+/// Where a number from one on ends, or `from` when there is none.
+priv fn number_run(t: str, from: u64) -> u64 {
+    if from >= t.len() || t.byte(from) < '1' || t.byte(from) > '9' { return from }
+    let i = from
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if at_name(t, i) { from } else { i }
+}
+
+/// Where a commit's hash of 7 to 40 characters ends, or `from` when there is none.
+priv fn hash_run(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && hex_byte(t.byte(i)) { i += 1 }
+    if i - from < 7 || i - from > 40 || at_name(t, i) { return from }
+    if i < t.len() && (t.byte(i) == '/' || t.byte(i) == '\\' || t.byte(i) == '@' || t.byte(i) == '-') { return from }
+    let dots = i
+    while dots < t.len() && t.byte(dots) == '.' && dots - i < 3 { dots += 1 }
+    if dots > i && at_name(t, dots) { from } else { i }
+}
+
+/// Where the name after `@` ends, with a team or subgroup after a slash.
+priv fn who_run(t: str, from: u64, lab: bool) -> u64 {
+    let i = from
+    let end = from
+    loop {
+        if !at_name(t, i) || (!lab && t.byte(i) == '_') { break }
+        let k = i
+        while k < t.len() && ((name_byte(t.byte(k)) && (lab || t.byte(k) != '_')) || t.byte(k) == '-' || (lab && t.byte(k) == '.')) { k += 1 }
+        while k > i && !name_byte(t.byte(k - 1)) { k -= 1 }
+        if at_name(t, k) { break }
+        let first = end == from
+        end = k
+        if k >= t.len() || t.byte(k) != '/' || (!lab && !first) { break }
+        i = k + 1
+    }
+    end
+}
+
+/// Everything GitHub and GitLab link in plain text.
+pub fn Words.named(w: Words, t: str) -> Vec<Named> {
+    let out: Vec<Named> = []
+    let lab = w.kind == "gitlab"
+    if !lab && w.kind != "github" { return out }
+    let cut = w.repository.rfind("/") ?? return out
+    let space = w.repository[0..cut].clone()
+    let own = w.repository[cut + 1..w.repository.len()].clone()
+    let mid = if lab { "/-" } else { "" }
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if i > 0 { let b = t.byte(i - 1); if name_byte(b) || b == '.' || b == '/' || b == '\\' || b == '-' { i += 1; continue } }
+        if !name_byte(c) && c != '#' && c != '@' && c != '!' && c != '[' && c != '.' && c != '-' { i += 1; continue }
+        // A repository before the sign: `name` or `owner/name`.
+        let q = name_run(t, i)
+        let deep: i64 = 0
+        while q < t.len() && t.byte(q) == '/' && (lab || deep == 0) { let k = name_run(t, q + 1); if k == q + 1 { break }; q = k; deep += 1 }
+        let whose: str = t[i..q].clone()
+        let fits = q == i || deep > 0 || lab || !whose.contains(".")
+        let place = if q == i { w.repository.clone() } else if deep > 0 { whose.clone() } else if lab { "$space/$whose" } else { "$whose/$own" }
+        if fits && q < t.len() && (t.byte(q) == '#' || (lab && t.byte(q) == '!')) {
+            let e = number_run(t, q + 1)
+            if e > q + 1 {
+                let to = if !lab || t.byte(q) == '#' { "issues" } else { "merge_requests" }
+                out.push(Named { from: i, to: e, label: t[i..e].clone(), url: "${w.origin}/$place$mid/$to/${t[q + 1..e]}", kind: "reference" })
+                i = e
+                continue
+            }
+        }
+        if fits && q > i && q < t.len() && t.byte(q) == '@' {
+            let e = hash_run(t, q + 1)
+            if e > q + 1 {
+                if words_letter(t[q + 1..e]) { out.push(Named { from: i, to: e, label: "$whose@${t[q + 1..q + 8]}", url: "${w.origin}/$place$mid/commit/${t[q + 1..e]}", kind: "commit" }) }
+                i = e
+                continue
+            }
+        }
+        if i == 0 || t.byte(i - 1) != '#' {
+            let e = hash_run(t, i)
+            if e > i {
+                if words_letter(t[i..e]) { out.push(Named { from: i, to: e, label: t[i..i + 7].clone(), url: "${w.origin}/${w.repository}$mid/commit/${t[i..e]}", kind: "commit" }) }
+                i = e
+                continue
+            }
+        }
+        if c == '@' {
+            let e = who_run(t, i + 1, lab)
+            if e > i + 1 {
+                let name: str = t[i + 1..e].clone()
+                let team = name.find("/") ?? 0
+                let bot = team == 0 && t[e..t.len()].starts_with("[bot]")
+                if !(lab && lower(name) == "all") && !(!lab && bot) { out.push(Named { from: i, to: e, label: t[i..e].clone(), url: if team > 0 && !lab { "${w.origin}/orgs/${name[0..team]}/teams/${name[team + 1..name.len()]}" } else { "${w.origin}/$name" }, kind: "mention" }) }
+                i = e
+                continue
+            }
+        }
+        if i + 3 < t.len() && t.byte(i + 2) == '-' && ((!lab && lower(t[i..i + 2]) == "gh") || (lab && t[i..i + 2] == "GL")) {
+            let e = number_run(t, i + 3)
+            if e > i + 3 { out.push(Named { from: i, to: e, label: t[i..e].clone(), url: "${w.origin}/${w.repository}$mid/issues/${t[i + 3..e]}", kind: "reference" }); i = e; continue }
+        }
+        if lab && lower(t[i..if i + 7 < t.len() { i + 7 } else { i }]) == "[issue:" {
+            let e = t.find_from("]", i) ?? t.len()
+            let inside: str = if e < t.len() { t[i + 7..e].clone() } else { "" }
+            let s = inside.rfind("/") ?? inside.len()
+            let n: str = if s < inside.len() { inside[s + 1..inside.len()].clone() } else { inside.clone() }
+            if !n.is_empty() && number_run(n, 0) == n.len() && !at_name(t, e + 1) {
+                let to = if s == inside.len() { w.repository.clone() } else if inside[0..s].contains("/") { inside[0..s].clone() } else { "$space/${inside[0..s]}" }
+                out.push(Named { from: i, to: e + 1, label: t[i..e + 1].clone(), url: "${w.origin}/$to/-/issues/$n", kind: "reference" })
+                i = e + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// A run of digits is a number far more often than a commit.
+priv fn words_letter(t: view str) -> bool { for i in 0..t.len() { if t.byte(i) > '9' { return true } }; false }
+
+/// `:tada:` as the emoji. A colon closes one name only.
+pub fn smiled(t: str) -> str {
+    if !t.contains(":") { return t.clone() }
+    let out = ""
+    let at: u64 = 0
+    let i: u64 = 0
+    loop {
+        let a = t.find_from(":", i) ?? break
+        let b = a + 1
+        while b < t.len() { let c = t.byte(b); if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '-' { b += 1 } else { break } }
+        if b == a + 1 || b >= t.len() || t.byte(b) != ':' { i = a + 1; continue }
+        let sign = forge_emoji(t[a + 1..b].clone())
+        if sign.is_empty() { i = b; continue }
+        out.push(t[at..a])
+        out.push(sign)
+        at = b + 1
+        i = at
+    }
+    if at == 0 { return t.clone() }
+    out.push(t[at..t.len()])
+    out
+}
+
+/// Links and emoji in the text of a drawn page. Code keeps its text, and a link keeps where it leads.
+pub fn Words.drawn(w: Words, html: str) -> str {
+    let h = std.bytes.Bytes.with_capacity(html.len() + 512)
+    let at: u64 = 0
+    let links: i64 = 0
+    let code: i64 = 0
+    while at < html.len() {
+        let lt = html.find_from("<", at) ?? html.len()
+        if lt > at {
+            if code > 0 { h.push_str(html[at..lt]) } else {
+                let t: str = html[at..lt].clone()
+                if w.smiles() { t = smiled(t) }
+                if links > 0 { h.push_str(t) } else { w.linked(mut h, t) }
+            }
+        }
+        if lt >= html.len() { break }
+        let gt = (html.find_from(">", lt) ?? html.len() - 1) + 1
+        let tag: view str = html[lt..gt]
+        if tag.starts_with("<a ") { links += 1 } else if tag == "</a>" { links -= 1 }
+        else if tag.starts_with("<code") || tag.starts_with("<pre") || tag.starts_with("<kbd") || tag.starts_with("<button") { code += 1 } else if tag == "</code>" || tag == "</pre>" || tag == "</kbd>" || tag == "</button>" { code -= 1 }
+        h.push_str(tag)
+        at = gt
+    }
+    h.to_str() ?? ""
+}
+
+priv fn Words.linked(w: Words, mut h: std.bytes.Bytes, html: str) {
+    let t = unescape(html)
+    let all = w.named(t)
+    if all.is_empty() { h.push_str(html); return }
+    let at: u64 = 0
+    for n in all {
+        h.push_str(esc(t[at..n.from].clone()))
+        h.push_str("<a${if n.kind == "commit" { " class=\"font-mono\"" } else { "" }} target=\"_blank\" rel=\"noopener noreferrer\" data-pull-request-autolink=\"${n.kind}\" href=\"${esc(n.url)}\">${esc(n.label)}</a>")
+        at = n.to
+    }
+    h.push_str(esc(t[at..t.len()].clone()))
+}
+
+// Pictures and videos on the host
+
+/// Something a host shows only to who may read the repository. `kind` is empty when only its bytes say whether it is a picture or a video.
+@derive(Eq)
+pub struct Hosted { fetch: str, kind: str, host: str }
+
+priv fn slug_only(t: str) -> bool { if t.is_empty() { return false }; for i in 0..t.len() { let c = t.byte(i); if !name_byte(c) && c != '-' { return false } }; true }
+
+/// The address the server may fetch a picture or video from with the host's credentials.
+pub fn hosted(url: str) -> Option<Hosted> {
+    let full = if url.starts_with("//") { "https:$url" } else { url.clone() }
+    if !lower(full).starts_with("https://") { return .None }
+    let end = full.find("#") ?? full.len()
+    let ask = full.find("?") ?? end
+    if ask > end { ask = end }
+    let slash = full.find_from("/", 8) ?? return .None
+    if slash > ask { return .None }
+    let host = lower(full[8..slash])
+    let path: str = full[slash..ask].clone()
+    let query: str = full[ask..end].clone()
+    let kind = match medium_of(path) { .Some(m) => match m { .Picture => "image", .Video => "video", .Sound => "sound" }, .None => "file" }
+    let p: Vec<str> = [x.clone() for x in path[1..path.len()].clone().split("/")]
+    let n = p.len()
+    if host == "raw.githubusercontent.com" || host == "media.githubusercontent.com" { return .Some(Hosted { fetch: "https://$host$path$query", kind, host: "GitHub" }) }
+    if host == "github.com" || host == "www.github.com" {
+        if n == 3 && p[0] == "user-attachments" && p[1] == "assets" && slug_only(p[2]) { return .Some(Hosted { fetch: "https://github.com$path", kind: "", host: "GitHub" }) }
+        if n == 5 && p[2] == "assets" && link_digits(p[3]) && slug_only(p[4]) { return .Some(Hosted { fetch: "https://github.com$path", kind: "", host: "GitHub" }) }
+        if n > 3 && (p[2] == "raw" || p[2] == "blob") && !path.ends_with("/") { return .Some(Hosted { fetch: "https://raw.githubusercontent.com/${p[0]}/${p[1]}${path[p[0].len() + p[1].len() + p[2].len() + 3..path.len()]}", kind, host: "GitHub" }) }
+        return .None
+    }
+    if (host == "source.tanstack.com" || host.ends_with(".source.tanstack.com")) && n > 3 && p[2] == "assets" { return .Some(Hosted { fetch: "https://source.tanstack.com$path${if query.starts_with("?v=") { query.clone() } else { "" }}", kind, host: "TanStack Source" }) }
+    // GitLab, on any host: `/group/project/uploads/<secret>/<name>`.
+    if n > 3 && p[n - 3] == "uploads" && p[n - 2].len() == 32 && link_hex(lower(p[n - 2])) && !p[n - 1].is_empty() && !host.contains("@") {
+        let whole = n == 6 && p[0] == "-" && p[1] == "project" && link_digits(p[2])
+        for i in 0..n - 3 { if !whole && p[i] == "-" { return .None } }
+        return .Some(Hosted { fetch: "https://$host$path", kind, host: "GitLab" })
+    }
+    .None
+}
+
+priv const HOSTED: str = "t3-host:"
+
+/// A shot of something on the host, read through the server.
+priv fn Hosted.source(m: Hosted, repository: str) -> str { "$HOSTED$repository ${m.fetch}" }
+
+/// Pictures that need the host's credentials are asked from the server instead of the host.
+pub fn Words.pictures(w: Words, html: str) -> str {
+    let mark = "data-r=\"media:"
+    if !html.contains(mark) { return html.clone() }
+    let h = std.bytes.Bytes.with_capacity(html.len() + 256)
+    let at: u64 = 0
+    loop {
+        let i = html.find_from(mark, at) ?? break
+        let from = i + 8
+        let to = html.find_from("\"", from) ?? break
+        let x = shot_at("${unescape(html[from..to].clone())}#0")
+        let was = x.src.clone()
+        if hosted(x.src) is .Some(m) { x.src = m.source(w.repository) }
+        if hosted(x.dark) is .Some(m) { x.dark = m.source(w.repository) }
+        if hosted(x.light) is .Some(m) { x.light = m.source(w.repository) }
+        if x.src == was && !x.dark.starts_with(HOSTED) && !x.light.starts_with(HOSTED) { h.push_str(html[at..to]) } else {
+            let spot = x.place()
+            let a = (spot.find("data-r=\"") ?? 0) + 8
+            h.push_str(html[at..from])
+            h.push_str(spot[a..spot.find_from("\"", a) ?? spot.len()])
+        }
+        at = to
+    }
+    h.push_str(html[at..html.len()])
+    h.to_str() ?? ""
+}
+
+/// The project whose checkout says which credentials to use.
+priv fn App.words_root(s: App) -> str {
+    if s.pages.work.case.id.is_empty() { if s.pages.work.one.d is .Some(d) { if !d.workspaceRoot.is_empty() { return d.workspaceRoot.clone() } } }
+    let id = if s.pages.work.case.id.is_empty() { s.pages.work.one.project.clone() } else { s.pages.work.case.project.clone() }
+    s.project_root(id)
+}
+
+/// What stands for a source of `Hosted.source`: the server is asked for it, and the host itself when it cannot help.
+pub fn App.hosted_asset(s: App, src: str, alt: str) -> (str, Asset) {
+    let body = src[HOSTED.len()..src.len()].clone()
+    let gap = body.find(" ") ?? 0
+    let to: str = body[gap + 1..body.len()].clone()
+    let a = Asset.own(to, if alt.is_empty() { percent_read(web_name(to)) } else { alt.clone() })
+    a.kind = medium_of(to) ?? .Picture
+    let root = s.words_root()
+    if !root.is_empty() {
+        a.url = ""
+        a.wants = "{\"_tag\":\"github-media\",\"cwd\":${quote(root)},\"url\":${quote(to)}${if gap > 0 { ",\"repository\":${quote(body[0..gap].clone())}" } else { "" }}}"
+    }
+    (short_key("host $body"), a)
+}
+
+/// Whether an asset is something on a host.
+pub fn Asset.hosted(a: Asset) -> bool { a.wants.starts_with("{\"_tag\":\"github-media\"") }
+
+/// The server has it: when only its bytes say what it is, the browser looks.
+pub fn App.hosted_here(mut s: App, key: str, i: u64) {
+    let a: view Asset = s.media.all[i]
+    if !a.hosted() || !a.url.starts_with("/") || s.pages.work.follow.media.contains(key) { return }
+    if hosted(json_text(a.wants, "url")) is .Some(m) { if !m.kind.is_empty() { return } }
+    s.dom.tell('J', "hostKind", "$key\n${s.address(a)}")
+}
+
+/// The server could not read it: the browser tries the host itself. True when that was still open.
+pub fn App.hosted_away(mut s: App, i: u64) -> bool {
+    let a: view Asset = s.media.all[i]
+    if !a.hosted() || !a.url.is_empty() { return false }
+    let to = json_text(a.wants, "url")
+    s.media.all[i].url = to
+    true
+}
+
+/// Something that stood alone on a line: the video, the picture, or a row that opens it on the host while nobody knows which it is.
+pub fn App.v_hosted(s: App, x: Shot, key: str, a: Asset, tag: str) -> str {
+    let kind = if x.form == "host-video" { "video" } else { s.pages.work.follow.media.get(key) ?? "" }
+    if kind == "image" { return "<div class=\"$PROSE\"><p>${s.v_picture(x, key, a, tag)}</p></div>" }
+    let own = if a.wants.is_empty() { a.url.clone() } else { json_text(a.wants, "url") }
+    if kind != "video" {
+        let host = if hosted(own) is .Some(m) { m.host.clone() } else { "the host" }
+        return "<a href=\"${esc(own)}\" rel=\"noreferrer noopener\" target=\"_blank\" class=\"flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-sm hover:bg-muted/60\">${w_icon("paperclip", "size-3.5 shrink-0 text-muted-foreground")}<span class=\"min-w-0 flex-1 truncate\">${if x.alt.is_empty() { "Open attachment on $host" } else { esc(x.alt) }}</span>${w_icon("external-link", "size-3 shrink-0 text-muted-foreground")}</a>"
+    }
+    let label = if x.alt.is_empty() { "Pull request video" } else { x.alt.clone() }
+    let src = s.address(a)
+    let inside = if a.bad || a.broken { "<span role=\"alert\" class=\"flex aspect-video max-h-full w-full flex-col items-center justify-center gap-3 rounded-lg border border-border/40 bg-muted/40 p-4 text-center text-sm text-muted-foreground\"><span data-thread-find-ignore=\"\" class=\"inline-flex items-center gap-1.5\">${w_icon("triangle-alert", "size-3.5 shrink-0")}Video unavailable · ${esc(label)}</span><span class=\"flex flex-wrap items-center justify-center gap-2\"><button type=\"button\" class=\"$MEDIA_BUTTON $MINOR\" data-act=\"media-retry\" data-id=\"${esc(key)}\">${icon("rotate-cw", "")}Retry video</button><a class=\"$MEDIA_BUTTON $MINOR\" href=\"${esc(own)}\" target=\"_blank\" rel=\"noopener noreferrer\">${icon("external-link", "")}Open original</a></span></span>" }
+        else if src.is_empty() { "<span role=\"status\" aria-label=\"Loading video\" class=\"block aspect-video w-full rounded-lg bg-muted/60\"></span>" }
+        else { "<video data-k=\"${esc(key)}\" src=\"${esc(src)}\" aria-label=\"${esc(label)}\" controls=\"\" playsinline=\"\" preload=\"none\" data-media=\"${esc(key)}\" class=\"aspect-video max-h-full w-full bg-black object-contain rounded-lg border border-border/60\"></video>" }
+    "<span class=\"relative inline-block align-middle w-full\"$tag>$inside</span>"
+}
+
+// What stands alone on a line
+
+/// A part of a body: text, something attached, or a table that holds attached things.
+pub enum Piece { Said { text: str }, Shown { url: str, kind: str, label: str }, Grid { rows: Vec<Vec<(bool, Vec<Piece>)>> } }
+
+/// `[label](address)` or an address with nothing else on its line, when it leads to a picture or video.
+pub fn shown_alone(line: str) -> Option<Piece> {
+    let t = line.trim().clone()
+    let label = ""
+    let url = ""
+    if t.starts_with("[") && t.ends_with(")") {
+        let mid = t.find("](") ?? return .None
+        if t[1..mid].contains("[") || t[1..mid].contains("`") { return .None }
+        let to: str = t[mid + 2..t.len() - 1].trim().clone()
+        if to.starts_with("<") && to.ends_with(">") { to = to[1..to.len() - 1].clone() }
+        if to.contains("(") || to.contains(")") || to.contains("&") { return .None }
+        let gap = to.find(" ") ?? to.len()
+        if gap < to.len() { let more = to[gap + 1..to.len()].trim().clone(); if !(more.starts_with("\"") && more.ends_with("\"")) { return .None }; to = to[0..gap].clone() }
+        label = t[1..mid].trim().clone()
+        url = to
+    } else {
+        url = if t.starts_with("<") && t.ends_with(">") { t[1..t.len() - 1].clone() } else { t }
+        if url.contains(" ") || url.contains("\t") { return .None }
+    }
+    if !(lower(url).starts_with("https://") || lower(url).starts_with("http://")) { return .None }
+    let end = url.find("?") ?? url.len()
+    let hash = url.find("#") ?? url.len()
+    let path = lower(url[0..if hash < end { hash } else { end }])
+    for x in [".mp4", ".webm", ".mov", ".m4v", ".ogv"] { if path.ends_with(x) { return .Some(Piece.Shown { url, kind: "video", label }) } }
+    for x in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic", ".heif", ".svg"] { if path.ends_with(x) { return .Some(Piece.Shown { url, kind: "image", label }) } }
+    if hosted(url) is .Some(m) { if m.kind.is_empty() { return .Some(Piece.Shown { url, kind: "", label }) } }
+    .None
+}
+
+/// The address a `<video>` plays: its own, or its first source's.
+priv fn video_of(html: str) -> str {
+    let low = lower(html)
+    let at: u64 = 0
+    loop {
+        let i = low.find_from("<", at) ?? return ""
+        let e = low.find_from(">", i) ?? return ""
+        let tag: view str = low[i..e]
+        if tag.starts_with("<video") || tag.starts_with("<source") {
+            let k = low.find_from(" src=", i) ?? low.len()
+            if k < e {
+                let q = html.byte(k + 5)
+                let from = if q == '"' || q == '\'' { k + 6 } else { k + 5 }
+                let to = if q == '"' { html.find_from("\"", from) ?? e } else if q == '\'' { html.find_from("'", from) ?? e } else { let x = html.find_from(" ", from) ?? e; if x < e { x } else { e } }
+                if to > from { let u: str = html[from..to].clone(); return u.replace("&amp;", "&") }
+            }
+        }
+        at = e + 1
+    }
+}
+
+priv fn code_indent(l: str) -> bool { l.starts_with("    ") || l.starts_with("\t") || l.starts_with(" \t") || l.starts_with("  \t") || l.starts_with("   \t") }
+
+/// The fence a line opens or closes, such as three backticks, or nothing.
+priv fn fence_at(l: str) -> str {
+    let t = l.trim().clone()
+    for m in ["- ", "* ", "+ "] { if t.starts_with(m) { t = t[2..t.len()].trim().clone() } }
+    for m in ["`", "~"] {
+        let n: u64 = 0
+        while n < t.len() && t[n..n + 1] == m { n += 1 }
+        if n >= 3 && !(m == "`" && t[n..t.len()].contains("`")) { return t[0..n].clone() }
+    }
+    ""
+}
+
+/// Splits a body where something attached stands on a line of its own, so it shows as itself.
+pub fn body_pieces(body: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let said: Vec<str> = []
+    let lines: Vec<str> = [l.clone() for l in body.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    let fence = ""
+    let pre = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let l: str = lines[i].clone()
+        let low = lower(l.trim())
+        if pre { pre = !low.contains("</pre>"); said.push(move l); i += 1; continue }
+        let mark = fence_at(l)
+        if !fence.is_empty() {
+            if mark.len() >= fence.len() && mark.starts_with(fence[0..1]) && l.trim() == mark { fence = "" }
+            said.push(move l); i += 1; continue
+        }
+        if !mark.is_empty() { fence = mark; said.push(move l); i += 1; continue }
+        if code_indent(l) { said.push(move l); i += 1; continue }
+        if low.starts_with("<pre") { pre = !low.contains("</pre>"); said.push(move l); i += 1; continue }
+        if low.starts_with("<table") {
+            let e = i
+            let deep: i64 = 0
+            while e < lines.len() && e < i + 64 { deep += times(lower(lines[e]), "<table") - times(lower(lines[e]), "</table"); if deep <= 0 { break }; e += 1 }
+            if deep == 0 && e < lines.len() {
+                let all = ""
+                for k in i..e + 1 { if k > i { all.push("\n") }; all.push(lines[k]) }
+                if grid_of(all) is .Some(g) { put_said(mut out, mut said); out.push(g) } else { for k in i..e + 1 { said.push(lines[k].clone()) } }
+                i = e + 1
+                continue
+            }
+        }
+        if low.starts_with("<video") {
+            let e = i
+            while e + 1 < lines.len() && e < i + 7 && !lower(lines[e]).contains("</video>") { e += 1 }
+            let all = ""
+            for k in i..e + 1 { all.push(lines[k]); all.push("\n") }
+            let to = if lower(all).trim().ends_with("</video>") { video_of(all) } else { "" }
+            if to.starts_with("http://") || to.starts_with("https://") { put_said(mut out, mut said); out.push(Piece.Shown { url: to, kind: "video", label: "" }); i = e + 1; continue }
+        }
+        if shown_alone(l) is .Some(p) { put_said(mut out, mut said); out.push(p) } else { said.push(move l) }
+        i += 1
+    }
+    put_said(mut out, mut said)
+    out
+}
+
+priv fn times(t: str, what: str) -> i64 { let n: i64 = 0; let at: u64 = 0; loop { at = (t.find_from(what, at) ?? break) + what.len(); n += 1 }; n }
+
+priv fn put_said(mut out: Vec<Piece>, mut said: Vec<str>) {
+    let text = ""
+    for l in said { if !text.is_empty() || !l.trim().is_empty() { text.push(l); text.push("\n") } }
+    said.clear()
+    if !text.trim().is_empty() { out.push(Piece.Said { text }) }
+}
+
+/// A table made only of rows and cells, when one of its cells holds something attached.
+pub fn grid_of(html: str) -> Option<Piece> {
+    let low = lower(html)
+    let rows: Vec<Vec<(bool, Vec<Piece>)>> = []
+    let row: Vec<(bool, Vec<Piece>)> = []
+    let within = false
+    let cell = ""
+    let from: u64 = 0
+    let any = false
+    let at: u64 = 0
+    let last: u64 = 0
+    loop {
+        let i = low.find_from("<", at) ?? break
+        let e = low.find_from(">", i) ?? break
+        let shut = low[i..e].starts_with("</")
+        let k = if shut { i + 2 } else { i + 1 }
+        let z = k
+        while z < e && low.byte(z) >= 'a' && low.byte(z) <= 'z' { z += 1 }
+        let tag: str = low[k..z].clone()
+        at = e + 1
+        if !one_of("table thead tbody tfoot tr td th", tag) { if cell.is_empty() { return .None }; continue }
+        if !cell.is_empty() {
+            if !shut || tag != cell { return .None }
+            let inside: str = html[from..i].clone()
+            for l in inside.split("\n") { if code_indent(l) && !l.trim().is_empty() { return .None } }
+            let parts = body_pieces(inside)
+            for p in parts { if p is .Shown { .. } { any = true } }
+            row.push((tag == "th", move parts))
+            cell = ""
+            last = e + 1
+            continue
+        }
+        if !low[last..i].trim().is_empty() { return .None }
+        last = e + 1
+        if tag == "tr" { if shut { if !row.is_empty() { rows.push(row.clone()) }; row = []; within = false } else { within = true } }
+        else if tag == "td" || tag == "th" { if shut || !within || low[i..e].contains("colspan") || low[i..e].contains("rowspan") { return .None }; cell = tag; from = e + 1 }
+    }
+    if any && cell.is_empty() && low[last..low.len()].trim().is_empty() { .Some(Piece.Grid { rows }) } else { .None }
+}
+
+/// Links that start at the host's root lead to the host, never to a file here.
+priv fn Words.rooted(w: Words, text: str) -> str {
+    if w.origin.is_empty() || !(text.contains("](/") || text.contains("=\"/")) { return text.clone() }
+    let out = ""
+    let fence = ""
+    let first = true
+    for l in text.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let mark = fence_at(l)
+        let open = fence.is_empty()
+        if open { fence = mark.clone() } else if mark.len() >= fence.len() && mark.starts_with(fence[0..1]) { fence = "" }
+        if !open || !mark.is_empty() || code_indent(l) { out.push(l); continue }
+        out.push(l.replace("](/uploads/", "](${w.home}/uploads/").replace("](//", "](https://").replace("](/", "](${w.origin}/").replace("src=\"/uploads/", "src=\"${w.home}/uploads/").replace("src=\"//", "src=\"https://").replace("src=\"/", "src=\"${w.origin}/").replace("href=\"/uploads/", "href=\"${w.home}/uploads/").replace("href=\"//", "href=\"https://").replace("href=\"/", "href=\"${w.origin}/"))
+    }
+    out
+}
+
+/// Where a body keeps the addresses of its links apart from its text, each on a line.
+priv fn defined(body: str) -> str {
+    let out = ""
+    if !body.contains("]:") { return out }
+    let fence = ""
+    for l in body.split("\n") {
+        let mark = fence_at(l)
+        if fence.is_empty() { fence = mark.clone() } else { if mark.len() >= fence.len() && mark.starts_with(fence[0..1]) { fence = "" }; continue }
+        if !mark.is_empty() || code_indent(l) { continue }
+        let t = l.trim()
+        if t.starts_with("[") && !t.starts_with("[^") { let k = t.find("]:") ?? 0; if k > 1 && !t[1..k].contains("]") { out.push(t); out.push("\n") } }
+    }
+    out
+}
+
+priv fn Words.said(w: Words, text: str) -> str { w.pictures(w.drawn(with_notes(text, true, w.breaks()))) }
+
+priv fn Words.piece(w: Words, p: Piece, ahead: str) -> str {
+    match p {
+        .Said { text } => "<div class=\"$PROSE\">${w.said(if !ahead.is_empty() && text.contains("[") { "$ahead\n$text" } else { text.clone() })}</div>",
+        .Shown { url, kind, label } => {
+            if kind == "image" { return "<div class=\"$PROSE\">${w.said("![${label.replace("]", "\\]")}](<$url>)")}</div>" }
+            let x = Shot.of(if hosted(url) is .Some(m) { m.source(w.repository) } else { url.clone() }, label)
+            x.form = if kind == "video" { "host-video" } else { "host" }
+            x.alone = true
+            "<div>${x.place()}</div>"
+        },
+        .Grid { rows } => {
+            let h = "<div class=\"space-y-3\">"
+            for r in rows {
+                h.push("<div class=\"grid gap-3\" style=\"grid-template-columns:repeat(${r.len()}, minmax(0, 1fr))\">")
+                for (head, parts) in r {
+                    h.push("<div class=\"min-w-0 space-y-3${if head { " font-medium" } else { "" }}\">")
+                    for q in parts { h.push(w.piece(q, ahead)) }
+                    h.push("</div>")
+                }
+                h.push("</div>")
+            }
+            h.push("</div>")
+            h
+        },
+    }
+}
+
+/// A whole body, part by part, without the frame around it.
+pub fn Words.page(w: Words, body: str) -> str {
+    let text = w.rooted(body)
+    let all: Vec<Piece> = if text.contains("[^") && text.contains("]:") { [Piece.Said { text: text.clone() }] } else { body_pieces(text) }
+    if all.is_empty() { return "" }
+    let ahead = if all.len() < 2 && all[0] is .Said { .. } { "" } else { defined(text) }
+    let h = std.bytes.Bytes.with_capacity(text.len() * 2)
+    for p in all { h.push_str(w.piece(p, ahead)) }
+    h.to_str() ?? ""
+}

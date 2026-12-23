@@ -1,0 +1,493 @@
+/// Links to pull requests and issues in messages, descriptions and comments: they open here, at the comment, file or line they name, and say what they are while the pointer rests on them.
+namespace hemo
+
+pub struct Follow {
+    /// Which project reads what was opened from a link when it is not linked to the thread.
+    projects: Map<str, str>
+    /// What each project's repository is hosted with.
+    kinds: Map<str, str>
+    /// The link whose place is still to be shown, what it belongs to, and whether its host was asked again for it.
+    url: str, key: str, again: bool, missed: bool
+    /// Answers about links under the pointer, by address; `-` when the host had none.
+    cards: Map<str, str>, talks: Map<str, str>, asked: Vec<str>
+    /// The line of the changes a link named, marked until another is.
+    line: Option<LinkLine>
+    /// The comment a link named, ringed until the reader goes on.
+    ring: str
+    /// What an attachment turned out to be, `image` or `video`, by its key.
+    media: Map<str, str>
+}
+
+/// Lines of a file in the changes: which file, and the side and number of the first and the last. `gone` is the old line meant when that was removed.
+@derive(Eq)
+pub struct LinkLine { path: str, old: bool, line: i64, to_old: bool, to: i64, gone: i64 }
+
+pub fn Follow.new() -> Follow { Follow { projects: Map.new(), kinds: Map.new(), url: "", key: "", again: false, missed: false, cards: Map.new(), talks: Map.new(), asked: [], line: .None, ring: "", media: Map.new() } }
+
+/// The place inside a pull request a link names. `kind` is code, commits, checks, diff, timeline or summary, or empty for the pull request itself.
+@derive(Eq)
+pub struct LinkMark { kind: str, at: str, side: str, line: i64, to_side: str, to: i64, gone: i64, commit: str }
+
+priv fn link_at(kind: str, at: str, commit: str) -> LinkMark { LinkMark { kind: kind.clone(), at: at.clone(), side: "", line: 0, to_side: "", to: 0, gone: 0, commit: commit.clone() } }
+priv fn link_row(at: str, side: str, line: i64, gone: i64, commit: str) -> LinkMark { let m = link_at("diff", at, commit); if line > 0 { m.side = side.clone(); m.line = line; m.to_side = side.clone(); m.to = line; m.gone = gone }; m }
+
+priv fn link_hex(t: str) -> bool { if t.is_empty() { return false }; for c in t.chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }; true }
+
+priv fn link_digits(t: str) -> bool { if t.is_empty() || t.len() > 15 { return false }; for c in t.chars() { if c < '0' || c > '9' { return false } }; true }
+
+/// The words after `#`, and what stands before them.
+priv fn link_split(url: str) -> (str, str) { let i = url.find("#") ?? return (url.clone(), ""); (url[0..i].clone(), url[i + 1..url.len()].clone()) }
+
+/// How a comment is named in every spelling its host has for it.
+pub fn link_word(anchor: str) -> str {
+    let a = lower(anchor)
+    let from: u64 = if a.starts_with("discussion-diff-") { 16 } else if a.len() > 1 && a.starts_with("r") && a.byte(1) >= '0' && a.byte(1) <= '9' { 1 } else { return a }
+    let end = from
+    while end < a.len() && a.byte(end) >= '0' && a.byte(end) <= '9' { end += 1 }
+    if end == from { a } else { "discussion_r${a[from..end]}" }
+}
+
+/// The commit a link narrows the changes to.
+pub fn link_commit(url: str) -> str {
+    let (head, _) = link_split(url)
+    let ask = head.find("?") ?? head.len()
+    let parts: Vec<str> = head[0..ask].clone().split("/")
+    for i in 0..parts.len() {
+        if (parts[i] == "commits" || parts[i] == "changes") && i > 1 && i + 1 < parts.len() && link_digits(parts[i - 1]) {
+            let c = lower(parts[i + 1])
+            if (c.len() == 40 || c.len() == 64) && link_hex(c) { return c }
+        }
+    }
+    let q = head.find("commit_id=") ?? return ""
+    let c = lower(head[q + 10..(head.find_from("&", q) ?? head.len())])
+    if (c.len() == 40 || c.len() == 64) && link_hex(c) { c } else { "" }
+}
+
+/// Reads the place out of a pull request's address.
+pub fn link_mark(url: str) -> LinkMark {
+    let (head, anchor) = link_split(url)
+    let commit = link_commit(url)
+    let none = link_at("", "", commit)
+    let ask = head.find("?") ?? head.len()
+    let parts: Vec<str> = head[0..ask].clone().split("/")
+    let tab = ""
+    let rest = ""
+    let lab = false
+    for i in 1..parts.len() {
+        if !one_of("pull pulls pull-requests merge_requests pullrequest", parts[i]) || i + 1 >= parts.len() || !link_digits(parts[i + 1]) { continue }
+        lab = parts[i] == "merge_requests"
+        if i + 2 < parts.len() { tab = lower(parts[i + 2]) }
+        if i + 3 < parts.len() { rest = parts[i + 3].clone() }
+    }
+    let base = none.clone()
+    if one_of("files changes diffs diff", tab) && !tab.is_empty() { base.kind = "code" }
+    else if tab == "commits" { base.kind = if rest.is_empty() { "commits" } else if commit.is_empty() { "" } else { "code" } }
+    else if (tab == "checks" || tab == "pipelines") && rest.is_empty() { base.kind = "checks" }
+    else if tab.is_empty() && lower(head).contains("_a=files") { base.kind = "code" }
+    if lab {
+        // `<sha1>_<old>_<new>`: a line that is gone has no new number.
+        let a = if anchor.starts_with("diff-content-") { anchor[13..anchor.len()].clone() } else { anchor.clone() }
+        let bits: Vec<str> = lower(a).split("_")
+        if bits[0].len() == 40 && link_hex(bits[0]) {
+            let (old, new) = if bits.len() == 3 { (bits[1].parse_i64() ?? 0i64, bits[2].parse_i64() ?? 0i64) } else { (0i64, 0i64) }
+            return if new > 0 { link_row(bits[0], "right", new, old, commit) } else { link_row(bits[0], "left", old, 0, commit) }
+        }
+        // `line_<first nine of sha1>_<old>` or `_A<new>`.
+        if bits.len() == 3 && bits[0] == "line" && bits[1].len() == 9 && link_hex(bits[1]) {
+            let new = bits[2].starts_with("a")
+            let n = if new { bits[2][1..bits[2].len()].clone() } else { bits[2].clone() }
+            if link_digits(n) { return link_row(bits[1], if new { "right" } else { "left" }, n.parse_i64() ?? 0, 0, commit) }
+        }
+        if anchor.is_empty() && tab == "diffs" && rest.is_empty() {
+            let at = head.find("?file=") ?? head.find("&file=") ?? head.len()
+            if at < head.len() { let f = lower(head[at + 6..(head.find_from("&", at + 6) ?? head.len())]); if f.len() == 40 && link_hex(f) { return link_at("diff", f, commit) } }
+        }
+        if lower(anchor).starts_with("note_") && link_digits(anchor[5..anchor.len()]) { return link_at("timeline", lower(anchor), commit) }
+    }
+    if anchor.is_empty() { return base }
+    let low = lower(anchor)
+    if low.starts_with("diff-") {
+        let end: u64 = 5
+        while end < low.len() && ((low.byte(end) >= '0' && low.byte(end) <= '9') || (low.byte(end) >= 'a' && low.byte(end) <= 'f')) { end += 1 }
+        let n = end - 5
+        let line = low[end..low.len()].clone()
+        if (n == 64 || n == 40 || n == 32 || n == 9) && (line.is_empty() || line.starts_with("l") || line.starts_with("r")) {
+            let print = low[5..end].clone()
+            if line.is_empty() { return link_at("diff", print, commit) }
+            let ends: Vec<str> = line.split("-")
+            let last = ends[ends.len() - 1].clone()
+            if ends.len() < 3 && link_digits(ends[0][1..ends[0].len()]) && (last.starts_with("l") || last.starts_with("r")) && link_digits(last[1..last.len()]) {
+                let (from, to) = (ends[0][1..ends[0].len()].parse_i64() ?? 0i64, last[1..last.len()].parse_i64() ?? 0i64)
+                if from < 1 || to < 1 { return base }
+                let m = link_row(print, if line.starts_with("l") { "left" } else { "right" }, from, 0, commit)
+                m.to_side = if last.starts_with("l") { "left" } else { "right" }
+                m.to = to
+                return m
+            }
+        }
+    }
+    for start in ["issuecomment-", "pullrequestreview-", "discussion_r", "commitcomment-", "event-", "comment-"] {
+        if low.starts_with(start) && link_digits(low[start.len()..low.len()]) { return link_at("timeline", low, commit) }
+    }
+    if link_word(low) != low { return link_at("timeline", link_word(low), commit) }
+    if !base.kind.is_empty() { return base }
+    link_at("summary", anchor, commit)
+}
+
+/// The tab of a pull request a place is on.
+pub fn LinkMark.tab(m: LinkMark) -> str { match m.kind { "code" | "diff" => "code", "commits" | "timeline" => "timeline", "checks" | "summary" => "summary", _ => "" } }
+
+/// An issue's address: its host, scope and number.
+pub fn issue_place(url: str) -> (str, str, str) {
+    let none = ("", "", "")
+    let (head, _) = link_split(url)
+    let from = if head.starts_with("https://") { 8u64 } else if head.starts_with("http://") { 7u64 } else { return none }
+    let parts: Vec<str> = head[from..(head.find("?") ?? head.len())].clone().split("/")
+    for i in 3..parts.len() {
+        if (parts[i] != "issues" && !(parts[i] == "work_items" && parts[i - 1] == "-")) || i + 1 >= parts.len() || !link_digits(parts[i + 1]) { continue }
+        let end = if parts[i - 1] == "-" { i - 1 } else { i }
+        if end < 3 { return none }
+        let scope = ""
+        for k in 1..end { if k > 1 { scope.push("/") }; scope.push(parts[k]) }
+        return (lower(parts[0]), lower(scope), parts[i + 1].clone())
+    }
+    none
+}
+
+/// The project that is this repository: the open thread's own first. With `lend`, any project on the same host.
+pub fn App.follow_project(s: App, host: str, repository: str, lend: bool) -> str {
+    let own = if s.open.is_empty() || is_work(s.place()) { "" } else { s.thread_project(s.open) }
+    let end = lower("/$host/$repository")
+    if !own.is_empty() && lower(s.pages.work.homes.get(own) ?? "").ends_with(end) { return own }
+    for (id, url) in s.pages.work.homes.entries() { if lower(url).ends_with(end) { return id.clone() } }
+    if !lend { return "" }
+    for (id, url) in s.pages.work.homes.entries() { if lower(url).contains("://${lower(host)}/") { return id.clone() } }
+    if !own.is_empty() && !s.pages.work.homes.contains(own) { own } else { "" }
+}
+
+/// Opens what a link in the text names. False when it is an ordinary link.
+pub fn App.follow_open(mut s: App, url: str) -> bool {
+    let p = pull_place(url)
+    if p.number > 0 { return s.set_raw("d:pullRequestLinksOpenInApp") != "false" && s.follow_pull(url, p) }
+    s.follow_issue(url)
+}
+
+priv fn App.follow_pull(mut s: App, url: str, p: PullPlace) -> bool {
+    let project = s.follow_project(p.host, p.repository, true)
+    if project.is_empty() { return false }
+    let key = "${p.host}:${p.repository}#${p.number}"
+    for t in s.ties_of(s.open).pulls { if lower(t.key()) == lower(key) { key = t.key() } }
+    let mark = link_mark(url)
+    s.pages.work.follow.url = if mark.kind.is_empty() { "" } else { url.clone() }
+    s.pages.work.follow.key = key.clone()
+    s.pages.work.follow.again = false
+    s.pages.work.follow.missed = false
+    s.pages.work.follow.ring = ""
+    if s.place() == "issues" { s.page_to("pull-requests"); s.work_seat(s.place()) }
+    if is_work(s.place()) { s.one_open_in(key, project) } else {
+        s.pages.work.follow.projects.insert(key.clone(), project)
+        s.panel_show("item:$key")
+        let _ = s.work_beside("item:$key")
+    }
+    s.pages.work.dirty = true
+    s.follow_step("")
+    true
+}
+
+priv fn App.follow_issue(mut s: App, url: str) -> bool {
+    let bare = link_split(url).0
+    let key = ""
+    let project = ""
+    for t in s.ties_of(s.open).tickets { if link_split(t.url).0 == bare { key = t.key(); project = t.projectId.clone() ?? s.thread_project(s.open) } }
+    if key.is_empty() { for a in s.pages.work.tickets.asked { if a.page is .Some(g) { for t in g.entries { if link_split(t.url).0 == bare { key = t.id(); project = t.projectId.clone() } } } } }
+    if key.is_empty() {
+        let (host, scope, n) = issue_place(url)
+        if n.is_empty() { return false }
+        project = s.follow_project(host, scope, true)
+        if project.is_empty() || !s.pages.work.homes.contains(project) { return false }
+        let kind = s.pages.work.follow.kinds.get(project) ?? ""
+        if kind.is_empty() { return false }
+        key = "i:$kind|$host|$scope|$n"
+    }
+    if is_work(s.place()) { if s.place() != "issues" { s.page_to("issues"); s.work_seat(s.place()) }; s.case_open(key, project) } else {
+        s.pages.work.follow.projects.insert(key.clone(), project)
+        s.panel_show("item:$key")
+    }
+    s.pages.work.dirty = true
+    true
+}
+
+/// A link that is not for here: beside the thread when links open in the app, else in the browser.
+pub fn App.follow_out(mut s: App, url: str) -> bool {
+    if s.set_raw("d:browserLinkTarget") != "app" || s.open.is_empty() || is_work(s.place()) || !s.web_can() { return false }
+    if !url.starts_with("http://") && !url.starts_with("https://") { return false }
+    s.web_go_new(url, false)
+    true
+}
+
+/// Brings the place a link names into view as soon as what it is part of was read. `told` is the answer that just came.
+pub fn App.follow_step(mut s: App, told: str) {
+    let url = s.pages.work.follow.url.clone()
+    if url.is_empty() || s.pages.work.one.key != s.pages.work.follow.key || s.pages.work.one.d is .None { return }
+    let m = link_mark(url)
+    if s.pages.work.one.tab != m.tab() { let _ = s.one_event("work-tab", m.tab(), "") }
+    match m.kind {
+        "code" | "commits" => { if m.kind == "code" && s.pages.work.one.code.scope != m.commit { let _ = s.code_event("work-commit", m.commit, "") }; s.follow_end("") },
+        "checks" => { if !s.pages.work.one.unfolded("checks", false) { s.pages.work.one.flipped.push("checks") }; s.follow_end("[data-pull-request-summary-section=checks]") },
+        "summary" => {
+            if m.at == "top" { s.follow_end("top"); return }
+            if !s.pages.work.one.unfolded("description", true) { s.pages.work.one.flipped.retain { k => k != "description" } }
+            s.follow_end(if m.at.starts_with("issue-") && link_digits(m.at[6..m.at.len()]) { "[data-pull-request-summary-section=description] .chat-markdown" } else { "#${m.at}" })
+        },
+        "timeline" => s.follow_talk(m.at, told),
+        "diff" => s.follow_file(m),
+        _ => s.follow_end(""),
+    }
+}
+
+const LINK_HERE: str = "[data-pr-link-target=true]"
+
+priv fn App.follow_end(mut s: App, to: str) {
+    s.pages.work.follow.url = ""
+    s.pages.work.dirty = true
+    if !to.is_empty() { s.dom.tell('J', "followTo", to) }
+}
+
+priv fn link_names(url: Option<str>, word: str) -> bool { if url is .Some(u) { let (_, a) = link_split(u); !a.is_empty() && link_word(a) == word } else { false } }
+
+/// The comment a link means. A review without words of its own shows only in the comments it left on lines, so its link means the first of those.
+pub fn Doings.named(a: Doings, word: str) -> str {
+    let w = link_word(word)
+    for r in a.comments { if link_names(r.url, w) { return r.id.clone() } }
+    for t in a.reviewThreads { for r in t.comments { if link_names(r.url, w) { return r.id.clone() } } }
+    if a.overviewThreads is .Some(l) { for t in l { for r in t.comments { if link_names(r.url, w) { return r.id.clone() } } } }
+    let first: Option<Remark> = .None
+    if w.starts_with("pullrequestreview-") { for t in a.reviewThreads { for r in t.comments { if link_names(r.reviewUrl, w) && (if first is .Some(f) { r.createdAt < f.createdAt } else { true }) { first = .Some(r.clone()) } } } }
+    if first is .Some(f) { f.id.clone() } else { "" }
+}
+
+priv fn App.follow_talk(mut s: App, word: str, told: str) {
+    let .Some(a) = s.pages.work.one.a.clone() else { return }
+    let id = a.named(word)
+    if id.is_empty() {
+        // What is known may be old: the host is asked once more before the reader hears that it is not there.
+        if !s.pages.work.follow.again { s.pages.work.follow.again = true; s.one_refresh(); return }
+        if told.starts_with("work:one:doings:") { s.pages.work.follow.missed = true; s.follow_end("top") }
+        return
+    }
+    let .Some(d) = s.pages.work.one.d.clone() else { return }
+    let list = s.pages.work.one.moments(d)
+    if s.pages.work.one.late { list.reverse() }
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].loose() {
+            let from = i
+            let here = false
+            while i < list.len() && list[i].loose() { if list[i].entry is .Some(e) { if e.root.id == id { here = true } }; i += 1 }
+            if here {
+                let group = "time:group:${list[if s.pages.work.one.late { i - 1 } else { from }].id}"
+                if !s.pages.work.one.unfolded(group, false) { s.pages.work.one.flipped.push(group) }
+            }
+            continue
+        }
+        if list[i].entry is .Some(e) {
+            let here = e.root.id == id
+            for r in e.replies { if r.id == id { here = true } }
+            if here && e.talk is .Some(t) {
+                let k = "time:${e.id}:${t.isResolved}"
+                let first = !t.isResolved && outcome_of(e.root.reviewState) != "dismissed"
+                if !s.pages.work.one.unfolded(k, first) { let had = s.pages.work.one.flipped.contains(k); if had { s.pages.work.one.flipped.retain { x => x != k } } else { s.pages.work.one.flipped.push(k) } }
+            } 
+        }
+        i += 1
+    }
+    s.pages.work.follow.ring = id.clone()
+    s.follow_end(LINK_HERE)
+}
+
+/// The gap a line that is not shown lies in, and how many of its lines to show so that it is.
+pub fn Changed.left_out(f: Changed, left: bool, line: i64) -> Option<(u64, i64)> {
+    let next: i64 = 1
+    for l in f.lines {
+        if l.kind != '@' { if left && l.kind != '+' { next = l.old.to_i64() + 1 } else if !left && l.kind != '-' { next = l.new.to_i64() + 1 }; continue }
+        let gap = l.new.to_u64()
+        let had: i64 = if gap < f.more.len() { f.more[gap].to_i64() } else { 0i64 }
+        let size = l.old.to_i64()
+        if line >= next && (size == 0 || line < next + size) { return .Some((gap, had + (line - next) / 100 * 100 + 100)) }
+        next += size
+    }
+    .None
+}
+
+/// Which file is meant is known by its fingerprint, which the browser works out.
+priv fn App.follow_file(mut s: App, m: LinkMark) {
+    if s.pages.work.one.code.scope != m.commit { let _ = s.code_event("work-commit", m.commit, ""); return }
+    s.code_want()
+    if s.pages.work.one.code.files.is_empty() { if !s.pages.work.one.code.waiting && !s.pages.work.one.code.error.is_empty() { s.follow_end("") }; return }
+    let names = ""
+    for f in s.pages.work.one.code.files { if !names.is_empty() { names.push(",") }; names.push(quote(f.path)) }
+    s.dom.tell('J', "followFile", "{\"print\":${quote(m.at)},\"paths\":[$names]}")
+}
+
+pub fn App.follow_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("work-follow") { return false }
+    match name {
+        "work-follow" => { if s.follow_open(value) || s.follow_out(value) { s.dom.tell('J', "followed", "") } },
+        // `#12` may be either: the host says which.
+        "work-follow-either" => {
+            let (host, scope, n) = issue_place(value)
+            let project = s.follow_project(host, scope, false)
+            if n.is_empty() || project.is_empty() || s.set_raw("d:pullRequestLinksOpenInApp") == "false" { if s.follow_open(value) || s.follow_out(value) { s.dom.tell('J', "followed", "") }; return true }
+            s.dom.tell('J', "followed", "")
+            let _ = s.ask("work:follow:open:$value", "pullRequests.preview", "{\"projectId\":${quote(project)},\"host\":${quote(host)},\"repository\":${quote(scope)},\"number\":$n}")
+        },
+        "work-follow-host" => { s.pages.work.follow.media.insert(id.clone(), value.clone()) },
+        "work-follow-file" => {
+            let m = link_mark(s.pages.work.follow.url)
+            if value.is_empty() {
+                let next = s.pages.work.one.code.next.clone()
+                if next.is_empty() { s.follow_end("") } else if !s.pages.work.one.code.waiting { let _ = s.code_event("work-rest", "", "") }
+                return true
+            }
+            let _ = s.code_event("work-goto", value, "")
+            // Lines that were left out are shown as far as the ones the link names.
+            for (left, line) in [(m.side == "left", m.line), (m.to_side == "left", m.to)] {
+                if line < 1 { continue }
+                let spot: Option<(u64, u64, i64)> = .None
+                for i in 0..s.pages.work.one.code.files.len() { if s.pages.work.one.code.files[i].path == value { if s.pages.work.one.code.files[i].left_out(left, line) is .Some(g) { spot = .Some((i, g.0, g.1)) } } }
+                if spot is .Some(g) { let _ = s.code_event("work-gap", "${g.0} ${g.1}", "${g.2}") }
+            }
+            s.follow_end(if m.line > 0 { "lines" } else { "" })
+            s.pages.work.follow.line = .None
+            if m.line > 0 { s.pages.work.follow.line = .Some(LinkLine { path: value.clone(), old: m.side == "left", line: m.line, to_old: m.to_side == "left", to: m.to, gone: m.gone }) }
+        },
+        "work-follow-menu" => {
+            s.close_layer()
+            s.work_open("menu:work-follow", id)
+        },
+        "work-follow-tie" | "work-follow-untie" => {
+            s.close_layer()
+            let p = pull_place(id)
+            let at = "\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number}"
+            if name == "work-follow-untie" { for t in s.ties_of(s.open).pulls { if lower(t.key()) == lower("${p.host}:${p.repository}#${p.number}") { s.tie_send("unlink", "\"host\":${quote(t.host)},\"repository\":${quote(t.repository)},\"number\":${t.number}") } } }
+            else { s.tie_send("link", "$at,\"url\":${quote(id)},\"source\":\"manual\"") }
+        },
+        "work-follow-web" => { s.close_layer(); s.web_go_new(id, false) },
+        "work-follow-away" => { s.close_layer(); s.dom.tell('J', "workOpen", id) },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.follow_layer(s: App) -> str {
+    if s.kit.layer != "menu:work-follow" { return "" }
+    let url = s.kit.about.clone()
+    let p = pull_place(url)
+    let rows = ""
+    if p.number > 0 && !s.open.is_empty() && !is_work(s.place()) {
+        let tied = false
+        for t in s.ties_of(s.open).pulls { if lower(t.key()) == lower("${p.host}:${p.repository}#${p.number}") { tied = true } }
+        if tied { rows.push(w_item("work-follow-untie", url, "", "Unlink from thread")) } else { rows.push(w_item("work-follow-tie", url, "", "Link to thread")) }
+    }
+    if s.web_can() && !s.open.is_empty() && !is_work(s.place()) { rows.push(w_item("work-follow-web", url, "", "Open in integrated browser")) }
+    rows.push(w_item("work-follow-away", url, "", "Open in system browser"))
+    rows.push(w_item("work-copy", url, "", "Copy Link"))
+    w_menu(s.hang(s.pages.work.spot, 140, false), rows)
+}
+
+// What a link says under the pointer
+
+/// Asks for what a link under the pointer names.
+pub fn App.follow_peek(mut s: App, url: str) {
+    if s.pages.work.follow.asked.contains(url) || s.shell == 0 { return }
+    let p = pull_place(url)
+    let (host, scope, n) = if p.number > 0 { (p.host.clone(), p.repository.clone(), "${p.number}") } else { issue_place(url) }
+    if n.is_empty() { return }
+    let project = s.follow_project(host, scope, false)
+    if project.is_empty() { return }
+    s.pages.work.follow.asked.push(url.clone())
+    let at = "{\"projectId\":${quote(project)},\"host\":${quote(host)},\"repository\":${quote(scope)},\"number\":$n}"
+    let _ = s.ask("work:follow:card:$url", "pullRequests.preview", at)
+    if p.number > 0 && (link_mark(url).kind == "timeline" || !link_commit(url).is_empty()) { let _ = s.ask("work:follow:talk:$url", "pullRequests.activity", at) }
+}
+
+/// An answer about a link, or that there was none.
+pub fn App.follow_told(mut s: App, kind: str, raw: str) {
+    let what = kind[12..kind.len()].clone()
+    let url = what[5..what.len()].clone()
+    if what.starts_with("open:") {
+        // `#12`: a pull request when the host has one with that number, else an issue.
+        let to = json_text(raw, "url")
+        if !to.is_empty() && s.follow_open(to) { return }
+        if !s.follow_open(url) && !s.follow_out(url) { s.dom.tell('J', "workOpen", url) }
+        return
+    }
+    if what.starts_with("talk:") { s.pages.work.follow.talks.insert(url.clone(), raw.clone()) }
+    else if what.starts_with("card:") {
+        s.pages.work.follow.cards.insert(url.clone(), if raw.is_empty() { "-" } else { raw.clone() })
+        if raw.is_empty() && pull_place(url).number == 0 {
+            // Not a pull request, so the issue tracker is asked.
+            let (host, scope, n) = issue_place(url)
+            let project = s.follow_project(host, scope, false)
+            let kind = s.pages.work.follow.kinds.get(project) ?? ""
+            if !kind.is_empty() { let _ = s.ask("work:follow:case:$url", "issues.detail", "{\"projectId\":${quote(project)},\"tracker\":${quote(kind)},\"host\":${quote(host)},\"scope\":${quote(scope)},\"key\":${quote(n)}}") }
+        }
+    } else if what.starts_with("case:") && !raw.is_empty() { s.pages.work.follow.cards.insert(url.clone(), raw.clone()) }
+    if s.pages.work.peek == "link $url" { s.peek_tell() }
+}
+
+const LINK_CARD: str = "origin-(--transform-origin) rounded-lg border bg-popover text-popover-foreground shadow-lg outline-none transition-[scale,opacity] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 w-80 max-w-[calc(100vw-2rem)]"
+
+/// The first words of a comment, without its marks.
+priv fn link_words(text: str) -> str {
+    let out = ""
+    let fence = false
+    for l in seen_body(text).split("\n") {
+        let t = l.trim().clone()
+        if t.starts_with("```") { fence = !fence; continue }
+        if fence || t.is_empty() { continue }
+        while t.starts_with("#") || t.starts_with(">") || t.starts_with("- ") || t.starts_with("* ") { t = t[1..t.len()].trim().clone() }
+        if !out.is_empty() { out.push(" ") }
+        out.push(t.replace("**", "").replace("`", ""))
+        if out.len() > 400 { break }
+    }
+    out
+}
+
+pub fn App.follow_card(s: App, url: str) -> str {
+    let f: view Follow = s.pages.work.follow
+    let raw = f.cards.get(url) ?? (if f.asked.contains(url) { return "" } else { "-" })
+    if raw == "-" { return p_menus_tip(url) }
+    let case = !json_text(raw, "displayKey").is_empty()
+    let (mark, tone, word) = if case { TicketState { category: json_text(raw, "state.category"), name: json_text(raw, "state.name"), closeReason: maybe(json_text(raw, "state.closeReason")) }.look() } else { state_look(json_text(raw, "state"), json_text(raw, "isDraft") == "true") }
+    let login = json_text(raw, "author.login")
+    let who = Actor { login: if login.is_empty() { "ghost" } else { login }, name: .Some(json_text(raw, "author.name")), avatarUrl: .None, isBot: .None }
+    let body = "<p dir=\"ltr\" class=\"mt-1 text-sm font-medium leading-snug text-foreground text-pretty\">${esc(json_text(raw, "title"))}</p><div class=\"mt-2 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground\">${who.face("size-4")}<span class=\"min-w-0 truncate\">${esc(who.full())}</span><span aria-hidden=\"true\">·</span><span class=\"shrink-0\">opened ${since(iso_ms(json_text(raw, "createdAt")), s.now)}</span></div>"
+    if f.talks.lookup(url) is .Some(t) { let named = s.follow_subject(url, t); if !named.is_empty() { body = named } }
+    "<div data-open=\"\" data-slot=\"preview-card-popup\" class=\"$LINK_CARD\"><div class=\"p-3\"><div class=\"min-w-0\"><div class=\"flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground\"><span class=\"min-w-0 truncate\">${esc(json_text(raw, if case { "scope" } else { "repository" }))}</span><span class=\"shrink-0\">${if case { esc(json_text(raw, "displayKey")) } else { "#${json_text(raw, "number")}" }}</span><span aria-hidden=\"true\">·</span><span class=\"inline-flex shrink-0 items-center gap-1\">${w_icon(mark, "size-3 $tone")}$word</span></div>$body</div></div></div>"
+}
+
+/// The comment or commit a link names, in place of the title.
+priv fn App.follow_subject(s: App, url: str, raw: str) -> str {
+    let a = try { std.json.decode<Doings>(raw)? } catch { std.json.Bad { .. } => { return "" } }
+    let sha = link_commit(url)
+    if !sha.is_empty() {
+        for c in a.commits { if lower(c.oid) == sha {
+            let who = ""
+            if c.authors is .Some(l) { if !l.is_empty() { who = "<span aria-hidden=\"true\">·</span>${l[0].face("size-4")}<span class=\"min-w-0 truncate\">${esc(l[0].login)}</span>" } }
+            return "<div class=\"mt-2 min-w-0\"><p dir=\"ltr\" class=\"text-sm font-medium leading-snug text-foreground text-pretty\">${esc(c.messageHeadline)}</p><div class=\"mt-1.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground\"><code class=\"shrink-0 font-mono\">${c.oid[0..7]}</code>$who<span aria-hidden=\"true\">·</span><span class=\"shrink-0\">${since(iso_ms(c.committedDate), s.now)}</span></div></div>"
+        } }
+        return ""
+    }
+    let id = a.named(link_mark(url).at)
+    let found: Option<Remark> = .None
+    let top = false
+    for r in a.comments { if r.id == id { found = .Some(r.clone()); top = true } }
+    if found is .None { for t in a.reviewThreads { for r in t.comments { if r.id == id { found = .Some(r.clone()) } } } }
+    let .Some(r) = found else { return "" }
+    let said = if top { outcome_of(r.reviewState) } else { "" }
+    let name = "<span class=\"min-w-0 truncate font-medium text-foreground\">${esc(r.login())}</span>"
+    let did = match said { "approved" => "<span class=\"${p_work_c_good()} shrink-0\" data-slot=\"badge\"><span class=\"inline-flex items-baseline gap-1\">${w_icon("circle-check", "size-3 self-center")}<span>Approved</span></span></span>", "changes-requested" => "<span class=\"inline-flex shrink-0 items-baseline gap-1 text-destructive\">${w_icon("circle-x", "size-3 self-center")}<span>Changes requested</span></span>", "dismissed" => "<span class=\"shrink-0\">Review dismissed</span>", _ => "<span class=\"shrink-0\">commented</span>" }
+    let words = link_words(r.body)
+    "<div class=\"mt-2 min-w-0\"><div class=\"flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground\">${w_face(r.login(), "size-4")}$name$did<span aria-hidden=\"true\">·</span><span class=\"shrink-0\">${since(iso_ms(r.createdAt), s.now)}</span></div>${if words.is_empty() { "" } else { "<p dir=\"ltr\" class=\"mt-1.5 line-clamp-4 text-xs leading-relaxed text-foreground text-pretty\">${esc(words)}</p>" }}</div>"
+}

@@ -156,7 +156,7 @@ document.addEventListener('pointerover', e => {
   clearTimeout(peekDue)
   if (peek) { clearTimeout(peekEnd); if (!t) peekEnd = setTimeout(peekHide, 100); else { peekHide(); peekAsk(t) } return }
   peekFor = undefined; if (!t || t.matches('[data-popup-open]')) return
-  if (performance.now() - peekShut < 400) peekAsk(t); else peekDue = setTimeout(() => t.isConnected && peekAsk(t), 600)
+  if (performance.now() - peekShut < 400) peekAsk(t); else peekDue = setTimeout(() => t.isConnected && peekAsk(t), +t.dataset.workWait || 600)
 }, true)
 document.addEventListener('pointerleave', () => peekHide())
 document.addEventListener('focusin', e => { if (!e.target.matches?.(':focus-visible') || peek?.contains(e.target)) return; const t = peekOf(e.target); if (t === e.target) { peekHide(); peekAsk(t) } })
@@ -190,6 +190,11 @@ document.addEventListener('pointerover', e => {
 document.addEventListener('pointerdown', e => { clearTimeout(hoverDue); if (hovered && e.target.closest?.('[data-work-hover]')) { hovered = false } }, true)
 // A field that asks for it gets the caret when it appears.
 const clips = () => { for (const e of all('[data-work-clip]')) { const more = e.nextElementSibling; if (more?.dataset.workMore != null) more.hidden = e.firstElementChild.offsetHeight <= 240 } }
+// Long words of a comment are cut: their height decides, and they open when something in them gets the keyboard.
+const talls = new ResizeObserver(l => { for (const { target: e, contentRect: r } of l) { if (!e.isConnected) continue; const on = r.height > 240 ? '1' : ''; if (on !== (e.dataset.tall ?? '')) app.event('work-tall', e.dataset.workTall, on) } }), tallSeen = new WeakSet()
+const lengths = () => { for (const e of all('[data-work-tall]')) if (!tallSeen.has(e)) { tallSeen.add(e); talls.observe(e) } }
+document.addEventListener('focusin', e => { const w = e.target.closest?.('[data-work-tall]'); if (w && w.parentElement.classList.contains('overflow-hidden')) app.event('work-full', w.dataset.workTall) })
+document.addEventListener('click', e => { const b = e.target.closest?.('[data-act=work-flip][aria-controls][aria-expanded=true]'); if (b) document.getElementById(b.getAttribute('aria-controls'))?.scrollIntoView({ block: 'nearest' }) }, true)
 // A name that does not fit loses its middle: the part before is cut after its last whole letter and the end follows it.
 const mids = new WeakMap(), fit = list => {
   const heads = list.filter(e => e.isConnected && e.firstChild); for (const e of heads) if (e.hasAttribute('data-overflow')) e.removeAttribute('data-overflow')
@@ -203,7 +208,7 @@ document.addEventListener('copy', e => { const s = getSelection(), a = s.rangeCo
 const spots = {}, stays = () => { if (!find('[data-work-menu]')) { spots.main = spots.sub = null; return } for (const [k, q] of [['main', '[data-act^="menu-work-"][aria-expanded="true"]'], ['sub', '[data-work-over][aria-expanded="true"]']]) { const b = find(q); if (!b) { spots[k] = null; continue } const r = (b.closest('[data-work-anchor]') ?? b).getBoundingClientRect(), id = b.dataset.act + b.dataset.id, w = Math.round(r.width), at = [k === 'main' && /right:/.test(menus()[0]?.style.cssText) ? Math.round(r.right) - w : Math.round(r.x), Math.round(r.y), w, Math.round(r.height)].join(' '), was = spots[k]; spots[k] = [id, at]; if (was?.[0] === id && was[1] !== at) app.event('work-spot', k, at) } }
 // The panel leaves the list beside it some room: how wide both are together decides how wide it may be.
 let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = find('[data-r=work-side]')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
-new MutationObserver(list => { mark(); middles(); stays(); rowed(); lived(); clips(); listen(); const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) } for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) { const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]'); if (f) { f.focus({ preventScroll: !!f.closest('[data-r=layer]') }); if (f.value) f.closest('[data-r=layer]') ? f.select() : f.setSelectionRange?.(...(f.tagName === 'TEXTAREA' ? [0, 0] : [f.value.length, f.value.length])) } } }).observe(document.body, { childList: true, subtree: true })
+new MutationObserver(list => { mark(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen(); const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) } for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) { const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]'); if (f) { f.focus({ preventScroll: !!f.closest('[data-r=layer]') }); if (f.value) f.closest('[data-r=layer]') ? f.select() : f.setSelectionRange?.(...(f.tagName === 'TEXTAREA' ? [0, 0] : [f.value.length, f.value.length])) } } }).observe(document.body, { childList: true, subtree: true })
 // Scrolled down, the head of a pull request gives its room to what is read.
 document.addEventListener('scroll', e => { const w = e.target; if (!w.dataset?.workScroll) return; const fold = find('[data-work-fold]')?.scrollHeight ?? 0, was = !!w.workDown, top = w.scrollTop, on = was ? !(top < 4 && fold) : fold > 0 && top > fold + 32
   if (on === was) return; w.workDown = on; app.event('work-scrolled', '', on ? '1' : ''); if (on) { const back = top - fold + (find('[data-work-thin]')?.scrollHeight ?? 0); requestAnimationFrame(() => { w.scrollTop = Math.max(0, back) }) } }, true)
