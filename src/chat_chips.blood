@@ -1,0 +1,363 @@
+/// What the references in a sent message and the names of skills and models in any message look like, and what a click on them shows.
+namespace hemo
+
+/// The skills of the agent this thread is with: from which list they were read, and their name, title, what they do and their file.
+pub struct ChipIn { from: str, skills: Vec<(str, str, str, str)>, sizes: Map<str, i64> }
+
+pub fn ChipIn.new() -> ChipIn { ChipIn { from: "", skills: [], sizes: Map.new() } }
+
+/// Called on every paint. Messages with names in them are drawn again once the agent's skills are known.
+pub fn App.chip_needs(mut s: App) {
+    let agent = s.pick_now().agent
+    let own = "$agent\n${s.root()}"
+    let key = if s.menus.fill.raw.contains(own) { own } else { agent.clone() }
+    let from = "$key ${(s.menus.fill.raw.get(key) ?? "").len()} ${s.menus.agents.len()}"
+    if from == s.talk.names.from { return }
+    s.talk.names.from = from
+    let all: Vec<(str, str, str, str)> = []
+    for (_, k) in json_each(json_at(s.menus.fill.raw.get(key) ?? "", "skills")) {
+        if json_at(k, "enabled") == "false" { continue }
+        let name = json_text(k, "name")
+        let title = json_text(k, "displayName").trim()
+        let about = json_text(k, "description").trim()
+        if about.is_empty() || about == "null" { about = json_text(k, "shortDescription").trim() }
+        let path = json_text(k, "path")
+        all.push((name.clone(), if title.is_empty() || title == "null" { name } else { title }, if about == "null" { "" } else { about }, if path.contains("://") { "" } else { path }))
+    }
+    s.talk.names.skills = move all
+    for i in 0..s.items.len() { if (s.items[i].kind == "assistant_message" || s.items[i].kind == "user_message") && named_words(s.items[i].text) { let id = s.items[i].id.clone(); s.items[i].drawn = 0; s.dom.loosen("text:$id"); s.stale.push(id) } }
+}
+
+priv fn named_words(t: str) -> bool { t.contains("$$") || t.contains("model:") }
+
+priv fn name_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+
+priv fn blank_or_mark(t: str, i: u64) -> bool {
+    if i >= t.len() { return true }
+    let c = t.byte(i)
+    c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '<'
+}
+
+/// Where the name of a skill that starts at `at` ends, or 0. What stands before and after must not belong to the word.
+pub fn skill_end(t: str, at: u64) -> u64 {
+    let i = at + 1
+    let letter = false
+    let n = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if name_letter(c) && !(n == 0 && (c == '_' || c == '-')) { if c > '9' && c != '_' { letter = true }; n += 1; i += 1; continue }
+        if c == ':' && n > 0 && i + 1 < t.len() && name_letter(t.byte(i + 1)) { i += 1; continue }
+        break
+    }
+    if !letter { return 0 }
+    let j = i
+    while j < t.len() && "*~.,;:!?)]}\"'".contains(t[j..j + 1]) && t.byte(j) < 128 { j += 1 }
+    if blank_or_mark(t, j) { i } else { 0 }
+}
+
+/// Where the name of a model ends: brackets stay when both of a pair belong to it, what ends a sentence does not.
+priv fn model_end(t: str, at: u64) -> u64 {
+    let i = at
+    let open: Vec<u8> = []
+    while i < t.len() {
+        let c = t.byte(i)
+        if blank_or_mark(t, i) || c == ',' || c == '"' || c == '\'' || c == '&' { break }
+        if c == '(' || c == '[' { open.push(c) }
+        if c == ')' || c == ']' { let was = open.pop() ?? ' '; if was != (if c == ')' { '(' } else { '[' }) { break } }
+        i += 1
+    }
+    while i > at && ".;:!?".contains(t[i - 1..i]) { i -= 1 }
+    i
+}
+
+/// Names of skills and models in a drawn message become chips, where T3 Code looks for them: in paragraphs, lists and tables, not in code or links.
+pub fn App.named(s: App, html: str) -> str {
+    if !named_words(html) { return html.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    let (text, shut): (i64, i64) = (0, 0)
+    let before: u8 = ' '
+    while at < html.len() {
+        let c = html.byte(at)
+        if c == '<' {
+            let end = (html.find_from(">", at) ?? html.len() - 1) + 1
+            let close = html[at..end].starts_with("</")
+            let head = if close { at + 2 } else { at + 1 }
+            let k = head
+            while k < end && name_letter(html.byte(k)) { k += 1 }
+            let tag: str = html[head..k].clone()
+            let step: i64 = if close { -1 } else { 1 }
+            if tag == "p" || tag == "li" || tag == "th" || tag == "td" { text += step } else if tag == "a" || tag == "code" || tag == "pre" || tag == "button" { shut += step }
+            if tag != "strong" && tag != "em" && tag != "del" && tag != "span" { before = ' ' }
+            at = end
+            continue
+        }
+        if text > 0 && shut == 0 && (before == ' ' || before == '\n' || before == '(' || before == '[' || before == '*' || before == '~' || before == ';') {
+            let (chip, to) = if c == '$' { s.skill_at(html, at) } else if c == 'm' && html[at..html.len()].starts_with("model:") { s.model_at(html, at) } else { ("", at) }
+            if !chip.is_empty() { out.push(html[from..at]); out.push(chip); at = to; from = to; before = 'x'; continue }
+        }
+        before = c
+        at += 1
+    }
+    if from == 0 { return html.clone() }
+    out.push(html[from..html.len()])
+    out
+}
+
+priv fn App.skill_at(s: App, html: str, at: u64) -> (str, u64) {
+    let end = skill_end(html, at)
+    if end == 0 { return ("", at) }
+    let name: str = html[at + 1..end].clone()
+    for (n, title, _, _) in s.talk.names.skills { if n == name { return (p_talk_chip("[--context-chip-accent:var(--context-chip-skill)]", "skill $n", "Skill $title. Show details", "$$$n", p_menus_skill_mark(), title).replace("data-act=\"talk-chip\"", "aria-haspopup=\"dialog\" data-act=\"talk-name\""), end) } }
+    ("", at)
+}
+
+/// A model by the two names in `model:agent/name`, with how its agent is called.
+priv fn App.model_named(s: App, what: str) -> Option<(str, str, str)> {
+    let cut = what.find("/") ?? return .None
+    let c = s.card(what[0..cut].clone(), what[cut + 1..what.len()].clone()) ?? return .None
+    let a: view Agent = s.menus.agents[s.agent_at(c.agent)]
+    .Some((c.name.clone(), if c.sub.is_empty() { if a.name.is_empty() { lim_driver_name(a.driver) } else { a.name.clone() } } else { c.sub.clone() }, a.driver.clone()))
+}
+
+priv fn App.model_at(s: App, html: str, at: u64) -> (str, u64) {
+    let end = model_end(html, at + 6)
+    let what: str = html[at + 6..end].clone()
+    if s.model_named(what) is .Some(m) {
+        let ink = if m.2.contains("claude") { "oklch(from var(--context-chip-model) l 0.1308 38.76)" } else { "var(--context-chip-model)" }
+        return (p_talk_chip("", "model $what", "Model ${m.0}. Show details", "model:$what", agent_logo(m.2, "size-[1em]"), m.0).replace("data-act=\"talk-chip\"", "style=\"--context-chip-accent:$ink\" aria-haspopup=\"dialog\" data-act=\"talk-name\""), end)
+    }
+    ("", at)
+}
+
+// References of a sent message
+
+priv fn chip_ink(name: str) -> str { "[--context-chip-accent:var(--context-chip-$name)]" }
+
+/// A reference whose record the message no longer has.
+pub fn chip_gone(label: str, source: str) -> str {
+    p_talk_chip("[--context-chip-accent:currentColor]", "", "Unavailable context, $label", source, icon("circle-dashed", ""), label).replace("<button type=\"button\" ", "<span tabindex=\"0\" data-state=\"unresolved\" data-context-unresolved=\"true\" data-work-peek=\"say This context is no longer available.\" ").replace("data-act=\"talk-chip\" data-id=\"\"", "").replace("</button>", "</span>")
+}
+
+/// A reference that is neither a picture nor a file. `r` is what the message keeps about it.
+pub fn App.v_reference(s: App, id: str, label: str, source: str, r: str) -> str {
+    if r.is_empty() { return chip_gone(label, source) }
+    let said = field(r, "label")
+    if said.is_empty() { said = label.clone() }
+    match field(r, "kind") {
+        "skill" => {
+            let name = if said.is_empty() { field(r, "name") } else { said }
+            p_talk_chip(chip_ink("skill"), id, "Skill $name. Show details", source, p_menus_skill_mark(), name).replace("<button type=\"button\" ", "<button type=\"button\" aria-haspopup=\"dialog\" ")
+        },
+        "terminal" => p_talk_chip(chip_ink("terminal"), id, "Terminal excerpt, $said${if field(r, "text").is_empty() { "" } else { ". Show details" }}", source, icon("terminal", ""), said).replace("<button type=\"button\" ", "<button type=\"button\" aria-haspopup=\"dialog\" "),
+        "element" => p_talk_chip(chip_ink("element"), id, "Browser element, $said. Show details", source, icon("mouse-pointer-click", ""), said).replace("<button type=\"button\" ", "<button type=\"button\" aria-haspopup=\"dialog\" "),
+        "preview-annotation" => p_talk_chip(chip_ink("preview-annotation"), id, "Preview annotation, $said. Show details", source, icon("mouse-pointer-click", ""), said).replace("<button type=\"button\" ", "<button type=\"button\" aria-haspopup=\"dialog\" "),
+        "environment" => {
+            let env = field(r, "environmentId")
+            let known = env == s.menus.place
+            let name = if known { s.machine.clone() } else { said }
+            for m in s.machines.list { if m.id == env { known = true; if !m.label.is_empty() { name = m.label.clone() } } }
+            let mark = s.machine_icon(if env == s.menus.place { "" } else { env.clone() }, "")
+            p_talk_chip(chip_ink("environment"), id, "Machine, $name", source, mark, name).replace("<button type=\"button\" ", "<span tabindex=\"0\" data-work-peek=\"say ${if known { "T3 Code environment" } else { "Machine not in this app" }}\" ").replace("</button>", "</span>").replace("data-act=\"talk-chip\" ", "")
+        },
+        "thread" => {
+            let t = s.thread_at(field(r, "threadId"))
+            let title = field(r, "title")
+            let mark = icon("messages-square", "")
+            if t != std.u64.MAX { title = s.threads[t].title.clone(); let p = s.project(s.threads[t].project); if p != std.u64.MAX { mark = project_mark(s.projects[p], true) } }
+            let chip = p_talk_chip(chip_ink("thread"), id, "Thread, $title", source, mark, title).replace("<button type=\"button\" class=\"", "<button type=\"button\" data-work-peek=\"thread ${esc(field(r, "threadId"))} ${esc(title)}\" class=\"no-underline ")
+            if t == std.u64.MAX { return chip }
+            chip.replace("<button type=\"button\" ", "<a href=\"#${esc(field(r, "threadId"))}\" draggable=\"false\" data-own-tab=\"\" ").replace("</button>", "</a>")
+        },
+        "mention" => {
+            let path = field(r, "path")
+            p_talk_chip(chip_accent(base_of(path)), id, "Preview $path", source, if path.ends_with("/") || !base_of(path).contains(".") { icon("folder", "") } else { file_icon(path, "size-4") }, said).replace("<button type=\"button\" ", "<button type=\"button\" data-work-peek=\"file ${esc(path)}\" ")
+        },
+        "review-comment" => {
+            let pull = inner(r, "pullRequest")
+            if pull.is_empty() {
+                let old = field(r, "sectionId").starts_with("pull-request:") && field(r, "diff").trim().is_empty() && field(r, "filePath").starts_with("PR #")
+                let bare = field(r, "sectionId").starts_with("file:") && field(r, "text").trim().is_empty()
+                let kind = if old { "Pull request" } else if bare { "File excerpt" } else { "Review comment" }
+                if !old { let (range, of) = (field(r, "rangeLabel"), field(r, "sectionId")); said = "${if of.starts_with("pull-request:") { "#${of[13..of.len()]} " } else { "" }}${note_label(field(r, "filePath"), range)}" }
+                return p_talk_chip(chip_ink(if old { "pull-request" } else { "review-comment" }), id, "$kind, $said. Show details", source, icon(if old { "git-pull-request" } else { "message-circle" }, ""), said).replace("<button type=\"button\" ", "<button type=\"button\" aria-haspopup=\"dialog\" ")
+            }
+            let state = field(pull, "state")
+            let draft = state == "open" && json_at(pull, "isDraft") == "true"
+            let look = if draft { "draft" } else { state.clone() }
+            let (mark, _, _) = state_look(state, draft)
+            let name = "#${number(pull, "number")}"
+            let kind = "${first_upper(look)} ${chip_term(field(pull, "url"))}"
+            p_talk_chip(chip_ink("pr-$look"), id, "Open $kind $name: ${field(pull, "title")}", source, w_icon(mark, "size-4"), name).replace("<button type=\"button\" ", "<button type=\"button\" data-work-peek=\"chip-pull $id\" ")
+        },
+        _ => chip_gone(label, source),
+    }
+}
+
+priv fn chip_term(url: str) -> str { if url.contains("/merge_requests/") { "merge request" } else { "pull request" } }
+
+/// What a pull request's chip says under the pointer: the card its link has, or what the message kept.
+pub fn App.v_pull_chip(s: App, id: str) -> str {
+    let r = inner(s.record(id), "pullRequest")
+    if r.is_empty() { return "" }
+    let url = field(r, "url")
+    if (s.pages.work.follow.cards.get(url) ?? "-") != "-" { return s.follow_card(url) }
+    let (mark, tone, word) = state_look(field(r, "state"), json_at(r, "isDraft") == "true")
+    p_menus_tip("@@").replace("@@", "<div class=\"max-w-80 space-y-1 overflow-hidden py-0.5 text-left\"><div class=\"flex items-center gap-1.5 text-xs font-medium\">${w_icon(mark, "size-3.5 shrink-0 $tone")}<span class=\"text-foreground\">${first_upper(chip_term(url))} #${number(r, "number")}</span><span class=\"$tone\">$word</span></div><div class=\"wrap-break-word text-foreground\">${esc(field(r, "title"))}</div><div class=\"flex min-w-0 items-center gap-1 text-secondary-label text-3xs\"><code class=\"truncate\">${esc(field(r, "headBranch"))}</code>${icon("arrow-right", "size-3 shrink-0")}<code class=\"truncate\">${esc(field(r, "baseBranch"))}</code></div></div>")
+}
+
+/// Where a file named in a message is on its machine. Empty for what the server is not asked about: another host's share.
+priv fn App.chip_path(s: App, path: str) -> str {
+    let p = file_spot(if path.starts_with("./") { path[2..path.len()].clone() } else { path.clone() }).path
+    let whole = if p.starts_with("/") || p.starts_with("~/") || (p.len() > 2 && p[1..3] == ":\\") { p } else if s.root().is_empty() { "" } else { "${s.root()}/$p" }
+    if whole.starts_with("//") || whole.starts_with("\\\\") || whole.len() > 4096 { "" } else { whole }
+}
+
+/// The path of a file under the pointer, and its size once the server said it.
+pub fn App.v_file_tip(s: App, path: str) -> str {
+    let n = s.talk.names.sizes.get(s.chip_path(path)) ?? -1
+    p_menus_tip("@@").replace("@@", "<span dir=\"ltr\" class=\"whitespace-pre-wrap\">${esc(path)}</span>${if n < 0 { "" } else { " · ${size_text(n)}" }}")
+}
+
+pub fn App.file_peek(mut s: App, path: str) {
+    let at = s.chip_path(path)
+    if at.is_empty() || s.shell == 0 || s.talk.names.sizes.contains(at) || !s.may_here("filesystem:read") { return }
+    s.talk.names.sizes.insert(at.clone(), -1)
+    let _ = s.ask("talk:size:$at", "filesystem.getMetadata", "{\"paths\":[${quote(at)}]}")
+}
+
+pub fn App.file_told(mut s: App, at: str, raw: str) {
+    for e in members(inner(raw, "entries")) { let n = json_at(e, "byteLength"); if !n.is_empty() && n != "null" { s.talk.names.sizes.insert(at.clone(), number(e, "byteLength")) } }
+    s.peek_tell()
+}
+
+/// The card while the pointer rests on a thread's chip: where it works, with which model, and its pull requests. `of` is its id and the name the message knows.
+pub fn App.v_thread_card(s: App, of: str) -> str {
+    let cut = of.find(" ") ?? of.len()
+    let at = s.thread_at(of[0..cut].clone())
+    let title: str = if cut < of.len() { of[cut + 1..of.len()].clone() } else { "" }
+    let (rows, foot) = ("", "")
+    if at != std.u64.MAX {
+        let t: view Thread = s.threads[at]
+        let p = s.project(t.project)
+        if p != std.u64.MAX { rows.push("<div class=\"flex min-w-0 items-center gap-2\">${project_mark(s.projects[p], true).replace("size-3.5", "size-3")}<div class=\"min-w-0 truncate text-foreground/75\" dir=\"auto\">${esc(s.projects[p].title)}</div></div>") }
+        if !t.branch.is_empty() { rows.push("<div class=\"flex min-w-0 items-center gap-2\">${icon("git-branch", "size-3 shrink-0 stroke-muted-foreground")}${w_middle_plain(t.branch).replace("inline-flex", "flex")}</div>") }
+        if !t.model.is_empty() { rows.push("<div class=\"flex min-w-0 items-center gap-2\">${agent_mark(t.agent).replace("size-3.5 opacity-60", "size-3 opacity-60").replace("size-4", "size-3")}<div class=\"min-w-0 truncate text-foreground/75\">${esc(s.model_name(t.agent, t.model))}</div></div>") }
+        let pulls = s.peek_pulls(t.id)
+        if !pulls.is_empty() { foot = "<div class=\"border-t border-border/60 pt-2 pl-0.5 text-xs text-muted-foreground\">${pulls.replace("rounded-sm px-1 py-1 hover:bg-accent focus-visible:bg-accent", "").replace("flex flex-col gap-1\"", "flex flex-col gap-1.5\"")}</div>" }
+    }
+    "<div class=\"flex min-w-0 max-w-80 flex-col gap-2 px-1 py-2\"><div class=\"min-w-0 truncate text-xs leading-tight font-medium text-foreground\" dir=\"auto\">${esc(title)}</div><div class=\"grid gap-1.5 pl-0.5 text-xs text-muted-foreground\">$rows</div>$foot</div>"
+}
+
+priv const CHIP_STOPS: str = ". , : ; ! ? … ) ] } ' \" ‘ ’ “ ” ‹ › « » 、 。 ， ． ： ； ！ ？ ） ］ ｝ 〕 〉 》 」 』 】 〙 〗 〛 ｠ 〞 〟 ｡ ｣ ､"
+
+/// A chip and the punctuation right behind it stay on one line. A browser would break between them.
+pub fn chip_points(html: str) -> str {
+    let mark = "data-slot=\"context-chip-label\""
+    if !html.contains(mark) { return html.clone() }
+    let out = ""
+    let (from, at): (u64, u64) = (0, 0)
+    while true {
+        let hit = html.find_from(mark, at) ?? break
+        // The chip starts at the last tag of its kind before the label, and ends with it.
+        let head = html[from..hit].rfind("data-slot=\"context-chip\"") ?? { at = hit + mark.len(); continue }
+        let open = html[from..from + head].rfind("<") ?? { at = hit + mark.len(); continue }
+        open += from
+        let k = open + 1
+        while k < html.len() && name_letter(html.byte(k)) { k += 1 }
+        let shut = "</${html[open + 1..k]}>"
+        let end = html.find_from(shut, if shut == "</span>" { html.find_from("</span>", hit) ?? html.len() } else { hit }) ?? html.len()
+        if shut == "</span>" && end < html.len() { end = html.find_from(shut, end + 7) ?? html.len() }
+        if end == html.len() { break }
+        end += shut.len()
+        for tag in ["</strong>", "</em>", "</del>"] {
+            let first = "<${tag[2..tag.len()]}"
+            if html[end..html.len()].starts_with(tag) && html[from..open].ends_with(first) { open -= first.len(); end += tag.len() }
+        }
+        let to = end
+        while to < html.len() {
+            let n = 1u64
+            while to + n < html.len() && html.byte(to + n) >= 0x80 && html.byte(to + n) < 0xc0 { n += 1 }
+            let c = html[to..to + n]
+            if html[to..html.len()].starts_with("&quot;") { to += 6 } else if html[to..html.len()].starts_with("&#39;") { to += 5 } else if c != " " && CHIP_STOPS.contains(c) { to += n } else { break }
+        }
+        if to > end { out.push("${html[from..open]}<span class=\"has-[[data-slot=context-chip-label]]:whitespace-nowrap\">${html[open..to]}</span>") } else { out.push(html[from..to]) }
+        from = to
+        at = to
+    }
+    out.push(html[from..html.len()])
+    out
+}
+
+/// The inside of the card over a chip that is about a skill, a model or a piece of a page. Empty for the others.
+priv fn App.chip_inside(s: App, about: str, r: str) -> (str, str) {
+    if about.starts_with("model ") {
+        let what: str = about[6..about.len()].clone()
+        if s.model_named(what) is .Some(m) { return ("Model ${m.0}", "<div class=\"space-y-1 p-2 text-sm\"><p class=\"font-medium\">${esc(m.0)}</p><p class=\"text-muted-foreground\">${esc(m.1)}</p><p class=\"font-mono text-xs text-muted-foreground\">model:${esc(what)}</p></div>") }
+        return ("", "")
+    }
+    if about.starts_with("skill ") || field(r, "kind") == "skill" {
+        let name: str = if about.starts_with("skill ") { about[6..about.len()].clone() } else { field(r, "name") }
+        let (title, does, path) = (field(r, "label"), "", "")
+        if title.is_empty() { title = name.clone() }
+        for (n, t, d, p) in s.talk.names.skills { if n == name { if r.is_empty() { title = t.clone() }; does = d.clone(); path = p.clone() } }
+        let more = if path.is_empty() { "" } else { v_button("outline:sm", "talk-skill-file", path, "", "View instructions") }
+        return ("Skill $title", "<div class=\"space-y-3 p-2 text-sm\"><p class=\"font-medium\">${esc(title)}</p><p>${esc(if does.is_empty() { "No description is available for this skill." } else { does })}</p>$more</div>")
+    }
+    if field(r, "kind") != "element" { return ("", "") }
+    let page = field(r, "pageTitle").trim()
+    if page.is_empty() || page == "null" { page = field(r, "pageUrl") }
+    let pick = if json_at(r, "selector") == "null" { "" } else { field(r, "selector") }
+    if pick.is_empty() { pick = "<${field(r, "tagName")}>" }
+    let file = if json_at(r, "source.fileName") == "null" { "" } else { json_text(r, "source.fileName") }
+    let line = json_at(r, "source.lineNumber")
+    let from = if file.is_empty() { "" } else { "<span class=\"ml-auto shrink-0 text-secondary-label\">${esc(file)}${if line.is_empty() || line == "null" { "" } else { ":$line" }}</span>" }
+    let (html, styles) = (field(r, "htmlPreview"), field(r, "styles"))
+    let code = if html.trim().is_empty() { "" } else { v_note_code("element.html", html).replace("flex h-64 min-h-0 flex-col overflow-hidden rounded-md", "flex h-40 flex-col overflow-hidden rounded") }
+    if !styles.trim().is_empty() { code.push(v_note_code("styles.css", styles).replace("flex h-64 min-h-0 flex-col overflow-hidden rounded-md", "flex h-32 flex-col overflow-hidden rounded")) }
+    ("Browser element, ${field(r, "label")}", "<div class=\"max-w-full overflow-hidden rounded-lg border border-border/70 bg-background/70\"><div class=\"border-b border-border/70 px-3 py-2.5\"><div class=\"truncate text-message-foreground text-xs font-medium\" dir=\"auto\">${esc(page)}</div><div class=\"mt-0.5 truncate text-secondary-label text-3xs\">${esc(field(r, "pageUrl"))}</div></div><div class=\"space-y-2 px-3 py-2.5\"><div class=\"flex min-w-0 items-center gap-2 text-xs\"><code class=\"truncate text-message-foreground\">${esc(pick)}</code>$from</div>$code</div></div>")
+}
+
+/// Whether a card stands over its chip: when it fits there, or there is no more room under it. Rooms in hundredths of a pixel.
+pub fn chip_up(over: i64, under: i64, tall: i64) -> bool { over >= tall * 100 || over >= under }
+
+priv fn chip_lines(t: str) -> i64 { let n: i64 = 0; for l in t.trim().split("\n") { n += 1 + l.len().to_i64() / 54 }; n }
+
+/// About how tall the card of a chip will be, in pixels.
+pub fn App.chip_tall(s: App, about: str, r: str) -> i64 {
+    if about.starts_with("model ") { return 98 }
+    let kind = field(r, "kind")
+    if about.starts_with("skill ") || kind == "skill" {
+        let name: str = if about.starts_with("skill ") { about[6..about.len()].clone() } else { field(r, "name") }
+        for (n, _, does, path) in s.talk.names.skills { if n == name { return 66 + chip_lines(does) * 20 + if path.is_empty() { 0 } else { 40 } } }
+        return 86
+    }
+    if kind == "terminal" { return 86 + field(r, "text").trim().split("\n").len().to_i64() * 18 }
+    if kind == "element" { return 109 + (if field(r, "htmlPreview").trim().is_empty() { 0 } else { 168 }) + if field(r, "styles").trim().is_empty() { 0 } else { 136 } }
+    if kind == "preview-annotation" { return 130 + chip_lines(field(r, "comment")) * 20 + members(inner(r, "elements")).len().to_i64() * 80 }
+    let words = field(r, "text")
+    86 + (if words.trim().is_empty() { 0 } else { 8 + chip_lines(words) * 20 }) + if field(r, "diff").trim().is_empty() { 0 } else { 264 }
+}
+
+/// The card over a chip, when it is one of those above.
+pub fn App.v_chip_card(s: App, style: str, about: str, r: str) -> str {
+    let (title, body) = s.chip_inside(about, r)
+    if body.is_empty() { return "" }
+    let whole = p_gaps_note_card(style, title, "", "", "", "")
+    let cut = whole.find("<div class=\"space-y-2 overflow-hidden") ?? return ""
+    let end = "</div></div></div></div>"
+    "${whole[0..cut]}$body$end"
+}
+
+/// A click on a chip. True when it was one of those above.
+pub fn App.chip_event(mut s: App, name: str, id: str, r: str) -> bool {
+    if name == "talk-name" { s.menus_open("menus:note", id); return true }
+    if name == "talk-skill-file" { s.menus_close(); s.panel_show("file:$id"); return true }
+    if name != "talk-chip" { return false }
+    let kind = field(r, "kind")
+    if kind == "skill" || kind == "element" { s.menus_open("menus:note", id); return true }
+    let url = field(inner(r, "pullRequest"), "url")
+    if kind == "review-comment" && !url.is_empty() { if s.set_raw("d:pullRequestLinksOpenInApp") == "false" || !s.desk_pull(url) { s.dom.tell('J', "panel-url", url) }; return true }
+    false
+}

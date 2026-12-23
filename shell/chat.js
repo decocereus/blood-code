@@ -115,3 +115,5 @@ const copied = b => {
   const s = b.querySelector('svg'), was = b._was ??= { mark: s.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); s.innerHTML = '<path d="M20 6 9 17l-5-5"/>'; b.setAttribute('aria-label', 'Copied')
   was.off = setTimeout(() => { s.innerHTML = was.mark; b.setAttribute('aria-label', was.name); delete b._was }, 1200)
 }
+// A thread's chip is a link: with a modifier it opens its own tab, as any link does.
+addEventListener('click', e => { if ((e.metaKey || e.ctrlKey || e.shiftKey) && e.target.closest?.('a[data-own-tab]')) e.stopImmediatePropagation() }, true)
