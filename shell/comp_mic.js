@@ -1,5 +1,5 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
-import { extra, hello } from './main.js'; import { take } from './menus.js'
+import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
@@ -21,7 +21,7 @@ const can = async () => {
 hello.push(can); can()
 
 const quiet = m => { clearTimeout(m.hush); m.node?.disconnect(); m.node = undefined; m.stream?.getTracks().forEach(t => t.stop()); m.stream = undefined; const c = m.sound; m.sound = undefined; c?.close(); extra.livingVoice?.(-1) }
-const leave = m => { m.cut.abort(); quiet(m); if (ear === m) ear = null }
+const leave = m => { m.cut.abort(); m.talk?.cancel(); quiet(m); if (ear === m) ear = null }
 const bad = (m, e) => { if (ear !== m) return; leave(m); app.event('menus-mic-bad', `${e.code ?? ''}|${e.act ?? ''}`, e.message) }
 
 // What has to be true before words can come back. Asked while the reader already speaks.
@@ -42,7 +42,7 @@ async function prepare(m) {
     const s = await reach(m.place, '/api/voice/status', { signal }); if (ear !== m) return
     if (!s.supported) { leave(m); return app.event('menus-mic-unfit', '', s.reason ?? '') }
     if (s.state === 'missing-model') { seen.delete(m.place); leave(m); return app.event('menus-mic-none', '', JSON.stringify(s)) }
-    seen.add(m.place)
+    seen.add(m.place); m.about = s
   } catch (e) { if ('act' in e || signal.aborted) throw e; throw wrong('', 'retry', e.detail || (e.status ? 'Could not prepare voice transcription.' : 'Voice transcription is not available.')) }
 }
 // The first microphone of the reader's list that is plugged in. Before a page may listen it is not told which ones are.
@@ -60,11 +60,20 @@ async function open(m) {
   await c.audioWorklet.addModule(new URL('./mic_worklet.js', import.meta.url)); if (ear !== m) return false
   const n = m.node = new AudioWorkletNode(c, 'blood-mic', { channelCount: 1 }), past = Array(24).fill(0)
   n.port.onmessage = ({ data }) => {
-    if (data === 'stopped') return m.stopped?.(); if (typeof data !== 'number') return m.bits.push(data)
+    if (data === 'stopped') return m.stopped?.(); if (typeof data !== 'number') return m.talk ? m.talk.feed(data) : m.bits.push(data)
     past.shift(); past.push(data); extra.livingVoice?.(data); find('[data-mic-level]')?.childNodes.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(.2, past[i])})`; b.style.opacity = .3 + past[i] * .55 })
   }
   n.onprocessorerror = broke; c.createMediaStreamSource(s).connect(n); n.connect(c.destination); await c.resume(); if (ear !== m) return false
   c.addEventListener('statechange', () => { if (m.sound === c && c.state !== 'running') broke() }); n.port.postMessage('start'); return true
+}
+// While the reader speaks, when the machine and the model can. Whoever stops before it stands is written down afterwards.
+async function speak(m) {
+  await m.ready; const s = m.about, can = () => ear === m && !m.over; if (!s || !can() || !(s.supportsStreaming ? m.live : s.supportsBufferedStreaming)) return
+  const l = await link, ask = p => m.place ? l.apiAt(m.place, p, { method: 'POST', signal: m.cut.signal }) : l.api(p, { method: 'POST', signal: m.cut.signal }), r = await ask('/api/auth/websocket-ticket/media'); if (!can()) return
+  if (!r.ok) return bad(m, wrong('', 'retry', 'Could not prepare voice transcription.'))
+  const u = new URL('/ws/voice', m.place ? l.baseAt(m.place) : l.base() || window.hemoServer || location.origin); u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'; u.searchParams.set('wsTicket', (await r.json()).ticket); if (!can()) return
+  m.talk = live({ url: u.href, options: m.options, pcm16: s.supportsStreamPcm16, partial: m.field === 'voice-test', heard: t => { if (ear === m) app.event('menus-mic-live', t.tentative, t.committed) }, failed: say => { if (!m.over) bad(m, wrong('', 'retry', say)) } })
+  for (const b of m.bits) m.talk.feed(b); m.bits = []
 }
 const sixteen = all => { const n = all.reduce((s, b) => s + b.length, 0), out = new Int16Array(n); let i = 0; for (const b of all) for (const x of b) out[i++] = Math.round(x < 0 ? x * 32768 : x * 32767); return out }
 const wav = pcm => { const b = new ArrayBuffer(44 + pcm.byteLength), v = new DataView(b), w = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0))); w(0, 'RIFF'); v.setUint32(4, b.byteLength - 8, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, pcm.byteLength, true); new Uint8Array(b, 44).set(new Uint8Array(pcm.buffer)); return b }
@@ -77,10 +86,10 @@ async function words(m) {
   return (await reach(m.place, path, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body, signal })).text ?? ''
 }
 async function finish(m) {
-  if (!m.pcm.length) return bad(m, wrong('finish-failed', 'retry', 'Could not finish voice recording.'))
+  if (!m.pcm.length && !m.talk) return bad(m, wrong('finish-failed', 'retry', 'Could not finish voice recording.'))
   if (m.raw) { ear = null; take([new File([wav(m.pcm)], `recording-${Date.now()}.wav`, { type: 'audio/wav' })]); return app.event('menus-mic-kept') }
   try { await m.ready } catch (e) { return bad(m, e) } if (ear !== m) return
-  let text; try { text = await words(m) } catch (e) { if (ear === m) { kept = m; bad(m, wrong('transcription-failed', 'retry', e.detail || LOST)) } return }
+  let text; try { text = m.talk ? await m.talk.finish() : await words(m) } catch (e) { if (ear === m) { if (m.talk) return bad(m, wrong('transcription-failed', 'retry', 'Could not transcribe this recording.')); kept = m; bad(m, wrong('transcription-failed', 'retry', e.detail || LOST)) } return }
   if (ear !== m) return
   if (m.clean && text.trim()) {
     app.event('menus-mic-clean'); const stop = new AbortController(), plain = new Promise(ok => { m.skip = () => { stop.abort(); ok(text) } })
@@ -114,7 +123,7 @@ Object.assign(extra, {
       m.ready = m.raw ? Promise.resolve() : prepare(m); m.ready.catch(e => { if (!m.over) bad(m, e) })
       // Without a model there is nothing to record for, so the first time the machine is asked before the microphone opens.
       if (!m.raw && m.kind === 'here' && !seen.has(m.place)) await m.ready
-      if (ear !== m || !await open(m) || ear !== m) return; app.event('menus-mic-on')
+      if (ear !== m || !await open(m) || ear !== m) return; app.event('menus-mic-on'); if (m.kind === 'here' && !m.raw) speak(m).catch(e => { if (!m.over && !('act' in e)) bad(m, wrong('', 'retry', 'Could not prepare voice transcription.')) })
     } catch (e) { if ('act' in e) return; bad(m, e.name === 'NotAllowedError' || e.name === 'SecurityError' ? wrong('microphone-blocked', 'retry', 'Microphone access is required for voice input.') : e.name === 'NotFoundError' ? wrong('microphone-missing', 'settings', 'No microphone found.') : wrong('start-failed', 'retry', 'Could not start voice recording.')) }
   },
   'mic-stop': async () => {
