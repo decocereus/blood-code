@@ -144,7 +144,7 @@ document.addEventListener('pointerdown', e => {
   e.preventDefault(); e.target.setPointerCapture(e.pointerId); document.documentElement.style.cursor = tall ? 'row-resize' : 'col-resize'
   const move = m => {
     if (tall) { v = Math.max(180, Math.min(main.height * .75, r.height + y0 - m.clientY)); box.style.height = v + 'px' }
-    else { v = wide ? Math.max(360, Math.min(innerWidth * .7, main.width - 360, r.width + x0 - m.clientX)) : Math.max(160, Math.min(row.width - 160, r.width + x0 - m.clientX)); box.style.setProperty('--resizable-width', v + 'px') }
+    else { v = wide ? Math.max(360, Math.min(innerWidth * .7, main.width - 360, r.width + x0 - m.clientX)) : Math.max(160, Math.min(560, row.width - 256, r.width + x0 - m.clientX)); box.style.setProperty('--resizable-width', v + 'px') }
   }
   const done = () => { e.target.removeEventListener('pointermove', move); document.documentElement.style.cursor = ''; if (v) app.event('panel-size', tall ? 'tall' : wide ? 'wide' : 'pane', String(Math.round(v))) }
   e.target.addEventListener('pointermove', move); e.target.addEventListener('pointerup', done, { once: true }); e.target.addEventListener('pointercancel', done, { once: true })
@@ -157,3 +157,9 @@ app.event('panel-server', '', window.hemoServer ?? '')
 const recall = () => { const last = localStorage.getItem('blood:panel'); if (last) app.event('panel-last', '', last) }; recall(); hello.push(recall)
 // Over the page, the panel closes with Escape unless something inside it used the key.
 document.addEventListener('keydown', e => { if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || !find('[data-panel-sheet]')?.getClientRects().length || find('[data-r=layer]')?.childElementCount) return; e.preventDefault(); app.event('panel-toggle') })
+// The edge of a list of files also moves with the arrow keys, 16px at a time, and to its ends.
+document.addEventListener('keydown', e => {
+  const pane = e.target.closest?.('[data-drag=panel-pane]'); if (!pane || e.altKey || e.ctrlKey || e.metaKey) return; const box = pane.parentElement, now = box.getBoundingClientRect().width, most = Math.max(160, Math.min(560, box.parentElement.clientWidth - 256))
+  const v = { ArrowLeft: now + 16, ArrowRight: now - 16, Home: 160, End: most }[e.key]; if (v === undefined) return; e.preventDefault(); e.stopPropagation(); app.event('panel-size', 'pane', String(Math.round(Math.max(160, Math.min(most, v)))))
+}, true)
+extra['panel-copy-say'] = async v => { const at = v.indexOf('\n'), no = e => app.event('panel-copy-no', v.slice(0, at), e); if (!navigator.clipboard?.writeText) return setTimeout(no, 0, 'Clipboard API is unavailable while copying text.'); try { await navigator.clipboard.writeText(v.slice(at + 1)) } catch (e) { no(e.message ?? '') } }
