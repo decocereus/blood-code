@@ -12,4 +12,4 @@ document.addEventListener('click', e => {
   const chip = e.target.closest?.('[data-input=draft] [data-raw]'), raw = chip?.dataset.raw; if (!raw || !e.target.closest('[data-act=menus-none]')) return
   const key = /_([\w-]+)\)$/.exec(raw)?.[1], f = held.get(key); if (f && !local.has(key)) local.set(key, URL.createObjectURL(f)); app.event('panel-chip', raw, local.get(key) ?? '')
 })
-document.addEventListener('error', e => { const n = e.target; if (n?.dataset?.panelSize) app.event('panel-given-bad', n.dataset.panelSize, 'image'); else if (n?.dataset?.givenClip) app.event('panel-given-bad', n.dataset.givenClip, 'video') }, true)
+document.addEventListener('error', e => { const n = e.target; if (n?.dataset?.panelSize) app.event('panel-given-bad', n.dataset.panelSize, 'image' + (n.dataset.why ? ' ' + n.dataset.why : '')); else if (n?.dataset?.givenClip) app.event('panel-given-bad', n.dataset.givenClip, 'video') }, true)

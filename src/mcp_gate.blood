@@ -1,0 +1,204 @@
+/// The MCP servers T3 Code gives every agent, as its gateway sees them: which are signed in, which need it, which cannot be reached,
+/// and what can be done about each. Settings → Tools shows them; the window that finishes a sign-in is in chat_mcp.blood.
+namespace hemo
+
+/// `key` is what the list was asked for with: another setting or another `round` asks again. `raw` is the list, `bad` why there is none.
+/// `outs` are the servers being signed out, `next` one that was just added and signs in as soon as it offers to.
+pub struct McpGate { key: str, round: u64, waits: bool, raw: str, bad: str, outs: Vec<str>, next: str, drops: bool, icons: Map<str, str>, asked: str }
+
+pub fn McpGate.new() -> McpGate { McpGate { key: "", round: 0, waits: false, raw: "", bad: "", outs: [], next: "", drops: false, icons: Map.new(), asked: "" } }
+
+/// The gateway being off is said once above the list, so rows still go by whether a sign-in is there or could be.
+pub fn gate_group(v: str) -> str {
+    let (sign, why) = (json_text(v, "signIn"), json_text(v, "unavailable"))
+    if sign == "signed-in" { "Signed in" } else if sign == "signed-out" && (why.is_empty() || why == "labs-off") { "Needs sign-in" } else { "Other servers" }
+}
+
+fn gate_offers(v: str) -> bool { json_text(v, "signIn") == "signed-out" && json_text(v, "unavailable").is_empty() }
+
+fn gate_rank(v: str) -> i64 {
+    let (sign, why) = (json_text(v, "signIn"), json_text(v, "unavailable"))
+    if sign == "signed-in" { return if why.is_empty() || why == "labs-off" { 0 } else { 1 } }
+    match why { "turned-off" => 3, "insecure-address" => 2, "runs-locally" => 1, _ => if sign == "unreachable" { 0 } else { 1 } }
+}
+
+/// What a row says of its server where the heading does not: the colour of its dot, a word, and the whole story.
+pub fn gate_note(v: str, config: str) -> Option<(str, str, str)> {
+    let (sign, why) = (json_text(v, "signIn"), json_text(v, "unavailable"))
+    let held = sign == "signed-in"
+    if !held && gate_group(v) == "Needs sign-in" { return .None }
+    let still = if held { " T3 Code still holds its sign-in." } else { "" }
+    match why {
+        "turned-off" => { return .Some((if held { "bg-warning" } else { "bg-muted-foreground/30" }, "Turned off", "Turned off in settings.$still")) },
+        "runs-locally" => { return .Some((if held { "bg-warning" } else { "bg-muted-foreground/45" }, "Local", "Runs on this machine.$still")) },
+        "insecure-address" => { return .Some(("bg-warning", "Plain HTTP", "Plain HTTP to another machine; T3 Code won't send it a sign-in.$still")) },
+        _ => {},
+    }
+    if held { return .None }
+    if sign == "unreachable" {
+        if json_text(v, "unreachableReason") == "untrusted-certificate" { return .Some(("bg-destructive", "Untrusted certificate", "T3 Code couldn't verify the MCP server's TLS certificate when checking for sign-in. If you use a private CA, set NODE_EXTRA_CA_CERTS to its PEM file and restart the T3 Code server.")) }
+        return .Some(("bg-destructive", "Unreachable", "Couldn't reach it to check for a sign-in."))
+    }
+    if sign == "no-sign-in" {
+        if json_text(config, "transport.type") == "http" && !json_each(json_at(config, "transport.headers")).is_empty() { return .Some(("bg-muted-foreground/45", "Uses headers", "Uses the headers set here. Every agent gets it.")) }
+        return .Some(("bg-muted-foreground/45", "No sign-in", "Needs no sign-in. Every agent gets it."))
+    }
+    .None
+}
+
+/// Servers that would sign in or are signed in while the gateway is off.
+pub fn gate_off(raw: str) -> str {
+    if json_at(raw, "enabled") == "true" { return "" }
+    let (held, not) = (false, false)
+    for (_, v) in json_each(json_at(raw, "servers")) { if json_text(v, "unavailable") == "labs-off" { match json_text(v, "signIn") { "signed-in" => { held = true }, "signed-out" => { not = true }, _ => {} } } }
+    if held && not { "The MCP gateway is off. Turn it on in Labs to use sign-ins here." } else if not { "The MCP gateway is off, so you can't sign in here." } else if held { "The MCP gateway is off, so agents don't use these sign-ins." } else { "" }
+}
+
+/// Headings and what stands under each, in the order they are shown.
+pub fn gate_groups(raw: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for name in ["Signed in", "Needs sign-in", "Other servers"] {
+        let list: Vec<str> = []
+        for (_, v) in json_each(json_at(raw, "servers")) {
+            if gate_group(v) != name { continue }
+            let next: Vec<str> = []
+            let put = false
+            for o in list {
+                if !put && (gate_rank(v) < gate_rank(o) || (gate_rank(v) == gate_rank(o) && lower(json_text(v, "name")) < lower(json_text(o, "name")))) { next.push(v.clone()); put = true }
+                next.push(o.clone())
+            }
+            if !put { next.push(v.clone()) }
+            list = move next
+        }
+        if !list.is_empty() { out.push((name.clone(), list)) }
+    }
+    out
+}
+
+/// Asks when the page is open and what the answer depends on changed.
+pub fn App.gate_want(mut s: App) {
+    if s.kit.page != "settings/tools" || s.lost { return }
+    let key = "${s.pages.gate.round} ${s.set_raw("s:mcpGatewayEnabled")} ${s.set_raw("s:mcpServers")} ${s.set_raw("s:secretProviders")}"
+    if s.pages.gate.key == key { return }
+    s.pages.gate.key = key
+    s.pages.gate.waits = true
+    let _ = s.ask("flow:gate:list", "mcpGateway.servers", "{}")
+}
+
+pub fn App.v_gate(s: App) -> str {
+    let g: view McpGate = s.pages.gate
+    let add = v_button("outline:sm", "menu-set-tool", "", "", "${icon("plus", "")}Add server")
+    let body = ""
+    if g.raw.is_empty() {
+        body = if g.bad.is_empty() { "<div role=\"status\" aria-live=\"polite\" aria-busy=\"true\">${v_waiting("Checking your MCP servers…")}</div>" } else { v_line("", "Couldn't check your MCP servers", "", "<span role=\"alert\">${esc(g.bad)}</span>", v_button("outline:sm", "gate-again", "", "", "Try again"), "", false) }
+        return v_part("mcp-servers", "MCP servers", add, body, false)
+    }
+    let groups = gate_groups(g.raw)
+    if groups.is_empty() { return v_part("mcp-servers", "MCP servers", add, v_line("", "No MCP servers", "", "Add one here, or from the servers your agents use below.", "", "", false), false) }
+    let off = gate_off(g.raw)
+    let heads = groups.len() > 1 || groups[0].0 != "Other servers"
+    if !off.is_empty() { body.push("<div class=\"flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5 first:rounded-t-xl\"><p class=\"min-w-0 text-xs text-muted-foreground\">$off</p>${v_button("outline:sm", "set-go", "labs\tmcp-gateway-beta", "", "Open Labs")}</div>") }
+    body.push("<div class=\"@container/tools-table\"><div class=\"@min-[42rem]/tools-table:grid @min-[42rem]/tools-table:grid-cols-[13rem_minmax(0,1fr)_max-content_max-content]\"><div aria-hidden=\"true\" class=\"${esc(if off.is_empty() { css("tools_head") } else { css("tools_head").replace(" first:rounded-t-xl", "") })}\"><span>Server</span><span>Address or command</span><span></span><span></span></div>")
+    for i in 0..groups.len() {
+        let (name, list) = (groups[i].0.clone(), groups[i].1.clone())
+        if heads { body.push("<h3 class=\"px-4 pt-2.5 pb-1 text-xs font-medium text-muted-foreground @min-[42rem]/tools-table:col-span-full${if i > 0 { " border-t border-border/50" } else { "" }}\">$name</h3>") }
+        for k in 0..list.len() { body.push(s.v_gate_row(list[k], k > 0 || (!heads && i > 0), off.is_empty() && !heads && i == 0 && k == 0)) }
+    }
+    body.push("</div></div>")
+    v_part("mcp-servers", "MCP servers", add, body, false)
+}
+
+priv fn App.v_gate_row(s: App, v: str, line: bool, top: bool) -> str {
+    let g: view McpGate = s.pages.gate
+    let name = json_text(v, "name")
+    let config = json_at(s.set_raw("s:mcpServers"), name)
+    let dim = json_text(v, "unavailable") == "turned-off"
+    let local = json_text(config, "transport.type") == "stdio"
+    let pic = json_text(v, "icon")
+    let mark = if pic.starts_with("data:image/") { "<img src=\"${esc(pic)}\" alt=\"\" class=\"shrink-0 rounded-sm size-4${if dim { " opacity-55" } else { "" }}\">" } else { icon(if local { "terminal" } else { "globe" }, "shrink-0 text-muted-foreground size-4${if dim { " opacity-55" } else { "" }}") }
+    let note = gate_note(v, config)
+    let badge = if note is .Some((dot, word, all)) { "<span tabindex=\"0\" title=\"${esc(all)}\" class=\"inline-flex max-w-full cursor-default items-center gap-1.5 rounded-xs text-xs leading-5 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\"><span aria-hidden=\"true\" class=\"size-2 shrink-0 rounded-full $dot\"></span><span class=\"truncate\">$word</span></span>" } else { "" }
+    let act = ""
+    if json_text(v, "signIn") == "signed-in" { let busy = g.outs.contains(name); act = v_button("outline:sm", "gate-out", name, "aria-label=\"Sign out of ${esc(name)}\"${if busy { " disabled=\"\" aria-busy=\"true\"" } else { "" }}", if busy { "Signing out…" } else { "Sign out" }) }
+    else if gate_group(v) == "Needs sign-in" { act = v_button(if gate_offers(v) { "default:sm" } else { "outline:sm" }, "menu-gate-in", name, "aria-label=\"Sign in to ${esc(name)}\"${if gate_offers(v) { "" } else { " disabled=\"\"" }}", "Sign in") }
+    else if json_text(v, "signIn") == "unreachable" && !dim { act = v_button("outline:sm", "gate-again", name, "aria-label=\"Check ${esc(name)} again\"${if g.waits { " disabled=\"\" aria-busy=\"true\"" } else { "" }}", if g.waits { "Checking…" } else { "Check again" }) }
+    if config.is_empty() { act.push("<span aria-hidden=\"true\" class=\"inline-block size-8 shrink-0 sm:size-7\"></span>") }
+    else {
+        if json_at(config, "enabled") == "false" { act.push(v_button("outline:sm", "gate-on", name, "aria-label=\"Turn ${esc(name)} back on for agents in T3 Code\"", "Turn on")) }
+        act.push(v_button("ghost-muted:icon-sm", "menu-set-tool", name, "aria-label=\"Edit ${esc(name)}\"", icon("pencil", "")))
+        act.push(v_button("ghost-muted:icon-sm", "menu-gate-drop", name, "aria-label=\"Remove ${esc(name)} from T3 Code\"", icon("trash-2", "")))
+    }
+    let eager = if local && s.set_raw("s:mcpGatewayEnabled") == "true" { let on = json_names(s.set_raw("s:eagerMcpServers"), name); "<label class=\"mt-1 flex w-fit items-center gap-2 text-xs text-muted-foreground\">${v_switch(on, "Start with every Claude session", "gate-eager", name, false).replace("data-size=\"default\"", "data-size=\"sm\"").replace("[--thumb-size:--spacing(5)] sm:[--thumb-size:--spacing(4)]", "[--thumb-size:--spacing(4)] sm:[--thumb-size:--spacing(3.5)]")}Start with every Claude session</label>" } else { "" }
+    let wide = "@min-[42rem]/tools-table:col-start-2 @min-[42rem]/tools-table:row-start-1${if badge.is_empty() { " @min-[42rem]/tools-table:col-span-2" } else { "" }}"
+    let about = json_text(v, "summary")
+    "<div data-k=\"gate:${esc(name)}\" class=\"${esc(css("tools_row"))}${if line { " border-t border-border/50" } else { "" }}${if top { " @max-[42rem]/tools-table:rounded-t-xl" } else { "" }}\"><div class=\"flex min-w-0 items-center gap-2\"><span class=\"flex min-w-0 items-center gap-2\">$mark<span title=\"${esc(name)}\" class=\"min-w-0 truncate text-sm leading-5 font-medium ${if dim { "text-muted-foreground" } else { "text-foreground" }}\">${esc(name)}</span></span>${if badge.is_empty() { "" } else { "<span class=\"inline-flex shrink-0 @min-[42rem]/tools-table:hidden\">$badge</span>" }}</div><div class=\"col-start-1 row-start-2 min-w-0 $wide\"><span dir=\"ltr\" class=\"block truncate font-mono text-xs leading-5 text-muted-foreground\" title=\"${esc(about)}\">${esc(about)}</span>$eager</div>${if badge.is_empty() { "" } else { "<div class=\"hidden min-w-0 @min-[42rem]/tools-table:block\">$badge</div>" }}<div class=\"col-start-2 row-span-2 row-start-1 flex items-center justify-end @min-[42rem]/tools-table:col-start-4 @min-[42rem]/tools-table:row-span-1\"><div class=\"flex items-center justify-end gap-1.5\">$act</div></div></div>"
+}
+
+fn json_names(list: str, name: str) -> bool { for (_, v) in json_each(list) { if unquoted(v) == name { return true } }; false }
+
+pub fn App.v_gate_drop(s: App) -> str {
+    let name = s.kit.about.clone()
+    let web = json_text(json_at(s.set_raw("s:mcpServers"), name), "transport.type") == "http"
+    let html = v_ask("Remove $name?", if web { "T3 Code signs out unless another configuration uses this sign-in." } else { "Agents stop getting it from T3 Code." }, "Remove", "gate-drop", name, true)
+    if s.pages.gate.drops { html.replace("data-act=\"gate-drop\"", "disabled=\"\" data-act=\"gate-drop\"").replace("data-act=\"layer-close\"", "disabled=\"\" data-act=\"layer-close\"") } else { html }
+}
+
+pub fn App.gate_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "gate-again" => { s.pages.gate.round += 1 },
+        "menu-gate-in" => s.gate_sign_in(id),
+        "gate-out" => { if !s.pages.gate.outs.contains(id) { s.pages.gate.outs.push(id.clone()); let _ = s.ask("flow:gate:out:$id", "mcpGateway.signOut", "{\"server\":${quote(id)}}") } },
+        "gate-on" => { let c = json_at(s.set_raw("s:mcpServers"), id); let _ = s.ask("flow:gate:save:$id", "server.updateSettings", "{\"patch\":{\"mcpServers\":{${quote(id)}:${json_put(c, "enabled", "true")}}}}") },
+        "gate-eager" => { let on = !json_names(s.set_raw("s:eagerMcpServers"), id); let _ = s.ask("flow:gate:save:$id", "server.updateSettings", "{\"patch\":{\"setMcpServerEager\":{\"name\":${quote(id)},\"eager\":${yes(on)}}}}") },
+        "menu-gate-drop" => { s.pages.gate.drops = false; s.show_layer("menu:gate-drop", id) },
+        "gate-drop" => {
+            if s.pages.gate.drops { return true }
+            s.pages.gate.drops = true
+            // Signs out first: a sign-out that fails keeps the server.
+            if json_text(json_at(s.set_raw("s:mcpServers"), id), "transport.type") == "http" { let _ = s.ask("flow:gate:left:$id", "mcpGateway.signOut", "{\"server\":${quote(id)},\"removingFrom\":null}") } else { s.gate_drop(id) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.gate_drop(mut s: App, id: str) { let _ = s.ask("flow:gate:drop:$id", "server.updateSettings", "{\"patch\":{\"mcpServers\":{${quote(id)}:null}}}") }
+
+priv fn App.gate_sign_in(mut s: App, name: str) {
+    s.talk.mcp.held = true
+    s.talk.mcp.server = name.clone()
+    s.talk.mcp.ids = "\"server\":${quote(name)}"
+    s.mcp_begin()
+}
+
+priv fn gate_split(what: str) -> (str, str) { let cut = what.find(":") ?? what.len(); (what[0..cut].clone(), if cut < what.len() { what[cut + 1..what.len()].clone() } else { "" }) }
+
+pub fn App.gate_heard(mut s: App, what: str, raw: str) {
+    let (part, name) = gate_split(what)
+    match part {
+        "list" => {
+            s.pages.gate.waits = false
+            s.pages.gate.bad = ""
+            s.pages.gate.raw = raw.clone()
+            let next = s.pages.gate.next.clone()
+            if next.is_empty() { return }
+            for (_, v) in json_each(json_at(raw, "servers")) { if json_text(v, "name") == next { s.pages.gate.next = ""; if gate_offers(v) && s.kit.layer.is_empty() { s.gate_sign_in(next) } } }
+        },
+        "out" => { s.pages.gate.outs.retain { o => o != name }; s.pages.gate.round += 1; s.work_tell("Signed out of $name", "success") },
+        "icons" => s.logo_heard(raw),
+        "left" => s.gate_drop(name),
+        "drop" => { s.pages.gate.drops = false; if s.kit.layer == "menu:gate-drop" { s.close_layer() }; s.pages.gate.round += 1; s.work_tell("Removed $name", "success") },
+        _ => {},
+    }
+}
+
+pub fn App.gate_not(mut s: App, what: str, why: str) {
+    let (part, name) = gate_split(what)
+    match part {
+        "list" => { s.pages.gate.waits = false; if s.pages.gate.raw.is_empty() { s.pages.gate.bad = why.clone() } },
+        "out" => { s.pages.gate.outs.retain { o => o != name }; s.work_tell("Couldn't sign out of $name\n$why", "error") },
+        "icons" => {},
+        "save" => s.work_tell("Could not save settings\n$why", "error"),
+        _ => { s.pages.gate.drops = false; if s.kit.layer == "menu:gate-drop" { s.close_layer() }; s.work_tell("Couldn't remove $name\n$why", "error") },
+    }
+}

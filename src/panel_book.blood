@@ -1,0 +1,222 @@
+/// The contents of an ebook and the links in it, and slides one under another with what was said to them.
+namespace hemo
+
+/// A place in a book: what it is called, its chapter, and the element there when it is not the start.
+pub struct BookMark { title: str, page: i64, spot: str }
+/// What the speaker wrote to a slide, and whether the show leaves it out.
+pub struct SlideNote { said: str, hidden: bool }
+
+/// The next page that is read in order, forwards or back; -1 when there is none.
+pub fn Paper.beside(p: Paper, from: i64, step: i64) -> i64 {
+    let most = p.pages.len().to_i64()
+    let to = from + step
+    while to >= 0 && to < most && to.to_u64() < p.aside.len() && p.aside[to.to_u64()] { to += step }
+    if to >= 0 && to < most { to } else { -1 }
+}
+
+/// Which entry of the contents the reader is at.
+pub fn Paper.mark_at(p: Paper, page: i64, spot: str) -> i64 {
+    let first: i64 = -1
+    for i in 0..p.marks.len() { if p.marks[i].page == page { if p.marks[i].spot == spot { return i.to_i64() }; if first < 0 { first = i.to_i64() } } }
+    first
+}
+
+/// Where a link in a book leads: the chapter, or -1 when it is not one of the book's, and the element in it.
+pub fn book_to(base: str, href: str, here: i64, at: Map<str, i64>) -> (i64, str) {
+    let t = href.trim()
+    if t.is_empty() { return (-1, "") }
+    let cut = t.find("#") ?? t.len()
+    let file: str = t[0..cut].clone()
+    let spot: str = if cut < t.len() { percent_read(t[cut + 1..t.len()].clone()) } else { "" }
+    if file.is_empty() || file.starts_with("?") { return (here, spot) }
+    if !scheme_of(file).is_empty() { return (-1, "") }
+    (at.get(join_path(parent_of(base), percent_read(file))) ?? -1, spot)
+}
+
+/// The contents a book gives itself, from its page of contents or from the older `toc.ncx`.
+pub fn book_contents(src: str, path: str, old: bool, at: Map<str, i64>) -> Vec<BookMark> {
+    let out: Vec<BookMark> = []
+    let seen: Map<str, bool> = Map.new()
+    let x = Xml.of(src)
+    let (on, label) = (false, "")
+    while x.next() {
+        let to = ""
+        match x.kind {
+            .Open => match x.name {
+                "nav" => { on = !old && " ${x.of_tag("type")} ".contains(" toc ") },
+                "navMap" => { on = old },
+                "navLabel" => { if old { label = x.inside() } },
+                "content" => { if old { to = x.of_tag("src") } },
+                "a" => { if !old && on { to = x.of_tag("href"); label = x.of_tag("aria-label"); let more = x.of_tag("title"); let words = x.inside(); if label.trim().is_empty() { label = if words.trim().is_empty() { more } else { words } } } },
+                _ => { },
+            },
+            .Close => { if x.name == "nav" || x.name == "navMap" { on = false } },
+            _ => { },
+        }
+        if !on || to.is_empty() { continue }
+        let (page, spot) = book_to(path, to, -1, at)
+        let title = spaces_joined(label).trim()
+        let key = "$page $spot"
+        if page < 0 || title.is_empty() || seen.contains(key) || out.len() >= 4096 { continue }
+        seen.insert(key, true)
+        out.push(BookMark { title, page, spot })
+    }
+    out
+}
+
+/// Tags that may not have anything but their own parts in them, so a place cannot be put inside.
+priv const BOOK_TIGHT: str = " table thead tbody tfoot tr col colgroup ul ol dl img image br hr script style "
+
+/// Puts signs into a chapter where its links and named places are, which stay when it is made safe for the page.
+/// Pictures drawn as SVG give up their frame, so the cover of a book is not lost with it.
+pub fn book_signs(raw: str, path: str, page: i64, at: Map<str, i64>) -> (str, Vec<str>) {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1024)
+    let signs: Vec<str> = []
+    let i = raw.find("<body") ?? 0
+    let (linked, drawn) = (false, false)
+    out.push_str(raw[0..i])
+    while i < raw.len() {
+        let a = raw.find_from("<", i) ?? raw.len()
+        if !drawn { out.push_str(raw[i..a]) }
+        if a == raw.len() { break }
+        let end = (raw.find_from(">", a) ?? raw.len() - 1) + 1
+        let tag: str = raw[a..end].clone()
+        i = end
+        if tag.starts_with("</svg") { drawn = false; continue }
+        if tag.starts_with("</a") && linked { out.push_str("\u{E014}"); linked = false; continue }
+        if tag.starts_with("</") || tag.starts_with("<!") || tag.starts_with("<?") { if !drawn { out.push_str(tag) }; continue }
+        let x = Xml.of(tag)
+        let _ = x.next()
+        if x.name == "svg" { drawn = !tag.ends_with("/>"); continue }
+        if drawn { if x.name == "image" { out.push_str(tag) }; continue }
+        let id = x.of_tag("id")
+        if id.is_empty() && x.name == "a" { id = x.of_tag("name") }
+        let spot = ""
+        if !id.is_empty() && x.name != "body" { spot = "\u{E012}${signs.len()}\u{E013}"; signs.push("<span data-spot=\"${esc(id)}\"></span>") }
+        if x.name == "a" && !linked {
+            let (to, where_) = book_to(path, x.of_tag("href"), page, at)
+            if to >= 0 { out.push_str("$spot\u{E012}${signs.len()}\u{E013}"); signs.push("<a href=\"#\" data-act=\"panel-look-go\" data-id=\"$to ${esc(where_)}\">"); linked = true; if tag.ends_with("/>") { out.push_str("\u{E014}"); linked = false }; continue }
+        }
+        let tight = BOOK_TIGHT.contains(" ${x.name} ")
+        // A row or a part of a table has no place for it at all.
+        if tight && x.name.starts_with("t") && x.name != "table" { spot = "" }
+        if tight { out.push_str(spot) }
+        out.push_str(tag)
+        if !tight { out.push_str(spot) }
+    }
+    (out.to_str() ?? "", signs)
+}
+
+/// Puts what the signs stand for in their place.
+pub fn book_unsign(html: str, signs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len() + signs.len() * 48)
+    let i: u64 = 0
+    while i < html.len() {
+        let a = html.find_from("\u{E012}", i) ?? html.len()
+        out.push_str(html[i..a])
+        if a == html.len() { break }
+        let end = html.find_from("\u{E013}", a) ?? break
+        let n = std.num.parse_u64(html[a + 3..end]) ?? signs.len()
+        if n < signs.len() { out.push_str(signs[n]) }
+        i = end + 3
+    }
+    (out.to_str() ?? "").replace("\u{E014}", "</a>")
+}
+
+pub fn read_epub(p: PaperParts) -> Paper {
+    if p.text.contains("META-INF/rights.xml") { return Paper.bad("epub-drm") }
+    let pack = ""
+    let c = Xml.of(p.text.get("META-INF/container.xml") ?? "")
+    while c.next() { if c.kind is .Open && c.name == "rootfile" && pack.is_empty() { pack = c.of_tag("full-path") } }
+    let src = p.text.get(pack) ?? return Paper.bad("epub-no-package")
+    let home = parent_of(pack)
+    let files: Map<str, str> = Map.new()
+    let at: Map<str, i64> = Map.new()
+    let order: Vec<str> = []
+    let (nav, toc) = ("", "")
+    let out = Paper.new()
+    out.unit = "chapter"
+    let x = Xml.of(src)
+    while x.next() {
+        if !(x.kind is .Open) { continue }
+        match x.name {
+            "item" => { let to = join_path(home, percent_read(x.of_tag("href"))); if " ${x.of_tag("properties")} ".contains(" nav ") { nav = to.clone() }; files.insert(x.of_tag("id"), to) },
+            "spine" => { toc = x.of_tag("toc"); out.back = x.of_tag("page-progression-direction") == "rtl" },
+            "itemref" => {
+                let path = files.get(x.of_tag("idref")) ?? continue
+                if !p.text.contains(path) && !p.pics.contains(path) { continue }
+                if !at.contains(path) { at.insert(path.clone(), order.len().to_i64()) }
+                order.push(path)
+                out.aside.push(x.of_tag("linear") == "no")
+            },
+            _ => { },
+        }
+    }
+    let marks = if nav.is_empty() { [] } else { book_contents(p.text.get(nav) ?? "", nav, false, at) }
+    if marks.is_empty() && !toc.is_empty() { let old = files.get(toc) ?? ""; marks = book_contents(p.text.get(old) ?? "", old, true, at) }
+    let any = false
+    for i in 0..order.len() {
+        let path = order[i].clone()
+        let n = i.to_i64()
+        let (title, html) = if p.text.contains(path) {
+            let raw = p.text.get(path) ?? ""
+            let (signed, signs) = book_signs(raw, path, n, at)
+            let (t, h) = book_page(signed, parent_of(path), p.pics)
+            (t, book_unsign(h, signs))
+        } else { ("", put_shot(p.pics.get(path) ?? "", "")) }
+        if !html.is_empty() { any = true }
+        out.pages.push(html)
+        let known = false
+        for m in marks { if m.page == n { if !known { title = m.title.clone() }; known = true; out.marks.push(BookMark { title: m.title.clone(), page: n, spot: m.spot.clone() }) } }
+        if title.is_empty() { title = "Chapter ${n + 1}" }
+        out.names.push(title.clone())
+        if !known { out.marks.push(BookMark { title, page: n, spot: "" }) }
+    }
+    if !any { return Paper.bad("epub-no-chapters") }
+    out
+}
+
+/// Goes to a place in the book.
+pub fn Look.leap(mut l: Look, page: i64, spot: str) {
+    if page < 0 || page.to_u64() >= l.paper.pages.len() { return }
+    l.page = page
+    l.spot = spot.clone()
+    l.tells.push(("look-spot", spot.clone()))
+}
+
+// Slides
+
+/// What stands in the notes of a slide: the text of the place the program keeps for it.
+pub fn slide_said(src: str) -> str {
+    let x = Xml.of(src)
+    let (kind, body, line, lines) = ("", false, "", "")
+    while x.next() {
+        match x.kind {
+            .Open => match x.name { "sp" => { kind = ""; body = false }, "ph" => { kind = x.of_tag("type"); body = kind == "body" }, "t" => { let t = x.inside(); if body { line.push(t) } }, "br" => { if body { line.push("\n") } }, _ => { } },
+            .Close => { if x.name == "p" && body { if !lines.is_empty() { lines.push("\n") }; lines.push(line); line = "" } },
+            _ => { },
+        }
+    }
+    lines.trim()
+}
+
+priv fn slide_foot(n: SlideNote) -> str {
+    if n.said.is_empty() && !n.hidden { return "" }
+    "<div class=\"space-y-1 text-xs text-muted-foreground\">${if n.hidden { "<p>Hidden slide</p>" } else { "" }}${if n.said.is_empty() { "" } else { "<p role=\"note\" aria-label=\"Speaker notes\" class=\"select-text whitespace-pre-wrap break-words\">${esc(n.said)}</p>" }}</div>"
+}
+
+/// All slides under one another. Those far from the one in view only keep their room.
+pub fn Look.v_slides(l: Look, name: str) -> str {
+    let h = std.bytes.Bytes.with_capacity(32768)
+    let (wide, tall) = (l.paper.wide, l.paper.tall)
+    h.push_str("<div tabindex=\"0\" data-deck=\"\" data-k=\"deck:${esc(l.key)}\" role=\"region\" aria-label=\"${esc(name)}\" class=\"relative min-h-0 flex-1 overflow-auto bg-muted/60 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\"><div class=\"flex flex-col items-center gap-4 py-6\">")
+    for i in 0..l.paper.pages.len() {
+        let far = i.to_i64() - l.page
+        let near = far > -4 && far < 4
+        let note: view SlideNote = l.paper.said[i]
+        let veil = if note.hidden { "<div class=\"pointer-events-none absolute inset-0 bg-white/50\"></div>" } else { "" }
+        h.push_str("<div class=\"flex shrink-0 flex-col gap-3\" data-slide-row=\"$i\" style=\"width:min(calc(100% - 48px),${wide / 9525}px)\"><div role=\"group\" aria-label=\"Slide ${i + 1}\" class=\"relative shrink-0 shadow-md\" style=\"aspect-ratio:$wide/$tall;background:#fff\">${if near { l.paper.pages[i].clone() } else { "" }}$veil</div>${slide_foot(note)}</div>")
+    }
+    h.push_str("</div></div>")
+    h.to_str() ?? ""
+}

@@ -30,7 +30,7 @@ const aspect = (platform, s) => { if (!s) return platform === 'ios' ? 9 / 19.5 :
 const all = new Map(), each = (key, f) => { for (const e of all.get(key) ?? []) return f(e) }
 
 customElements.define('x-device', class extends HTMLElement {
-  static observedAttributes = ['data-boxes', 'data-log']
+  static observedAttributes = ['data-boxes', 'data-log', 'data-solid', 'data-keys']
   connectedCallback() {
     queueMicrotask(() => {
       if (!this.isConnected || this.on) return
@@ -38,7 +38,7 @@ customElements.define('x-device', class extends HTMLElement {
       this.ios = d.platform === 'ios'
       if (!this.box) this.build()
       all.set(this.key, [...(all.get(this.key) ?? []), this])
-      this.state = { status: 'connecting', detail: '', frame: false, input: false, why: '', mjpeg: false }; this.screen = null
+      this.state = { status: 'connecting', detail: '', frame: false, input: false, why: '', mjpeg: false, solid: true, duo: null }; this.screen = null; this.angle = null
       this.sizes = new ResizeObserver(() => this.fit()); this.sizes.observe(this); this.fit()
       this.say(); this.begin()
     })
@@ -50,7 +50,7 @@ customElements.define('x-device', class extends HTMLElement {
       const left = (all.get(this.key) ?? []).filter(e => e !== this); left.length ? all.set(this.key, left) : all.delete(this.key)
     })
   }
-  attributeChangedCallback() { if (this.on) this.extras() }
+  attributeChangedCallback(name) { if (!this.on) return; if (name === 'data-keys') this.solid?.keys(); else if (name === 'data-solid') this.stand(); else this.extras() }
   build() {
     this.box = document.createElement('div'); this.box.className = 'relative select-none'; this.box.style.touchAction = 'none'
     this.canvas = document.createElement('canvas'); this.canvas.style.cssText = 'position:absolute;display:block'
@@ -77,26 +77,36 @@ customElements.define('x-device', class extends HTMLElement {
     this.addEventListener('paste', e => { if (e.target !== this) return; e.preventDefault(); this.client?.sendText(e.clipboardData.getData('text/plain')) })
   }
   tell(what, value) { app.event('panel-dev-live-' + what, this.key, value) }
-  say(more) { Object.assign(this.state, more); const s = this.screen; this.tell('stream', JSON.stringify({ ...this.state, w: s?.width ?? 0, h: s?.height ?? 0, turn: s?.orientation ?? '' })) }
+  say(more) { Object.assign(this.state, more); const s = this.screen; this.tell('stream', JSON.stringify({ ...this.state, w: s?.width ?? 0, h: s?.height ?? 0, turn: s?.orientation ?? '', panel: s?.screenId ?? 0, hinges: s?.supportsHingeAngle === true, hinge: s?.hingeAngle ?? -1, pose: s?.hingePose ?? '' })) }
   async begin(fresh) {
     const turn = this.turn = (this.turn ?? 0) + 1
     try { this.access = await access(this.host, fresh) } catch (e) { if (turn === this.turn && this.on) this.say({ status: 'error', detail: e.message, input: false }); return }
     if (turn !== this.turn || !this.on) return
     let lost = 0
-    this.client = createDeviceStreamClient({ platform: this.dataset.platform, deviceId: this.device, access: this.access, serveSimOnly: this.dataset.kind === 'simlock' }, this.canvas, {
+    this.client = createDeviceStreamClient({ platform: this.dataset.platform, deviceId: this.device, access: this.access, serveSimOnly: this.dataset.kind === 'simlock' }, { present: (from, w, h) => { const c = this.canvas, x = c.getContext('2d'); if (!x) return false; if (c.width !== w || c.height !== h) { c.width = w; c.height = h } x.drawImage(from, 0, 0, w, h); this.drawn?.(); return true } }, {
+      onDuoControl: duo => { if (duo.error && duo.error !== this.state.duo?.error) this.refused?.(); this.say({ duo }); this.solid?.asked() },
+      onDuoUnavailable: () => this.say({ solid: false }),
       onStatus: (status, detail) => { this.say({ status, detail: detail ?? '', ...(status === 'streaming' ? { frame: true } : {}) }); if (status === 'streaming') this.begun = Date.now(); this.extras() },
-      onScreen: s => { const old = this.screen; this.screen = s; this.fit(); this.say(); if (!this.ios && (old?.width !== s.width || old?.height !== s.height)) this.fold() },
+      onScreen: s => { const old = this.screen; this.screen = s; this.fit(); this.say(); this.solid?.screen(); if (!this.ios && (old?.width !== s.width || old?.height !== s.height)) this.fold() },
       // A ticket lives for minutes, a panel for hours. One that ran out is renewed; one that is refused at once is not asked for forever.
       onUnauthorized: () => { this.stop(); if (this.tries >= 3) { this.tries = 0; return this.say({ status: 'error', detail: 'This device is not allowed to do that.', input: false }) } this.tries = Date.now() - (this.begun ?? 0) < 5000 || !this.begun ? (this.tries ?? 0) + 1 : 1; this.begun = 0; lost = setTimeout(() => this.on && this.begin(true), 300 * this.tries) },
       onMjpegFallback: () => { this.picture(true); this.say({ mjpeg: true }) },
       onCanvasVideo: () => { this.picture(false); this.say({ mjpeg: false }) },
       onInputConnected: (input, why) => { if (!input) this.drop(); this.say({ input, why: why ?? '' }) },
     })
-    this.client.start(); this.extras()
+    this.client.start(); this.extras(); this.stand()
   }
-  stop() { this.client?.stop(); this.client = null; this.hush(); this.picture(false); this.drop?.() }
+  // The 3D view stands while Blood wants one. Its code comes with the first.
+  async stand() {
+    const want = this.on && !!this.client && !!this.dataset.solid; this.fit()
+    this.box.classList.toggle('invisible', want); this.box.classList.toggle('pointer-events-none', want)
+    if (!want) { this.wants = null; this.solid?.stop(); this.solid = null; return }
+    if (this.solid || this.wants) return; const mine = this.wants = {}
+    try { const { stand } = await import('./device_solid.js'); if (this.wants === mine) { this.solid = stand(this); this.wants = null } } catch (e) { console.warn(e); if (this.wants === mine) { this.wants = null; this.say({ solid: false }) } }
+  }
+  stop() { this.wants = null; this.solid?.stop(); this.solid = null; this.client?.stop(); this.client = null; this.hush(); this.picture(false); this.drop?.() }
   end() { this.turn++; this.stop() }
-  again() { this.stop(); this.tries = 0; this.say({ status: 'connecting', detail: '', input: false, mjpeg: false }); this.begin(true) }
+  again() { this.stop(); this.tries = 0; this.say({ status: 'connecting', detail: '', input: false, mjpeg: false, solid: true, duo: null }); this.begin(true) }
   // Where the video cannot be decoded, the device sends pictures instead.
   picture(on) {
     this.image?.remove(); this.image = null; this.canvas.hidden = on; this.canvas.style.display = on ? 'none' : 'block'
@@ -104,8 +114,8 @@ customElements.define('x-device', class extends HTMLElement {
   }
   // As large as it fits, beside the buttons. A simulator on its side sends an upright picture, so that is turned here.
   fit() {
-    const r = this.getBoundingClientRect(), room = Math.max(0, r.width - (this.dataset.rail ? 56 : 0)), a = aspect(this.dataset.platform, this.screen), h = Math.min(r.height, room / a), w = h * a, s = this.screen
-    this.style.paddingRight = this.dataset.rail ? '56px' : ''
+    const r = this.getBoundingClientRect(), room = Math.max(0, r.width - (this.dataset.rail && !this.dataset.solid ? 56 : 0)), a = aspect(this.dataset.platform, this.screen), h = Math.min(r.height, room / a), w = h * a, s = this.screen
+    this.style.paddingRight = this.dataset.rail && !this.dataset.solid ? '56px' : ''
     const turn = this.ios && s && s.width <= s.height ? TURNS[s.orientation] ?? 0 : 0, side = Math.abs(turn) === 90
     this.box.style.width = w + 'px'; this.box.style.height = h + 'px'
     for (const e of [this.canvas, this.image]) if (e) Object.assign(e.style, side ? { width: h + 'px', height: w + 'px', left: (w - h) / 2 + 'px', top: (h - w) / 2 + 'px' } : { width: w + 'px', height: h + 'px', left: 0, top: 0 }, { transform: turn ? `rotate(${turn}deg)` : '' })
@@ -145,13 +155,14 @@ customElements.define('x-device', class extends HTMLElement {
   async fold(to) {
     clearTimeout(this.folds); if (this.ios || !this.access || !this.dataset.rail) return
     const send = () => fetch(this.url(`/api/fold?device=${encodeURIComponent(this.device)}`), { method: to ? 'POST' : 'GET', cache: 'no-store', signal: AbortSignal.timeout(12_000), ...(to ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ posture: to }) } : {}) })
+    const was = this.angle, bend = a => { this.angle = a; this.solid?.angle() }; if (to) bend(to === 'closed' ? 0 : 180)
     try {
       let r = await send(); if (r.status === 401 && to) { this.access = await access(this.host, true); r = await send() }
       const v = await r.json().catch(() => null)
       if (!r.ok) throw Object.assign(Error(typeof v?.error === 'string' ? v.error : `Fold command failed (${r.status}).`), { over: r.status === 401 })
       if (v?.ok !== true || typeof v.fold?.supported !== 'boolean') throw Error('Unexpected Android fold response.')
-      this.tell('fold', v.fold.supported ? v.fold.posture ?? 'half_opened' : '')
-    } catch (e) { if (to) this.tell('fold', '!' + (e.name === 'TimeoutError' ? 'Fold command timed out.' : e.message || 'Could not change fold posture.')); else if (!e.over && this.on) this.folds = setTimeout(() => this.fold(), 3000) }
+      bend(v.fold.supported ? v.fold.hingeAngle ?? (v.fold.posture === 'closed' ? 0 : 180) : null); this.tell('fold', v.fold.supported ? v.fold.posture ?? 'half_opened' : '')
+    } catch (e) { if (to) bend(was); if (to) this.tell('fold', '!' + (e.name === 'TimeoutError' ? 'Fold command timed out.' : e.message || 'Could not change fold posture.')); else if (!e.over && this.on) this.folds = setTimeout(() => this.fold(), 3000) }
   }
   async snap() {
     let why = ''
@@ -189,6 +200,10 @@ Object.assign(extra, {
   'device-press': v => { const [key, button] = v.split('\t'); each(key, e => e.client?.pressButton(button)) },
   'device-rotate': key => each(key, e => e.client?.rotate()),
   'device-rest': () => { clearTimeout(rests); rests = setTimeout(() => app.event('set-dev-rest'), 500) },
+  'device-duo': v => { const [key, ask] = v.split('\t'); each(key, e => { e.solid?.cancel(); e.client?.controlDuo(JSON.parse(ask)) }) },
+  // Puts the 3D view back, and the device the way it is held: `to` is empty where that is not ours to say.
+  'device-reset': v => { const [key, to] = v.split('\t'); each(key, e => { if (to && e.screen?.orientation !== to) e.client?.setOrientation(to); e.solid?.reset() }) },
+  'device-hold': v => { const [key, to] = v.split('\t'); each(key, e => { e.solid?.cancel(); if (to && e.screen?.orientation !== to) e.client?.setOrientation(to) }) },
   'device-again': key => each(key, e => e.again()),
   'device-snap': key => each(key, e => e.snap()) ?? 0,
   'device-fold': v => { const [key, to] = v.split('\t'); each(key, e => e.fold(to)) },
