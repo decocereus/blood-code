@@ -1,5 +1,5 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello } from './main.js'; import './menus_keys.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import './menus_keys.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.hemo, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 Object.assign(extra, {
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
@@ -155,7 +155,7 @@ document.addEventListener('click', e => {
 }, true)
 // The title field: Enter and leaving it keep the name, Escape does not.
 const titled = e => e.target.dataset?.input === 'menus-title'
-document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmediatePropagation(); if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return; e.preventDefault(); const top = e.target.closest('[data-r=crumb]'); app.event(e.key === 'Enter' ? 'menus-title-done' : 'menus-title-stop'); if (top) setTimeout(() => find('[data-r=crumb] [data-act=menu-title]')?.focus(), 30) }, true)
+document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmediatePropagation(); if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return; e.preventDefault(); const top = e.target.closest('[data-r=crumb]'), row = e.target.closest('[data-slot=sidebar] [data-act=open][data-id]')?.dataset.id; app.event(e.key === 'Enter' ? 'menus-title-done' : 'menus-title-stop'); setTimeout(() => (top ? find('[data-r=crumb] [data-act=menu-title]') : row && find(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(row)}"]`))?.focus({ preventScroll: true }), 30) }, true)
 document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app.event('menus-title-done')) })
 // What the reader set on this device.
 const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
