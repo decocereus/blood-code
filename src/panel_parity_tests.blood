@@ -1,0 +1,227 @@
+/// Behavioral tests for Deliverable 3: terminal clear & error messages, all preview failure messages,
+/// Office/Presentation/Spreadsheet controls, and File/Diff access & size-limit states.
+namespace hemo
+
+priv fn term_text(s: App, i: u64) -> str {
+    let total = s.panel.terms.list[i].screen.total()
+    s.panel.terms.list[i].screen.marked(TermMark { on: true, row: 0, col: 0, last: total - 1, end: 79 }, false)
+}
+
+test "terminal clear waits for server ack, preserves screen on refusal, resets search/selection on confirm, and deduplicates exit/close" {
+    let s = App.new()
+    s.open = "t1"
+    s.term_open("drawer")
+    s.panel.sides[s.side()].drawer = true
+    s.term_paint("")
+    let i = s.term_at("t1/term-1")
+    assert(i != std.u64.MAX)
+    s.panel.terms.list[i].screen.feed("hello world")
+    s.panel.terms.list[i].hand.seek = true
+    s.panel.terms.list[i].hand.query = "hello"
+    s.panel.terms.list[i].hand.hits = [TermMark { on: true, row: 0, col: 0, last: 0, end: 4 }]
+    s.panel.terms.list[i].hand.mark = TermMark { on: true, row: 0, col: 0, last: 0, end: 4 }
+
+    // Context menu uses verbatim "Clear" (not "Clear terminal").
+    let menu = s.term_menu("t1/term-1")
+    let has_clear = false
+    for m in menu { if m.id == "term:clear" && m.name == "Clear" && !m.off { has_clear = true } }
+    assert(has_clear)
+
+    // Executing panel-term-clear sends terminal.clear RPC WITHOUT optimistically wiping local screen.
+    let asks_before = s.kit.asks.len()
+    assert(s.term_event("panel-term-clear", "term-1", ""))
+    assert(s.kit.asks.len() == asks_before + 1)
+    assert(term_text(s, i).contains("hello world"))
+
+    // Refusal preserves existing screen contents and prints verbatim "Failed to clear terminal".
+    let err_exit = std.json.Cursor.new(std.bytes.of_str("{\"_tag\":\"Failure\",\"cause\":[]}"))
+    s.term_clear_failed("t1/term-1", err_exit)?
+    assert(term_text(s, i).contains("hello world"))
+    assert(term_text(s, i).contains("Failed to clear terminal"))
+
+    // Confirmed server ack clears screen AND resets selection and search hits/state.
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"cleared\",\"threadId\":\"t1\",\"terminalId\":\"term-1\"}")))?
+    assert(!term_text(s, i).contains("hello world"))
+    assert(!s.panel.terms.list[i].hand.mark.on)
+    assert(s.panel.terms.list[i].hand.hits.is_empty())
+    assert(!s.panel.terms.list[i].hand.seek && s.panel.terms.list[i].hand.query.is_empty())
+
+    // Server closed event writes verbatim "Terminal closed" once; subsequent closed OR exited is deduplicated until a running session resets exit_handled.
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"closed\",\"threadId\":\"t1\",\"terminalId\":\"term-1\"}")))?
+    assert(s.panel.terms.list[i].exited && s.panel.terms.list[i].hand.exit_handled)
+    let after_first = term_text(s, i)
+    assert(after_first.contains("Terminal closed"))
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"closed\",\"threadId\":\"t1\",\"terminalId\":\"term-1\"}")))?
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"exited\",\"threadId\":\"t1\",\"terminalId\":\"term-1\"}")))?
+    assert(term_text(s, i) == after_first)
+
+    // Running snapshot resets exit_handled; exited snapshot handles exit once and ignores duplicate closed.
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"started\",\"snapshot\":{\"history\":\"ready\",\"status\":\"running\"}}")))?
+    assert(!s.panel.terms.list[i].exited && !s.panel.terms.list[i].hand.exit_handled)
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"snapshot\",\"snapshot\":{\"history\":\"\",\"status\":\"exited\"}}")))?
+    assert(s.panel.terms.list[i].exited && s.panel.terms.list[i].hand.exit_handled)
+    let after_snap_exit = term_text(s, i)
+    assert(after_snap_exit.contains("Process exited"))
+    s.term_answer("term-on:t1/term-1", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"closed\",\"threadId\":\"t1\",\"terminalId\":\"term-1\"}")))?
+    assert(term_text(s, i) == after_snap_exit)
+
+    // Verbatim clipboard and context menu error messages from ThreadTerminalDrawer.tsx.
+    assert(term_clip_message("copy unable") == "Unable to copy terminal selection")
+    assert(term_clip_message("read unable") == "Unable to read the clipboard")
+    assert(term_clip_message("menu") == "Unable to open the terminal context menu")
+    assert(term_clip_message("read") == "Failed to read terminal input from the clipboard.")
+    assert(term_clip_message("read gone") == "Clipboard API is unavailable while reading terminal input.")
+    assert(term_clip_message("copy gone") == "Clipboard API is unavailable while copying terminal selection.")
+
+    assert(s.term_event("panel-term-menu-no", "t1/term-1", ""))
+    assert(term_text(s, i).contains("Unable to open the terminal context menu"))
+}
+
+test "all preview failure messages from T3 previewFailureMessages.ts and zipErrorMessages.ts match verbatim" {
+    assert(look_why("file-too-large") == "Preview limited to files under 50 MB.")
+    assert(look_why("archive-path-too-long") == "An archive path is too long to preview.")
+    assert(look_why("password-required") == "This file requires a password.")
+    assert(look_why("password-incorrect") == "Incorrect password. Try again.")
+    assert(look_why("zip64-damaged") == "This ZIP64 directory is too large or damaged.")
+    assert(look_why("file-load-failed") == "The file could not be loaded. Close it and try again.")
+    assert(look_why("file-unavailable") == "The file is unavailable.")
+    assert(look_why("document-unavailable") == "This file is unavailable.")
+    assert(look_why("document-too-large") == "This file is too large to preview.")
+    assert(look_why("preview-failed") == "Could not preview this file.")
+    assert(look_why("text-line-too-long") == "A line or record exceeds the 1 MB preview limit.")
+    assert(look_why("text-too-many-rows") == "Text previews support up to 5 million rows.")
+    assert(look_why("text-download-incomplete") == "The file download was incomplete. Close it and try again.")
+    assert(look_why("text-copy-before-loaded") == "Wait for the file to finish loading before copying.")
+    assert(look_why("sheet-unavailable") == "This sheet is unavailable.")
+    assert(look_why("xml-invalid") == "This document contains invalid or unsupported XML.")
+    assert(look_why("xml-too-deep") == "This document is nested too deeply to preview.")
+    assert(look_why("xml-too-much-content") == "This document has too much content to preview.")
+    assert(look_why("rendered-too-large") == "The rendered document is too large to preview.")
+    assert(look_why("repeated-content-invalid") == "This document contains invalid repeated content.")
+    assert(look_why("ods-cell-too-large") == "A spreadsheet cell is too large to preview.")
+    assert(look_why("ods-too-much-text") == "This spreadsheet has too much text to preview.")
+    assert(look_why("epub-chapter-count") == "This EPUB has no chapters or too many chapters to preview.")
+    assert(look_why("notebook-cell-too-large") == "A notebook cell is too large to preview.")
+    assert(look_why("notebook-too-many-outputs") == "A notebook cell has too many outputs to preview.")
+    assert(look_why("rtf-too-many-pages") == "Rich text preview limited to 500 pages.")
+    assert(look_why("rtf-too-much-content") == "This rich text document has too much content to preview.")
+    assert(look_why("rtf-too-deep") == "This rich text document is nested too deeply.")
+    assert(look_why("rtf-damaged") == "This rich text document is damaged.")
+    assert(look_why("rtf-byte-escape") == "Invalid rich text byte escape.")
+    assert(look_why("rtf-binary-data") == "Invalid rich text binary data.")
+    assert(look_why("rtf-code-page") == "This rich text code page is not supported.")
+    assert(look_why("office-xml-declarations") == "This document contains unsupported XML declarations.")
+    assert(look_why("word-xml-nesting") == "This Word document has excessive XML nesting.")
+    assert(look_why("word-section-markup") == "This Word document has too much section markup.")
+    assert(look_why("word-limited-section-markup") == "Preview limited: this Word document has too much section markup.")
+    assert(look_why("word-limited-aliased-part") == "Preview limited: this Word document has an aliased document part.")
+    assert(look_why("word-limited-relationship") == "Preview limited: this Word document has an unsupported document relationship.")
+    assert(look_why("word-limited-xml-nesting") == "Preview limited: this Word document has excessive XML nesting.")
+    assert(look_why("word-limited-archive-paths") == "Preview limited: this Word document has unsupported archive paths.")
+    assert(look_why("word-limited-auxiliary-markup") == "Preview limited: this Word document has too much auxiliary markup.")
+    assert(look_why("word-limited-expanded-markup") == "Preview limited: this Word document has too much expanded markup.")
+    assert(look_why("word-fonts-unprepared") == "The document's fonts could not be prepared")
+    assert(look_why("word-no-pages") == "The document produced no pages")
+    assert(look_why("workbook-cell-coordinates") == "This workbook contains invalid cell coordinates.")
+    assert(look_why("workbook-dimensions") == "This workbook contains invalid worksheet dimensions.")
+    assert(look_why("workbook-xml-nesting") == "This workbook contains excessive XML nesting.")
+    assert(look_why("workbook-structure") == "This workbook contains invalid worksheet structure.")
+    assert(look_why("workbook-row-coordinates") == "This workbook contains invalid row coordinates.")
+    assert(look_why("workbook-too-many-rows") == "This workbook exceeds the preview limit: 250,000 rows.")
+    assert(look_why("workbook-inconsistent-rows") == "This workbook contains inconsistent cell rows.")
+    assert(look_why("workbook-too-many-cells") == "This workbook exceeds the preview limit: 2 million cells or 8 million grid positions.")
+    assert(look_why("workbook-cell-metadata") == "This workbook contains invalid cell metadata.")
+    assert(look_why("workbook-duplicate-styles") == "This workbook contains duplicate stylesheet blocks.")
+    assert(look_why("workbook-missing-sheet") == "This workbook has a missing worksheet.")
+    assert(look_why("office-decryption-limit") == "This document requires too much work to decrypt in the preview.")
+    assert(look_why("office-timeout") == "This document took too long to preview. Open it in another app.")
+    assert(look_why("office-engine-stopped") == "The Office engine stopped")
+    assert(look_why("office-engine-unreadable") == "The Office engine sent an unreadable reply")
+    assert(look_why("presentation-no-worker-fonts") == "This browser has no fonts in workers")
+    assert(look_why("presentation-slide-limit") == "Preview limited to presentations with 1 to 500 slides.")
+    assert(look_why("presentation-no-canvas") == "This browser cannot draw slides.")
+}
+
+test "presentation slides render Previous slide, Next slide, and slide draw failure overlay" {
+    let s = App.new()
+    s.panel.files.cwd = "/repo"
+    let i = s.look_file("deck.pptx")
+    s.panel.looks.list[i].stage = "ready"
+    let paper = Paper.new()
+    paper.unit = "slide"
+    paper.wide = 9144000
+    paper.tall = 6858000
+    paper.pages = ["<div>Slide 1</div>", "<div>Slide 2</div>"]
+    paper.names = ["Slide 1", "Slide 2"]
+    paper.said = [SlideNote { said: "Notes 1", hidden: false }, SlideNote { said: "", hidden: false }]
+    s.panel.looks.list[i].paper = paper
+
+    let html = s.v_look(i)
+    assert(html.contains("Previous slide"))
+    assert(html.contains("Next slide"))
+    assert(html.contains("Slide 1 of 2"))
+
+    s.panel.looks.list[i].hear("slide-fail", "0")
+    assert(s.v_look(i).contains("This slide could not be drawn."))
+}
+
+test "spreadsheet resize and copy notices render verbatim" {
+    let s = App.new()
+    s.panel.files.cwd = "/repo"
+    let i = s.look_file("book.xlsx")
+    s.panel.looks.list[i].stage = "ready"
+    let paper = Paper.new()
+    paper.grids = [Grid { name: "Sheet1", rows: [["a"]], at: [1], cols: 1, cut: false }]
+    s.panel.looks.list[i].paper = paper
+
+    s.panel.looks.list[i].hear("resize-start", "")
+    assert(s.v_look(i).contains("Resizing preview..."))
+    s.panel.looks.list[i].hear("resize-fail", "")
+    assert(s.v_look(i).contains("This row or column could not be resized."))
+    s.panel.looks.list[i].hear("copy-limit", "")
+    assert(s.v_look(i).contains("Select fewer than 200,000 cells to copy."))
+    s.panel.looks.list[i].hear("copy-fail", "")
+    assert(s.v_look(i).contains("The selected cells could not be copied."))
+    s.panel.looks.list[i].hear("resize-done", "")
+    assert(!s.v_look(i).contains("Resizing preview..."))
+}
+
+test "pending file access blocks reads before reads_here() resolves and renders Checking file access..." {
+    let s = App.new()
+    s.open = "t1"
+    s.panel.files.cwd = "/repo"
+    s.panel.diff.scope = "tree"
+    // Before permissions arrive, reads_here() defaults to true — pending MUST block ALL host request paths.
+    assert(s.reads_here())
+    s.panel_access_pending(true)
+    assert(s.file_access_pending() && !s.can_read_files())
+    assert(s.rev_gate() == "Checking file access...")
+    let asks0 = s.kit.asks.len()
+    s.files_paint("file:README.md")
+    s.files_load()
+    s.folder_wanted("src")
+    assert(s.rev_event("menu-panel-commits", "", ""))
+    assert(s.kit.asks.len() == asks0)
+    assert(s.v_file_access_state().contains("Checking file access..."))
+
+    // Resolving pending with read access resumes deferred requests (e.g., review.getBranchCommits for open menu:panel-commits).
+    s.panel_access_pending(false)
+    assert(!s.file_access_pending() && s.can_read_files())
+    assert(s.kit.asks.len() > asks0)
+
+    // Once permissions arrive without filesystem:read, falls back to denied message.
+    s.panel_access_pending(true)
+    let _ = s.up_event("up-may", "", "orchestration:read")
+    s.may_changed()
+    assert(!s.file_access_pending() && !s.can_read_files())
+    assert(s.rev_gate() == "This connection cannot read local diffs.")
+    assert(s.v_file_access_state().contains("This connection cannot read host files."))
+
+    // Diff size limit notice renders verbatim for git and turn scopes.
+    let _ = s.up_event("up-may", "", "orchestration:read,filesystem:read")
+    s.panel.diff.scope = "branch"
+    s.panel.diff.more.cut = true
+    assert(s.rev_notes().contains("This preview exceeds the size limit. Changes shown are incomplete. Totals include all changes."))
+    s.panel.diff.scope = "tool:item-1"
+    assert(s.rev_notes().contains("This preview exceeds the size limit. Changes shown are incomplete."))
+}

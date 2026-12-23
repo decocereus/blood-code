@@ -1,0 +1,124 @@
+/// Behavioral tests for Deliverable 4: vcs.createWorktree, vcs.refreshBranch, and git action error/status states.
+namespace hemo
+
+test "vcs.createWorktree always sends path:null, guards late response against draft switch, and reports Action failed on error" {
+    assert(vcs_create_worktree_payload("/repo", "main", "feat/x", "origin/main") == "{\"cwd\":\"/repo\",\"refName\":\"main\",\"newRefName\":\"feat/x\",\"baseRefName\":\"origin/main\",\"path\":null}")
+    assert(vcs_create_worktree_payload("/repo", "main", "", "") == "{\"cwd\":\"/repo\",\"refName\":\"main\",\"path\":null}")
+
+    let s = App.new()
+    s.home = "proj-1"
+    s.git_set_branch_capability(true)
+    let asks_before = s.kit.asks.len()
+    assert(s.git_event("work-git-tree-create", "/repo", "main\tfeat/new\torigin/main"))
+    assert(s.pages.work.git.make.busy && s.pages.work.git.make.gen == 1)
+    assert(s.kit.asks.len() == asks_before + 1)
+
+    // User switches to another draft project while worktree creation is in flight -> late response MUST NOT mutate new draft.
+    s.home = "proj-2"
+    s.menus.spot.tree = "/wt/other"
+    s.menus.spot.tree_branch = "other-branch"
+    s.git_answer("work:git:tree:make:1:/repo", std.json.Cursor.new(std.bytes.of_str("{\"worktree\":{\"path\":\"/wt/feat-new\",\"refName\":\"feat/new\"}}")))?
+    assert(!s.pages.work.git.make.busy)
+    assert(s.pages.work.git.make.created is .Some(w) && w.path == "/wt/feat-new" && w.refName == "feat/new")
+    assert(s.menus.spot.tree == "/wt/other" && s.menus.spot.tree_branch == "other-branch")
+    assert(s.pages.work.git.branch_busy)
+
+    // User switches to another draft in the SAME project while worktree creation is in flight -> late response MUST NOT mutate draft 2.
+    s.menus.unsent.open = "draft-1"
+    s.menus.spot.tree = ""
+    s.menus.spot.tree_branch = ""
+    s.git_create_worktree("/repo", "main", "feat/same-proj", "origin/main")
+    assert(s.pages.work.git.make.gen == 2)
+    s.menus.unsent.open = "draft-2"
+    s.menus.spot.tree = "/wt/draft2"
+    s.menus.spot.tree_branch = "draft2-branch"
+    s.git_answer("work:git:tree:make:2:/repo", std.json.Cursor.new(std.bytes.of_str("{\"worktree\":{\"path\":\"/wt/feat-same\",\"refName\":\"feat/same-proj\"}}")))?
+    assert(!s.pages.work.git.make.busy)
+    assert(s.menus.spot.tree == "/wt/draft2" && s.menus.spot.tree_branch == "draft2-branch")
+
+    // When draft identity and checkout still match, settle_on applies the new worktree.
+    s.menus.unsent.open = "draft-3"
+    s.menus.spot.tree = ""
+    s.menus.spot.tree_branch = ""
+    s.menus.spot.fresh = true
+    s.git_create_worktree("/repo", "main", "feat/match", "origin/main")
+    assert(s.pages.work.git.make.gen == 3)
+    s.git_answer("work:git:tree:make:3:/repo", std.json.Cursor.new(std.bytes.of_str("{\"worktree\":{\"path\":\"/wt/feat-match\",\"refName\":\"feat/match\"}}")))?
+    assert(s.menus.spot.tree == "/wt/feat-match" && s.menus.spot.tree_branch == "feat/match" && !s.menus.spot.fresh)
+
+    // Error state shows verbatim "Action failed" toast and records make.error.
+    s.git_create_worktree("/repo", "main", "", "")
+    assert(s.pages.work.git.make.gen == 4)
+    s.git_ended("work:git:tree:make:4:/repo", "Worktree path already exists.", false)
+    assert(!s.pages.work.git.make.busy)
+    assert(s.pages.work.git.make.error == "Worktree path already exists.")
+    assert(s.pages.work.said == "Action failed")
+    assert(s.pages.work.said_more == "Worktree path already exists.")
+}
+
+test "vcs.refreshBranch gates both automatic and manual callers on vcsBranchStatus, deduplicates in-flight requests, and surfaces errors" {
+    let s = App.new()
+    let asks0 = s.kit.asks.len()
+    // Both automatic AND manual refresh are skipped when vcsBranchStatus capability is false.
+    s.git_refresh_branch_auto("/repo")
+    assert(s.git_event("work-git-refresh-branch", "/repo", ""))
+    assert(!s.pages.work.git.branch_busy && s.kit.asks.len() == asks0)
+
+    // Enabled capability allows automatic refresh and deduplicates concurrent in-flight requests for same cwd.
+    s.git_set_branch_capability(true)
+    s.git_refresh_branch_auto("/repo")
+    assert(s.pages.work.git.branch_busy && s.kit.asks.len() == asks0 + 1)
+    s.git_refresh_branch("/repo")
+    assert(s.kit.asks.len() == asks0 + 1)
+
+    // Void success clears branch_busy, branch_inflight, and branch_error.
+    s.git_ended("work:git:branch:/repo", "", false)
+    assert(!s.pages.work.git.branch_busy)
+    assert(s.pages.work.git.branch_error.is_empty())
+
+    // Failure records branch_error AND surfaces an explicit toast notice.
+    s.git_refresh_branch("/repo")
+    s.git_ended("work:git:branch:/repo", "Not a git repository", false)
+    assert(!s.pages.work.git.branch_busy)
+    assert(s.git_branch_error() == "Not a git repository")
+    assert(s.pages.work.said == "Action failed" && s.pages.work.said_more == "Not a git repository")
+}
+
+test "git menu rows consume disabled_reason with dirty-before-behind precedence, notices include no_remote_hint, and VcsError formats match" {
+    let g = GitState.new("/repo")
+    assert(g.disabled_reason("commit", false) == "Git status is unavailable.")
+    assert(g.disabled_reason("commit", true) == "Git action in progress.")
+
+    // Dirty precedes behind on push (matching upstream gitActions.ts).
+    g.known = true
+    g.local.refName = .Some("feat")
+    g.local.hasPrimaryRemote = true
+    g.local.hasWorkingTreeChanges = true
+    g.remote.behindCount = 2
+    assert(g.rows(false)[1].why == "Commit or stash local changes before pushing.")
+    assert(g.disabled_reason("push", false) == "Commit or stash local changes before pushing.")
+
+    // Clean & behind reports behind reason.
+    g.local.hasWorkingTreeChanges = false
+    assert(g.rows(false)[1].why == "Branch is behind upstream. Pull/rebase before pushing.")
+
+    // Homeless repo includes verbatim no_remote_hint in notices().
+    g.remote.behindCount = 0
+    g.local.hasPrimaryRemote = false
+    assert(g.disabled_reason("push", false) == "Add an \"origin\" remote before pushing.")
+    assert(g.disabled_reason("create_pr", false) == "Add an \"origin\" remote before creating a PR.")
+    assert(g.no_remote_hint() == "Add an \"origin\" remote before pushing or creating a PR.")
+    assert(g.notices().contains("Add an \"origin\" remote before pushing or creating a PR."))
+
+    g.local.sourceControlProvider = .Some(GitHost { kind: "gitlab", name: .Some("GitLab") })
+    assert(g.disabled_reason("create_pr", false) == "Add an \"origin\" remote before creating an MR.")
+    assert(g.no_remote_hint() == "Add an \"origin\" remote before pushing or creating an MR.")
+
+    // Strict VcsError refusal decoding (no swallowed errors).
+    let e1 = std.json.Cursor.new(std.bytes.of_str("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"VcsCheckpointStorageError\",\"operation\":\"cp\",\"cwd\":\"/r\",\"stage\":\"publish\"}}]}"))
+    assert(git_refusal(e1, false)? == "Could not publish checkpoint objects.")
+    let e2 = std.json.Cursor.new(std.bytes.of_str("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"VcsProcessMissingExitCodeError\",\"operation\":\"status\",\"command\":\"git\",\"cwd\":\"/r\"}}]}"))
+    assert(git_refusal(e2, false)? == "VCS process completed without an exit code in status: git (/r)")
+    let e3 = std.json.Cursor.new(std.bytes.of_str("{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"VcsProcessOutputLimitError\",\"operation\":\"diff\",\"command\":\"git\",\"cwd\":\"/r\",\"stream\":\"stdout\",\"observedBytes\":999,\"maxBytes\":500}}]}"))
+    assert(git_refusal(e3, false)? == "VCS process stdout produced 999 bytes in diff: git (/r), exceeding the 500 byte limit")
+}

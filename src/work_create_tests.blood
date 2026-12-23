@@ -1,0 +1,351 @@
+/// Behavioral tests for issue creation, templates, batched summaries, and GitHub starring prompt.
+namespace hemo
+
+priv fn seed_creatable_app() -> App {
+    let s = App.new()
+    s.shell = 1
+    let page = TicketPage {
+        trackers: [
+            Tracker {
+                tracker: "github", host: "github.com", projectCount: 1, configured: true, detail: .None
+                capabilities: .Some(TrackerPowers { search: .Some(true), labels: .Some(true), assignees: .Some(true), create: .Some(true), templates: .Some(true) })
+            }
+            Tracker {
+                tracker: "jira", host: "acme.atlassian.net", projectCount: 1, configured: true, detail: .None
+                capabilities: .Some(TrackerPowers { search: .Some(true), labels: .Some(true), assignees: .Some(true), create: .Some(false), templates: .Some(false) })
+            }
+        ]
+        entries: [], errors: []
+        scopes: .Some([
+            TicketScope { projectId: "p1", tracker: "github", host: .Some("github.com"), scope: "acme/app" }
+            TicketScope { projectId: "p2", tracker: "jira", host: .Some("acme.atlassian.net"), scope: "OPS" }
+        ])
+        nextCursors: Map.new()
+    }
+    let req = s.pages.work.tickets.request()
+    s.pages.work.tickets.asked.push(TicketAsked { what: req, id: 1, waiting: false, error: "", page: .Some(page), loading: "", failed: "", aim: "", parts: [], bad_at: "" })
+    s
+}
+
+test "issue creation blocks while templates load/fail, enforces blankIssuesEnabled:false even with 0 local templates, and uses verbatim copy" {
+    let s = seed_creatable_app()
+    assert(s.has_create_scopes())
+    let scopes = s.create_scopes()
+    assert(scopes.len() == 1)
+    assert(scopes[0].projectId == "p1" && scopes[0].scope == "acme/app" && scopes[0].templates)
+
+    // Issues toolbar uses verbatim "New" (not "New issue").
+    let list_html = s.v_tickets()
+    assert(list_html.contains("<span>New</span>"))
+    assert(!list_html.contains("New issue"))
+
+    // Opening the dialog requests issues.templates and issues.candidates with generation 1.
+    assert(s.work_event("menu-work-i-create", "", ""))
+    assert(s.kit.layer == "menu:work-i-create")
+    assert(s.pages.work.create.gen == 1)
+    assert(s.pages.work.create.templates_busy)
+    assert(s.pages.work.create.candidates_busy)
+
+    // Blocked while templates are still loading even with a valid title.
+    let _ = s.work_event("work-create-title", "", "Fix crash")
+    assert(!s.pages.work.create.can_submit())
+
+    // Blocked if template lookup fails.
+    s.create_ended("work:create:templates:1:p1|github|github.com|acme/app", "Network error")
+    assert(!s.pages.work.create.templates_busy)
+    assert(s.pages.work.create.templates_error == "Network error")
+    assert(!s.pages.work.create.can_submit())
+
+    // Blocked if blankIssuesEnabled:false even with 0 local templates (only external templates).
+    let ext_only = "{\"templates\":[],\"externalTemplates\":[{\"name\":\"Security\",\"about\":\"Report privately\",\"url\":\"https://github.com/acme/app/security\"}],\"blankIssuesEnabled\":false}"
+    s.work_answer("work:create:templates:1:p1|github|github.com|acme/app", std.json.Cursor.new(std.bytes.of_str(ext_only)))?
+    assert(!s.pages.work.create.can_submit())
+
+    // With local template + blankIssuesEnabled:false, still blocked until a template is chosen.
+    let tpl_json = "{\"templates\":[{\"key\":\"bug\",\"name\":\"Bug report\",\"about\":\"Report a bug\",\"title\":\"[Bug] \",\"body\":\"Steps to reproduce\",\"labels\":[\"bug\"],\"assignees\":[\"alice\"]}],\"externalTemplates\":[{\"name\":\"Security\",\"about\":\"Report privately\",\"url\":\"https://github.com/acme/app/security\"}],\"blankIssuesEnabled\":false}"
+    s.work_answer("work:create:templates:1:p1|github|github.com|acme/app", std.json.Cursor.new(std.bytes.of_str(tpl_json)))?
+    assert(!s.pages.work.create.can_submit())
+    assert(!s.pages.work.create.apply_template(""))
+
+    // Selecting template populates title, body, labels, assignees and enables submission.
+    let _ = s.work_event("work-create-tpl", "bug", "")
+    assert(s.pages.work.create.template_key == "bug")
+    assert(s.pages.work.create.title == "[Bug] ")
+    assert(s.pages.work.create.body == "Steps to reproduce")
+    assert(s.pages.work.create.labels == ["bug"])
+    assert(s.pages.work.create.assignees == ["alice"])
+    assert(s.pages.work.create.can_submit())
+
+    // Dialog uses verbatim "Create" (not "Create issue"), and "None" (not "Blank") when blank issues are enabled.
+    let html = s.work_layer()
+    assert(html.contains(">Create<") && !html.contains("Create issue"))
+    assert(html.contains("Bug report") && html.contains("Security"))
+    let blank_ok = "{\"templates\":[{\"key\":\"bug\",\"name\":\"Bug report\",\"about\":\"\",\"title\":\"\",\"body\":\"\",\"labels\":[],\"assignees\":[]}],\"externalTemplates\":[],\"blankIssuesEnabled\":true}"
+    s.work_answer("work:create:templates:1:p1|github|github.com|acme/app", std.json.Cursor.new(std.bytes.of_str(blank_ok)))?
+    let html2 = s.work_layer()
+    assert(html2.contains(">None<") && !html2.contains(">Blank<"))
+}
+
+test "issue create UTF-16 length validation, dialog generation guard, and concurrent submission prevention" {
+    // Emoji is 4 UTF-8 bytes but 2 UTF-16 code units.
+    assert(utf16_len("abc") == 3)
+    assert(utf16_len("😀") == 2)
+    let ok_emoji = ""
+    for _ in 0..512 { ok_emoji.push("😀") }
+    assert(utf16_len(ok_emoji) == 1024)
+    let over_emoji = "$ok_emoji😀"
+    assert(utf16_len(over_emoji) == 1026)
+
+    let s = seed_creatable_app()
+    let _ = s.work_event("menu-work-i-create", "", "")
+    let blank_ok = "{\"templates\":[],\"externalTemplates\":[],\"blankIssuesEnabled\":true}"
+    s.work_answer("work:create:templates:1:p1|github|github.com|acme/app", std.json.Cursor.new(std.bytes.of_str(blank_ok)))?
+    let _ = s.work_event("work-create-title", "", ok_emoji)
+    assert(s.pages.work.create.can_submit())
+    let _ = s.work_event("work-create-title", "", over_emoji)
+    assert(!s.pages.work.create.can_submit())
+
+    // Set valid fields and submit in generation 1.
+    let _ = s.work_event("work-create-title", "", "  Add retry guard  ")
+    let _ = s.work_event("work-create-body", "", "Detailed context")
+    let _ = s.work_event("work-create-label", "bug", "")
+    let _ = s.work_event("work-create-assignee", "u1", "")
+    let sc = s.pages.work.create.scopes[0].clone()
+    let payload = issue_create_payload(sc, s.pages.work.create.title, s.pages.work.create.body, s.pages.work.create.labels, s.pages.work.create.assignees)
+    assert(payload == "{\"projectId\":\"p1\",\"tracker\":\"github\",\"host\":\"github.com\",\"scope\":\"acme/app\",\"title\":\"Add retry guard\",\"body\":\"Detailed context\",\"labels\":[\"bug\"],\"assignees\":[\"u1\"]}")
+
+    let _ = s.work_event("work-create-submit", "", "")
+    assert(s.pages.work.create.submitting && s.pages.work.create.submit_gen == 1)
+
+    // Reopening the dialog while gen 1 is in flight bumps gen to 2 and still prevents concurrent submission.
+    s.close_layer()
+    let _ = s.work_event("menu-work-i-create", "", "")
+    assert(s.pages.work.create.gen == 2 && s.pages.work.create.submitting)
+    s.work_answer("work:create:templates:2:p1|github|github.com|acme/app", std.json.Cursor.new(std.bytes.of_str(blank_ok)))?
+    let _ = s.work_event("work-create-title", "", "Second draft")
+    assert(!s.pages.work.create.can_submit())
+
+    // Late gen-1 template response is dropped.
+    s.create_ended("work:create:templates:1:p1|github|github.com|acme/app", "Stale failure")
+    assert(s.pages.work.create.templates_error.is_empty())
+
+    // Late gen-1 submit response clears submitting WITHOUT closing gen 2's dialog or navigating away.
+    s.work_answer("work:create:submit:1", std.json.Cursor.new(std.bytes.of_str("{\"key\":\"41\",\"displayKey\":\"#41\",\"url\":\"https://github.com/acme/app/issues/41\"}")))?
+    assert(!s.pages.work.create.submitting)
+    assert(s.kit.layer == "menu:work-i-create")
+    assert(s.pages.work.case.id.is_empty())
+
+    // Now gen 2 can submit, handle error, retry, and open created issue on matching generation.
+    assert(s.pages.work.create.can_submit())
+    let _ = s.work_event("work-create-submit", "", "")
+    assert(s.pages.work.create.submit_gen == 2)
+    s.create_ended("work:create:submit:2", "Permission denied")
+    assert(!s.pages.work.create.submitting && s.pages.work.create.error == "Permission denied" && s.kit.layer == "menu:work-i-create")
+
+    let _ = s.work_event("work-create-submit", "", "")
+    s.work_answer("work:create:submit:2", std.json.Cursor.new(std.bytes.of_str("{\"key\":\"42\",\"displayKey\":\"#42\",\"url\":\"https://github.com/acme/app/issues/42\"}")))?
+    assert(!s.pages.work.create.submitting)
+    assert(s.kit.layer.is_empty())
+    assert(s.pages.work.case.id == "i:github|github.com|acme/app|42")
+}
+
+test "batched issue summaries gate on gitLabIssueSummaries, scope by (machine, project), release on error/omission, and mark list_old" {
+    let ties: Vec<(str, str, TicketTie)> = []
+    for k in 1..67 {
+        ties.push(("", "p1", TicketTie { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "$k", projectId: .Some("p1"), url: "https://gitlab.com/team/app/-/issues/$k", linkedAt: "2026-01-01T00:00:00Z", displayKey: "#$k", title: "Issue $k" }))
+    }
+    ties.push(("", "p1", TicketTie { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "1", projectId: .Some("p1"), url: "https://gitlab.com/team/app/-/issues/1", linkedAt: "2026-01-01T00:00:00Z", displayKey: "#1", title: "Issue 1" }))
+    let batches = issue_summary_batches(ties)
+    assert(batches.len() == 2)
+    assert(batches[0].4.contains("\"projectId\":\"p1\"") && batches[0].4.contains("\"tracker\":\"gitlab\"") && batches[0].4.contains("\"64\""))
+    assert(batches[1].4.contains("\"keys\":[\"65\",\"66\"]"))
+
+    // Capability gate: without gitLabIssueSummaries enabled, summaries_ask sends nothing.
+    let s = App.new()
+    s.shell = 1
+    s.now = 10000
+    let t7 = TicketTie { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "7", projectId: .Some("p1"), url: "https://gitlab.com/team/app/-/issues/7", linkedAt: "2026-01-01T00:00:00Z", displayKey: "#7", title: "Old 7" }
+    let t8 = TicketTie { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "8", projectId: .Some("p1"), url: "https://gitlab.com/team/app/-/issues/8", linkedAt: "2026-01-01T00:00:00Z", displayKey: "#8", title: "Old 8" }
+    let asks0 = s.kit.asks.len()
+    s.summaries_ask([("", "p1", t7.clone()), ("", "p1", t8.clone())])
+    assert(s.kit.asks.len() == asks0)
+
+    // Enable capability -> dispatches 1 batch and records both scoped pending keys.
+    s.work_set_gitlab_summaries("", true)
+    s.summaries_ask([("", "p1", t7.clone()), ("", "p1", t8.clone())])
+    assert(s.kit.asks.len() == asks0 + 1)
+    let k7 = summary_cache_key("", "p1", t7.key())
+    let k8 = summary_cache_key("", "p1", t8.key())
+    assert(s.pages.work.summary_pending.contains(k7) && s.pages.work.summary_pending.contains(k8))
+
+    // Failure releases pending keys and sets bounded retry backoff.
+    let bkey = "1\t\tp1\tgitlab\tgitlab.com\tteam/app#0"
+    s.summaries_ended("work:summaries:$bkey")
+    assert(!s.pages.work.summary_pending.contains(k7) && !s.pages.work.summary_pending.contains(k8))
+    assert((s.pages.work.summary_retry_at.lookup(k7) ?? 0) == 15000)
+    // Calling before backoff expires does not re-dispatch.
+    s.summaries_ask([("", "p1", t7.clone()), ("", "p1", t8.clone())])
+    assert(s.kit.asks.len() == asks0 + 1)
+
+    // After backoff expires, re-dispatches with monotonic batch seq 2; malformed response still releases pending keys.
+    s.now = 16000
+    s.summaries_ask([("", "p1", t7.clone())])
+    assert(s.pages.work.summary_seq == 2)
+    // Overlapping second batch in the SAME group gets seq 3 without clobbering seq 2!
+    s.summaries_ask([("", "p1", t8.clone())])
+    assert(s.pages.work.summary_seq == 3)
+    assert(s.pages.work.summary_batches.contains("2\t\tp1\tgitlab\tgitlab.com\tteam/app#0"))
+    assert(s.pages.work.summary_batches.contains("3\t\tp1\tgitlab\tgitlab.com\tteam/app#0"))
+
+    // Malformed payload on batch 3 releases k8 with backoff cleanly without touching batch 2's k7.
+    s.work_answer("work:summaries:3\t\tp1\tgitlab\tgitlab.com\tteam/app#0", std.json.Cursor.new(std.bytes.of_str("{\"not\":\"an array\"}")))?
+    assert(s.pages.work.summary_pending.contains(k7))
+    assert(!s.pages.work.summary_pending.contains(k8))
+    assert((s.pages.work.summary_retry_at.lookup(k8) ?? 0) > s.now)
+
+    // Valid response for batch 2 stores #7, sets list_old, and isolates by (seat, project).
+    s.list_old = false
+    let raw = "[{\"tracker\":\"gitlab\",\"host\":\"gitlab.com\",\"scope\":\"team/app\",\"key\":\"7\",\"displayKey\":\"#7\",\"title\":\"Live title\",\"url\":\"https://gitlab.com/team/app/-/issues/7\",\"author\":null,\"state\":{\"category\":\"closed\",\"name\":\"Closed\",\"closeReason\":\"completed\"},\"createdAt\":\"2026-01-01T00:00:00Z\",\"updatedAt\":\"2026-01-02T00:00:00Z\",\"closedAt\":\"2026-01-02T00:00:00Z\",\"assignees\":[],\"labels\":[],\"commentCount\":3}]"
+    s.work_answer("work:summaries:2\t\tp1\tgitlab\tgitlab.com\tteam/app#0", std.json.Cursor.new(std.bytes.of_str(raw)))?
+    assert(s.list_old)
+    assert(s.ticket_summary_at("", "p1", t7.key()) is .Some(_))
+    assert(s.ticket_summary_at("", "p2", t7.key()) is .None)
+    assert(!s.pages.work.summary_pending.contains(k7) && !s.pages.work.summary_pending.contains(k8))
+    assert((s.pages.work.summary_retry_at.lookup(k8) ?? 0) > s.now)
+    let marks = s.ties_marks("t1", Ties { pulls: [], tickets: [t7] })
+    assert(marks.contains("Issue #7: Live title, closed"))
+
+    // summary_sync updates ONLY exact (seat, project) entry, never touching other projects.
+    let other_sum = IssueSummary { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "7", displayKey: "#7", title: "Other project", url: "", author: .None, state: TicketState { category: "open", name: "Open", closeReason: .None }, createdAt: "", updatedAt: "", closedAt: .None, assignees: [], labels: [], commentCount: 0 }
+    s.pages.work.summaries.insert(summary_cache_key("", "p2", "i:gitlab|gitlab.com|team/app|7"), other_sum)
+    let detail_p1 = TicketDetail { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "7", displayKey: "#7", title: "Synced p1", url: "", author: .None, state: TicketState { category: "open", name: "Open", closeReason: .None }, createdAt: "", updatedAt: "", closedAt: .None, assignees: [], labels: [], commentCount: 1, projectId: "p1", writable: false, capabilities: TicketPowers { edit: false, comment: false, labels: false, assignees: false, reactions: false }, viewerPermissions: TicketRights { setState: false, comment: false, edit: false, labels: false, assignees: false }, states: [], body: "", reactions: .None, comments: [], commentAudiences: .None, commentsCursor: .None, commentsUnavailable: .None, events: [], linkedPullRequests: [] }
+    s.summary_sync("", detail_p1)
+    assert(s.ticket_summary_at("", "p1", "i:gitlab|gitlab.com|team/app|7") is .Some(m1) && m1.title == "Synced p1")
+    assert(s.ticket_summary_at("", "p2", "i:gitlab|gitlab.com|team/app|7") is .Some(m2) && m2.title == "Other project")
+
+    // Disconnect releases any remaining pending summary keys.
+    s.now = 100000
+    s.summaries_ask([("", "p1", t8)])
+    assert(s.pages.work.summary_pending.contains(k8))
+    s.work_cut()
+    assert(!s.pages.work.summary_pending.contains(k8))
+}
+
+test "interrupted and disconnected mutations clear busy flags while preserving drafts" {
+    let s = seed_creatable_app()
+    let _ = s.work_event("menu-work-i-create", "", "")
+    let blank_ok = "{\"templates\":[],\"externalTemplates\":[],\"blankIssuesEnabled\":true}"
+    s.work_answer("work:create:templates:1:p1|github|github.com|acme/app", std.json.Cursor.new(std.bytes.of_str(blank_ok)))?
+    let _ = s.work_event("work-create-title", "", "Keep my draft title")
+    let _ = s.work_event("work-create-body", "", "Keep my draft body")
+    let _ = s.work_event("work-create-submit", "", "")
+    assert(s.pages.work.create.busy && s.pages.work.create.submitting)
+
+    // Interrupt clears busy/submitting WITHOUT wiping the user's draft.
+    let intr = "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\"}]}"
+    assert(s.work_ended("work:create:submit:1", std.json.Cursor.new(std.bytes.of_str(intr)))?)
+    assert(!s.pages.work.create.busy && !s.pages.work.create.submitting)
+    assert(s.pages.work.create.title == "Keep my draft title" && s.pages.work.create.body == "Keep my draft body")
+
+    // Interrupt also clears tie_busy, tieto.busy, and star.starring.
+    s.pages.work.tie_busy = true
+    s.pages.work.tieto.busy = true
+    assert(s.work_ended("work:tie:link", std.json.Cursor.new(std.bytes.of_str(intr)))?)
+    assert(s.work_ended("work:link:on", std.json.Cursor.new(std.bytes.of_str(intr)))?)
+    assert(!s.pages.work.tie_busy && !s.pages.work.tieto.busy)
+
+    // Socket disconnect via work_cut clears in-flight submit while keeping draft intact.
+    let _ = s.work_event("work-create-submit", "", "")
+    assert(s.pages.work.create.submitting)
+    s.work_cut()
+    assert(!s.pages.work.create.submitting && !s.pages.work.create.busy)
+    assert(s.pages.work.create.title == "Keep my draft title")
+}
+
+test "GitHub star prompt enforces 30s idle wait, dismisses on toast close, guards late responses, and clamps counter" {
+    assert(!asks_after_prompts(5))
+    assert(asks_after_prompts(6))
+    assert(star_input_json() == "{\"provider\":\"github\",\"host\":\"github.com\",\"repository\":\"pingdotgg/t3code\"}")
+
+    // Counter clamps at STAR_SENT_MAX without overflow.
+    let c_app = App.new()
+    c_app.pages.work.star.sent = STAR_SENT_MAX
+    c_app.pages.work.star.dismissed_local = false
+    c_app.pages.work.star.checking = false
+    c_app.lost = true
+    c_app.star_record_prompt()
+    assert(c_app.pages.work.star.sent == STAR_SENT_MAX)
+
+    let s = App.new()
+    for _ in 0..5 { s.star_record_prompt() }
+    assert(!s.pages.work.star.checking)
+    // 6th prompt triggers sourceControl.starred check with generation 1.
+    s.star_record_prompt()
+    assert(s.pages.work.star.checking && s.pages.work.star.prompt_gen == 1)
+    let env = s.pages.work.star.pending_env.clone()
+
+    // Server says not starred yet -> waits 30s focused idle instead of showing immediately.
+    s.work_answer("work:star:check:1:$env", std.json.Cursor.new(std.bytes.of_str("false")))?
+    assert(!s.pages.work.star.shown && s.pages.work.star.awaiting_idle)
+    assert(s.pages.work.said.is_empty())
+
+    // Idle completes -> shows verbatim prompt toast and marks active_toast.
+    assert(s.work_event("work-star-idle", "", ""))
+    assert(s.pages.work.star.shown && s.pages.work.star.active_toast)
+    assert(s.pages.work.said == "Enjoying T3 Code?")
+    assert(s.pages.work.said_more == "Give us a star on GitHub to let us know!")
+    assert(s.pages.work.said_row.contains("Star on GitHub") && s.pages.work.said_row.contains("Dismiss"))
+
+    // Clicking Star on GitHub bumps prompt_gen to 2 and calls sourceControl.star.
+    assert(s.work_event("work-star-go", "", ""))
+    assert(s.pages.work.star.starring && s.pages.work.star.prompt_gen == 2)
+    assert(s.pages.work.said_row.contains("Starring…"))
+
+    // Stale gen-1 or wrong-env response is ignored.
+    s.work_answer("work:star:do:1:$env", std.json.Cursor.new(std.bytes.of_str("true")))?
+    assert(s.pages.work.star.starring && !s.pages.work.star.thanked)
+
+    // Matching gen-2 failure offers Open GitHub fallback.
+    s.star_ended("work:star:do:2:$env")
+    assert(!s.pages.work.star.starring && s.pages.work.star.open_fallback)
+    assert(s.pages.work.said_row.contains("Open GitHub"))
+
+    // Closing the active star toast via work-unsaid dismisses the star prompt permanently and ignores late star response.
+    assert(s.work_event("work-unsaid", "", ""))
+    assert(!s.pages.work.star.active_toast && s.pages.work.star.is_dismissed())
+    s.work_answer("work:star:do:2:$env", std.json.Cursor.new(std.bytes.of_str("true")))?
+    assert(!s.pages.work.star.thanked)
+
+    // Fresh prompt: another toast replacing the star toast invalidates ownership so late star responses are ignored.
+    let s3 = App.new()
+    s3.pages.work.star.sent = 6
+    s3.star_show()
+    assert(s3.work_event("work-star-go", "", ""))
+    let env3 = s3.pages.work.star.pending_env.clone()
+    let gen3 = s3.pages.work.star.prompt_gen
+    s3.work_tell("Unrelated notice", "info")
+    assert(!s3.pages.work.star.active_toast && s3.pages.work.star.prompt_gen > gen3)
+    s3.work_answer("work:star:do:$gen3:$env3", std.json.Cursor.new(std.bytes.of_str("true")))?
+    assert(!s3.pages.work.star.thanked && s3.pages.work.said == "Unrelated notice")
+
+    // Restored sent counter via work-kept is clamped to [0, STAR_SENT_MAX], and star_set_dismissed cancels idle prompt.
+    let _ = s3.work_event("work-kept", STAR_SENT_KEY, "-50")
+    assert(s3.pages.work.star.sent == 0)
+    let _ = s3.work_event("work-kept", STAR_SENT_KEY, "999999999999")
+    assert(s3.pages.work.star.sent == STAR_SENT_MAX)
+    s3.pages.work.star.awaiting_idle = true
+    s3.star_set_dismissed(true, false)
+    assert(s3.pages.work.star.is_dismissed() && !s3.pages.work.star.awaiting_idle)
+
+    // Fresh prompt: successful star updates toast in place and dismisses future prompts.
+    let s2 = App.new()
+    s2.pages.work.star.sent = 6
+    s2.star_show()
+    assert(s2.work_event("work-star-go", "", ""))
+    let env2 = s2.pages.work.star.pending_env.clone()
+    let gen2 = s2.pages.work.star.prompt_gen
+    s2.work_answer("work:star:do:$gen2:$env2", std.json.Cursor.new(std.bytes.of_str("true")))?
+    assert(s2.pages.work.star.thanked && s2.pages.work.star.is_dismissed() && !s2.pages.work.star.active_toast)
+    assert(s2.pages.work.said == "Thanks for the star!")
+    assert(s2.pages.work.said_more == "It really helps T3 Code grow.")
+}

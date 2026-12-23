@@ -10,11 +10,11 @@ pub struct GitWant { at: str, action: str, branch: str, commits: bool, message: 
 /// The lines the branch changed, as the diff counts them, and which status that was asked for.
 pub struct GitSum { of: str, wait: str, known: bool, base: str, added: i64, removed: i64, parts: str }
 
-pub struct Git { now: GitState, full: GitState, full_id: u64, jobs: Vec<GitJob>, done: Vec<GitDone>, form: GitForm, want: Option<GitWant>, sum: GitSum, host: GitPublish, said_at: str, said_off: bool, take: GitTake, drops: Vec<TreeDrop>, asks: str, aim: str }
+pub struct Git { now: GitState, full: GitState, full_id: u64, jobs: Vec<GitJob>, done: Vec<GitDone>, form: GitForm, want: Option<GitWant>, sum: GitSum, host: GitPublish, said_at: str, said_off: bool, take: GitTake, drops: Vec<TreeDrop>, make: TreeMake, vcs_branch_status: bool, branch_inflight: Vec<str>, branch_busy: bool, branch_error: str, asks: str, aim: str }
 
 pub fn GitForm.new() -> GitForm { GitForm { at: "", on: false, edits: false, out: [], message: "", branch: "", turning: false, made: "" } }
 
-pub fn Git.new() -> Git { Git { now: GitState.new(""), full: GitState.new(""), full_id: 0, jobs: [], done: [], form: GitForm.new(), want: .None, sum: GitSum { of: "", wait: "", known: false, base: "", added: 0, removed: 0, parts: "" }, host: GitPublish.new(), said_at: "", said_off: false, take: GitTake.new(), drops: [], asks: "", aim: "" } }
+pub fn Git.new() -> Git { Git { now: GitState.new(""), full: GitState.new(""), full_id: 0, jobs: [], done: [], form: GitForm.new(), want: .None, sum: GitSum { of: "", wait: "", known: false, base: "", added: 0, removed: 0, parts: "" }, host: GitPublish.new(), said_at: "", said_off: false, take: GitTake.new(), drops: [], make: TreeMake.new(), vcs_branch_status: false, branch_inflight: [], branch_busy: false, branch_error: "", asks: "", aim: "" } }
 
 /// The folder the actions are about: another repository of the thread when one of its buttons was pressed last, else the thread's own.
 pub fn App.git_at(s: App) -> str { if s.pages.work.git.aim.is_empty() { s.root() } else { s.pages.work.git.aim.clone() } }
@@ -77,10 +77,39 @@ priv fn App.git_full(mut s: App) {
 /// The files the commit takes.
 pub fn GitForm.takes(f: GitForm, files: Vec<GitFile>) -> Vec<GitFile> { [x.clone() for x in files if !f.out.contains(x.path)] }
 
-pub fn App.git_refresh(mut s: App) {
-    let at = s.git_at()
+pub fn App.git_refresh_cwd(mut s: App, at: str) {
     if !at.is_empty() && !s.lost { let _ = s.ask("work:git:again", "vcs.refreshStatus", "{\"cwd\":${quote(at)},\"omitResult\":true}") }
 }
+
+/// Records whether the active environment advertises `vcsBranchStatus` capability.
+pub fn App.git_set_branch_capability(mut s: App, enabled: bool) {
+    s.pages.work.git.vcs_branch_status = enabled
+}
+
+pub fn App.git_refresh(mut s: App) {
+    let at = s.git_at()
+    s.git_refresh_cwd(at.clone())
+    s.git_refresh_branch_auto(at)
+}
+
+/// Calls `vcs.refreshBranch` automatically only when the server advertises `vcsBranchStatus`.
+pub fn App.git_refresh_branch_auto(mut s: App, cwd: str) {
+    if !s.pages.work.git.vcs_branch_status { return }
+    s.git_refresh_branch(cwd)
+}
+
+/// Calls `vcs.refreshBranch` for the given checkout directory when `vcsBranchStatus` is supported,
+/// deduplicating concurrent in-flight requests per `cwd`.
+pub fn App.git_refresh_branch(mut s: App, cwd: str) {
+    if !s.pages.work.git.vcs_branch_status || cwd.is_empty() || s.lost || s.pages.work.git.branch_inflight.contains(cwd) { return }
+    s.pages.work.git.branch_inflight.push(cwd.clone())
+    s.pages.work.git.branch_busy = true
+    s.pages.work.git.branch_error = ""
+    let _ = s.ask("work:git:branch:$cwd", "vcs.refreshBranch", "{\"cwd\":${quote(cwd)}}")
+}
+
+/// Latest `vcs.refreshBranch` failure message, if any.
+pub fn App.git_branch_error(s: App) -> str { s.pages.work.git.branch_error.clone() }
 
 /// The branch list is about to be read: only what this machine knows, without asking the remote.
 pub fn App.git_glance(mut s: App) {
@@ -204,7 +233,15 @@ pub fn App.git_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.jso
     if kind == "work:git:full" { s.pages.work.git.full.hear(v)?; return }
     if kind.starts_with("work:git:sum:") { let raw = std.text.from_utf8_lossy(v.raw()?); s.git_counted(kind[13..kind.len()].clone(), raw); return }
     if kind.starts_with("work:git:host:") { s.publish_answer(kind, v)?; return }
+    if kind.starts_with("work:git:tree:make:") { let raw = std.text.from_utf8_lossy(v.raw()?); s.tree_make_answer(kind[19..kind.len()].clone(), raw); return }
     if kind.starts_with("work:git:tree:") { let raw = std.text.from_utf8_lossy(v.raw()?); s.tree_answer(kind, raw); return }
+    if kind.starts_with("work:git:branch:") {
+        let cwd = kind[16..kind.len()].clone()
+        s.pages.work.git.branch_inflight.retain { x => x != cwd }
+        s.pages.work.git.branch_busy = !s.pages.work.git.branch_inflight.is_empty()
+        s.pages.work.git.branch_error = ""
+        return
+    }
     if kind.starts_with("work:git:take:tie") { return }
     if kind.starts_with("work:git:take:") { s.take_answer(kind, v)?; return }
     if kind.starts_with("work:git:run:") {
@@ -227,7 +264,18 @@ pub fn App.git_ended(mut s: App, kind: str, why: str, stopped: bool) {
     if kind == "work:git:full" { s.pages.work.git.full.bad = if stopped { "" } else { why.clone() }; return }
     if kind.starts_with("work:git:sum:") { s.git_counted(kind[13..kind.len()].clone(), "{}"); return }
     if kind.starts_with("work:git:host:") { s.publish_ended(kind, why); return }
+    if kind.starts_with("work:git:tree:make:") { s.tree_make_ended(kind[19..kind.len()].clone(), why, stopped); return }
     if kind.starts_with("work:git:tree:") { s.tree_ended(kind, why, stopped); return }
+    if kind.starts_with("work:git:branch:") {
+        let cwd = kind[16..kind.len()].clone()
+        s.pages.work.git.branch_inflight.retain { x => x != cwd }
+        s.pages.work.git.branch_busy = !s.pages.work.git.branch_inflight.is_empty()
+        if !stopped && !why.is_empty() {
+            s.pages.work.git.branch_error = why.clone()
+            s.git_wrong(s.open.clone(), "Action failed", why)
+        }
+        return
+    }
     if kind.starts_with("work:git:take:tie") { return }
     if kind.starts_with("work:git:take:") { s.take_ended(kind, why, stopped); return }
     if kind.starts_with("work:git:init:") { let _ = s.git_over("init", kind[14..kind.len()].clone()); if !why.is_empty() && !stopped { s.git_wrong(s.open.clone(), "Git initialization failed", why) } else { s.watch_branch() }; return }
@@ -274,6 +322,9 @@ pub fn App.git_told(mut s: App) {
 
 /// The connection is gone, and what ran through it with it.
 pub fn App.git_cut(mut s: App) {
+    s.pages.work.git.branch_inflight = []
+    s.pages.work.git.branch_busy = false
+    s.pages.work.git.make.busy = false
     if s.pages.work.git.jobs.is_empty() { return }
     let all = s.pages.work.git.jobs.clone()
     s.pages.work.git.jobs = []
@@ -368,6 +419,15 @@ pub fn App.git_event(mut s: App, name: str, id: str, value: str) -> bool {
         },
         "work-git-done" => { let now = s.now; s.pages.work.git.done.retain { d => d.until > now } },
         "work-git-wake" => s.git_refresh(),
+        "work-git-refresh-branch" => s.git_refresh_branch(if id.is_empty() { s.git_at() } else { id.clone() }),
+        "work-git-tree-create" => {
+            let cwd = if id.is_empty() { s.git_at() } else { id.clone() }
+            let parts = value.split("\t")
+            let ref_name = if parts.len() > 0 { parts[0].clone() } else { "" }
+            let new_ref = if parts.len() > 1 { parts[1].clone() } else { "" }
+            let base_ref = if parts.len() > 2 { parts[2].clone() } else { "" }
+            s.git_create_worktree(cwd, ref_name, new_ref, base_ref)
+        },
         _ => { return s.publish_event(name, id, value) },
     }
     true
@@ -389,8 +449,13 @@ pub fn git_refusal(exit: std.json.Cursor, short: bool) -> str fails { std.json.B
         "VcsProcessSpawnError" => "VCS process failed to spawn in $on: $at",
         "VcsProcessExitError" => "VCS process failed in $on: $at exited with ${json_at(e, "exitCode")} - ${json_text(e, "detail")}",
         "VcsProcessTimeoutError" => "VCS process timed out in $on: $at after ${json_at(e, "timeoutMs")}ms",
+        "VcsProcessStdinWriteError" => "VCS process failed to write ${json_at(e, "stdinBytes")} bytes to stdin in $on: $at",
+        "VcsProcessOutputReadError" => "VCS process failed to read ${json_text(e, "stream")} in $on: $at",
+        "VcsProcessOutputLimitError" => "VCS process ${json_text(e, "stream")} produced ${json_at(e, "observedBytes")} bytes in $on: $at, exceeding the ${json_at(e, "maxBytes")} byte limit",
+        "VcsProcessMissingExitCodeError" => "VCS process completed without an exit code in $on: $at",
         "VcsRepositoryDetectionError" => "VCS repository detection failed in $on: ${json_text(e, "cwd")} - ${json_text(e, "detail")}",
         "VcsUnsupportedOperationError" => "VCS operation is unsupported for ${json_text(e, "kind")} in $on: ${json_text(e, "detail")}",
+        "VcsCheckpointStorageError" => "Could not ${json_text(e, "stage")} checkpoint objects.",
         _ => plain,
     }
 }

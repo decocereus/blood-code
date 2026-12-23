@@ -1,0 +1,161 @@
+/// Behavioral tests for thread <-> PR / Issue linking, watching, remote command IDs, and pull-request-link-updated events.
+namespace hemo
+
+priv fn pr_tie(host: str, repo: str, n: i64, state: str, watching: bool) -> PullTie {
+    PullTie {
+        host: host.clone(), repository: repo.clone(), number: n
+        url: "https://$host/$repo/pull/$n", source: "manual", linkedAt: "2026-12-01T00:00:00Z"
+        snapshot: .Some(TieLook { title: "PR #$n", state: state.clone(), isDraft: .Some(false), headBranch: .Some("feat/$n"), baseBranch: .Some("main"), updatedAt: .Some("2026-12-01T00:00:00Z"), syncedAt: .Some("2026-12-01T00:00:00Z"), author: .None, additions: .Some(5), deletions: .Some(2), mergedAt: .None, closedAt: .None, mergeability: .None, reviewDecision: .None, checksState: .None })
+        watch: if watching { .Some(TieWatch { startedAt: .Some("2026-12-01T01:00:00Z"), headSha: .None, passed: .None, conflicting: .None, checksPending: .None, until: .None, stoppedAt: .None }) } else { .None }
+        stack: .None
+    }
+}
+
+test "orchestration command builders match T3 contracts and omit cross-repo repositoryWebUrl" {
+    let il = cmd_thread_issue_link("c1", "t1", "linear", "linear.app", "ENG", "ENG-7", "p1", "https://linear.app/acme/issue/ENG-7", "ENG-7", "Fix bug", "manual")
+    assert(il == "{\"type\":\"thread.issue.link\",\"commandId\":\"c1\",\"threadId\":\"t1\",\"tracker\":\"linear\",\"host\":\"linear.app\",\"scope\":\"ENG\",\"key\":\"ENG-7\",\"projectId\":\"p1\",\"url\":\"https://linear.app/acme/issue/ENG-7\",\"displayKey\":\"ENG-7\",\"title\":\"Fix bug\",\"source\":\"manual\"}")
+
+    let iu = cmd_thread_issue_unlink("c2", "t1", "linear", "linear.app", "ENG", "ENG-7")
+    assert(iu == "{\"type\":\"thread.issue.unlink\",\"commandId\":\"c2\",\"threadId\":\"t1\",\"tracker\":\"linear\",\"host\":\"linear.app\",\"scope\":\"ENG\",\"key\":\"ENG-7\"}")
+
+    let pl = cmd_thread_pr_link("c3", "t1", "github.com", "acme/app", 42, "https://github.com/acme/app/pull/42", "manual", "https://github.com/acme/app")
+    assert(pl == "{\"type\":\"thread.pull-request.link\",\"commandId\":\"c3\",\"threadId\":\"t1\",\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":42,\"url\":\"https://github.com/acme/app/pull/42\",\"source\":\"manual\",\"repositoryWebUrl\":\"https://github.com/acme/app\"}")
+
+    // Cross-repo PR and spoofed-path URLs omit repositoryWebUrl when parsed authority + repo path don't match.
+    assert(repo_web_url_if_matching("https://github.com/acme/app", "github.com", "acme/app") == "https://github.com/acme/app")
+    assert(repo_web_url_if_matching("https://github.com/acme/app.git", "github.com", "acme/app") == "https://github.com/acme/app.git")
+    assert(repo_web_url_if_matching("https://other.example/github.com/acme/app", "github.com", "acme/app").is_empty())
+    assert(repo_web_url_if_matching("https://github.com/acme/app", "github.com", "other/lib").is_empty())
+    assert(repo_web_url_if_matching("https://github.com/acme/app", "gitlab.com", "acme/app").is_empty())
+    let pl_cross = cmd_thread_pr_link("c3b", "t1", "github.com", "other/lib", 7, "https://github.com/other/lib/pull/7", "manual", repo_web_url_if_matching("https://github.com/acme/app", "github.com", "other/lib"))
+    assert(!pl_cross.contains("repositoryWebUrl"))
+
+    let pu = cmd_thread_pr_unlink("c4", "t1", "github.com", "acme/app", 42)
+    assert(pu == "{\"type\":\"thread.pull-request.unlink\",\"commandId\":\"c4\",\"threadId\":\"t1\",\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":42}")
+
+    let pw = cmd_thread_pr_watch("c5", "t1", "github.com", "acme/app", 42, true, "merged", .Some(true), .Some("2026-12-01T00:00:00Z"))
+    assert(pw == "{\"type\":\"thread.pull-request.watch\",\"commandId\":\"c5\",\"threadId\":\"t1\",\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":42,\"watching\":true,\"until\":\"merged\",\"checksPending\":true,\"expectedEndedWatch\":\"2026-12-01T00:00:00Z\"}")
+}
+
+test "remote command IDs are unique per mutation and remote search-only threads resolve to their originating seat" {
+    let s = App.new()
+    s.nonce = "n1"
+    s.now = 5000
+    // Two consecutive remote IDs without advancing s.next must remain distinct.
+    let id1 = s.work_cmd_id("seat-a")
+    let id2 = s.work_cmd_id("seat-a")
+    assert(id1 != id2)
+    assert(id1.contains("far-seat-a-") && id2.contains("far-seat-a-"))
+
+    // Remote search-only thread present only in tieto.old resolves to its originating seat.
+    s.pages.work.tieto.old.push(Thread { id: "remote-t9", host: "seat-b", title: "Remote thread", project: "rp1", ..Thread.default() })
+    assert(s.work_thread_seat("remote-t9") == "seat-b")
+}
+
+test "apply_pull_link_update replaces match, folds TanStack .private, hides stack-dismissed, and never resurrects unmatched PRs" {
+    let a = pr_tie("github.com", "acme/app", 1, "open", false)
+    let companion = pr_tie("source.tanstack.com", "pingdotgg/t3code.private", 49, "open", false)
+    let main_link = pr_tie("source.tanstack.com", "pingdotgg/t3code", 49, "open", false)
+    assert(pull_tie_same_key(companion, main_link))
+
+    let updated = pr_tie("source.tanstack.com", "pingdotgg/t3code", 49, "merged", false)
+    let merged = apply_pull_link_update([a.clone(), companion, main_link], updated)
+    assert(merged.len() == 2)
+    assert(merged[0].number == 1)
+    assert(merged[1].number == 49 && merged[1].stand().0 == "merged")
+
+    // Unmatched update MUST NOT append/resurrect a removed PR (matches upstream threadPullRequests.ts:446).
+    let ghost = pr_tie("github.com", "acme/app", 999, "open", false)
+    let no_resurrect = apply_pull_link_update(merged.clone(), ghost)
+    assert(no_resurrect.len() == 2)
+    assert(no_resurrect[0].number == 1 && no_resurrect[1].number == 49)
+
+    // Dismissing a stack link hides it from visible ties.
+    let dismissed = pr_tie("github.com", "acme/app", 1, "open", false)
+    dismissed.source = "stack-dismissed"
+    let after = apply_pull_link_update(merged, dismissed)
+    assert(after.len() == 1 && after[0].number == 49)
+}
+
+test "work_ties and work_thread_event hydrate/clear snapshot fields, preserve dismissal, prevent resurrection, and set list_old" {
+    let s = App.new()
+    s.open = "t1"
+    s.list_old = false
+
+    // Snapshot with stack-dismissed PR + active PR with endedWatch, reviewTarget, and repositoryWebUrl.
+    let snap = "{\"pullRequests\":[{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":48,\"url\":\"https://github.com/acme/app/pull/48\",\"repositoryWebUrl\":\"https://github.com/acme/app\",\"source\":\"manual\",\"linkedAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":{\"state\":\"open\",\"title\":\"PR 48\",\"headBranch\":\"feat\",\"baseBranch\":\"main\",\"isDraft\":false},\"reviewTarget\":true,\"endedWatch\":{\"startedAt\":\"2026-12-01T01:00:00Z\",\"headSha\":null,\"passed\":true,\"conflicting\":false,\"wakes\":1}},{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":12,\"url\":\"https://github.com/acme/app/pull/12\",\"source\":\"stack-dismissed\",\"linkedAt\":\"2026-12-01T00:00:00Z\"}],\"issues\":[]}"
+    s.work_ties("t1", std.json.Cursor.new(std.bytes.of_str(snap)))?
+    assert(s.list_old)
+    assert(s.ties_of("t1").pulls.len() == 1 && s.ties_of("t1").pulls[0].number == 48)
+    assert(s.is_pull_dismissed("t1", "github.com", "acme/app", 12))
+    assert(s.pages.work.watch_ended.lookup("t1|github.com:acme/app#48") == .Some("2026-12-01T01:00:00Z"))
+    assert(s.pages.work.pull_review_targets.lookup("t1|github.com:acme/app#48") == .Some(true))
+    assert(s.pages.work.pull_web_urls.lookup("t1|github.com:acme/app#48") == .Some("https://github.com/acme/app"))
+
+    // Event for an unmatched/removed PR #999 does NOT resurrect it.
+    s.list_old = false
+    let ghost_ev = "{\"kind\":\"event\",\"sequence\":9,\"event\":{\"id\":\"e0\",\"threadId\":\"t1\",\"type\":\"thread.pull-request-link-updated\",\"payload\":{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":999,\"url\":\"https://github.com/acme/app/pull/999\",\"source\":\"manual\",\"linkedAt\":\"2026-12-01T00:00:00Z\"}}}"
+    assert(s.work_thread_event(std.json.Cursor.new(std.bytes.of_str(ghost_ev)))?)
+    assert(s.ties_of("t1").pulls.len() == 1)
+
+    // Event on existing PR #48 enables watch, updates snapshot, clears endedWatch, and sets list_old.
+    let ev1 = "{\"kind\":\"event\",\"sequence\":10,\"event\":{\"id\":\"e1\",\"threadId\":\"t1\",\"type\":\"thread.pull-request-link-updated\",\"payload\":{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":48,\"url\":\"https://github.com/acme/app/pull/48\",\"source\":\"manual\",\"linkedAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":{\"state\":\"open\",\"title\":\"Updated title\",\"headBranch\":\"feat\",\"baseBranch\":\"main\",\"isDraft\":false,\"updatedAt\":\"2026-12-02T00:00:00Z\",\"syncedAt\":\"2026-12-02T00:00:00Z\"},\"stack\":null,\"watch\":{\"startedAt\":\"2026-12-02T00:05:00Z\",\"headSha\":\"abc\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"2026-12-02T00:05:00Z\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0,\"until\":\"merged\"}}}}"
+    assert(s.work_thread_event(std.json.Cursor.new(std.bytes.of_str(ev1)))?)
+    assert(s.list_old)
+    assert(s.pages.work.watch_ended.lookup("t1|github.com:acme/app#48") is .None)
+    let ties1 = s.ties_of("t1")
+    assert(ties1.pulls[0].watch is .Some(w) && w.until == .Some("merged"))
+    assert(ties1.pulls[0].snapshot is .Some(sn) && sn.title == "Updated title")
+
+    // Event ends watch -> clears active watch and records endedWatch.startedAt for resume guard.
+    let ev2 = "{\"kind\":\"event\",\"sequence\":11,\"event\":{\"id\":\"e2\",\"threadId\":\"t1\",\"type\":\"thread.pull-request-link-updated\",\"payload\":{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":48,\"url\":\"https://github.com/acme/app/pull/48\",\"source\":\"manual\",\"linkedAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":null,\"stack\":null,\"endedWatch\":{\"startedAt\":\"2026-12-02T00:05:00Z\",\"headSha\":null,\"failedChecks\":[],\"passed\":true,\"passedChecks\":[],\"remarksThrough\":\"2026-12-02T00:10:00Z\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":1}}}}"
+    assert(s.work_thread_event(std.json.Cursor.new(std.bytes.of_str(ev2)))?)
+    assert(s.ties_of("t1").pulls[0].watch is .None)
+    assert(s.pages.work.watch_ended.lookup("t1|github.com:acme/app#48") == .Some("2026-12-02T00:05:00Z"))
+
+    // Snapshot replacement without PR #48 clears stale metadata.
+    s.work_ties("t1", std.json.Cursor.new(std.bytes.of_str("{\"pullRequests\":[],\"issues\":[]}")))?
+    assert(s.pages.work.watch_ended.lookup("t1|github.com:acme/app#48") is .None)
+    assert(s.pages.work.pull_review_targets.lookup("t1|github.com:acme/app#48") is .None)
+    assert(s.pages.work.pull_web_urls.lookup("t1|github.com:acme/app#48") is .None)
+}
+
+test "rendered HTML exposes reachable work-tie-issue-off and work-tie-watch-merged controls" {
+    let s = App.new()
+    s.open = "t1"
+    s.pages.work.ties.insert("t1", Ties {
+        pulls: [pr_tie("github.com", "acme/app", 48, "open", false)]
+        tickets: [TicketTie { tracker: "github", host: "github.com", scope: "acme/app", key: "9", projectId: .Some("p1"), url: "https://github.com/acme/app/issues/9", linkedAt: "2026-12-01T00:00:00Z", displayKey: "#9", title: "Track work" }]
+    })
+
+    // Rendered linked-items panel exposes work-tie-issue-off scoped to thread t1.
+    let linked_html = s.work_beside("linked")
+    assert(linked_html.contains("data-act=\"work-tie-issue-off\""))
+    assert(linked_html.contains("data-id=\"t1\ti:github|github.com|acme/app|9\""))
+
+    // Hover card for ANOTHER thread t2 encodes t2\t<key> and uses t2's summary without mutating s.open (t1).
+    let t2_issue = TicketTie { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "15", projectId: .Some("p2"), url: "https://gitlab.com/team/app/-/issues/15", linkedAt: "2026-12-01T00:00:00Z", displayKey: "#15", title: "Old t2" }
+    s.pages.work.ties.insert("t2", Ties { pulls: [], tickets: [t2_issue.clone()] })
+    s.pages.work.summaries.insert(summary_cache_key("", "p2", t2_issue.key()), IssueSummary { tracker: "gitlab", host: "gitlab.com", scope: "team/app", key: "15", displayKey: "#15", title: "Live t2 title", url: t2_issue.url.clone(), author: .None, state: TicketState { category: "open", name: "Open", closeReason: .None }, createdAt: "", updatedAt: "2026-12-02T00:00:00Z", closedAt: .None, assignees: [], labels: [], commentCount: 0 })
+    let hover_html = s.v_ticket_of(t2_issue, "t2")
+    assert(hover_html.contains("data-id=\"t2\ti:gitlab|gitlab.com|team/app|15\""))
+    assert(hover_html.contains("Live t2 title"))
+
+    // Clicking unlink on t2's hover card while t1 is open targets threadId:"t2" (not t1).
+    let _ = told(mut s)
+    assert(s.work_event("work-tie-issue-off", "t2\ti:gitlab|gitlab.com|team/app|15", ""))
+    let sent = told(mut s)
+    assert(sent.contains("\"type\":\"thread.issue.unlink\"") && sent.contains("\"threadId\":\"t2\"") && !sent.contains("\"threadId\":\"t1\""))
+
+    // Rendered PR action menu exposes work-tie-watch-merged with exact PR key.
+    s.show_layer("menu:work-tie", "github.com:acme/app#48")
+    let menu_html = s.ties_layer()
+    assert(menu_html.contains("data-act=\"work-tie-watch-merged\""))
+    assert(menu_html.contains("data-id=\"github.com:acme/app#48\""))
+
+    // Dispatching both events sends orchestration commands.
+    let before = s.kit.asks.len()
+    assert(s.work_event("work-tie-issue-off", "t1\ti:github|github.com|acme/app|9", ""))
+    assert(s.work_event("work-tie-watch-merged", "github.com:acme/app#48", ""))
+    assert(s.kit.asks.len() == before + 2)
+}

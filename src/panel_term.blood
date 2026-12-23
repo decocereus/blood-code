@@ -101,7 +101,7 @@ pub fn App.term_run(mut s: App, text: str, own: bool) {
     s.panel.sides[i].front = id.clone()
     let k = s.term_here(id)
     s.panel.terms.list[k].stop = own
-    if s.panel.terms.list[k].exited { s.panel.terms.list[k].exited = false; s.hang_up(s.panel.terms.list[k].wait); s.panel.terms.list[k].wait = 0; s.panel.terms.list[k].ready = false; fresh = true }
+    if s.panel.terms.list[k].exited { s.panel.terms.list[k].exited = false; s.panel.terms.list[k].hand.status = "running"; s.panel.terms.list[k].hand.exit_handled = false; s.hang_up(s.panel.terms.list[k].wait); s.panel.terms.list[k].wait = 0; s.panel.terms.list[k].ready = false; fresh = true }
     if fresh && !s.panel.terms.list[k].ready { s.term_hold(k) }
     s.panel.terms.list[k].typed = "${s.panel.terms.list[k].typed}$text"
     s.panel.terms.list[k].pin = true
@@ -167,6 +167,35 @@ pub fn App.term_close(mut s: App, id: str) {
     s.panel_keep()
 }
 
+/// Requests `terminal.clear` after validating target & permissions; local screen clears only on server confirmation.
+pub fn App.term_clear(mut s: App, id: str) {
+    if s.open.is_empty() || id.is_empty() || !s.types_here() || s.lost { return }
+    let at = s.term_at("${s.open}/$id")
+    if at == std.u64.MAX { return }
+    let _ = s.ask("panel:term-clear:${s.open}/$id", "terminal.clear", "{\"threadId\":${quote(s.open)},\"terminalId\":${quote(id)}}")
+}
+
+/// Applies a confirmed clear to a terminal, resetting scrollback, selection, and find state.
+priv fn App.term_clear_apply(mut s: App, i: u64) {
+    let (rows, cols) = (s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols)
+    s.panel.terms.list[i].screen = Screen.new(rows, cols)
+    s.panel.terms.list[i].hand.mark = TermMark.none()
+    s.panel.terms.list[i].hand.base = TermMark.none()
+    s.panel.terms.list[i].hand.by = 0
+    s.panel.terms.list[i].hand.hits = []
+    s.panel.terms.list[i].hand.at = 0
+    s.panel.terms.list[i].hand.seek = false
+    s.panel.terms.list[i].hand.query = ""
+    s.panel.terms.list[i].pin = true
+    s.panel.terms.list[i].version += 1
+}
+
+/// Confirms a `terminal.clear` RPC acknowledgment for `key` (`threadId/terminalId`).
+pub fn App.term_cleared_ack(mut s: App, key: str) {
+    let i = s.term_at(key)
+    if i != std.u64.MAX { s.term_clear_apply(i) }
+}
+
 priv fn App.end_term(mut s: App, id: str) {
     if s.types_here() { let _ = s.ask("panel:term-end", "terminal.close", "{\"threadId\":${quote(s.open)},\"terminalId\":${quote(id)},\"deleteHistory\":true}") }
     let at = s.term_at("${s.open}/$id")
@@ -219,7 +248,7 @@ pub fn App.term_send(mut s: App, i: u64) {
 
 priv fn App.term_type(mut s: App, i: u64, text: str) {
     if text.is_empty() || (s.panel.terms.list[i].thread != SIGN_IN && !s.types_here()) { return }
-    if s.panel.terms.list[i].exited { s.panel.terms.list[i].exited = false; s.panel.terms.list[i].screen = Screen.new(s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols); s.hang_up(s.panel.terms.list[i].wait); s.attach(i); return }
+    if s.panel.terms.list[i].exited { s.panel.terms.list[i].exited = false; s.panel.terms.list[i].hand.status = "running"; s.panel.terms.list[i].hand.exit_handled = false; s.panel.terms.list[i].screen = Screen.new(s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols); s.hang_up(s.panel.terms.list[i].wait); s.attach(i); return }
     // Ctrl+C and Ctrl+D take a command back that still waits for its shell.
     if s.panel.terms.list[i].hold && (text == "\u{3}" || text == "\u{4}") { s.panel.terms.list[i].hold = false; s.panel.terms.list[i].typed = "" }
     s.panel.terms.list[i].typed = "${s.panel.terms.list[i].typed}$text"
@@ -233,7 +262,24 @@ priv fn App.term_known(mut s: App, thread: str, id: str, label: str) {
     s.panel.terms.known = move left
 }
 
+/// Unified terminal exit/close handler guarded solely by `exit_handled` (reset only on a running session),
+/// matching upstream `shouldHandleTerminalExit` in `ThreadTerminalDrawer.tsx:494-506`.
+priv fn App.term_handle_exit(mut s: App, i: u64, what: str, close_active: bool) {
+    if s.panel.terms.list[i].hand.exit_handled { return }
+    s.panel.terms.list[i].hand.status = what.clone()
+    s.panel.terms.list[i].exited = true
+    s.panel.terms.list[i].hand.exit_handled = true
+    s.panel.terms.list[i].hold = false
+    s.panel.terms.list[i].typed = ""
+    s.term_says(i, if what == "closed" { "Terminal closed" } else { "Process exited" })
+    if close_active && what == "exited" && s.panel.terms.list[i].thread == s.open {
+        let id = s.panel.terms.list[i].id.clone()
+        s.term_close(id)
+    }
+}
+
 pub fn App.term_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if kind.starts_with("term-clear:") { s.term_cleared_ack(kind[11..kind.len()].clone()); return }
     if kind.starts_with("term-link:") { s.link_known(kind[10..kind.len()].clone(), v)?; return }
     if kind == "term-known" {
         let what = v.str_or("type", "")?
@@ -265,9 +311,16 @@ pub fn App.term_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
         s.panel.terms.list[i].screen.quiet = true
         s.panel.terms.list[i].screen.feed(past)
         s.panel.terms.list[i].screen.quiet = false
-        s.panel.terms.list[i].exited = status == "exited"
+        let norm_status = if status.is_empty() { "running" } else { status.clone() }
         s.panel.terms.list[i].ready = true
         s.panel.terms.list[i].pin = true
+        if norm_status == "exited" || norm_status == "closed" {
+            s.term_handle_exit(i, norm_status, false)
+            return
+        }
+        s.panel.terms.list[i].hand.status = norm_status
+        s.panel.terms.list[i].exited = false
+        s.panel.terms.list[i].hand.exit_handled = false
         s.term_heard(i, !past.is_empty())
     } else if what == "output" {
         s.panel.terms.list[i].hear(v.str_or("data", "")?)
@@ -276,9 +329,9 @@ pub fn App.term_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
             let back = std.mem.replace(mut s.panel.terms.list[i].screen.replies, "")
             if s.types_here() { let _ = s.ask("panel:term-said:${s.panel.terms.list[i].key()}", "terminal.write", "{\"threadId\":${quote(s.panel.terms.list[i].thread)},\"terminalId\":${quote(s.panel.terms.list[i].id)},\"data\":${quote(back)},\"reply\":true}") }
         }
-    } else if what == "cleared" { s.panel.terms.list[i].screen = Screen.new(s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols) }
-    else if what == "exited" && s.panel.terms.list[i].thread == s.open { let id = s.panel.terms.list[i].id.clone(); s.term_close(id); return }
-    else if what == "exited" { s.panel.terms.list[i].exited = true; s.panel.terms.list[i].hold = false; s.panel.terms.list[i].typed = ""; s.panel.terms.list[i].screen.feed("\r\n\u{1b}[2m[process exited, press a key to start again]\u{1b}[0m\r\n") }
+    } else if what == "cleared" { s.term_clear_apply(i); return }
+    else if what == "closed" { s.term_handle_exit(i, "closed", false); return }
+    else if what == "exited" { s.term_handle_exit(i, "exited", true); return }
     else if what == "error" { s.panel.terms.list[i].screen.feed("\r\n\u{1b}[31m${v.str_or("message", "The terminal failed.")?}\u{1b}[0m\r\n") }
     s.panel.terms.list[i].version += 1
 }
@@ -445,6 +498,7 @@ pub fn App.term_event(mut s: App, name: str, id: str, value: str) -> bool {
         "panel-term-down" => { s.split(id, true); return true },
         "panel-term-new" => { let k = s.group_at(id); let below = k == std.u64.MAX || s.panel.sides[s.side_at()].groups[k].drawer; s.term_open(if below { "drawer" } else { "panel" }); return true },
         "panel-term-close" => { if s.live_close_asks(name, id) { return true }; s.term_close(id); return true },
+        "panel-term-clear" => { s.term_clear(id); return true },
         "panel-term-tick" => { s.panel.terms.rest = false; return true },
         "panel-term-go" => { s.focus_term(id); return true },
         _ => {},
@@ -461,6 +515,7 @@ pub fn App.term_event(mut s: App, name: str, id: str, value: str) -> bool {
         "panel-term-over" => { let n = value.split(" "); if n.len() < 2 { return true }; let (row, col) = ((n[0].parse_i64() ?? 0).to_u64(), (n[1].parse_i64() ?? 0).to_u64()); s.link_over(i, row, col) },
         "panel-term-link" => s.link_open(i, value == "out"),
         "panel-term-clip-no" => s.term_clip_failed(i, value),
+        "panel-term-menu-no" => s.term_says(i, "Unable to open the terminal context menu"),
         "panel-term-waited" => { if s.panel.terms.list[i].hold && (value == "end" || value == "${s.panel.terms.list[i].heard}") { s.panel.terms.list[i].hold = false; s.term_send(i) }; return true },
         "panel-term-mouse" => {
             let n = value.split(" ")

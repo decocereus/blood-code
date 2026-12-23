@@ -6,10 +6,185 @@ namespace hemo
 pub struct TieLook { title: str, state: str, isDraft: Option<bool>, headBranch: Option<str>, baseBranch: Option<str>, updatedAt: Option<str>, syncedAt: Option<str>, author: Option<Actor>, additions: Option<i64>, deletions: Option<i64>, mergedAt: Option<str>, closedAt: Option<str>, mergeability: Option<str>, reviewDecision: Option<str>, checksState: Option<str> }
 
 @derive(std.Json)
-pub struct TieWatch { startedAt: Option<str> }
+pub struct TieWatch { startedAt: Option<str>, headSha: Option<str>, passed: Option<bool>, conflicting: Option<bool>, checksPending: Option<bool>, until: Option<str>, stoppedAt: Option<str> }
 
 @derive(std.Json)
 pub struct PullTie { host: str, repository: str, number: i64, url: str, source: str, linkedAt: str, snapshot: Option<TieLook>, watch: Option<TieWatch>, stack: Option<TieStack> }
+
+/// Full wire shape of `thread.pull-request-link-updated` (contracts/src/threadPullRequest.ts ThreadPullRequestLink).
+@derive(std.Json)
+pub struct PullLinkWire {
+    host: str, repository: str, number: i64, url: str, repositoryWebUrl: Option<str>, source: str
+    reviewTarget: Option<bool>, linkedAt: str, snapshot: Option<TieLook>, watch: Option<TieWatch>, endedWatch: Option<TieWatch>, stack: Option<TieStack>
+}
+
+pub fn PullLinkWire.to_tie(w: PullLinkWire) -> PullTie {
+    PullTie { host: w.host.clone(), repository: w.repository.clone(), number: w.number, url: w.url.clone(), source: w.source.clone(), linkedAt: w.linkedAt.clone(), snapshot: w.snapshot.clone(), watch: w.watch.clone(), stack: w.stack.clone() }
+}
+
+/// Canonical repository key, folding TanStack Source `.private` companion repos like T3 Code.
+pub fn canonical_pr_repo(host: str, repo: str) -> str {
+    let r = lower(repo.trim().clone())
+    if lower(host.trim().clone()) == "source.tanstack.com" && r.ends_with(".private") { r[0..r.len() - 8].clone() } else { r }
+}
+
+/// Canonical pull request key equality matching `threadPullRequestKeysEqual`.
+pub fn pull_tie_same_key(a: PullTie, b: PullTie) -> bool {
+    a.number == b.number && lower(a.host.trim().clone()) == lower(b.host.trim().clone()) && canonical_pr_repo(a.host, a.repository) == canonical_pr_repo(b.host, b.repository)
+}
+
+/// Canonical issue key equality matching `threadIssueKeysEqual`.
+pub fn ticket_tie_same_key(a: TicketTie, b: TicketTie) -> bool {
+    a.tracker == b.tracker && lower(a.host.trim().clone()) == lower(b.host.trim().clone()) && lower(a.scope.trim().clone()) == lower(b.scope.trim().clone()) && lower(a.key.trim().clone()) == lower(b.key.trim().clone())
+}
+
+/// Canonical PR identity string (`lower(host):canonical_repo#number`).
+pub fn pull_canonical_id(host: str, repo: str, number: i64) -> str {
+    "${lower(host.trim().clone())}:${canonical_pr_repo(host, repo)}#$number"
+}
+
+/// Returns `home` only when its parsed URL authority and normalized repository path match `(host, repo)`.
+pub fn repo_web_url_if_matching(home: str, host: str, repo: str) -> str {
+    let raw = home.trim().clone()
+    let want_host = lower(host.trim().clone())
+    let want_repo = canonical_pr_repo(host, repo)
+    if raw.is_empty() || want_host.is_empty() || want_repo.is_empty() { return "" }
+    let low = lower(raw.clone())
+    let after = if low.starts_with("https://") { raw[8..raw.len()].clone() }
+        else if low.starts_with("http://") { raw[7..raw.len()].clone() }
+        else { return "" }
+    let slash = after.find("/") ?? return ""
+    let auth = after[0..slash].clone()
+    if auth.contains("@") { auth = auth[(auth.rfind("@") ?? 0) + 1..auth.len()].clone() }
+    let auth_low = lower(auth)
+    let host_ok = auth_low == want_host || (!want_host.contains(":") && (auth_low == "$want_host:443" || auth_low == "$want_host:80"))
+    if !host_ok { return "" }
+    let path = after[slash + 1..after.len()].clone()
+    let q = path.find("?") ?? path.len()
+    let f = path.find("#") ?? path.len()
+    let cut = if q < f { q } else { f }
+    path = path[0..cut].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if lower(path.clone()).ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    if canonical_pr_repo(host, path) == want_repo { home.clone() } else { "" }
+}
+
+/// Applies a `thread.pull-request-link-updated` payload to a thread's pull request links,
+/// matching upstream `applyThreadPullRequestLinkUpdate` (replaces existing matches only, folds duplicates, hides `stack-dismissed`).
+pub fn apply_pull_link_update(pulls: Vec<PullTie>, updated: PullTie) -> Vec<PullTie> {
+    let out: Vec<PullTie> = []
+    let replaced = false
+    for link in pulls {
+        if !pull_tie_same_key(link, updated) { out.push(link.clone()); continue }
+        if replaced { continue }
+        replaced = true
+        if updated.source != "stack-dismissed" { out.push(updated.clone()) }
+    }
+    out
+}
+
+/// Whether a PR has been `stack-dismissed` on a thread (so branch fallback skips it).
+pub fn App.is_pull_dismissed(s: App, thread_id: str, host: str, repo: str, number: i64) -> bool {
+    let list = s.pages.work.dismissed_pulls.get(thread_id) ?? []
+    list.contains(pull_canonical_id(host, repo, number))
+}
+
+priv fn App.clear_pull_meta_for(mut s: App, thread_id: str) {
+    let prefix = "$thread_id|"
+    let drop_w: Vec<str> = [k.clone() for k in s.pages.work.watch_ended.keys_view() if k.starts_with(prefix)]
+    for k in drop_w { let _ = s.pages.work.watch_ended.remove(k) }
+    let drop_u: Vec<str> = [k.clone() for k in s.pages.work.pull_web_urls.keys_view() if k.starts_with(prefix)]
+    for k in drop_u { let _ = s.pages.work.pull_web_urls.remove(k) }
+    let drop_r: Vec<str> = [k.clone() for k in s.pages.work.pull_review_targets.keys_view() if k.starts_with(prefix)]
+    for k in drop_r { let _ = s.pages.work.pull_review_targets.remove(k) }
+}
+
+priv fn App.hydrate_pull_meta(mut s: App, thread_id: str, wire: PullLinkWire) {
+    let cid = pull_canonical_id(wire.host, wire.repository, wire.number)
+    let wkey = "$thread_id|$cid"
+    if wire.endedWatch is .Some(ew) {
+        if ew.startedAt is .Some(st) { s.pages.work.watch_ended.insert(wkey.clone(), st.clone()) }
+        else { let _ = s.pages.work.watch_ended.remove(wkey) }
+    } else {
+        let _ = s.pages.work.watch_ended.remove(wkey)
+    }
+    if wire.repositoryWebUrl is .Some(u) { s.pages.work.pull_web_urls.insert(wkey.clone(), u.clone()) }
+    else { let _ = s.pages.work.pull_web_urls.remove(wkey) }
+    if wire.reviewTarget is .Some(rt) { s.pages.work.pull_review_targets.insert(wkey.clone(), rt.clone()) }
+    else { let _ = s.pages.work.pull_review_targets.remove(wkey) }
+    let dismissed = s.pages.work.dismissed_pulls.get(thread_id) ?? []
+    if wire.source == "stack-dismissed" {
+        if !dismissed.contains(cid) { dismissed.push(cid) }
+    } else {
+        dismissed.retain { x => x != cid }
+    }
+    if dismissed.is_empty() { let _ = s.pages.work.dismissed_pulls.remove(thread_id) }
+    else { s.pages.work.dismissed_pulls.insert(thread_id.clone(), move dismissed) }
+}
+
+/// Applies a `thread.pull-request-link-updated` event payload to `s.pages.work.ties`.
+pub fn App.work_pull_link_updated(mut s: App, thread_id: str, payload: std.json.Cursor) fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(payload.raw()?)
+    let wire = std.json.decode<PullLinkWire>(raw)?
+    let updated = wire.to_tie()
+    let now = s.pages.work.ties.get(thread_id) ?? Ties { pulls: [], tickets: [] }
+    let matched = false
+    for link in now.pulls { if pull_tie_same_key(link, updated) { matched = true } }
+    if !matched { return }
+    now.pulls = apply_pull_link_update(now.pulls, updated)
+    s.pages.work.ties.insert(thread_id.clone(), move now)
+    s.hydrate_pull_meta(thread_id, wire)
+    s.pages.work.dirty = true
+    s.list_old = true
+}
+
+/// Handles orchestration thread stream events affecting PR/issue links (`thread.pull-request-link-updated`,
+/// `thread.pull-request-synced`, `thread.issue-synced`). Returns true if handled.
+pub fn App.work_thread_event(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if v.str_or("kind", "")? != "event" { return false }
+    let .Some(e) = v.opt_field("event")? else { return false }
+    let etype = e.str_or("type", "")?
+    let tid = e.str_or("threadId", "")?
+    if etype == "thread.pull-request-link-updated" {
+        if e.opt_field("payload")? is .Some(p) { s.work_pull_link_updated(tid, p)?; return true }
+        return false
+    }
+    if etype == "thread.pull-request-synced" || etype == "thread.issue-synced" {
+        if e.opt_field("payload")? is .Some(p) {
+            let pid = p.str_or("id", tid)?
+            s.work_ties(pid, p)?
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Builds exact `orchestration.dispatchCommand` JSON payloads for thread PR & issue link/watch commands.
+pub fn cmd_thread_issue_link(cmd_id: str, thread_id: str, tracker: str, host: str, scope: str, key: str, project_id: str, url: str, display_key: str, title: str, source: str) -> str {
+    "{\"type\":\"thread.issue.link\",\"commandId\":${quote(cmd_id)},\"threadId\":${quote(thread_id)},\"tracker\":${quote(tracker)},\"host\":${quote(host)},\"scope\":${quote(scope)},\"key\":${quote(key)},\"projectId\":${quote(project_id)},\"url\":${quote(url)},\"displayKey\":${quote(display_key)},\"title\":${quote(title)},\"source\":${quote(source)}}"
+}
+
+pub fn cmd_thread_issue_unlink(cmd_id: str, thread_id: str, tracker: str, host: str, scope: str, key: str) -> str {
+    "{\"type\":\"thread.issue.unlink\",\"commandId\":${quote(cmd_id)},\"threadId\":${quote(thread_id)},\"tracker\":${quote(tracker)},\"host\":${quote(host)},\"scope\":${quote(scope)},\"key\":${quote(key)}}"
+}
+
+pub fn cmd_thread_pr_link(cmd_id: str, thread_id: str, host: str, repository: str, number: i64, url: str, source: str, repo_web_url: str) -> str {
+    "{\"type\":\"thread.pull-request.link\",\"commandId\":${quote(cmd_id)},\"threadId\":${quote(thread_id)},\"host\":${quote(host)},\"repository\":${quote(repository)},\"number\":$number,\"url\":${quote(url)},\"source\":${quote(source)}${if repo_web_url.is_empty() { "" } else { ",\"repositoryWebUrl\":${quote(repo_web_url)}" }}}"
+}
+
+pub fn cmd_thread_pr_unlink(cmd_id: str, thread_id: str, host: str, repository: str, number: i64) -> str {
+    "{\"type\":\"thread.pull-request.unlink\",\"commandId\":${quote(cmd_id)},\"threadId\":${quote(thread_id)},\"host\":${quote(host)},\"repository\":${quote(repository)},\"number\":$number}"
+}
+
+pub fn cmd_thread_pr_watch(cmd_id: str, thread_id: str, host: str, repository: str, number: i64, watching: bool, until: str, checks_pending: Option<bool>, expected_ended: Option<str>) -> str {
+    let out = "{\"type\":\"thread.pull-request.watch\",\"commandId\":${quote(cmd_id)},\"threadId\":${quote(thread_id)},\"host\":${quote(host)},\"repository\":${quote(repository)},\"number\":$number,\"watching\":$watching"
+    if !until.is_empty() { out.push(",\"until\":${quote(until)}") }
+    if checks_pending is .Some(cp) { out.push(",\"checksPending\":$cp") }
+    if expected_ended is .Some(ee) { out.push(",\"expectedEndedWatch\":${if ee.is_empty() { "null" } else { quote(ee) }}") }
+    out.push("}")
+    out
+}
 
 @derive(std.Json)
 pub struct TicketTie { tracker: str, host: str, scope: str, key: str, projectId: Option<str>, url: str, linkedAt: str, displayKey: str, title: str }
@@ -29,11 +204,25 @@ pub fn App.work_ties(mut s: App, id: str, c: std.json.Cursor) fails { std.json.B
     s.branch_pull_read(id, c)?
     let now = s.pages.work.ties.get(id) ?? Ties { pulls: [], tickets: [] }
     let told = false
-    if c.opt_field("pullRequests")? is .Some(v) { if v.kind()? is .Array { told = true; let list = std.json.decode<Vec<PullTie>>(std.text.from_utf8_lossy(v.raw()?))?; list.retain { t => t.source != "stack-dismissed" }; now.pulls = list } }
+    if c.opt_field("pullRequests")? is .Some(v) {
+        if v.kind()? is .Array {
+            told = true
+            s.clear_pull_meta_for(id)
+            let _ = s.pages.work.dismissed_pulls.remove(id)
+            let wires = std.json.decode<Vec<PullLinkWire>>(std.text.from_utf8_lossy(v.raw()?))?
+            let list: Vec<PullTie> = []
+            for w in wires {
+                s.hydrate_pull_meta(id, w.clone())
+                if w.source != "stack-dismissed" { list.push(w.to_tie()) }
+            }
+            now.pulls = list
+        }
+    }
     if c.opt_field("issues")? is .Some(v) { if v.kind()? is .Array { told = true; now.tickets = std.json.decode<Vec<TicketTie>>(std.text.from_utf8_lossy(v.raw()?))? } }
     if !told { return }
     s.pages.work.ties.insert(id.clone(), move now)
     s.pages.work.dirty = true
+    s.list_old = true
 }
 
 pub fn App.ties_of(s: App, id: str) -> Ties { s.pages.work.ties.get(id) ?? Ties { pulls: [], tickets: [] } }
@@ -53,10 +242,17 @@ pub fn App.tie_where(s: App, key: str) -> str {
 
 pub fn App.thread_project(s: App, id: str) -> str { let i = s.thread_at(id); if i == std.u64.MAX { "" } else { s.threads[i].project.clone() } }
 
-/// The issue behind a link, once it was read.
-priv fn App.ticket_known(s: App, key: str) -> Option<TicketDetail> {
-    if s.pages.work.case.id == key { return s.pages.work.case.d.clone() }
-    for c in s.pages.work.cases { if c.id == key { return c.d.clone() } }
+/// The issue behind a link, once it was read for the matching `(seat, project)`.
+priv fn App.ticket_known_at(s: App, seat: str, proj: str, key: str) -> Option<TicketDetail> {
+    if s.pages.work.case.id == key {
+        let p = s.pages.work.case.project.clone()
+        if (proj.is_empty() || p == proj) && s.seat_of(p) == seat { return s.pages.work.case.d.clone() }
+    }
+    for c in s.pages.work.cases {
+        if c.id == key {
+            if (proj.is_empty() || c.project == proj) && s.seat_of(c.project) == seat { return c.d.clone() }
+        }
+    }
     .None
 }
 
@@ -69,16 +265,27 @@ pub fn App.pull_known(s: App, key: str) -> Option<Detail> {
 /// Asks once for how the issues and pull requests of the open thread stand.
 pub fn App.ties_want(mut s: App) {
     if s.shell == 0 || s.lost { return }
+    let batch_summaries: Vec<(str, str, TicketTie)> = []
     for (thread, ties) in s.pages.work.ties.entries() {
         let at = s.thread_at(thread)
         if at == std.u64.MAX || s.threads[at].archived || s.threads[at].settled { continue }
+        let seat = s.threads[at].host.clone()
         for t in ties.tickets {
             let key = t.key()
-            if s.pages.work.eager.contains(key) || s.ticket_known(key) is .Some(_) { continue }
-            s.pages.work.eager.push(key.clone())
-            let c = Case.of(key)
-            c.project = t.projectId.clone() ?? s.threads[at].project.clone()
-            let _ = s.ask("work:case:early:$key", "issues.detail", "{${c.where()}}")
+            let proj = t.projectId.clone() ?? s.threads[at].project.clone()
+            let skey = summary_cache_key(seat, proj, key)
+            if t.tracker == "gitlab" && s.can_gitlab_summaries(seat) {
+                if s.ticket_known_at(seat, proj, key) is .Some(_) || s.ticket_summary_at(seat, proj, key) is .Some(_) { continue }
+                if s.pages.work.summary_pending.contains(skey) { continue }
+                if s.pages.work.summary_retry_at.lookup(skey) is .Some(until) { if s.now < until { continue } }
+                batch_summaries.push((seat.clone(), proj, t.clone()))
+            } else {
+                if s.pages.work.eager.contains(key) || s.ticket_known_at(seat, proj, key) is .Some(_) { continue }
+                s.pages.work.eager.push(key.clone())
+                let c = Case.of(key)
+                c.project = proj
+                let _ = s.ask_at(seat, "work:case:early:$key", "issues.detail", "{${c.where()}}")
+            }
         }
         if thread != s.open { continue }
         for t in ties.pulls {
@@ -95,6 +302,7 @@ pub fn App.ties_want(mut s: App) {
             let _ = s.ask("work:one:early-checks:$key", "pullRequests.checks", "{${o.where()}}")
         }
     }
+    if !batch_summaries.is_empty() { s.summaries_ask(batch_summaries) }
 }
 
 // Marks on a thread's row
@@ -124,7 +332,12 @@ pub fn App.ties_marks(s: App, id: str, t: Ties) -> str {
         let mark = "circle-dot"
         let tone = "text-muted-foreground"
         let say = "Issue ${first.displayKey}: ${first.title}"
-        if t.tickets.len() == 1 { if s.ticket_known(first.key()) is .Some(d) { let (a, b, c) = d.state.look(); mark = a.clone(); tone = b.clone(); say = "$say, ${lower(c)}" } } else { say = "${t.tickets.len()} linked issues" }
+        if t.tickets.len() == 1 {
+            let proj = first.projectId.clone() ?? s.thread_project(id)
+            let seat = s.work_thread_seat(id)
+            if s.ticket_known_at(seat, proj, first.key()) is .Some(d) { let (a, b, c) = d.state.look(); mark = a.clone(); tone = b.clone(); say = "$say, ${lower(c)}" }
+            else if s.ticket_summary_at(seat, proj, first.key()) is .Some(m) { let (a, b, c) = m.state.look(); mark = a.clone(); tone = b.clone(); say = "Issue ${first.displayKey}: ${m.title}, ${lower(c)}" }
+        } else { say = "${t.tickets.len()} linked issues" }
         h.push(w_mark("work-ties", id, say, mark, tone, if t.tickets.len() == 1 { first.displayKey.replace("#", "") } else { "+${t.tickets.len()}" }, "min-w-0 max-w-max shrink basis-[4.875rem] grow", ""))
     }
     h
@@ -169,11 +382,15 @@ pub fn App.work_tied(s: App, plain: str) -> str {
     for x in t.tickets {
         m += 1
         if m > 1 && !opened { break }
-        let known = s.ticket_known(x.key())
         let mark = w_icon("circle-dot", "size-4 shrink-0 text-muted-foreground")
         let more = ""
-        if known is .Some(d) { let (i, c, word) = d.state.look(); mark = named_icon(i, "size-4 shrink-0 mt-px $c", lower(word)); more = v_ticket_facts(d) }
-        h.push_str("<div class=\"pb-1.5\">${w_link(p_work_c_b_issue(), "work-tie", "${s.open} ${x.key()}", x.url, "Issue ${x.displayKey}: ${x.title}", "data-work-peek=\"ticket ${esc(x.key())}\" data-work-side=\"top-start\"", "$mark<span class=\"min-w-0 flex-1 line-clamp-2 whitespace-normal text-start leading-4.5\" dir=\"ltr\">${esc(x.title)}</span>")}<div class=\"flex h-5 min-w-0 items-center gap-1.5 ps-9 pe-2.5 text-xs text-muted-foreground\"><span aria-hidden=\"true\" class=\"shrink-0 tabular-nums\">${esc(x.displayKey)}</span>${w_forge(x.tracker, "size-3 shrink-0")}$more</div></div>")
+        let xtitle = x.title.clone()
+        let xproj = x.projectId.clone() ?? s.thread_project(s.open)
+        let xseat = s.work_thread_seat(s.open)
+        let known = s.ticket_known_at(xseat, xproj, x.key())
+        if known is .Some(d) { let (i, c, word) = d.state.look(); mark = named_icon(i, "size-4 shrink-0 mt-px $c", lower(word)); more = v_ticket_facts(d); xtitle = d.title.clone() }
+        else if s.ticket_summary_at(xseat, xproj, x.key()) is .Some(m) { let (i, c, word) = m.state.look(); mark = named_icon(i, "size-4 shrink-0 mt-px $c", lower(word)); more = v_summary_facts(m.assignees, m.commentCount); xtitle = m.title.clone() }
+        h.push_str("<div class=\"pb-1.5\">${w_link(p_work_c_b_issue(), "work-tie", "${s.open} ${x.key()}", x.url, "Issue ${x.displayKey}: $xtitle", "data-work-peek=\"ticket ${esc(x.key())}\" data-work-side=\"top-start\"", "$mark<span class=\"min-w-0 flex-1 line-clamp-2 whitespace-normal text-start leading-4.5\" dir=\"ltr\">${esc(xtitle)}</span>")}<div class=\"flex h-5 min-w-0 items-center gap-1.5 ps-9 pe-2.5 text-xs text-muted-foreground\"><span aria-hidden=\"true\" class=\"shrink-0 tabular-nums\">${esc(x.displayKey)}</span>${w_forge(x.tracker, "size-3 shrink-0")}$more</div></div>")
     }
     if t.tickets.len() > 1 { h.push_str(w_more(t.tickets.len() - 1, opened, "issues")) }
     "${html[0..end]}${h.to_str() ?? ""}${html[end..html.len()]}"
@@ -238,17 +455,19 @@ priv fn p_work_c_b_eye() -> str { p_work_c_b_merge().replace(MERGE_TONE, "hover:
 priv fn w_more(left: u64, on: bool, what: str) -> str { w_btn(p_work_c_b_more(), "work-tie-more", what, "", "aria-expanded=\"$on\"", "${w_icon(if on { "chevron-up" } else { "chevron-down" }, "size-4 shrink-0")}${if on { "Show less" } else { "Show $left more" }}") }
 
 /// Who has an issue and how much was said on it.
-priv fn v_ticket_facts(d: TicketDetail) -> str {
+priv fn v_summary_facts(assignees: Vec<Actor>, comment_count: i64) -> str {
     let h = ""
-    if !d.assignees.is_empty() {
+    if !assignees.is_empty() {
         let names = ""
         let faces = ""
-        for i in 0..d.assignees.len() { if !names.is_empty() { names.push(", ") }; names.push(d.assignees[i].login.clone()); if i < 3 { faces.push(w_face(d.assignees[i].login, "size-4 ring-1 ring-background")) } }
-        h.push("<span role=\"img\" aria-label=\"Assignees: ${esc(names)}\" class=\"flex shrink-0 items-center gap-1\"><span class=\"flex items-center -space-x-1\">$faces</span>${if d.assignees.len() > 3 { "<span aria-hidden=\"true\">+${d.assignees.len() - 3}</span>" } else { "" }}</span>")
+        for i in 0..assignees.len() { if !names.is_empty() { names.push(", ") }; names.push(assignees[i].login.clone()); if i < 3 { faces.push(w_face(assignees[i].login, "size-4 ring-1 ring-background")) } }
+        h.push("<span role=\"img\" aria-label=\"Assignees: ${esc(names)}\" class=\"flex shrink-0 items-center gap-1\"><span class=\"flex items-center -space-x-1\">$faces</span>${if assignees.len() > 3 { "<span aria-hidden=\"true\">+${assignees.len() - 3}</span>" } else { "" }}</span>")
     }
-    if d.commentCount > 0 { h.push("<span role=\"img\" aria-label=\"${d.commentCount} ${if d.commentCount == 1 { "comment" } else { "comments" }}\" class=\"inline-flex shrink-0 items-center gap-0.5 tabular-nums\">${w_icon("message-square", "size-3")}<span aria-hidden=\"true\">${commas(d.commentCount)}</span></span>") }
+    if comment_count > 0 { h.push("<span role=\"img\" aria-label=\"$comment_count ${if comment_count == 1 { "comment" } else { "comments" }}\" class=\"inline-flex shrink-0 items-center gap-0.5 tabular-nums\">${w_icon("message-square", "size-3")}<span aria-hidden=\"true\">${commas(comment_count)}</span></span>") }
     h
 }
+
+priv fn v_ticket_facts(d: TicketDetail) -> str { v_summary_facts(d.assignees, d.commentCount) }
 
 // Tabs beside a thread
 
@@ -379,25 +598,39 @@ const TIE_ROW: str = "group/pr-row flex w-full items-center gap-2 rounded-md py-
 
 priv fn App.v_ticket_tie(s: App, x: TicketTie) -> str { s.v_ticket_of(x, s.open) }
 
-/// A link to an issue: a row of its own, which opens beside this thread.
+/// A link to an issue: a row of its own, which opens beside this thread, with an unlink action scoped to `thread`.
 pub fn App.v_ticket_of(s: App, x: TicketTie, thread: str) -> str {
-    let title = if s.ticket_known(x.key()) is .Some(d) { d.title.clone() } else { x.title.clone() }
-    "<a href=\"${esc(x.url)}\" target=\"_blank\" rel=\"noopener noreferrer\" data-k=\"${esc(x.key())}\" data-act=\"work-tie\" data-id=\"${esc(thread)} ${esc(x.key())}\" aria-label=\"Issue ${esc(x.displayKey)}: ${esc(title)}\" class=\"$TIE_ROW px-2 hover:bg-accent/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring\">${s.ticket_lines(x)}</a>"
+    let proj = x.projectId.clone() ?? s.thread_project(thread)
+    let seat = s.work_thread_seat(thread)
+    let title = if s.ticket_known_at(seat, proj, x.key()) is .Some(d) { d.title.clone() } else if s.ticket_summary_at(seat, proj, x.key()) is .Some(m) { m.title.clone() } else { x.title.clone() }
+    let off = w_btn("${p_work_c_icon_xs()} shrink-0 opacity-0 group-hover/pr-row:opacity-100 focus-visible:opacity-100", "work-tie-issue-off", "$thread\t${x.key()}", "Unlink from thread", "data-work-tip=\"Unlink from thread\"", w_icon("link-2-off", "size-3.5"))
+    "<div data-k=\"${esc(x.key())}\" class=\"$TIE_ROW px-2 hover:bg-accent/60\"><a href=\"${esc(x.url)}\" target=\"_blank\" rel=\"noopener noreferrer\" data-act=\"work-tie\" data-id=\"${esc(thread)} ${esc(x.key())}\" aria-label=\"Issue ${esc(x.displayKey)}: ${esc(title)}\" class=\"flex min-w-0 flex-1 items-center gap-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring\">${s.ticket_lines_for(x, thread)}</a>$off</div>"
 }
 
-pub fn App.ticket_lines(s: App, x: TicketTie) -> str {
+pub fn App.ticket_lines(s: App, x: TicketTie) -> str { s.ticket_lines_for(x, s.open) }
+
+pub fn App.ticket_lines_for(s: App, x: TicketTie, thread: str) -> str {
     let mark = w_icon("circle-dot", "size-4 shrink-0 text-muted-foreground")
     let facts = ""
     let who = ""
     let when = x.linkedAt.clone()
     let title = x.title.clone()
-    if s.ticket_known(x.key()) is .Some(d) {
+    let proj = x.projectId.clone() ?? s.thread_project(thread)
+    let seat = s.work_thread_seat(thread)
+    if s.ticket_known_at(seat, proj, x.key()) is .Some(d) {
         let (i, c, word) = d.state.look()
         mark = named_icon(i, "size-4 shrink-0 $c", lower(word))
         facts = v_ticket_facts(d)
         title = d.title.clone()
         when = d.updatedAt.clone()
         if d.author is .Some(a) { who = w_person(a.login) }
+    } else if s.ticket_summary_at(seat, proj, x.key()) is .Some(m) {
+        let (i, c, word) = m.state.look()
+        mark = named_icon(i, "size-4 shrink-0 $c", lower(word))
+        facts = v_summary_facts(m.assignees, m.commentCount)
+        title = m.title.clone()
+        when = m.updatedAt.clone()
+        if m.author is .Some(a) { who = w_person(a.login) }
     }
     "$mark<span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-1.5\"><span class=\"shrink-0 font-mono text-xs tabular-nums text-muted-foreground\">${esc(x.displayKey)}</span><span class=\"min-w-0 truncate text-sm\" dir=\"ltr\">${esc(title)}</span>${if facts.is_empty() { "" } else { "<span class=\"ml-auto flex shrink-0 items-center gap-1.5 text-2xs\">$facts</span>" }}</span><span class=\"flex min-w-0 items-center gap-1.5 overflow-hidden text-2xs text-muted-foreground\">$who${w_forge(x.tracker, "size-3 shrink-0")}<span class=\"truncate\">${esc(x.scope)}</span><span class=\"ml-auto shrink-0 whitespace-nowrap tabular-nums\">${since(iso_ms(when), s.now)}</span></span></span>"
 }
@@ -510,8 +743,32 @@ priv fn App.tie_home(s: App) -> str {
 }
 
 pub fn App.tie_send(mut s: App, what: str, body: str) {
-    let id = "hemo-${s.nonce}-${s.next}"
-    let _ = s.ask("work:tie:$what", "orchestration.dispatchCommand", "{\"type\":\"thread.pull-request.$what\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},$body}")
+    let seat = s.work_thread_seat(s.open)
+    let id = s.work_cmd_id(seat)
+    let _ = s.ask_at(seat, "work:tie:$what", "orchestration.dispatchCommand", "{\"type\":\"thread.pull-request.$what\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},$body}")
+}
+
+/// Dispatches `thread.pull-request.watch` for a linked pull request on a thread.
+pub fn App.tie_watch(mut s: App, thread_id: str, p: PullTie, watching: bool, until: str) {
+    let seat = s.work_thread_seat(thread_id)
+    let id = s.work_cmd_id(seat)
+    let pending: Option<bool> = if watching {
+        if s.pull_known(p.key()) is .Some(d) { .Some(checks_state(d.checks) == "pending") } else { .None }
+    } else { .None }
+    let ended: Option<str> = if watching {
+        let wkey = "$thread_id|${pull_canonical_id(p.host, p.repository, p.number)}"
+        if s.pages.work.watch_ended.lookup(wkey) is .Some(st) { .Some(st) } else { .None }
+    } else { .None }
+    let payload = cmd_thread_pr_watch(id, thread_id, p.host, p.repository, p.number, watching, until, pending, ended)
+    let _ = s.ask_at(seat, "work:tie:watch", "orchestration.dispatchCommand", payload)
+}
+
+/// Dispatches `thread.issue.unlink` for a linked issue on a thread.
+pub fn App.tie_issue_unlink(mut s: App, thread_id: str, x: TicketTie) {
+    let seat = s.work_thread_seat(thread_id)
+    let id = s.work_cmd_id(seat)
+    let payload = cmd_thread_issue_unlink(id, thread_id, x.tracker, x.host, x.scope, x.key)
+    let _ = s.ask_at(seat, "work:tie:issue-unlink", "orchestration.dispatchCommand", payload)
 }
 
 pub fn App.ties_event(mut s: App, name: str, id: str, value: str) -> bool {
@@ -558,10 +815,21 @@ pub fn App.ties_event(mut s: App, name: str, id: str, value: str) -> bool {
             let (host, repo, n, url) = tie_of(s.pages.work.tie_new, s.tie_home())
             if n == 0 { s.pages.work.tie_error = tie_wrong(s.pages.work.tie_new, s.tie_home()); return true }
             s.pages.work.tie_busy = true
-            s.tie_send("link", "\"host\":${quote(host)},\"repository\":${quote(repo)},\"number\":$n,\"url\":${quote(url)},\"source\":\"manual\"")
+            let home = repo_web_url_if_matching(s.tie_home(), host, repo)
+            let seat = s.work_thread_seat(s.open)
+            let cmd_id = s.work_cmd_id(seat)
+            let payload = cmd_thread_pr_link(cmd_id, s.open, host, repo, n, url, "manual", home)
+            let _ = s.ask_at(seat, "work:tie:link", "orchestration.dispatchCommand", payload)
         },
-        "work-tie-off" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { s.tie_send("unlink", "\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number}") } } },
-        "work-tie-watch" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { s.tie_send("watch", "\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number},\"watching\":${p.watch is .None}") } } },
+        "work-tie-off" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { let seat = s.work_thread_seat(s.open); let cmd_id = s.work_cmd_id(seat); let _ = s.ask_at(seat, "work:tie:unlink", "orchestration.dispatchCommand", cmd_thread_pr_unlink(cmd_id, s.open, p.host, p.repository, p.number)) } } },
+        "work-tie-issue-off" => {
+            s.close_layer()
+            let cut = id.find("\t") ?? std.u64.MAX
+            let (target, key) = if cut != std.u64.MAX { (id[0..cut].clone(), id[cut + 1..id.len()].clone()) } else { (s.open.clone(), id.clone()) }
+            for x in s.ties_of(target).tickets { if x.key() == key { s.tie_issue_unlink(target.clone(), x) } }
+        },
+        "work-tie-watch" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { s.tie_watch(s.open.clone(), p, p.watch is .None, "") } } },
+        "work-tie-watch-merged" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { s.tie_watch(s.open.clone(), p, true, "merged") } } },
         _ => { return false },
     }
     true
@@ -570,7 +838,7 @@ pub fn App.ties_event(mut s: App, name: str, id: str, value: str) -> bool {
 pub fn App.ties_ended(mut s: App, kind: str, why: str) {
     let what: str = kind[9..kind.len()].clone()
     if what == "link" { s.pages.work.tie_busy = false; if why.is_empty() { if s.kit.layer == "menu:work-tie-new" { s.close_layer() } } else if s.kit.layer == "menu:work-tie-new" { s.pages.work.tie_error = why.clone() } else { s.work_say("Unable to link pull request\n$why", false) }; return }
-    if !why.is_empty() { s.work_say(if what == "unlink" { "Unable to unlink pull request\n$why" } else { why.clone() }, false) }
+    if !why.is_empty() { s.work_say(if what == "unlink" { "Unable to unlink pull request\n$why" } else if what == "issue-unlink" { "Could not unlink the issue\n$why" } else { why.clone() }, false) }
 }
 
 pub fn App.ties_layer(s: App) -> str {
@@ -589,7 +857,14 @@ pub fn App.ties_layer(s: App) -> str {
                 let (state, _) = p.stand()
                 rows.push(w_item("work-copy", p.url, "", "${w_icon("link", "size-3.5")}Copy link"))
                 rows.push(w_item("work-tie", "${s.open} $id", "", "${w_icon("arrow-up-right", "size-3.5")}Open"))
-                if state == "open" { rows.push(w_item("work-tie-watch", id, "", if p.watch is .Some(_) { "${w_icon("eye-off", "size-3.5")}Stop watching" } else { "${w_icon("eye", "size-3.5")}Watch for changes" })) }
+                if state == "open" {
+                    if p.watch is .Some(_) {
+                        rows.push(w_item("work-tie-watch", id, "", "${w_icon("eye-off", "size-3.5")}Stop watching"))
+                    } else {
+                        rows.push(w_item("work-tie-watch", id, "", "${w_icon("eye", "size-3.5")}Watch for changes"))
+                        rows.push(w_item("work-tie-watch-merged", id, "", "${w_icon("git-merge", "size-3.5")}Watch for changes (Merged)"))
+                    }
+                }
                 rows.push(w_item("work-tie-off", id, "", "${w_icon("unlink-2", "size-3.5")}${if p.source == "stack" { "Dismiss from thread" } else { "Unlink from thread" }}"))
             } }
             w_menu(s.hang(w.spot, 124, true), rows)
