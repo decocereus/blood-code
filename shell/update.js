@@ -15,14 +15,14 @@ const install = async (to, said) => {
   } catch (e) { localStorage.removeItem(KEPT); not('Could not install update', words(e), 'Install failed.') } finally { off?.() }
 }
 const download = async loud => {
-  try { const r = await bridge.downloadUpdate(); tell(r.state); if (!r.completed && (r.accepted ? r.state?.message : loud)) not('Could not download update', r.state?.message, 'An unexpected error occurred.') } catch (e) { not('Could not start update download', words(e), 'An unexpected error occurred.') }
+  try { const r = await bridge.downloadUpdate(); tell(r.state); if (r.completed && loud === 2) app.event('up-app-got'); if (!r.completed && (r.accepted ? r.state?.message : loud)) not('Could not download update', r.state?.message, 'An unexpected error occurred.') } catch (e) { not('Could not start update download', words(e), 'An unexpected error occurred.') }
 }
 const look = async loud => {
   try { const r = await bridge.checkForUpdate(); tell(r.state); if (!r.checked && loud) not('Could not check for updates', r.state?.message, 'Automatic updates are not available in this build.') } catch (e) { if (loud) not('Could not check for updates', words(e), 'Update check failed.') }
 }
 extra['up-app'] = v => {
   const [what, to, said] = v.split('\t'); if (!bridge) return
-  if (what === 'install') install(to, said); else if (what === 'look' || what === 'look-quiet') look(what === 'look'); else download(what === 'download-say')
+  if (what === 'install') install(to, said); else if (what === 'look' || what === 'look-quiet') look(what === 'look'); else download(what === 'download-tell' ? 2 : what === 'download-say')
 }
 if (bridge?.getUpdateState) {
   bridge.getUpdateState().then(s => {

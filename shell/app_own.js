@@ -12,6 +12,8 @@ const does = {
 if (bridge) {
   const can = [typeof bridge.cliCommand?.getState === 'function' && 'cli', has('setLocalEnvironmentEnabled') && 'local', has('getServerExposureState', 'getAdvertisedEndpoints', 'setServerExposureMode', 'setTailscaleServeEnabled') && 'net', has('chooseCustomFrontend', 'restoreBundledFrontend') && 'front', has('setUpdateChannel') && 'track'].filter(Boolean).join(' ')
   Object.assign(extra, {
+    'mac-theme': to => has('setTheme') && bridge.setTheme(to).catch(e => console.warn('theme', e)),
+    'mac-notes': async url => { let ok; try { ok = await bridge.openExternal(url) } catch { } if (!ok) app.event('desk-cannot', '', 'Unable to open release notes') },
     'mac-read': what => (what === 'cli' ? cli() : net()).catch(e => app.event('mac-wrong', what + ' read', words(e))),
     'mac-do': async v => { const d = JSON.parse(v), [what, how] = d.do.split(' '); try { await does[what](d, how); app.event('mac-done', what) } catch (e) { app.event('mac-wrong', d.do, words(e)) } },
     'mac-track': async v => { const { channel, version } = JSON.parse(v); try { app.event('mac-track-set', '', JSON.stringify(await bridge.setUpdateChannel(channel, version ?? undefined))) } catch (e) { app.event('mac-track-not', '', words(e)) } },
