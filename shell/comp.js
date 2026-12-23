@@ -89,3 +89,6 @@ document.addEventListener('paste', e => {
   e.preventDefault(); e.stopImmediatePropagation(); if (paste === 'no') return
   const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); extra.hold([f]).then(() => app.event('comp-pasted', f.name, String(f.size)))
 }, true)
+// Shift adds a model to the chosen ones of a new thread.
+document.addEventListener('click', e => { const r = e.shiftKey && e.target.closest?.('[data-model-picker-content] [data-act]'); if (r?.dataset.act === 'menus-model') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many', r.dataset.id) } }, true)
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.shiftKey && !e.isComposing && e.target.dataset?.input === 'menus-find' && find('[data-model-picker-content]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many-hot') } }, true)

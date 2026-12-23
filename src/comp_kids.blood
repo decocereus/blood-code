@@ -1,0 +1,244 @@
+/// Threads another thread started: the bar in place of the message box where nobody can write, what they ask to be allowed
+/// above the message box of the thread they belong to, why a side chat cannot start, and a stop the agent does not answer.
+namespace hemo
+
+/// What a thread started here asks to be allowed: the thread, the item that asks and its words as the server sent them.
+pub struct KidAsk { thread: str, item: Item, raw: str }
+
+/// The turn of the open thread when it has no runs of its own, the approvals of its children, which of them were asked for
+/// at what moment, answers that failed, and the thread whose agent is stopped by force.
+pub struct Kids { root: str, asks: Vec<KidAsk>, seen: Map<str, i64>, bad: Map<str, str>, forcing: str }
+
+pub fn Kids.new() -> Kids { Kids { root: "", asks: [], seen: Map.new(), bad: Map.new(), forcing: "" } }
+
+// A subagent its provider runs
+
+/// True for a thread the provider itself keeps: it takes no messages.
+pub fn Thread.deaf(t: Thread) -> bool { t.relation == "subagent" && t.maker == "provider" }
+
+priv fn App.deaf_now(s: App) -> bool { let t = s.thread_at(s.open); t != std.u64.MAX && s.threads[t].deaf() }
+
+pub fn App.kid_node(mut s: App, raw: str) { if field(raw, "kind") == "root_turn" && field(raw, "runId").is_empty() { s.comp.kids.root = raw.clone() } }
+
+/// Reads the turn out of a whole thread.
+pub fn App.kid_shot(mut s: App, p: str) {
+    s.comp.kids.root = ""
+    s.comp.kids.seen = Map.new()
+    for x in members(inner(p, "nodes")) { s.kid_node(x) }
+}
+
+/// "Working 12s", "Completed in 2m 5s", "Failed".
+pub fn kid_said(root: str, now: i64) -> str {
+    if root.is_empty() { return "Starting" }
+    let status = field(root, "status")
+    let name = match status { "idle" => "Idle", "pending" => "Working", "running" => "Working", "waiting" => "Waiting", "completed" => "Completed", "interrupted" => "Interrupted", "failed" => "Failed", _ => "Cancelled" }
+    let live = agent_busy(status)
+    let from = field(root, "startedAt")
+    let to = field(root, "completedAt")
+    if (!live && status != "completed") || from.is_empty() || (!live && to.is_empty()) { return name.clone() }
+    if live { "$name ${span(now - iso_ms(from))}" } else { "$name in ${span(iso_ms(to) - iso_ms(from))}" }
+}
+
+priv fn App.v_deaf(s: App) -> str {
+    let t: view Thread = s.threads[s.thread_at(s.open)]
+    let effort = ""
+    let p = s.pick_now()
+    for r in s.traits_now() { if effort.is_empty() && r.reasoning && !r.toggle && p.ids.contains(r.id) { effort = r.said() } }
+    let model = if s.card(t.agent, t.model) is .Some(c) { c.short.clone() } else { s.model_name(t.agent, t.model) }
+    let said = kid_said(s.comp.kids.root, s.now)
+    let up = if t.parent.is_empty() || (s.panel.alone && s.panel.one == t.parent) { "" } else { v_button("ghost:sm", "comp-parent", t.parent, "", "${icon("arrow-up-left", "")}<span class=\"@max-[320px]/composer-surface:sr-only\">Open parent</span>") }
+    "<div class=\"flex min-h-12 items-center gap-3 rounded-2xl py-2 ps-5 pe-2 text-sm\"><div class=\"flex min-w-0 flex-1 items-center gap-3 @max-[560px]/composer-surface:flex-col @max-[560px]/composer-surface:items-start @max-[560px]/composer-surface:gap-0.5\"><span class=\"flex min-w-0 max-w-full items-center gap-2\">${s.agent_face(t.agent, "h-4 shrink-0", "size-4", "", true)}<span class=\"min-w-0 truncate font-medium text-foreground\">${esc(model)}</span>${if effort.is_empty() { "" } else { "<span class=\"shrink-0 text-muted-foreground\">${esc(effort)}</span>" }}</span><span aria-hidden=\"true\" class=\"min-w-0 max-w-full truncate text-muted-foreground tabular-nums @max-[560px]/composer-surface:text-xs\">$said</span></div><span role=\"status\" class=\"sr-only\">${esc(model)}${if effort.is_empty() { "" } else { ", ${esc(effort)}" }} subagent: ${kid_said(s.comp.kids.root.replace("startedAt", "began"), s.now)}</span><span class=\"shrink-0 text-muted-foreground @max-[640px]/composer-surface:sr-only\">Runs on its own</span>$up</div><style>[data-chat-composer-form],[data-r=strip]{display:none!important}</style>"
+}
+
+// What the threads below ask
+
+/// The approvals of every thread below the open one.
+priv fn App.kids_asking(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let over: Vec<str> = [s.open.clone()]
+    let k: u64 = 0
+    while k < over.len() {
+        for i in 0..s.threads.len() {
+            let t: view Thread = s.threads[i]
+            if t.parent != over[k] || !t.beside() || !t.host.is_empty() || over.contains(t.id) { continue }
+            over.push(t.id.clone())
+            if !t.request.is_empty() && t.request != "user_input" { out.push(i) }
+        }
+        k += 1
+    }
+    out
+}
+
+/// Asks what a waiting child wants, again when it changed.
+priv fn App.kids_step(mut s: App) {
+    if s.open.is_empty() || s.lost { if !s.comp.kids.asks.is_empty() { s.comp.kids.asks = [] }; return }
+    let want: Vec<(str, i64)> = [(s.threads[i].id.clone(), s.threads[i].updated) for i in s.kids_asking()]
+    if !s.comp.kids.asks.is_empty() { s.comp.kids.asks.retain { a => want.any({ w => w.0 == a.thread }) } }
+    for (id, at) in want {
+        if s.comp.kids.seen.lookup(id) is .Some(v) { if v == at { continue } }
+        s.comp.kids.seen.insert(id.clone(), at)
+        let _ = s.ask("comp:kid:$id", "orchestration.getThreadProjection", "{\"threadId\":${quote(id)},\"fields\":[\"runtimeRequests\",\"turnItems\"]}")
+    }
+}
+
+pub fn App.kid_asked(mut s: App, thread: str, raw: str) {
+    s.comp.kids.asks.retain { a => a.thread != thread }
+    let live: Vec<str> = []
+    for r in members(inner(raw, "runtimeRequests")) { if field(r, "status") == "pending" { live.push(field(r, "id")); s.allow_asked(r) } }
+    for x in members(inner(raw, "turnItems")) {
+        if field(x, "type") != "approval_request" || !live.contains(field(x, "requestId")) { continue }
+        let it = (try { read_item(std.json.Cursor.new(std.bytes.of_str(x)))? } catch { std.json.Bad { .. } => { continue } })
+        s.talk.allow.raws.insert(it.request.clone(), x.clone())
+        s.comp.kids.asks.push(KidAsk { thread: thread.clone(), item: move it, raw: x.clone() })
+    }
+}
+
+/// The thread a request belongs to: a child's, else the open one.
+pub fn App.kid_of(s: App, request: str) -> str { for a in s.comp.kids.asks { if a.item.request == request { return a.thread.clone() } }; s.open.clone() }
+
+/// An answer to a child's request came back. True when it was one.
+pub fn App.kid_ended(mut s: App, request: str, why: str) -> bool {
+    if s.kid_of(request) == s.open { return false }
+    if why.is_empty() { let _ = s.comp.kids.bad.remove(request); s.comp.kids.asks.retain { a => a.item.request != request } } else { s.comp.kids.bad.insert(request.clone(), why.clone()) }
+    true
+}
+
+pub fn App.v_kid(s: App, a: KidAsk) -> str {
+    let at = s.thread_at(a.thread)
+    let title = if at == std.u64.MAX { "Subagent" } else { s.threads[at].title.clone() }
+    let hooks = inner(a.raw, "pushHooks")
+    let note = "mt-2 text-muted-foreground"
+    let h = "<section aria-label=\"Approval from ${esc(title)}\" class=\"rounded-lg border border-border bg-background p-3 text-xs\" data-k=\"kid:${esc(a.item.request)}\"><p class=\"mb-2 font-medium\">Approval needed from ${now_btn("panel-tab", "chat:${a.thread}", esc(title), "")}</p>"
+    if hooks.is_empty() { h.push(v_allow_text(if a.item.text.is_empty() { a.item.title } else { a.item.text }, "", true)) } else { h.push("<p class=\"mb-1\">Run this repository's push hooks?</p>${v_allow_hooks(hooks)}") }
+    let app = field(a.raw, "appName")
+    if !app.is_empty() { h.push("<p class=\"$note\">${esc(app)}</p>") }
+    let (_, how) = s.talk.allow.stands.get(a.item.request) ?? ("pending", "live")
+    if how != "live" { h.push("<p class=\"mt-2 text-warning\">Provider process is gone. Interrupt or restart the child thread to respond.</p>") }
+    let why = field(a.raw, "reason")
+    if !why.is_empty() { h.push("<p class=\"$note\">${esc(why)}</p>") }
+    let over = field(a.raw, "fullAccessOverride")
+    if !over.is_empty() { h.push("<p class=\"$note\">${allow_over(over)}</p>") }
+    h.push("<div class=\"mt-2 flex flex-wrap gap-2\">${s.v_allow_acts(a.item.request, how != "live")}</div>")
+    if s.comp.kids.bad.lookup(a.item.request) is .Some(bad) { h.push("<p role=\"alert\" class=\"mt-2 text-destructive\">${esc(bad)}</p>") }
+    "$h</section>"
+}
+
+// Side chats
+
+/// Why a side chat cannot start from here, "" when it can.
+pub fn App.side_off(s: App) -> str {
+    let at = s.thread_at(s.open)
+    if at != std.u64.MAX && s.threads[at].relation == "side" { return "Side chats cannot start side chats." }
+    if at != std.u64.MAX && (s.threads[at].relation == "subagent" || !s.threads[at].woe.from.is_empty()) { return "Subagent threads cannot start side chats." }
+    let env = s.set_data("config.environment")
+    if env.is_empty() { return "Side chats are not ready yet. Try again in a moment." }
+    if json_at(env, "capabilities.sideChats") != "true" { return "Update this environment's T3 Code server to use side chats." }
+    if at == std.u64.MAX { return "Side chats start after the first message." }
+    let setup = s.setup_shown()
+    if s.threads[at].worktree.is_empty() && !setup.is_empty() && field(setup, "phase") == "running" && !setup_handed(setup) { return "Available once the thread's worktree is set up." }
+    ""
+}
+
+/// Says why, when a side chat cannot start. True when it cannot.
+pub fn App.side_told(mut s: App) -> bool {
+    let no = s.side_off()
+    if no.is_empty() { return false }
+    s.work_tell("Side chat not started\n$no", "warning")
+    true
+}
+
+// What went wrong with the open thread or the new one, on top of the page until it is put away or the next message goes
+
+pub fn App.comp_woe(mut s: App, thread: str, why: str) { s.comp.woes.insert(if thread.is_empty() { "new:${s.home}" } else { thread.clone() }, why.clone()) }
+
+priv fn App.woe_key(s: App) -> str { if s.open.is_empty() { "new:${s.home}" } else { s.open.clone() } }
+
+pub fn App.woe_off(mut s: App) { let k = s.woe_key(); let _ = s.comp.woes.remove(k) }
+
+pub fn App.v_woe(s: App) -> str { if s.comp.woes.lookup(s.woe_key()) is .Some(w) { v_alert_box(w, false, "", s.unfolded.contains("alert:woe"), "woe") } else { "" } }
+
+/// A new worktree needs a branch to start from.
+pub fn App.base_lacks(mut s: App) -> bool {
+    if !s.open.is_empty() || !s.menus.spot.fresh || !s.menus.spot.tree.is_empty() || !s.base_ref().is_empty() || s.no_repo() { return false }
+    s.comp_woe("", "Select a base branch before sending in New worktree mode.")
+    true
+}
+
+// A stop that takes long
+
+/// The stop the open thread's agent has not finished: its turn, since when, and whether the agent stopped answering.
+pub fn App.halting(s: App) -> Option<(str, i64, bool)> {
+    let on = std.u64.MAX
+    let last = std.u64.MAX
+    for i in 0..s.runs.len() { if s.runs[i].status == "queued" { continue }; last = i; if one_of("preparing starting running", s.runs[i].status) { on = i } }
+    let at = if on == std.u64.MAX { last } else { on }
+    if at == std.u64.MAX { return .None }
+    let run: view str = s.runs[at].id
+    let found = std.u64.MAX
+    for i in 0..s.items.len() {
+        let it: view Item = s.items[i]
+        if it.run != run || it.status == "cancelled" { continue }
+        if it.kind == "run_interrupt_result" { return .None }
+        if it.kind == "run_interrupt_request" { found = i }
+    }
+    if found == std.u64.MAX { return .None }
+    let raw = s.fact_raw(s.items[found].id)
+    let dead = !field(raw, "unresponsiveAt").is_empty()
+    if on == std.u64.MAX && (!dead || s.talk.kin.duties.is_empty()) { return .None }
+    let since = if s.items[found].at > 0 { s.items[found].at } else { iso_ms(field(raw, "updatedAt")) }
+    .Some((run.to_owned(), since, dead))
+}
+
+pub fn App.v_halting(s: App, run: str, since: i64, dead: bool) -> str {
+    let acts = "<span class=\"tabular-nums\">${span(s.now - since)}</span>"
+    let can = json_at(s.set_data("config.environment"), "capabilities.threadForceStop") == "true"
+    if dead && can { let on = s.comp.kids.forcing == s.open; acts.push(now_btn("comp-force", run, if on { "Force stopping..." } else { "Force stop" }, if on { " disabled=\"\"" } else { "" })) }
+    if dead { now_line(icon("triangle-alert", "text-warning-foreground"), "Agent not responding to Stop", "It may be short on memory. Force stop kills its processes.", acts, "", true) } else { now_line(icon("circle-stop", ""), "Stopping", "", acts, "", false) }
+}
+
+/// The server stopped the agent by force, or its process goes on for others.
+pub fn App.forced(mut s: App, raw: str) {
+    s.comp.kids.forcing = ""
+    let n = members(inner(raw, "sharedWithThreadIds")).len()
+    match field(raw, "outcome") {
+        "releasing" => s.work_tell("Turn stopped; the agent is still shutting down", "info"),
+        "shared" => s.work_tell("Turn stopped; the agent process kept running\n${if n == 0 { "It is shared with other working threads. Stop those to free it." } else if n == 1 { "It is shared with 1 working thread. Stop that thread to free it." } else { "It is shared with $n working threads. Stop those to free it." }}", "info"),
+        _ => {},
+    }
+}
+
+// All of it
+
+pub fn App.kids_answer(mut s: App, kind: str, raw: str) -> bool {
+    if kind.starts_with("comp:kid:") { s.kid_asked(kind[9..kind.len()].clone(), raw) }
+    else if kind.starts_with("comp:force:") { s.forced(raw) }
+    else if kind.starts_with("comp:parent:") { let id = kind[12..kind.len()].clone(); if json_at(raw, id).is_empty() && field(raw, id).is_empty() { s.work_tell("The parent thread was deleted", "info") } else { s.select(id) } }
+    else { return false }
+    true
+}
+
+pub fn App.kids_ended(mut s: App, kind: str, why: str) -> bool {
+    if kind.starts_with("comp:kid:") { return true }
+    if kind.starts_with("comp:force:") { s.comp.kids.forcing = ""; s.work_tell("Could not force stop the agent${if why.is_empty() { "" } else { "\n$why" }}", "error"); return true }
+    if kind.starts_with("comp:parent:") { s.work_tell("Could not open the parent thread", "error"); return true }
+    false
+}
+
+pub fn App.kids_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "comp-parent" => { if s.thread_at(id) != std.u64.MAX { s.select(id) } else if !s.lost { let _ = s.ask("comp:parent:$id", "orchestration.getThreadTitles", "{\"threadIds\":[${quote(id)}]}") } },
+        "comp-force" => { if s.comp.kids.forcing.is_empty() && !s.lost { s.comp.kids.forcing = s.open.clone(); let _ = s.ask("comp:force:${s.open}", "orchestration.forceStopThread", "{\"threadId\":${quote(s.open)},\"runId\":${quote(id)}}") } },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.kids_paint(mut s: App) {
+    s.kids_step()
+    if s.dom.has("comp-kids") {
+        let cards = ""
+        for a in s.comp.kids.asks { cards.push(s.v_kid(a)) }
+        s.dom.paint("comp-kids", if cards.is_empty() { "" } else { "<div class=\"mb-2 flex max-h-80 flex-col gap-2 overflow-auto\">$cards</div>" })
+    }
+    if s.dom.has("comp-bar") { let bar = if s.deaf_now() { s.v_deaf() } else { "" }; s.dom.paint("comp-bar", bar) }
+}

@@ -1,0 +1,134 @@
+/// One message to several models: each starts a thread of its own in the background, in its own worktree. Those that did
+/// not start stay chosen and their message comes back.
+namespace hemo
+
+/// A message on its way to several models. `left` answers are missing.
+pub struct Fan { id: str, list: Vec<Pick>, left: Vec<str>, ok: i64, bad: Vec<Pick>, text: str, held: Vec<Held>, refs: Vec<str> }
+
+/// Only a new thread takes several models, on a server that promises each one its worktree.
+pub fn App.fan_can(s: App) -> bool { s.open.is_empty() && json_at(s.set_data("config.environment"), "capabilities.requiredWorktreeBootstrap") == "true" }
+
+pub fn App.fan_on(s: App) -> bool { s.open.is_empty() && !s.comp.many.is_empty() }
+
+/// Whether the picker marks a model as chosen.
+pub fn App.fan_has(s: App, key: str) -> bool { if s.fan_on() { s.comp.many.any({ p => p.key() == key }) } else { s.pick_now().key() == key } }
+
+/// Adds a model to the chosen ones or takes it out. One left is an ordinary choice again.
+pub fn App.fan_flip(mut s: App, key: str) {
+    if !s.fan_can() { s.menus.sub = ""; s.pick_model(key); return }
+    let list: Vec<Pick> = []
+    if s.comp.many.is_empty() { list.push(s.pick_now()) } else { for p in s.comp.many { list.push(p.clone()) } }
+    let had = list.len()
+    list.retain { p => p.key() != key }
+    let cut = key.find("/") ?? return
+    if list.len() == had { list.push(if s.menus.known.get_view(key) is .Some(k) { k.to_owned() } else { Pick { agent: key[0..cut].clone(), model: key[cut + 1..key.len()].clone(), ids: [], values: [] } }) }
+    s.comp.many = []
+    if list.len() > 1 { s.comp.many = list; return }
+    if list.is_empty() { return }
+    let last = list[0].key()
+    s.pick_model(last)
+}
+
+/// The label, the logos and the names on the picker's button.
+pub fn App.fan_face(s: App) -> (str, str, str) {
+    let short: Vec<str> = []
+    let long: Vec<str> = []
+    let logos = ""
+    let n: i64 = 0
+    for p in s.comp.many {
+        if s.card(p.agent, p.model) is .Some(c) { short.push(c.short.clone()); long.push(c.name.clone()) } else { short.push(p.model.clone()); long.push(p.model.clone()) }
+        let a = s.agent_at(p.agent)
+        if n < 3 { logos.push("<span class=\"inline-flex size-4 items-center justify-center rounded-full bg-(--chat-composer-glass-surface,var(--background)) ring-2 ring-(--chat-composer-glass-surface,var(--background))\">${bright_mark(if a == std.u64.MAX { p.agent.clone() } else { s.menus.agents[a].driver.clone() })}</span>") }
+        n += 1
+    }
+    if n > 3 { logos.push("<span class=\"relative z-30 flex size-4 items-center justify-center rounded-full bg-(--chat-composer-glass-surface,var(--background)) text-3xs ring-2 ring-(--chat-composer-glass-surface,var(--background))\">+${n - 3}</span>") }
+    let names = if short.len() > 2 { "${short[0]}, ${short[1]}, ${short.len() - 2} more" } else { std.text.join(short, ", ") }
+    (std.text.join(long, ", "), "<span data-chat-provider-model-picker-icon=\"\" class=\"flex shrink-0 items-center -space-x-1\" aria-hidden=\"true\">$logos</span>", names)
+}
+
+/// Sends what was typed to every chosen model. False when there is one model as usual. `words` is the message as it goes.
+pub fn App.fan_send(mut s: App, words: str) -> bool {
+    if !s.fan_on() { return false }
+    if s.lost || s.home.is_empty() { return true }
+    if !s.fan_can() { s.work_tell("Update this server before starting multiple models.", "error"); return true }
+    let base = s.base_ref()
+    if base.is_empty() { s.work_tell("Choose models and a base branch\nMultiple models need a new thread in a Git project. Each gets its own worktree.", "warning"); return true }
+    for p in s.comp.many {
+        let i = s.agent_at(p.agent)
+        if i == std.u64.MAX || !s.menus.agents[i].enabled || !s.menus.agents[i].ready { s.work_tell("Provider for ${p.model} is unavailable.", "error"); return true }
+    }
+    let id = s.fresh()
+    let (title, access, files, context) = (s.seed(), s.access_new(), s.held_json(), s.message_context(words))
+    let group = if s.menus.grp.join.is_empty() { "" } else { ",\"group\":${s.menus.grp.join}" }
+    let place = "{\"type\":\"worktree\",\"baseRef\":${quote(base)},\"startFromOrigin\":${yes(s.menus.spot.origin && !s.base_away())}}"
+    let left: Vec<str> = []
+    let asks: Vec<(str, str)> = []
+    let n: i64 = 0
+    for p in s.comp.many {
+        let one = "$id-$n"
+        let own = if s.menus.held.is_empty() { "" } else { ",\"threadId\":\"thread_${s.menus.held[0].key}_$n\"" }
+        left.push(one.clone())
+        asks.push((one.clone(), "{\"commandId\":\"$one\",\"creationSource\":\"web\"$group$own,\"projectId\":${quote(s.home)},\"title\":${quote(title)},\"generateTitle\":true,\"modelSelection\":${p.json()},\"runtimeMode\":\"$access\",\"interactionMode\":\"default\",\"workspaceStrategy\":$place,\"initialMessage\":{\"messageId\":\"m-$one\",\"text\":${quote(words)}$context,\"attachments\":$files}}"))
+        n += 1
+    }
+    s.comp.fans.push(Fan { id, list: [p.clone() for p in s.comp.many], left, ok: 0, bad: [], text: s.draft.clone(), held: s.menus.held.clone(), refs: s.menus.fill.refs.clone() })
+    for (one, load) in asks { let _ = s.ask("comp:fan:$one", "orchestration.launchThread", load) }
+    s.draft = ""
+    s.held_sent()
+    s.dom.tell('C', "", "")
+    true
+}
+
+/// One of the threads started, or did not.
+pub fn App.fan_ended(mut s: App, one: str, failed: bool, why: str) {
+    let at = std.u64.MAX
+    for i in 0..s.comp.fans.len() { if s.comp.fans[i].left.contains(one) { at = i } }
+    if at == std.u64.MAX { return }
+    let k = one[(one.rfind("-") ?? return) + 1..one.len()].parse_i64() ?? return
+    s.comp.fans[at].left = [x.clone() for x in s.comp.fans[at].left if x != one]
+    if failed {
+        let p = s.comp.fans[at].list[k.to_u64()].clone()
+        s.work_tell("Could not start ${p.model}\n${if why.is_empty() { "Failed to send message." } else { why }}", "error")
+        s.comp.fans[at].bad.push(move p)
+    } else { s.comp.fans[at].ok += 1 }
+    if !s.comp.fans[at].left.is_empty() { return }
+    let ok = s.comp.fans[at].ok
+    if ok > 0 { s.work_tell("Started $ok thread${if ok == 1 { "" } else { "s" }} in background", "success") }
+    if s.comp.fans[at].bad.is_empty() { let _ = s.comp.fans.remove(at) ?? return; return }
+    if s.open.is_empty() && s.nothing() { s.fan_back(at) }
+}
+
+/// A connection that broke says nothing of what it was asked last.
+pub fn App.fan_again(mut s: App) {
+    let all: Vec<str> = []
+    for f in s.comp.fans { for x in f.left { all.push(x.clone()) } }
+    for x in all { s.fan_ended(x, true, "The previous request may have started. Open its thread to check before sending again.") }
+}
+
+priv fn App.fan_back(mut s: App, at: u64) {
+    let f = s.comp.fans.remove(at) ?? return
+    s.comp.many = [p.clone() for p in f.bad]
+    s.menus.held = f.held.clone()
+    s.menus.fill.refs = f.refs.clone()
+    s.draft = f.text.clone()
+    let html = s.draft_html(s.draft)
+    s.dom.tell('J', "draft-chips", html)
+}
+
+/// A failed message waits here while something newer stands in the box.
+pub fn App.fan_notice(s: App) -> Option<Notice> {
+    if !s.open.is_empty() { return .None }
+    for f in s.comp.fans { if f.left.is_empty() { return .Some(Notice { key: f.id.clone(), kind: "error", icon: icon("circle-alert", ""), title: "A background prompt could not be sent", more: "Your newer draft is unchanged. Restore the failed prompt when this composer is empty.", acts: n_button("comp-fan-back", f.id, "Restore prompt"), off: "comp-fan-off", off_said: "Dismiss" }) } }
+    .None
+}
+
+pub fn App.fan_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "comp-many" => s.fan_flip(id),
+        "comp-many-hot" => { let rows = s.model_rows(); if s.menus.hot < rows.len() { if rows[s.menus.hot].kind.is_empty() || s.card(rows[s.menus.hot].agent, rows[s.menus.hot].slug) is .Some(_) { let key = "${rows[s.menus.hot].agent}/${rows[s.menus.hot].slug}"; s.fan_flip(key) } else { s.row_take(s.menus.hot) } } },
+        "comp-fan-back" => { if !s.nothing() { s.work_tell("Return to the original draft and send or clear its current prompt before restoring.", "info"); return true }; for i in 0..s.comp.fans.len() { if s.comp.fans[i].id == id { s.fan_back(i); break } } },
+        "comp-fan-off" => s.comp.fans.retain { f => f.id != id },
+        _ => { return false },
+    }
+    true
+}

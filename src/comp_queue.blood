@@ -1,0 +1,165 @@
+/// Editing a message that waits in the queue. Its words, files and links come into the message box, the thread's own draft
+/// steps aside, and nothing changes on the server before the edit is saved.
+namespace hemo
+
+/// One edit: what the message was when it was opened, the files that are already the server's, and the words being saved.
+pub struct QEdit { run: str, thread: str, text: str, refs: u64, ups: Vec<str>, saving: bool, sent: str, steer: bool }
+
+priv const EDIT_FILES: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+
+pub fn edit_key(run: str) -> str { "edit:$run" }
+
+priv fn App.qedit_at(s: App, run: str) -> u64 { for i in 0..s.comp.edits.len() { if s.comp.edits[i].run == run { return i } }; std.u64.MAX }
+
+pub fn App.edit_saving(s: App) -> bool { let i = s.qedit_at(s.talk.editing); !s.talk.editing.is_empty() && i != std.u64.MAX && s.comp.edits[i].saving }
+
+/// Files of a queued message stay on the server when they are taken out of an edit: the edit may be cancelled.
+pub fn App.edit_owns(s: App, up: str) -> bool { for e in s.comp.edits { if e.ups.contains(up) { return true } }; false }
+
+/// A file of the message as the message box holds one. `text` gets the name its chip has here.
+priv fn edit_held(a: str, records: Vec<str>, mut text: str) -> Held {
+    let (id, kind) = (field(a, "id"), field(a, "type"))
+    let key = id.clone()
+    for r in records {
+        if field(r, "kind") != kind || field(r, "attachmentId") != id { continue }
+        let was = field(r, "contextId")
+        if was.starts_with("${kind}_") { key = was[kind.len() + 1..was.len()].clone() } else { text = text.replace("/$was)", "/${kind}_$id)") }
+        break
+    }
+    Held { key: key.clone(), name: field(a, "name"), mime: field(a, "mimeType"), size: json_i64(a, "sizeBytes"), url: "", image: kind == "image", chip: text.contains("/${kind}_$key)"), seen: true, up: id, pct: -1, bad: "", source: "" }
+}
+
+/// Opens a queued message in the message box.
+pub fn App.edit_open(mut s: App, run: str) {
+    if s.asking() { s.work_tell("Answer the question to edit queued messages", "info"); return }
+    if s.edit_saving() || s.talk.editing == run { return }
+    if !s.talk.editing.is_empty() { s.edit_close(true) }
+    let raw = if s.talk.letters.get_view(run) is .Some(m) { m.to_owned() } else { "{\"text\":${quote(s.queued_text(run))}}" }
+    let here = s.box_here()
+    let again = s.menus.aid.boxes.contains(edit_key(run))
+    let text = field(raw, "text")
+    if text == EDIT_FILES { text = "" }
+    let records = members(inner(inner(raw, "context"), "records"))
+    let refs: Vec<str> = []
+    for r in records {
+        let kind = field(r, "kind")
+        if !text.contains("/${field(r, "contextId")})") || ((kind == "image" || kind == "file") && !field(r, "attachmentId").is_empty()) { continue }
+        refs.push(r.clone())
+    }
+    let held: Vec<Held> = []
+    let ups: Vec<str> = []
+    for a in members(inner(raw, "attachments")) { let h = edit_held(a, records, mut text); ups.push(h.up.clone()); held.push(move h) }
+    text = reply_off(text)
+    if !again && (!text.is_empty() || !held.is_empty()) { s.menus.aid.boxes.insert(edit_key(run), Box { draft: text.clone(), held, refs: refs.clone() }) }
+    s.box_put(here)
+    s.talk.editing = run.clone()
+    s.comp.edits.retain { e => e.run != run }
+    s.comp.edits.push(QEdit { run: run.clone(), thread: s.open.clone(), text, refs: refs.len(), ups, saving: false, sent: "", steer: false })
+    s.box_get(edit_key(run))
+    let want: Vec<(str, str)> = []
+    for h in s.menus.held { if h.image && h.url.is_empty() && !h.up.is_empty() { want.push((h.key.clone(), h.up.clone())) } }
+    for (key, up) in want { let _ = s.ask("comp:file:$key", "assets.createUrl", "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":${quote(up)}}}") }
+    s.stale.push("queue:")
+    s.dom.tell('F', "", "")
+}
+
+/// Ends the edit in the box and brings the thread's own draft back. `drop` lets go of files that were added to it.
+pub fn App.edit_close(mut s: App, drop: bool) {
+    let run = s.talk.editing.clone()
+    if run.is_empty() { return }
+    let extra: Vec<str> = []
+    for h in s.menus.held { if !s.edit_owns(h.up) { extra.push(h.key.clone()) } }
+    if drop { for k in extra { s.let_go(k) } }
+    s.menus.held = []
+    s.menus.fill.refs = []
+    s.menus.sending = false
+    s.talk.editing = ""
+    s.comp.edits.retain { e => e.run != run }
+    let _ = s.menus.aid.boxes.remove(edit_key(run))
+    s.box_get(s.box_here())
+    s.stale.push("queue:")
+}
+
+/// Send keeps an edit of a queued message. False when nothing is being edited.
+pub fn App.queue_send(mut s: App) -> bool {
+    let run = s.talk.editing.clone()
+    if run.is_empty() { return false }
+    let i = s.qedit_at(run)
+    if i == std.u64.MAX || s.comp.edits[i].saving || s.nothing() { return true }
+    let typed: str = s.draft.trim().clone()
+    for w in ["/side", "/btw"] { if typed == w || typed.starts_with("$w ") || typed.starts_with("$w\n") { s.work_tell("Queued message not updated\nA queued message can't move to a side chat. Remove /side or /btw to save it.", "warning"); return true } }
+    if !s.held_ready() { s.menus.sending = true; s.held_retry_all(); return true }
+    s.menus.sending = false
+    let words = s.reply_put(typed)
+    let context = s.message_context(words)
+    if context.is_empty() { context = ",\"context\":{\"version\":1,\"records\":[]}" }
+    if words.is_empty() { words = EDIT_FILES }
+    let files = s.held_json()
+    s.comp.edits[i].saving = true
+    s.comp.edits[i].sent = "${s.menus.held.len()} ${s.draft}"
+    s.comp.edits[i].steer = s.menus.alternate || s.comp.other
+    s.menus.alternate = false
+    let id = s.fresh()
+    s.stale.push("queue:")
+    let _ = s.ask("comp:edit:$run", "orchestration.dispatchCommand", "{\"type\":\"queued-run.edit\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},\"runId\":${quote(run)},\"text\":${quote(words)},\"attachments\":$files$context}")
+    true
+}
+
+/// The server took the edit, or refused it.
+pub fn App.edit_saved(mut s: App, run: str, failed: bool, why: str) {
+    let i = s.qedit_at(run)
+    if i == std.u64.MAX { return }
+    s.comp.edits[i].saving = false
+    s.stale.push("queue:")
+    let open = s.talk.editing == run
+    if failed { s.work_tell("Could not save the edited queued message.${if why.is_empty() { "" } else { "\n$why" }}", "error"); return }
+    let steer = s.comp.edits[i].steer
+    if open {
+        if "${s.menus.held.len()} ${s.draft}" != s.comp.edits[i].sent {
+            s.comp.edits[i].text = ""
+            for h in s.menus.held { if !h.up.is_empty() && !s.comp.edits[i].ups.contains(h.up) { s.comp.edits[i].ups.push(h.up.clone()) } }
+            s.work_tell("The earlier edit was saved. Review your newer changes and save again.", "info")
+            return
+        }
+        s.edit_close(false)
+        if steer && s.talk.steers && !s.running().is_empty() { let _ = s.queue_event("talk-queue-now", run, "") }
+    } else { let _ = s.menus.aid.boxes.remove(edit_key(run)); s.comp.edits.retain { e => e.run != run } }
+}
+
+/// Once per change: an edit whose message left the queue ends, and one that was left behind opens again.
+pub fn App.edit_step(mut s: App) {
+    if s.open.is_empty() || s.talk.thread != s.open || s.runs.is_empty() { return }
+    let run = s.talk.editing.clone()
+    if run.is_empty() {
+        if s.menus.aid.boxes.is_empty() || s.asking() { return }
+        for q in s.talk.queue { if s.menus.aid.boxes.contains(edit_key(q.run)) && s.talk.letters.contains(q.run) { let back = q.run.clone(); s.edit_open(back); return } }
+        return
+    }
+    let i = s.qedit_at(run)
+    if s.queued_at(run) != std.u64.MAX || (i != std.u64.MAX && s.comp.edits[i].saving) { return }
+    s.edit_gone(i)
+}
+
+/// The message started or was removed elsewhere. Changes that were not saved go on as the thread's draft when that is empty.
+priv fn App.edit_gone(mut s: App, i: u64) {
+    if i == std.u64.MAX { s.edit_close(true); return }
+    let e: view QEdit = s.comp.edits[i]
+    let ups = e.ups.clone()
+    let more = false
+    let kept: u64 = 0
+    for h in s.menus.held { if ups.contains(h.up) { kept += 1 } else { more = true } }
+    let changed = s.draft.trim() != e.text.trim() || more || kept < ups.len() || s.menus.fill.refs.len() != e.refs
+    if !changed { s.edit_close(true); return }
+    let t = s.thread_at(s.open)
+    let where = if t == std.u64.MAX { "" } else { " in “${s.threads[t].title}”" }
+    let words = s.draft.clone()
+    for h in s.menus.held { if ups.contains(h.up) { words = stash_cut(words, "${h.kind()}_${h.key}") } }
+    let room = !s.menus.aid.boxes.contains(s.open) && (more || !words.trim().is_empty())
+    if room {
+        let held: Vec<Held> = []
+        for h in s.menus.held { if !ups.contains(h.up) { held.push(h.clone()) } }
+        s.menus.aid.boxes.insert(s.open.clone(), Box { draft: words, held, refs: s.menus.fill.refs.clone() })
+    }
+    s.edit_close(!room)
+    s.work_tell("Queued message is no longer queued\nYour unsaved edit$where was ${if room { "kept in the composer" } else { "discarded" }}.", if room { "info" } else { "warning" })
+}
