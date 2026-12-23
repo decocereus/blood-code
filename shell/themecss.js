@@ -1,72 +1,53 @@
 // Theme CSS comes from files and agents, so nothing in it may load from the network: a url() in a rule can tell another server
-// what is on the page. The browser parses it first, so the checks see what it will do. T3 Code's rules (themeCss.ts, MIT), unchanged.
-const FETCHES_BY_STRING = /image-set\(|\bsrc\(/i;
-const URL_NOT_LOCAL = /url\((?![ \t\n\f\r]*["']?(?:data:|#))/i;
-const ESCAPE = String.raw`\\(?:(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{1,5}(?![0-9a-fA-F]))(?:\r\n|[\n\r\f])?|\r\n|[^0-9a-fA-F])`;
-const STRING = String.raw`"(?:${ESCAPE}|[^"\\\n\r\f])*"|'(?:${ESCAPE}|[^'\\\n\r\f])*'`;
-const URL_OR_STRING = String.raw`url\((?![ \t\n\f\r]*["'])([^)]*)|url\([ \t\n\f\r]*(${STRING})|${STRING}|${ESCAPE}`;
-const CSS_TOKENS = new RegExp(String.raw`\/\*[\s\S]*?\*\/|${URL_OR_STRING}`, "gi");
-function withoutStrings(code, stylesheet) {
-  return code.replace(CSS_TOKENS, (token, address, urlString) => {
-    const url = stylesheet ? address ?? urlString : urlString;
-    if (url !== undefined) {
-      return /^[ \t\n\f\r]*["']?(?:data:|#)/i.test(url) ? "" : "url(";
-    }
-    if (token.startsWith("/*")) {
-      if (stylesheet)
-        return "";
-      return token.includes("\\") ? token : " ";
-    }
-    return /^["']/.test(token) ? "" : token;
-  });
-}
-function fetchesOutsideStrings(code) {
-  return FETCHES_BY_STRING.test(code) || URL_NOT_LOCAL.test(code);
-}
+// what is on the page. Lexing and declaration scanning live in src/theme_css_lex.blood; this shim runs the browser CSSOM check.
+const enc = new TextEncoder(), dec = new TextDecoder('utf-8', { ignoreBOM: true })
+const wasm = () => window.hemo?.exports
 function themeCssValueFetches(value) {
-  const code = withoutStrings(value, false);
-  return code.includes("\\") || fetchesOutsideStrings(code);
+  const x = wasm(); if (!x?.hemo_themecss_fetches) return true
+  const b = enc.encode(value), n = b.length || 1
+  const p = x.blood_alloc(n, 16) >>> 0
+  if (!p) return true
+  try {
+    new Uint8Array(x.memory.buffer).set(b, p)
+    return (x.hemo_themecss_fetches(p, b.length) >>> 0) !== 1
+  } finally { x.blood_free(p, n) }
 }
-const WHITESPACE = String.raw`[ \t\n\f\r]`;
-const NAME_ESCAPE = String.raw`\\(?:[0-9a-fA-F]{1,6}(?:\r\n|${WHITESPACE})?|[^\n\r\f0-9a-fA-F])`;
-const NAME = String.raw`(?:${NAME_ESCAPE}|[-\w\u0080-\uffff])+`;
-const BLOCK_TOKENS = new RegExp(String.raw`\/\*[\s\S]*?(?:\*\/|$)|${STRING}|(${NAME})(\()?|[()[\]{};]`, "g");
-const UNQUOTED_URL = new RegExp(String.raw`(?!${WHITESPACE}*["'])(?:${NAME_ESCAPE}|[^)])*\)?`, "y");
-const NAME_ESCAPES = new RegExp(String.raw`\\(?:([0-9a-fA-F]{1,6})(?:\r\n|${WHITESPACE})?|([^]))`, "g");
-const CLOSERS = { "(": ")", "[": "]", "{": "}" };
-const isUrlFunction = (name) => name.replace(NAME_ESCAPES, (_, hex, char) => hex ? String.fromCodePoint(Math.min(Number.parseInt(hex, 16), 1114111)) : char ?? "").toLowerCase() === "url";
 function themeCssWithoutDeclarations(css, drop) {
-  let kept = "";
-  const open = [];
-  let start = 0;
-  const cut = (end) => {
-    const text = css.slice(start, end);
-    const candidate = text.includes("\\") || fetchesOutsideStrings(text);
-    kept += (candidate && drop(text) ? "" : text) + css.slice(end, end + 1);
-    start = end + 1;
-  };
-  BLOCK_TOKENS.lastIndex = 0;
-  for (let match = BLOCK_TOKENS.exec(css);match; match = BLOCK_TOKENS.exec(css)) {
-    const [token, name, paren] = match;
-    if (name !== undefined) {
-      if (!paren)
-        continue;
-      UNQUOTED_URL.lastIndex = BLOCK_TOKENS.lastIndex;
-      const url = isUrlFunction(name) && UNQUOTED_URL.test(css);
-      if (url)
-        BLOCK_TOKENS.lastIndex = UNQUOTED_URL.lastIndex;
-      else
-        open.push(")");
-    } else if (token in CLOSERS && (token !== "{" || open.length > 0)) {
-      open.push(CLOSERS[token] ?? "");
-    } else if (token === open.at(-1)) {
-      open.pop();
-    } else if (open.length === 0 && (token === ";" || token === "{" || token === "}")) {
-      cut(match.index);
+  const x = wasm(); if (!x?.hemo_themecss_scan) return ''
+  const b = enc.encode(css), pSize = b.length || 1
+  let p = 0, out = 0, outBytes = 0
+  try {
+    p = x.blood_alloc(pSize, 16) >>> 0
+    if (!p) return ''
+    new Uint8Array(x.memory.buffer).set(b, p)
+    let cap = Math.max(64, (b.length >> 1) + 16)
+    outBytes = cap * 4
+    out = x.blood_alloc(outBytes, 16) >>> 0
+    if (!out) return ''
+    let n = x.hemo_themecss_scan(p, b.length, out, cap) >>> 0
+    if (n === 0 || n % 3 !== 0) return ''
+    if (n > cap) {
+      const oldOut = out, oldBytes = outBytes
+      out = 0; outBytes = 0
+      x.blood_free(oldOut, oldBytes)
+      cap = n; outBytes = cap * 4
+      out = x.blood_alloc(outBytes, 16) >>> 0
+      if (!out) return ''
+      n = x.hemo_themecss_scan(p, b.length, out, cap) >>> 0
+      if (n === 0 || n > cap || n % 3 !== 0) return ''
     }
+    const segs = new Uint32Array(x.memory.buffer, out, n).slice()
+    let kept = ''
+    for (let i = 0; i + 2 < segs.length; i += 3) {
+      const s = segs[i], e = segs[i + 1], cand = segs[i + 2] !== 0
+      const text = dec.decode(b.subarray(s, e))
+      kept += (cand && drop(text) ? '' : text) + (e < b.length ? String.fromCharCode(b[e]) : '')
+    }
+    return kept
+  } finally {
+    if (out) x.blood_free(out, outBytes)
+    if (p) x.blood_free(p, pSize)
   }
-  cut(css.length);
-  return kept;
 }
 const isRuleParent = (rule) => ("cssRules" in rule) && ("deleteRule" in rule) && !(rule instanceof CSSKeyframesRule);
 function pendingLonghands(style) {
@@ -105,7 +86,7 @@ function withoutFetchingShorthands(css) {
 function stripDeclarations(rule) {
   if (!("style" in rule) || !(rule.style instanceof CSSStyleDeclaration))
     return false;
-  for (let item = rule.style.length - 1;item >= 0; item--) {
+  for (let item = rule.style.length - 1; item >= 0; item--) {
     const property = rule.style.item(item);
     if (themeCssValueFetches(rule.style.getPropertyValue(property))) {
       rule.style.removeProperty(property);
@@ -118,7 +99,7 @@ function stripDeclarations(rule) {
   return true;
 }
 function stripFetches(parent) {
-  for (let index = parent.cssRules.length - 1;index >= 0; index--) {
+  for (let index = parent.cssRules.length - 1; index >= 0; index--) {
     const rule = parent.cssRules[index];
     if (!rule)
       continue;

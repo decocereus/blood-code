@@ -1,0 +1,82 @@
+/// Unit tests for CSS lexer & fetch sanitizer migrated from shell/themecss.js.
+namespace hemo
+
+test "themecss value fetch detection allows safe values and blocks remote fetches" {
+    assert !theme_css_value_fetches("none")
+    assert !theme_css_value_fetches("linear-gradient(#111, #222)")
+    assert !theme_css_value_fetches("url(#clip-1)")
+    assert !theme_css_value_fetches("url(\"#clip-1\")")
+    assert !theme_css_value_fetches("url('data:image/svg+xml;base64,abc')")
+    assert !theme_css_value_fetches("url(  DATA:image/png;base64,xyz)")
+    assert !theme_css_value_fetches("\"url(https://evil.example/a.png)\"")
+    assert !theme_css_value_fetches("foo_src(\"https://evil.example\")")
+    assert !theme_css_value_fetches("/* safe comment */ red")
+
+    assert theme_css_value_fetches("url(https://evil.example/a.png)")
+    assert theme_css_value_fetches("URL(\"https://evil.example/a.png\")")
+    assert theme_css_value_fetches("url('http://evil.example/a.png')")
+    assert theme_css_value_fetches("url(/relative/asset.png)")
+    assert theme_css_value_fetches("image-set(\"a.png\" 1x, \"b.png\" 2x)")
+    assert theme_css_value_fetches("IMAGE-SET(url(#ok) 1x)")
+    assert theme_css_value_fetches("src(\"https://evil.example/a.png\")")
+    assert theme_css_value_fetches("my-src(\"a\")")
+    assert theme_css_value_fetches("\\75rl(https://evil.example)")
+    assert theme_css_value_fetches("/* \\ */ red")
+    assert theme_css_value_fetches("url(data:image/png,\\61)")
+}
+
+test "themecss without_strings handles stylesheet vs value modes" {
+    assert theme_css_without_strings("/* note */ color: red;", true) == " color: red;"
+    assert theme_css_without_strings("/* note */ color: red;", false) == "  color: red;"
+    assert theme_css_without_strings("background: url(https://x.test/a.png);", true) == "background: url();"
+    assert theme_css_without_strings("background: url(data:image/png;base64,AA);", true) == "background: );"
+    assert theme_css_without_strings("content: \"hello \\\"world\\\"\";", true) == "content: ;"
+}
+
+test "themecss url function escape decoding" {
+    assert theme_css_is_url_function("url")
+    assert theme_css_is_url_function("URL")
+    assert theme_css_is_url_function("\\75rl")
+    assert theme_css_is_url_function("\\000075\\72 \\6c")
+    assert theme_css_is_url_function("u\\r\\l")
+    assert !theme_css_is_url_function("urls")
+    assert !theme_css_is_url_function("calc")
+    assert !theme_css_is_url_function("image-set")
+}
+
+test "themecss declaration scanning respects strings, comments, unquoted url, and nested parens" {
+    let css = "a { color: red; background: url(https://evil.test/a;b{c}); content: \"x;y\"; /* ; */ margin: 0 }"
+    let stripped = theme_css_without_declarations(css, { text => text.contains("evil.test") })
+    assert stripped == "a { color: red;; content: \"x;y\"; /* ; */ margin: 0 }"
+
+    // Escaped url( with semicolons inside unquoted url should stay one single declaration
+    let obf = "body { background: \\75rl(https://evil.test/x;y); color: blue; }"
+    let stripped2 = theme_css_without_declarations(obf, { text => text.contains("evil.test") })
+    assert stripped2 == "body {; color: blue; }"
+
+    // Parentheses inside calc() or var() keep semicolons/braces balanced
+    let nested = ":root { --x: var(--a, (b;c)); background: image-set(\"x.png\" 1x); }"
+    let stripped3 = theme_css_without_declarations(nested, { text => theme_css_fetches_outside_strings(text) })
+    assert stripped3 == ":root { --x: var(--a, (b;c));; }"
+}
+
+test "themecss FFI entrypoints roundtrip bytes and segment triples" {
+    let evil: [u8] = "url(https://evil.test/x)"
+    let safe: [u8] = "url(#local)"
+    // 1 = safe, 2 = blocked (0 is reserved for WASM trap / fail-closed)
+    assert hemo_themecss_fetches(evil) == 2u32
+    assert hemo_themecss_fetches(safe) == 1u32
+
+    let empty: [u8] = ""
+    let empty_out: Vec<u32> = [0u32, 0u32, 0u32]
+    assert hemo_themecss_scan(empty, mut empty_out) == 3u32
+
+    let css: [u8] = "a{color:red;background:url(https://x.test)}"
+    let out: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let n = hemo_themecss_scan(css, mut out)
+    assert n == 12u32
+    // Segment 2 is "background:url(https://x.test)" -> candidate == 1
+    assert out[6] == 12u32 && out[7] == 42u32 && out[8] == 1u32
+    // Segment 1 is "color:red" -> candidate == 0
+    assert out[3] == 2u32 && out[4] == 11u32 && out[5] == 0u32
+}

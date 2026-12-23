@@ -1,0 +1,385 @@
+/// CSS lexer and network-fetch sanitizer migrated from shell/themecss.js.
+/// Detects external `url(...)`, `image-set(...)`, `src(...)`, and escape-obfuscated fetch values,
+/// and splits stylesheets into top-level declaration/block segments respecting comments, strings,
+/// CSS escapes, unquoted `url(...)`, and balanced brackets.
+namespace hemo
+
+@inline
+priv fn css_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == 12u8 || c == '\r' }
+
+@inline
+priv fn css_hex(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10u8).to_i64() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10u8).to_i64() }
+    else { -1 }
+}
+
+@inline
+priv fn css_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+@inline
+priv fn css_name_byte(c: u8) -> bool { css_word(c) || c == '-' || c >= 128u8 }
+
+@inline
+priv fn css_low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32u8 } else { c } }
+
+/// Matches ASCII literal `lit` (lowercase) case-insensitively at `b[at..]`.
+@inline
+priv fn match_ci(b: [u8], at: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let m = lb.len()
+    if at + m > b.len() { return false }
+    for k in 0..m { if css_low(b[at + k]) != lb[k] { return false } }
+    true
+}
+
+/// True if `b[at..end]` begins with optional CSS whitespace, optional quote, then `data:` (CI) or `#`.
+priv fn is_local_url_slice(b: [u8], at: u64, end: u64) -> bool {
+    let i = at
+    while i < end && css_ws(b[i]) { i += 1 }
+    if i < end && (b[i] == '"' || b[i] == '\'') { i += 1 }
+    if i < end && b[i] == '#' { return true }
+    if i + 5 <= end && match_ci(b, i, "data:") { return true }
+    false
+}
+
+/// Length of CSS `ESCAPE` starting at `b[at]` (which must be `'\\'`), or 0 if not a valid escape.
+/// Matches `\\(?:(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{1,5}(?![0-9a-fA-F]))(?:\r\n|[\n\r\f])?|\r\n|[^0-9a-fA-F])`.
+priv fn match_css_escape(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at + 1 >= n || b[at] != '\\' { return 0 }
+    let i = at + 1
+    if css_hex(b[i]) >= 0 {
+        let count: u64 = 0
+        while i < n && count < 6 && css_hex(b[i]) >= 0 { i += 1; count += 1 }
+        if i + 1 < n && b[i] == '\r' && b[i + 1] == '\n' { i += 2 }
+        else if i < n && (b[i] == '\n' || b[i] == '\r' || b[i] == 12u8) { i += 1 }
+        return i - at
+    }
+    if i + 1 < n && b[i] == '\r' && b[i + 1] == '\n' { return 3 }
+    2
+}
+
+/// Length of CSS `NAME_ESCAPE` starting at `b[at]` (which must be `'\\'`), or 0.
+/// Matches `\\(?:[0-9a-fA-F]{1,6}(?:\r\n|[ \t\n\f\r])?|[^\n\r\f0-9a-fA-F])`.
+priv fn match_name_escape(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at + 1 >= n || b[at] != '\\' { return 0 }
+    let i = at + 1
+    if css_hex(b[i]) >= 0 {
+        let count: u64 = 0
+        while i < n && count < 6 && css_hex(b[i]) >= 0 { i += 1; count += 1 }
+        if i + 1 < n && b[i] == '\r' && b[i + 1] == '\n' { i += 2 }
+        else if i < n && css_ws(b[i]) { i += 1 }
+        return i - at
+    }
+    let c = b[i]
+    if c == '\n' || c == '\r' || c == 12u8 { return 0 }
+    2
+}
+
+/// Length of CSS `STRING` starting at `b[at]` (`"` or `'`), or 0 if unclosed/invalid.
+priv fn match_css_string(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n { return 0 }
+    let q = b[at]
+    if q != '"' && q != '\'' { return 0 }
+    let i = at + 1
+    while i < n {
+        let c = b[i]
+        if c == q { return i + 1 - at }
+        if c == '\n' || c == '\r' || c == 12u8 { return 0 }
+        if c == '\\' {
+            let e = match_css_escape(b, i)
+            if e == 0 { return 0 }
+            i += e
+            continue
+        }
+        i += 1
+    }
+    0
+}
+
+/// Strips strings, comments, and local `url(...)` values from CSS text, matching `withoutStrings` in shell/themecss.js.
+pub fn theme_css_without_strings(code: str, stylesheet: bool) -> str {
+    let b: [u8] = code
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        // 1. Block comment /* ... */
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            let j = i + 2
+            let closed = false
+            let has_bs = false
+            while j + 1 < n {
+                if b[j] == '\\' { has_bs = true }
+                if b[j] == '*' && b[j + 1] == '/' { j += 2; closed = true; break }
+                j += 1
+            }
+            if closed {
+                if !stylesheet {
+                    if has_bs { out.push_bytes(b[i..j]) } else { out.push_byte(' ') }
+                }
+                i = j
+                continue
+            }
+        }
+        // 2. url(...) unquoted or quoted
+        if (c == 'u' || c == 'U') && match_ci(b, i, "url(") {
+            let p = i + 4
+            let ws = p
+            while ws < n && css_ws(b[ws]) { ws += 1 }
+            if ws < n && (b[ws] == '"' || b[ws] == '\'') {
+                let slen = match_css_string(b, ws)
+                if slen > 0 {
+                    if !is_local_url_slice(b, ws, ws + slen) { out.push_str("url(") }
+                    i = ws + slen
+                    continue
+                }
+                // Unclosed quote after url(: does not match unquoted branch (negative lookahead) or quoted branch.
+                out.push_byte(c)
+                i += 1
+                continue
+            }
+            // Unquoted url(: consume [^)]*
+            let end = p
+            while end < n && b[end] != ')' { end += 1 }
+            if stylesheet {
+                if !is_local_url_slice(b, p, end) { out.push_str("url(") }
+            } else {
+                out.push_bytes(b[i..end])
+            }
+            i = end
+            continue
+        }
+        // 3. String literal
+        if c == '"' || c == '\'' {
+            let slen = match_css_string(b, i)
+            if slen > 0 {
+                i += slen
+                continue
+            }
+        }
+        // 4. Escape sequence
+        if c == '\\' {
+            let elen = match_css_escape(b, i)
+            if elen > 0 {
+                out.push_bytes(b[i..i + elen])
+                i += elen
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? code.clone()
+}
+
+/// True when `code` contains `image-set(`, `\bsrc(`, or a non-local `url(` (case-insensitive).
+pub fn theme_css_fetches_outside_strings(code: str) -> bool {
+    let b: [u8] = code
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = css_low(b[i])
+        if c == 'i' && match_ci(b, i, "image-set(") { return true }
+        if c == 's' && (i == 0 || !css_word(b[i - 1])) && match_ci(b, i, "src(") { return true }
+        if c == 'u' && match_ci(b, i, "url(") {
+            if !is_local_url_slice(b, i + 4, n) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when a CSS property value or `@property` initial-value could trigger an external fetch or contains an escape.
+pub fn theme_css_value_fetches(value: str) -> bool {
+    let code = theme_css_without_strings(value, false)
+    code.contains("\\") || theme_css_fetches_outside_strings(code)
+}
+
+/// Decodes CSS escapes in an identifier and checks whether its lowercase name equals `"url"`.
+pub fn theme_css_is_url_function(name: str) -> bool {
+    let b: [u8] = name
+    let n = b.len()
+    let decoded = std.bytes.Bytes.with_capacity(8)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '\\' && i + 1 < n {
+            let j = i + 1
+            if css_hex(b[j]) >= 0 {
+                let cp: u32 = 0u32
+                let count: u64 = 0
+                while j < n && count < 6 && css_hex(b[j]) >= 0 {
+                    cp = cp * 16u32 + css_hex(b[j]).to_u32()
+                    j += 1
+                    count += 1
+                }
+                if j + 1 < n && b[j] == '\r' && b[j + 1] == '\n' { j += 2 }
+                else if j < n && css_ws(b[j]) { j += 1 }
+                if cp > 0x10FFFFu32 { cp = 0x10FFFFu32 }
+                if cp < 128u32 { decoded.push_byte(css_low(cp.to_u8())) } else { return false }
+                i = j
+            } else {
+                decoded.push_byte(css_low(b[j]))
+                i = j + 1
+            }
+        } else {
+            decoded.push_byte(css_low(b[i]))
+            i += 1
+        }
+        if decoded.len() > 3 { return false }
+    }
+    let db = decoded.view_of()
+    db.len() == 3 && db[0] == 'u' && db[1] == 'r' && db[2] == 'l'
+}
+
+/// Matches a CSS `NAME` (`(?:NAME_ESCAPE|[-\w\u0080-\uffff])+`) starting at `b[at]`. Returns end index.
+priv fn scan_css_name(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    let i = at
+    while i < n {
+        if b[i] == '\\' {
+            let e = match_name_escape(b, i)
+            if e == 0 { break }
+            i += e
+        } else if css_name_byte(b[i]) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// One top-level CSS declaration/block segment `[start..end)` plus whether it is a fetch/escape candidate.
+@derive(Copy, Eq)
+pub struct CssSegment { start: u64, end: u64, candidate: bool }
+
+/// Splits a CSS stylesheet into top-level segments delimited by `;`, `{`, `}` outside comments,
+/// strings, unquoted `url(...)`, and balanced parentheses/brackets/braces.
+pub fn theme_css_scan_declarations(css: str) -> Vec<CssSegment> {
+    let b: [u8] = css
+    let n = b.len()
+    let segs: Vec<CssSegment> = []
+    let open: Vec<u8> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        // 1. Block comment /* ... (*/ or EOF)
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i < n {
+                if b[i] == '*' && i + 1 < n && b[i + 1] == '/' { i += 2; break }
+                i += 1
+            }
+            continue
+        }
+        // 2. Quoted string
+        if c == '"' || c == '\'' {
+            let slen = match_css_string(b, i)
+            if slen > 0 { i += slen; continue }
+        }
+        // 3. Name (optionally function call)
+        let name_end = scan_css_name(b, i)
+        if name_end > i {
+            if name_end < n && b[name_end] == '(' {
+                let after = name_end + 1
+                let is_url = theme_css_is_url_function(css[i..name_end])
+                if is_url {
+                    let ws = after
+                    while ws < n && css_ws(b[ws]) { ws += 1 }
+                    if !(ws < n && (b[ws] == '"' || b[ws] == '\'')) {
+                        // Unquoted url(: consume (NAME_ESCAPE | [^)])* \)?
+                        let u = after
+                        while u < n && b[u] != ')' {
+                            if b[u] == '\\' {
+                                let e = match_name_escape(b, u)
+                                if e > 0 { u += e; continue }
+                            }
+                            u += 1
+                        }
+                        if u < n && b[u] == ')' { u += 1 }
+                        i = u
+                        continue
+                    }
+                }
+                open.push(')')
+                i = after
+                continue
+            }
+            i = name_end
+            continue
+        }
+        // 4. Grouping delimiters and top-level separators
+        if c == '(' || c == '[' || (c == '{' && !open.is_empty()) {
+            open.push(if c == '(' { ')' } else if c == '[' { ']' } else { '}' })
+            i += 1
+            continue
+        }
+        if !open.is_empty() && c == open[open.len() - 1] {
+            let _ = open.pop() ?? 0u8
+            i += 1
+            continue
+        }
+        if open.is_empty() && (c == ';' || c == '{' || c == '}') {
+            let piece: view str = css[start..i]
+            let cand = piece.contains("\\") || theme_css_fetches_outside_strings(piece)
+            segs.push(CssSegment { start, end: i, candidate: cand })
+            start = i + 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    let tail: view str = css[start..n]
+    let cand = tail.contains("\\") || theme_css_fetches_outside_strings(tail)
+    segs.push(CssSegment { start, end: n, candidate: cand })
+    segs
+}
+
+/// Drops top-level candidate declarations where `drop(text)` returns true, preserving all delimiters.
+pub fn theme_css_without_declarations(css: str, drop: (view str) -> bool) -> str {
+    let b: [u8] = css
+    let n = b.len()
+    let segs = theme_css_scan_declarations(css)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for seg in segs {
+        if !(seg.candidate && drop(css[seg.start..seg.end])) {
+            if seg.end > seg.start { out.push_bytes(b[seg.start..seg.end]) }
+        }
+        if seg.end < n { out.push_byte(b[seg.end]) }
+    }
+    out.to_str() ?? ""
+}
+
+// WASM FFI hooks (enable in package.blood ffi.symbols: "hemo_themecss_fetches", "hemo_themecss_scan")
+
+/// Returns 1 when safe, 2 when the CSS value could trigger a network fetch or contains an escape.
+/// 0 is reserved for WASM trap / dead instance so JS callers always fail closed.
+@export("hemo_themecss_fetches")
+pub fn hemo_themecss_fetches(data: [u8]) -> u32 {
+    if theme_css_value_fetches(std.text.from_utf8_lossy(data)) { 2u32 } else { 1u32 }
+}
+
+/// Scans top-level CSS declaration segments into `out` as `(start, end, candidate)` u32 triples.
+/// Always returns `segments * 3` (>= 3, never 0); 0 is reserved for WASM trap / dead instance.
+@export("hemo_themecss_scan")
+pub fn hemo_themecss_scan(data: [u8], mut out: [u32]) -> u32 {
+    let segs = theme_css_scan_declarations(std.text.from_utf8_lossy(data))
+    let need = segs.len() * 3
+    if need <= out.len() {
+        for i in 0..segs.len() {
+            out[i * 3] = segs[i].start.to_u32()
+            out[i * 3 + 1] = segs[i].end.to_u32()
+            out[i * 3 + 2] = if segs[i].candidate { 1u32 } else { 0u32 }
+        }
+    }
+    need.to_u32()
+}

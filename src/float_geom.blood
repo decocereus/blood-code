@@ -1,0 +1,437 @@
+/// Floating preview/device window geometry, clamping, obstacle avoidance, chat lane reflow,
+/// drag/resize gesture stepping, and resize settlement migrated from shell/float.js.
+namespace hemo
+
+pub const FLOAT_GAP: f64 = 12.0
+pub const FLOAT_DEFAULT_W: f64 = 320.0
+pub const FLOAT_DEFAULT_H: f64 = 320.0
+pub const FLOAT_MIN_W: f64 = 240.0
+pub const FLOAT_MIN_H: f64 = 150.0
+pub const FLOAT_DETAILS_CLEARANCE: f64 = 32.0
+pub const FLOAT_TAP_SLOP: f64 = 6.0
+
+/// Resize handle direction bitmask (0 = move/drag, non-zero = resize edge/corner).
+pub const DIR_NONE: u32 = 0u32
+pub const DIR_NORTH: u32 = 1u32
+pub const DIR_SOUTH: u32 = 2u32
+pub const DIR_EAST: u32 = 4u32
+pub const DIR_WEST: u32 = 8u32
+
+/// Gesture step result kinds.
+pub const STEP_IGNORE: u32 = 0u32
+pub const STEP_END: u32 = 1u32
+pub const STEP_MOVE: u32 = 2u32
+pub const STEP_RESIZE: u32 = 3u32
+
+@derive(Copy, Eq)
+pub struct FloatSize { width: f64, height: f64 }
+
+@derive(Copy, Eq)
+pub struct FloatPos { x: f64, y: f64 }
+
+@derive(Copy, Eq)
+pub struct FloatFrame { x: f64, y: f64, width: f64, height: f64 }
+
+@derive(Copy, Eq)
+pub struct FloatSpan { left: f64, right: f64 }
+
+@derive(Copy, Eq)
+pub struct ComposerObs { present: bool, left: f64, right: f64, height: f64 }
+
+@derive(Copy, Eq)
+pub struct CardObs { present: bool, left: f64, right: f64, bottom: f64 }
+
+@derive(Copy, Eq)
+pub struct FloatObstacles { composer: ComposerObs, details_card: CardObs }
+
+@derive(Copy, Eq)
+pub struct ChatLane { left: f64, width: f64, inset_start: f64, inset_end: f64 }
+
+@derive(Copy, Eq)
+pub struct FloatLayout {
+    has_frame: bool
+    frame: FloatFrame
+    chat: ChatLane
+    overlaps_chat: bool
+    overlaps_details_card: bool
+    border_radius: f64
+    grip_inset: f64
+    tail_under: f64
+}
+
+@inline
+pub fn no_composer() -> ComposerObs { ComposerObs { present: false, left: 0.0, right: 0.0, height: 0.0 } }
+
+@inline
+pub fn no_card() -> CardObs { CardObs { present: false, left: 0.0, right: 0.0, bottom: 0.0 } }
+
+@inline
+pub fn no_obstacles() -> FloatObstacles { FloatObstacles { composer: no_composer(), details_card: no_card() } }
+
+@inline
+priv fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline
+priv fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline
+priv fn fabs(x: f64) -> f64 { if x < 0.0 { -x } else { x } }
+
+/// Matches JS `Math.round(x)` (ties toward +infinity).
+@inline
+priv fn js_round(x: f64) -> f64 { (x + 0.5).floor() }
+
+@inline
+pub fn float_span_of(x: f64, width: f64) -> FloatSpan { FloatSpan { left: x, right: x + width } }
+
+@inline
+pub fn float_spans_overlap(a: FloatSpan, b: FloatSpan) -> bool { a.left < b.right && a.right > b.left }
+
+@inline
+pub fn float_floor_for(span: FloatSpan, container: FloatSize, obstacles: FloatObstacles) -> f64 {
+    let c = obstacles.composer
+    if c.present && float_spans_overlap(span, FloatSpan { left: c.left, right: c.right }) {
+        container.height - fmax(0.0, c.height)
+    } else {
+        container.height
+    }
+}
+
+@inline
+pub fn float_ceiling_for(span: FloatSpan, obstacles: FloatObstacles) -> f64 {
+    let d = obstacles.details_card
+    if d.present && float_spans_overlap(span, FloatSpan { left: d.left, right: d.right }) {
+        fmax(0.0, d.bottom)
+    } else {
+        0.0
+    }
+}
+
+pub fn float_available_area(container: FloatSize, obstacles: FloatObstacles, has_span: bool, span: FloatSpan) -> FloatSize {
+    let h = if has_span {
+        float_floor_for(span, container, obstacles) - float_ceiling_for(span, obstacles)
+    } else {
+        let ch = if obstacles.composer.present { fmax(0.0, obstacles.composer.height) } else { 0.0 }
+        container.height - ch
+    }
+    FloatSize { width: container.width - FLOAT_GAP * 2.0, height: h - FLOAT_GAP * 2.0 }
+}
+
+@inline
+pub fn float_min_player_width(source: FloatSize) -> f64 { FLOAT_MIN_H * source.width / source.height }
+
+pub fn float_fit_player_width(desired_width: f64, source: FloatSize, max_size: FloatSize, min_width: f64) -> FloatSize {
+    let aspect = source.width / source.height
+    let width = fmin(fmax(desired_width, min_width), fmin(fmax(1.0, max_size.width), fmax(1.0, max_size.height * aspect)))
+    FloatSize { width: js_round(width), height: js_round(width / aspect) }
+}
+
+@inline
+pub fn float_default_player_width(source: FloatSize) -> f64 {
+    fmin(FLOAT_DEFAULT_W, FLOAT_DEFAULT_H * source.width / source.height)
+}
+
+pub fn float_clamp_to_container(pos: FloatPos, container: FloatSize, player: FloatSize, min_x: f64) -> FloatPos {
+    let lo_x = fmax(min_x, FLOAT_GAP)
+    let hi_x = fmax(FLOAT_GAP, container.width - player.width - FLOAT_GAP)
+    let hi_y = fmax(FLOAT_GAP, container.height - player.height - FLOAT_GAP)
+    FloatPos {
+        x: fmin(fmax(pos.x, lo_x), hi_x)
+        y: fmin(fmax(pos.y, FLOAT_GAP), hi_y)
+    }
+}
+
+pub fn float_overlaps_obstacle(pos: FloatPos, player: FloatSize, container: FloatSize, obstacles: FloatObstacles) -> bool {
+    let span = float_span_of(pos.x, player.width)
+    pos.y + player.height > float_floor_for(span, container, obstacles) || pos.y < float_ceiling_for(span, obstacles)
+}
+
+priv fn fit_rows_at(x: f64, inside_y: f64, container: FloatSize, player: FloatSize, obstacles: FloatObstacles) -> FloatPos {
+    let span = float_span_of(x, player.width)
+    let floor_y = float_floor_for(span, container, obstacles) - FLOAT_GAP - player.height
+    let ceil_y = float_ceiling_for(span, obstacles) + FLOAT_GAP
+    let y = fmin(container.height - FLOAT_GAP - player.height, fmax(fmin(inside_y, floor_y), fmax(ceil_y, FLOAT_GAP)))
+    FloatPos { x, y }
+}
+
+pub fn float_clamp_player_position(pos: FloatPos, container: FloatSize, player: FloatSize, obstacles: FloatObstacles, min_x: f64) -> FloatPos {
+    let inside = float_clamp_to_container(pos, container, player, min_x)
+    if !float_overlaps_obstacle(inside, player, container, obstacles) { return inside }
+    let fallback = fit_rows_at(inside.x, inside.y, container, player, obstacles)
+    let span = float_span_of(inside.x, player.width)
+    let beside: Vec<f64> = []
+    if obstacles.composer.present && float_spans_overlap(span, FloatSpan { left: obstacles.composer.left, right: obstacles.composer.right }) {
+        beside.push(obstacles.composer.left - FLOAT_GAP - player.width)
+        beside.push(obstacles.composer.right + FLOAT_GAP)
+    }
+    if obstacles.details_card.present && float_spans_overlap(span, FloatSpan { left: obstacles.details_card.left, right: obstacles.details_card.right }) {
+        beside.push(obstacles.details_card.left - FLOAT_GAP - player.width)
+        beside.push(obstacles.details_card.right + FLOAT_GAP)
+    }
+    let best = fallback
+    let fallback_bad = float_overlaps_obstacle(fallback, player, container, obstacles)
+    let has_best = !fallback_bad
+    let best_dist = if fallback_bad { 0.0 } else { fabs(fallback.y - inside.y) }
+    for x in beside {
+        let cand = fit_rows_at(x, inside.y, container, player, obstacles)
+        if float_clamp_to_container(cand, container, player, min_x).x != x || float_overlaps_obstacle(cand, player, container, obstacles) {
+            continue
+        }
+        let dist = fabs(x - inside.x) + fabs(cand.y - inside.y)
+        if !has_best || dist < best_dist {
+            best = cand
+            best_dist = dist
+            has_best = true
+        }
+    }
+    best
+}
+
+pub fn float_resolve_player_frame(has_width: bool, width: f64, has_pos: bool, pos: FloatPos, source: FloatSize, container: FloatSize, obstacles: FloatObstacles) -> FloatFrame {
+    let sized_and_placed = has_pos && has_width && width != 0.0
+    let area_obs = if sized_and_placed { FloatObstacles { composer: obstacles.composer, details_card: no_card() } } else { obstacles }
+    let area_span = if sized_and_placed {
+        let clamped_x = float_clamp_to_container(pos, container, FloatSize { width, height: 0.0 }, FLOAT_GAP).x
+        float_span_of(clamped_x, width)
+    } else {
+        FloatSpan { left: 0.0, right: 0.0 }
+    }
+    let desired_w = if has_width { width } else { float_default_player_width(source) }
+    let min_w = if has_width { width } else { float_min_player_width(source) }
+    let size = float_fit_player_width(desired_w, source, float_available_area(container, area_obs, sized_and_placed, area_span), min_w)
+    let anchor = if has_pos {
+        pos
+    } else if obstacles.details_card.present {
+        FloatPos { x: obstacles.details_card.right - size.width, y: obstacles.details_card.bottom + FLOAT_GAP }
+    } else {
+        FloatPos { x: container.width - FLOAT_GAP - size.width, y: FLOAT_GAP }
+    }
+    let placed = float_clamp_player_position(anchor, container, size, obstacles, FLOAT_GAP)
+    let frame = FloatFrame { x: placed.x, y: placed.y, width: size.width, height: size.height }
+    if has_width || !float_overlaps_obstacle(placed, size, container, obstacles) { return frame }
+    let area = float_available_area(container, obstacles, true, float_span_of(frame.x, size.width))
+    if area.height < FLOAT_MIN_H { return frame }
+    let shrunk = float_fit_player_width(size.width, source, area, float_min_player_width(source))
+    let anchor2 = if has_pos {
+        pos
+    } else if obstacles.details_card.present {
+        FloatPos { x: obstacles.details_card.right - shrunk.width, y: obstacles.details_card.bottom + FLOAT_GAP }
+    } else {
+        FloatPos { x: container.width - FLOAT_GAP - shrunk.width, y: FLOAT_GAP }
+    }
+    let placed2 = float_clamp_player_position(anchor2, container, shrunk, obstacles, FLOAT_GAP)
+    FloatFrame { x: placed2.x, y: placed2.y, width: shrunk.width, height: shrunk.height }
+}
+
+pub fn float_resize_player(start: FloatFrame, dir: u32, dx: f64, dy: f64, source: FloatSize, container: FloatSize, obstacles: FloatObstacles) -> FloatFrame {
+    let north = (dir & DIR_NORTH) != 0u32
+    let south = (dir & DIR_SOUTH) != 0u32
+    let east = (dir & DIR_EAST) != 0u32
+    let west = (dir & DIR_WEST) != 0u32
+    let right = start.x + start.width
+    let bottom = start.y + start.height
+    let span = float_span_of(start.x, start.width)
+    let floor = float_floor_for(span, container, obstacles)
+    let ceiling = float_ceiling_for(span, obstacles)
+    let max_w = if west { right - FLOAT_GAP } else if east { container.width - FLOAT_GAP - start.x } else { container.width - FLOAT_GAP * 2.0 }
+    let max_h = if north { bottom - ceiling - FLOAT_GAP } else if south { floor - FLOAT_GAP - start.y } else { floor - ceiling - FLOAT_GAP * 2.0 }
+    let desired_w = start.width + (if east { dx } else if west { -dx } else { 0.0 })
+    let desired_h = start.height + (if south { dy } else if north { -dy } else { 0.0 })
+    let horiz = east || west
+    let vert = north || south
+    let aspect = source.width / source.height
+    let desired = if horiz && vert {
+        (desired_w + desired_h / aspect) / (1.0 + 1.0 / (aspect * aspect))
+    } else if horiz {
+        desired_w
+    } else {
+        desired_h * aspect
+    }
+    let size = float_fit_player_width(desired, source, FloatSize { width: max_w, height: max_h }, fmin(start.width, float_min_player_width(source)))
+    let raw_pos = FloatPos { x: if west { right - size.width } else { start.x }, y: if north { bottom - size.height } else { start.y } }
+    let pos = float_clamp_player_position(raw_pos, container, size, obstacles, FLOAT_GAP)
+    FloatFrame { x: pos.x, y: pos.y, width: size.width, height: size.height }
+}
+
+priv fn lane_at(left: f64, width: f64, container_w: f64, padding: f64) -> ChatLane {
+    ChatLane { left, width, inset_start: left - padding, inset_end: fmax(0.0, container_w - padding - left - width) }
+}
+
+priv fn chat_beside(player: FloatFrame, normal_left: f64, normal_width: f64, lane_right: f64, max_chat_w: f64, min_chat_w: f64, container_w: f64, padding: f64, can_reflow: bool, base_chat: ChatLane) -> Option<ChatLane> {
+    let normal_right = normal_left + normal_width
+    if player.x >= normal_right + FLOAT_GAP { return .Some(base_chat) }
+    if !can_reflow { return .None }
+    let width = fmin(max_chat_w, player.x - FLOAT_GAP - padding)
+    if width < min_chat_w {
+        let start = player.x + player.width + FLOAT_GAP
+        if start <= normal_left { return .Some(base_chat) }
+        let end_w = fmin(max_chat_w, lane_right - start)
+        return if end_w >= min_chat_w { .Some(lane_at(start, end_w, container_w, padding)) } else { .None }
+    }
+    let left = fmin(normal_left, player.x - FLOAT_GAP - width)
+    .Some(ChatLane { left, width, inset_start: 0.0, inset_end: fmax(0.0, container_w - left * 2.0 - width) })
+}
+
+pub fn float_resolve_chat_canvas_layout(
+    container: FloatSize,
+    has_preview: bool,
+    has_width: bool,
+    width: f64,
+    has_pos: bool,
+    pos: FloatPos,
+    source: FloatSize,
+    padding: f64,
+    max_chat_w: f64,
+    min_chat_w: f64,
+    composer_h: f64,
+    details_card: CardObs,
+    find_bar: CardObs,
+    is_android: bool
+) -> FloatLayout {
+    let centered_w = fmax(0.0, fmin(max_chat_w, container.width - padding * 2.0))
+    let lane_right = if details_card.present { details_card.left - FLOAT_DETAILS_CLEARANCE } else { container.width - padding }
+    let normal_w = fmax(0.0, fmin(centered_w, lane_right - padding))
+    let center_left = (container.width - normal_w) / 2.0
+    let normal_left = fmax(padding, fmin(center_left, lane_right - normal_w))
+    let chat = ChatLane { left: normal_left, width: normal_w, inset_start: 0.0, inset_end: fmax(0.0, container.width - normal_left * 2.0 - normal_w) }
+    let has_frame = false
+    let frame = FloatFrame { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    let overlaps_chat = false
+
+    if has_preview && container.width > 0.0 && container.height > 0.0 {
+        has_frame = true
+        let explicitly_sized = has_width
+        let can_reflow = normal_w == centered_w && container.width > padding + min_chat_w + FLOAT_MIN_W + FLOAT_GAP * 2.0
+        frame = float_resolve_player_frame(has_width, width, has_pos, pos, source, container, no_obstacles())
+        let min_preview_x = if explicitly_sized || !can_reflow || container.width <= padding + min_chat_w + frame.width + FLOAT_GAP * 2.0 {
+            FLOAT_GAP
+        } else {
+            padding + min_chat_w + FLOAT_GAP
+        }
+        if !has_pos { frame.y = container.height - frame.height - FLOAT_GAP }
+        if explicitly_sized && composer_h > 0.0 {
+            let lane_w = fmin(normal_w, min_chat_w)
+            let trans_w = fmax(FLOAT_GAP, normal_w - lane_w)
+            let lift = fmin(1.0, fmax(0.0, (padding + normal_w + FLOAT_GAP - frame.x) / trans_w))
+            if lift > 0.0 {
+                let lifted_c = FloatSize { width: container.width, height: fmax(FLOAT_GAP * 2.0 + 1.0, container.height - composer_h * lift) }
+                frame = float_resolve_player_frame(true, frame.width, true, FloatPos { x: frame.x, y: frame.y }, source, lifted_c, no_obstacles())
+            }
+        }
+        let find_obs = FloatObstacles { composer: no_composer(), details_card: find_bar }
+        let pref_pos = float_clamp_player_position(FloatPos { x: frame.x, y: frame.y }, container, FloatSize { width: frame.width, height: frame.height }, find_obs, min_preview_x)
+        let preferred_frame = FloatFrame { x: pref_pos.x, y: pref_pos.y, width: frame.width, height: frame.height }
+        let drag_obs = if details_card.present && find_bar.present {
+            CardObs { present: true, left: fmin(details_card.left, find_bar.left), right: fmax(details_card.right, find_bar.right), bottom: fmax(details_card.bottom, find_bar.bottom) }
+        } else if details_card.present {
+            details_card
+        } else {
+            find_bar
+        }
+        let card_obs = if !has_pos { drag_obs } else { find_bar }
+        let clamped_pos = float_clamp_player_position(FloatPos { x: frame.x, y: frame.y }, container, FloatSize { width: frame.width, height: frame.height }, FloatObstacles { composer: no_composer(), details_card: card_obs }, min_preview_x)
+        frame = FloatFrame { x: clamped_pos.x, y: clamped_pos.y, width: frame.width, height: frame.height }
+
+        let next_chat = chat_beside(frame, normal_left, normal_w, lane_right, max_chat_w, min_chat_w, container.width, padding, can_reflow, chat)
+        if next_chat is .None && details_card.present {
+            next_chat = chat_beside(preferred_frame, normal_left, normal_w, lane_right, max_chat_w, min_chat_w, container.width, padding, can_reflow, chat)
+            if next_chat is .Some(_) { frame = preferred_frame }
+        }
+        if next_chat is .Some(nc) {
+            chat = nc
+        } else {
+            overlaps_chat = true
+        }
+        if overlaps_chat && explicitly_sized && can_reflow {
+            let w = fmin(normal_w, min_chat_w)
+            let on_left = frame.x + frame.width / 2.0 < (padding + lane_right) / 2.0
+            chat = lane_at(if on_left { lane_right - w } else { padding }, w, container.width, padding)
+        } else if overlaps_chat {
+            let comp = ComposerObs { present: true, left: chat.left, right: chat.left + chat.width, height: composer_h }
+            let obs = FloatObstacles { composer: comp, details_card: card_obs }
+            frame = float_resolve_player_frame(has_width, width, has_pos, pos, source, container, obs)
+            let anchor_p = if has_pos { pos } else { FloatPos { x: frame.x, y: container.height - frame.height - FLOAT_GAP } }
+            let cp = float_clamp_player_position(anchor_p, container, FloatSize { width: frame.width, height: frame.height }, obs, min_preview_x)
+            frame = FloatFrame { x: cp.x, y: cp.y, width: frame.width, height: frame.height }
+            if frame.x < comp.right && frame.x + frame.width > comp.left && frame.y + frame.height > container.height - composer_h {
+                let cp2 = float_clamp_player_position(FloatPos { x: frame.x, y: frame.y }, container, FloatSize { width: frame.width, height: frame.height }, FloatObstacles { composer: comp, details_card: find_bar }, min_preview_x)
+                frame = FloatFrame { x: cp2.x, y: cp2.y, width: frame.width, height: frame.height }
+            }
+        }
+    }
+
+    let overlaps_details = has_frame && details_card.present && frame.x < details_card.right && frame.x + frame.width > details_card.left && frame.y < details_card.bottom
+    let radius = if !has_frame { 0.0 } else if is_android { fmax(12.0, js_round(fmin(frame.width, frame.height) * 0.14)) } else { 12.0 }
+    let grip_inset = if !has_frame { 0.0 } else { fmax(8.0, js_round(radius * 0.55)) }
+    let tail_under = if has_frame && overlaps_chat && frame.y + frame.height / 2.0 >= container.height / 2.0 { (container.height - frame.y).ceil() } else { 0.0 }
+    FloatLayout { has_frame, frame, chat, overlaps_chat, overlaps_details_card: overlaps_details, border_radius: radius, grip_inset, tail_under }
+}
+
+pub fn float_step_gesture(buttons: u32, start_x: f64, start_y: f64, cur_x: f64, cur_y: f64, moved: bool, dir: u32, frame: FloatFrame, source: FloatSize, container: FloatSize) -> (u32, FloatFrame) {
+    if (buttons & 1u32) == 0u32 { return (STEP_END, frame) }
+    let dx = cur_x - start_x
+    let dy = cur_y - start_y
+    if !moved && (dx * dx + dy * dy).sqrt() < FLOAT_TAP_SLOP { return (STEP_IGNORE, frame) }
+    if dir == DIR_NONE {
+        let p = float_clamp_player_position(FloatPos { x: frame.x + dx, y: frame.y + dy }, container, FloatSize { width: frame.width, height: frame.height }, no_obstacles(), FLOAT_GAP)
+        return (STEP_MOVE, FloatFrame { x: p.x, y: p.y, width: frame.width, height: frame.height })
+    }
+    let next = float_resize_player(frame, dir, dx, dy, source, container, no_obstacles())
+    (STEP_RESIZE, next)
+}
+
+pub fn float_settle_resize(frame: FloatFrame, dir: u32, held: FloatSize, source: FloatSize, container: FloatSize) -> Option<FloatFrame> {
+    if held.width * source.height == source.width * held.height { return .None }
+    .Some(float_resize_player(frame, dir, 0.0, 0.0, source, container, no_obstacles()))
+}
+
+// WASM FFI hooks (enable in package.blood ffi.symbols: "hemo_float_layout", "hemo_float_step", "hemo_float_settle")
+
+@export("hemo_float_layout")
+pub fn hemo_float_layout(inp: [f64], mut out: [f64]) -> u32 {
+    if inp.len() < 22 || out.len() < 12 { return 0u32 }
+    let details = CardObs { present: inp[13] != 0.0, left: inp[14], right: inp[15], bottom: inp[16] }
+    let find_bar = CardObs { present: inp[17] != 0.0, left: inp[18], right: inp[19], bottom: inp[20] }
+    let res = float_resolve_chat_canvas_layout(
+        FloatSize { width: inp[0], height: inp[1] },
+        true,
+        inp[2] != 0.0, inp[3],
+        inp[4] != 0.0, FloatPos { x: inp[5], y: inp[6] },
+        FloatSize { width: inp[7], height: inp[8] },
+        inp[9], inp[10], inp[11], inp[12],
+        details, find_bar, inp[21] != 0.0
+    )
+    out[0] = if res.has_frame { 1.0 } else { 0.0 }
+    out[1] = res.frame.x; out[2] = res.frame.y; out[3] = res.frame.width; out[4] = res.frame.height
+    out[5] = res.chat.inset_start; out[6] = res.chat.inset_end
+    out[7] = if res.overlaps_chat { 1.0 } else { 0.0 }
+    out[8] = res.border_radius; out[9] = res.grip_inset; out[10] = res.tail_under
+    out[11] = if res.overlaps_details_card { 1.0 } else { 0.0 }
+    if res.has_frame { 1u32 } else { 0u32 }
+}
+
+@export("hemo_float_step")
+pub fn hemo_float_step(inp: [f64], mut out: [f64]) -> u32 {
+    if inp.len() < 15 || out.len() < 4 { return STEP_IGNORE }
+    let frame = FloatFrame { x: inp[7], y: inp[8], width: inp[9], height: inp[10] }
+    let (kind, next) = float_step_gesture(
+        inp[0].to_u32(), inp[1], inp[2], inp[3], inp[4], inp[5] != 0.0, inp[6].to_u32(),
+        frame, FloatSize { width: inp[11], height: inp[12] }, FloatSize { width: inp[13], height: inp[14] }
+    )
+    out[0] = next.x; out[1] = next.y; out[2] = next.width; out[3] = next.height
+    kind
+}
+
+@export("hemo_float_settle")
+pub fn hemo_float_settle(inp: [f64], mut out: [f64]) -> u32 {
+    if inp.len() < 11 || out.len() < 4 { return 0u32 }
+    let frame = FloatFrame { x: inp[1], y: inp[2], width: inp[3], height: inp[4] }
+    let .Some(next) = float_settle_resize(
+        frame, inp[0].to_u32(),
+        FloatSize { width: inp[5], height: inp[6] },
+        FloatSize { width: inp[7], height: inp[8] },
+        FloatSize { width: inp[9], height: inp[10] }
+    ) else { return 0u32 }
+    out[0] = next.x; out[1] = next.y; out[2] = next.width; out[3] = next.height
+    1u32
+}

@@ -1,0 +1,143 @@
+/// Regression and hot-path verification tests for Wave 3 Blood performance & WASM data optimizations.
+namespace hemo
+
+@budget(max_heap_allocs: 0)
+priv fn dom_noop_paint_budget(mut d: Dom, name: str, html: str) {
+    d.paint(name, html)
+}
+
+test "dom unchanged region paint takes zero heap allocations and writes no patches" {
+    let d = Dom.new()
+    d.paint("root", "<main><div data-k=\"a\">hello &amp; world</div></main>")
+    let drain_buf: Vec<u8> = []
+    for _ in 0..d.pending() { drain_buf.push(0) }
+    d.drain(mut drain_buf)
+    // Repeating identical paint hits get_view fast path with 0 heap allocations
+    dom_noop_paint_budget(mut d, "root", "<main><div data-k=\"a\">hello &amp; world</div></main>")
+    assert d.pending() == 0
+    // Missing region also hits get_view fast path with 0 heap allocations
+    dom_noop_paint_budget(mut d, "nonexistent", "<p>x</p>")
+    assert d.pending() == 0
+}
+
+test "dom esc_into and unescape preserve exact HTML entities and fast paths" {
+    assert esc("plain ascii text 123") == "plain ascii text 123"
+    assert esc("a & b < c > \"d\"") == "a &amp; b &lt; c &gt; &quot;d&quot;"
+    assert unescape("no entities here") == "no entities here"
+    assert unescape("a &amp; b &lt; c &gt; &quot;d&quot; &#39;e&apos;&nbsp;f &unknown;") == "a & b < c > \"d\" 'e'\u{a0}f &unknown;"
+}
+
+test "view lower and upper preserve ASCII fast path and Unicode behavior" {
+    assert lower("already-lower-123") == "already-lower-123"
+    assert lower("TypeScript_WGSL") == "typescript_wgsl"
+    assert lower("CAFÉ") == "café"
+    assert upper("ALREADY-UPPER") == "ALREADY-UPPER"
+    assert upper("bloodCode") == "BLOODCODE"
+    assert upper("café") == "CAFÉ"
+    // project_color deterministic with @overflow(wrap)
+    let c1 = project_color("hemo")
+    let c2 = project_color("  HEMO  ")
+    assert !c1.is_empty() && c1 == c2
+}
+
+test "prose insight fast path, footnotes Bytes builder, and default file icon constant" {
+    assert !has_insight("ordinary markdown without marker\nsecond line")
+    assert has_insight("hello\n★ Insight ─────\nbody\n─────\n")
+    assert !has_insight("```\n★ Insight ─────\n```")
+    let reply = "Before\n\n★ Insight ─────\nPoint one\n─────\n\nAfter"
+    let html = render_reply(reply, reply)
+    assert html.contains("Point one")
+
+    // Default file icon constant matches file_icon("file", "size-3.5")
+    assert file_icon("file", "size-3.5") == "<svg aria-hidden=\"true\" class=\"shrink-0 size-3.5\" viewBox=\"0 0 16 16\" style=\"color: light-dark(#84848a, #adadb1);\"><use href=\"#file-tree-builtin-default\"></use></svg>"
+
+    // Footnotes render identically with repeated references, multi-line bodies, and preserve non-canonical markers verbatim
+    let md_notes = "First[^a] and again[^a] and second[^b] literal \u{E006}00\u{E007} and \u{E006}+0\u{E007}.\n\n[^a]: Alpha note\n    continued line\n[^b]: Beta note\n"
+    let out = render_markdown(md_notes)
+    assert out.contains("data-footnotes=\"\"")
+    assert out.contains("Alpha note") && out.contains("continued line") && out.contains("Beta note")
+    assert out.contains("id=\"fnref-")
+    assert out.contains("\u{E006}00\u{E007}") && out.contains("\u{E006}+0\u{E007}")
+}
+
+test "panel_vt scroll recycling, alt screen, row_html_into, and odd escaping" {
+    let s = Screen.new(4, 12)
+    // Scroll in alt screen exercises recycle_row on scroll_up, scroll_down, and lift
+    s.feed("\u{1b}[?1049h")
+    for i in 0..10 { s.feed("line $i\r\n") }
+    assert s.back.len() == 0
+    s.feed("\u{1b}[2;3r\u{1b}[2;1H\u{1b}[M\u{1b}[L")
+    assert s.grid.len() == 4
+    // row_html_into matches row_html byte-for-byte
+    let s2 = Screen.new(2, 20)
+    s2.feed("\u{1b}[31;1m<e\u{301}>\u{1b}[0m ok")
+    let direct = row_html(s2.grid[0].cells, s2.odd)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    row_html_into(mut buf, s2.grid[0].cells, s2.odd)
+    assert (buf.to_str() ?? "") == direct
+    assert direct.contains("&lt;") && direct.contains("&gt;")
+}
+
+test "panel_diff unified and split v_rows match word-LCS marks and attributes" {
+    let patch = "@@ -1,3 +1,3 @@\n keep\n-let alpha = 10\n+let beta = 10\n end\n"
+    let f = Changed {
+        path: "src/a.rs", was: "", change: "modified", added: 1, removed: 1,
+        open: true, asked: false, here: true, cut: false, bad: false, batch: 0, asked_for: false,
+        patch: patch, whole: "", more: [], lines: [], pairs: [], tops: [], marks: [],
+        picture: "", picture_tall: 0u32, picture_look: "", hung: [], picked: (-1, -1)
+    }
+    f.lay(false, false, 800, 780)
+    let unified = f.v_rows(0, 0, f.lines.len(), false, false)
+    assert unified.contains("data-diff-type=\"single\"")
+    assert unified.contains("<span data-diff-span>")
+    assert unified.contains("alpha") && unified.contains("beta")
+
+    f.lay(true, false, 800, 780)
+    let split = f.v_rows(0, 0, f.pairs.len(), true, false)
+    assert split.contains("data-diff-type=\"split\"")
+    assert split.contains("<span data-diff-span>")
+    assert split.contains("alpha") && split.contains("beta")
+}
+
+test "settings_logos uses marks.svg symbols for heavy logos and deduplicates shared paths" {
+    let ag = set_logo("antigravity", "size-4")
+    assert ag.contains("#mark-antigravity") && ag.contains("size-4") && !ag.contains("data:image/png")
+    let jj = set_logo("jujutsu", "size-4")
+    assert jj.contains("#mark-jujutsu") && jj.contains("size-4")
+    let lin = set_logo("linux", "size-4")
+    assert lin.contains("#mark-linux") && lin.contains("size-4") && lin.contains("currentColor") && lin.contains("viewBox=\"0 0 28 28\"")
+    let acp = set_logo("acp", "size-4")
+    let acp_reg = set_logo("acpRegistry", "size-4")
+    assert acp.contains("M568.003") && acp_reg.contains("M568.003")
+    let cur = set_logo("cursor", "size-4")
+    let cur_orig = set_logo("cursor-origin", "size-4")
+    assert cur.contains("M457.43") && cur_orig.contains("M457.43")
+}
+
+test "App.rows O(N) pre-pass handles finished turns with steps, single reply, and running turns" {
+    let s = App.new()
+    s.runs.push(Run { id: "r1", status: "completed", started: 100, finished: 200 })
+    s.runs.push(Run { id: "r2", status: "completed", started: 300, finished: 400 })
+    s.runs.push(Run { id: "r3", status: "running", started: 500, finished: 0 })
+    // r1: user + tool + assistant -> finished with steps -> Fold row
+    s.items.push(Item { id: "u1", run: "r1", kind: "user_message", title: "", text: "hi", input: "", output: "", status: "completed", request: "", live: false, order: 1, at: 100, end: 100, drawn: 0 })
+    s.items.push(Item { id: "t1", run: "r1", kind: "command_execution", title: "ls", text: "", input: "ls", output: "ok", status: "completed", request: "", live: false, order: 2, at: 120, end: 150, drawn: 0 })
+    s.items.push(Item { id: "a1", run: "r1", kind: "assistant_message", title: "", text: "done 1", input: "", output: "", status: "completed", request: "", live: false, order: 3, at: 160, end: 200, drawn: 0 })
+    // r2: user + single assistant -> no Fold row
+    s.items.push(Item { id: "u2", run: "r2", kind: "user_message", title: "", text: "second", input: "", output: "", status: "completed", request: "", live: false, order: 4, at: 300, end: 300, drawn: 0 })
+    s.items.push(Item { id: "a2", run: "r2", kind: "assistant_message", title: "", text: "done 2", input: "", output: "", status: "completed", request: "", live: false, order: 5, at: 350, end: 400, drawn: 0 })
+    // r3: running turn -> Working row
+    s.items.push(Item { id: "u3", run: "r3", kind: "user_message", title: "", text: "third", input: "", output: "", status: "completed", request: "", live: false, order: 6, at: 500, end: 500, drawn: 0 })
+    s.items.push(Item { id: "a3", run: "r3", kind: "assistant_message", title: "", text: "streaming", input: "", output: "", status: "running", request: "", live: true, order: 7, at: 510, end: 0, drawn: 0 })
+
+    let rows = s.rows()
+    let has_fold_r1 = false
+    let has_fold_r2 = false
+    let has_work_r3 = false
+    for r in rows {
+        if r.id == "turn:r1" { has_fold_r1 = true }
+        if r.id == "turn:r2" { has_fold_r2 = true }
+        if r.id == "working:r3" { has_work_r3 = true }
+    }
+    assert has_fold_r1 && !has_fold_r2 && has_work_r3
+}
