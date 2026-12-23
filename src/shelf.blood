@@ -1,0 +1,122 @@
+/// The ends of the sidebar's list: which rows Working, Snoozed and Settled show, how far Settled is listed, and what stays folded when the page is loaded again.
+namespace hemo
+
+/// How many settled threads are listed, for the projects and machines the list was limited to then.
+pub struct Tail { count: u64, scope: str }
+
+const TAIL_FIRST: u64 = 10
+const TAIL_STEP: u64 = 25
+
+pub fn Tail.new() -> Tail { Tail { count: TAIL_FIRST, scope: "" } }
+
+/// The last row that is sure to be in its place: older ones of some machine may still come between those under it. 0 when everything is here.
+priv fn App.tail_edge(s: App) -> (i64, str) {
+    let best = (0i64, "")
+    let see: Vec<(i64, str)> = []
+    if s.window.waits() { see.push((iso_ms(s.window.from), s.window.from_id.clone())) }
+    for l in s.fleet.links { if l.tie == .Up && l.known && l.window.waits() { see.push((iso_ms(l.window.from), l.window.from_id.clone())) } }
+    for (at, id) in see { if at > best.0 || (at == best.0 && !id.is_empty() && (best.1.is_empty() || id < best.1)) { best = (at, id.clone()) } }
+    best
+}
+
+priv fn tail_sure(t: Thread, edge: (i64, str)) -> bool { edge.0 == 0 || t.settled_at == 0 || t.settled_at > edge.0 || (t.settled_at == edge.0 && (edge.1.is_empty() || t.id <= edge.1)) }
+
+/// The threads of a group stand together, where its first one is.
+pub fn App.beside_kin(s: App, list: Vec<u64>) -> Vec<u64> {
+    if !s.menus.grouping { return list.clone() }
+    let out: Vec<u64> = []
+    let done: Map<str, bool> = Map.new()
+    for k in list {
+        let g = s.threads[k].group.clone()
+        if g.is_empty() { out.push(k); continue }
+        if done.contains(g) { continue }
+        for j in list { if s.threads[j].group == g { out.push(j) } }
+        done.insert(g, true)
+    }
+    out
+}
+
+/// The settled threads that are listed while the part is open.
+priv fn App.tail_list(s: App, all: Vec<u64>) -> Vec<u64> {
+    let edge = s.tail_edge()
+    let out: Vec<u64> = []
+    for k in all { if out.len() < s.menus.tail.count && tail_sure(s.threads[k], edge) { out.push(k) } }
+    // The open one is listed however old it is, but not while it is on its way there.
+    if s.menus.leaving.thread != s.open { for k in all { if s.threads[k].id == s.open && !out.contains(k) { out.push(k) } } }
+    s.beside_kin(if out.len() == all.len() { all } else { out })
+}
+
+/// The rows of a part of the list. A closed part still shows the open thread.
+pub fn App.shelf_rows(s: App, want: Shelf) -> Vec<u64> {
+    let all = s.scoped(s.placed(want))
+    if want is .Active { return s.live_active(all) }
+    if want is .Pinned { return all }
+    let settled = want is .Settled
+    if s.unfolded.contains(if settled { "shelf:settled" } else { "shelf:snoozed" }) { return if settled { s.tail_list(all) } else { all } }
+    [k for k in all if s.threads[k].id == s.open && s.menus.leaving.thread != s.open]
+}
+
+/// How many settled threads there are, here and on the servers.
+pub fn App.settled_count(s: App) -> u64 { s.scoped(s.placed(.Settled)).len() + s.window_left() }
+
+/// Whether a settled group has members that its heading does not list.
+pub fn App.kin_partly(s: App, want: Shelf, group: str, shown: u64) -> bool { want is .Settled && [k for k in s.scoped(s.placed(.Settled)) if s.threads[k].group == group].len() > shown }
+
+priv fn App.tail_busy(s: App) -> bool { if s.window.busy { return true }; for l in s.fleet.links { if l.tie == .Up && l.window.busy { return true } }; false }
+
+/// A page did not come, and without it the list is shorter than asked for.
+priv fn App.tail_bad(s: App) -> bool {
+    let bad = s.window.bad
+    for l in s.fleet.links { if l.tie == .Up && l.window.bad { bad = true } }
+    if !bad { return false }
+    let edge = s.tail_edge()
+    [k for k in s.scoped(s.placed(.Settled)) if tail_sure(s.threads[k], edge)].len() < s.menus.tail.count
+}
+
+/// Asks for older ones while the open part lists fewer than it should. Another choice of projects starts at the top again.
+pub fn App.tail_grow(mut s: App) {
+    let scope = "${std.text.join(s.scope_ids(), " ")}|${std.text.join(s.menus.hides, " ")}"
+    if s.menus.tail.scope != scope { s.menus.tail = Tail { count: TAIL_FIRST, scope } }
+    if !s.unfolded.contains("shelf:settled") { return }
+    let edge = s.tail_edge()
+    if edge.0 == 0 || [k for k in s.scoped(s.placed(.Settled)) if tail_sure(s.threads[k], edge)].len() >= s.menus.tail.count { return }
+    let who: Vec<u64> = []
+    if s.window.waits() && iso_ms(s.window.from) == edge.0 && s.window.from_id == edge.1 { who.push(std.u64.MAX) }
+    for k in 0..s.fleet.links.len() { let l: view Tether = s.fleet.links[k]; if l.tie == .Up && l.known && l.window.waits() && iso_ms(l.window.from) == edge.0 && l.window.from_id == edge.1 { who.push(k) } }
+    for k in who { s.window_page(k) }
+}
+
+pub fn App.v_tail(s: App) -> str {
+    let (all, shown) = (s.settled_count(), s.shelf_rows(.Settled).len())
+    if all <= shown { return "" }
+    let n = if all - shown < TAIL_STEP { all - shown } else { TAIL_STEP }
+    let busy = s.tail_busy()
+    let say = if busy { "Loading" } else if s.tail_bad() { "Could not load older threads. Retry" } else { "Show $n more" }
+    "<li class=\"list-none\" data-k=\"shelf:settled:more\"><button type=\"button\" data-act=\"menu-shelf-more\" aria-disabled=\"${yes(busy)}\" class=\"flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default\">${icon("chevron-down", "size-4 shrink-0")}$say</button></li>"
+}
+
+pub fn App.shelf_event(mut s: App, name: str, value: str) -> bool {
+    match name {
+        "menu-shelf-more" => {
+            if s.tail_busy() { return true }
+            // A page that did not come was counted when it was asked for.
+            if !s.tail_bad() { s.menus.tail.count += TAIL_STEP }
+            s.window.bad = false
+            for k in 0..s.fleet.links.len() { s.fleet.links[k].window.bad = false }
+        },
+        "menus-folds" => { for line in value.split("\n") { let k: str = line.clone(); if k.starts_with("+") { let id = k[1..k.len()].clone(); if !s.unfolded.contains(id) { s.unfolded.push(id) } } else if !k.is_empty() && !s.folded.contains(k) { s.folded.push(k) } } },
+        _ => return false,
+    }
+    s.list_old = true
+    true
+}
+
+const FOLDS_MOST: u64 = 200
+
+/// What is folded in the list is kept for the next time.
+pub fn App.folds_kept(mut s: App) {
+    let keys = [k.clone() for k in s.folded if k.starts_with("group:") || k.starts_with("folder:")]
+    if keys.len() > FOLDS_MOST { keys = keys[keys.len() - FOLDS_MOST..keys.len()].to_vec() }
+    for k in s.unfolded { if k.starts_with("shelf:") { keys.push("+$k") } }
+    s.dom.tell('J', "keep-folds", std.text.join(keys, "\n"))
+}

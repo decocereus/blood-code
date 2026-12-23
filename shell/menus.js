@@ -30,6 +30,7 @@ Object.assign(extra, {
   hunt: v => { hunted = JSON.parse(v); requestAnimationFrame(() => mark(true)) },
   'hunt-row': id => { const go = n => { const e = find(`[data-r="row:${CSS.escape(id)}"]`); if (e) e.scrollIntoView({ block: 'center' }); else if (n) setTimeout(go, 60, n - 1) }; requestAnimationFrame(() => go(20)) },
   'keep-scopes': v => localStorage.setItem('blood:scopes', v),
+  'keep-folds': v => localStorage.setItem('blood:folds', v),
   'keep-hides': v => localStorage.setItem('blood:hides', v),
   'keep-editor': v => localStorage.setItem('blood:editor', v),
   'keep-model': v => localStorage.setItem('blood:model', v),
@@ -154,12 +155,13 @@ document.addEventListener('click', e => {
 }, true)
 // The title field: Enter and leaving it keep the name, Escape does not.
 const titled = e => e.target.dataset?.input === 'menus-title'
-document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmediatePropagation(); if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return; e.preventDefault(); app.event(e.key === 'Enter' ? 'menus-title-done' : 'menus-title-stop') }, true)
+document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmediatePropagation(); if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return; e.preventDefault(); const top = e.target.closest('[data-r=crumb]'); app.event(e.key === 'Enter' ? 'menus-title-done' : 'menus-title-stop'); if (top) setTimeout(() => find('[data-r=crumb] [data-act=menu-title]')?.focus(), 30) }, true)
 document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app.event('menus-title-done')) })
 // What the reader set on this device.
 const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
 const scopes = localStorage.getItem('blood:scopes'); if (scopes) app.event('menus-scopes', '', scopes)
 const hides = localStorage.getItem('blood:hides'); if (hides) app.event('menus-hides', '', hides)
+const folds = localStorage.getItem('blood:folds'); if (folds) app.event('menus-folds', '', folds)
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
 document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && find('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)

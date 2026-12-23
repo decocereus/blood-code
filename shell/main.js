@@ -56,8 +56,6 @@ app.tick(); await look()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room(); setInterval(() => stick(app.tick), 1000)
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
-// Threads settled long ago come in as the reader nears the end of the list.
-let rest = 0; document.addEventListener('scroll', e => { const s = e.target; if (rest || !s.contains?.(find('[data-r=list]')) || s.scrollHeight - s.scrollTop - s.clientHeight > 900 || !find('[data-r=list] [data-id="shelf:settled"][aria-expanded=true]')) return; rest = setTimeout(() => { rest = 0 }, 250); app.event('older') }, true)
 const layer = () => find('[data-r=layer]')?.firstElementChild
 document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
 document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })

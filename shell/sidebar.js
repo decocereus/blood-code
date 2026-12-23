@@ -51,6 +51,11 @@ document.addEventListener('dblclick', e => {
   e.preventDefault(); app.event('menus-rename', title ? '' : row.dataset.id)
 })
 document.addEventListener('keydown', e => { if (e.key !== 'F2' || !e.target.matches?.('[data-slot=sidebar] [data-act=open][data-id]')) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', e.target.dataset.id) }, true)
+// A click on the row of the open thread puts the focus elsewhere, so F2 as the next key still renames it.
+let ready = ''
+document.addEventListener('pointerdown', () => { ready = '' }, true)
+document.addEventListener('click', e => { const r = e.target.closest?.('[data-slot=sidebar] [data-act=open][data-id]'); ready = r && decodeURIComponent(location.hash).endsWith('/' + r.dataset.id) && (e.target.closest('button,a,input,[role=button]') ?? r) === r ? r.dataset.id : '' }, true)
+document.addEventListener('keydown', e => { const id = ready; ready = ''; if (e.key !== 'F2' || !id || e.defaultPrevented) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', id) }, true)
 // The row of the thread that was opened comes into view, unless the pointer is on it.
 extra['side-reveal'] = id => requestAnimationFrame(() => { const r = document.querySelector(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(id)}"]`); if (r?.getClientRects().length && !r.matches(':hover')) (r.closest('li') ?? r).scrollIntoView({ block: 'nearest' }) })
 // The list's ends fade as soon as it is longer than its place, not only once it moves.

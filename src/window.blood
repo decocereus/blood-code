@@ -7,6 +7,8 @@ pub struct Window {
     cut: i64, cut_text: str, counts: Map<str, i64>
     /// Where the next page of them starts, and whether that was the last one.
     from: str, from_id: str, last: bool, busy: bool
+    /// The last page asked for did not come.
+    bad: bool
     /// The open thread's older part: where it goes on, empty when all of it is here.
     thread: str, cursor: str, loading: bool,
     /// Until when a part that did not come is not asked for again: the wheel asks many times a second.
@@ -14,7 +16,7 @@ pub struct Window {
     wrong: str
 }
 
-pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, thread: "", cursor: "", loading: false, hold: 0, wrong: "" } }
+pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, thread: "", cursor: "", loading: false, hold: 0, wrong: "" } }
 
 pub const LIST_ASK: str = "{\"omitIdleSubagents\":true,\"omitOlderSettled\":true}"
 /// What this client can do with a long thread, sent with every request to follow one.
@@ -62,19 +64,29 @@ pub fn App.window_left(s: App) -> u64 {
 
 priv fn Window.ask(w: Window) -> str { "{\"before\":{\"settledAt\":${quote(w.from)}${if w.from_id.is_empty() { "" } else { ",\"threadId\":${quote(w.from_id)}" }}},\"limit\":50}" }
 
+/// Whether older ones can still come.
+pub fn Window.waits(w: Window) -> bool { w.cut > 0 && !w.last && !w.bad }
+
+/// Asks one machine, or the one in use, for its next page.
+pub fn App.window_page(mut s: App, k: u64) {
+    if k == std.u64.MAX {
+        if !s.window.waits() || s.window.busy || s.lost { return }
+        s.window.busy = true
+        let ask = s.window.ask()
+        let _ = s.ask("window:more", "orchestration.getOlderSettledThreads", ask)
+        return
+    }
+    if s.fleet.links[k].tie != .Up || !s.fleet.links[k].known || !s.fleet.links[k].window.waits() || s.fleet.links[k].window.busy { return }
+    s.fleet.links[k].window.busy = true
+    let what = "window:${s.fleet.links[k].id}"
+    let ask = s.fleet.links[k].window.ask()
+    s.fleet_ask(k, what, "orchestration.getOlderSettledThreads", ask)
+}
+
 /// Asks every machine for the next threads settled long ago, unless they are on their way or all here.
 pub fn App.window_more(mut s: App) {
-    for k in 0..s.fleet.links.len() {
-        if s.fleet.links[k].tie != .Up || !s.fleet.links[k].known || s.fleet.links[k].window.last || s.fleet.links[k].window.busy { continue }
-        s.fleet.links[k].window.busy = true
-        let what = "window:${s.fleet.links[k].id}"
-        let ask = s.fleet.links[k].window.ask()
-        s.fleet_ask(k, what, "orchestration.getOlderSettledThreads", ask)
-    }
-    if s.window.last || s.window.busy || s.lost { return }
-    s.window.busy = true
-    let ask = s.window.ask()
-    let _ = s.ask("window:more", "orchestration.getOlderSettledThreads", ask)
+    for k in 0..s.fleet.links.len() { s.window_page(k) }
+    s.window_page(std.u64.MAX)
 }
 
 /// Another machine sent some of its threads settled long ago.
@@ -97,7 +109,7 @@ pub fn App.window_far(mut s: App, host: str, v: std.json.Cursor) fails { std.jso
 }
 
 /// True while a machine has more of them.
-priv fn App.window_open(s: App) -> bool { if !s.window.last { return true }; for l in s.fleet.links { if l.tie == .Up && !l.window.last { return true } }; false }
+priv fn App.window_open(s: App) -> bool { if s.window.waits() { return true }; for l in s.fleet.links { if l.tie == .Up && l.window.waits() { return true } }; false }
 
 /// A search looks through every title, so it brings in all of them.
 pub fn App.window_tick(mut s: App) { if s.window_open() && (!s.search.trim().is_empty() || s.kit.layer == "menus:palette") { s.window_more() } }
@@ -119,8 +131,11 @@ pub fn App.window_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.
     s.list_old = true
 }
 
-/// The server refused; the next look asks again.
-pub fn App.window_ended(mut s: App, kind: str) { if kind == "window:more" { s.window.busy = false; s.window.last = true } }
+/// A page did not come. The list says so, and asks again when the reader wants it to.
+pub fn App.window_ended(mut s: App, kind: str) {
+    if kind == "window:more" { s.window.busy = false; s.window.bad = true; s.list_old = true }
+    if kind.starts_with("fleet:window:") { let k = s.link_of(kind[13..kind.len()]); if k != std.u64.MAX { s.fleet.links[k].window.busy = false; s.fleet.links[k].window.bad = true; s.list_old = true } }
+}
 
 /// The open thread arrived. `v` says whether there is more of it than this.
 pub fn App.window_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
