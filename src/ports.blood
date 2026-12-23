@@ -1,0 +1,260 @@
+/// Ports of other machines that the desktop app brings to this computer, and addresses on `localhost` that mean another machine. The page's half is shell/ports.js.
+namespace hemo
+
+pub struct Forward { env: str, from: i64, to: i64 }
+
+pub struct Ports {
+    /// Whether the app around this page can forward at all.
+    can: bool
+    list: Vec<Forward>
+    /// "here" for a machine that turned out to be this computer, "away" for another one, by the id of its server.
+    near: Map<str, str>
+    /// The machines the app was last asked about.
+    told: str
+    /// Machines whose owner or organization allows no tunnel.
+    shut: Vec<str>, barred: Vec<str>
+    /// The port a row of the list is waiting for.
+    busy: i64
+}
+
+pub fn Ports.new() -> Ports { Ports { can: false, list: [], near: Map.new(), told: "", shut: [], barred: [], busy: 0 } }
+
+pub fn Forward.address(f: Forward) -> str { "localhost:${f.to}" }
+
+/// The port of a web address on this computer itself, 0 for any other address.
+pub fn local_port(url: str) -> i64 {
+    let low = lower(url)
+    let safe = low.starts_with("https://")
+    if !safe && !low.starts_with("http://") { return 0 }
+    let lead: u64 = if safe { 8 } else { 7 }
+    let rest: str = low[lead..low.len()].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { let at = rest.find(mark) ?? end; if at < end { end = at } }
+    let host: str = rest[0..end].clone()
+    if host.contains("@") { return 0 }
+    let port = if safe { 443i64 } else { 80i64 }
+    let cut = host.rfind(":") ?? std.u64.MAX
+    if cut != std.u64.MAX && !host.ends_with("]") {
+        port = host[cut + 1..host.len()].clone().parse_i64() ?? 0
+        host = host[0..cut].clone()
+    }
+    let own = host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || host == "[::]" || host == "0.0.0.0" || (host.starts_with("127.") && [p.clone() for p in host.split(".")].len() == 4)
+    if own && port > 0 && port < 65536 { port } else { 0 }
+}
+
+/// What the app refused, in words. It puts its own name for the mistake before them.
+pub fn forward_wrong(raw: str, port: i64) -> str {
+    if raw.contains("LoopbackTunnelSameMachineError") { return "This environment runs on this computer, so localhost:$port already reaches it." }
+    if raw.contains("LoopbackTunnelUnavailableError") { return "This environment can't be reached right now. Try again once it reconnects." }
+    let text = raw.clone()
+    if text.starts_with("Error invoking remote method '") {
+        let end = text.find("':") ?? std.u64.MAX
+        if end != std.u64.MAX { text = text[end + 2..text.len()].trim().clone() }
+        let word = text.find("Error: ") ?? std.u64.MAX
+        if word != std.u64.MAX && !text[0..word].contains(" ") { text = text[word + 7..text.len()].clone() }
+    }
+    text
+}
+
+/// Whether the machine lets its ports out, as its settings and its organization say.
+pub fn App.port_owner(mut s: App, id: str, what: str, on: bool) {
+    let list = if what == "policy" { std.mem.replace(mut s.desk.ports.barred, []) } else { std.mem.replace(mut s.desk.ports.shut, []) }
+    list.retain { x => x != id }
+    if !on { list.push(id.clone()) }
+    if what == "policy" { s.desk.ports.barred = move list } else { s.desk.ports.shut = move list }
+}
+
+/// The id of a machine's server, as the app knows it.
+priv fn App.port_env(s: App, id: str) -> str {
+    if id != s.machine_id() { return id.clone() }
+    let env = s.here_id()
+    if env.is_empty() { s.menus.place.clone() } else { env }
+}
+
+/// Whether the app may bring this machine's ports here. It can still turn out to be this computer.
+priv fn App.port_able(s: App, id: str) -> bool {
+    let p: view Ports = s.desk.ports
+    if !p.can || id == s.desk.near || !s.up_on(id) || p.shut.contains(id) || p.barred.contains(id) { return false }
+    if s.up_place(id) is .Some(x) { x.may.contains(",terminal:operate,") } else { false }
+}
+
+/// The other machines whose ports can be brought here: the ids of their servers and their names.
+pub fn App.port_sources(s: App, sure: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in s.machines.list {
+        if !s.port_able(m.id) { continue }
+        let env = s.port_env(m.id)
+        if !env.is_empty() && (!sure || (s.desk.ports.near.lookup(env) ?? "") == "away") { out.push((env, m.label.clone())) }
+    }
+    out
+}
+
+pub fn App.port_forward(s: App, env: str, port: i64) -> Option<Forward> { for f in s.desk.ports.list { if f.env == env && f.from == port { return .Some(f.clone()) } }; .None }
+
+/// Asks the app which of the machines are this computer after all. Called on every repaint, so only when they changed.
+pub fn App.port_paint(mut s: App) {
+    if !s.desk.ports.can { return }
+    let all = ""
+    for (env, _) in s.port_sources(false) { all.push("${if all.is_empty() { "" } else { "," }}${quote(env)}") }
+    if all == s.desk.ports.told { return }
+    s.desk.ports.told = all.clone()
+    s.dom.tell('J', "ports-near", "[$all]")
+}
+
+// The list of servers
+
+/// Whether the servers of the thread in front can be brought here.
+pub fn App.port_here(s: App) -> bool { let id = s.machine_id(); s.port_able(id) && (s.desk.ports.near.lookup(s.port_env(id)) ?? "") == "away" }
+
+/// What a row says first when its port is here too.
+pub fn App.port_said(s: App, port: i64) -> str { if s.port_forward(s.port_env(s.machine_id()), port) is .Some(f) { "Forwarded to :${f.to}" } else { "" } }
+
+/// The button of a row.
+pub fn App.v_port(s: App, port: i64, look: str) -> str {
+    if !s.port_here() { return "" }
+    let on = false
+    let name = "Forward localhost:$port to this machine"
+    let tip = "Forward to this machine, for any app here"
+    if s.port_forward(s.port_env(s.machine_id()), port) is .Some(f) { on = true; name = "Stop forwarding localhost:$port"; tip = "Forwarded to ${f.address()} on this machine. Click to stop." }
+    let mark = if s.desk.ports.busy == port { icon("loader-circle", "size-3 animate-spin") } else { icon("cable", if on { "size-3.5 text-primary" } else { "size-3.5" }) }
+    "<button type=\"button\" class=\"$look\" aria-pressed=\"$on\" aria-label=\"$name\" title=\"$tip\"${if s.desk.ports.busy == 0 { "" } else { " disabled=\"\"" }} data-act=\"ports-row\" data-id=\"$port\">$mark</button>"
+}
+
+// The palette
+
+pub fn App.port_command(s: App) -> bool { s.desk.ports.can && (!s.desk.ports.list.is_empty() || !s.port_sources(true).is_empty()) }
+
+priv fn App.port_name(s: App, env: str) -> str { for m in s.machines.list { if s.port_env(m.id) == env { return m.label.clone() } }; env.clone() }
+
+/// The rows of "Forwarded ports", or of one of them.
+pub fn App.port_groups(s: App, view: str) -> Vec<PalGroup> {
+    let out: Vec<PalGroup> = []
+    if view.starts_with("port ") {
+        let bits = [x.clone() for x in view.split(" ")]
+        if bits.len() < 3 { return out }
+        if s.port_forward(bits[1], bits[2].parse_i64() ?? 0) is .Some(f) {
+            let end = "${f.env} ${f.from}"
+            let open = pal_row("ports:open $end", "external-link", "Open in browser")
+            let copy = pal_row("ports:copy $end", "clipboard-copy", "Copy address")
+            copy.find = "url"
+            let stop = pal_row("ports:stop $end", "square", "Stop forwarding")
+            stop.find = "remove\nclose"
+            out.push(PalGroup { label: f.address(), rows: [open, copy, stop] })
+        }
+        return out
+    }
+    let on: Vec<PalRow> = []
+    for f in s.desk.ports.list {
+        let name = s.port_name(f.env)
+        let r = pal_noted("ports:in port ${f.env} ${f.from}", "cable", f.address(), "Port ${f.from} on $name")
+        r.more = true
+        r.find = "${f.from}\n$name\nforwarded port"
+        on.push(r)
+    }
+    if !on.is_empty() { out.push(PalGroup { label: "Forwarded", rows: on }) }
+    let sources = s.port_sources(true)
+    let new: Vec<PalRow> = []
+    let taken: Vec<str> = []
+    let here = s.port_env(s.machine_id())
+    if s.port_here() && !s.open.is_empty() {
+        for h in s.talk.kin.hosts {
+            let key = "$here ${h.port}"
+            if h.thread != s.open || taken.contains(key) { continue }
+            if s.port_forward(here, h.port) is .Some(_) { continue }
+            let r = pal_noted("ports:start $key", "cable", "Forward localhost:${h.port}", "${s.port_name(here)}${if h.name.is_empty() { "" } else { " · ${h.name}" }}")
+            r.find = "${h.port}\n${h.name}\nforward"
+            taken.push(key)
+            new.push(r)
+        }
+    }
+    let typed = s.menus.pal.query.trim().clone()
+    let port = if typed.len() > 5 { 0i64 } else { typed.parse_i64() ?? 0 }
+    if port > 0 && port < 65536 {
+        for (env, name) in sources {
+            let key = "$env $port"
+            if taken.contains(key) { continue }
+            if s.port_forward(env, port) is .Some(_) { continue }
+            let r = pal_row("ports:start $key", "cable", "Forward port $port from $name")
+            r.find = "forward"
+            new.push(r)
+        }
+    }
+    if new.is_empty() && !sources.is_empty() { let hint = pal_row("ports:hint", "cable", "Type a port number to forward it"); hint.off = true; new.push(hint) }
+    if !new.is_empty() { out.push(PalGroup { label: "Forward a port", rows: new }) }
+    out
+}
+
+/// A row of these was picked.
+pub fn App.port_pick(mut s: App, what: str) {
+    if what.starts_with("in ") { s.pal_enter(what[3..what.len()].clone()); return }
+    let bits = [x.clone() for x in what.split(" ")]
+    if bits.len() < 3 { return }
+    let port = bits[2].parse_i64() ?? 0
+    s.menus_close()
+    match bits[0] {
+        "start" => s.port_ask("start", bits[1], port, "new", ""),
+        "stop" => s.port_ask("stop", bits[1], port, "end", ""),
+        _ => {
+            if s.port_forward(bits[1], port) is .Some(f) { if bits[0] == "copy" { s.dom.tell('Y', "http://${f.address()}/", "") } else { s.dom.tell('J', "ports-open", "http://${f.address()}/") } }
+        },
+    }
+}
+
+// Asking the app
+
+/// `why` says who waits for the answer: "row", "new" and "end" from the palette, "open" for a link.
+priv fn App.port_ask(mut s: App, how: str, env: str, port: i64, why: str, url: str) {
+    s.dom.tell('J', "ports-do", "{\"do\":\"$how\",\"env\":${quote(env)},\"port\":$port,\"why\":\"$why\",\"url\":${quote(url)}}")
+}
+
+/// An address from a thread's output is opened in the browser of this computer. `localhost` in it is the thread's machine, which that browser reaches through the app or by the machine's own address.
+pub fn App.port_out(mut s: App, url: str) {
+    let port = local_port(url)
+    let id = s.machine_id()
+    let env = s.port_env(id)
+    let near = id == s.desk.near || (s.desk.ports.near.lookup(env) ?? "") == "here"
+    if port == 0 || (s.desk.on && near) { s.dom.tell('J', "ports-open", url); return }
+    if !s.desk.ports.can { s.dom.tell('J', "ports-web", "[${quote(env)},${quote(url)},$port]"); return }
+    if s.port_able(id) { s.port_ask("start", env, port, "open", url) } else { s.port_lost(port) }
+}
+
+priv fn App.port_lost(mut s: App, port: i64) { s.work_say("Unable to open in browser\nlocalhost:$port runs on another machine, and port forwarding isn't available for it right now.", false) }
+
+/// True when the event was one of these.
+pub fn App.port_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("ports-") { return false }
+    match name {
+        "ports-on" => { s.desk.ports.can = true },
+        "ports-list" => {
+            let list: Vec<Forward> = []
+            for (_, f) in json_each(value) { list.push(Forward { env: json_text(f, "environmentId"), from: json_i64(f, "remotePort"), to: json_i64(f, "localPort") }) }
+            s.desk.ports.list = move list
+        },
+        "ports-said" => { s.desk.ports.near.insert(id.clone(), value.clone()) },
+        "ports-gone" => { let _ = s.desk.ports.near.remove(id) },
+        "ports-row" => {
+            let port = id.parse_i64() ?? 0
+            if port == 0 || s.desk.ports.busy != 0 || !s.port_here() { return true }
+            let env = s.port_env(s.machine_id())
+            let on = if s.port_forward(env, port) is .Some(_) { "stop" } else { "start" }
+            s.desk.ports.busy = port
+            s.port_ask(on, env, port, "row", "")
+        },
+        "ports-out" => s.port_out(value),
+        "ports-lost" => s.port_lost(value.parse_i64() ?? 0),
+        "ports-done" => {
+            if id == "row" { s.desk.ports.busy = 0 }
+            if id == "new" { s.work_say("Forwarded port ${json_i64(value, "remotePort")}\nApps on this machine reach it at localhost:${json_i64(value, "localPort")}.", true) }
+        },
+        // Who waited and the port, then the app's words.
+        "ports-wrong" => {
+            let bits = [x.clone() for x in id.split(" ")]
+            let port = if bits.len() > 1 { bits[1].parse_i64() ?? 0 } else { 0i64 }
+            if bits[0] == "row" { s.desk.ports.busy = 0 }
+            let why = forward_wrong(value, port)
+            s.work_say("${if bits[0] == "open" { "Unable to open in browser" } else { "Could not forward port $port" }}\n$why", false)
+        },
+        _ => { return false },
+    }
+    true
+}

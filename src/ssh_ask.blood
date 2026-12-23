@@ -1,0 +1,110 @@
+/// A password or code that a machine wants while the desktop app connects to it over SSH. What is typed never comes here: the page's half, shell/ssh_ask.js, hands it to the app.
+namespace hemo
+
+priv struct SshAsk { id: str, who: str, prompt: str, ends: i64 }
+
+pub struct SshAsks {
+    /// The first one is in front.
+    list: Vec<SshAsk>, busy: bool, wrong: str, now: i64
+    /// The one the page put the cursor in.
+    told: str
+}
+
+pub fn SshAsks.new() -> SshAsks { SshAsks { list: [], busy: false, wrong: "", now: 0, told: "" } }
+
+priv const SSH_LATE: str = "This SSH verification prompt expired. Try connecting again."
+
+/// Minutes and seconds.
+priv fn ssh_left(ms: i64) -> str { let n = if ms <= 0 { 0i64 } else { (ms + 999) / 1000 }; let s = n % 60; "${n / 60}:${if s < 10 { "0" } else { "" }}$s" }
+
+priv fn App.ssh_late(s: App) -> bool { let a: view SshAsks = s.desk.asks; !a.list.is_empty() && a.list[0].ends > 0 && a.now >= a.list[0].ends }
+
+priv fn App.ssh_drop(mut s: App, id: str) {
+    if s.desk.asks.list.is_empty() { return }
+    if s.desk.asks.list[0].id == id { s.desk.asks.busy = false; s.desk.asks.wrong = "" }
+    s.desk.asks.list.retain { a => a.id != id }
+}
+
+pub fn App.v_ssh_ask(s: App) -> str {
+    let a: view SshAsks = s.desk.asks
+    if a.list.is_empty() { return "" }
+    let q: view SshAsk = a.list[0]
+    let late = s.ssh_late()
+    let left = if q.ends == 0 { "" } else if late { "<span class=\"shrink-0 text-xs font-medium text-destructive\">Expired</span>" } else { "<span class=\"shrink-0 text-xs text-muted-foreground\">${ssh_left(q.ends - a.now)}</span>" }
+    let off = if a.busy || late { "disabled=\"\"" } else { "" }
+    let wrong: str = if late { SSH_LATE } else { a.wrong.clone() }
+    let note = if wrong.is_empty() { "<p class=\"text-sm text-muted-foreground\">SSH keys may replace a password, but your server can still require a verification code.</p>" } else { "<p class=\"text-sm text-destructive\">${esc(wrong)}</p>" }
+    let body = "<div class=\"space-y-3\"><div class=\"space-y-2\"><div class=\"flex items-center justify-between gap-3\"><p class=\"text-sm font-medium text-foreground\">${esc(q.prompt)}</p>$left</div><span data-slot=\"input-control\" class=\"${esc(css("input_box_big"))}\"><input data-slot=\"input\" data-k=\"${esc(q.id)}\" name=\"ssh-password\" type=\"password\" autocomplete=\"current-password\" aria-label=\"${esc(q.prompt)}\" class=\"${esc(css("input_big"))}\" $off></span></div>$note</div>"
+    let foot = "${v_button("outline:default", "ssh-no", "", if a.busy { "disabled=\"\"" } else { "" }, if late { "Dismiss" } else { "Cancel" })}${v_button("default:default", "", "", off, "Continue").replace("type=\"button\"", "type=\"submit\"").replace(" data-act=\"\"", "")}"
+    let form = v_form("SSH verification required", "@", body, foot)
+    form = form.replace(">@</p>", ">Enter the password or verification code required by <code>${esc(q.who)}</code>. T3 Code passes your response to the local SSH process and keeps it in memory to reuse for this host. T3 Code does not write it to disk.</p>")
+    // It has no cross, and a click beside it is a refusal.
+    let cut = form.rfind("</form><button") ?? std.u64.MAX
+    if cut != std.u64.MAX { form = "${form[0..cut]}</form></div></div></div>" }
+    "<div data-ssh-ask=\"\">${form.replace("layer-close", "ssh-no").replace("data-submit=\"menus-sure\"", "data-submit=\"ssh-go\"")}</div>"
+}
+
+/// Tells the page which question is in front, once.
+pub fn App.ssh_paint(mut s: App) {
+    let now: str = if s.desk.asks.list.is_empty() { "" } else { s.desk.asks.list[0].id.clone() }
+    if now == s.desk.asks.told { return }
+    s.desk.asks.told = now.clone()
+    s.dom.tell('J', "ssh-front", now)
+}
+
+/// True when the event was one of these.
+pub fn App.ssh_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "ssh-ask" => {
+            for a in s.desk.asks.list { if a.id == id { return true } }
+            let who = json_text(value, "username")
+            let host = json_text(value, "destination")
+            s.desk.asks.now = json_i64(value, "now")
+            s.desk.asks.list.push(SshAsk { id: id.clone(), who: if who.is_empty() || json_at(value, "username") == "null" { host } else { "$who@$host" }, prompt: json_text(value, "prompt"), ends: json_i64(value, "ends") })
+        },
+        "ssh-settled" => s.ssh_drop(id),
+        "ssh-tick" => { s.desk.asks.now = value.parse_i64() ?? s.desk.asks.now },
+        "ssh-go" => {
+            if s.desk.asks.list.is_empty() || s.desk.asks.busy { return true }
+            if s.ssh_late() { return true }
+            s.desk.asks.busy = true
+            s.desk.asks.wrong = ""
+            let to = s.desk.asks.list[0].id.clone()
+            s.dom.tell('J', "ssh-answer", to)
+        },
+        "ssh-no" => {
+            if s.desk.asks.list.is_empty() || s.desk.asks.busy { return true }
+            let to = s.desk.asks.list[0].id.clone()
+            if s.ssh_late() { s.ssh_drop(to); return true }
+            s.desk.asks.busy = true
+            s.dom.tell('J', "ssh-refuse", to)
+        },
+        "ssh-wrong" => {
+            if s.desk.asks.list.is_empty() || s.desk.asks.list[0].id != id { return true }
+            s.desk.asks.busy = false
+            s.desk.asks.wrong = if value.contains("expired") || value.contains("no longer pending") { SSH_LATE } else if value.is_empty() { "SSH verification prompt failed." } else { value.clone() }
+        },
+        _ => { return false },
+    }
+    true
+}
+
+test "a machine asks for a password, one question after the other" {
+    let s = App.new()
+    s.start("test")
+    let ask = "{\"destination\":\"box\",\"username\":\"me\",\"prompt\":\"Password:\",\"ends\":200000,\"now\":100500}"
+    s.event("ssh-ask", "r1", ask)
+    s.event("ssh-ask", "r1", ask)
+    s.event("ssh-ask", "r2", ask.replace("\"me\"", "null"))
+    let v = s.v_ssh_ask()
+    assert v.contains("<code>me@box</code>") && v.contains(">1:40<") && !v.contains("layer-close") && !v.contains("aria-label=\"Close\"")
+    s.event("ssh-go", "", "")
+    s.event("ssh-wrong", "r1", "The prompt is no longer pending")
+    assert s.v_ssh_ask().contains(SSH_LATE)
+    s.event("ssh-settled", "r1", "")
+    assert s.v_ssh_ask().contains("<code>box</code>") && !s.v_ssh_ask().contains(SSH_LATE)
+    s.event("ssh-tick", "", "200000")
+    assert s.v_ssh_ask().contains("Dismiss") && s.v_ssh_ask().contains(">Expired<")
+    s.event("ssh-no", "", "")
+    assert s.v_ssh_ask().is_empty()
+}
