@@ -1,0 +1,366 @@
+/// Where a new thread runs: the machines its project is on, the one with the most room when the reader leaves the choice, and
+/// what the line under the message box says about it. Rules and words are T3 Code's (MIT, T3 Tools Inc.).
+namespace hemo
+
+/// How much room a machine said it has. `at` is when it answered, `asked` when it was asked last.
+pub struct HostRoom { id: str, raw: str, at: i64, asked: i64, failed: bool }
+
+pub struct HostPick {
+    /// The reader chose the machine of this draft, or chose the balance; the machine the balance found.
+    manual: bool, auto: bool, settled: str
+    rooms: Vec<HostRoom>, round: i64, round_of: str
+    /// The order of the open list, so a pin moves nothing under the pointer.
+    order: Vec<str>
+    /// A message that waits for the choice: "", "check" or "moved"; its words then, and whether the choice is made.
+    go: str, words: str, went: bool
+    /// Notices about servers that were put away.
+    gone: Vec<str>
+}
+
+pub fn HostPick.new() -> HostPick { HostPick { manual: false, auto: false, settled: "", rooms: [], round: 0, round_of: "", order: [], go: "", words: "", went: false, gone: [] } }
+
+/// The machine the open thread or the new one is on.
+pub fn App.host_here(s: App) -> str { let h = if s.open.is_empty() { "" } else { s.host_of(s.open) }; if h.is_empty() { s.machine_id() } else { h } }
+
+priv fn App.host_first(s: App) -> str { let h = s.kin_home(); if h.is_empty() { s.machine_id() } else { h } }
+
+priv fn App.host_rank(s: App, id: str, first: str) -> i64 { if s.pinned(id) { 0 } else if id == first { 1 } else { 2 } }
+
+/// The machines this project is on, with its id there: pinned ones first, then the one of this page, then by name.
+pub fn App.host_spots(s: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = s.project(s.project_open())
+    if i == std.u64.MAX { return out }
+    let own: view Project = s.projects[i]
+    out.push((s.kin_place(own), own.id.clone()))
+    if s.kin_loose(own) {
+        // A chat without a project can be on every machine; the place for it is made when it is needed.
+        if s.open.is_empty() { for m in s.machines.list { if !m.off && s.up_on(m.id) && m.id != out[0].0 { out.push((m.id.clone(), "")) } } }
+    } else if s.machines.list.len() > 1 {
+        let way = s.kin_way()
+        let key = s.kin_key(way, own, own, true)
+        for p in s.projects {
+            if p.archived || p.host == own.host { continue }
+            let at = s.kin_place(p)
+            if out.any({ o => o.0 == at }) || s.kin_key(way, p, p, true) != key { continue }
+            out.push((at, p.id.clone()))
+        }
+    }
+    let first = s.host_first()
+    out.sort_by { a, b =>
+        let (x, y) = (s.host_rank(a.0, first), s.host_rank(b.0, first))
+        if x != y { x.cmp(y) } else { let (p, q) = (lower(s.machine_name(a.0)), lower(s.machine_name(b.0))); if p != q { p.cmp(q) } else { a.0.cmp(b.0) } }
+    }
+    out
+}
+
+/// Connected machines without the project that may clone it, pinned ones first.
+pub fn App.host_targets(s: App, spots: Vec<(str, str)>) -> Vec<str> { if spots.is_empty() { [] } else { [t.0.clone() for t in s.add_targets(s.project_open())] } }
+
+/// Whether the line under the message box names the machine at all.
+pub fn App.host_shown(s: App) -> bool {
+    if s.project(s.project_open()) == std.u64.MAX || s.machines.list.is_empty() { return false }
+    let spots = s.host_spots()
+    spots.len() > 1 || s.host_here() != s.host_first() || (s.open.is_empty() && !s.host_targets(spots).is_empty())
+}
+
+// The balance
+
+pub fn App.host_offers(s: App) -> bool {
+    if !s.open.is_empty() || s.set_raw("d:loadBalancingEnabled") != "true" { return false }
+    let i = s.project(s.home)
+    i != std.u64.MAX && !s.kin_loose(s.projects[i]) && s.host_spots().len() > 1
+}
+
+/// Whether the machine is chosen for the reader. A branch, a worktree or a file ties the draft to the machine it is on.
+pub fn App.host_auto(s: App) -> bool {
+    let h: view HostPick = s.comp.host
+    !h.manual && (s.menus.held.is_empty() || !h.settled.is_empty()) && s.menus.spot.tree.is_empty() && (h.auto || s.menus.spot.base.is_empty()) && s.host_offers()
+}
+
+priv fn App.host_needs(s: App) -> bool { let h: view HostPick = s.comp.host; h.settled.is_empty() || (s.menus.held.is_empty() && !s.up_on(h.settled)) }
+
+/// The machines the balance may take: connected, not weighed at nothing, with the chosen provider in order.
+pub fn App.host_field(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = s.pick_now()
+    let here = s.machine_id()
+    // Another machine cannot read a thread that is attached here.
+    let bound = s.menus.fill.refs.any({ r => field(r, "kind") == "thread" })
+    let weights = s.set_raw("d:loadBalancingWeights")
+    for (id, _) in s.host_spots() {
+        if !s.up_on(id) || (bound && id != here) || host_weight(weights, id) <= 0.0 { continue }
+        let .Some(p) = s.up_place(id) else { continue }
+        for (_, a) in json_each(p.agents) { if json_text(a, "instanceId") == now.agent && host_usable(a) { out.push(id.clone()); break } }
+    }
+    out
+}
+
+pub fn host_weight(weights: str, id: str) -> f64 { for (k, v) in json_each(weights) { if k == id { return std.num.parse_f64(v) ?? 50.0 } }; 50.0 }
+
+pub fn host_usable(agent: str) -> bool {
+    json_at(agent, "enabled") == "true" && json_at(agent, "installed") != "false" && json_text(agent, "status") != "error" && json_text(agent, "auth.status") != "unauthenticated" && json_text(agent, "availability") != "unavailable"
+}
+
+/// The machine with the most room by its weight. One that is often off is only taken when no other has room.
+pub fn host_best(rooms: Vec<HostRoom>, weights: str, comes: Vec<str>, now: i64) -> str {
+    let best = ""
+    let top = 0.0
+    let stays = false
+    for r in rooms {
+        let weight = host_weight(weights, r.id)
+        if r.raw.is_empty() || weight <= 0.0 || now - r.at > 15000 { continue }
+        let used = json_at(r.raw, "cpuUtilization")
+        if used.is_empty() || used == "null" { continue }
+        let busy = std.num.parse_f64(used) ?? 1.0
+        let cpus = std.num.parse_f64(json_at(r.raw, "cpuCount")) ?? 0.0
+        let all = std.num.parse_f64(json_at(r.raw, "totalMemoryBytes")) ?? 0.0
+        if busy >= 0.95 || cpus <= 0.0 || all <= 0.0 { continue }
+        let free = (std.num.parse_f64(json_at(r.raw, "availableMemoryBytes")) ?? 0.0) / all
+        if free <= 0.05 { continue }
+        let score = weight * cpus * (1.0 - busy) * free
+        let stay = !comes.contains(r.id)
+        if if stay == stays { score > top } else { stay } { best = r.id.clone(); top = score; stays = stay }
+    }
+    best
+}
+
+priv fn App.host_room(s: App, id: str) -> u64 { for i in 0..s.comp.host.rooms.len() { if s.comp.host.rooms[i].id == id { return i } }; std.u64.MAX }
+
+/// Whether an answer of this round is still to come. A machine that says nothing for five seconds is passed over.
+priv fn App.host_waits(s: App, list: Vec<str>) -> bool {
+    for id in list { let i = s.host_room(id); if i == std.u64.MAX { return true }; let r: view HostRoom = s.comp.host.rooms[i]; if r.asked < s.comp.host.round || (r.at < r.asked && !r.failed && s.now - r.asked < 5000) { return true } }
+    false
+}
+
+priv fn App.host_ask(mut s: App, list: Vec<str>) {
+    for id in list {
+        let i = s.host_room(id)
+        if i == std.u64.MAX { i = s.comp.host.rooms.len(); s.comp.host.rooms.push(HostRoom { id: id.clone(), raw: "", at: 0 - 1, asked: 0 - 1, failed: false }) }
+        if s.comp.host.rooms[i].asked >= s.comp.host.round { continue }
+        s.comp.host.rooms[i].asked = s.now
+        s.comp.host.rooms[i].failed = false
+        if !s.up_ask(id, "host:room:$id", "server.getHostResources", "{}") { s.comp.host.rooms[i].failed = true }
+    }
+}
+
+priv fn App.host_found(s: App, list: Vec<str>) -> str {
+    let comes = [id.clone() for id in list if s.up_place(id) is .Some(p) && json_at(p.env, "alwaysOn") == "false"]
+    host_best([r.clone() for r in s.comp.host.rooms if list.contains(r.id)], s.set_raw("d:loadBalancingWeights"), comes, s.now)
+}
+
+priv fn App.host_failed(s: App, list: Vec<str>) -> bool { for id in list { let i = s.host_room(id); if i != std.u64.MAX && s.comp.host.rooms[i].failed { return true } }; false }
+
+/// What stands in place of the machine's name while it is chosen for the reader, "" when it is not.
+pub fn App.host_auto_said(s: App) -> str {
+    if !s.host_auto() { return "" }
+    if !s.host_needs() { return "Auto balance" }
+    let list = s.host_field()
+    if s.host_waits(list) { "Checking machines…" } else if s.host_failed(list) { "Auto balance unavailable" } else { "Auto balance" }
+}
+
+/// Called on every render.
+pub fn App.host_step(mut s: App) {
+    if !s.open.is_empty() {
+        if s.comp.host.manual || s.comp.host.auto || !s.comp.host.settled.is_empty() { s.comp.host.manual = false; s.comp.host.auto = false; s.comp.host.settled = ""; s.comp.host.round = 0 }
+        s.comp.host.go = ""
+        return
+    }
+    if s.comp.host.go == "moved" {
+        // The other machine first says who works there and where the project is.
+        if s.lost || s.menus.place.is_empty() || s.project(s.home) == std.u64.MAX { return }
+        s.comp.host.go = ""
+        if s.draft.trim() == s.comp.host.words { s.host_send() }
+        return
+    }
+    if s.lost || !s.host_auto() { if s.comp.host.go == "check" { s.comp.host.go = "" }; return }
+    let sends = s.comp.host.go == "check"
+    if !sends && !s.host_needs() { return }
+    let list = s.host_field()
+    let of = joined(list, " ")
+    if of != s.comp.host.round_of || s.comp.host.round == 0 { s.comp.host.round_of = of; s.comp.host.round = s.now }
+    s.host_ask(list)
+    if s.host_waits(list) { return }
+    let to = s.host_found(list)
+    if sends {
+        s.comp.host.go = ""
+        if s.draft.trim() != s.comp.host.words { return }
+        if to.is_empty() {
+            let bound = s.menus.fill.refs.any({ r => field(r, "kind") == "thread" })
+            s.work_tell("Choose a machine to continue\n${if bound && list.is_empty() { "No machine can read every attached thread. Choose a machine in the composer or remove the threads." } else { "No eligible machine has available resources. Choose a machine in the composer to override." }}", "warning")
+            return
+        }
+        s.comp.host.settled = to.clone()
+        if to == s.machine_id() { s.host_send(); return }
+        s.comp.host.go = "moved"
+        s.run_on(to)
+        return
+    }
+    if to.is_empty() { return }
+    s.comp.host.settled = to.clone()
+    if to != s.machine_id() { s.run_on(to) }
+}
+
+priv fn App.host_send(mut s: App) { s.comp.host.went = true; s.submit(); s.comp.host.went = false }
+
+/// Asks once more which machine has room before a new thread goes out. True while the message waits for that.
+pub fn App.host_holds(mut s: App) -> bool {
+    if !s.open.is_empty() || s.comp.host.went || !s.menus.held.is_empty() || !s.host_auto() { return false }
+    if !s.comp.host.go.is_empty() { s.work_tell("Checking machine resources\nResource checks are still running. You can choose a machine in the composer.", "warning"); return true }
+    s.comp.host.go = "check"
+    s.comp.host.words = s.draft.trim().clone()
+    s.comp.host.round = s.now
+    for r in mut s.comp.host.rooms { r.asked = 0 - 1 }
+    true
+}
+
+/// A row of the list was taken: a machine, ":auto" or ":add".
+pub fn App.host_take(mut s: App, id: str) {
+    if id == ":add" { let home = s.home.clone(); s.menus_close(); s.add_open(home, "", ""); return }
+    if id == ":auto" {
+        s.menus_close()
+        if !s.menus.held.is_empty() { s.work_tell("Keep attachments on this machine\nRemove attachments before choosing automatic routing, then attach them on the selected machine.", "warning"); return }
+        s.comp.host.manual = false
+        s.comp.host.auto = true
+        s.comp.host.settled = ""
+        s.comp.host.round = s.now
+        for r in mut s.comp.host.rooms { r.asked = 0 - 1 }
+        return
+    }
+    s.comp.host.manual = true
+    s.comp.host.auto = false
+    s.comp.host.settled = ""
+    s.comp.host.go = ""
+    s.run_on(id)
+}
+
+/// An answer about the machines. `what` begins after "up:host:".
+pub fn App.host_told(mut s: App, what: str, raw: str) {
+    let cut = what.find(":") ?? return
+    let rest: str = what[cut + 1..what.len()].clone()
+    if what[0..cut] != "room" { return }
+    let i = s.host_room(rest)
+    if i != std.u64.MAX { s.comp.host.rooms[i].raw = raw.clone(); s.comp.host.rooms[i].at = s.now; s.comp.host.rooms[i].failed = false }
+}
+
+pub fn App.host_not(mut s: App, what: str, why: str) {
+    let cut = what.find(":") ?? return
+    let rest: str = what[cut + 1..what.len()].clone()
+    if what[0..cut] != "room" { return }
+    let i = s.host_room(rest)
+    if i != std.u64.MAX { s.comp.host.rooms[i].raw = ""; s.comp.host.rooms[i].failed = true }
+}
+
+// Drawing
+
+/// The machines of the list that is open, in the order it had when it opened. The card lists every machine that answers.
+priv fn App.host_list(s: App, card: bool) -> Vec<str> {
+    let now = [id.clone() for (id, _) in s.host_spots()]
+    if card { let more: Vec<str> = [m.id.clone() for m in s.machines.list if !m.off && !now.contains(m.id)]; for m in s.pins_first(more) { now.push(m.clone()) } }
+    let out = [id.clone() for id in s.comp.host.order if now.contains(id)]
+    for id in now { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// What the keys go through, each after "@".
+pub fn App.host_ids(s: App, card: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    if s.host_offers() { ids.push("@:auto") }
+    for id in s.host_list(card) { if s.host_open(id) { ids.push("@$id") } }
+    if s.open.is_empty() && !s.host_targets(s.host_spots()).is_empty() { ids.push("@:add") }
+    ids
+}
+
+priv fn App.host_open(s: App, id: str) -> bool { id == s.machine_id() || s.reached(id) }
+
+pub fn App.host_begin(mut s: App, about: str) {
+    s.comp.host.order = []
+    s.comp.host.order = s.host_list(about == "card")
+    s.menus.hover = if s.host_auto_said().is_empty() { "@${s.machine_id()}" } else { "@:auto" }
+}
+
+priv fn App.host_row(s: App, menu: bool, id: str, on: bool, off: bool, body: str) -> str {
+    let lit = "data-hover=\"@${esc(id)}\"${if s.menus.hover == "@$id" { " data-highlighted=\"\"" } else { "" }}${if off { " data-disabled=\"\" aria-disabled=\"true\"" } else { "" }}${if menu { if on { " data-checked=\"\"" } else { " data-unchecked=\"\"" } } else if on { " data-selected=\"\"" } else { "" }}"
+    marked(if menu { p_menus_context_row(id, "@", yes(on), body) } else { p_menus_space(id, "@", yes(on), body) }, lit).replace("data-act=\"menus-space\"", "data-act=\"menus-run-on\"")
+}
+
+/// The rows under "Run on". `menu` is the look of a menu instead of a choice.
+pub fn App.host_rows(s: App, card: bool, menu: bool) -> str {
+    let auto = s.host_auto_said()
+    let rows = if menu { p_menus_context_label().replace(">Workspace<", ">Run on<") } else { p_menus_space_label().replace(">Workspace<", ">Run on<") }
+    if s.host_offers() { rows.push(s.host_row(menu, ":auto", !auto.is_empty(), false, "<span class=\"${if menu { "flex min-w-0" } else { "inline-flex" }} items-center gap-1.5\">${icon("scale", "size-3")}<span class=\"min-w-0 truncate\">${if auto.is_empty() { "Auto balance" } else { auto.clone() }}</span></span>")) }
+    let here = s.machine_id()
+    let keys = s.key_said("thread.pin")
+    let before = false
+    for id in s.host_list(card) {
+        let pin = s.pinned(id)
+        if before && !pin { rows.push(H_LINE) }
+        before = pin
+        let name = s.machine_name(id)
+        let act = "${if pin { "Unpin" } else { "Pin" }} $name"
+        let knob = s.v_pin(id, name).replace("title=\"${esc(act)}\"", "title=\"${esc(act)}${if keys.is_empty() { "" } else { " ($keys)" }}\"")
+        rows.push(s.host_row(menu, id, auto.is_empty() && id == here, !s.host_open(id), "<span class=\"flex w-full min-w-0 items-center gap-1.5\">${machine_mark(s.place_kind(id), "size-3 shrink-0")}<span class=\"min-w-0 flex-1 truncate\" dir=\"auto\">${esc(name)}</span>$knob</span>"))
+    }
+    if s.open.is_empty() && !s.host_targets(s.host_spots()).is_empty() { rows.push(s.host_row(menu, ":add", false, false, "<span class=\"flex min-w-0 items-center gap-1.5 opacity-55 in-data-highlighted:opacity-100\">${icon("plus", "size-3")}<span class=\"min-w-0 truncate\">Add to another machine</span></span>").replace(" data-unchecked=\"\"", "")) }
+    rows
+}
+
+pub const H_LINE: str = "<div role=\"separator\" aria-orientation=\"horizontal\" class=\"mx-2 my-1 h-px bg-border\" data-slot=\"select-separator\"></div>"
+
+/// How tall the list is, for the side it opens on.
+pub fn App.host_tall(s: App, card: bool) -> i64 { 34 + (s.host_list(card).len() + 2).to_i64() * 28 + 9 }
+
+/// The open list, for the button under the message box or the row of the details card.
+pub fn App.v_host_layer(s: App) -> str {
+    let card = s.kit.about == "card"
+    if !card { return "<div class=\"z-[130]\" style=\"${s.near(s.host_tall(false), .Below, false)}\">${p_menus_spaces(s.host_rows(false, false)).replace(" w-[min(21rem,calc(100vw-2rem))]", " max-w-[min(21rem,calc(100vw-2rem))]")}</div>" }
+    let more = "<div role=\"menuitem\" tabindex=\"-1\" data-act=\"machine\" class=\"flex min-h-8 cursor-pointer items-center rounded-sm px-2 py-1 text-base text-foreground outline-none hover:bg-accent sm:min-h-7 sm:text-sm\"><span class=\"flex min-w-0 items-center gap-1.5 opacity-55\">${icon("plus", "size-3")}<span class=\"min-w-0 truncate\">Connect another machine</span></span></div>"
+    "<div class=\"z-[130]\" style=\"${s.near(s.host_tall(true) + 32, .Below, false)};width:262px\">${p_menus_popup("${s.host_rows(true, true)}$more")}</div>"
+}
+
+/// Text between two marks changed once.
+priv fn host_swap(html: str, from: u64, open_: str, shut: str, to: str) -> str {
+    let a = html.find_from(open_, from) ?? return html.clone()
+    let b = (html.find_from(shut, a) ?? return html.clone()) + shut.len()
+    "${html[0..a]}$to${html[b..html.len()]}"
+}
+
+priv const H_WIDE: str = "@xl/composer-surface:flex flex-1\">"
+
+/// Puts the machine into the line under the message box: a button for a new thread, only a name for one that has begun.
+pub fn App.host_strip(s: App, strip: str) -> str {
+    if strip.is_empty() || !s.host_shown() { return strip.clone() }
+    let spots = s.host_spots()
+    let here = s.host_here()
+    let auto = s.host_auto_said()
+    let name = if auto.is_empty() { s.machine_name(here) } else { auto.clone() }
+    let mark = if auto.is_empty() { machine_mark(s.place_kind(here), "size-3 shrink-0") } else { icon("scale", "size-3 shrink-0") }
+    let picks = s.open.is_empty() && (spots.len() > 1 || !s.host_targets(spots).is_empty())
+    let label = "<span data-composer-label=\"true\" class=\"min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0\"><span data-composer-label-motion=\"true\" class=\"block w-full min-w-0 truncate [text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible max-w-[240px] transition-opacity duration-180 ease-drawer group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none\"><span dir=\"auto\">${esc(name)}</span></span></span>"
+    let cut = (strip.find(H_WIDE) ?? return strip.clone()) + H_WIDE.len()
+    let wide = strip[cut..strip.len()].clone()
+    let own = "<span title=\"${esc(name)}\" class=\"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 border border-transparent px-1.75 font-normal text-muted-foreground/70 text-sm sm:h-6 sm:text-xs\" data-composer-context-control=\"true\">$mark$label</span>"
+    if picks {
+        let keys = s.key_said("composer.host")
+        let end = (wide.find("</button>") ?? return strip.clone()) + 9
+        let from = wide[0..wide.find(" class=\"") ?? 0].clone()
+        let class = wide[from.len() + 8..wide.find_from("\"", from.len() + 8) ?? end].clone()
+        let open_ = if s.kit.layer == "menus:run-on" && s.kit.about != "card" { " data-popup-open=\"\" data-pressed=\"\"" } else { "" }
+        own = "<button type=\"button\" tabindex=\"0\" role=\"combobox\" aria-expanded=\"${yes(!open_.is_empty())}\" aria-haspopup=\"listbox\" aria-label=\"Run on\" title=\"${esc(name)}${if keys.is_empty() { "" } else { " · $keys" }}\" data-composer-shortcut=\"composer.host\" data-composer-context-control=\"true\" data-act=\"menu-run-on\"$open_ class=\"${class.replace(" min-w-0 shrink", " min-w-0 max-w-full")}\">$mark$label</button>"
+    }
+    // On a narrow composer the one button names the machine and offers both choices.
+    let near = strip[0..cut].clone()
+    let svg = near.find("<svg") ?? 0
+    near = host_swap(near, svg, "<svg", "</svg>", mark)
+    let words = near.find("data-composer-label-motion") ?? 0
+    near = host_swap(near, words, ">", "</span>", "><span dir=\"auto\">${esc(name)}</span></span>")
+    if picks { near = near.replace("data-act=\"menu-space\"", "data-act=\"menu-space\" data-id=\"narrow\" data-host=\"\"${if s.kit.layer == "menus:space" && s.kit.about == "narrow" { " data-popup-open=\"\" data-pressed=\"\"" } else { "" }}") }
+    "$near$own<div role=\"separator\" aria-orientation=\"vertical\" class=\"shrink-0 bg-border w-px self-stretch mx-0.5 h-3.5! my-auto\" data-slot=\"separator\" data-composer-context-control=\"true\"></div>$wide"
+}
+
+/// The line of a thread outside a repository, which only names the machine.
+pub fn App.v_host_alone(s: App) -> str {
+    let here = s.host_here()
+    let name = esc(s.machine_name(here))
+    "<div data-slot=\"composer-context-strip\" class=\"group/composer-context surface-glass relative flex w-full items-center overflow-x-clip px-2 pt-2 gap-1 text-xs font-normal text-foreground/70 dark:text-muted-foreground\"><div class=\"min-h-7 min-w-10 items-center gap-1 sm:min-h-6 flex flex-1\"><span title=\"$name\" class=\"inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 border border-transparent px-1.75 font-normal text-muted-foreground/70 text-sm sm:h-6 sm:text-xs\" data-composer-context-control=\"true\">${machine_mark(s.place_kind(here), "size-3 shrink-0")}<span class=\"min-w-0 max-w-[240px] truncate\" dir=\"auto\">$name</span></span></div></div>"
+}

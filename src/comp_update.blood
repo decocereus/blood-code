@@ -1,0 +1,175 @@
+/// The automatic choice of a machine: its switch in the settings, and the notices above the message box about servers that are behind or updating.
+/// Rules and words are T3 Code's (MIT, T3 Tools Inc.).
+namespace hemo
+
+// The settings
+
+priv fn load_word(n: i64) -> str { match n { 100 => "Prefer", 25 => "Less often", 0 => "Manual only", _ => "Normal" } }
+
+/// A saved weight as one of the four choices.
+pub fn load_level(raw: str) -> i64 {
+    if raw.is_empty() || raw == "null" { return 50 }
+    let n = host_weight("{\"w\":$raw}", "w")
+    if n == 50.0 { 50 } else if n == 0.0 { 0 } else if n < 50.0 { 25 } else { 100 }
+}
+
+/// Only what differs from Normal.
+pub fn load_sum(list: Vec<(str, i64)>) -> str {
+    let out = ""
+    for (name, n) in list { if n != 50 { out.push("${if out.is_empty() { "" } else { " · " }}$name ${lower(load_word(n))}") } }
+    out
+}
+
+priv fn App.load_places(s: App) -> Vec<str> { s.pins_first([m.id.clone() for m in s.machines.list if !m.off && s.conn_of(m.id).miss.reason != "unsupported"]) }
+
+pub fn App.v_balance(s: App) -> str {
+    let list = s.load_places()
+    if list.len() < 2 { return "" }
+    let on = s.set_raw("d:loadBalancingEnabled") == "true"
+    let weights = s.set_raw("d:loadBalancingWeights")
+    let open = s.pages.settings.folds.contains("load-balancing")
+    let levels: Vec<(str, i64)> = [(s.machine_name(id), load_level(json_at(weights, id))) for id in list]
+    let sum = if on { load_sum(levels) } else { "Off" }
+    let rows = ""
+    if open {
+        rows.push("<p class=\"px-3 py-2.5 text-xs text-muted-foreground sm:px-4\">New threads in shared projects start on the machine with the most free CPU and memory, weighted by each machine's preference.</p>")
+        for i in 0..list.len() {
+            let (id, name, n) = (list[i].clone(), levels[i].0.clone(), levels[i].1)
+            let p = s.saved_place(id)
+            let way = p.via(s.conn_of(id).phase == "up")
+            for m in s.machines.list { if m.id == id && p.routes.is_empty() { way = m.about.clone() } }
+            let pick = v_pick("$name load preference", "select", "w-32", "balance:$id", "$n", "", [("100", "Prefer"), ("50", "Normal"), ("25", "Less often"), ("0", "Manual only")])
+            pick = pick.replace("min-h-8 gap-1.5 px-[calc(--spacing(2.5)-1px)] sm:min-h-7", "h-7 gap-1 px-[calc(--spacing(2)-1px)] text-sm sm:h-6 sm:text-xs").replace("rounded-lg text-left text-base", "rounded-md text-left").replace("min-w-36 ", "")
+            if !on { pick = pick.replace("<button type=\"button\"", "<button type=\"button\" disabled=\"\"") }
+            rows.push("<div data-k=\"load:${esc(id)}\" class=\"group/env-row grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-2.5 sm:px-4\">${machine_mark(s.place_kind(id), "size-4 text-muted-foreground")}<div class=\"min-w-0\"><p class=\"truncate text-left text-sm font-medium text-foreground\" dir=\"auto\">${esc(name)}</p><div class=\"truncate text-xs text-muted-foreground\">${esc(way)}</div></div><div class=\"flex shrink-0 items-center gap-1\">$pick</div></div>")
+        }
+    }
+    let mark = icon("chevron-right", "size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")
+    let said = if sum.is_empty() { "" } else { "<span class=\"min-w-10 grow truncate text-xs text-muted-foreground contain-inline-size\">${esc(sum)}</span>" }
+    let head = "<div class=\"flex flex-wrap items-center gap-x-4 px-3 sm:px-4\"><button type=\"button\" aria-expanded=\"${yes(open)}\" data-slot=\"collapsible-trigger\" data-act=\"set-fold\" data-id=\"load-balancing\" class=\"flex min-h-11 min-w-0 flex-1 basis-auto items-center gap-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-md\">$mark<span class=\"shrink-0 text-sm font-medium\">Load balancing</span>$said</button><div class=\"ms-auto flex max-w-full items-center py-1.5\">${v_switch(on, "Automatically balance load", "comp-balance", "", false)}</div></div>"
+    let body = if open { "<div data-slot=\"collapsible-panel\"><div class=\"border-t border-border/50 *:not-first:border-t *:not-first:border-border/50\">$rows</div></div>" } else { "" }
+    "<section id=\"load-balancing\" data-k=\"part:load-balancing\" tabindex=\"-1\" class=\"outline-none\"><div data-slot=\"settings-group\" class=\"relative overflow-visible text-foreground rounded-xl border border-border/60 bg-card/40 shadow-xs/5\">$head$body</div></section>"
+}
+
+pub fn App.balance_typed(mut s: App, id: str, value: str) { s.set_put("d:loadBalancingWeights.$id", "${value.parse_i64() ?? 50}") }
+
+// The notices
+
+/// One machine that is behind, updating, or could not be updated.
+struct UpHost { id: str, name: str, stage: str, why: str, away: bool, far: bool, key: str }
+
+priv fn up_key_of(p: UpPlace, to: str) -> str { if p.stage == "failed" { "${p.id}:failed:${p.since}" } else { "${p.id}:$to:${p.version()}" } }
+
+priv fn App.up_hushed(s: App, key: str) -> bool {
+    if s.comp.host.gone.contains(key) { return true }
+    for (_, k) in json_each(json_at(s.set_raw("d:@skew"), "keys")) { if unquoted(k) == key { return true } }
+    false
+}
+
+priv fn App.up_hosts(s: App) -> Vec<UpHost> {
+    let out: Vec<UpHost> = []
+    if !s.host_auto() { return out }
+    let to = s.up_target()
+    for (id, _) in s.host_spots() {
+        let .Some(p) = s.up_place(id) else { continue }
+        let busy = p.stage == "downloading" || p.stage == "restarting"
+        if !busy && p.stage != "failed" && (s.up_hosted(p) || !version_behind(p.version(), to)) { continue }
+        let key = up_key_of(p, to)
+        if !busy && s.up_hushed(key) { continue }
+        let how = p.self_update()
+        out.push(UpHost { id: id.clone(), name: s.machine_name(id), stage: p.stage.clone(), why: p.why.clone(), away: !s.up_on(id), far: !how.is_empty() && (how != "desktop-managed" || json_at(p.env, "capabilities.desktopAppUpdate") == "true"), key })
+    }
+    out
+}
+
+/// Those one press updates now.
+priv fn App.up_ready(s: App, list: Vec<UpHost>) -> Vec<str> { [h.id.clone() for h in list if !h.away && h.far && (h.stage.is_empty() || h.stage == "failed")] }
+
+priv fn machines_said(n: u64) -> str { "$n ${if n == 1 { "machine" } else { "machines" }}" }
+
+/// What the notice says: its title, the rest, and the word of its button.
+pub fn balance_said(all: u64, running: u64, failed: u64, manual: u64, ready: u64) -> (str, str, str) {
+    let title = if running > 0 { "Updating ${machines_said(running)}" } else if failed > 0 { "Could not update ${machines_said(failed)}" } else { "Update available for ${machines_said(all)}" }
+    let more = if manual == 0 { "" } else { "$manual ${if manual == 1 { "needs" } else { "need" }} a manual update" }
+    (title, more, if running > 0 || ready == 0 { "" } else if failed > 0 { "Retry" } else if ready == all { "Update all" } else { "Update ${machines_said(ready)}" })
+}
+
+priv const UP_NAME: str = "inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 [text-align:var(--inline-button-text-align,center)] [white-space:var(--inline-button-white-space,nowrap)] hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64 text-foreground max-w-full"
+
+priv fn up_glyph(failed: bool) -> str { if failed { icon("circle-alert", "text-error") } else { icon("download", "") } }
+
+priv fn up_off(act: str) -> str { v_button("ghost:icon-xs", act, "", "aria-label=\"Dismiss update notice\"", icon("x", "size-3.5")) }
+
+/// The server of this thread while it updates or when that failed, and the machines of an automatic choice that are behind.
+pub fn App.v_comp_ups(s: App) -> str {
+    if s.host_auto() {
+        let list = s.up_hosts()
+        if list.is_empty() { return "" }
+        let (running, failed, manual): (u64, u64, u64) = (0, 0, 0)
+        for h in list { if h.stage == "failed" { failed += 1 } else if !h.stage.is_empty() { running += 1 }; if !h.far { manual += 1 } }
+        let (title, more, act) = balance_said(list.len(), running, failed, manual, s.up_ready(list).len())
+        let name = "<button type=\"button\" data-slot=\"inline-button\" aria-haspopup=\"dialog\" data-act=\"menu-comp-ups\" aria-label=\"$title. View machines\" class=\"$UP_NAME\"><span class=\"min-w-0 truncate\">$title</span></button>"
+        return v_banner(if failed > 0 { "error" } else { "default" }, up_glyph(running == 0 && failed > 0), name, more, "${if act.is_empty() { "" } else { v_button("ghost:xs", "comp-ups-go", "", if s.up_batch().is_empty() { "disabled=\"\"" } else { "" }, act) }}${if running > 0 { "" } else { up_off("comp-ups-off") }}")
+    }
+    let id = s.host_here()
+    let .Some(p) = s.up_place(id) else { return "" }
+    if p.stage.is_empty() || (p.stage == "failed" && s.up_hushed(up_key_of(p, ""))) { return "" }
+    let named = if s.machines.list.len() > 1 { "${esc(s.machine_name(id))} server" } else { "server" }
+    if p.stage != "failed" { return v_banner("default", up_glyph(false), "Updating $named", if p.stage == "downloading" { "Downloading…" } else { "Restarting…" }, "") }
+    let how = p.self_update()
+    let again = version_behind(p.version(), s.up_target()) && (how != "desktop-managed" || json_at(p.env, "capabilities.desktopAppUpdate") == "true")
+    let act = if !again { "" } else if !p.denied.is_empty() { "<span class=\"text-muted-foreground text-xs\">${esc(p.denied)}</span>" } else if how.is_empty() { v_button("ghost:xs", "up-command", id, "", if one_of("npm-global t3-launcher", json_text(p.env, "capabilities.serverInstallation.kind")) && !json_text(p.env, "capabilities.serverInstallation.kind").is_empty() { "Copy update command" } else { "Copy relaunch command" }) } else { v_button("ghost:xs", "menu-up-server", id, if s.up_on(id) && p.can("environment:maintain") { "" } else { "disabled=\"\"" }, "Retry") }
+    v_banner("error", up_glyph(true), "Could not update $named", p.why, "$act${up_off("comp-up-off")}")
+}
+
+/// The machines behind the notice, one under the other.
+pub fn App.v_comp_ups_list(s: App) -> str {
+    let list = s.up_hosts()
+    if list.is_empty() { return "" }
+    let to = s.up_target()
+    let rows = ""
+    for h in list {
+        let (act, state) = s.v_up_server(h.id)
+        let more = if !h.stage.is_empty() { state } else if !h.far { "<div class=\"text-muted-foreground\">Manual update required</div>$act" } else { "<div class=\"text-muted-foreground\">${if h.away { "Reconnect this machine to update" } else { "Ready to update to ${esc(to)}" }}</div>" }
+        rows.push("<div class=\"space-y-1\"><div class=\"font-medium\" dir=\"auto\">${esc(h.name)}</div>$more</div>")
+    }
+    "<div class=\"z-[130]\" style=\"${s.near(32 + 52 * list.len().to_i64(), .Above, false)}\"><div role=\"dialog\" tabindex=\"-1\" data-slot=\"popover-popup\" class=\"dropdown-glass relative flex w-80 max-w-[calc(100vw-2rem)] rounded-lg text-popover-foreground outline-none shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)] dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]\"><div class=\"w-full px-4 py-4\"><div class=\"space-y-3 text-xs\">$rows</div></div></div></div>"
+}
+
+/// What the press updates, without those that would refuse.
+priv fn App.up_batch(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in s.up_ready(s.up_hosts()) { if s.up_place(id) is .Some(p) { if s.up_skipped(p).is_empty() { out.push(id.clone()) } } }
+    out
+}
+
+/// The desktop apps among them close and open again, so they are asked about first.
+priv fn App.up_apps(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in s.up_batch() { if s.up_place(id) is .Some(p) { if p.self_update() == "desktop-managed" { out.push(s.machine_name(id)) } } }
+    out
+}
+
+pub fn App.v_comp_ups_ask(s: App) -> str {
+    let names = up_join(s.up_apps(), ", ")
+    v_ask("Update desktop apps?", "Update the T3 Code desktop apps on $names? They will close and relaunch on those machines.", "Update", "comp-ups-yes", "", false)
+}
+
+pub fn App.comp_ups_event(mut s: App, name: str) -> bool {
+    match name {
+        "menu-comp-ups" => s.show_layer("menus:comp-ups", ""),
+        "comp-balance" => s.set_put("d:loadBalancingEnabled", yes(s.set_raw("d:loadBalancingEnabled") != "true")),
+        "comp-ups-go" => { if s.up_apps().is_empty() { s.up_batch_go() } else { s.show_layer("menus:comp-ups-ask", "") } },
+        "comp-ups-yes" => { s.close_layer(); s.up_batch_go() },
+        "comp-ups-off" => {
+            let keys: Vec<str> = [k.clone() for (_, k) in json_each(json_at(s.set_raw("d:@skew"), "keys"))]
+            for h in s.up_hosts() { s.comp.host.gone.push(h.key.clone()); if h.stage != "failed" { keys.push(quote(h.key)) } }
+            s.set_put("d:@skew", "{\"keys\":[${up_join(keys, ",")}]}")
+        },
+        "comp-up-off" => { if s.up_place(s.host_here()) is .Some(p) { s.comp.host.gone.push(up_key_of(p, "")) } },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.up_batch_go(mut s: App) { for id in s.up_batch() { s.up_server_go(id) } }
