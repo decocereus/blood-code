@@ -67,7 +67,7 @@ for (const f of fs.readdirSync(path.join(O, 'shell'))) {
   prodJs += '\n' + s;
 }
 
-const prodAll = prodBlood + '\n' + prodJs;
+const prodAll = (prodBlood + '\n' + prodJs).replace(/\\"/g, '"');
 const prodNorm = prodAll
   .replace(/\\"/g, '"')
   .replace(/\\n/g, ' ')
