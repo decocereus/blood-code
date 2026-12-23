@@ -22,8 +22,8 @@ test "a folder in the menu is there, loading, failed or gone" {
     assert s.panel.files.state_of("src") == "there"
     assert s.panel.files.state_of("bad") == "failed"
     assert s.panel.files.state_of("src/lib") == "loading"
-    s.panel.files.all = true
-    assert s.panel.files.state_of("src/lib") == "gone"
+    // The folder above was read and does not name it any more.
+    assert s.panel.files.state_of("src/old") == "gone"
 }
 
 test "the folder menu lists folders to go into and files to open" {
@@ -60,19 +60,115 @@ test "a search says when it failed, when there is more and when there is nothing
     assert s.v_tree_notes(true).contains("Workspace query failed. Click to retry.")
 }
 
-test "opening every folder keeps what git ignores, shut" {
-    let dim: Map<str, u64> = Map.new()
-    dim.insert(".env", 1)
-    dim.insert("node_modules", 1)
-    let old: Vec<Folder> = [crumb_folder("", [".env", "node_modules/", "src/"]), crumb_folder("node_modules", ["node_modules/x/", "node_modules/y/"])]
-    let new: Vec<Folder> = [crumb_folder("", ["src/"]), crumb_folder("src", ["src/a.ts"])]
-    let all = with_ignored(new, old, dim)
-    assert all.len() == 3 && all[0].nodes.len() == 3 && all[2].path == "node_modules"
+/// Answers the question for one folder; names that end with "/" are folders, those that begin with "!" are ignored.
+priv fn crumb_told(mut s: App, path: str, names: Vec<str>) fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for n in names {
+        let dim = n.starts_with("!")
+        let name: str = if dim { n[1..n.len()].clone() } else { n.clone() }
+        let dir = name.ends_with("/")
+        if dir { name = name[0..name.len() - 1].clone() }
+        all.push("{\"path\":${quote(name)},\"kind\":\"${if dir { "directory" } else { "file" }}\"${if dim { ",\"ignored\":true" } else { "" }}}")
+    }
+    let raw = "{\"entries\":[${std.text.join(all, ",")}],\"truncated\":false}"
+    let kind = "file-list:${s.panel.files.tick}:$path"
+    s.files_answer(kind, std.json.Cursor.new(std.bytes.of_str(raw)))?
+}
+
+priv fn crumb_rows(s: App) -> str { std.text.join([b.path.clone() for b in s.branches()], " ") }
+
+test "opening every folder shows what git ignores in each, and leaves ignored folders shut" {
     let s = App.new()
-    s.panel.files.folders = all
-    s.panel.files.dim = move dim
+    s.panel.files.cwd = "/w"
+    s.files_again()
+    crumb_told(mut s, "", ["!node_modules/", "src/", "!.env"])?
+    let _ = s.files_event("panel-files-all", "", "")
+    assert s.panel.files.asked.contains("src") && !s.panel.files.asked.contains("node_modules")
+    crumb_told(mut s, "src", ["src/lib/", "!src/dist/", "src/a.ts"])?
+    assert s.panel.files.asked.contains("src/lib") && !s.panel.files.asked.contains("src/dist")
+    crumb_told(mut s, "src/lib", ["src/lib/b.ts", "!src/lib/b.log"])?
+    assert crumb_rows(s) == "node_modules src src/dist src/lib src/lib/b.log src/lib/b.ts src/a.ts .env"
+    // Closing one leaves the others open, and what comes later stays shut.
+    let _ = s.files_event("panel-node", "src/lib/", "")
+    assert !s.panel.files.all && crumb_rows(s) == "node_modules src src/dist src/lib src/a.ts .env"
+    // Opened again by hand, everything is open, so the button closes all.
+    let _ = s.files_event("panel-node", "src/lib/", "")
+    assert s.panel.files.all_open()
+    let _ = s.files_event("panel-files-all", "", "")
+    assert crumb_rows(s) == "node_modules src .env"
+}
+
+test "folders are asked for four at a time" {
+    let s = App.new()
+    s.panel.files.cwd = "/w"
     s.panel.files.all = true
-    let names: Vec<str> = []
-    for b in s.branches() { names.push(b.path.clone()) }
-    assert std.text.join(names, " ") == "node_modules src src/a.ts .env"
+    s.files_again()
+    crumb_told(mut s, "", ["a/", "b/", "c/", "d/", "e/", "f/"])?
+    assert s.panel.files.waits == 4 && s.panel.files.queue.len() == 2
+    crumb_told(mut s, "a", [])?
+    assert s.panel.files.waits == 4 && s.panel.files.queue.len() == 1
+    s.files_refused("file-list:${s.panel.files.tick}:b", "{}")
+    assert s.panel.files.waits == 4 && s.panel.files.queue.is_empty()
+    crumb_told(mut s, "c", [])?
+    assert s.panel.files.waits == 3
+}
+
+test "a folder that is gone takes what was below it along" {
+    let s = App.new()
+    s.panel.files.cwd = "/w"
+    s.files_again()
+    s.panel.files.open = ["src", "src/lib", "srcs"]
+    crumb_told(mut s, "", ["src/", "srcs/"])?
+    crumb_told(mut s, "src", ["src/lib/", "src/a.ts"])?
+    crumb_told(mut s, "src/lib", ["src/lib/b.ts"])?
+    s.files_again()
+    crumb_told(mut s, "", ["srcs/"])?
+    assert std.text.join(s.panel.files.open, " ") == "srcs" && s.panel.files.folders.len() == 1
+    assert s.panel.files.state_of("src") == "gone"
+}
+
+test "a folder with only another folder in it opens that too, but not again once it was shut" {
+    let s = App.new()
+    s.panel.files.cwd = "/w"
+    s.files_again()
+    crumb_told(mut s, "", ["a/", "z/"])?
+    let _ = s.files_event("panel-node", "a/", "")
+    crumb_told(mut s, "a", ["a/b/"])?
+    crumb_told(mut s, "a/b", ["a/b/c.ts"])?
+    assert crumb_rows(s) == "a/b a/b/c.ts z"
+    let _ = s.files_event("panel-node", "a/b/", "")
+    s.files_again()
+    crumb_told(mut s, "", ["a/", "z/"])?
+    crumb_told(mut s, "a", ["a/b/"])?
+    assert crumb_rows(s) == "a/b z"
+    let _ = s.files_event("panel-node", "z/", "")
+    crumb_told(mut s, "z", ["!z/node_modules/"])?
+    assert !s.panel.files.open.contains("z/node_modules")
+}
+
+priv fn crumb_step(id: str, kind: str, status: str) -> Item { Item { id: id.clone(), run: "", kind: kind.clone(), title: "", text: "", input: "", output: "", status: status.clone(), request: "", live: false, order: 0, at: 0, end: 0, drawn: 0 } }
+
+test "the files are read again when a step that can change them ends" {
+    let s = App.new()
+    assert s.work_mark() == ""
+    s.items.push(crumb_step("1", "user_message", "completed"))
+    assert s.work_mark() == "none"
+    s.items.push(crumb_step("2", "command_execution", "running"))
+    assert s.work_mark() == "none"
+    s.items.push(crumb_step("3", "file_change", "completed"))
+    let one = s.work_mark()
+    // The earlier one ends after the later one: that counts as well.
+    s.items[1].status = "completed"
+    let two = s.work_mark()
+    assert one != "none" && two != one
+    s.items.push(crumb_step("4", "assistant_message", "completed"))
+    assert s.work_mark() == two
+}
+
+test "a project without folders has no button to open them" {
+    let s = App.new()
+    let bar = "<a></a><button class=\"x\" data-act=\"panel-files-all\"><svg></svg></button><b></b>"
+    assert s.panel.files.no_folders(bar) == "<a></a><b></b>"
+    s.panel.files.folders.push(crumb_folder("", ["src/"]))
+    assert s.panel.files.no_folders(bar) == bar
 }

@@ -26,6 +26,8 @@ pub struct Files {
     sheets: Vec<Sheet>, room: i64, room_tall: i64, nowrap: bool, bare: bool, pane: i64, showed: str
     /// Folders that could not be listed and why, questions still open, whether the list was cut short, whether a search has more, why it failed, and what git ignores.
     broke: Map<str, str>, waits: i64, short: bool, more: bool, lost: str, dim: Map<str, u64>
+    /// Folders whose turn to be asked for has not come, and the last change to the files that the tree has followed.
+    queue: Vec<str>, moved: str
     /// The kinds of files that are shown as text though they can be drawn.
     source: Vec<str>
 }
@@ -34,7 +36,7 @@ pub fn Files.new() -> Files {
     Files {
         loose: "", letter: 780, server: "", cwd: "", folders: [], asked: [], open: [], all: false, tick: 0, find: "", found: [], hunt: 0, seek: "", went: ""
         top: 0, high: 900, version: 1, drawn: 0, sheets: [], room: 540, room_tall: 900, nowrap: false, bare: false, pane: 256, showed: "", source: ["markdown"]
-        broke: Map.new(), waits: 0, short: false, more: false, lost: "", dim: Map.new()
+        broke: Map.new(), waits: 0, short: false, more: false, lost: "", dim: Map.new(), queue: [], moved: ""
     }
 }
 
@@ -234,12 +236,27 @@ pub fn App.project_name(s: App) -> str { let p = s.project(s.project_open()); if
 // Asking
 
 priv fn App.list_folder(mut s: App, path: str) {
-    if s.panel.files.asked.contains(path) || (s.panel.files.all && !path.is_empty() && !s.panel.files.dim.contains(path)) { return }
+    if s.panel.files.asked.contains(path) { return }
     s.panel.files.asked.push(path.clone())
+    if s.panel.files.waits >= FOLDERS_AT_ONCE { s.panel.files.queue.push(path.clone()) } else { s.folder_ask(path) }
+}
+
+priv fn App.folder_ask(mut s: App, path: str) {
     s.panel.files.waits += 1
     // The root is asked for by name too: without it the answer is the whole project, less what git ignores.
     let more = ",\"directoryPath\":${quote(path)}"
     let _ = s.ask("panel:file-list:${s.panel.files.tick}:$path", "projects.listEntries", "{\"cwd\":${quote(s.panel.files.cwd)}$more}")
+}
+
+/// Every folder is listed by itself, so that what git ignores is in the tree too. This many are asked for at once.
+priv const FOLDERS_AT_ONCE: i64 = 4
+
+/// A folder has answered, so the next one is asked for.
+pub fn App.folder_next(mut s: App) {
+    if s.panel.files.waits > 0 { s.panel.files.waits -= 1 }
+    if s.panel.files.queue.is_empty() || s.panel.files.waits >= FOLDERS_AT_ONCE { return }
+    let path = s.panel.files.queue.remove(0) ?? return
+    s.folder_ask(path)
 }
 
 /// Starts over when the thread works in another folder.
@@ -255,22 +272,51 @@ pub fn App.files_load(mut s: App) {
         s.panel.files.find = ""
         s.pen_keep()
         s.panel.files.top = 0
+        s.panel.files.moved = s.work_mark()
         s.files_again()
+        return
     }
+    // The agent ran something that can have changed files.
+    let mark = s.work_mark()
+    if mark == s.panel.files.moved { return }
+    let first = s.panel.files.moved.is_empty()
+    s.panel.files.moved = mark
+    if !first { s.files_again() }
 }
 
+/// Reads the top folder again, those that failed, and those on screen. Any other is read again when it comes on screen.
 pub fn App.files_again(mut s: App) {
+    let failed: Vec<str> = []
+    for p in s.panel.files.broke.keys() { failed.push(p.clone()) }
     s.panel.files.asked = []
+    s.panel.files.queue = []
     s.panel.files.broke = Map.new()
     s.panel.files.waits = 0
     s.panel.files.tick += 1
     if !s.panel.files.find.is_empty() { s.find_files() }
-    if s.panel.files.all { s.list_all() }
     s.list_folder("")
+    for p in failed { s.list_folder(p) }
     let open = s.panel.files.open.clone()
-    for p in open { s.list_folder(p) }
+    for p in open { if folder_at(s.panel.files.folders, p) == std.u64.MAX { s.list_folder(p) } }
+    if s.panel.files.all { s.list_rest() }
+    s.tree_fresh()
     s.panel.files.version += 1
 }
+
+/// Reads the folders again that put a row on screen.
+priv fn App.tree_fresh(mut s: App) {
+    if !s.panel.files.find.is_empty() { return }
+    let rows = s.branches()
+    let a = s.panel.files.top / LIMB
+    for i in 0..rows.len() {
+        let y = i.to_i64()
+        if y < a || y > a + s.panel.files.high / LIMB { continue }
+        for p in [rows[i].over.clone(), if rows[i].open { rows[i].path.clone() } else { "" }] { if !s.panel.files.broke.contains(p) { s.list_folder(p) } }
+    }
+}
+
+/// Lists every folder the tree names and has not read, but for those git ignores.
+priv fn App.list_rest(mut s: App) { for p in s.panel.files.named() { if folder_at(s.panel.files.folders, p) == std.u64.MAX { s.list_folder(p) } } }
 
 /// Lists a folder nobody has opened yet.
 pub fn App.folder_wanted(mut s: App, path: str) { s.files_load(); s.list_folder(path); s.panel.files.version += 1 }
@@ -278,7 +324,7 @@ pub fn App.folder_wanted(mut s: App, path: str) { s.files_load(); s.list_folder(
 pub fn App.folder_retry(mut s: App, path: str) {
     let _ = s.panel.files.broke.remove(path)
     s.panel.files.asked.retain { a => a != path }
-    if s.panel.files.all && !s.panel.files.dim.contains(path) { s.list_all() } else { s.list_folder(path) }
+    s.list_folder(path)
 }
 
 priv fn App.find_files(mut s: App) {
@@ -287,8 +333,6 @@ priv fn App.find_files(mut s: App) {
     s.panel.files.lost = ""
     s.panel.files.hunt = s.ask("panel:file-find:$find", "projects.searchEntries", "{\"cwd\":${quote(s.panel.files.cwd)},\"query\":${quote(find)},\"limit\":200}")
 }
-
-priv fn App.list_all(mut s: App) { s.panel.files.waits += 1; let _ = s.ask("panel:file-all:${s.panel.files.tick}", "projects.listEntries", "{\"cwd\":${quote(s.panel.files.cwd)}}") }
 
 pub fn App.sheet_at(mut s: App, path: str) -> u64 {
     for i in 0..s.panel.files.sheets.len() { if s.panel.files.sheets[i].path == path && s.panel.files.sheets[i].pen.cwd == s.panel.files.cwd { return i } }
@@ -307,7 +351,6 @@ priv fn App.nodes_of(mut s: App, v: std.json.Cursor) -> Vec<Leaf> fails { std.js
 pub fn App.files_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
     s.panel.files.version += 1
     let tick = "${s.panel.files.tick}"
-    if (kind == "file-all:$tick" || kind.starts_with("file-list:$tick:")) && s.panel.files.waits > 0 { s.panel.files.waits -= 1 }
     if kind.starts_with("file-list:$tick:") {
         s.panel.files.short = v.bool_or("truncated", false)?
         let path = kind[11 + tick.len()..kind.len()].clone()
@@ -315,12 +358,18 @@ pub fn App.files_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.j
         // Older servers answer with everything below; only the first level is wanted.
         for n in s.nodes_of(v)? { if parent_of(n.path) == path { nodes.push(Leaf { path: n.path.clone(), dir: n.dir }) } }
         by_name(mut nodes)
+        s.panel.files.keep(path, nodes)
         let i = folder_at(s.panel.files.folders, path)
-        let only = if nodes.len() == 1 && nodes[0].dir && !path.is_empty() { nodes[0].path.clone() } else { "" }
-        if i == std.u64.MAX { s.panel.files.folders.push(Folder { path: path, nodes: move nodes }) } else { s.panel.files.folders[i].nodes = move nodes }
+        let first = i == std.u64.MAX
+        // A folder just opened that holds only another one opens that as well, unless git ignores it.
+        let only = if first && !s.panel.files.all && s.panel.files.open.contains(path) && nodes.len() == 1 && nodes[0].dir && (!s.panel.files.dim.contains(nodes[0].path) || s.panel.files.dim.contains(path)) { nodes[0].path.clone() } else { "" }
+        let news: Vec<str> = []
+        if s.panel.files.all { for n in nodes { if n.dir && !s.panel.files.dim.contains(n.path) && folder_at(s.panel.files.folders, n.path) == std.u64.MAX { news.push(n.path.clone()) } } }
+        if first { s.panel.files.folders.push(Folder { path: path, nodes: move nodes }) } else { s.panel.files.folders[i].nodes = move nodes }
+        for n in news { s.list_folder(n) }
         if !only.is_empty() { if !s.panel.files.open.contains(only) { s.panel.files.open.push(only.clone()) }; s.list_folder(only) }
+        s.folder_next()
     }
-    else if kind == "file-all:$tick" { let all = plant(s.nodes_of(v)?); s.panel.files.folders = with_ignored(all, s.panel.files.folders, s.panel.files.dim); s.panel.files.short = v.bool_or("truncated", false)? }
     else if kind.starts_with("file-find:") {
         if kind[10..kind.len()] != s.panel.files.find { return }
         s.panel.files.hunt = 0
@@ -540,8 +589,8 @@ pub fn App.files_paint(mut s: App, tab: str) {
     if !open || !bare {
         if open { h.push_str("<aside aria-label=\"File explorer\" class=\"relative flex min-h-0 min-w-0 shrink-0 bg-background border-l border-border/60\" style=\"--resizable-width: ${s.panel.files.pane}px; width: ${pane_width("")};\"><div role=\"separator\" tabindex=\"0\" aria-valuenow=\"${s.panel.files.pane}\" aria-label=\"Resize file explorer\" aria-orientation=\"vertical\" data-drag=\"panel-pane\" class=\"absolute inset-y-0 left-0 z-40 w-1 cursor-col-resize touch-none select-none\"></div>") }
         else { h.push_str("<aside aria-label=\"File explorer\" class=\"relative flex min-h-0 min-w-0 bg-background flex-1\">") }
-        let wide = s.panel.files.all
-        h.push_str("<div class=\"contents\"><div class=\"flex min-h-0 flex-1 flex-col bg-background\">${p_panel_explorer("Search ${s.project_name()} files", icon(if wide { "chevrons-down-up" } else { "chevrons-up-down" }, "size-3.5"), if wide { "Collapse all folders" } else { "Expand all folders" })}<div class=\"contents\" data-r=\"panel-tree\"></div></div></div></aside>")
+        let wide = s.panel.files.all_open()
+        h.push_str("<div class=\"contents\"><div class=\"flex min-h-0 flex-1 flex-col bg-background\">${s.panel.files.no_folders(p_panel_explorer("Search ${s.project_name()} files", icon(if wide { "chevrons-down-up" } else { "chevrons-up-down" }, "size-3.5"), if wide { "Collapse all folders" } else { "Expand all folders" }))}<div class=\"contents\" data-r=\"panel-tree\"></div></div></div></aside>")
     }
     h.push_str("</div></div>")
     let over = !s.file_over().is_empty()
@@ -680,9 +729,10 @@ pub fn App.files_event(mut s: App, name: str, id: str, value: str) -> bool {
         "panel-server" => { s.panel.files.server = value.clone() },
         "panel-files-again" => s.files_again(),
         "panel-files-all" => {
-            s.panel.files.all = !s.panel.files.all
+            s.panel.files.all = !s.panel.files.all_open()
             s.panel.files.open = []
-            s.files_again()
+            if s.panel.files.all { s.list_rest() }
+            s.panel.files.version += 1
         },
         "panel-files-find" => {
             s.panel.files.find = value.trim()
@@ -702,7 +752,8 @@ pub fn App.files_event(mut s: App, name: str, id: str, value: str) -> bool {
                 s.panel.files.all = false
                 let was = s.panel.files.open.clone()
                 s.panel.files.open = []
-                for f in s.panel.files.folders { s.panel.files.asked.push(f.path.clone()); if f.path != path && !f.path.is_empty() && (was.contains(f.path) || !s.panel.files.dim.contains(f.path)) { s.panel.files.open.push(f.path.clone()) } }
+                for p in s.panel.files.named() { if p != path { s.panel.files.open.push(p.clone()) } }
+                for p in was { if p != path && !s.panel.files.open.contains(p) { s.panel.files.open.push(p.clone()) } }
             } else if s.panel.files.open.contains(path) {
                 let left: Vec<str> = []
                 for p in s.panel.files.open { if p != path { left.push(p.clone()) } }
@@ -740,7 +791,7 @@ pub fn App.files_event(mut s: App, name: str, id: str, value: str) -> bool {
         "panel-image-size" => { let i = s.sheet_at(id); let n = value.split(" "); s.panel.files.sheets[i].wide = n[0].parse_i64() ?? 1; s.panel.files.sheets[i].tall = if n.len() > 1 { n[1].parse_i64() ?? 1 } else { 1 }; s.panel.files.version += 1 },
         "panel-scroll" => {
             let y = number_at(value, 0)
-            if id == "panel-tree" { s.panel.files.top = y } else if id == "panel-file" { let i = s.sheet_now(); if i != std.u64.MAX { s.panel.files.sheets[i].top = y } } else { return false }
+            if id == "panel-tree" { s.panel.files.top = y; s.tree_fresh() } else if id == "panel-file" { let i = s.sheet_now(); if i != std.u64.MAX { s.panel.files.sheets[i].top = y } } else { return false }
             s.panel.files.version += 1
         },
         "panel-room" => {
