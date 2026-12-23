@@ -7,8 +7,10 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/opt/lld/bin:$PATH" BLOOD_CC="${BLOOD
 [ -x "$BLOOD_CC" ] || BLOOD_CC=$(command -v clang) || { echo "clang is missing" >&2; exit 1; }
 command -v wasm-ld >/dev/null || for d in "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld; do [ ! -x "$d/wasm-ld" ] || PATH="$d:$PATH"; done
 out="${OUT:-dist}"
+opt="${OPT:-z}"
+lto="${LTO:-thin}"
 mkdir -p "$out/.new"
-blood ${DB:+--db "$DB"} build hemo --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/hemo.wasm" "$@"
+blood ${DB:+--db "$DB"} build hemo --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/hemo.wasm" "$@"
 cp shell/* "$out/.new/"
 find "$out" -mindepth 1 -maxdepth 1 ! -name .new -exec rm -rf {} +
 mv "$out"/.new/* "$out/" && rmdir "$out/.new"
