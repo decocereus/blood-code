@@ -1,0 +1,305 @@
+/// Settings, Sharing & access: whose access is shown, the ways a pairing link can be shared, and how copying went.
+/// The page itself is in `settings_access.blood`, the codes in `qr.blood`; `shell/share.js` only copies.
+namespace hemo
+
+pub struct Share {
+    /// The machine whose access is shown, empty for the one in use; what it told, and the machine last asked.
+    at: str, raw: str, wrong: str, asked: str
+    /// Links whose panel is open, the address chosen for each, and the one just made.
+    open: Vec<str>, way: Map<str, str>, newest: str
+    /// Whether this page may write to the clipboard; what was copied a moment ago; what could not be copied.
+    can: bool, copied: str, failed: str
+    codes: Map<str, (i64, str)>
+}
+
+pub fn Share.new() -> Share { Share { at: "", raw: "", wrong: "", asked: "", open: [], way: Map.new(), newest: "", can: true, copied: "", failed: "", codes: Map.new() } }
+
+/// One way to reach the machine a link pairs with. `near` addresses only work on that machine itself.
+pub struct ShareWay { id: str, key: str, label: str, url: str, about: str, near: bool }
+
+const PAIR_HOSTED: str = "https://app.t3.codes"
+
+/// The page of a machine that takes the code.
+pub fn pair_url(base: str, code: str) -> str { "${url_origin(base)}/pair#token=${percent(code)}" }
+
+/// The hosted app opening that machine, for addresses it can reach; empty without https.
+pub fn pair_hosted(base: str, code: str) -> str { if base.starts_with("https:") { "$PAIR_HOSTED/pair?host=${percent(base)}#token=${percent(code)}" } else { "" } }
+
+pub fn share_way(e: str, code: str) -> ShareWay {
+    let base = json_text(e, "httpBaseUrl")
+    let hosted = if json_text(e, "compatibility.hostedHttpsApp") == "compatible" { pair_hosted(base, code) } else { "" }
+    let reach = json_text(e, "reachability")
+    let about = if !hosted.is_empty() { "Opens the hosted app, no install needed" } else { match reach { "lan" => "Devices on the same network", "private-network" => "Devices on your private network", "public" => "Reachable from anywhere", _ => "Clients on this machine" } }
+    ShareWay { id: json_text(e, "id"), key: end_key(e), label: json_text(e, "label"), url: if hosted.is_empty() { pair_url(base, code) } else { hosted }, about, near: reach == "loopback" }
+}
+
+/// The way a link is shared: the one picked, else the usual address, else the first another device can use.
+pub fn share_pick(ways: Vec<ShareWay>, picked: str, usual: str) -> Option<ShareWay> {
+    for w in ways { if !picked.is_empty() && w.id == picked { return .Some(w.clone()) } }
+    for w in ways { if !usual.is_empty() && w.key == usual { return .Some(w.clone()) } }
+    for w in ways { if !w.near { return .Some(w.clone()) } }
+    for w in ways { return .Some(w.clone()) }
+    .None
+}
+
+/// "Expires in 4m 12s"
+pub fn expires_said(ms: i64) -> str {
+    let n = ms / 1000
+    if ms <= 0 { return "Expired" }
+    if n < 5 { return "Expires in a moment" }
+    let out: Vec<str> = []
+    let (d, h, m, sec) = (n / 86400, n / 3600 % 24, n / 60 % 60, n % 60)
+    if d > 0 { out.push("${d}d") }
+    if h > 0 { out.push("${h}h") }
+    if m > 0 { out.push("${m}m") }
+    if sec > 0 && d == 0 { out.push("${sec}s") }
+    "Expires in ${joined(out, " ")}"
+}
+
+/// "3h", or "just now"
+pub fn elapsed_said(ms: i64) -> str { let n = ms / 1000; if n < 5 { "just now" } else if n < 60 { "${n}s" } else if n < 3600 { "${n / 60}m" } else if n < 86400 { "${n / 3600}h" } else { "${n / 86400}d" } }
+
+/// What a permission brings with it: who may type in terminals must see them.
+pub fn scopes_toggled(list: str, id: str) -> str {
+    let on = [w.clone() for w in list.split(" ") if !w.is_empty()]
+    if on.contains(id) { on.retain { w => w != id && !(id == "terminal:read" && w == "terminal:operate") } }
+    else { on.push(id.clone()); if id == "terminal:operate" && !on.contains("terminal:read") { on.push("terminal:read") } }
+    joined(on, " ")
+}
+
+/// "2 clients · 1 pairing link"
+pub fn who_said(clients: u64, links: u64) -> str { "$clients ${if clients == 1 { "client" } else { "clients" }}${if links == 0 { "" } else { " · $links ${if links == 1 { "pairing link" } else { "pairing links" }}" }}" }
+
+/// What the version line says once the app and this machine agree.
+pub fn local_version_said(app: str) -> str {
+    let state = json_text(app, "status")
+    let (ready, out) = (json_text(app, "downloadedVersion"), json_text(app, "availableVersion"))
+    if state == "downloading" { return if out.is_empty() { "Downloading update" } else { "Downloading update $out" } }
+    let step = app_step(app)
+    if step == "install" || state == "downloaded" || (state == "checking" && !ready.is_empty()) { let v = app_version_to(app); return if v.is_empty() { "Update downloaded" } else { "Update $v downloaded" } }
+    if step == "download" || state == "manual" { return if out.is_empty() { "Update available" } else { "Update $out available" } }
+    if state == "error" { return if json_text(app, "errorContext") == "check" { "Could not check for updates" } else { "Update failed" } }
+    "Up to date"
+}
+
+// Whose access
+
+/// The machine shown, empty for the one in use.
+pub fn App.share_at(s: App) -> str { s.pages.settings.share.at.clone() }
+
+pub fn App.share_raw(s: App) -> str { if s.pages.settings.share.at.is_empty() { s.set_data("access") } else { s.pages.settings.share.raw.clone() } }
+
+/// What this device may do on the machine shown, as JSON; empty until it said.
+pub fn App.share_scopes(s: App) -> str {
+    for (_, c) in json_each(json_at(s.share_raw(), "clientSessions")) {
+        if json_at(c, "current") != "true" { continue }
+        for k in ["permissions", "scopes"] { let p = json_at(c, k); if p.starts_with("[") { return p } }
+    }
+    if s.pages.settings.share.at.is_empty() && s.connect.link.env == s.machine_id() { s.connect.link.can.clone() } else { "" }
+}
+
+pub fn App.share_can(s: App, scope: str) -> bool { s.share_scopes().contains("\"$scope\"") }
+
+/// A setting of the machine shown.
+pub fn App.share_set(s: App, key: str) -> str { let at = s.share_at(); s.spot_raw(if at.is_empty() { "own" } else { at }, key) }
+
+pub fn App.share_needs(mut s: App) {
+    if !s.pages.settings.asked.contains("share") { s.pages.settings.asked.push("share"); s.dom.tell('J', "share-start", "") }
+    let at = s.share_at()
+    if at.is_empty() { return }
+    let known = false
+    for m in s.machines.list { if m.id == at && !m.off { known = true } }
+    if !known || at == s.machine_id() { s.share_show(""); return }
+    if !s.up_on(at) { s.pages.settings.share.asked = ""; return }
+    if s.pages.settings.share.asked == at { return }
+    s.pages.settings.share.asked = at.clone()
+    s.pages.settings.share.wrong = ""
+    let _ = s.up_ask(at, "share:$at", "subscribeAuthAccess", "{}")
+    let k = s.link_of(at)
+    if !s.pages.settings.data.contains("far:sets@$at") && k != std.u64.MAX { s.pages.settings.data.insert("across:far", "1"); s.fleet_ask(k, "set:dconf\t$at", "subscribeServerConfig", "{\"omitKeybindings\":true,\"usageLimitSources\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}") }
+}
+
+/// Shows another machine's access. Codes and open panels stay with the machine they are of.
+priv fn App.share_show(mut s: App, id: str) {
+    s.share_hush()
+    let can = s.pages.settings.share.can
+    s.pages.settings.share = Share { at: if id == s.machine_id() { "" } else { id.clone() }, can, ..Share.new() }
+}
+
+/// Ends what the machine shown is still telling.
+priv fn App.share_hush(mut s: App) {
+    let at = s.share_at()
+    let k = s.link_of(at)
+    if at.is_empty() || k == std.u64.MAX { return }
+    for (n, w) in s.fleet.links[k].asks.entries() {
+        if w != "up:share:$at" { continue }
+        let _ = s.fleet.links[k].asks.remove(n)
+        s.dom.tell('J', "fleetSend", "$at\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}")
+    }
+}
+
+/// The page closed: next time it shows the machine in use again.
+pub fn App.share_quiet(mut s: App) { s.share_show(""); s.pages.settings.asked.retain { a => a != "share" } }
+
+pub fn App.share_told(mut s: App, what: str, raw: str) {
+    let at = s.share_at()
+    if at.is_empty() { return }
+    if what == at { s.pages.settings.share.raw = access_next(s.pages.settings.share.raw, raw) }
+    else if what == "$at\tapprove" { let then = s.connect.link.deciding.clone(); s.connect.link.doing = ""; s.connect.link.deciding = ""; s.close_layer(); s.link_revoke(then) }
+    else if what == "$at\tset" { let sets = json_at(raw, "settings"); if sets.starts_with("{") { s.pages.settings.data.insert("far:sets@$at", sets) } }
+}
+
+pub fn App.share_not(mut s: App, what: str, why: str) {
+    let at = s.share_at()
+    if at.is_empty() { return }
+    if what == at { s.pages.settings.share.wrong = if why.is_empty() { "Could not load who may connect." } else { why.clone() } }
+    else if what == "$at\tapprove" { s.connect.link.doing = ""; s.connect.link.deciding = ""; s.say("Could not save this setting. Nothing else was changed.") }
+    else if what == "$at\tset" { s.say("Could not save this setting. $why") }
+}
+
+/// Asks the machine shown, when it is another one, to approve new devices first. True when that was sent.
+pub fn App.share_approve(mut s: App) -> bool { let at = s.share_at(); !at.is_empty() && s.up_ask(at, "share:$at\tapprove", "server.updateSettings", "{\"patch\":{\"requireConnectDeviceApproval\":true}}") }
+
+// The ways to share a link
+
+priv fn App.share_ways(s: App, code: str) -> Vec<ShareWay> {
+    if code.is_empty() || !s.pages.settings.share.at.is_empty() || !s.desk.own.has("net") || !s.desk_here() { return [] }
+    let (list, tail) = s.mac_ends()
+    if !tail.is_empty() { list.push(tail) }
+    [share_way(e, code) for e in list if json_text(e, "status") != "unavailable"]
+}
+
+/// The link itself, empty when this device knows no address another one could use.
+priv fn App.share_link(s: App, id: str) -> (str, bool) {
+    let code = s.share_code(id)
+    if code.is_empty() { return ("", true) }
+    if share_pick(s.share_ways(code), s.pages.settings.share.way.get(id) ?? "", s.desk.own.usual) is .Some(w) { return (w.url.clone(), !w.near) }
+    let base = s.set_data("base")
+    if !s.pages.settings.share.at.is_empty() || base.is_empty() || one_of("loopback", host_kind(route_host(base), false)) || route_host(base) == "0.0.0.0" { return ("", true) }
+    (pair_url(base, code), true)
+}
+
+pub fn App.share_code(s: App, id: str) -> str { json_text(s.set_data("pair:$id"), "credential") }
+
+/// Works out the picture of a link once, when it is about to be seen.
+priv fn App.share_draw(mut s: App, id: str) {
+    let (url, far) = s.share_link(id)
+    if url.is_empty() || !far || s.pages.settings.share.codes.contains(url) { return }
+    s.pages.settings.share.codes.insert(url.clone(), qr_path(url))
+}
+
+/// A link was made: its panel opens by itself.
+pub fn App.share_made(mut s: App, id: str) { s.pages.settings.share.newest = id.clone(); if !s.pages.settings.share.open.contains(id) { s.pages.settings.share.open.push(id.clone()) }; s.share_draw(id) }
+
+// Drawing
+
+priv fn App.v_share_code(s: App, url: str, size: i64) -> str {
+    let (n, path) = s.pages.settings.share.codes.get(url) ?? (0, "")
+    if n == 0 { return "" }
+    "<svg role=\"img\" aria-label=\"Pairing link. Scan to open on another device\" width=\"$size\" height=\"$size\" viewBox=\"-1 -1 ${n + 2} ${n + 2}\" shape-rendering=\"crispEdges\" style=\"background:#fff\"><path fill=\"#000\" d=\"$path\"></path></svg>"
+}
+
+priv fn App.v_share_copy(s: App, act: str, id: str, what: str, name: str, look: str) -> str { let done = !what.is_empty() && s.pages.settings.share.copied == what; v_button(look, act, id, "", if done { "${icon("check", "size-3")}Copied" } else { name.clone() }) }
+
+/// What stands beside a pairing link: its panel's button, or its code when there is no address to share.
+pub fn App.v_share_tools(s: App, id: str) -> str {
+    let code = s.share_code(id)
+    if code.is_empty() { return "" }
+    let (url, _) = s.share_link(id)
+    if !s.pages.settings.share.can { return v_button("outline:xs", "menu-share-show", id, "", if url.is_empty() { "Show code" } else { "Show link" }) }
+    if url.is_empty() { return s.v_share_copy("share-code", id, code, "Copy code", "outline:xs") }
+    v_button("outline:xs", "share-open", id, "aria-expanded=\"${yes(s.pages.settings.share.open.contains(id))}\"", "${icon("qr-code", "size-3")}Share")
+}
+
+/// The line under a link that cannot be shared from here.
+pub fn App.v_share_note(s: App, id: str) -> str {
+    let say = if s.share_code(id).is_empty() { "Create a new link to share from this client." } else { let (url, _) = s.share_link(id); if url.is_empty() { "Copy the token and pair from another client using this backend's reachable host." } else { "" } }
+    if say.is_empty() { "" } else { "<p class=\"text-2xs text-muted-foreground/70\">$say</p>" }
+}
+
+pub fn App.v_share_panel(s: App, id: str) -> str {
+    if !s.pages.settings.share.open.contains(id) { return "" }
+    let (url, far) = s.share_link(id)
+    if url.is_empty() { return "" }
+    let code = s.share_code(id)
+    let ways = s.share_ways(code)
+    let list = ""
+    if ways.len() > 1 {
+        let on = if share_pick(ways, s.pages.settings.share.way.get(id) ?? "", s.desk.own.usual) is .Some(w) { w.id.clone() } else { "" }
+        for w in ways {
+            let mine = w.id == on
+            list.push("<button type=\"button\" role=\"radio\" aria-checked=\"${yes(mine)}\" data-k=\"way:${esc(w.id)}\" data-act=\"share-way\" data-id=\"${esc(id)}\t${esc(w.id)}\" class=\"flex w-full items-baseline gap-2 rounded-lg border px-2.5 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${if mine { "border-foreground/60 bg-muted/30" } else { "border-border/50 hover:bg-muted/20" }}\"><span class=\"text-xs font-medium ${if mine { "text-foreground" } else { "text-muted-foreground" }}\">${esc(w.label)}</span><span class=\"min-w-0 truncate text-2xs text-muted-foreground/70\">${w.about}</span></button>")
+        }
+        list = "<div class=\"space-y-1.5\" role=\"radiogroup\" aria-label=\"Endpoint the pairing QR code and URL use\"><p class=\"text-2xs text-muted-foreground/70\">Reach this machine via</p>$list</div>"
+    }
+    let link = "<div class=\"flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5\"><code class=\"min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground\" title=\"${esc(url)}\">${esc(url)}</code>${s.v_share_copy("share-link", id, url, "Copy link", "ghost:xs")}</div>"
+    let code_only = s.v_share_copy("share-code", id, code, "Copy code only", "ghost:xs")
+    let picture = if far { let svg = s.v_share_code(url, 168); if svg.is_empty() { "" } else { "<div class=\"w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start\">$svg</div>" } } else { "<div class=\"flex shrink-0 items-center justify-center self-center rounded-xl border border-border/50 p-4 sm:self-start\" style=\"width:192px;height:192px\"><p class=\"text-center text-2xs text-muted-foreground/70\">No QR for this endpoint. Another device scanning a loopback link would dial itself; copy the URL for use on this machine instead.</p></div>" }
+    "<div class=\"mt-3 flex flex-col gap-4 border-t border-border/50 pt-3 sm:flex-row sm:items-start sm:justify-between\"><div class=\"min-w-0 flex-1 space-y-3\">$list$link$code_only</div>$picture</div>"
+}
+
+/// The whole link or code, for when it cannot be copied.
+pub fn App.v_share_shown(s: App, id: str) -> str {
+    let code = s.share_code(id)
+    let (url, far) = s.share_link(id)
+    let value = if !s.pages.settings.share.failed.is_empty() { s.pages.settings.share.failed.clone() } else if url.is_empty() { code.clone() } else { url.clone() }
+    let is_url = value != code
+    let hosted = is_url && value.starts_with(PAIR_HOSTED)
+    let about = if !is_url { "Clipboard copy is unavailable here. Manually copy this code into another client." } else if hosted { "Clipboard copy is unavailable here. Open or manually copy this hosted app link on the device you want to connect." } else { "Clipboard copy is unavailable here. Open or manually copy this full pairing URL on the device you want to connect." }
+    let area = "<span data-slot=\"textarea-control\" class=\"${esc(css("area_box"))}\"><textarea data-slot=\"textarea\" readonly data-pick-all rows=\"${if is_url { "4" } else { "3" }}\" class=\"${esc(css("area"))}\">${esc(value)}</textarea></span>"
+    let picture = if is_url && far && value == url { "<div class=\"mt-3 flex justify-center rounded-xl border border-border/60 bg-muted/30 p-4\">${s.v_share_code(url, 132)}</div>" } else { "" }
+    v_form(if !is_url { "Pairing code" } else if hosted { "Hosted app pairing link" } else { "Pairing link" }, about, "$area$picture", "${v_button("outline:default", "layer-close", "", "", "Done")}${if s.pages.settings.share.can { s.v_share_copy("share-code", id, code, "Copy code", "outline:default") } else { "" }}")
+}
+
+/// Whose access is shown, when this device knows more than one machine.
+pub fn App.v_share_picker(s: App) -> str {
+    if s.machines_on().len() < 2 { return "" }
+    let at = s.share_at()
+    let open = s.kit.layer == "menu:share-at"
+    "<div class=\"flex min-w-0 items-center gap-1.5 px-3 text-sm text-muted-foreground sm:px-4\"><span class=\"shrink-0\">Showing access for</span><span class=\"min-w-0\" style=\"max-width:18rem\">${v_select("Environment", esc(s.machine_name(at)), "w-auto max-w-72", "share-at", false, open).replace("menu-set-pick", "menu-share-at")}</span></div>"
+}
+
+priv fn App.machines_on(s: App) -> Vec<Machine> { [m.clone() for m in s.machines.list if !m.off] }
+
+pub fn App.v_share_list(s: App) -> str {
+    let at = s.share_at()
+    let rows = ""
+    let list = s.machines_on()
+    for m in list {
+        let on = if at.is_empty() { m.id == s.machine_id() } else { m.id == at }
+        rows.push(v_choice("share-at", m.id, on, "<span class=\"flex min-w-0 items-center gap-2\">${machine_mark(s.place_kind(m.id), "size-3.5 shrink-0")}<span class=\"min-w-0 truncate\" dir=\"auto\">${esc(m.label)}</span>${if s.up_on(m.id) { "" } else { "<span class=\"shrink-0 text-xs text-muted-foreground\">Offline</span>" }}</span>"))
+    }
+    s.v_choices(rows, list.len().to_i64() * 32 + 16).replace("right:${s.kit.wide - s.kit.x - s.kit.w}px", "left:${s.kit.x}px")
+}
+
+pub fn App.share_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "share-can" => s.pages.settings.share.can = id == "1",
+        "menu-share-at" => s.show_layer("menu:share-at", ""),
+        "share-at" => { s.close_layer(); if id != s.share_at() && !(id == s.machine_id() && s.share_at().is_empty()) { s.share_show(id); s.share_needs() } },
+        "share-open" => { if s.pages.settings.share.open.contains(id) { s.pages.settings.share.open.retain { o => o != id } } else { s.pages.settings.share.open.push(id.clone()); s.share_draw(id) } },
+        "share-way" => { let of = field_of(id, 0); s.pages.settings.share.way.insert(of.clone(), field_of(id, 1)); s.share_draw(of) },
+        "menu-share-show" => { s.pages.settings.share.failed = ""; s.share_draw(id); s.show_layer("menu:share-show", id) },
+        "share-link" => { let (url, _) = s.share_link(id); s.share_copy(id, url, if url.starts_with(PAIR_HOSTED) { "hosted app link" } else { "pairing URL" }) },
+        "share-code" => { let code = s.share_code(id); s.share_copy(id, code, "pairing code") },
+        "share-copied" => s.pages.settings.share.copied = value.clone(),
+        "share-rest" => if s.pages.settings.share.copied == value { s.pages.settings.share.copied = "" },
+        // The whole value is shown instead, so it can be copied by hand.
+        "share-uncopied" => {
+            let (of, what) = (field_of(id, 0), field_of(id, 1))
+            s.pages.settings.share.failed = value.clone()
+            s.share_draw(of)
+            s.show_layer("menu:share-show", of)
+            s.say(if s.pages.settings.share.can { "Could not copy $what. Showing the full value instead." } else { "Clipboard copy unavailable. Showing the full value instead." })
+        },
+        "share-tunnel" => {
+            let to = yes(s.share_set("enablePreviewTunnel") != "true")
+            let at = s.share_at()
+            if at.is_empty() { s.set_put("s:enablePreviewTunnel", to) } else if !s.up_ask(at, "share:$at\tset", "server.updateSettings", "{\"patch\":{\"enablePreviewTunnel\":$to}}") { s.say("This environment is not connected.") }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.share_copy(mut s: App, id: str, text: str, what: str) { if !text.is_empty() { s.dom.tell('J', "share-copy", "[${quote("$id\t$what")},${quote(text)}]") } }

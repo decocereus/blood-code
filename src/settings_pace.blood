@@ -1,0 +1,166 @@
+/// Background activity: the shared policy, how often things are looked at, and when that pauses. A policy brings eight
+/// values; whoever changes one keeps the policy and the rest of its values. After T3 Code (MIT, T3 Tools Inc.).
+namespace hemo
+
+/// The values that hold. The first four are milliseconds.
+pub struct Pace { base: str, git: i64, health: i64, live: i64, idle: i64, locked: bool, low: bool, client: bool, battery: bool }
+
+pub fn pace_of_policy(base: str) -> Pace {
+    match base {
+        "performance" => Pace { base: "performance", git: 15000, health: 60000, live: 30000, idle: 120000, locked: true, low: false, client: false, battery: false },
+        "battery-saver" => Pace { base: "battery-saver", git: 0, health: 900000, live: 60000, idle: 600000, locked: true, low: true, client: true, battery: true },
+        _ => Pace { base: "balanced", git: 30000, health: 300000, live: 30000, idle: 300000, locked: true, low: true, client: true, battery: false },
+    }
+}
+
+/// The settings as they are kept, resolved. A machine that was never changed since it had three settings for this still goes by those.
+pub fn pace_now(raw: str, policy: str, git: str, health: str) -> Pace {
+    let own = json_text(raw, "profile") == "custom"
+    let base = json_text(raw, if own { "baseProfile" } else { "profile" })
+    let over = if own { json_at(raw, "overrides") } else { "{}" }
+    let first = pace_of_policy("balanced")
+    let plain = !own && one_of("balanced", if base.is_empty() { "balanced" } else { base }) && json_at(raw, "baseProfile").is_empty() && json_each(json_at(raw, "overrides")).is_empty()
+    if plain {
+        let old = pace_of_policy(policy)
+        let (g, h) = (pace_ms(git, first.git), pace_ms(health, first.health))
+        if old.base != "balanced" || g != first.git || h != first.health { old.git = g; old.health = h; return old }
+    }
+    let p = pace_of_policy(base)
+    p.git = pace_ms(json_at(over, "automaticGitFetchInterval"), p.git)
+    p.health = pace_ms(json_at(over, "providerHealthRefreshInterval"), p.health)
+    p.live = pace_ms(json_at(over, "hostPowerMonitorActiveInterval"), p.live)
+    p.idle = pace_ms(json_at(over, "hostPowerMonitorIdleInterval"), p.idle)
+    p.locked = pace_yes(json_at(over, "pauseWhenHostLocked"), p.locked)
+    p.low = pace_yes(json_at(over, "pauseWhenHostLowPower"), p.low)
+    p.client = pace_yes(json_at(over, "pauseWhenClientLowPower"), p.client)
+    p.battery = pace_yes(json_at(over, "pauseWhenOnBattery"), p.battery)
+    p
+}
+
+priv fn pace_ms(raw: str, other: i64) -> i64 { let cut = raw.find(".") ?? raw.len(); raw[0..cut].clone().parse_i64() ?? other }
+
+priv fn pace_yes(raw: str, other: bool) -> bool { if raw == "true" { true } else if raw == "false" { false } else { other } }
+
+/// Each value by the name it is kept under.
+priv fn Pace.parts(p: Pace) -> Vec<(str, str)> {
+    [("automaticGitFetchInterval", "${p.git}"), ("providerHealthRefreshInterval", "${p.health}"), ("hostPowerMonitorActiveInterval", "${p.live}"), ("hostPowerMonitorIdleInterval", "${p.idle}"), ("pauseWhenHostLocked", yes(p.locked)), ("pauseWhenHostLowPower", yes(p.low)), ("pauseWhenClientLowPower", yes(p.client)), ("pauseWhenOnBattery", yes(p.battery))]
+}
+
+/// What differs from the policy, as it is kept; "{}" when nothing does.
+pub fn pace_own(p: Pace) -> str {
+    let plain = pace_of_policy(p.base).parts()
+    let out = "{}"
+    let i: u64 = 0
+    for (k, v) in p.parts() { if v != plain[i].1 { out = json_put(out, k, v) }; i += 1 }
+    out
+}
+
+/// A policy alone.
+pub fn pace_policy(base: str) -> str { "{\"schemaVersion\":1,\"profile\":${quote(base)},\"overrides\":{}}" }
+
+/// Another policy under the reader's own values.
+pub fn pace_under(p: Pace, base: str) -> str { "{\"schemaVersion\":1,\"profile\":\"custom\",\"baseProfile\":${quote(base)},\"overrides\":${pace_own(p)}}" }
+
+/// One value changed, or given back to the policy when `value` is empty. The others are kept as they are now, so another policy leaves them alone.
+pub fn pace_with(p: Pace, key: str, value: str) -> str {
+    let out = "{}"
+    for (k, v) in p.parts() { let kept = if k == key { value.clone() } else { v.clone() }; if !kept.is_empty() { out = json_put(out, k, kept) } }
+    "{\"schemaVersion\":1,\"profile\":\"custom\",\"baseProfile\":${quote(p.base)},\"overrides\":$out}"
+}
+
+pub fn pace_word(base: str) -> str { match base { "performance" => "Performance", "battery-saver" => "Battery saver", "advanced" => "Advanced", _ => "Balanced" } }
+
+pub fn App.pace(s: App) -> Pace { pace_now(s.set_raw("s:backgroundActivity"), s.set_text("s:backgroundActivityProfile"), s.set_raw("s:automaticGitFetchInterval"), s.set_raw("s:providerHealthRefreshInterval")) }
+
+/// The choice in the row: a policy, or "advanced" once anything differs from it.
+priv fn App.pace_choice(s: App) -> str { let p = s.pace(); if pace_own(p) == "{}" { p.base } else { "advanced" } }
+
+/// Values are tuned on one machine at a time.
+priv fn App.pace_alone(s: App) -> bool {
+    let spots: Vec<str> = []
+    for a in s.aims() { if !spots.contains(a.spot) { spots.push(a.spot.clone()) } }
+    spots.len() == 1
+}
+
+pub fn App.v_pace_row(s: App, title: str) -> str {
+    let on = s.pace_choice()
+    let mixed = s.set_mixed("s:backgroundActivity")
+    let base = s.pace().base
+    let about = match on { "advanced" => "Uses custom intervals. Shared policy: ${pace_word(base)}.", "performance" => "Allows scoped background probes while any subscribed client remains connected.", "battery-saver" => "Also pauses background probes when the host or client is on battery.", _ => "Pauses probes for idle clients, locked hosts, or low power mode." }
+    let pick = v_select("Background activity profile", if mixed { "Mixed" } else { pace_word(on) }, "w-full sm:w-auto sm:min-w-40", "@pace", false, s.kit.layer == "menu:set-pick" && s.kit.about == "@pace")
+    if mixed { pick = pick.replace("<span data-slot=\"select-value\"", "<span data-placeholder=\"\" data-slot=\"select-value\"") }
+    let more = if on == "advanced" && s.pace_alone() { v_button("outline:icon-sm", "menu-pace", "", "aria-label=\"Configure advanced background activity\" title=\"Configure background activity\"", icon("settings", "size-4")) } else { "" }
+    v_line("background-activity", title, s.v_marks("s:backgroundActivity", "Background activity"), about, s.v_locked("s:backgroundActivity", "Background activity", "$pick$more"), "", false)
+}
+
+pub fn App.v_pace_choices(s: App) -> str {
+    let on = if s.set_mixed("s:backgroundActivity") { "" } else { s.pace_choice() }
+    let out = ""
+    for id in ["balanced", "performance", "battery-saver"] { out.push(v_choice("set-pace", id, id == on, pace_word(id))) }
+    let one = v_choice("set-pace", "advanced", on == "advanced", if s.pace_alone() { "Advanced" } else { "Advanced (one environment)" })
+    "$out${if s.pace_alone() { one } else { one.replace("data-act=\"set-pace\"", "aria-disabled=\"true\" data-disabled=\"\"") }}"
+}
+
+priv fn pace_block(line: str, title: str, about: str, control: str) -> str { "<div class=\"flex flex-col gap-3 $line px-4 py-3 sm:flex-row sm:items-center sm:justify-between\"><div class=\"min-w-0 space-y-1\"><div class=\"text-sm font-medium\">$title</div><p class=\"text-xs leading-relaxed text-muted-foreground\">$about</p></div>$control</div>" }
+
+pub fn App.v_pace(s: App) -> str {
+    let p = s.pace()
+    let policy = v_pick("Shared background policy", "select", "w-full shrink-0 sm:w-auto", "pace:base", p.base, "", [("balanced", "Balanced"), ("performance", "Performance"), ("battery-saver", "Battery saver")])
+    let rows = pace_block("border-b", "Shared policy", "Controls whether background work may run after a subscribed interval fires.", policy)
+    for (line, key, title, about, name, ms, limits) in [
+        ("border-b", "git", "Automatic Git fetch interval", "Refresh remote branch status in the background.", "Git fetch interval", p.git, "0 31536000 5"),
+        ("", "health", "Provider health interval", "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.", "Provider health interval", p.health, "0 31536000 30"),
+        ("border-t", "live", "Host power monitor", "Poll host power state while clients are active.", "Active host power interval", p.live, "5 31536000 5"),
+        ("border-t", "idle", "Idle host monitor", "Poll host power state when no foreground client is active.", "Idle host power interval", p.idle, "5 31536000 30"),
+    ] {
+        let n = (ms + 500) / 1000
+        rows.push(pace_block(line, title, about, "<div class=\"flex shrink-0 items-center gap-2\">${v_number("pace:$key", n, limits, "$name in seconds", "w-32").replace("Decrease ${lower(name)} in seconds", "Decrease $name").replace("Increase ${lower(name)} in seconds", "Increase $name")}<span class=\"text-xs text-muted-foreground\">${if n == 1 { "second" } else { "seconds" }}</span></div>"))
+    }
+    let ticks = ""
+    for (key, name, on) in [("pauseWhenHostLocked", "Pause when host is locked", p.locked), ("pauseWhenHostLowPower", "Pause on host low power", p.low), ("pauseWhenClientLowPower", "Pause on client low power", p.client), ("pauseWhenOnBattery", "Pause on battery", p.battery)] {
+        ticks.push("<label class=\"flex items-center justify-between gap-3 border-b px-4 py-3 last:border-b-0 sm:border-r sm:even:border-r-0 sm:nth-last-2:odd:border-b-0\"><span class=\"text-sm font-medium\">$name</span>${v_switch(on, name, "set-pace-flip", "$key\t${yes(!on)}", false)}</label>")
+    }
+    let html = v_form("Background Activity", "Tune the shared power policy and the background intervals that feed it.", "<fieldset class=\"min-w-0 overflow-hidden rounded-xl border bg-card text-card-foreground\">$rows<div class=\"grid gap-0 border-t sm:grid-cols-2\">$ticks</div></fieldset>", "${v_button("outline:default", "set-pace-reset", "", "", "Reset all")}${v_button("default:default", "layer-close", "", "", "Done")}")
+    html.replace(" sm:max-w-md\"", "\"").replace(" max-w-lg ", " max-w-xl ")
+}
+
+/// A field of the window was left with this text.
+pub fn App.pace_typed(mut s: App, key: str, value: str) {
+    let p = s.pace()
+    if key == "base" { if value != p.base { s.set_put("s:backgroundActivity", pace_under(p, value)) }; return }
+    let (name, ms, least): (str, i64, i64) = match key { "git" => ("automaticGitFetchInterval", p.git, 0), "health" => ("providerHealthRefreshInterval", p.health, 0), "live" => ("hostPowerMonitorActiveInterval", p.live, 5), _ => ("hostPowerMonitorIdleInterval", p.idle, 5) }
+    let n = value.trim().parse_i64() ?? return
+    let next = if n < least { least } else if n > 31536000 { 31536000 } else { n }
+    if next * 1000 != ms { s.set_put("s:backgroundActivity", pace_with(p, name, "${next * 1000}")) }
+}
+
+pub fn App.pace_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "set-pace" => { s.close_layer(); if id != "advanced" { s.set_put("s:backgroundActivity", pace_policy(id)) } else if s.pace_alone() { s.show_layer("menu:pace", "") } },
+        "menu-pace" => if s.pace_alone() { s.show_layer("menu:pace", "") },
+        "set-pace-flip" => { let p = s.pace(); s.set_put("s:backgroundActivity", pace_with(p, field_of(id, 0), field_of(id, 1))) },
+        "set-pace-reset" => s.set_put("s:backgroundActivity", pace_policy("balanced")),
+        _ => return false,
+    }
+    true
+}
+
+test "a policy with values of its own keeps them, and only them" {
+    let p = pace_now("{\"profile\":\"custom\",\"baseProfile\":\"performance\",\"overrides\":{\"providerHealthRefreshInterval\":120000,\"pauseWhenOnBattery\":true,\"automaticGitFetchInterval\":15000}}", "balanced", "30000", "300000")
+    assert p.base == "performance" && p.health == 120000 && p.battery && p.live == 30000
+    // The Git interval is the policy's own, so it does not count.
+    assert pace_own(p) == "{\"providerHealthRefreshInterval\":120000,\"pauseWhenOnBattery\":true}"
+    assert json_text(pace_under(p, "battery-saver"), "baseProfile") == "battery-saver" && json_at(pace_under(p, "battery-saver"), "overrides") == pace_own(p)
+    let next = pace_with(p, "pauseWhenOnBattery", "false")
+    assert json_each(json_at(next, "overrides")).len() == 8 && json_at(next, "overrides.pauseWhenOnBattery") == "false" && json_text(next, "baseProfile") == "performance"
+}
+
+test "a machine that still has the older settings goes by those" {
+    let plain = "{\"schemaVersion\":1,\"profile\":\"balanced\",\"overrides\":{}}"
+    assert pace_own(pace_now(plain, "balanced", "30000", "300000")) == "{}"
+    assert pace_now(plain, "battery-saver", "0", "900000").battery
+    assert pace_own(pace_now(plain, "balanced", "60000", "300000")) == "{\"automaticGitFetchInterval\":60000}"
+    assert json_at(pace_with(pace_of_policy("performance"), "providerHealthRefreshInterval", ""), "overrides.providerHealthRefreshInterval").is_empty()
+    // Once the newer setting says something, the older ones are over.
+    assert pace_now("{\"profile\":\"performance\",\"overrides\":{}}", "balanced", "60000", "300000").git == 15000
+}

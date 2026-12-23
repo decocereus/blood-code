@@ -1,5 +1,8 @@
 // What the settings window needs from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
 import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
+import './share.js'
+import './here.js'
+const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const app = window.hemo, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
 // Settings T3 keeps beside its client settings.
 const OWN = { '@pins': 'blood:pins', '@repos': 't3code:worktree-repository-choices:v1', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1' }
@@ -46,9 +49,12 @@ Object.assign(extra, {
   'set-near': () => requestAnimationFrame(() => find('[data-set-hot]')?.scrollIntoView({ block: 'nearest' })),
   // Brings a found setting into view and marks it for a moment.
   'set-show': id => setTimeout(() => { const e = document.getElementById(id); if (!e) return; e.scrollIntoView({ block: 'center' }); e.focus({ preventScroll: true }); e.animate([{ backgroundColor: 'color-mix(in srgb, currentColor 12%, transparent)' }, { backgroundColor: 'transparent' }], 1600) }, 60),
+  // The field of a shortcut, or the button it came from, once it is drawn; and the list that opens with a new row.
+  'set-key-focus': q => setTimeout(() => q ? find(q)?.focus() : document.activeElement?.blur()),
+  'set-key-press': q => setTimeout(() => find(q)?.click()),
   'set-focus': k => setTimeout(() => find(`[data-set="${CSS.escape(k)}"]`)?.focus(), 40),
   // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
-  'set-http': async v => { const [name, path, body] = JSON.parse(v); try { answer('set-http', name, await request(path, body)) } catch (e) { answer('set-http-no', name, e.message) } },
+  'set-http': async v => { const [name, path, body, at] = JSON.parse(v); try { answer('set-http', name, await request(path, body, 'POST', at)) } catch (e) { answer('set-http-no', name, e.message) } },
   'set-get': async v => { const [name, path] = JSON.parse(v); try { answer('set-http', name, await request(path, '', 'GET')) } catch (e) { answer('set-http-no', name, e.message) } },
   'set-later': v => { const [ms, name] = JSON.parse(v); setTimeout(() => answer('set-later', name), ms) },
   // T3 keeps a consent to send audio with an id of its own, so another choice is another consent.
@@ -74,12 +80,14 @@ document.addEventListener('pointerdown', e => { if (e.target.hasAttribute?.('dat
 document.addEventListener('keydown', e => {
   if (!page() || e.defaultPrevented || (layer() && !find('[data-set-record]'))) return
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) || e.target.isContentEditable, box = input()
-  if (find('[data-set-record]')) { e.preventDefault(); e.stopPropagation(); return app.event('set-keys-press', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey])) }
+  // The field of a shortcut takes every key, but Tab leaves it when it does not listen.
+  const own = e.target.dataset?.record
+  if (find('[data-set-record]') || (own !== undefined && e.key !== 'Tab')) { e.preventDefault(); e.stopPropagation(); return app.event('set-keys-press', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac, !!e.getModifierState?.('AltGraph')]), own ?? '') }
   if (e.target === box && box) { if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); app.event('set-find-key', e.key) } return }
   if (e.target.dataset?.age && !e.isComposing && e.keyCode !== 229 && age(e)) { e.preventDefault(); e.stopPropagation(); return }
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return typing ? e.target.blur() : app.event('page-close') }
   if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); box.focus(); box.select() }
-  if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey]))
+  if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
   if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }
   if ((e.key === ' ' || e.key === 'Enter') && e.target.getAttribute?.('role') === 'switch') { e.preventDefault(); e.target.click() }
 }, true)
@@ -147,6 +155,8 @@ new MutationObserver(() => { const d = page() ? find('[data-r=layer] [role=dialo
   // Closed, the focus goes back to what opened it.
   if (!d) { const from = opener; if (page() && from && from !== document.body) setTimeout(() => { if (from.isConnected && page() && !layer()) from.focus({ preventScroll: true }) }) }
   if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(find('[data-r=layer]') ?? document.body, { childList: true, subtree: true })
-read(); fonts(); hello.push(read)
+for (const [on, name] of [['focusin', 'set-key-hear'], ['focusout', 'set-key-quiet']]) document.addEventListener(on, e => { const id = e.target.dataset?.record; if (id !== undefined && (on === 'focusout' || !e.target.hasAttribute('data-set-record'))) answer(name, id) })
+const tellMac = () => app.event('set-mac', mac ? 'yes' : 'no')
+read(); fonts(); tellMac(); hello.push(read, tellMac)
 // Another tab, or T3 Code itself at this address, changed something.
 addEventListener('storage', e => { if (e.key === KEY || Object.values(OWN).includes(e.key)) { read(); dress() } })

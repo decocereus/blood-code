@@ -1,0 +1,109 @@
+/// Whether someone looks at this page. Each connected machine is told, so that it saves work while nobody does.
+/// A machine forgets after two minutes, so it is told again before that, and at once when something changes.
+namespace hemo
+
+/// How long a machine believes it, when it is told again, and how soon after it could not be told. Milliseconds.
+const HERE_HOLDS: i64 = 120000
+const HERE_AGAIN: i64 = 75000
+const HERE_RETRY: i64 = 2000
+
+/// What a machine was last told, over which connection, and when it is told again.
+@derive(Default)
+pub struct HereSaid { text: str, since: i64, next: i64, tried: bool }
+
+pub struct Here { who: str, app: bool, seen: bool, front: bool, touched: i64, said: Map<str, HereSaid> }
+pub fn Here.new() -> Here { Here { who: "", app: false, seen: false, front: false, touched: 0, said: Map.new() } }
+
+/// Whether a machine is told now. `since` is when its connection began.
+pub fn here_due(was: HereSaid, text: str, since: i64, now: i64) -> bool { was.text != text || was.since != since || now >= was.next }
+
+/// What this page says of itself. `scopes` is what it watches there, as JSON.
+pub fn here_words(h: Here, scopes: str, now: i64) -> str {
+    let touched = h.touched > 0 && h.touched <= now && now - h.touched <= HERE_HOLDS
+    "\"clientId\":${quote(h.who)},\"clientKind\":\"${if h.app { "desktop-renderer" } else { "web" }}\",\"visible\":${yes(h.seen)},\"focused\":${yes(h.front)},\"recentlyInteracted\":${yes(touched)},\"appState\":\"${if h.seen { "active" } else { "background" }}\",\"scopes\":$scopes,\"ttlMs\":$HERE_HOLDS"
+}
+
+/// What the page watches on a machine: its agents always, and on the one in use the open checkouts and the diagnostics.
+priv fn App.here_scopes(s: App, id: str) -> str {
+    let list: Vec<str> = ["{\"type\":\"provider-status\"}"]
+    if id == s.machine_id() {
+        let places: Vec<str> = []
+        if s.vcs > 0 && !s.root().is_empty() { places.push(s.root()) }
+        for w in s.panel.repos.watch { if w.far && !places.contains(w.at) { places.push(w.at.clone()) } }
+        if (s.pages.settings.flows.get("telemetry") ?? 0) > 0 { list.push("{\"type\":\"diagnostics\"}") }
+        for p in places { list.push("{\"type\":\"vcs-status\",\"cwd\":${quote(p)}}") }
+    }
+    "[${joined(list, ",")}]"
+}
+
+/// Tells each machine that does not know it yet.
+pub fn App.here_tick(mut s: App) {
+    if s.pages.settings.here.who.is_empty() { return }
+    let all: Vec<str> = [s.machine_id()]
+    for l in s.fleet.links { all.push(l.id.clone()) }
+    for id in all {
+        if !s.up_on(id) { let _ = s.pages.settings.here.said.remove(id); continue }
+        let text = here_words(s.pages.settings.here, s.here_scopes(id), s.now)
+        let since = (s.connect.all.get(id) ?? Conn.default()).since
+        let was = s.pages.settings.here.said.get(id) ?? HereSaid.default()
+        if !here_due(was, text, since, s.now) { continue }
+        let load = "{${if id.is_empty() { "" } else { "\"environmentId\":${quote(id)}," }}$text,\"observedAt\":\"${iso(s.now)}\"}"
+        if s.up_ask(id, "here:$id", "server.reportClientActivity", load) { s.pages.settings.here.said.insert(id.clone(), HereSaid { text: text.clone(), since, next: s.now + HERE_AGAIN, tried: was.tried && was.text == text }) }
+    }
+}
+
+/// A machine heard it.
+pub fn App.here_told(mut s: App, id: str) { let h = s.pages.settings.here.said.get(id) ?? return; h.tried = false; s.pages.settings.here.said.insert(id.clone(), h) }
+
+/// A machine could not be told. While someone looks it is told once more, soon.
+pub fn App.here_not(mut s: App, id: str) {
+    let h = s.pages.settings.here.said.get(id) ?? return
+    if h.tried || !s.pages.settings.here.seen { return }
+    h.tried = true
+    h.next = s.now + HERE_RETRY
+    s.pages.settings.here.said.insert(id.clone(), h)
+}
+
+/// What the browser says: `seen front ago`, `ago` being milliseconds since the reader last did something.
+pub fn App.here_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "here-who" => { s.pages.settings.here.who = id.clone(); s.pages.settings.here.app = value == "app" },
+        "here-now" => {
+            let bits = [b.clone() for b in value.split(" ")]
+            if bits.len() < 3 { return true }
+            s.pages.settings.here.seen = bits[0] == "1"
+            s.pages.settings.here.front = bits[1] == "1"
+            s.pages.settings.here.touched = s.now - (bits[2].parse_i64() ?? 0)
+            s.here_tick()
+        },
+        _ => return false,
+    }
+    true
+}
+
+test "a machine is told what it does not know, and again before it forgets" {
+    let h = Here.new()
+    h.who = "me"; h.seen = true; h.front = true; h.touched = 1000
+    let text = here_words(h, "[]", 2000)
+    assert text.contains("\"visible\":true,\"focused\":true,\"recentlyInteracted\":true,\"appState\":\"active\"")
+    assert here_words(h, "[]", 122000).contains("\"recentlyInteracted\":false")
+    let was = HereSaid { text: text.clone(), since: 5, next: 77000, tried: false }
+    assert !here_due(was, text, 5, 3000)
+    assert here_due(was, text, 5, 77000)
+    assert here_due(was, text, 6, 3000)
+    h.seen = false
+    assert here_due(was, here_words(h, "[]", 2000), 5, 3000)
+}
+
+test "a page that could not say it tries once more while someone looks" {
+    let s = App.new()
+    s.now = 1000
+    s.pages.settings.here.seen = true
+    s.pages.settings.here.said.insert("a", HereSaid { text: "x", since: 0, next: 76000, tried: false })
+    s.here_not("a")
+    assert (s.pages.settings.here.said.get("a") ?? HereSaid.default()).next == 3000
+    s.now = 3000
+    s.pages.settings.here.said.insert("a", HereSaid { text: "x", since: 0, next: 78000, tried: true })
+    s.here_not("a")
+    assert (s.pages.settings.here.said.get("a") ?? HereSaid.default()).next == 78000
+}

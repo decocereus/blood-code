@@ -1,0 +1,147 @@
+namespace hemo
+
+priv const TOOL_PLACES: str = "\"sources\":[{\"agent\":\"Claude\",\"driver\":\"claudeAgent\",\"file\":\"~/.claude.json\"},{\"agent\":\"Claude\",\"driver\":\"claudeAgent\",\"file\":\"~/.claude.json\",\"project\":\"/work/shop/\"},{\"agent\":\"Codex\",\"driver\":\"codex\",\"file\":\"~/.codex/config.toml\"}]"
+
+priv fn tool_blank() -> ToolDraft { ToolDraft { name: "notes", web: false, command: "npx", args: "", args_was: "", url: "", vars: [], manual: false, client: "", secret: "", held: false, issuer: "", token: "" } }
+
+priv fn tool_said(d: ToolDraft) -> str { if tool_wrong(d, ["mail"]) is .Some((at, _)) { at.clone() } else { "" } }
+
+test "a server is named the way agents can use it" {
+    assert tool_name_ok("a") && tool_name_ok("my-server_2")
+    for bad in ["", "Mail", "2a", "-a", "a b", "a.b", "t3-code", "t3-code-direct"] { assert !tool_name_ok(bad) }
+    assert tool_name_free("My Mail (work)", []) == "my-mail-work"
+    assert tool_name_free("42", []) == "server"
+    assert tool_name_free("Mail", ["mail", "mail-2"]) == "mail-3"
+    assert tool_name_free("t3-code", []) == "t3-code-2"
+}
+
+test "an address may hold variables" {
+    assert tool_url_ok("https://mcp.example/a", true) && tool_url_ok("http://localhost:3000", false)
+    assert tool_url_ok("$${BASE}/mcp", true) && !tool_url_ok("$${BASE}/mcp", false)
+    assert tool_url_ok("http://localhost:$${PORT:-80}/mcp", true) && tool_url_ok("https://$${env:HOST}.example", true)
+    for bad in ["", "mcp.example", "ftp://x", "https://", "https:///x", "http://a:port", "http://a:99999", "http://a b"] { assert !tool_url_ok(bad, true) }
+}
+
+test "the form says the first thing that is wrong, at its field" {
+    let d = tool_blank()
+    assert tool_said(d).is_empty()
+    d.name = "mail"
+    assert tool_said(d) == "name"
+    d.name = " notes "
+    d.command = " "
+    assert tool_said(d) == "command"
+    d.web = true
+    assert tool_said(d) == "url"
+    d.url = "https://a.example"
+    d.manual = true
+    assert tool_said(d) == "client"
+    d.client = "id"
+    d.issuer = "$${X}"
+    assert tool_said(d) == "issuer"
+    d.issuer = ""
+    d.vars = [ToolVar { id: "0", name: "X-Key", value: "", safe: true, saved: "X-Key" }, ToolVar { id: "1", name: "x-key", value: "1", safe: false, saved: "" }]
+    assert tool_said(d) == "var:1:name"
+    // Variables of a command tell capitals apart, headers do not.
+    d.web = false
+    d.command = "npx"
+    assert tool_said(d).is_empty()
+    d.vars = [ToolVar { id: "4", name: "KEY", value: "", safe: true, saved: "" }]
+    assert tool_said(d) == "var:4:value"
+    d.vars[0].safe = false
+    assert tool_said(d).is_empty()
+    d.vars[0].name = "A B"
+    assert tool_said(d) == "var:4:name"
+}
+
+test "saving keeps what was not touched" {
+    let d = tool_blank()
+    d.args_was = "[\"-y\",\"\",\"two words\"]"
+    d.args = tool_args_text(d.args_was)
+    d.vars = [ToolVar { id: "0", name: "NEW", value: "", safe: true, saved: "OLD" }]
+    let c = tool_config(d, false)
+    assert json_at(c, "enabled") == "false" && json_at(c, "transport.args") == d.args_was
+    let v = json_each(json_at(c, "transport.env"))[0].1.clone()
+    assert json_at(v, "valueRedacted") == "true" && json_text(v, "storedAs.variable") == "OLD" && json_text(v, "storedAs.server") == "notes"
+    d.args = "-y\n\n b"
+    assert json_at(tool_config(d, true), "transport.args") == "[\"-y\",\" b\"]"
+    d.web = true
+    d.url = " https://a.example "
+    d.manual = true
+    d.client = "id"
+    d.held = true
+    let w = tool_config(d, true)
+    assert json_text(w, "transport.url") == "https://a.example" && json_at(w, "transport.oauth.clientSecret.valueRedacted") == "true" && json_at(w, "transport.oauth.issuer").is_empty()
+    d.manual = false
+    assert json_at(tool_config(d, true), "transport.oauth").is_empty()
+}
+
+test "an agent's server counts as added only at the same address" {
+    let t = "{\"type\":\"http\",\"url\":\"https://a.example\",\"headers\":[{\"name\":\"Key\",\"value\":\"\",\"sensitive\":true},{\"name\":\"key2\",\"value\":\"$${K}\",\"sensitive\":false}]}"
+    let e = "{\"name\":\"My Mail\",\"transport\":$t,$TOOL_PLACES}"
+    let same = "{\"enabled\":true,\"transport\":{\"type\":\"http\",\"url\":\"https://a.example\",\"headers\":[{\"name\":\"KEY2\",\"value\":\"$${K}\"},{\"name\":\"key\",\"value\":\"\",\"sensitive\":true,\"valueRedacted\":true}]}}"
+    assert tool_added(e, "{\"my-mail\":$same}") && tool_added(e, "{\"my-mail-2\":$same}")
+    assert !tool_added(e, "{\"other\":$same}") && !tool_added(e, "{\"my-mail-1\":$same}")
+    assert !tool_added(e, "{\"my-mail\":${same.replace("a.example", "b.example")}}")
+    assert !tool_added("{\"name\":\"old\",\"unsupported\":\"sse\"}", "{\"old\":$same}")
+    let run = "{\"name\":\"run\",\"transport\":{\"type\":\"stdio\",\"command\":\"x\",\"args\":[\"a b\"]}}"
+    assert !tool_added(run, "{\"run\":{\"transport\":{\"type\":\"stdio\",\"command\":\"x\",\"args\":[\"a\",\"b\"]}}}")
+}
+
+test "what can be added comes first, and a server turned off is never lost" {
+    let t = "\"transport\":{\"type\":\"stdio\",\"command\":\"x\"}"
+    let raw = "{\"servers\":[{\"name\":\"old\",\"unsupported\":\"sse\",$TOOL_PLACES},{\"name\":\"have\",$t,$TOOL_PLACES},{\"name\":\"Zed\",$t,$TOOL_PLACES},{\"name\":\"ask\",$t,\"sources\":[{\"agent\":\"Codex\",\"driver\":\"codex\",\"file\":\"f\"}]}]}"
+    let own = "{\"have\":{$t}}"
+    assert [json_text(e, "name") for (_, e) in tools_found(raw, own, "all")] == ["ask", "Zed", "have", "old"]
+    assert tools_found(raw, own, "claudeAgent").len() == 3
+    assert tools_agents(raw).len() == 2
+    // The list never means a server of T3 Code's own, not even one of a project.
+    let off = tools_off("[\"have\",\"Zed\",\"plugin\",\"theirs\"]", own, "{\"p\":{\"mcpServers\":{\"theirs\":{$t}}}}")
+    assert joined(off, ",") == "Zed,plugin"
+    assert tools_unlisted(raw, off) == ["plugin"]
+    assert tool_sources("[]").0 == ""
+    let (short, long) = tool_sources(json_at("{$TOOL_PLACES}", "sources"))
+    assert short == "Claude, Claude · shop, Codex"
+    assert long.contains("Claude (~/.claude.json)")
+    assert long.contains("shop/")
+    assert long.starts_with("Claude (~/.claude.json)\nClaude · /work/shop/ (~/.claude.json)")
+}
+
+test "a server that did not start is counted once and can be stopped where it is defined" {
+    let bad = "{\"name\":\"mail\",\"canDisable\":true,\"definedBy\":\"agent\",\"projectId\":null}"
+    let list = tools_ill("[{\"instanceId\":\"a\",\"driver\":\"codex\",\"enabled\":true,\"mcpStartupFailures\":[$bad]},{\"instanceId\":\"b\",\"driver\":\"codex\",\"displayName\":\"Work\",\"enabled\":true,\"mcpStartupFailures\":[$bad,${bad.replace("mail", "quiet")}]},{\"instanceId\":\"c\",\"enabled\":false,\"mcpStartupFailures\":[$bad]}]", ["quiet"])
+    assert list.len() == 2 && tools_ill_count(list) == 1 && list[0].who == "codex" && list[1].who == "Work"
+    assert tool_ill_ends(list[0], "{}", "{}") && !tool_ill_ends(list[0], "{\"mail\":{\"transport\":{\"type\":\"stdio\"}}}", "{}")
+    assert tool_ill_path("project", "p", "mail") == "projectSettingsOverrides.p.mcpServers.mail"
+    assert tools_of("{\"p\":{\"mcpServers\":{\"a\":{\"enabled\":false},\"b\":{\"transport\":{\"type\":\"stdio\"}}}}}", "p") == "{\"b\":{\"transport\":{\"type\":\"stdio\"}}}"
+}
+
+priv fn tool_app(own: str) -> App { let s = App.new(); s.pages.settings.vals.insert("s:mcpServers", own.clone()); s.kit.page = "settings/tools"; s }
+
+test "a server removed elsewhere is not brought back by its open form" {
+    let s = tool_app("{\"mail\":{\"enabled\":false,\"transport\":{\"type\":\"http\",\"url\":\"https://a.example\",\"headers\":[]}}}")
+    let _ = s.tool_event("menu-set-tool", "mail", "")
+    assert s.kit.layer == "menu:set-tool" && s.typed("tool:url", "") == "https://a.example"
+    // A new address signs out of the old one first, and only then saves.
+    s.type_put("tool:url", "https://b.example")
+    s.tool_save()
+    assert s.set_busy("tool")
+    let tag = "${s.typed("tool:turn", "")}\tedit\thttp\tmail"
+    assert json_at(s.set_data("tool:put:${field_tab(tag, 0)}"), "patch.mcpServers.mail.enabled") == "false"
+    s.pages.settings.vals.insert("s:mcpServers", "{}")
+    assert s.tool_heard("form-out:$tag", "{}")
+    assert !s.set_busy("tool") && !s.typed("tool:gone", "").is_empty() && s.set_data("tool:put:${field_tab(tag, 0)}").is_empty()
+}
+
+test "what was typed goes when the form closes, and a late answer leaves the next form alone" {
+    let s = tool_app("{}")
+    let _ = s.tool_event("menu-set-tool", "", "")
+    let _ = s.tool_event("set-tool-var", "", "")
+    assert s.tool_draft().vars.len() == 1 && s.tool_draft().vars[0].safe
+    s.type_put("tool:var:0:value", "secret")
+    s.close_layer()
+    s.tool_form_needs()
+    assert s.typed("tool:var:0:value", "").is_empty()
+    let _ = s.tool_event("menu-set-tool", "", "")
+    assert s.tool_heard("form-save:-1\tadd\thttp\tmail", "{}")
+    assert s.kit.layer == "menu:set-tool" && s.pages.gate.next == "mail"
+}

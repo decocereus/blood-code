@@ -226,5 +226,5 @@ extra['aloud-ask'] = v => later(async () => {
 let page; extra['aloud-window'] = () => { page = window.desktopBridge?.openExternal ? null : window.open('about:blank') }
 extra['aloud-sign'] = v => { const [url] = JSON.parse(v); if (!/^https:/.test(url)) return; if (page) { page.opener = null; page.location = url } else window.desktopBridge?.openExternal?.(url) }
 for (const [on, n] of [[window, 'focus'], [document, 'visibilitychange']]) on.addEventListener(n, () => { if (document.visibilityState === 'visible') app.event('aloud-back-here') })
-document.addEventListener('keydown', e => { const act = e.key === 'Enter' && e.target.dataset?.enter; if (!act) return; e.preventDefault(); app.event(act) })
+document.addEventListener('keydown', e => { const act = e.key === 'Enter' && e.target.dataset?.enter; if (!act) return; e.preventDefault(); app.event(act, e.target.dataset.enterId ?? '') })
 window.hemoAloud = reading
