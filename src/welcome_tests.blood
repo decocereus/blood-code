@@ -1,0 +1,149 @@
+namespace hemo
+
+fn hi_agent(id: str, driver: str, more: str) -> str { "{\"instanceId\":\"$id\",\"driver\":\"$driver\",\"enabled\":true,\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\"},\"setup\":{\"canInstall\":true,\"canAuthenticate\":true}$more}" }
+fn hi_with(id: str, driver: str, there: bool, status: str, auth: str, setup: str) -> str { "{\"instanceId\":\"$id\",\"driver\":\"$driver\",\"enabled\":true,\"installed\":$there,\"status\":\"$status\",\"auth\":{\"status\":\"$auth\"}$setup}" }
+const HI_BOTH: str = ",\"setup\":{\"canInstall\":true,\"canAuthenticate\":true}"
+
+test "what an agent needs next follows from its state" {
+    let on = "{\"driver\":\"claudeAgent\"}"
+    assert hi_step(hi_agent("claudeAgent", "claudeAgent", ""), on, false) == "done"
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", false, "warning", "unknown", HI_BOTH), on, false) == "wait"
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", false, "error", "unknown", HI_BOTH), on, false) == "install"
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", false, "error", "unknown", ""), on, false) == "terminalInstall"
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", false, "error", "unknown", ",\"setup\":{\"canInstall\":false}"), on, false) == "done"
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", true, "error", "unauthenticated", HI_BOTH), on, false) == "signIn"
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", true, "error", "unauthenticated", ""), on, false) == "terminalSignIn"
+    // A failed check of Claude Code may be a key that works; Antigravity is only checked when it is used.
+    assert hi_step(hi_with("claudeAgent", "claudeAgent", true, "warning", "unknown", HI_BOTH), on, false) == "done"
+    assert hi_step(hi_with("antigravity", "antigravity", true, "warning", "unknown", HI_BOTH), "{\"driver\":\"antigravity\",\"enabled\":true}", false) == "signIn"
+    assert hi_step(hi_agent("antigravity", "antigravity", ""), "{\"driver\":\"antigravity\"}", false) == "turnOn"
+    // A ChatGPT account that is not signed in moves to the program, unless the policy holds that.
+    let chat = "{\"driver\":\"codex\",\"config\":{\"setupMode\":\"managed\"}}"
+    let out = hi_with("codex", "codex", true, "error", "unauthenticated", HI_BOTH)
+    assert hi_step(out, chat, false) == "turnOn" && hi_step(out, chat, true) == "done"
+    assert json_text(hi_turned_on(chat, true, false), "config.setupMode") == "existing" && json_text(hi_turned_on(chat, false, false), "config.setupMode") == "managed"
+}
+
+test "the steps of a sign-in follow what the server asks for" {
+    let browser = "{\"phase\":\"waiting\",\"flowId\":\"f\",\"interaction\":{\"type\":\"browser\",\"url\":\"https://www.claude.ai/oauth?x=1\",\"acceptsCallback\":true}}"
+    let (a, now) = hi_steps("signIn", browser, false, false, true)
+    assert a.len() == 3 && a[1].kind == "openPage" && a[2].kind == "pasteCode" && now == 1 && hi_host(a[1].url) == "claude.ai"
+    assert hi_steps("signIn", browser, true, false, true).1 == 2
+    let code = "{\"phase\":\"waiting\",\"interaction\":{\"type\":\"deviceCode\",\"url\":\"https://auth.example.com:8443/device\",\"userCode\":\"AB-12\"}}"
+    let (b, at) = hi_steps("signIn", code, false, true, true)
+    assert b[1].kind == "copyCode" && b[1].code == "AB-12" && at == 2 && hi_host(b[2].url) == "auth.example.com"
+    let (c, first) = hi_steps("install", "", false, false, true)
+    assert c.len() == 2 && c[1].kind == "signIn" && c[1].how == "idle" && first == 0
+    assert hi_steps("install", "", false, false, false).0[1].kind == "terminalSignIn"
+    let (d, end) = hi_steps("done", "{\"phase\":\"failed\",\"message\":\"No\"}", false, false, true)
+    assert end == d.len() && d[1].how == "failed" && d[1].said == "No"
+}
+
+test "a program's path is quoted for the shell it is typed into" {
+    assert hi_program("/opt/a b/claude", "claude", "darwin") == "'/opt/a b/claude'"
+    assert hi_program("~/my bin/it's", "claude", "linux") == "~/'my bin/it'\"'\"'s'"
+    assert hi_program("/opt/x; rm", "claude", "unknown") == "claude"
+    assert hi_command(hi_agent("codex", "codex", ""), "{\"driver\":\"codex\"}", "darwin") == "codex login"
+    assert hi_installer("codex", "windows").starts_with("$$env:CODEX")
+}
+
+test "agents stand in three groups, and one that is ready only for practice does not count" {
+    let all = "[${hi_agent("codex", "codex", "")},${hi_with("claudeAgent", "claudeAgent", false, "error", "unknown", HI_BOTH)},${hi_agent("codex_work", "codex", ",\"displayName\":\"Work\"")},${hi_agent("cursor", "cursor", "")},${hi_agent("devReplay", "codex", ",\"displayName\":\"Replay\"")}]"
+    let g = hi_groups(all, "{}", "")
+    assert g.first == ["claudeAgent", "codex"] && g.found == ["codex_work"] && g.more == ["cursor", "devReplay"] && g.ready == 2 && !g.checking
+    let held = hi_groups(all, "{}", "{\"limits\":{\"providers\":{\"allowedDrivers\":[\"codex\"]}}}")
+    assert held.first == ["codex"] && held.more == ["devReplay"]
+}
+
+test "a first run is a machine where the server only made its own folder a project" {
+    let word = "{\"bootstrapProjectCreated\":true,\"bootstrapProjectId\":\"p\",\"bootstrapThreadCreated\":true,\"bootstrapThreadId\":\"t\"}"
+    let none: Vec<(str, str, bool)> = []
+    assert hi_fresh([], none, "", "")
+    assert hi_fresh([("p", "/w")], [("t", "p", false)], word, "/w")
+    assert !hi_fresh([("p", "/w")], [("t", "p", true)], word, "/w")
+    assert !hi_fresh([("p", "/w")], none, "{\"bootstrapProjectId\":\"p\"}", "/w")
+    assert !hi_fresh([("p", "/w"), ("q", "/v")], none, word, "/w")
+}
+
+/// A page open on the welcome page, with these agents.
+fn hi_open_page(page: str, agents: str) -> App fails { std.json.Bad } {
+    let s = client(thread("a", "10", ""))?
+    s.pages.settings.vals.insert("s:providerInstances", "{}")
+    s.pages.settings.data.insert("config.providers", agents.clone())
+    s.pages.settings.data.insert("config.environment", "{\"platform\":{\"os\":\"darwin\"}}")
+    s.hi_go(page, "")
+    s.hi_tick()
+    let _ = told(mut s)
+    s
+}
+
+test "Set up installs the agent, then its sign-in starts by itself, and a cancelled one stops what it began" {
+    let s = hi_open_page("welcome", "[${hi_with("claudeAgent", "claudeAgent", false, "error", "unknown", HI_BOTH)}]")?
+    assert s.v_welcome().contains("Set up your agents") && s.v_welcome().contains("Not set up")
+    s.event("hi-setup", "claudeAgent", ""); s.hi_tick()
+    assert told(mut s).contains("provider.install.start")
+    s.hi_told("install\tclaudeAgent\t1", "{\"operationId\":\"o\",\"phase\":\"downloading\",\"downloadedBytes\":0,\"totalBytes\":null}", "")
+    s.pages.settings.data.insert("install:claudeAgent", "{\"operationId\":\"o\",\"phase\":\"downloading\",\"downloadedBytes\":12000000,\"totalBytes\":48000000}"); s.hi_tick()
+    assert s.v_welcome().contains("Installing · 12 of 48 MB") && s.v_welcome().contains("width:25%")
+    s.pages.settings.data.insert("install:claudeAgent", "{\"operationId\":\"o\",\"phase\":\"succeeded\"}"); s.hi_tick()
+    assert told(mut s).contains("server.refreshProviders")
+    s.pages.settings.data.insert("config.providers", "[${hi_with("claudeAgent", "claudeAgent", true, "error", "unauthenticated", HI_BOTH)}]")
+    s.pages.settings.data.insert("auth:claudeAgent", "{\"phase\":\"idle\",\"methods\":[]}"); s.hi_tick()
+    assert told(mut s).contains("hi-from") && s.v_welcome().contains("Getting the sign-in page ready…")
+    s.event("hi-from", "claudeAgent", "server")
+    assert told(mut s).contains("provider.auth.start")
+    s.event("hi-cancel", "claudeAgent", "")
+    // The start answers after it was cancelled: the sign-in it began is ended.
+    s.hi_told("sign\tclaudeAgent\t0", "{\"phase\":\"waiting\",\"flowId\":\"f\"}", "")
+    assert told(mut s).contains("provider.auth.cancel") && s.connect.hello.queue.is_empty()
+}
+
+test "an install that fails says why and can be tried again" {
+    let s = hi_open_page("welcome", "[${hi_with("codex", "codex", false, "error", "unknown", HI_BOTH)}]")?
+    s.event("hi-setup", "codex", ""); s.hi_tick()
+    s.hi_told("install\tcodex\t1", "", "No space left")
+    assert s.v_welcome().contains("No space left") && s.v_welcome().contains(">Retry</button>")
+    let _ = told(mut s)
+    s.event("hi-again", "codex", ""); s.hi_tick()
+    assert told(mut s).contains("provider.install.start") && !s.v_welcome().contains("No space left")
+}
+
+test "a pasted code goes back to the sign-in, and is not kept" {
+    let s = hi_open_page("welcome", "[${hi_with("claudeAgent", "claudeAgent", true, "error", "unauthenticated", HI_BOTH)}]")?
+    s.event("hi-setup", "claudeAgent", "")
+    s.pages.settings.data.insert("auth:claudeAgent", "{\"phase\":\"waiting\",\"flowId\":\"f\",\"methods\":[{\"id\":\"web\",\"name\":\"Claude\"},{\"id\":\"key\",\"name\":\"API key\"}],\"interaction\":{\"id\":\"i\",\"type\":\"browser\",\"url\":\"https://claude.ai/x\",\"acceptsCallback\":true}}"); s.hi_tick()
+    s.event("hi-visit", "claudeAgent", "")
+    assert told(mut s).contains("https://claude.ai/x")
+    s.event("hi-visited", "claudeAgent", "yes")
+    assert s.v_welcome().contains("claude.ai opened") && s.v_welcome().contains("Code from claude.ai")
+    s.type_put("hi:code", " abc ")
+    s.event("hi-send", "", "")
+    let sent = told(mut s)
+    assert sent.contains("provider.auth.complete") && sent.contains("\"callbackUrl\":\"abc\"")
+    s.hi_told("say\tclaudeAgent", "", "")
+    assert s.typed("hi:code", "").is_empty()
+    s.event("hi-ways-open", "claudeAgent", "")
+    assert s.v_welcome().contains("API key") && !s.v_welcome().contains(">Claude</button>")
+    s.event("hi-method", "claudeAgent\tkey", "")
+    assert told(mut s).contains("provider.auth.cancel")
+    s.hi_told("stop\tclaudeAgent\t1", "{}", "")
+    assert told(mut s).contains("hi-from") && s.connect.hello.agents[0].way == "key"
+}
+
+test "Start imports what is picked, holds the page meanwhile, and lands in the project with a history" {
+    let s = hi_open_page("welcome/projects", "[${hi_agent("claudeAgent", "claudeAgent", "")}]")?
+    s.event("hi-kept", "", "")
+    s.pages.settings.data.insert("bring", "{\"candidates\":[{\"path\":\"/w/new\",\"title\":\"new\",\"sources\":[\"claudeAgent\"],\"threadCount\":4,\"lastActiveAt\":\"${iso(s.now)}\",\"git\":{\"remoteKey\":null,\"repository\":null}},{\"path\":\"/w/old\",\"title\":\"old\",\"sources\":[],\"threadCount\":1,\"lastActiveAt\":null,\"git\":null}]}")
+    assert s.hi_chosen() == ["/w/new"] && s.v_welcome().contains("Import 1 project and start") && s.v_welcome().contains("Other folders")
+    s.event("hi-start", "", "")
+    let sent = told(mut s)
+    assert sent.contains("project.create") && s.v_welcome().contains("Importing…")
+    s.page_off()
+    assert is_welcome(s.kit.page) && s.pages.work.said == "Finishing setup"
+    s.bring_answer("made:x", "{}")
+    s.bring_answer("got", "{\"importedCount\":4,\"skippedCount\":0}")
+    assert s.connect.hello.done_at > 0 && s.connect.hello.land == "/w/new"
+    s.connect.hello.done_at = s.now - 6000
+    s.hi_tick()
+    assert s.kit.page.is_empty() && s.pages.work.said == "Imported 4 threads" && told(mut s).contains("onboardingCompletedAt")
+}

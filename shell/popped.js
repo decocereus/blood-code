@@ -1,0 +1,14 @@
+// A thread in a window of its own: this page is then a frame in that window, and `main` is what the page that opened it does for it. It comes before everything else.
+// The app speaks to the page that made the window only, so that page lends what a single thread needs of it. The rest stays unknown here: updates, the menu, links from outside, the browser.
+const id = new URLSearchParams(location.search).get('pop'), up = id && parent !== window ? parent.bloodMain : undefined
+export const popped = up ? id : '', main = up?.for(id)
+const LENT = 'getHostEnvironmentId getLocalEnvironmentBootstraps getConnectionCatalog setConnectionCatalog getClientSettings setClientSettings getSystemLocale getPreferredSystemLanguages getPathForFile getWindowZoomFactor openExternal pickFolder startFileDrag openSystemSettings checkSystemPermission probeRemoteEditors onQuitShortcut revealWindow isCustomFrontend appleSpeech'.split(' ')
+if (up) {
+  const b = up.bridge, own = {}; for (const k of LENT) if (b[k] !== undefined) own[k] = typeof b[k] === 'function' ? (...a) => b[k](...a) : b[k]
+  if (b.pasteAsText) own.pasteAsText = () => b.pasteAsText(main.name)
+  // The window's own buttons lie over the page, but not in full screen.
+  const mac = /mac/i.test(navigator.platform), full = is => { document.body.toggleAttribute('data-popout-window-buttons', mac && !is); document.documentElement.toggleAttribute('data-window-fullscreen', is) }
+  own.getWindowFullscreenState = () => false; full(false)
+  if (b.onWindowFullscreenStateChange) { const off = b.onWindowFullscreenStateChange(is => { if (typeof is === 'boolean') full(is) }, main.name); addEventListener('pagehide', () => off?.()) }
+  window.desktopBridge = own
+}

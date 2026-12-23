@@ -59,17 +59,8 @@ pub fn pal_above(dir: str) -> str {
     dir[0..cut + 1].clone()
 }
 
-/// The name a repository's address gives its folder.
-pub fn repo_name(url: str) -> str {
-    let t: str = url.trim()
-    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
-    if t.ends_with(".git") { t = t[0..t.len() - 4].clone() }
-    let from = (t.rfind("/") ?? t.rfind(":") ?? std.u64.MAX).wrapping_add(1)
-    let name = t[from..t.len()].clone()
-    if name.is_empty() { "repository" } else { name }
-}
-
-pub fn App.browses(s: App) -> bool { let v = s.menus.pal.view(); v == "local" || v == "clone" }
+/// True while the text is a path, so folders are on show. Only the steps that ask for a name or an address never are.
+pub fn App.browses(s: App) -> bool { !one_of("files words", s.menus.pal.mode) && !one_of("url repo new", s.menus.pal.view()) && path_like(s.menus.pal.query) }
 
 /// Reads the folder that is typed, when it is another one than the folder on show.
 pub fn App.pal_browse(mut s: App) {
@@ -79,12 +70,12 @@ pub fn App.pal_browse(mut s: App) {
     // A folder that the list above does not have is not there, so nothing is asked.
     if !dir.is_empty() && up == s.menus.pal.dir && !up.is_empty() && !s.menus.pal.dirs.is_empty() {
         let name = dir[up.len()..dir.len() - 1].clone()
-        if !(s.menus.pal.dirs.any { d => d.name == name }) { s.menus.pal.gone = true; return }
+        if !(s.menus.pal.dirs.any { d => d.name == name }) { s.menus.pal.gone = true; s.menus.adding.wait = false; return }
     }
     s.menus.pal.dir = dir.clone()
     s.menus.pal.gone = false
     s.menus.pal.full = ""
-    if !dir.is_empty() { let _ = s.ask("menus:pal-dir:$dir", "filesystem.browse", "{\"partialPath\":${quote(dir)}}") }
+    s.pj_read(dir)
 }
 
 /// The folders that match what is typed after the last slash, best first. Hidden ones wait for a dot.
@@ -93,7 +84,8 @@ pub fn App.pal_dirs(s: App) -> Vec<u64> {
     let out: Vec<u64> = []
     let (dir, leaf) = path_ends(p.query)
     if dir != p.dir || p.gone { return out }
-    let find = if p.view() == "clone" { "" } else { lower(leaf) }
+    if s.menus.adding.wait && !s.menus.adding.still { return out }
+    let find = if p.view() == "clone" && leaf == p.called { "" } else { lower(leaf) }
     let list: Vec<(i64, u64)> = []
     for i in 0..p.dirs.len() {
         let name = p.dirs[i].name
@@ -111,7 +103,7 @@ pub fn App.pal_path(s: App) -> (str, bool) {
     let p: view Palette = s.menus.pal
     let q: str = p.query.trim()
     let (dir, leaf) = path_ends(q)
-    if p.gone || dir != p.dir || p.full.is_empty() { return (q, false) }
+    if p.gone || dir != p.dir || p.full.is_empty() || s.menus.adding.wait { return (q, false) }
     if leaf.is_empty() { return (p.full.clone(), true) }
     for d in p.dirs { if d.name == leaf { return (d.full.clone(), true) } }
     ("${if p.full == "/" { "" } else { p.full }}/$leaf", false)
@@ -127,6 +119,7 @@ pub fn App.pal_type(mut s: App, query: str) {
 }
 
 pub fn App.pal_open(mut s: App, mode: str, view: str) {
+    if s.pop_away("pop-pal", mode, view) { return }
     if s.kit.layer == "menus:palette" && s.menus.pal.mode == mode && s.menus.pal.view() == view { s.menus_close(); return }
     s.show_layer("menus:palette", "")
     s.menus.sub = ""
@@ -138,15 +131,15 @@ pub fn App.pal_open(mut s: App, mode: str, view: str) {
     s.menus.pal.busy = false
     s.goals_stay()
     s.menus.focus = "menus-pal"
-    if view.is_empty() { s.pal_type("") } else { s.pal_enter(view) }
+    s.pj_start()
+    if view.is_empty() { s.pal_type("") } else { let to = if view == "add" { s.pj_view() } else { view.clone() }; s.pal_enter(to) }
 }
 
 pub fn App.pal_enter(mut s: App, view: str) {
     s.menus.pal.steps.push(PalStep { view: view.clone(), query: s.menus.pal.query.clone() })
     s.menus.focus = "menus-pal"
-    if view == "add" || view == "new" { let _ = s.ask("menus:pal-hosts", "server.discoverSourceControl", "{}") }
-    let from = s.menus.pal.from.clone()
-    s.pal_type(match view { "local" => from, "clone" => "$from${s.menus.pal.called}", _ => "" })
+    let first = s.pj_first(view)
+    s.pal_type(first)
 }
 
 pub fn App.pal_back(mut s: App) {
@@ -193,41 +186,14 @@ pub fn App.pal_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.jso
     match rest[0..cut] {
         "dir" => {
             if about != s.menus.pal.dir { return }
+            s.menus.adding.wait = false
+            s.menus.adding.still = false
             s.menus.pal.full = v.str_or("parentPath", "")?
             s.menus.pal.dirs = []
             let list = v.field("entries")?
             while list.next_elem()? is .Some(e) { s.menus.pal.dirs.push(PalDir { name: e.str_or("name", "")?, full: e.str_or("fullPath", "")? }) }
             s.menus.pal.dirs.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
         },
-        "hosts" => {
-            let list = v.field("sourceControlProviders")?
-            while list.next_elem()? is .Some(p) {
-                if p.str_or("kind", "")? != "github" { continue }
-                let there = p.str_or("status", "")? == "available"
-                let auth = p.field("auth")?
-                let in = auth.str_or("status", "")? == "authenticated"
-                s.menus.pal.account = ""
-                if auth.opt_field("account")? is .Some(a) { if a.kind()? is .Object { text(a, "value", mut s.menus.pal.account)? } else if a.kind()? is .Str { s.menus.pal.account = a.as_str()? } }
-                s.menus.pal.github = if there && in { "ready" } else { "off" }
-                s.menus.pal.why = if there { "Sign in to GitHub to use it here." } else { "The GitHub CLI is not installed." }
-            }
-        },
-        "repo" => {
-            s.menus.pal.busy = false
-            let web = v.str_or("url", "")?
-            let ssh = v.str_or("sshUrl", "")?
-            let name = v.str_or("nameWithOwner", s.menus.pal.query)?
-            if s.menus.pal.view() != "github" { return }
-            s.pal_clone(if web.is_empty() { ssh } else { web }, name)
-        },
-        "made" => {
-            let id = v.str_or("projectId", about)?
-            let place = v.str_or("workspaceRoot", "")?
-            let to = std.mem.replace(mut s.menus.pal.publish_as, "")
-            if !to.is_empty() && !place.is_empty() { let _ = s.ask("menus:pal-shared", "sourceControl.publishRepository", "{\"cwd\":${quote(place)},\"provider\":\"github\",\"repository\":${quote(to)},\"visibility\":\"private\"}") }
-            s.pal_begin(id, v.str_or("commitError", "")?)
-        },
-        "shared" => {},
         "files" => {
             if about != s.menus.pal.query { return }
             s.menus.pal.files = []
@@ -249,7 +215,7 @@ pub fn App.pal_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.jso
                 s.menus.pal.hits.push(move h)
             }
         },
-        _ => {},
+        what => s.pj_answer(what, about, v)?,
     }
 }
 
@@ -263,23 +229,9 @@ priv fn byte_at(t: str, units: u64) -> u64 {
 
 // Adding a project
 
-/// A project that is there opens its latest thread, or a new one when all are settled.
-pub fn App.pal_there(mut s: App, path: str) -> bool {
-    for i in 0..s.projects.len() {
-        if s.projects[i].root != path { continue }
-        let id = s.projects[i].id.clone()
-        let best: i64 = -1
-        let to = ""
-        for t in s.threads { if t.project == id && !t.settled && !t.archived && !t.beside() && t.active_at() > best { best = t.active_at(); to = t.id.clone() } }
-        s.menus_close()
-        if to.is_empty() { s.start_in(id) } else { s.select(to) }
-        return true
-    }
-    false
-}
-
 /// A new thread in a project.
 pub fn App.start_in(mut s: App, id: str) {
+    if s.pop_away("pop-new", id, "") { return }
     s.menus_close()
     s.event("new", "", "")
     s.home = id.clone()
@@ -289,56 +241,17 @@ pub fn App.start_in(mut s: App, id: str) {
 }
 
 /// A project the server just made may reach the list a moment later than the answer.
-pub fn App.pal_begin(mut s: App, id: str, wrong: str) {
-    s.menus.pal.busy = false
-    if s.kit.layer == "menus:palette" { s.menus_close() }
-    if !wrong.is_empty() { s.say("The project is there, but its first commit failed: $wrong") }
-    if s.project(id) == std.u64.MAX { s.menus.pal.begin = id.clone() } else { s.menus.pal.begin = ""; s.start_in(id) }
-}
-
 pub fn App.pal_paint(mut s: App) {
-    if s.menus.pal.begin.is_empty() || s.project(s.menus.pal.begin) == std.u64.MAX { return }
+    if s.menus.pal.begin.is_empty() || (s.project(s.menus.pal.begin) == std.u64.MAX && s.now - s.menus.adding.at < 10000) { return }
     s.dom.tell('J', "pal-begin", s.menus.pal.begin)
-    s.menus.pal.begin = ""
-}
-
-pub fn App.pal_clone(mut s: App, remote: str, name: str) {
-    s.menus.pal.remote = remote.clone()
-    s.menus.pal.repo = name.clone()
-    s.menus.pal.called = repo_name(remote)
-    s.menus.pal.dir = ""
-    s.pal_enter("clone")
 }
 
 pub fn App.new_id(s: App, kind: str) -> str { "$kind-${s.nonce}-${s.now}-${s.next}" }
 
 /// The button beside the input, and ⌘Enter.
 pub fn App.pal_go(mut s: App) {
-    if s.menus.pal.busy { return }
-    let q: str = s.menus.pal.query.trim()
-    if q.is_empty() { return }
-    match s.menus.pal.view() {
-        "local" => {
-            let (path, _) = s.pal_path()
-            if s.menus.pal.mode == "folder" { s.drift_use(path); return }
-            if s.pal_there(path) { return }
-            let id = s.new_id("project")
-            s.menus.pal.busy = true
-            let _ = s.ask("menus:pal-made:$id", "projects.mutate", "{\"type\":\"project.create\",\"commandId\":${quote(s.new_id("hemo-add"))},\"projectId\":${quote(id)},\"title\":${quote(base_of(path))},\"workspaceRoot\":${quote(path)},\"createWorkspaceRootIfMissing\":true,\"defaultModelSelection\":null}")
-        },
-        "url" => s.pal_clone(q, q),
-        "github" => { s.menus.pal.busy = true; let _ = s.ask("menus:pal-repo", "sourceControl.lookupRepository", "{\"provider\":\"github\",\"repository\":${quote(q)}}") },
-        "clone" => {
-            let (path, _) = s.pal_path()
-            let id = s.new_id("project")
-            s.menus.pal.busy = true
-            let _ = s.ask("menus:pal-made:$id", "projectClone.start", "{\"projectId\":${quote(id)},\"title\":${quote(base_of(path))},\"createdAt\":${quote(iso(s.now))},\"remoteUrl\":${quote(s.menus.pal.remote)},\"destinationPath\":${quote(path)}}")
-        },
-        "new" => {
-            s.menus.pal.busy = true
-            s.menus.pal.publish_as = if s.menus.pal.publish && s.menus.pal.github == "ready" { "${s.menus.pal.account}/$q" } else { "" }
-            let _ = s.ask("menus:pal-made", "projects.createNew", "{\"name\":${quote(q)}}")
-        },
-        _ => {},
-    }
+    if s.menus.pal.mode != "folder" { s.pj_go(); return }
+    if s.menus.pal.busy || !s.browses() { return }
+    let to = path_firm(s.pal_path().0, s.root())
+    s.drift_use(to)
 }

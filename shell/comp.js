@@ -1,5 +1,5 @@
 // What the message box needs from the browser: ⌘ held or not, the stash in localStorage, the arrows at the edge of the draft, long pastes. Decisions are in src/comp*.blood.
-import { extra, hello } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'; import { link } from './desktop.js'
+import { extra, hello } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'; import { link } from './desktop.js'; import './comp_drop.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
 // Send shows what a click would do while ⌘ is held, over it or on the keyboard.
 let other = false; const mod = on => { if (on !== other) { other = on; app.event('comp-other', '', on ? '1' : '') } }

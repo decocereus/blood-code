@@ -16,8 +16,8 @@ document.addEventListener('contextmenu', e => {
   e.preventDefault(); e.stopImmediatePropagation(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('work-follow-menu', url)
 }, true)
 // What a link is about shows after 350 ms.
-document.addEventListener('pointerover', e => { const a = e.target.closest?.('.chat-markdown a[href]'), url = web(a); if (url && !a.dataset.workPeek) { a.dataset.workPeek = 'link ' + url; a.dataset.workWait = 350; a.removeAttribute('title') } }, true)
-document.addEventListener('focusin', e => { const a = e.target.closest?.('.chat-markdown a[href]'), url = web(a); if (url && !a.dataset.workPeek) { a.dataset.workPeek = 'link ' + url; a.dataset.workWait = 350 } }, true)
+// Read from the link itself: the page is drawn again when the answer comes, and what was noted on the element is gone then.
+extra.linkPeek = e => { const url = e.matches?.('.chat-markdown a[href]') ? web(e) : ''; if (url && e.title) e.removeAttribute('title'); return url && 'link ' + url }
 // A time says its whole date as this device writes it.
 for (const k of ['pointerover', 'focusin']) document.addEventListener(k, e => { const a = e.target.closest?.('[data-work-when]'); if (!a) return; const how = a.dataset.workClock; a.dataset.workTip = new Date(a.dataset.workWhen).toLocaleString(undefined, how === '12-hour' || how === '24-hour' ? { hour12: how === '12-hour' } : undefined) + (a.href ? ' · Open comment on host' : '') }, true)
 // Files are named by a fingerprint of their path: SHA-256 at GitHub, SHA-1 at GitLab.

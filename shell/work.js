@@ -122,14 +122,15 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { const i = find('[data-workspace-area] [data-input$=search]'); e.preventDefault(); if (i) { i.focus(); i.select() } else app.event('work-find-open') }
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
   if (/^work-.*search$/.test(f) && e.target.value) { e.preventDefault(); return app.event(f + '-clear') }
-  if (!e.target.closest('input,textarea,[contenteditable]') || /search$/.test(f)) { e.preventDefault(); app.event('work-escape') }
+  if (!e.target.closest('input,textarea,[contenteditable]') || /search$/.test(f)) { e.preventDefault(); app.event('work-escape'); setTimeout(() => { if (!find('[data-r=work-list]')?.firstElementChild && document.activeElement === document.body) find('[data-input=draft]')?.focus({ preventScroll: true }) }, 60) }
 })
 // What rests under the pointer says more about itself: after 600 ms, or at once while another one is open or has just closed.
 const ours = '[data-r^=work],[data-work-area],[data-r=layer] [data-work-menu],[data-r=layer] [data-slot=popover-popup]'
 const named = /^(Linked from|Link to thread|Unlink from thread|Check(ing)? out|Preparing|Resolve conflicts|Auto-merge|Confirm|Ready for review|Enabling|Merg(e|ing)|Squash and|Rebase and|Approv|Finish review|You approved|Diff options|(Show|Hide) |(Enable|Disable) diff|(Expand|Collapse) all|Add to chat|Matched|Request a review|Edit labels)/
+const PEEKS = '[data-work-peek],[data-work-tip],[aria-label],[title],.chat-markdown a[href]'
 let peek, peekFor, peekDue, peekEnd, peekShut = 0, pressed
-const peekId = e => { if (e.dataset.workPeek) return e.dataset.workPeek; if (e.dataset.workTip) return 'say ' + e.dataset.workTip; if (!e.closest(ours)) return ''; if (e.title) { e.dataset.workTip = e.title; e.removeAttribute('title'); return peekId(e) } const l = e.getAttribute('aria-label') ?? '', t = (e.getAttribute('role') === 'img' || (e.localName === 'button' && named.test(l)) ? l : ''); return t && 'say ' + t }
-const peekOf = t => { let e = t.closest?.('[data-work-peek],[data-work-tip],[aria-label],[title]'); while (e && !peekId(e)) e = e.parentElement?.closest('[data-work-peek],[data-work-tip],[aria-label],[title]'); return e }
+const peekId = e => { if (e.dataset.workPeek) return e.dataset.workPeek; const link = extra.linkPeek?.(e); if (link) return link; if (e.dataset.workTip) return 'say ' + e.dataset.workTip; if (!e.closest(ours)) return ''; if (e.title) { e.dataset.workTip = e.title; e.removeAttribute('title'); return peekId(e) } const l = e.getAttribute('aria-label') ?? '', t = (e.getAttribute('role') === 'img' || (e.localName === 'button' && named.test(l)) ? l : ''); return t && 'say ' + t }
+const peekOf = t => { let e = t.closest?.(PEEKS); while (e && !peekId(e)) e = e.parentElement?.closest(PEEKS); return e }
 const peekHide = () => { clearTimeout(peekDue); clearTimeout(peekEnd); peekFor = undefined; if (!peek) return; const p = peek; peek = undefined; peekShut = performance.now(); p.firstElementChild?.setAttribute('data-ending-style', ''); p.style.pointerEvents = 'none'; setTimeout(() => p.remove(), 150) }
 const peekShow = html => {
   const e = peekFor, a = e.getBoundingClientRect(), fresh = !peek, side = e.dataset.workSide ?? 'top', pad = 5
@@ -156,7 +157,7 @@ document.addEventListener('pointerover', e => {
   clearTimeout(peekDue)
   if (peek) { clearTimeout(peekEnd); if (!t) peekEnd = setTimeout(peekHide, 100); else { peekHide(); peekAsk(t) } return }
   peekFor = undefined; if (!t || t.matches('[data-popup-open]')) return
-  if (performance.now() - peekShut < 400) peekAsk(t); else peekDue = setTimeout(() => t.isConnected && peekAsk(t), +t.dataset.workWait || 600)
+  if (performance.now() - peekShut < 400) peekAsk(t); else peekDue = setTimeout(() => t.isConnected && peekAsk(t), +t.dataset.workWait || (peekId(t).startsWith('link ') ? 350 : 600))
 }, true)
 document.addEventListener('pointerleave', () => peekHide())
 document.addEventListener('focusin', e => { if (!e.target.matches?.(':focus-visible') || peek?.contains(e.target)) return; const t = peekOf(e.target); if (t === e.target) { peekHide(); peekAsk(t) } })
@@ -208,7 +209,9 @@ document.addEventListener('copy', e => { const s = getSelection(), a = s.rangeCo
 const spots = {}, stays = () => { if (!find('[data-work-menu]')) { spots.main = spots.sub = null; return } for (const [k, q] of [['main', '[data-act^="menu-work-"][aria-expanded="true"]'], ['sub', '[data-work-over][aria-expanded="true"]']]) { const b = find(q); if (!b) { spots[k] = null; continue } const r = (b.closest('[data-work-anchor]') ?? b).getBoundingClientRect(), id = b.dataset.act + b.dataset.id, w = Math.round(r.width), at = [k === 'main' && /right:/.test(menus()[0]?.style.cssText) ? Math.round(r.right) - w : Math.round(r.x), Math.round(r.y), w, Math.round(r.height)].join(' '), was = spots[k]; spots[k] = [id, at]; if (was?.[0] === id && was[1] !== at) app.event('work-spot', k, at) } }
 // The panel leaves the list beside it some room: how wide both are together decides how wide it may be.
 let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = find('[data-r=work-side]')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
-new MutationObserver(list => { mark(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen(); const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) } for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) { const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]'); if (f) { f.focus({ preventScroll: !!f.closest('[data-r=layer]') }); if (f.value) f.closest('[data-r=layer]') ? f.select() : f.setSelectionRange?.(...(f.tagName === 'TEXTAREA' ? [0, 0] : [f.value.length, f.value.length])) } } }).observe(document.body, { childList: true, subtree: true })
+// In a list that is searched the first row is the one Enter takes.
+const first = () => { const m = find('[data-work-first]'); if (m && !m.querySelector('[data-highlighted]')) light(m, rows(m)[0]) }
+new MutationObserver(list => { mark(); first(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen(); const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) } for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) { const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]'); if (f) { f.focus({ preventScroll: !!f.closest('[data-r=layer]') }); if (f.value) f.closest('[data-r=layer]') ? f.select() : f.setSelectionRange?.(...(f.tagName === 'TEXTAREA' ? [0, 0] : [f.value.length, f.value.length])) } } }).observe(document.body, { childList: true, subtree: true })
 // Scrolled down, the head of a pull request gives its room to what is read.
 document.addEventListener('scroll', e => { const w = e.target; if (!w.dataset?.workScroll) return; const fold = find('[data-work-fold]')?.scrollHeight ?? 0, was = !!w.workDown, top = w.scrollTop, on = was ? !(top < 4 && fold) : fold > 0 && top > fold + 32
   if (on === was) return; w.workDown = on; app.event('work-scrolled', '', on ? '1' : ''); if (on) { const back = top - fold + (find('[data-work-thin]')?.scrollHeight ?? 0); requestAnimationFrame(() => { w.scrollTop = Math.max(0, back) }) } }, true)

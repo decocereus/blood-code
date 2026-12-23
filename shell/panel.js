@@ -5,7 +5,7 @@ import { drawn } from './panel_note.js'
 import './panel_look.js'
 import './panel_tabs.js'
 import './panel_review.js'
-import './panel_given.js'
+import './panel_given.js'; import { popped, main } from './popped.js'
 // One chat in a frame of the panel: files and menus belong to the page around it.
 const alone = parent !== window && new URLSearchParams(location.search).get('one'); if (alone) window.hemo.event('panel-one', '', alone)
 // It is narrow, but it is part of a wide window: rules about the window's width go by the page around it.
@@ -50,7 +50,7 @@ const deep = q => find(q) ?? [...document.querySelectorAll('diffs-container,file
 const letter = w => { const p = document.createElement('span'); p.textContent = '0'.repeat(100); p.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:13px/20px var(--font-mono)'; const f = w.querySelector('diffs-container')?.shadowRoot?.querySelector('pre'); if (f) { const c = getComputedStyle(f); p.style.fontFamily = c.fontFamily; p.style.fontSize = c.fontSize } document.body.append(p); const n = p.getBoundingClientRect().width; p.remove(); return n }
 const sizes = new ResizeObserver(all => { for (const { target: w } of all) if (w.isConnected && w.clientWidth) tell('panel-room', w, w.dataset.watch.startsWith('panel-term:') ? w.offsetWidth : w.clientWidth, w.clientHeight, letter(w)) }), watched = new WeakSet()
 Object.assign(extra, {
-  'panel-keep': v => localStorage.setItem('blood:panel', v),
+  'panel-keep': v => popped ? main.say('pop-side', popped, v) : localStorage.setItem('blood:panel', v),
   'panel-focus': q => requestAnimationFrame(() => deep(q)?.focus({ preventScroll: true })),
   // After rows were drawn: watch a new scroller, and report rows that came out taller or shorter than was worked out.
   'panel-drawn': name => {
@@ -154,7 +154,7 @@ document.addEventListener('keydown', e => {
   if (e.target.closest?.('[data-surface-launcher-keys]') && !cmd && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) go('panel-key', e.key)
 }, true)
 app.event('panel-server', '', window.hemoServer ?? '')
-const recall = () => { const last = localStorage.getItem('blood:panel'); if (last) app.event('panel-last', '', last) }; recall(); hello.push(recall)
+const recall = () => { const last = localStorage.getItem('blood:panel'); if (last) app.event('panel-last', '', last); if (popped) app.event('pop-bare') }; recall(); hello.push(recall)
 // Over the page, the panel closes with Escape unless something inside it used the key.
 document.addEventListener('keydown', e => { if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || !find('[data-panel-sheet]')?.getClientRects().length || find('[data-r=layer]')?.childElementCount) return; e.preventDefault(); app.event('panel-toggle') })
 // The edge of a list of files also moves with the arrow keys, 16px at a time, and to its ends.

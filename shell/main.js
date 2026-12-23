@@ -1,4 +1,4 @@
-import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'
+import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 const errors = window.hemoErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 const draft = () => find('[data-input=draft]'), scroller = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
@@ -34,10 +34,12 @@ export const extra = {
 let beat
 const old = path => request(path, '', 'GET')
 let ws, canvas, code = ''
+// Blood may ask for something before the script that does it has loaded: it is done as soon as it can be, in the order asked.
+let early = []; const late = setInterval(() => { const l = early; early = []; for (const [k, v] of l) if (extra[k]) extra[k](v); else early.push([k, v]) }, 60); setTimeout(() => { clearInterval(late); early = undefined }, 15000)
 async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
 const on = {
   E: e => { errors.push(e); console.warn('hemo', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
-  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => extra[k]?.(v), T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) extra[k](v); else early?.push([k, v]) }, T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
@@ -121,7 +123,7 @@ if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown'
 
 // Marks that are pictures, once for the whole page.
 fetch('./marks.svg').then(r => r.ok ? r.text() : '').then(t => document.body.insertAdjacentHTML('beforeend', t)).catch(() => {})
-import('./update.js')
+import('./update.js'); import('./welcome.js')
 import('./home.js'); import('./places.js')
 import('./linked.js')
 // The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.

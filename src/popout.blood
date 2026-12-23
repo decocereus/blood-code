@@ -1,0 +1,203 @@
+/// Threads in windows of their own. The desktop app makes the window; what it shows is this same app in a frame, pinned to one thread.
+/// The page that opened it keeps what is unsent and says where the thread is. shell/popout.js carries it all. Wording and rules are T3 Code's.
+namespace hemo
+
+pub struct PopOut {
+    /// Whether the app can make such windows.
+    can: bool
+    /// The thread this page is the window of, and whether it was there once.
+    me: str, seen: bool, title: str
+    /// Threads that have a window, and the one whose window has the keyboard.
+    list: Vec<str>, front: str
+}
+
+pub fn PopOut.new() -> PopOut { PopOut { can: false, me: "", seen: false, title: "", list: [], front: "" } }
+
+pub fn App.pop_is(s: App) -> bool { !s.desk.pop.me.is_empty() }
+
+/// The open thread is in a window of its own.
+pub fn App.pop_here(s: App) -> bool { !s.open.is_empty() && s.desk.pop.list.contains(s.open) }
+
+priv fn App.pop_has(s: App, id: str) -> bool { s.desk.pop.me == id || s.desk.pop.list.contains(id) }
+
+/// The entry of a thread's menu, "" where there is none.
+pub fn App.pop_word(s: App, id: str) -> str {
+    if s.pop_has(id) { return "Return to main window" }
+    if s.desk.pop.can && s.set_raw("d:threadPopoutWindowsEnabled") == "true" { "Pop out into window" } else { "" }
+}
+
+/// Puts the entry where T3 Code has it in the menu behind the title: the way back leads, the way out follows the search.
+pub fn App.pop_titled(s: App, move list: Vec<Entry>, id: str) -> Vec<Entry> {
+    let word = s.pop_word(id)
+    if word.is_empty() { return list }
+    let back = s.pop_has(id)
+    let e = title_entry("popout", word, if back { "square-arrow-down-left" } else { "square-arrow-out-up-right" })
+    e.note = s.entry_keys("thread.popout")
+    list.insert(if back { 0 } else { 1 }, e) ?? {}
+    list
+}
+
+/// A thread's window shows that thread only: any other place is asked of the main window, which comes to the front. True when it was.
+pub fn App.pop_away(mut s: App, name: str, id: str, value: str) -> bool {
+    if !s.pop_is() { return false }
+    s.dom.tell('J', "pop-main", "[${quote(name)},${quote(id)},${quote(value)}]")
+    true
+}
+
+/// Out into a window, or back from it.
+pub fn App.pop_turn(mut s: App, id: str) {
+    if s.pop_is() { let _ = s.pop_away("pop-return", id, ""); return }
+    if s.desk.pop.list.contains(id) { s.dom.tell('J', "pop-close", id); s.select(id); return }
+    let t = s.thread_at(id)
+    if t == std.u64.MAX { return }
+    let host = if s.threads[t].host.is_empty() { s.machine_id() } else { s.threads[t].host.clone() }
+    s.dom.tell('J', "pop-open", "{\"id\":${quote(id)},\"place\":${quote(host)},\"title\":${quote(s.threads[t].title)}}")
+}
+
+/// The key does nothing on a draft, which has no thread to move, and nothing while the setting is off.
+pub fn App.pop_key(mut s: App, again: bool) -> bool {
+    let open = s.open.clone()
+    if s.thread_at(open) == std.u64.MAX || !s.kit.layer.is_empty() || !s.place().is_empty() || s.pop_word(open).is_empty() { return false }
+    if !again { s.pop_turn(open) }
+    true
+}
+
+/// Keys a thread's window has no use for.
+pub fn pop_deaf(command: str) -> bool {
+    one_of("sidebar.toggle navigation.back navigation.forward theme.select appearance.cycle themeEditor.toggle view.reopenClosed thread.previous thread.next thread.recent.next thread.recent.previous", command) || command.starts_with("thread.jump.")
+}
+
+// What is unsent
+
+priv fn pop_mine(key: str, id: str) -> bool { key == id || key.starts_with("$id|") }
+
+/// What is unsent for one thread, in the shape all of it is kept in.
+priv fn pop_part(raw: str, id: str) -> str {
+    let boxes: Vec<str> = []
+    for (k, b) in json_each(json_at(raw, "boxes")) { if pop_mine(k, id) { boxes.push("${quote(k)}:$b") } }
+    let notes: Vec<str> = []
+    for (_, n) in json_each(json_at(raw, "notes")) { if json_text(n, "thread") == id { notes.push(n.clone()) } }
+    "{\"boxes\":{${keep_list(boxes)}},\"notes\":[${keep_list(notes)}]}"
+}
+
+/// Takes over what the thread's window says is unsent. It lies aside until the thread is back.
+priv fn App.pop_keep(mut s: App, id: str, raw: str) {
+    if s.open == id { s.draft = ""; s.menus.held = []; s.menus.fill.refs = [] }
+    for k in s.menus.aid.boxes.keys() { if pop_mine(k, id) { let _ = s.menus.aid.boxes.remove(k) ?? continue } }
+    s.panel.notes.list.retain { n => n.thread != id }
+    s.keep_boxes(pop_part(raw, id))
+    // What is written down is what lies aside now.
+    s.menus.keep.sum = ""
+}
+
+/// What is open beside the thread. Chats beside it stay here, so they are not lost with the window.
+priv fn App.pop_side(mut s: App, id: str, raw: str) {
+    let other = App.new()
+    let _ = other.panel_event("panel-last", "", raw)
+    let chats: Vec<str> = []
+    for d in s.panel.sides { if d.thread == id { for t in d.tabs { if pop_chat(t) { chats.push(t.clone()) } } } }
+    for k in 0..other.panel.sides.len() {
+        if other.panel.sides[k].thread != id { continue }
+        let side = other.panel.sides.remove(k) ?? return
+        for t in chats { if !side.tabs.contains(t) { side.tabs.push(t.clone()) } }
+        s.panel.sides.retain { d => d.thread != id }
+        s.panel.sides.push(move side)
+        s.panel_keep()
+        return
+    }
+}
+
+/// A tab that is a conversation, or leads to some. A thread's window shows one conversation.
+priv fn pop_chat(tab: str) -> bool { tab == "agents" || tab.starts_with("chat:") || tab.starts_with("read:") }
+
+priv fn App.pop_bare(mut s: App) {
+    for i in 0..s.panel.sides.len() {
+        let left: Vec<str> = [t.clone() for t in s.panel.sides[i].tabs if !pop_chat(t)]
+        s.panel.sides[i].tabs = move left
+        if pop_chat(s.panel.sides[i].tab) { s.panel.sides[i].tab = if s.panel.sides[i].tabs.is_empty() { "" } else { s.panel.sides[i].tabs[0].clone() } }
+        if s.panel.sides[i].tabs.is_empty() { s.panel.sides[i].open = false }
+    }
+}
+
+// What it looks like
+
+/// In place of a thread that has its own window.
+pub fn App.v_popped(s: App) -> str {
+    if !s.pop_here() || !s.place().is_empty() { return "" }
+    let acts = "${v_button("default:sm", "pop-back", s.open, "", "Bring back here")}${v_button("outline:sm", "pop-show", s.open, "", "Show window")}"
+    "<main class=\"relative flex min-w-0 w-full flex-1 flex-col bg-background surface-grain h-dvh min-h-0 overflow-hidden overscroll-y-none\" data-slot=\"sidebar-inset\"><header class=\"${p_work_c_header()}\"></header>${pop_empty("This thread is in its own window", "flex-row justify-center", acts)}</main>"
+}
+
+priv fn pop_empty(title: str, look: str, acts: str) -> str {
+    "<div class=\"flex min-w-0 flex-1 flex-col items-center justify-center text-balance text-center gap-6 p-6 md:p-12\" data-slot=\"empty\"><div class=\"flex max-w-sm flex-col items-center text-center\" data-slot=\"empty-header\"><div class=\"font-semibold text-xl\" data-slot=\"empty-title\">$title</div></div><div class=\"flex w-full min-w-0 max-w-sm items-center gap-4 text-balance text-sm $look\" data-slot=\"empty-content\">$acts</div></div>"
+}
+
+/// A page of the browser lives in the main window and cannot be moved, so the thread's window offers the way back to it.
+pub fn App.v_pop_web(s: App) -> str {
+    "<div class=\"flex h-full min-h-0 flex-col bg-background\">${pop_empty("This browser tab is in the main window", "flex-col", v_button("outline:sm", "pop-return", s.desk.pop.me, "", "Return to main window to view browser"))}</div>"
+}
+
+/// The window stays with its thread, so the project is a name there and no button for a new thread.
+pub fn App.pop_crumb(s: App, crumb: str) -> str {
+    if !s.pop_is() { return crumb.clone() }
+    let from = crumb.find("<button ") ?? return crumb.clone()
+    let open = (crumb.find_from(">", from) ?? return crumb.clone()) + 1
+    let end = crumb.find_from("</button>", open) ?? return crumb.clone()
+    "${crumb[0..from]}<span class=\"inline-flex min-w-0 max-w-full items-center gap-1.5 text-muted-foreground\">${crumb[open..end]}</span>${crumb[end + 9..crumb.len()]}"
+}
+
+/// What hides everything but the thread in its own window.
+pub fn App.v_pop_bare(s: App) -> str {
+    if !s.pop_is() { return "" }
+    "<style>[data-slot=sidebar],[data-slot=sidebar-wrapper]>div.fixed,[data-sidebar=rail]{display:none!important}</style>"
+}
+
+/// Called on every paint: the window's name, and its end when its thread is gone.
+pub fn App.pop_paint(mut s: App) {
+    s.dom.paint("popped", s.v_popped())
+    if !s.pop_is() { return }
+    let me = s.desk.pop.me.clone()
+    let t = s.thread_at(me)
+    let gone = t == std.u64.MAX || s.threads[t].archived
+    if gone { if s.desk.pop.seen && !s.lost { s.desk.pop.seen = false; s.dom.tell('J', "pop-end", me) }; return }
+    s.desk.pop.seen = true
+    let title = if s.set_raw("d:broadcastMode") == "true" { "T3 Code" } else { s.threads[t].title.clone() }
+    if title != s.desk.pop.title { s.desk.pop.title = title.clone(); s.dom.tell('J', "pop-title", title) }
+}
+
+/// True when the event was one of these.
+pub fn App.pop_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        // Said by the app around the main window.
+        "pop-ready" => { s.desk.pop.can = true },
+        "pop-on" => {
+            let box = pop_part(s.keep_json(), id)
+            if !s.desk.pop.list.contains(id) { s.desk.pop.list.push(id.clone()) }
+            s.pop_keep(id, box)
+            s.dom.tell('J', "pop-box", "$id\n$box")
+        },
+        "pop-off" => {
+            s.desk.pop.list.retain { p => p != id }
+            if s.desk.pop.front == id { s.desk.pop.front = "" }
+            if s.open == id { s.box_back(); s.dom.tell('B', "", "") }
+        },
+        "pop-front" => { s.desk.pop.front = id.clone() },
+        "pop-bad" => s.work_say(if value.is_empty() { "Could not open the thread window" } else { "Could not open the thread window\n$value" }, false),
+        "pop-back" => { s.dom.tell('J', "pop-close", id) },
+        "pop-show" => { s.dom.tell('J', "pop-show", id) },
+        // Asked by a thread's window.
+        "pop-return" => { if s.pop_is() { s.pop_turn(id) } else { s.dom.tell('J', "pop-close", id); s.select(id) } },
+        "pop-go" => { if s.desk.pop.list.contains(id) { s.dom.tell('J', "pop-show", id) } else { s.select(id) } },
+        "pop-kept" => s.pop_keep(id, value),
+        "pop-side" => s.pop_side(id, value),
+        "pop-pal" => s.pal_open(id, value),
+        "pop-new" => s.start_in(id),
+        "pop-do" => s.thread_do(value, id),
+        // Said to a thread's window: which thread it is, and what is unsent there.
+        "pop-me" => { s.desk.pop.me = id.clone() },
+        "pop-box" => s.keep_back(value),
+        "pop-bare" => s.pop_bare(),
+        _ => { return false },
+    }
+    true
+}

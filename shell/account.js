@@ -127,6 +127,32 @@ const custom = () => PAGES.map(([url, label]) => ({
   url, label, mount: e => { const d = drawn(url); if (d) e.append(d); later(() => window.hemo.event('acct-page', url, 'on')) }, unmount: () => { const d = drawn(url); if (d) shelf()?.append(d); later(() => window.hemo.event('acct-page', url, '')) }, mountIcon: e => icon(url, e), unmountIcon: () => { },
 }))
 const back = () => { const u = new URL(location.href); if (window.desktopBridge) { u.pathname = '/'; u.search = '' } return u.href }
+// How this window can sign in, in T3's order. First, with a mark, what is likely; then what the service turned on.
+export async function* ways() {
+  if (!place) return
+  const pass = await window.desktopBridge?.passkeys?.isSupported?.().catch?.(() => false) || typeof PublicKeyCredential === 'function'
+  yield '?github google email' + (pass ? ' passkey' : '')
+  for (let n = 0; state === 'loading' && n < 100; n++) await wait(100)
+  const u = clerk?.__internal_environment?.userSettings, on = a => u?.attributes?.[a]?.enabled && u.attributes[a].used_for_first_factor
+  yield state === 'out' && u ? [u.authenticatableSocialStrategies.includes('oauth_github') && 'github', u.authenticatableSocialStrategies.includes('oauth_google') && 'google', on('email_address') && 'email', pass && on('passkey') && 'passkey'].filter(Boolean).join(' ') : ''
+}
+const QUIET = ['oauth_access_denied', 'passkey_operation_aborted', 'passkey_retrieval_cancelled']
+let tries = 0
+// Begins one way to sign in; an empty one only retires what runs. Backing out in the browser sends nothing, so coming back to this window frees the buttons.
+export async function enter(way) {
+  const mine = ++tries, here = () => mine === tries, form = more => clerk.openSignIn({ forceRedirectUrl: back(), signUpForceRedirectUrl: back(), ...more })
+  if (!way || !clerk) return
+  if (way === 'email') return form({ appearance: { elements: { socialButtonsRoot: 'hidden', dividerRow: 'hidden' } } })
+  const s = clerk.client?.signIn; if (!s) return form()
+  try {
+    if (way === 'passkey') { const r = await s.authenticateWithPasskey({ flow: 'discoverable' }); if (r.status === 'complete') await clerk.setActive({ session: r.createdSessionId }); else if (here()) form(); return }
+    if (!window.__clerk_internal_electron?.oauthTransport) return form()
+    const before = s.id, stop = new AbortController()
+    const freed = new Promise(ok => addEventListener('focus', () => { if (!here() || s.id !== before && s.firstFactorVerification?.externalVerificationRedirectURL) { stop.abort(); ok() } }, { signal: stop.signal }))
+    const run = s.authenticateWithRedirect({ strategy: 'oauth_' + way, redirectUrl: location.href, redirectUrlComplete: location.href, __internal_callbackParams: { __internal_navigateOnSetActive: async () => { }, __internal_navigate: async () => { if (here()) form() } } }).finally(() => stop.abort())
+    await Promise.race([run, freed]); run.catch(() => { })
+  } catch (e) { throw Object.assign(new Error('sign-in'), { quiet: !here() || QUIET.includes(e?.code) }) }
+}
 let face
 export const acts = {
   acctIn: () => { if (state === 'error') location.reload(); else if (clerk) clerk.openSignIn({ forceRedirectUrl: back(), signUpForceRedirectUrl: back() }) },
