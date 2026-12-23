@@ -159,7 +159,7 @@ extra['cite-show'] = v => {
   }
   const go = async n => {
     if (off) return; if (!clip) await load(); root = answer(item) ?? find(`[data-r="row:${CSS.escape(item)}"]`); const p = pane()
-    if (!root?.textContent || !p) return n ? void setTimeout(go, 60, n - 1) : stop()
+    if (!root?.textContent || !p) return n ? void setTimeout(go, 60, n - 1) : (app.event('talk-cite-lost'), stop())
     const r = (passage() ?? root).getBoundingClientRect(), to = Math.max(0, Math.min(p.scrollHeight - p.clientHeight, p.scrollTop + r.top - p.getBoundingClientRect().top - Math.min(120, p.clientHeight / 3)))
     if (Math.abs(to - p.scrollTop) <= 1) return light()
     p.scrollTo({ top: to, behavior: calm() ? 'auto' : 'smooth' }); let was = -1, still = 0; const wait = () => { if (off) return; if (Math.abs(p.scrollTop - was) < 1) still++; else still = 0; was = p.scrollTop; if (still > 5) light(); else requestAnimationFrame(wait) }; requestAnimationFrame(wait)

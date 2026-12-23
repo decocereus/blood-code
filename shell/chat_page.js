@@ -89,7 +89,7 @@ addEventListener('keydown', e => {
 document.addEventListener('focusin', e => { const b = large(); if (b && !b.contains(e.target)) b.querySelector('button')?.focus() })
 
 Object.assign(extra, {
-  htmlPage: raw => { const { id, big, url } = JSON.parse(raw); for (const e of all) if (e.big === big && e.dataset.k === `page:${big ? 'big:' : ''}${id}`) e.load(url) },
+  htmlPage: raw => { const { id, big, url } = JSON.parse(raw); for (const e of all) if (e.big === big && e.dataset.page === id) e.load(url) },
   htmlPageLook: raw => { theme = JSON.parse(raw); for (const e of all) e.dress() },
   htmlPageKeys: raw => { keys = JSON.parse(raw); for (const e of all) e.teach() },
   htmlPageKey: () => { may = true },

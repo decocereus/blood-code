@@ -126,18 +126,50 @@ addEventListener('keydown', e => {
   stop(); if (by) grow(by)
 }, true)
 
+// What went wrong is one word here; src/chat_media.blood says it.
 const png = async blob => {
   if (blob.type.split(';')[0] === 'image/png') return blob
   const u = URL.createObjectURL(blob), i = new Image(); i.src = u
-  try { await i.decode(); const c = document.createElement('canvas'); c.width = i.naturalWidth; c.height = i.naturalHeight; if (!c.width || c.width * c.height > 64e6) throw Error('This image is too large or has no usable dimensions. Try saving it instead.'); c.getContext('2d').drawImage(i, 0, 0); return await new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(Error('The image could not be converted to PNG.')), 'image/png')) } finally { URL.revokeObjectURL(u) }
+  try {
+    await i.decode().catch(() => { throw Error('decode') })
+    const c = document.createElement('canvas'); c.width = i.naturalWidth; c.height = i.naturalHeight; if (!c.width || !c.height || c.width * c.height > 64e6) throw Error('size')
+    const pen = c.getContext('2d'); if (!pen) throw Error('canvas'); pen.drawImage(i, 0, 0)
+    return await new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(Error('png')), 'image/png'))
+  } finally { URL.revokeObjectURL(u) }
+}
+// The desktop app may not fetch a `data:` address, so it is read here. Escapes in one are bytes, not letters.
+const inline = u => {
+  try {
+    const [, head, body] = /^data:([^,]*),([^#]*)/i.exec(u), raw = /;\s*base64\s*$/i.test(head) ? atob(decodeURIComponent(body)) : body.replace(/[^\0-\x7f]+/g, encodeURIComponent).replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    return new Blob([Uint8Array.from(raw, c => c.charCodeAt(0))], { type: head.split(';')[0].trim() || 'text/plain' })
+  } catch { throw Error('inline') }
 }
 // Another site may not let a page read its picture. The desktop app can.
 const read = async u => {
-  let b; try { const r = await fetch(u); if (!r.ok) throw Error(`The media could not be read (${r.status}).`); b = await r.blob() } catch (e) { if (!bridge?.readMedia || !/^https?:/.test(u)) throw e; const m = await bridge.readMedia(u); b = m instanceof Blob ? m : new Blob([m.data ?? m.bytes ?? m], { type: m.contentType ?? m.mimeType ?? '' }) }
-  if (/^text\/html/.test(b.type)) throw Error('This link returned a web page instead of media. Open the original URL.'); return b
+  if (/^data:/i.test(u)) return inline(u)
+  const r = await fetch(u).catch(() => null); let b
+  if (r?.ok) b = await r.blob()
+  else {
+    const m = bridge?.readMedia && /^https?:/i.test(u) ? await bridge.readMedia(u).catch(() => null) : null, code = m?.status ?? r?.status
+    if (!(m?.status >= 200 && m.status < 300)) throw Error(code === undefined ? bridge ? 'away desktop' : 'away' : `http ${code}`)
+    b = new Blob([new Uint8Array(m.data)], { type: m.mimeType })
+  }
+  if (b.type.split(';')[0] === 'text/html') throw Error('page'); return b
 }
-const doing = async (words, wrong, f) => { app.event('say', '', words); try { await f(); app.event('dismiss') } catch (e) { app.event('say', '', `${wrong}. ${e?.message ?? e}`) } }
-const kind = n => /\.(mp4|m4v|mov|webm|ogv|avi|mkv)$/i.test(n) ? 'video' : 'image'
+const keep = (b, name) => { const o = URL.createObjectURL(b), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000) }
+const deeds = {
+  copy: u => {
+    // The clipboard is asked for while the press still counts; the picture may come later.
+    if (!bridge?.writeClipboardPng && !(navigator.clipboard?.write && window.ClipboardItem)) throw Error('clipboard')
+    const b = read(u).then(png); b.catch(() => { })
+    if (bridge?.writeClipboardPng) return b.then(async b => bridge.writeClipboardPng(new Uint8Array(await b.arrayBuffer())))
+    // The browser has its own words for a picture that never came, so the reason is taken from the picture.
+    return navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]).catch(async e => { await b; throw e })
+  },
+  add: async (u, name) => { const b = await read(u), d = new DataTransfer(), to = find('[data-input=draft]'); if (!to) throw Error("The chat isn't ready to accept input right now."); d.items.add(new File([b], name, { type: b.type })); to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) },
+}
+let slow
+if (!navigator.clipboard?.write || !window.ClipboardItem) setTimeout(() => app.event('media-no-copy'))
 Object.assign(extra, {
   'media-play': id => { const a = [...document.querySelectorAll('audio[data-media]')].find(e => key(e) === id); if (!a) return; if (a.paused) a.play().catch(e => { if (e.name !== 'AbortError') setTimeout(() => tell('media-failed', a)) }); else a.pause() },
   'media-view': v => {
@@ -145,13 +177,12 @@ Object.assign(extra, {
     if (v) requestAnimationFrame(() => find('[data-media-view] [data-act="media-close"]')?.focus({ focusVisible: false }))
     else if (opener?.e.isConnected) { const { e, lit } = opener; opener = undefined; setTimeout(() => e.focus({ preventScroll: true, focusVisible: lit })) }
   },
-  'media-save': v => { const [u, name] = cut(v); setTimeout(() => doing(`Preparing ${kind(name)} download…`, `Could not save ${kind(name)}`, async () => { const o = URL.createObjectURL(await read(u)), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000) })) },
   'media-page': u => new URL(u, location.href).origin === location.origin ? extra['panel-url']?.(u) : app.event('media-link-beside', u),
-  'media-keep': v => { const [u, name] = cut(v); let slow = setTimeout(() => app.event('say', '', 'Preparing file download…'), 300); fetch(u).then(r => { if (!r.ok) throw Error(`The file could not be loaded (${r.status}).`); return r.blob() }).then(b => { const o = URL.createObjectURL(b), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000); app.event('dismiss') }).catch(e => app.event('say', '', `Could not download file. ${e.message}`)).finally(() => clearTimeout(slow)) },
-  'media-copy': u => {
-    // The clipboard is asked for while the press still counts; the picture may come later.
-    const blob = read(u).then(png), put = bridge?.writeClipboardPng ? blob.then(async b => bridge.writeClipboardPng(new Uint8Array(await b.arrayBuffer()))) : navigator.clipboard?.write ? navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]) : Promise.reject(Error('Image copying is unavailable. Use a secure browser connection or save the image.'))
-    blob.catch(() => { }); setTimeout(() => doing('Copying image…', 'Could not copy image', () => put))
+  'media-wait': () => { clearTimeout(slow); slow = setTimeout(() => app.event('media-slow'), 300) },
+  // `what`, the address and the name, each on its own line.
+  'media-deed': v => {
+    const [what, rest] = cut(v), [u, name] = cut(rest), said = (ok, why) => setTimeout(() => { if (what === 'file') clearTimeout(slow); ok ? app.event('media-did', what, '1') : app.event('media-undone', what, why) })
+    let run; try { run = Promise.resolve((deeds[what] ?? (async (u, name) => keep(await read(u), name)))(u, name)) } catch (e) { run = Promise.reject(e) }
+    run.then(() => said(true), e => said(false, e?.message ?? ''))
   },
-  'media-attach': v => { const [u, name] = cut(v); setTimeout(() => doing('Adding image…', 'Could not add image', async () => { const b = await read(u), d = new DataTransfer(); d.items.add(new File([b], name, { type: b.type })); find('[data-input=draft]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); opener = undefined; const box = find('[data-input=draft]'); box.focus(); getSelection().selectAllChildren(box); getSelection().collapseToEnd() })) },
 })

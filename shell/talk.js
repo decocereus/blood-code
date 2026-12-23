@@ -78,6 +78,7 @@ document.addEventListener('wheel', e => { if (e.target.closest?.('[data-map-rail
 hello.push(() => { base = told = ''; look() })
 
 // Which parts of the card beside a thread are shut.
-extra['keep-folds'] = v => localStorage.setItem('blood:folds', v)
-const folds = () => { const v = localStorage.getItem('blood:folds'); if (v !== null) app.event('talk-folds', v) }
+// The parts of the card that are shut. The groups of the list are kept apart from them, in blood:folds.
+extra['keep-parts'] = v => localStorage.setItem('blood:parts', v)
+const folds = () => { const v = localStorage.getItem('blood:parts'); if (v !== null) app.event('talk-folds', v) }
 folds(); hello.push(folds)
