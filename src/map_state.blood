@@ -1,0 +1,327 @@
+/// The map of machines in Settings, Environments: what stands on it, what is chosen, how it is held on its canvas, and what the reader does.
+/// The graph is in `settings_map.blood`, where everything goes in `settings_map_layout.blood`; drawn in `map_view.blood` and `map_side.blood`.
+/// `shell/map.js` measures the canvas and follows the pointer. After T3's `EnvironmentsMap.tsx`.
+namespace hemo
+
+/// A view that is not the whole map: set by hand, or kept while a stack opened or closed. It holds while the map keeps the shape `key`.
+/// `undo` is the shape that returns to `before`, the view there was, as long as nothing else moved it.
+pub struct MapHold { key: str, look: MapLook, tall: f64, glide: bool, undo: str, before: Vec<MapHold> }
+
+/// A link being drawn from a machine's handle to where the pointer is.
+pub struct MapDrag { source: str, x: f64, y: f64, over: str }
+
+pub struct MapUi {
+    /// The window is too narrow for a map.
+    tight: bool,
+    /// The reader wants the list; how wide the canvas is, 0 until it was measured.
+    list: bool, wide: f64
+    g: MapGraph, stacks: Vec<MapStack>, plan: MapPlan
+    /// The shape drawn, the shape with its width, and how often it was laid out.
+    key: str, laid: str, turn: i64
+    open: Vec<str>, hold: Vec<MapHold>
+    /// "node", "edge" or "stack" and its id: what the details show, what is under the pointer, and where Tab comes in.
+    pick: (str, str), hover: (str, str), rove: str
+    /// Machines ticked to be linked at once, and the one a search found inside a stack.
+    ticks: Vec<str>, found: str
+    drag: Vec<MapDrag>, box: Vec<MapRect>
+    /// Machines dropped on that each need a code, and the one they were to be linked from.
+    drop_from: str, drop: Vec<str>
+}
+
+pub fn MapUi.new() -> MapUi {
+    MapUi { tight: false, list: false, wide: 0.0, g: MapGraph { nodes: [], edges: [] }, stacks: [], plan: MapPlan { nodes: [], piles: [], wires: [], ties: [], handles: [], env_x: -1.0, target_x: -1.0, width: 0.0, height: 0.0 }, key: "", laid: "", turn: 0, open: [], hold: [], pick: ("", ""), hover: ("", ""), rove: MAP_ME.clone(), ticks: [], found: "", drag: [], box: [], drop_from: "", drop: [] }
+}
+
+/// The map is the main view where there is room; the list is its equal everywhere.
+pub fn App.map_room(s: App) -> bool { !s.map.tight }
+pub fn App.map_on(s: App) -> bool { s.map_room() && !s.map.list }
+
+// What stands on it
+
+pub fn map_phase(c: Conn, off: bool, offline: bool) -> str {
+    if c.phase == "blocked" && c.miss.reason == "unsupported" { return "unsupported" }
+    if off { return "available" }
+    if c.phase == "up" { return "connected" }
+    if offline { return "offline" }
+    match c.phase { "" => "available", "blocked" => "error", "connecting" => if c.attempt > 1 { "reconnecting" } else { "connecting" }, _ => "reconnecting" }
+}
+
+priv fn App.map_envs(s: App) -> Vec<MapEnv> {
+    let hosts = s.peer_hosts()
+    let out: Vec<MapEnv> = []
+    // The machine this app runs on comes last, as T3 adds it after the saved ones.
+    let list: Vec<Machine> = [m.clone() for m in s.machines.list if m.about != "This device"]
+    for m in s.machines.list { if m.about == "This device" { list.push(m.clone()) } }
+    for m in list {
+        let phase = map_phase(if m.off { Conn.default() } else { s.conn_of(m.id) }, m.off, s.connect.offline)
+        let up = phase == "connected"
+        let routes: Vec<MapRoute> = []
+        let refused: Vec<str> = []
+        let active = ""
+        for r in s.saved_place(m.id).routes {
+            let kind = r.kind()
+            routes.push(MapRoute { id: r.id.clone(), kind: kind.clone(), name: if kind == "tailnet" && r.url.starts_with("https:") { r.name() } else { "" } })
+            if r.refused { refused.push(r.id.clone()) }
+            if r.used && up { active = r.id.clone() }
+        }
+        let offers = s.peer_offers(m.id)
+        let raw = s.peers.lists.get(m.id) ?? ""
+        let why = s.peers.bad.get(m.id) ?? ""
+        let links: Vec<str> = []
+        for (_, l) in json_each(raw) { links.push(l.clone()) }
+        let told = if !hosts.contains(m.id) { if up && !offers { "off" } else { "unknown" } } else if !why.is_empty() { "error" } else if raw.is_empty() { "loading" } else { "loaded" }
+        out.push(MapEnv { id: s.env_of(m.id), label: m.label.clone(), machine: s.place_kind(m.id), phase, on: !m.off, routes, active, refused, outgoing: told, why, links, offers, write: s.peer_may(m.id).contains(",access:write,"), addressed: !s.peer_urls(m.id).is_empty() })
+    }
+    out
+}
+
+pub fn cloud_offer(seen: str) -> str { if seen.is_empty() { "checking" } else if seen.starts_with("!") { "error" } else if json_text(seen, "status") == "online" { "online" } else { "offline" } }
+
+priv fn App.map_cloud(s: App) -> Vec<(str, str, str, str)> {
+    let out: Vec<(str, str, str, str)> = []
+    for e in s.cloud_list(false) { let id = json_text(e, "environmentId"); out.push((id.clone(), json_text(e, "label"), s.place_kind(id), cloud_offer(s.connect.link.seen.get(id) ?? ""))) }
+    out
+}
+
+/// The machine this app keeps for that environment, or "" when it only knows of it.
+pub fn App.map_machine(s: App, env: str) -> str { for m in s.machines.list { if s.env_of(m.id) == env { return m.id.clone() } }; "" }
+pub fn App.map_env_of(s: App, node: str) -> str { let i = s.map.g.at(node); if i == std.u64.MAX { "" } else { s.map.g.nodes[i].env.clone() } }
+
+// How it is held
+
+priv fn blank_look() -> MapLook { MapLook { x: 0.0, y: 0.0, scale: 1.0 } }
+
+/// The view in use and the height of the canvas, whether it eases into place, and whether it is held.
+pub fn MapUi.view(m: MapUi) -> (MapLook, f64, bool, bool) {
+    if m.wide <= 0.0 { return (blank_look(), 0.0, false, false) }
+    let held = !m.hold.is_empty() && m.hold[0].key == m.key
+    if held { return (m.hold[0].look, m.hold[0].tall, m.hold[0].glide, true) }
+    let tall = map_tall(m.plan, m.wide)
+    (map_whole(m.plan, m.wide, tall), tall, !m.hold.is_empty(), false)
+}
+
+pub fn MapUi.look(mut m: MapUi, v: MapLook, eased: bool) {
+    let (_, tall, _, _) = m.view()
+    m.hold = [MapHold { key: m.key.clone(), look: v, tall, glide: eased, undo: "", before: [] }]
+}
+
+/// Back to the whole map. The entry stays, so that it eases there.
+pub fn MapUi.fit(mut m: MapUi) { if !m.hold.is_empty() { m.hold[0].key = "" } }
+
+pub fn MapUi.closer(mut m: MapUi, factor: f64, x: f64, y: f64, eased: bool) {
+    if m.wide <= 0.0 { return }
+    let (v, tall, _, _) = m.view()
+    m.look(map_zoom(v, factor, if x < 0.0 { m.wide / 2.0 } else { x }, if y < 0.0 { tall / 2.0 } else { y }, map_whole(m.plan, m.wide, tall).scale), eased)
+}
+
+/// Brings something into view: `always` in the middle and large enough to read, else only when some of it is outside.
+pub fn MapUi.reveal(mut m: MapUi, r: MapRect, always: bool) {
+    if m.wide <= 0.0 { return }
+    let (v, tall, _, _) = m.view()
+    let (left, top) = (r.x * v.scale + v.x, r.y * v.scale + v.y)
+    if !always && left >= 0.0 && top >= 0.0 && left + r.w * v.scale <= m.wide && top + r.h * v.scale <= tall { return }
+    let scale = if always { m_max(v.scale, 0.85) } else { v.scale }
+    m.look(MapLook { scale, x: m.wide / 2.0 - (r.x + r.w / 2.0) * scale, y: tall / 2.0 - (r.y + r.h / 2.0) * scale }, true)
+}
+
+/// Takes over a new graph. A stack that opened or closed stays where it is and the rest makes room; after any other change of shape the whole map is shown.
+pub fn MapUi.take(mut m: MapUi, g: MapGraph) {
+    let stacks = map_stacks(g, m.open)
+    let key = map_shape(g, stacks)
+    m.g = g.clone()
+    let laid = "$key\n${px3(m.wide)}"
+    if laid == m.laid { m.stacks = stacks.clone(); return }
+    // T3 Code lays out in steps of 16, so that a window being dragged does not move every line.
+    let plan = map_plan(g, stacks, (m.wide / 16.0).floor() * 16.0)
+    if m.key != key && !m.key.is_empty() {
+        let turned = ""
+        for k in stacks { for was in m.stacks { if was.id == k.id && was.open != k.open && turned.is_empty() { turned = k.id.clone() } } }
+        let (a, b) = (m.plan.pile_at(turned), plan.pile_at(turned))
+        if m.wide > 0.0 && !turned.is_empty() && a != std.u64.MAX && b != std.u64.MAX {
+            let (v, tall, _, held) = m.view()
+            let was: Vec<MapHold> = if held { m.hold.clone() } else { [] }
+            if held && !was[0].undo.is_empty() && was[0].undo == key {
+                // Closed again with nothing moved since: the view there was before it opened.
+                if was[0].before.is_empty() { m.hold = [MapHold { key: "", look: v, tall, glide: true, undo: "", before: [] }] }
+                else { let old = was[0].before[0].clone(); old.glide = true; m.hold = [old] }
+            } else {
+                let (look, high) = map_held(v, m.wide, tall, m.plan.piles[a].face, plan.piles[b], plan)
+                m.hold = [MapHold { key: key.clone(), look, tall: high, glide: true, undo: m.key.clone(), before: was }]
+            }
+        } else { m.fit() }
+    }
+    m.stacks = stacks.clone()
+    m.plan = plan.clone()
+    m.key = key.clone()
+    m.laid = laid
+    m.turn += 1
+}
+
+/// Before each drawing. Away from the page, and while the list is shown, the map forgets everything but which of the two is wanted.
+pub fn App.map_needs(mut s: App) {
+    let here = s.kit.page == "settings/connections"
+    if !here || !s.map_on() {
+        if !s.map.key.is_empty() { let list = here && s.map.list; let tight = s.map.tight; s.map = MapUi.new(); s.map.list = list; s.map.tight = tight; s.type_off("map:") } else if !here { s.map.list = false }
+        return
+    }
+    let g = map_graph(if s.pages.settings.desktop { "This device" } else { "This browser" }, s.map_envs(), s.map_cloud(), s.now / 60000 * 60000)
+    s.map.take(g)
+    if s.map.wide <= 0.0 { s.dom.tell('J', "map-see", "") }
+}
+
+// What is chosen
+
+/// What the details show: gone when it left the map, and the one line drawn for both when it is half of a two-way link.
+pub fn MapUi.chosen(m: MapUi) -> (str, str) {
+    let (kind, id) = m.pick.clone()
+    let there = false
+    match kind {
+        "node" => { there = m.g.at(id) != std.u64.MAX },
+        "stack" => { for k in m.stacks { if k.id == id { there = true } } },
+        "edge" => {
+            let i = m.g.edge(id)
+            if i != std.u64.MAX { let p = map_pair(map_pairs(m.g), i); return (kind, if p.0 == std.u64.MAX { id } else { m.g.edges[p.0].id.clone() }) }
+        },
+        _ => {},
+    }
+    if there { (kind, id) } else { ("", "") }
+}
+
+pub fn MapUi.ticked(m: MapUi) -> Vec<str> { [n.id.clone() for n in m.g.nodes if m.ticks.contains(n.id)] }
+/// A machine drawn on its own can be ticked; this app and a stack cannot.
+pub fn MapUi.tickable(m: MapUi, id: str) -> bool { if id == MAP_ME { return false }; for (k, _) in m.plan.nodes { if k == id { return true } }; false }
+
+priv fn MapUi.tick(mut m: MapUi, id: str, only_add: bool) {
+    if m.ticks.contains(id) { if !only_add { m.ticks.retain { t => t != id } } } else { m.ticks.push(id.clone()) }
+}
+
+/// The machines links can be made from, and the one meant: the one in the details, or the only one.
+pub fn MapUi.sources(m: MapUi) -> (Vec<str>, str) {
+    let all: Vec<str> = [n.id.clone() for n in m.g.nodes if n.kind == "environment" && n.linking == "ready"]
+    let (kind, id) = m.chosen()
+    let one = if kind == "node" && all.contains(id) { id.clone() } else if all.len() == 1 { all[0].clone() } else { "" }
+    (all, one)
+}
+
+// What the reader does
+
+priv fn map_two(id: str) -> (str, str) { let cut = id.find("\t") ?? return (id.clone(), ""); (id[0..cut].clone(), id[cut + 1..id.len()].clone()) }
+priv fn numbers(t: str) -> Vec<f64> { [std.num.parse_f64(w) ?? 0.0 for w in t.split(" ")] }
+
+/// Every way to link ends here: the handle, a drop, the details and the button above.
+priv fn App.map_link(mut s: App, source: str, target: str) {
+    let act = map_act(s.map.g, s.map.stacks, s.map.ticked(), source, target)
+    match act.kind {
+        "code-only" => { s.map.drop_from = source.clone(); s.map.drop = act.nodes.clone() },
+        "batch" => { s.map.drop = []; s.map_open(act.source, act.envs, true); s.peers.only = true },
+        "single" => { s.map.drop = []; if act.offer.is_empty() { s.map_open(act.source, [], false) } else { s.map_offer_open(act.offer[0]) } },
+        _ => {},
+    }
+}
+
+priv fn App.map_open(mut s: App, env: str, to: Vec<str>, many: bool) {
+    let ids: Vec<str> = []
+    for e in to { let id = s.map_machine(e); ids.push(if id.is_empty() { e.clone() } else { id }) }
+    let from = s.map_machine(env)
+    s.peer_open(from, ids, many)
+}
+
+/// The form with what is known filled in: a machine, or the address of one only a link names.
+priv fn App.map_offer_open(mut s: App, o: MapOffer) {
+    if !o.env.is_empty() { s.map_open(o.source, [o.env.clone()], false); return }
+    if !o.via.is_empty() && !o.expect.is_empty() { s.map_open(o.source, [o.expect.clone()], false); return }
+    s.map_open(o.source, [], false)
+    s.peers.to = "@"
+    if !o.addresses.is_empty() { s.type_put("peer:address", o.addresses[0]) }
+}
+
+/// Goes to the first machine a search found, or to the stack that holds it.
+priv fn App.map_find_go(mut s: App) {
+    let all = map_find(s.map.g, s.typed("map:find", ""))
+    if all.is_empty() { return }
+    let id = all[0].clone()
+    for (k, r) in s.map.plan.nodes.clone() { if k == id { s.map.pick = ("node", id.clone()); s.map.found = ""; s.map.reveal(r, true); s.dom.tell('J', "map-focus", id); return } }
+    for k in s.map.stacks { if k.members.contains(id) {
+        let i = s.map.plan.pile_at(k.id)
+        if i == std.u64.MAX { return }
+        let face = s.map.plan.piles[i].face
+        s.map.pick = ("stack", k.id.clone())
+        s.map.found = id.clone()
+        s.type_put("map:filter", s.map.g.label(id))
+        s.map.reveal(face, true)
+        return
+    } }
+}
+
+/// The row of a machine opens with its addresses unfolded.
+priv fn App.map_unfold(mut s: App) {
+    if s.map.pick.0 != "node" { return }
+    let id = s.map_machine(s.map_env_of(s.map.pick.1))
+    if !id.is_empty() && !s.places.open.contains("routes:$id") { s.places.open.push("routes:$id") }
+}
+
+pub fn App.map_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "map-view" => { s.map.list = id == "list"; if s.map.list { s.peers_needs() } },
+        "map-tight" => s.map.tight = value == "yes",
+        "map-wide" => { let w = std.num.parse_f64(value) ?? 0.0; if w > 0.0 { s.map.wide = w } },
+        "map-pick" => { let p = map_two(id); let now = s.map.chosen(); s.map.pick = if id.is_empty() || now == p { ("", "") } else { p }; s.map.found = ""; s.type_off("map:filter"); s.map_unfold() },
+        // Chosen inside the details, where the pressed row is gone afterwards.
+        "map-show" => { s.map.pick = map_two(id); s.map.found = ""; s.type_off("map:filter"); s.map_unfold(); s.dom.tell('J', "map-panel", "") },
+        "map-tick" => if s.map.tickable(id) { s.map.tick(id, false) },
+        "map-untick" => s.map.ticks = [],
+        "map-box" => { let n = numbers(value); if n.len() == 4 { s.map.box = [MapRect { x: n[0], y: n[1], w: n[2], h: n[3] }] } else { s.map.box = [] } },
+        "map-boxed" => {
+            s.map.box = []
+            let n = numbers(value)
+            if n.len() != 4 { return true }
+            let (v, _, _, _) = s.map.view()
+            for t in s.map.plan.boxed(MapRect { x: (n[0] - v.x) / v.scale, y: (n[1] - v.y) / v.scale, w: n[2] / v.scale, h: n[3] / v.scale }) { s.map.tick(t, true) }
+        },
+        "map-pan" => { let n = numbers(value); let (v, _, _, _) = s.map.view(); if n.len() == 2 { s.map.look(MapLook { x: n[0], y: n[1], scale: v.scale }, false) } },
+        "map-zoom" => match id { "in" => s.map.closer(1.25, -1.0, -1.0, true), "out" => s.map.closer(0.8, -1.0, -1.0, true), _ => { let n = numbers(value); if n.len() == 3 { s.map.closer(n[0], n[1], n[2], false) } } },
+        "map-fit" => s.map.fit(),
+        "map-hover" => s.map.hover = map_two(id),
+        // Tab can come in at a machine that is outside the view; a click cannot.
+        "map-at" => {
+            for (k, r) in s.map.plan.stops() { if k == id { s.map.rove = id.clone(); if value == "seen" { s.map.reveal(r, false) } } }
+            if value == "handle" { for (k, x, y) in s.map.plan.handles.clone() { if k == id { s.map.reveal(MapRect { x: x - 9.0, y: y - 9.0, w: 18.0, h: 18.0 }, false) } } }
+        },
+        "map-go" => {
+            let stops = s.map.plan.stops()
+            let next = map_next(stops, id, value)
+            for (k, r) in stops { if k == next { s.dom.tell('J', "map-focus", next); s.map.reveal(r, false) } }
+        },
+        "map-found" => { s.map_find_go(); s.map_unfold() },
+        "map-drag" => {
+            let w: Vec<str> = [t.clone() for t in value.split("\t")]
+            if w.len() < 3 { s.map.drag = []; return true }
+            let over = if w[2].is_empty() || map_act(s.map.g, s.map.stacks, s.map.ticked(), id, w[2]).kind.is_empty() { "" } else { w[2].clone() }
+            s.map.drag = [MapDrag { source: id.clone(), x: std.num.parse_f64(w[0]) ?? 0.0, y: std.num.parse_f64(w[1]) ?? 0.0, over }]
+        },
+        "map-drop" => { s.map.drag = []; if !value.is_empty() { s.map_link(id, value) } },
+        "map-link" => s.map_link(id, ""),
+        // One link, whatever is ticked: with a code, or back the other way.
+        "map-one" => { let (a, b) = map_two(id); if s.kit.layer.starts_with("menu:map") { s.close_layer() }; let o = map_offer(s.map.g, a, b); if o.why.is_empty() { s.map.drop = []; s.map_offer_open(o) } },
+        "map-many" => {
+            if s.kit.layer.starts_with("menu:map") { s.close_layer() }
+            let i = s.map.g.at(id)
+            if i == std.u64.MAX || s.map.g.nodes[i].linking != "ready" { return true }
+            let act = map_act(s.map.g, s.map.stacks, s.map.ticked(), id, "")
+            s.map.drop = []
+            let env = s.map.g.nodes[i].env.clone()
+            s.map_open(env, if act.kind == "batch" { act.envs.clone() } else { [] }, true)
+        },
+        "map-fold" => if s.map.open.contains(id) { s.map.open.retain { o => o != id } } else { s.map.open.push(id.clone()) },
+        "map-undrop" => s.map.drop = [],
+        "map-add" => {
+            // A machine only a link names is paired as that machine, at its address.
+            let _ = s.places_event("menu-place-add", "", "")
+            let i = s.map.g.at(id)
+            if i != std.u64.MAX { s.type_put("place:host", s.map.g.nodes[i].address) }
+        },
+        "menu-map-from" | "menu-map-code" | "menu-map-help" => { let l = name.replace("menu-", "menu:"); if s.kit.layer == l { s.close_layer() } else { s.show_layer(l, "") } },
+        _ => return false,
+    }
+    true
+}

@@ -1,0 +1,171 @@
+/// Draws the map of machines: the bar above it, the machines, their routes and links, and the legend. What is on it is in `map_state.blood`, the details below in `map_side.blood`.
+/// Every machine carries `data-map-node`, everything the pointer lights `data-map-near`, everything that is no empty canvas `data-map-item`; `shell/map.js` reads them.
+namespace hemo
+
+// How a line reads
+
+/// One scale for access, read only to full access: a link's line gets heavier and darker.
+priv fn tie_width(level: i64) -> f64 { match level { 0 => 1.25, 1 => 1.75, 2 => 2.25, 3 => 2.75, _ => 3.5 } }
+priv fn tie_shade(level: i64) -> str { match level { 0 => "0.4", 1 => "0.5", 2 => "0.62", 3 => "0.76", _ => "0.9" } }
+
+/// Dashes say how a link is without colour.
+priv fn health_dash(h: MapHealth) -> str { match h.kind { "expired" => "1 5", "failing" => "8 3 1 3", "unreachable" => "5 4", _ => "" } }
+priv fn dash(d: str) -> str { if d.is_empty() { "" } else { " stroke-dasharray=\"$d\"" } }
+
+/// Colour says how a link is doing; a healthy one stays neutral so that trouble stands out.
+pub fn health_tone(h: MapHealth) -> str { match h.kind { "expired" | "failing" => "text-destructive", "unreachable" => "text-muted-foreground", _ => if h.days < 0 { "text-foreground/70" } else { "text-warning" } } }
+pub fn health_word(h: MapHealth) -> str { match h.kind { "expired" => "Expired", "unreachable" => "Not answering", "failing" => "Failing", _ => if h.days < 0 { "Reachable" } else { "Expires in ${h.days} ${if h.days == 1 { "day" } else { "days" }}" } } }
+priv fn health_edge(h: MapHealth) -> str { match h.kind { "expired" => "border-dotted border-destructive/70", "failing" => "border-destructive/70", "unreachable" => "border-dashed border-foreground/35", _ => if h.days < 0 { "border-border" } else { "border-warning/70" } } }
+
+pub fn health_mark(h: MapHealth) -> str {
+    let tone = health_tone(h)
+    match h.kind {
+        "expired" => icon("x", "size-3 $tone"),
+        "failing" => icon("triangle-alert", "size-3 $tone"),
+        "unreachable" => "<span aria-hidden=\"true\" class=\"size-2 rounded-full border border-muted-foreground\"></span>",
+        _ => if h.days < 0 { "<span aria-hidden=\"true\" class=\"size-2 rounded-full bg-success forced-colors:border-4\"></span>" } else { icon("clock-alert", "size-3 $tone") },
+    }
+}
+
+/// Five rising bars, filled up to the access a link gives.
+pub fn access_bars(access: str, class: str) -> str {
+    let level = access_level(access)
+    let bars = ""
+    for i in 0i64..5 { bars.push("<rect x=\"${i * 4}\" y=\"${8 - i * 2}\" width=\"3\" height=\"${4 + i * 2}\" rx=\"0.75\" fill=\"currentColor\" opacity=\"${if i <= level { "1" } else { "0.22" }}\"></rect>") }
+    "<svg aria-hidden=\"true\" viewBox=\"0 0 19 12\" class=\"h-3 w-[19px] shrink-0 $class\">$bars</svg>"
+}
+
+/// How a route is drawn: the wire's colour, its width and dashes, and its name. The one in use stands out, the rest stay quiet.
+priv struct WireLook { wire: str, width: f64, dash: str, pill: str }
+priv fn wire_look(state: str) -> WireLook {
+    match state {
+        "in-use" => WireLook { wire: "text-success", width: 1.75, dash: "", pill: "border-success/70 font-medium text-foreground" },
+        "standby" => WireLook { wire: "text-muted-foreground/60", width: 1.0, dash: "", pill: "border-border" },
+        "trying" => WireLook { wire: "text-warning", width: 1.0, dash: "1 4", pill: "border-warning/60" },
+        "down" => WireLook { wire: "text-muted-foreground/60", width: 1.0, dash: "4 4", pill: "border-dashed" },
+        "refused" => WireLook { wire: "text-destructive/80", width: 1.0, dash: "4 4", pill: "border-dashed border-destructive/60 text-destructive" },
+        "offered" => WireLook { wire: "text-muted-foreground/50", width: 1.0, dash: "1 4", pill: "border-dotted" },
+        _ => WireLook { wire: "text-muted-foreground/40", width: 1.0, dash: "4 4", pill: "border-dashed" },
+    }
+}
+
+pub fn route_word(kind: str) -> str { match kind { "relay" => "T3 Connect", "loopback" => "This device", "lan" => "LAN", "tailnet" => "Tailscale", "vpn" => "VPN", "ssh" => "SSH", _ => "Public" } }
+pub fn route_stand(state: str) -> str { match state { "in-use" => "In use", "standby" => "Standby", "trying" => "Connecting", "down" => "Not connected", "refused" => "Sign-in refused", "offered" => "Not added", _ => "Not in use" } }
+
+pub fn phase_dot(phase: str) -> str { match phase { "connected" => "bg-success", "connecting" | "reconnecting" => "bg-warning", "error" => "bg-destructive", _ => "bg-muted-foreground/40" } }
+
+// What a machine says of itself
+
+pub fn count_of(n: i64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+/// Short enough for a card; the reason is in the details.
+pub fn App.map_state_word(s: App, n: MapNode, refused: bool) -> str {
+    if !n.on && n.phase != "unsupported" { return "Off" }
+    if refused { return "Sign-in refused" }
+    match n.phase {
+        "connected" => "Connected", "connecting" => "Connecting…", "unsupported" => "Client not supported", "error" => "Connection failed", "offline" => "Offline", "available" => "Not connected",
+        _ => if s.conn_of(s.map_machine(n.env)).miss.reason == "approval-pending" { "Waiting for approval" } else { "Reconnecting…" },
+    }
+}
+
+pub fn App.map_status(s: App, n: MapNode, refused: bool, out: i64) -> str {
+    if n.phase != "connected" { return s.map_state_word(n, refused) }
+    match n.outgoing { "loading" => "Loading links…", "error" => "Links could not be loaded", "off" => "Linked environments is off", "loaded" => if out == 0 { "No links out" } else { count_of(out, "link out", "links out") }, _ => "Links not readable from here" }
+}
+
+pub fn offer_word(offer: str) -> str { match offer { "online" => "Relay online", "offline" => "Relay offline", "error" => "Relay status unavailable", _ => "Checking relay status…" } }
+/// The state of a saved machine in full.
+pub fn App.map_said(s: App, env: str) -> str {
+    let id = s.map_machine(env)
+    for m in s.machines.list { if m.id == id { let (word, _) = place_status(if m.off { Conn.default() } else { s.conn_of(id) }, m.off, s.connect.offline); return word } }
+    "Not added"
+}
+
+priv fn tie_sum(e: MapEdge) -> str { "${peer_access(e.access)}, ${health_word(e.health)}" }
+/// A link in words; one that goes both ways names each direction.
+priv fn tie_name(g: MapGraph, e: MapEdge, back: Option<MapEdge>) -> str {
+    let (a, b) = (g.label(e.from), g.label(e.to))
+    if back is .Some(o) { "Two-way link between $a and $b, ${peer_access(e.access)}. $a to $b: ${health_word(e.health)}. $b to $a: ${health_word(o.health)}" } else { "Link from $a to $b: ${tie_sum(e)}" }
+}
+
+priv fn code_words(n: i64) -> str { if n == 1 { "1 machine needs a pairing code" } else { "$n machines each need a pairing code" } }
+/// What letting go here would do.
+priv fn act_words(a: MapAct, target: str) -> str {
+    match a.kind {
+        "code-only" => code_words(a.nodes.len().to_i64()),
+        "batch" => "Link to ${count_of(a.envs.len().to_i64(), "machine", "machines")}",
+        "single" => if a.offer.is_empty() { "Cannot link to this" } else { let o: view MapOffer = a.offer[0]; "${if o.renews { "Renew link" } else { "Link" }} to $target${if o.path == "pairing-code" { " with a pairing code" } else { "" }}" },
+        _ => "Cannot link to this",
+    }
+}
+
+priv fn fold_word(group: str) -> str { match group { "offline" => "Offline", "off" => "Switched off", "update" => "Need an update", _ => "Not added" } }
+
+// The page
+
+pub fn App.v_map_switch(s: App) -> str { if s.map_room() { v_toggles("Show environments as", "map-view", if s.map.list { "list" } else { "map" }, [("map", "Map", ""), ("list", "List", "")]) } else { "" } }
+
+pub fn App.v_map_all(s: App) -> str { "${s.v_map_bar()}${s.v_map_drop()}${s.v_map_canvas()}${s.v_map_foot()}${s.v_map_side()}" }
+
+pub fn App.v_map_bar(s: App) -> str {
+    let m: view MapUi = s.map
+    let query = s.typed("map:find", "")
+    let hits = map_find(m.g, query)
+    let told = if query.trim().is_empty() { "" } else if hits.is_empty() { "No machine by that name" } else { count_of(hits.len().to_i64(), "match", "matches") }
+    let ticked = m.ticked()
+    let picked = if ticked.is_empty() { "" } else { "<span class=\"flex items-center gap-1 text-2xs text-foreground\"><span role=\"status\" class=\"tabular-nums\">${ticked.len()} selected</span>${v_button("ghost-muted:xs", "map-untick", "", "", "Clear")}</span>" }
+    let (all, one) = m.sources()
+    let tip = "data-say=\"Shift-click or Shift-drag to select several\""
+    let many = if all.is_empty() { "" } else if !one.is_empty() { v_button("outline:xs", "map-many", one, tip, "Link several…") } else { v_button("outline:xs", "menu-map-from", "", "$tip aria-haspopup=\"menu\" aria-expanded=\"${yes(s.kit.layer == "menu:map-from")}\"", "Link several…") }
+    let find = "<div class=\"${esc(css("find_box").replace(" basis-full", " min-w-0").replace(" sm:flex-1", "").replace(" **:[input]:h-9", "").replace(" sm:**:[input]:h-8", ""))}\" data-slot=\"input-group\" role=\"group\"><div class=\"${esc(css("find_mark"))}\" data-align=\"inline-start\" data-slot=\"input-group-addon\">${icon("search", "")}</div><span data-size=\"sm\" data-slot=\"input-control\"><input data-slot=\"input\" type=\"text\" role=\"searchbox\" enterkeyhint=\"search\" data-map-find=\"\" data-set=\"map:find\" data-live=\"\" aria-label=\"Find a machine on the map\" dir=\"auto\" placeholder=\"Find a machine\" spellcheck=\"false\" autocomplete=\"off\" class=\"${esc(css("find_input"))}\" value=\"${esc(query)}\"></span></div>"
+    let help = v_button("ghost:icon-xs", "menu-map-help", "", "aria-label=\"How to use the map\" aria-haspopup=\"dialog\" aria-expanded=\"${yes(s.kit.layer == "menu:map-help")}\"", icon("circle-question-mark", ""))
+    "<div class=\"flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-t-xl border-b border-border/60 bg-background/50 px-3 py-1.5\"><div class=\"w-48\">$find</div><p role=\"status\" class=\"min-w-0 text-2xs text-muted-foreground\">$told</p><div class=\"ml-auto flex items-center gap-2\">$picked$many$help</div></div>"
+}
+
+/// Why a drop cannot be linked in one go, and what works: one machine at a time, with a code from it.
+pub fn App.v_map_drop(s: App) -> str {
+    let n = s.map.drop.len().to_i64()
+    if n == 0 || s.map.g.at(s.map.drop_from) == std.u64.MAX { return "" }
+    "<div role=\"status\" class=\"flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/60 bg-background/50 px-3 py-2 text-xs\"><p class=\"min-w-0 flex-1 basis-64 text-muted-foreground\">${code_words(n)}</p>${v_button("outline:xs", "menu-map-code", "", "aria-haspopup=\"menu\" aria-expanded=\"${yes(s.kit.layer == "menu:map-code")}\"", "Link one with a code…")}${v_button("ghost:icon-xs", "map-undrop", "", "aria-label=\"Dismiss\"", icon("x", ""))}</div>"
+}
+
+priv fn map_item(act: str, id: str, name: str) -> str { "<div role=\"menuitem\" tabindex=\"-1\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex min-h-7 cursor-pointer items-center gap-2 whitespace-nowrap rounded-md px-2 py-1 text-sm outline-none hover:bg-accent data-highlighted:bg-accent\">$name</div>" }
+
+pub fn App.map_layer(s: App) -> str {
+    let rows = ""
+    match s.kit.layer {
+        "menu:map-from" => { let (all, _) = s.map.sources(); for id in all { rows.push(map_item("map-many", id, "From ${esc(s.map.g.label(id))}")) }; s.v_menu_end("<div data-set-menu=\"\">$rows</div>", all.len().to_i64() * 28 + 10) },
+        "menu:map-code" => { for id in s.map.drop { rows.push(map_item("map-one", "${s.map.drop_from}\t$id", "<span dir=\"auto\">${esc(s.map.g.label(id))}</span>")) }; s.v_menu_end("<div data-set-menu=\"\">$rows</div>", s.map.drop.len().to_i64() * 28 + 10) },
+        "menu:map-help" => {
+            let (all, _) = s.map.sources()
+            let link = if all.is_empty() { "" } else { "<li>Drag a plus onto a machine to link them.</li><li>Shift-click or Shift-drag to select several</li>" }
+            let k: view Kit = s.kit
+            "<div class=\"z-[130]\" style=\"position:fixed;right:${k.wide - k.x - k.w}px;top:${k.y + k.h + 4}px\"><div data-slot=\"popover-popup\" role=\"dialog\" tabindex=\"-1\" class=\"relative flex rounded-lg text-popover-foreground outline-none before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] dark:before:shadow-[0_-1px_--theme(--color-white/6%)] dropdown-glass [-webkit-app-region:no-drag] shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)] dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)] max-w-[calc(100vw-2rem)] w-64\"><div class=\"relative size-full overflow-y-auto px-3 py-2\"><ul class=\"list-disc space-y-1 pl-4 text-xs text-muted-foreground\"><li>Select a machine to manage it.</li>$link<li>A link reaches one machine and stops there.</li></ul></div></div></div>"
+        },
+        _ => "",
+    }
+}
+
+pub fn App.v_map_canvas(s: App) -> str {
+    let m: view MapUi = s.map
+    let (v, tall, glide, _) = m.view()
+    let ready = m.wide > 0.0
+    let style = if ready { " style=\"height:${px3(tall)}px;background-image:radial-gradient(circle, var(--border) 1px, transparent 1.5px);background-size:${px3(24.0 * v.scale)}px ${px3(24.0 * v.scale)}px;background-position:${px3(v.x)}px ${px3(v.y)}px\"" } else { "" }
+    let (kind, _) = m.chosen()
+    let box = if m.box.is_empty() { "" } else { let b = m.box[0]; "<div aria-hidden=\"true\" style=\"left:${px3(b.x)}px;top:${px3(b.y)}px;width:${px3(b.w)}px;height:${px3(b.h)}px\" class=\"pointer-events-none absolute rounded-sm border border-primary bg-primary/10 forced-colors:border-2\"></div>" }
+    let scene = if ready { "<div data-fleet-scene=\"\" class=\"absolute top-0 left-0 origin-top-left in-data-dragging:will-change-transform in-data-glide:transition-transform in-data-glide:duration-200 in-data-glide:ease-out motion-reduce:transition-none\" style=\"width:${px3(m.plan.width)}px;height:${px3(m.plan.height)}px;transform:translate(${px3(v.x)}px, ${px3(v.y)}px) scale(${px5(v.scale)})\">${s.v_map_scene()}</div>" } else { "" }
+    "<div data-map-canvas=\"\" data-map-turn=\"${m.turn}\"${if kind.is_empty() { "" } else { " data-map-picked=\"\"" }}${if glide { " data-glide=\"\"" } else { "" }} class=\"relative min-h-45 cursor-grab touch-none overflow-clip bg-background/50 select-none data-dragging:cursor-grabbing data-glide:transition-[height,background-size,background-position] data-glide:duration-200 data-glide:ease-out motion-reduce:transition-none\"$style>$scene$box</div>"
+}
+
+/// A scale needs more digits than a length.
+priv fn px5(v: f64) -> str { let n = (v * 100000.0).round().to_i64(); let r = "${n % 100000}"; "${n / 100000}.${"0".repeat(5 - r.len())}$r" }
+
+priv fn line_sample(state: str, name: str) -> str { let w = wire_look(state); "<li class=\"flex items-center gap-1.5\"><svg aria-hidden=\"true\" viewBox=\"0 0 18 4\" class=\"h-1 w-4.5 ${w.wire}\"><path d=\"M0 2H18\" stroke=\"currentColor\" stroke-width=\"${px3(w.width + 0.25)}\"${dash(w.dash)}></path></svg>$name</li>" }
+
+/// How the lines are read, and the controls of the view. Below the canvas, so that nothing on the map ends up under them.
+pub fn App.v_map_foot(s: App) -> str {
+    let (_, _, _, held) = s.map.view()
+    let both = if map_pairs(s.map.g).is_empty() { "" } else { "<li class=\"flex items-center gap-1.5\"><svg aria-hidden=\"true\" viewBox=\"0 0 22 8\" class=\"h-2 w-5.5 text-foreground/70\"><path d=\"M5 4H17\" stroke=\"currentColor\" stroke-width=\"1.75\"></path><path d=\"M0 4L6 0.5V7.5ZM22 4L16 0.5V7.5Z\" fill=\"currentColor\"></path></svg>Two-way</li>" }
+    let legend = "<ul aria-label=\"How to read the lines\" class=\"flex min-w-0 items-center gap-x-3 overflow-clip text-2xs whitespace-nowrap text-muted-foreground\">${line_sample("in-use", "In use")}${line_sample("standby", "Standby")}${line_sample("down", "Offline")}<li class=\"flex items-center gap-1.5\"><svg aria-hidden=\"true\" viewBox=\"0 0 22 6\" class=\"h-1.5 w-5.5 text-foreground/70\"><path d=\"M0 3L22 0.5V5.5Z\" fill=\"currentColor\"></path></svg>Link</li>$both</ul>"
+    "<div class=\"flex items-center justify-between gap-3 bg-background/50 px-3 py-1\">$legend<div class=\"flex shrink-0 items-center gap-1 rounded-lg border border-border/60 bg-popover/90 p-0.5 shadow-xs/5\">${v_button("ghost:icon-xs", "map-zoom", "out", "aria-label=\"Zoom out\"", icon("minus", ""))}${v_button("ghost:icon-xs", "map-zoom", "in", "aria-label=\"Zoom in\"", icon("plus", ""))}${v_button("ghost:icon-xs", "map-fit", "", "aria-label=\"Fit the map to view\"${if held { "" } else { " disabled=\"\"" }}", icon("maximize", ""))}</div></div>"
+}
