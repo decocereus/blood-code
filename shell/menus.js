@@ -1,5 +1,5 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello } from './main.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.hemo, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 Object.assign(extra, {
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },

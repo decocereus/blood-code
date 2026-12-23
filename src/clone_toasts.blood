@@ -1,0 +1,101 @@
+/// What a notice says about a project that is being cloned while the reader is somewhere else. Its own new thread shows the same above the message box.
+namespace hemo
+
+/// `hushed`: projects whose progress the reader looked at. `told`: what was last said of a project, `phase\tstart\tkey`. `shut`: notices put away. `now`: the project the notice is about.
+pub struct CloneSays { hushed: Vec<str>, told: Map<str, str>, shut: Vec<str>, now: str }
+
+pub fn CloneSays.new() -> CloneSays { CloneSays { hushed: [], told: Map.new(), shut: [], now: "" } }
+
+/// What to do with a clone: "hide", "keep" or "show". `was` is what was told before, `now` the same for this moment.
+pub fn clone_does(was: str, now: str, shut: bool, viewing: bool, hushed: bool) -> str {
+    let phase = field_of(now, 0)
+    let quiet = one_of("running done", phase)
+    if viewing || (hushed && quiet) { return "hide" }
+    if was == now { return "keep" }
+    // Put away, it only comes back when the clone fails.
+    if shut && field_of(was, 1) == field_of(now, 1) && (field_of(was, 0) != "running" || phase != "failed") { return "keep" }
+    "show"
+}
+
+priv fn clone_key(c: str) -> str { "${field(c, "phase")}\t${field(c, "startedAt")}\t${field(c, "stage")}:${inner(c, "percent")}:${field(c, "detail")}:${inner(c, "stalled")}:${field(c, "error")}".replace("\n", " ") }
+
+priv fn App.clone_close(mut s: App, id: str) {
+    if s.clones.now != id { return }
+    s.clones.now = ""
+    if one_of("clone-stop clone-open clone-again", s.pages.work.said_do.0) || s.pages.work.said_row.contains("data-act=\"clone-") { s.pages.work.said = ""; s.work_toast() }
+}
+
+/// Whether the notice on the screen is ours.
+priv fn App.clone_ours(s: App) -> bool { !s.clones.now.is_empty() && !s.pages.work.said.is_empty() && (s.pages.work.said_do.0.starts_with("clone-") || s.pages.work.said_row.contains("data-act=\"clone-")) }
+
+/// Called when the machine's list of clones changed and when the reader went somewhere else.
+pub fn App.clones_tell(mut s: App) {
+    if s.talk.news.clones.len() == 0 && s.clones.told.len() == 0 { return }
+    let all: Vec<(str, str)> = []
+    for k in s.talk.news.clones.keys() { all.push((k.clone(), s.talk.news.clones.get(k) ?? "")) }
+    for (id, c) in all {
+        let now = clone_key(c)
+        let viewing = s.open.is_empty() && s.home == id && s.place().is_empty()
+        if viewing && !s.clones.hushed.contains(id) { s.clones.hushed.push(id.clone()) }
+        let what = clone_does(s.clones.told.lookup(id) ?? "", now, s.clones.shut.contains(id), viewing, s.clones.hushed.contains(id))
+        if what == "hide" { s.clone_close(id); let _ = s.clones.told.remove(id); continue }
+        if what == "keep" { continue }
+        // Progress waits while another notice is up.
+        let running = field_of(now, 0) == "running"
+        if running && !s.pages.work.said.is_empty() && !s.clone_ours() { continue }
+        s.clones.told.insert(id.clone(), now)
+        s.clones.shut.retain { x => x != id }
+        s.clones.now = id.clone()
+        s.clone_show(id, c)
+    }
+    let gone: Vec<str> = [k.clone() for k in s.clones.told.keys() if !s.talk.news.clones.contains(k)]
+    for id in gone { if field_of(s.clones.told.lookup(id) ?? "", 0) != "done" { s.clone_close(id) }; let _ = s.clones.told.remove(id) }
+}
+
+priv fn App.clone_show(mut s: App, id: str, c: str) {
+    let name = clone_name(c)
+    match field(c, "phase") {
+        "running" => s.work_offer("Cloning $name\n${clone_step(c)}", "loading", "clone-stop", id, "Cancel", true),
+        "done" => { s.work_offer("Cloned $name\n${field(c, "destinationPath")}", "success", "clone-open", id, "Open project", false); s.dom.tell('J', "workLater", "work-unsaid 8000") },
+        what => {
+            let off = what == "cancelled"
+            let why = if off { field(c, "destinationPath") } else { field(c, "error") }
+            s.work_tell("${if off { "Cancelled cloning $name" } else { "Failed to clone $name" }}\n${if why.is_empty() { "The clone failed." } else { why }}", if off { "info" } else { "error" })
+            s.pages.work.said_row = "<div class=\"flex w-full flex-wrap items-center justify-end gap-1.5 pt-1.5\">${v_button("outline:xs", "clone-remove", id, "", "Remove project")}${v_button("default:xs", "clone-again", id, "", "Retry")}</div>"
+            s.dom.tell('J', "workLater", "work-unsaid 0")
+            s.work_toast()
+        },
+    }
+}
+
+/// The reader put the notice away.
+pub fn App.clones_shut(mut s: App) {
+    if !s.clone_ours() { return }
+    let id = s.clones.now.clone()
+    s.clones.now = ""
+    if !s.clones.shut.contains(id) { s.clones.shut.push(id) }
+}
+
+pub fn App.clones_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "clone-stop" => { let _ = s.ask("comp:clone:cancel clone", "projectClone.cancel", "{\"projectId\":${quote(id)}}") },
+        "clone-again" => { s.clones.hushed.retain { x => x != id }; let _ = s.ask("comp:clone:retry clone", "projectClone.retry", "{\"projectId\":${quote(id)}}") },
+        "clone-open" => {
+            if !s.clones.hushed.contains(id) { s.clones.hushed.push(id.clone()) }
+            s.clone_close(id)
+            s.page_off()
+            s.start_in(id)
+        },
+        // Not forced, so a thread begun since the clone failed is not lost with it.
+        "clone-remove" => { let _ = s.ask("comp:clone:remove project", "orchestration.dispatchCommand", "{\"type\":\"project.delete\",\"commandId\":${quote("blood-${s.now}-clone-remove")},\"projectId\":${quote(id)}}") },
+        _ => { return false },
+    }
+    true
+}
+
+/// `comp:clone:<what was tried>`
+pub fn App.clones_heard(mut s: App, kind: str, ok: bool, why: str) -> bool {
+    if !kind.starts_with("comp:clone:") { return false }
+    if !ok { s.work_tell("Failed to ${kind[11..kind.len()]}\n${if why.is_empty() { "An error occurred." } else { why }}", "error") }
+    true
+}

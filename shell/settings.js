@@ -115,6 +115,11 @@ addEventListener('keydown', e => {
   else if (!typing && e.key.length === 1) { stop(); const now = Date.now(); letters = (now - lettersAt < 700 ? letters : '') + e.key.toLowerCase(); lettersAt = now; const from = letters.length > 1 ? Math.max(i, 0) : i + 1; go([...rows.slice(from), ...rows.slice(0, from)].find(r => r.textContent.trim().toLowerCase().startsWith(letters))) }
 }, true)
 document.addEventListener('mouseover', e => { const r = e.target.closest?.('[data-r=layer] [data-set-menu] [role^=menuitem],[data-r=layer] [data-set-list] [role=option]'); if (!r) return; for (const o of r.closest('[data-set-menu],[data-set-list]').querySelectorAll('[data-highlighted]')) if (o !== r) o.removeAttribute('data-highlighted'); r.setAttribute('data-highlighted', '') }, true)
+// A setting's field that nobody is typing in shows what holds: new values, a reset and a refused one also reach a field that was typed in.
+const level = e => { if (/^[ds]:/.test(e.dataset?.set ?? '') && /^(text|number|textarea)$/.test(e.type) && e !== document.activeElement && e.value !== e.defaultValue) e.value = e.defaultValue }
+new MutationObserver(list => { for (const m of list) level(m.target) }).observe(document, { subtree: true, attributeFilter: ['value'] })
+document.addEventListener('focusout', e => { if (e.target.dataset?.set) setTimeout(level, 50, e.target) })
+document.addEventListener('click', e => { if (e.target.closest?.('[data-act=set-reset]')) setTimeout(() => document.querySelectorAll('textarea[data-set]').forEach(level), 50) })
 document.addEventListener('change', e => { const k = e.target.dataset?.set; if (k) app.event('set-text', k, e.target.value) })
 // A slider shows its value as it moves and is saved once it rests.
 let rest
