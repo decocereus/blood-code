@@ -79,7 +79,7 @@ document.addEventListener('keydown', e => {
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
 let list = [], at, seat = place(), timer, first = location.hash.split('?')[1] ?? ''
 async function pick() {
-  list = await machines(); const want = [localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
+  list = await machines(); const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
   at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
 }
@@ -87,7 +87,7 @@ async function connect() {
   clearTimeout(timer); let mine
   try {
     await pick(); if (!at) return; mine = at; app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
-    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event('open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
+    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
   } catch (e) { if (at !== mine) return; on.E(String(e)); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
 // Takes a socket as the one in use.
