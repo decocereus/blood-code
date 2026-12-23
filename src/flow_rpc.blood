@@ -1,0 +1,476 @@
+/// Workflows counts, agent tools list, workflow script inspection, server health RPCs,
+/// and runtime/workflow + runtime/mcp parity helpers.
+/// Matches upstream T3 Code:
+/// - packages/contracts/src/rpc.ts (`workflows.counts`, `tools.list`, `orchestration.getWorkflowScript`, `server.probe`, `server.reportClientError`)
+/// - packages/contracts/src/workflow.ts (`WorkflowCounts`)
+/// - packages/contracts/src/agentTools.ts (`AgentToolsListInput`, `AgentToolsList`, `McpServerName`)
+/// - packages/contracts/src/orchestrationV2.ts (`OrchestrationV2GetWorkflowScriptInput/Result`)
+/// - packages/contracts/src/server.ts (`ServerReportClientErrorInput`, `ClientErrorSource`)
+/// - packages/client-runtime/src/mcpServerForm.ts (`draftProblemCopy`, `VARIABLE_REFERENCE_HINT`)
+/// - packages/client-runtime/src/mcpApps/host.ts (JSON-RPC validation errors)
+/// - apps/web/src/components/chat/WorkflowOpeningBlock.tsx & ThreadLineageWorkflowRow.tsx
+namespace hemo
+
+// ── 1. workflows.counts ──
+
+@derive(Default)
+pub struct FlowCounts {
+    sub: u64
+    sub_gen: u64
+    want_sub: bool
+    known: bool
+    needs_you: i64
+    active: i64
+    total: i64
+    wrong: str
+}
+
+pub fn App.flow_counts_subscribe(mut s: App) {
+    if s.connect.flow_counts.sub > 0 { let old = s.connect.flow_counts.sub; s.hang_up(old) }
+    s.connect.flow_counts.sub_gen += 1
+    let g = s.connect.flow_counts.sub_gen
+    s.connect.flow_counts.want_sub = true
+    s.connect.flow_counts.wrong = ""
+    s.connect.flow_counts.sub = s.ask("conn:flow:counts:$g", "workflows.counts", "{\"changes\":true}")
+}
+
+pub fn App.flow_counts_unsubscribe(mut s: App) {
+    s.connect.flow_counts.want_sub = false
+    s.connect.flow_counts.sub_gen += 1
+    if s.connect.flow_counts.sub > 0 { let old = s.connect.flow_counts.sub; s.hang_up(old); s.connect.flow_counts.sub = 0 }
+}
+
+pub fn App.flow_counts_heard(mut s: App, gen: u64, raw: str) {
+    if gen != s.connect.flow_counts.sub_gen { return }
+    if raw == "null" {
+        // Terminal empty stream exit: clear active handle so reconnect resubscribes cleanly.
+        s.connect.flow_counts.sub = 0
+        return
+    }
+    s.connect.flow_counts.needs_you = json_i64(raw, "needsYou")
+    s.connect.flow_counts.active = json_i64(raw, "active")
+    s.connect.flow_counts.total = json_i64(raw, "total")
+    s.connect.flow_counts.known = true
+    s.connect.flow_counts.wrong = ""
+}
+
+pub fn App.flow_counts_not(mut s: App, gen: u64, why: str) {
+    if gen != s.connect.flow_counts.sub_gen { return }
+    s.connect.flow_counts.sub = 0
+    s.connect.flow_counts.wrong = why.clone()
+}
+
+pub fn v_flow_counts_badge(c: FlowCounts) -> str {
+    if !c.known || (c.needs_you <= 0 && c.active <= 0) { return "" }
+    if c.needs_you > 0 {
+        "<span aria-label=\"${c.needs_you} waiting on you\" class=\"inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-2xs font-medium text-warning-foreground tabular-nums\">${c.needs_you}</span>"
+    } else {
+        "<span aria-label=\"${c.active} active\" class=\"inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-info/15 px-1 text-2xs font-medium text-info-foreground tabular-nums\">${c.active}</span>"
+    }
+}
+
+// ── 2. tools.list ──
+
+@derive(Default)
+pub struct AgentToolMcp {
+    name: str, summary: str, defined_by: str
+    settings_enabled: bool, enabled: bool
+}
+
+@derive(Default)
+pub struct AgentToolSkill {
+    name: str, description: str, providers: Vec<str>
+    settings_enabled: bool, enabled: bool
+}
+
+pub struct ToolsListState {
+    gen: u64
+    machine: str
+    busy: bool
+    loaded: bool
+    thread_id: str
+    project_id: str
+    mcp_servers: Vec<AgentToolMcp>
+    skills: Vec<AgentToolSkill>
+    error: str
+}
+
+pub fn ToolsListState.new() -> ToolsListState {
+    ToolsListState { gen: 0, machine: "", busy: false, loaded: false, thread_id: "", project_id: "", mcp_servers: [], skills: [], error: "" }
+}
+
+pub fn encode_tools_list_input(thread_id: str, project_id: str) -> str {
+    let parts: Vec<str> = []
+    if !thread_id.is_empty() { parts.push("\"threadId\":${quote(thread_id)}") }
+    if !project_id.is_empty() { parts.push("\"projectId\":${quote(project_id)}") }
+    "{${joined(parts, ",")}}"
+}
+
+pub fn read_agent_tools_list(raw: str) -> (Vec<AgentToolMcp>, Vec<AgentToolSkill>) {
+    let servers: Vec<AgentToolMcp> = []
+    for (_, entry) in json_each(json_at(raw, "mcpServers")) {
+        let name = json_text(entry, "name")
+        if name.is_empty() { continue }
+        servers.push(AgentToolMcp {
+            name,
+            summary: json_text(entry, "summary"),
+            defined_by: json_text(entry, "definedBy"),
+            settings_enabled: json_at(entry, "settingsEnabled") == "true",
+            enabled: json_at(entry, "enabled") == "true",
+        })
+    }
+    let skills: Vec<AgentToolSkill> = []
+    for (_, entry) in json_each(json_at(raw, "skills")) {
+        let name = json_text(entry, "name")
+        if name.is_empty() { continue }
+        let providers = [unquoted(p) for (_, p) in json_each(json_at(entry, "providers"))]
+        skills.push(AgentToolSkill {
+            name,
+            description: json_text(entry, "description"),
+            providers,
+            settings_enabled: json_at(entry, "settingsEnabled") == "true",
+            enabled: json_at(entry, "enabled") == "true",
+        })
+    }
+    (servers, skills)
+}
+
+pub fn App.tools_list_ask(mut s: App, thread_id: str, project_id: str) {
+    let machine = s.machine_id()
+    let target_changed = s.connect.tools.machine != machine || s.connect.tools.thread_id != thread_id || s.connect.tools.project_id != project_id
+    if target_changed {
+        s.connect.tools.mcp_servers = []
+        s.connect.tools.skills = []
+        s.connect.tools.loaded = false
+    }
+    s.connect.tools.gen += 1
+    let g = s.connect.tools.gen
+    s.connect.tools.machine = machine
+    s.connect.tools.busy = true
+    s.connect.tools.error = ""
+    s.connect.tools.thread_id = thread_id.clone()
+    s.connect.tools.project_id = project_id.clone()
+    let _ = s.ask("conn:tools:list:$g", "tools.list", encode_tools_list_input(thread_id, project_id))
+}
+
+pub fn App.tools_list_heard(mut s: App, gen: u64, raw: str) {
+    if gen != s.connect.tools.gen || s.connect.tools.machine != s.machine_id() { return }
+    let (servers, skills) = read_agent_tools_list(raw)
+    s.connect.tools.mcp_servers = servers
+    s.connect.tools.skills = skills
+    s.connect.tools.busy = false
+    s.connect.tools.loaded = true
+    s.connect.tools.error = ""
+}
+
+pub fn App.tools_list_not(mut s: App, gen: u64, why: str) {
+    if gen != s.connect.tools.gen || s.connect.tools.machine != s.machine_id() { return }
+    s.connect.tools.busy = false
+    s.connect.tools.error = if why.is_empty() { "Could not load tools." } else { why.clone() }
+}
+
+// ── 3. orchestration.getWorkflowScript & WorkflowOpeningBlock / ThreadLineageWorkflowRow ──
+
+@derive(Default)
+pub struct WorkflowScriptState {
+    gen: u64
+    machine: str
+    busy: bool
+    thread_id: str
+    script_path: str
+    contents: str
+    truncated: bool
+    expanded: bool
+    error: str
+}
+
+pub fn App.flow_script_ask(mut s: App, thread_id: str, script_path: str) {
+    if thread_id.is_empty() || script_path.is_empty() { return }
+    let machine = s.machine_id()
+    let target_changed = s.connect.flow_script.machine != machine || s.connect.flow_script.thread_id != thread_id || s.connect.flow_script.script_path != script_path
+    if target_changed {
+        s.connect.flow_script.contents = ""
+        s.connect.flow_script.truncated = false
+        s.connect.flow_script.expanded = false
+    }
+    s.connect.flow_script.gen += 1
+    let g = s.connect.flow_script.gen
+    s.connect.flow_script.machine = machine
+    s.connect.flow_script.busy = true
+    s.connect.flow_script.thread_id = thread_id.clone()
+    s.connect.flow_script.script_path = script_path.clone()
+    s.connect.flow_script.error = ""
+    let payload = "{\"threadId\":${quote(thread_id)},\"scriptPath\":${quote(script_path)}}"
+    let _ = s.ask("conn:flow:script:$g", "orchestration.getWorkflowScript", payload)
+}
+
+pub fn App.flow_script_heard(mut s: App, gen: u64, raw: str) {
+    if gen != s.connect.flow_script.gen || s.connect.flow_script.machine != s.machine_id() { return }
+    s.connect.flow_script.busy = false
+    let path = json_text(raw, "scriptPath")
+    if !path.is_empty() { s.connect.flow_script.script_path = path }
+    s.connect.flow_script.contents = json_text(raw, "contents")
+    s.connect.flow_script.truncated = json_at(raw, "truncated") == "true"
+    s.connect.flow_script.error = ""
+}
+
+pub fn App.flow_script_not(mut s: App, gen: u64, why: str) {
+    if gen != s.connect.flow_script.gen || s.connect.flow_script.machine != s.machine_id() { return }
+    s.connect.flow_script.busy = false
+    s.connect.flow_script.error = why.clone()
+}
+
+/// Renders `WorkflowOpeningBlock.tsx` header + foldable script block with verbatim T3 Code strings.
+pub fn v_workflow_opening_block(title: str, description: str, agents_label: str, script: str, expanded: bool) -> str {
+    let desc = if description.is_empty() { "" } else { "<p class=\"text-xs text-muted-foreground\" data-thread-find-text=\"true\">${esc(description)}</p>" }
+    let agents = if agents_label.is_empty() { "" } else { "<span aria-live=\"polite\" class=\"shrink-0 text-2xs tabular-nums text-muted-foreground\">${esc(agents_label)}</span>" }
+    let toggle = if script.is_empty() { "" } else {
+        "<div class=\"-ms-1\">${v_button("ghost-muted:xs", "flow-script-toggle", "", "aria-expanded=\"${yes(expanded)}\"", if expanded { "Show less" } else { "Show full script" })}</div>"
+    }
+    let code = if script.is_empty() { "" } else {
+        "<div class=\"relative${if expanded { "" } else { " max-h-44 overflow-hidden" }}\" data-thread-find-text=\"true\"><pre class=\"overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs\"><code>${esc(script)}</code></pre></div>$toggle"
+    }
+    "<section aria-label=\"Workflow started: ${esc(title)}\" class=\"flex min-w-0 flex-col gap-3 px-1 py-0.5\" data-workflow-opening=\"\"><header class=\"flex min-w-0 items-start gap-2\">${icon("workflow", "mt-0.5 size-3.5 shrink-0 text-muted-foreground")}<div class=\"flex min-w-0 flex-1 flex-col gap-0.5\"><p class=\"text-2xs font-medium text-muted-foreground\">Workflow started</p><h3 dir=\"auto\" class=\"truncate text-sm font-medium text-foreground\" data-thread-find-text=\"true\">${esc(title)}</h3>$desc</div>$agents</header>$code</section>"
+}
+
+pub fn workflow_phase_status_label(status: str) -> str {
+    match status {
+        "running" => "running",
+        "failed" => "failed",
+        "stopped" => "stopped",
+        "done" => "done",
+        _ => "not started",
+    }
+}
+
+pub fn workflow_phase_agents_label(settled: i64, total: i64) -> str {
+    if total == 1 { "$settled/$total agent" } else { "$settled/$total agents" }
+}
+
+pub fn v_workflow_lineage_stop_label() -> str { "Stop entire workflow" }
+pub fn v_workflow_lineage_empty_label() -> str { "No agents yet" }
+
+// ── 4. server.probe & server.reportClientError ──
+
+pub const SERVER_PROBE_TIMEOUT_MS: i64 = 10000
+
+@derive(Default)
+pub struct ServerHealth {
+    probe_gen: u64
+    probe_req: u64
+    probe_machine: str
+    probing: bool
+    probe_sent_at: i64
+    last_probe_at: i64
+    last_server_time: str
+    latency_ms: i64
+    clock_skew_ms: i64
+    has_skew: bool
+    probe_ok: bool
+    probe_error: str
+    /// Count of client error reports queued vs dropped by server.
+    reports_sent: i64
+    reports_queued: i64
+    last_report_error: str
+}
+
+/// Starts a correlated `server.probe` request with an explicit millisecond timestamp.
+pub fn App.server_probe_at(mut s: App, now_ms: i64) {
+    if s.connect.health.probe_req > 0 { let old = s.connect.health.probe_req; s.hang_up(old) }
+    s.connect.health.probe_gen += 1
+    let g = s.connect.health.probe_gen
+    s.connect.health.probe_machine = s.machine_id()
+    s.connect.health.probing = true
+    s.connect.health.probe_sent_at = now_ms
+    s.connect.health.probe_error = ""
+    s.connect.health.probe_req = s.ask("conn:health:probe:$g", "server.probe", "{}")
+}
+
+pub fn App.server_probe(mut s: App) {
+    let now_ms = s.now
+    s.server_probe_at(now_ms)
+}
+
+pub fn App.server_probe_heard_at(mut s: App, gen: u64, raw: str, now_ms: i64) {
+    if gen != s.connect.health.probe_gen || s.connect.health.probe_machine != s.machine_id() { return }
+    s.connect.health.probing = false
+    s.connect.health.probe_req = 0
+    s.connect.health.probe_ok = true
+    s.connect.health.probe_error = ""
+    s.connect.health.last_probe_at = now_ms
+    s.connect.health.latency_ms = if now_ms >= s.connect.health.probe_sent_at && s.connect.health.probe_sent_at > 0 { now_ms - s.connect.health.probe_sent_at } else { 0 }
+    let srv_time = json_text(raw, "serverTime")
+    s.connect.health.last_server_time = srv_time.clone()
+    let srv_ms = if !srv_time.is_empty() { iso_ms(srv_time) } else { 0 }
+    if srv_ms > 0 && now_ms > 0 {
+        s.connect.health.clock_skew_ms = srv_ms - now_ms
+        s.connect.health.has_skew = true
+    } else {
+        s.connect.health.clock_skew_ms = 0
+        s.connect.health.has_skew = false
+    }
+}
+
+pub fn App.server_probe_heard(mut s: App, gen: u64, raw: str) {
+    let now_ms = s.now
+    s.server_probe_heard_at(gen, raw, now_ms)
+}
+
+pub fn App.server_probe_not(mut s: App, gen: u64, why: str) {
+    if gen != s.connect.health.probe_gen || s.connect.health.probe_machine != s.machine_id() { return }
+    s.connect.health.probing = false
+    s.connect.health.probe_req = 0
+    s.connect.health.probe_ok = false
+    s.connect.health.clock_skew_ms = 0
+    s.connect.health.has_skew = false
+    s.connect.health.probe_error = if why.is_empty() { "The environment did not answer in time." } else { why.clone() }
+}
+
+/// Cancels an in-flight probe that exceeded `SERVER_PROBE_TIMEOUT_MS` at `now_ms` and clears stale skew.
+pub fn App.server_probe_tick_at(mut s: App, now_ms: i64) {
+    if !s.connect.health.probing || s.connect.health.probe_sent_at <= 0 { return }
+    if now_ms - s.connect.health.probe_sent_at < SERVER_PROBE_TIMEOUT_MS { return }
+    if s.connect.health.probe_req > 0 { let old = s.connect.health.probe_req; s.hang_up(old) }
+    s.connect.health.probe_gen += 1
+    s.connect.health.probe_req = 0
+    s.connect.health.probing = false
+    s.connect.health.probe_ok = false
+    s.connect.health.clock_skew_ms = 0
+    s.connect.health.has_skew = false
+    s.connect.health.probe_error = "The environment did not answer in time."
+}
+
+pub fn App.server_probe_tick(mut s: App) {
+    let now_ms = s.now
+    s.server_probe_tick_at(now_ms)
+}
+
+/// Validates `ServerReportClientErrorInput.errorTag`: `^[A-Za-z_$][\w$.]{0,63}$`.
+pub fn validate_client_error_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 64 { return false }
+    let b0 = tag.byte(0)
+    let first_ok = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_' || b0 == '$'
+    if !first_ok { return false }
+    for i in 1..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates one frame in `ServerReportClientErrorInput.appFrames`:
+/// `^(?:apps|packages|dist|assets)/[A-Za-z0-9_./-]{1,200}(?::\d{1,7})?$`.
+pub fn validate_client_app_frame(frame: str) -> bool {
+    let prefix_len: u64 = if frame.starts_with("apps/") { 5 }
+        else if frame.starts_with("packages/") { 9 }
+        else if frame.starts_with("dist/") { 5 }
+        else if frame.starts_with("assets/") { 7 }
+        else { return false }
+    let rest: str = frame[prefix_len..frame.len()].clone()
+    let colon = rest.find(":") ?? rest.len()
+    let path_part: str = rest[0..colon].clone()
+    if path_part.is_empty() || path_part.len() > 200 { return false }
+    for i in 0..path_part.len() {
+        let b = path_part.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '/' || b == '-'
+        if !ok { return false }
+    }
+    if colon < rest.len() {
+        let line_part: str = rest[colon + 1..rest.len()].clone()
+        if line_part.is_empty() || line_part.len() > 7 { return false }
+        for i in 0..line_part.len() {
+            let b = line_part.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+    }
+    true
+}
+
+pub fn encode_report_client_error(runtime: str, source: str, error_tag: str, frames: Vec<str>) -> Option<str> {
+    if runtime != "web" && runtime != "desktop" { return .None }
+    if !one_of("window.error window.unhandledrejection router.error react.error_boundary", source) { return .None }
+    if !validate_client_error_tag(error_tag) { return .None }
+    let valid_frames: Vec<str> = []
+    for f in frames {
+        if valid_frames.len() >= 8 { break }
+        if validate_client_app_frame(f) { valid_frames.push(quote(f)) }
+    }
+    if valid_frames.is_empty() {
+        .Some("{\"runtime\":${quote(runtime)},\"source\":${quote(source)},\"errorTag\":${quote(error_tag)}}")
+    } else {
+        .Some("{\"runtime\":${quote(runtime)},\"source\":${quote(source)},\"errorTag\":${quote(error_tag)},\"appFrames\":[${joined(valid_frames, ",")}]}")
+    }
+}
+
+pub fn App.report_client_error(mut s: App, runtime: str, source: str, error_tag: str, frames: Vec<str>) -> bool {
+    let .Some(payload) = encode_report_client_error(runtime, source, error_tag, frames) else { return false }
+    s.connect.health.reports_sent += 1
+    let _ = s.ask("conn:health:error", "server.reportClientError", payload)
+    true
+}
+
+pub fn App.server_report_error_heard(mut s: App, raw: str) {
+    if raw.trim() == "true" { s.connect.health.reports_queued += 1 }
+    s.connect.health.last_report_error = ""
+}
+
+pub fn App.server_report_error_not(mut s: App, why: str) {
+    s.connect.health.last_report_error = why.clone()
+}
+
+// ── 5. runtime/mcp form validation & MCP Apps host JSON-RPC validation copy ──
+
+pub const MCP_VARIABLE_REFERENCE_HINT: str = "Write $${NAME} to read a value from the environment's variables instead of saving it here."
+
+/// Matches `McpServerName` in `packages/contracts/src/agentTools.ts`.
+pub fn mcp_server_name_valid(name: str) -> bool {
+    let s = name.trim()
+    if s.is_empty() || s.len() > 48 || s == "t3-code" || s == "t3-code-direct" { return false }
+    let b0 = s.byte(0)
+    if b0 < 'a' || b0 > 'z' { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+pub fn mcp_reserved_server_name_error(name: str) -> str {
+    if name == "t3-code" || name == "t3-code-direct" { "\"$name\" is reserved for T3 Code." } else { "" }
+}
+
+/// Verbatim validation copy from `packages/client-runtime/src/mcpServerForm.ts`.
+pub fn mcp_draft_problem_copy(field: str, reason: str) -> str {
+    match field {
+        "name" => if reason == "taken" { "T3 Code already has a server with this name." } else { "Use lowercase letters, digits, - and _, starting with a letter." },
+        "command" => "Enter the command that starts the server.",
+        "url" => if reason == "missing" { "Enter the server's URL." } else { "Enter an http:// or https:// URL." },
+        "clientId" => "Enter the client ID you registered.",
+        "issuer" | "tokenEndpoint" => "Enter an http:// or https:// URL.",
+        "variable" => match reason {
+            "name" => "Give it a name without spaces.",
+            "duplicate" => "This name is already used above.",
+            _ => "Enter a value, or remove it.",
+        },
+        _ => "",
+    }
+}
+
+/// Verbatim JSON-RPC error strings from `packages/client-runtime/src/mcpApps/host.ts`.
+pub fn mcp_app_host_error(code: str, method: str) -> str {
+    match code {
+        "too-many" => "Too many requests in flight.",
+        "tools-call" => "tools/call needs a tool name and object arguments.",
+        "resources-read" => "resources/read needs a uri.",
+        "open-link" => "Only http(s) links can be opened.",
+        "message-role" => "Only text messages from the user role are supported.",
+        "message-empty" => "ui/message needs non-empty text.",
+        "model-context" => "Model context needs content blocks or an object of structured content.",
+        "download-file" => "ui/download-file needs embedded resources or resource links.",
+        "params-json" => "Params must be JSON.",
+        "too-large" => "Message too large.",
+        "method-not-found" => "Method not found: $method",
+        _ => "Request failed.",
+    }
+}

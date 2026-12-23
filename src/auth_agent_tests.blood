@@ -1,0 +1,144 @@
+namespace hemo
+
+priv fn auth_sample_details() -> str {
+    "{\"clientName\":\"Claude Desktop\",\"environmentHost\":\"mini.local:3773\",\"redirectHost\":\"127.0.0.1:41234\",\"csrfToken\":\"csrf-1\",\"oneClickAccess\":[\"read-only\",\"approval-required\",\"auto\"]}"
+}
+
+test "parse_mcp_approval_code handles valid codes and rejects non-ASCII 12-byte inputs without trapping" {
+    let (acc, norm) = parse_mcp_approval_code("auto-q8rz3nwd5ktc")
+    assert acc == "auto" && norm == "AUTO-Q8RZ3NWD5KTC"
+    assert parse_mcp_approval_code("READ-23456789ABCD").0 == "read-only"
+    assert parse_mcp_approval_code("SUPERVISED-23456789ABCD").0 == "approval-required"
+    assert parse_mcp_approval_code("EDITS-23456789ABCD").0 == "auto-accept-edits"
+    assert parse_mcp_approval_code("FULL-23456789ABCD").0 == "full-access"
+    assert parse_mcp_approval_code("AUTO-000000000000").0.is_empty()
+    assert parse_mcp_approval_code("AUTO-SHORT").0.is_empty()
+    // Regression: 12-byte multibyte UTF-8 tokens must reject safely without slicing mid-codepoint!
+    assert parse_mcp_approval_code("AUTO-éééééé").0.is_empty()
+    assert parse_mcp_approval_code("AUTO-🦀🦀🦀").0.is_empty()
+    assert parse_mcp_approval_code("ÄUTO-23456789ABCD").0.is_empty()
+
+    assert resolve_mcp_access("", "", false) == "read-only"
+    assert resolve_mcp_access("", "", true) == "auto"
+    assert resolve_mcp_access("full-access", "auto-accept-edits", false) == "auto-accept-edits"
+    assert resolve_mcp_access("read-only", "approval-required", false) == "read-only"
+}
+
+test "agent_redirect_url and is_loopback_host block adversarial spoofing" {
+    assert is_loopback_host("localhost") && is_loopback_host("localhost:3000")
+    assert is_loopback_host("127.0.0.1") && is_loopback_host("127.255.0.1:8080")
+    assert is_loopback_host("[::1]") && is_loopback_host("[::1]:8080")
+    // Adversarial loopback bypasses MUST be rejected:
+    assert !is_loopback_host("127.evil.com")
+    assert !is_loopback_host("127.0.0.1.evil.com")
+    assert !is_loopback_host("127.999.0.1")
+    assert !is_loopback_host("127.0.1")
+    assert !is_loopback_host("foo.localhost")
+    assert !is_loopback_host("[::1]@evil.com")
+    assert !is_loopback_host("[::1]evil.com")
+    assert !is_loopback_host("[::1]:99999")
+
+    assert agent_redirect_url("https://claude.ai/callback?code=1") == .Some("https://claude.ai/callback?code=1")
+    assert agent_redirect_url("https://[2001:db8::1]:8443/cb") == .Some("https://[2001:db8::1]:8443/cb")
+    assert agent_redirect_url("https://[::ffff:127.0.0.1]/cb") == .Some("https://[::ffff:127.0.0.1]/cb")
+    assert agent_redirect_url("https://192.168.1.10/cb") == .Some("https://192.168.1.10/cb")
+    assert agent_redirect_url("http://127.0.0.1:4000/cb") == .Some("http://127.0.0.1:4000/cb")
+    assert agent_redirect_url("http://localhost:8080/cb") == .Some("http://localhost:8080/cb")
+    assert agent_redirect_url("http://[::1]:8080/cb") == .Some("http://[::1]:8080/cb")
+    // Adversarial redirect URLs, malformed IPv6, and malformed numeric hosts MUST be refused:
+    assert agent_redirect_url("http://127.evil.com/cb") is .None
+    assert agent_redirect_url("http://[::1]@evil.com/cb") is .None
+    assert agent_redirect_url("https://evil.com\\@localhost/cb") is .None
+    assert agent_redirect_url("https://user@evil.com/cb") is .None
+    assert agent_redirect_url("https://bad..host/cb") is .None
+    assert agent_redirect_url("https://[:::]/cb") is .None
+    assert agent_redirect_url("https://[1::2::3]/cb") is .None
+    assert agent_redirect_url("https://[12345::1]/cb") is .None
+    assert agent_redirect_url("https://[::ffff:999.0.0.1]/cb") is .None
+    assert agent_redirect_url("https://999.999.999.999/cb") is .None
+    assert agent_redirect_url("https://127.1/cb") is .None
+    assert agent_redirect_url("https://12345/cb") is .None
+    assert agent_redirect_url("https://0x7f.1/cb") is .None
+    assert agent_redirect_url("https://foo.123/cb") is .None
+    assert agent_redirect_url("http://evil.example/cb") is .None
+    assert agent_redirect_url("javascript:alert(1)") is .None
+}
+
+test "approve-agent ignores incoming armed, requires timer arming, and clears state on account change" {
+    let a = AuthAgent.new()
+    a.begin("approve", "{}")
+    assert v_approve_agent_page(a).contains("This sign-in link is incomplete")
+
+    a.begin("approve", "{\"environmentId\":\"env-1\",\"framed\":true}")
+    assert v_approve_agent_page(a).contains("Open this page in its own window")
+
+    a.begin("approve", "{\"environmentId\":\"env-1\",\"clerkFailed\":true}")
+    assert v_approve_agent_page(a).contains("Could not load sign-in")
+
+    a.begin("approve", "{\"environmentId\":\"env-1\",\"clerkLoaded\":false}")
+    assert v_approve_agent_page(a).contains("Connecting to T3 Connect")
+
+    a.begin("approve", "{\"environmentId\":\"env-1\",\"clerkLoaded\":true,\"signedIn\":false}")
+    assert v_approve_agent_page(a).contains("Sign in to approve")
+
+    // Even if incoming JSON attempts armed:true, begin() starts disarmed
+    a.begin("approve", "{\"environmentId\":\"env-1\",\"environmentUrl\":\"https://mini.t3.codes\",\"environmentLabel\":\"Mac mini\",\"query\":\"client_id=abc\",\"clerkLoaded\":true,\"signedIn\":true,\"sessionReady\":true,\"accountId\":\"u1\",\"armed\":true,\"details\":${auth_sample_details()}}")
+    assert !a.armed && !a.can_approve()
+    a.requested_access = "auto"
+    assert !a.can_approve()
+    // Arming for the active generation enables Approve
+    a.armed = true
+    assert a.can_approve()
+    assert v_approve_agent_page(a).contains("Approve Auto")
+
+    // Framed or signed-out state blocks decision_allowed even if ready/armed
+    a.framed = true
+    assert !a.decision_allowed() && !a.can_approve()
+    a.framed = false
+
+    // Stale answer from earlier generation is ignored
+    let stale_gen = a.request_gen - 1
+    let _ = a.apply_answer("decide", "{\"gen\":$stale_gen,\"kind\":\"error\",\"message\":\"stale\"}")
+    assert a.error_message.is_empty()
+}
+
+test "connect-agent renders code field, ceiling, and front route account-change reset end-to-end" {
+    let s = App.new()
+    s.event("front", "connect-agent", "{\"details\":{\"clientName\":\"Poke\",\"environmentHost\":\"box.example\",\"redirectHost\":\"poke.com\",\"csrfToken\":\"c1\",\"oneClickAccess\":[\"read-only\"],\"runtimeModeCeiling\":{\"organization\":\"Acme\",\"maxRuntimeMode\":\"auto-accept-edits\"}}}")
+    assert !s.connect.front.auth.armed
+    let gen = s.connect.front.auth.request_gen
+    // Wrong generation cannot arm
+    assert s.front_event("agent-arm", "${gen + 99}", "on") && !s.connect.front.auth.armed
+    assert s.front_event("agent-arm", "$gen", "on") && s.connect.front.auth.armed
+    let html = v_connect_agent_page(s.connect.front.auth)
+    assert html.contains("Connect Poke") && html.contains("whoever runs it gets this access")
+    assert html.contains("Acme limits threads to Auto-accept edits.") && html.contains("Approve Read only")
+
+    assert s.front_event("agent-code", "", "EDITS-23456789ABCD")
+    assert v_connect_agent_page(s.connect.front.auth).contains("Approve Auto-accept edits")
+
+    // Account switch resets prior details, codes, and armed state, and Blood initiates agentLoad with its own gen
+    s.event("front", "approve-agent", "{\"environmentId\":\"env-1\",\"clerkLoaded\":false,\"signedIn\":false,\"sessionReady\":false}")
+    // Clerk loading -> in transition: Blood bumps gen and emits agentLoad with that exact gen
+    assert s.front_event("agent-clerk", "", "{\"loaded\":false,\"failed\":false,\"signedIn\":false,\"sessionReady\":false,\"accountId\":\"\"}")
+    let g_before_in = s.connect.front.auth.request_gen
+    assert s.front_event("agent-clerk", "", "{\"loaded\":true,\"failed\":false,\"signedIn\":true,\"sessionReady\":true,\"accountId\":\"u1\"}")
+    let g_load = s.connect.front.auth.request_gen
+    assert g_load > g_before_in && s.connect.front.auth.status == "loading"
+    // Loading details with malformed redirectHost fails closed
+    assert s.front_event("agent-loaded", "", "{\"gen\":$g_load,\"kind\":\"details\",\"details\":{\"clientName\":\"Bad\",\"environmentHost\":\"mini\",\"redirectHost\":\"[:::]\",\"csrfToken\":\"c1\",\"oneClickAccess\":[\"auto\"]}}")
+    assert s.connect.front.auth.status == "invalid" && s.connect.front.auth.invalid_message == AUTH_AGENT_UNSAFE_REDIRECT
+
+    // Reload cleanly with valid host
+    assert s.front_event("agent-clerk", "", "{\"loaded\":true,\"failed\":false,\"signedIn\":true,\"sessionReady\":true,\"accountId\":\"u2\"}")
+    let g2 = s.connect.front.auth.request_gen
+    assert g2 > g_load
+    assert s.front_event("agent-loaded", "", "{\"gen\":$g2,\"kind\":\"details\",\"details\":${auth_sample_details()}}")
+    assert s.connect.front.auth.status == "ready" && !s.connect.front.auth.armed
+    assert s.front_event("agent-arm", "$g2", "on") && s.connect.front.auth.armed
+
+    // Missing Clerk config (`missing: true`) explicitly enters failed state
+    assert s.front_event("agent-clerk", "", "{\"loaded\":true,\"failed\":true,\"missing\":true,\"signedIn\":false,\"sessionReady\":false,\"accountId\":\"\"}")
+    assert s.connect.front.auth.clerk_failed && !s.connect.front.auth.armed && !s.connect.front.auth.decision_allowed()
+    assert v_approve_agent_page(s.connect.front.auth).contains("Could not load sign-in")
+}

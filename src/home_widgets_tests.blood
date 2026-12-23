@@ -1,0 +1,148 @@
+namespace hemo
+
+priv fn hw_out(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+// Note: element 0 is an unknown future type, so list is wire_index 3, counter is wire_index 4, row is wire_index 5!
+priv const HW_SAMPLE: str = "{\"widgets\":[{\"id\":\"w1\",\"title\":\"PR Dashboard\",\"threadId\":\"t-99\",\"createdAt\":\"2026-12-23T08:00:00.000Z\",\"updatedAt\":\"2026-12-23T08:05:00.000Z\",\"elements\":[{\"type\":\"future_unknown_type\",\"foo\":1},{\"type\":\"text\",\"text\":\"3 open\",\"style\":\"metric\",\"tone\":\"accent\"},{\"type\":\"gauge\",\"label\":\"CI Pass\",\"value\":0.75},{\"type\":\"list\",\"toggleable\":true,\"items\":[{\"text\":\"Fix tests\",\"done\":false},{\"text\":\"Merge PR\",\"done\":true,\"detail\":\"#42\"}]},{\"type\":\"counter\",\"label\":\"Retries\",\"value\":2,\"step\":3},{\"type\":\"row\",\"items\":[{\"type\":\"text\",\"text\":\"Left\"},{\"type\":\"button\",\"label\":\"Refresh\",\"action\":{\"type\":\"prompt\",\"text\":\"Refresh PRs\"}}]}]}]}"
+
+test "home widgets preserve original wire indices when unknown elements precede known ones" {
+    let list = read_home_widgets_snapshot(HW_SAMPLE)
+    assert list.len() == 1
+    let w = list[0].clone()
+    assert w.elements.len() == 5
+    // Element 0 was skipped, so surviving elements keep wire indices 1..5!
+    assert w.elements[0].wire_index == 1 && w.elements[0].kind == "text"
+    assert w.elements[1].wire_index == 2 && w.elements[1].kind == "gauge"
+    assert w.elements[2].wire_index == 3 && w.elements[2].kind == "list"
+    assert w.elements[3].wire_index == 4 && w.elements[3].kind == "counter"
+    assert w.elements[4].wire_index == 5 && w.elements[4].kind == "row"
+    assert w.elements[4].row_items[1].wire_index == 1 && w.elements[4].row_items[1].kind == "button"
+    assert home_widget_summary(w) == "3 open · CI Pass · Fix tests, Merge PR · Retries 2 · Left · Refresh"
+}
+
+test "home widgets optimistic edits roll back cleanly on failure or applied:0 without reverting later taps" {
+    let s = App.new()
+    s.home_widgets_subscribe()
+    let g = s.connect.widgets.sub_gen
+    let _ = hw_out(mut s)
+    s.home_widgets_answer("sub:$g", HW_SAMPLE)
+
+    // Tap 1: toggle list item at wire_index 3, item 0
+    assert s.home_widgets_event("hw-toggle", "w1\t3\t0", "")
+    let w1 = hw_out(mut s)
+    assert w1.contains("\"element\":3,\"item\":0,\"text\":\"Fix tests\",\"done\":true")
+    let req1 = s.connect.widgets.next_edit_id
+
+    // Tap 2: step counter at wire_index 4 (2 + 3 = 5)
+    assert s.home_widgets_event("hw-inc", "w1\t4", "")
+    let w2 = hw_out(mut s)
+    assert w2.contains("\"element\":4,\"label\":\"Retries\",\"value\":5")
+    let req2 = s.connect.widgets.next_edit_id
+
+    // Authoritative snapshot was NOT mutated in place!
+    assert !s.connect.widgets.authoritative[0].elements[2].items[0].done
+    assert s.connect.widgets.authoritative[0].elements[3].counter_value == 2
+    // Effective widget reflects BOTH pending taps
+    let .Some(eff) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert eff.elements[2].items[0].done && eff.elements[3].counter_value == 5
+
+    // Server answers applied:0 for req1 -> rolls back ONLY req1, keeping req2!
+    s.home_widgets_answer("edits:$req1:w1", "{\"applied\":0}")
+    let .Some(after_zero) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert !after_zero.elements[2].items[0].done && after_zero.elements[3].counter_value == 5
+
+    // Server fails req2 -> rolls back req2 cleanly
+    s.home_widgets_ended("edits:$req2:w1", "Conflict")
+    let .Some(after_fail) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert after_fail.elements[3].counter_value == 2 && s.connect.widgets.pending_edits.is_empty()
+}
+
+test "home widgets checked counter bounds, row buttons as real buttons, and typed action dispatch" {
+    assert checked_counter_step(HW_MAX_SAFE_INT, 1, 1) is .None
+    assert checked_counter_step(HW_MIN_SAFE_INT, -1, 1) is .None
+    assert checked_counter_step(10, 2, 3) == .Some(16)
+
+    let s = App.new()
+    s.home_widgets_subscribe()
+    let g = s.connect.widgets.sub_gen
+    s.home_widgets_answer("sub:$g", HW_SAMPLE)
+
+    // Row button renders as a real <button> with typed data-id (not <span>!)
+    let card = s.v_home_widget_card("w1")
+    assert card.contains("<button") && card.contains("data-act=\"hw-action\" data-id=\"row\tw1\t5\t1\"")
+
+    // Clicking the row prompt button dispatches message.dispatch to widget.thread_id
+    let _ = hw_out(mut s)
+    assert s.home_widgets_event("hw-action", "row\tw1\t5\t1", "")
+    let sent = hw_out(mut s)
+    assert sent.contains("orchestration.dispatchCommand") && sent.contains("message.dispatch") && sent.contains("t-99") && sent.contains("Refresh PRs")
+}
+
+test "home widgets enforce toggleable, operate scope, error states, and machine reset" {
+    let s = App.new()
+    s.home_widgets_subscribe()
+    let g = s.connect.widgets.sub_gen
+    s.home_widgets_ended("sub:$g", "Method not found: homeWidgets.subscribe")
+    assert s.connect.widgets.unsupported
+    assert s.v_home_widgets_page("Mac mini", true).contains("This environment's server does not support Home Screen widgets yet.")
+
+    // Re-subscribe and deliver via App.frame wire round-trip
+    s.home_widgets_subscribe()
+    let sub_id = s.connect.widgets.sub
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"$sub_id\",\"values\":[$HW_SAMPLE]}"))?
+    assert s.connect.widgets.loaded && s.connect.widgets.authoritative.len() == 1
+
+    // Machine-local reset hangs up active stream and clears state
+    let _ = hw_out(mut s)
+    s.connect_reset_machine_local()
+    assert hw_out(mut s).contains("\"_tag\":\"Interrupt\"")
+    assert s.connect.widgets.sub == 0 && !s.connect.widgets.loaded && s.connect.widgets.authoritative.is_empty()
+}
+
+test "home widgets handle reversed acks (2->5->8), intervening snapshots on independent fields, and disconnect cleanup" {
+    let s = App.new()
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"Mini\",\"about\":\"\",\"on\":true}]")
+    s.home_widgets_subscribe()
+    let g = s.connect.widgets.sub_gen
+    s.home_widgets_answer("sub:$g", HW_SAMPLE)
+
+    // Two consecutive counter increments: 2 -> 5 (req1) -> 8 (req2)
+    assert s.home_widgets_event("hw-inc", "w1\t4", "")
+    let req1 = s.connect.widgets.next_edit_id
+    assert s.home_widgets_event("hw-inc", "w1\t4", "")
+    let req2 = s.connect.widgets.next_edit_id
+    let .Some(w_pre) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert w_pre.elements[3].counter_value == 8
+
+    // Reversed ack: req2 (value=8) arrives FIRST while req1 (value=5) is still pending!
+    s.home_widgets_answer("edits:$req2:w1", "{\"applied\":1,\"updatedAt\":\"2026-12-23T08:06:00.000Z\"}")
+    // Effective value MUST stay 8 (older req1=5 must NOT overlay 5 over 8!)
+    let .Some(w_rev) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert w_rev.elements[3].counter_value == 8
+    // Late ack for older req1 arrives -> authoritative MUST remain 8!
+    s.home_widgets_answer("edits:$req1:w1", "{\"applied\":1,\"updatedAt\":\"2026-12-23T08:05:30.000Z\"}")
+    assert s.connect.widgets.authoritative[0].elements[3].counter_value == 8
+    let .Some(w_late) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert w_late.elements[3].counter_value == 8
+
+    // Start an independent counter increment (8 -> 11) while a newer snapshot updates the checklist item!
+    assert s.home_widgets_event("hw-inc", "w1\t4", "")
+    let req3 = s.connect.widgets.next_edit_id
+    let .Some(w_inc) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert w_inc.elements[3].counter_value == 11
+    let newer_snap = HW_SAMPLE.replace("\"updatedAt\":\"2026-12-23T08:05:00.000Z\"", "\"updatedAt\":\"2026-12-23T08:07:00.000Z\"").replace("\"done\":false", "\"done\":true").replace("\"value\":2", "\"value\":8")
+    s.home_widgets_answer("sub:$g", newer_snap)
+    // Snapshot's checklist update applied AND independent in-flight counter edit (11) retained!
+    let .Some(merged) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert merged.elements[2].items[0].done && merged.elements[3].counter_value == 11 && req3 > 0
+
+    // Socket disconnect clears unresolved pending edits so stale taps don't linger across reconnects
+    s.event("conn-lost", "m1", "")
+    let .Some(w_disc) = s.connect.widgets.effective_widget("w1") else { assert false; return }
+    assert s.connect.widgets.pending_edits.is_empty() && w_disc.elements[3].counter_value == 8
+}

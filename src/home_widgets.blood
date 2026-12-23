@@ -1,0 +1,756 @@
+/// Home Screen widgets: state, `homeWidgets.subscribe` / `homeWidgets.applyEdits` / `homeWidgets.delete` RPCs,
+/// wire-index-preserving element decoding, non-destructive optimistic edits with rollback, and view rendering.
+/// Matches upstream T3 Code:
+/// - packages/contracts/src/homeWidget.ts
+/// - packages/contracts/src/rpc.ts
+/// - packages/client-runtime/src/state/server.ts
+/// - apps/web/src/components/chat/TimelineAssistantRows.tsx
+/// - apps/mobile-nitro/src/features/settings/HomeWidgetsScreen.tsx
+/// - apps/mobile-nitro/src/features/thread/HomeWidgetCard.tsx
+namespace hemo
+
+pub const HW_MAX_SAFE_INT: i64 = 9007199254740991
+pub const HW_MIN_SAFE_INT: i64 = -9007199254740991
+
+@derive(Default)
+pub struct HomeWidgetListItem { wire_index: i64, text: str, detail: str, has_done: bool, done: bool }
+
+@derive(Default)
+pub struct HomeWidgetAction { kind: str, url: str, text: str, task_id: str }
+
+/// Element inside a `row` (`text`, `gauge`, or `button`). Kept flat and non-recursive.
+@derive(Default)
+pub struct HomeWidgetRowItem {
+    wire_index: i64
+    kind: str, text: str, style: str, tone: str
+    label: str, value: f64, value_text: str
+    action: HomeWidgetAction
+}
+
+/// Top-level element of a `HomeWidget` (`text`, `gauge`, `list`, `row`, `button`, `counter`).
+/// `wire_index` preserves the exact original array index from the server even when unknown sibling elements are skipped.
+@derive(Default)
+pub struct HomeWidgetEl {
+    wire_index: i64
+    kind: str, text: str, style: str, tone: str
+    label: str, gauge_value: f64, value_text: str
+    items: Vec<HomeWidgetListItem>, toggleable: bool
+    row_items: Vec<HomeWidgetRowItem>
+    action: HomeWidgetAction
+    counter_value: i64, step: i64
+}
+
+@derive(Default)
+pub struct HomeWidget {
+    id: str, title: str, elements: Vec<HomeWidgetEl>
+    thread_id: str, created_at: str, updated_at: str
+}
+
+@derive(Default)
+pub struct HomeWidgetItemEdit { element: i64, item: i64, text: str, done: bool }
+
+@derive(Default)
+pub struct HomeWidgetCounterEdit { element: i64, label: str, value: i64 }
+
+/// One in-flight optimistic edit request, layered over `authoritative` until acked/rolled back.
+@derive(Default)
+pub struct PendingWidgetEdit {
+    req_id: u64
+    widget_id: str
+    base_updated_at: str
+    items: Vec<HomeWidgetItemEdit>
+    counters: Vec<HomeWidgetCounterEdit>
+}
+
+pub struct HomeWidgets {
+    sub: u64
+    sub_gen: u64
+    want_sub: bool
+    loaded: bool
+    unsupported: bool
+    interrupted: bool
+    error: str
+    /// Authoritative server snapshot — NEVER mutated in place by local taps.
+    authoritative: Vec<HomeWidget>
+    /// Request-scoped optimistic edits overlaid in order on top of `authoritative`.
+    pending_edits: Vec<PendingWidgetEdit>
+    /// Highest acknowledged `req_id` per edited field key, preventing reversed acks from re-applying stale values.
+    applied_seq: Map<str, u64>
+    next_edit_id: u64
+    /// Widget id awaiting delete confirmation.
+    confirm_delete: str
+    /// Widget id currently being deleted via `homeWidgets.delete`.
+    deleting: str
+    /// Last `homeWidgets.applyEdits` response metadata.
+    last_applied: i64
+    last_updated_at: str
+}
+
+pub fn HomeWidgets.new() -> HomeWidgets {
+    HomeWidgets {
+        sub: 0, sub_gen: 0, want_sub: false, loaded: false, unsupported: false, interrupted: false, error: "",
+        authoritative: [], pending_edits: [], applied_seq: Map.new(), next_edit_id: 0,
+        confirm_delete: "", deleting: "", last_applied: 0, last_updated_at: "",
+    }
+}
+
+// ── Decoding & Encoding ──
+
+priv fn clamp_unit(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+priv fn clamp_safe_int(v: i64) -> i64 {
+    if v > HW_MAX_SAFE_INT { HW_MAX_SAFE_INT } else if v < HW_MIN_SAFE_INT { HW_MIN_SAFE_INT } else { v }
+}
+
+/// Checked `value + delta * step` within JS/server safe integer range. Returns `.None` on overflow.
+pub fn checked_counter_step(value: i64, delta: i64, step: i64) -> Option<i64> {
+    if step <= 0 || step > HW_MAX_SAFE_INT { return .None }
+    if delta < -1000000 || delta > 1000000 { return .None }
+    let abs_delta = if delta < 0 { -delta } else { delta }
+    if abs_delta > 0 && step > HW_MAX_SAFE_INT / abs_delta { return .None }
+    let shift = delta * step
+    if shift > 0 && value > HW_MAX_SAFE_INT - shift { return .None }
+    if shift < 0 && value < HW_MIN_SAFE_INT - shift { return .None }
+    .Some(value + shift)
+}
+
+priv fn read_hw_action(raw: str) -> HomeWidgetAction {
+    HomeWidgetAction {
+        kind: json_text(raw, "type"),
+        url: json_text(raw, "url"),
+        text: json_text(raw, "text"),
+        task_id: json_text(raw, "scheduledTaskId"),
+    }
+}
+
+priv fn read_hw_row_item(raw: str, wire_index: i64) -> Option<HomeWidgetRowItem> {
+    let kind = json_text(raw, "type")
+    match kind {
+        "text" => {
+            let t = json_text(raw, "text").trim().clone()
+            if t.is_empty() { return .None }
+            .Some(HomeWidgetRowItem { wire_index, kind, text: t, style: json_text(raw, "style"), tone: json_text(raw, "tone"), ..HomeWidgetRowItem.default() })
+        },
+        "gauge" => {
+            let lbl = json_text(raw, "label").trim().clone()
+            if lbl.is_empty() { return .None }
+            let val = std.num.parse_f64(json_at(raw, "value")) ?? 0.0
+            .Some(HomeWidgetRowItem { wire_index, kind, label: lbl, value: clamp_unit(val), value_text: json_text(raw, "valueText"), tone: json_text(raw, "tone"), ..HomeWidgetRowItem.default() })
+        },
+        "button" => {
+            let lbl = json_text(raw, "label").trim().clone()
+            if lbl.is_empty() { return .None }
+            .Some(HomeWidgetRowItem { wire_index, kind, label: lbl, tone: json_text(raw, "tone"), action: read_hw_action(json_at(raw, "action")), ..HomeWidgetRowItem.default() })
+        },
+        _ => .None,
+    }
+}
+
+/// Forward-compatible element decode that preserves exact original `wire_index`.
+pub fn read_home_widget_element(raw: str, wire_index: i64) -> Option<HomeWidgetEl> {
+    let kind = json_text(raw, "type")
+    match kind {
+        "text" => {
+            let t = json_text(raw, "text").trim().clone()
+            if t.is_empty() { return .None }
+            .Some(HomeWidgetEl { wire_index, kind, text: t, style: json_text(raw, "style"), tone: json_text(raw, "tone"), ..HomeWidgetEl.default() })
+        },
+        "gauge" => {
+            let lbl = json_text(raw, "label").trim().clone()
+            if lbl.is_empty() { return .None }
+            let val = std.num.parse_f64(json_at(raw, "value")) ?? 0.0
+            .Some(HomeWidgetEl { wire_index, kind, label: lbl, gauge_value: clamp_unit(val), value_text: json_text(raw, "valueText"), tone: json_text(raw, "tone"), ..HomeWidgetEl.default() })
+        },
+        "list" => {
+            let items: Vec<HomeWidgetListItem> = []
+            let item_idx: i64 = 0
+            for (_, entry) in json_each(json_at(raw, "items")) {
+                let t = json_text(entry, "text").trim().clone()
+                if !t.is_empty() {
+                    let done_raw = json_at(entry, "done")
+                    let has_done = done_raw == "true" || done_raw == "false"
+                    items.push(HomeWidgetListItem { wire_index: item_idx, text: t, detail: json_text(entry, "detail"), has_done, done: done_raw == "true" })
+                }
+                item_idx += 1
+            }
+            .Some(HomeWidgetEl { wire_index, kind, items, toggleable: json_at(raw, "toggleable") == "true", ..HomeWidgetEl.default() })
+        },
+        "row" => {
+            let row_items: Vec<HomeWidgetRowItem> = []
+            let row_idx: i64 = 0
+            for (_, entry) in json_each(json_at(raw, "items")) {
+                if read_hw_row_item(entry, row_idx) is .Some(it) { row_items.push(move it) }
+                row_idx += 1
+            }
+            if row_items.is_empty() { return .None }
+            .Some(HomeWidgetEl { wire_index, kind, row_items, ..HomeWidgetEl.default() })
+        },
+        "button" => {
+            let lbl = json_text(raw, "label").trim().clone()
+            if lbl.is_empty() { return .None }
+            .Some(HomeWidgetEl { wire_index, kind, label: lbl, tone: json_text(raw, "tone"), action: read_hw_action(json_at(raw, "action")), ..HomeWidgetEl.default() })
+        },
+        "counter" => {
+            let lbl = json_text(raw, "label").trim().clone()
+            if lbl.is_empty() { return .None }
+            let step_raw = json_at(raw, "step")
+            let step = if step_raw.is_empty() { 1i64 } else { let s = clamp_safe_int(json_i64(raw, "step")); if s > 0 { s } else { 1i64 } }
+            let val = clamp_safe_int(json_i64(raw, "value"))
+            .Some(HomeWidgetEl { wire_index, kind, label: lbl, counter_value: val, step, tone: json_text(raw, "tone"), ..HomeWidgetEl.default() })
+        },
+        _ => .None,
+    }
+}
+
+pub fn read_home_widget(raw: str) -> Option<HomeWidget> {
+    let id = json_text(raw, "id")
+    let title = json_text(raw, "title").trim().clone()
+    if id.is_empty() || title.is_empty() { return .None }
+    let elements: Vec<HomeWidgetEl> = []
+    let wire_idx: i64 = 0
+    for (_, entry) in json_each(json_at(raw, "elements")) {
+        if read_home_widget_element(entry, wire_idx) is .Some(el) { elements.push(move el) }
+        wire_idx += 1
+    }
+    .Some(HomeWidget {
+        id, title, elements,
+        thread_id: json_text(raw, "threadId"),
+        created_at: json_text(raw, "createdAt"),
+        updated_at: json_text(raw, "updatedAt"),
+    })
+}
+
+pub fn read_home_widgets_snapshot(raw: str) -> Vec<HomeWidget> {
+    let out: Vec<HomeWidget> = []
+    for (_, entry) in json_each(json_at(raw, "widgets")) {
+        if read_home_widget(entry) is .Some(w) { out.push(move w) }
+    }
+    out
+}
+
+pub fn encode_home_widget_edits(id: str, items: Vec<HomeWidgetItemEdit>, counters: Vec<HomeWidgetCounterEdit>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    b.push_str(quote(id))
+    b.push_str(",\"items\":[")
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        let it: view HomeWidgetItemEdit = items[i]
+        b.push_str("{\"element\":")
+        b.push_i64(it.element)
+        b.push_str(",\"item\":")
+        b.push_i64(it.item)
+        b.push_str(",\"text\":")
+        b.push_str(quote(it.text))
+        b.push_str(",\"done\":")
+        b.push_str(yes(it.done))
+        b.push_byte('}')
+    }
+    b.push_str("],\"counters\":[")
+    for i in 0..counters.len() {
+        if i > 0 { b.push_byte(',') }
+        let c: view HomeWidgetCounterEdit = counters[i]
+        b.push_str("{\"element\":")
+        b.push_i64(c.element)
+        b.push_str(",\"label\":")
+        b.push_str(quote(c.label))
+        b.push_str(",\"value\":")
+        b.push_i64(clamp_safe_int(c.value))
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+pub fn encode_home_widget_delete(id: str) -> str { "{\"id\":${quote(id)}}" }
+
+// ── Authoritative + Pending-Edit Overlay ──
+
+pub fn HomeWidgets.find_at(h: HomeWidgets, id: str) -> u64 {
+    for i in 0..h.authoritative.len() { if h.authoritative[i].id == id { return i } }
+    std.u64.MAX
+}
+
+priv fn hw_item_field_key(widget_id: str, edit: HomeWidgetItemEdit) -> str {
+    "item\t$widget_id\t${edit.element}\t${edit.item}\t${edit.text}"
+}
+
+priv fn hw_counter_field_key(widget_id: str, edit: HomeWidgetCounterEdit) -> str {
+    "counter\t$widget_id\t${edit.element}\t${edit.label}"
+}
+
+/// Applies only fields whose `req_id` strictly exceeds `applied_seq[field_key]`, preventing
+/// out-of-order acks or older pending edits from reverting newer acknowledged writes.
+priv fn apply_edits_to_widget_seq(mut w: HomeWidget, req_id: u64, items: Vec<HomeWidgetItemEdit>, counters: Vec<HomeWidgetCounterEdit>, applied_seq: Map<str, u64>) {
+    for edit in items {
+        let fkey = hw_item_field_key(w.id, edit)
+        if req_id <= (applied_seq.lookup(fkey) ?? 0u64) { continue }
+        for e in 0..w.elements.len() {
+            if w.elements[e].wire_index != edit.element || w.elements[e].kind != "list" || !w.elements[e].toggleable { continue }
+            for k in 0..w.elements[e].items.len() {
+                if w.elements[e].items[k].wire_index == edit.item && w.elements[e].items[k].text == edit.text {
+                    w.elements[e].items[k].done = edit.done
+                    w.elements[e].items[k].has_done = true
+                }
+            }
+        }
+    }
+    for edit in counters {
+        let fkey = hw_counter_field_key(w.id, edit)
+        if req_id <= (applied_seq.lookup(fkey) ?? 0u64) { continue }
+        for e in 0..w.elements.len() {
+            if w.elements[e].wire_index == edit.element && w.elements[e].kind == "counter" && w.elements[e].label == edit.label {
+                w.elements[e].counter_value = clamp_safe_int(edit.value)
+            }
+        }
+    }
+}
+
+/// True when `w` already matches every field written by `p`, so `p` has converged in the snapshot.
+priv fn pending_edit_converged(w: HomeWidget, p: PendingWidgetEdit) -> bool {
+    for edit in p.items {
+        let matched = false
+        for el in w.elements {
+            if el.wire_index != edit.element || el.kind != "list" { continue }
+            for it in el.items {
+                if it.wire_index == edit.item && it.text == edit.text && it.done == edit.done { matched = true }
+            }
+        }
+        if !matched { return false }
+    }
+    for edit in p.counters {
+        let matched = false
+        for el in w.elements {
+            if el.wire_index == edit.element && el.kind == "counter" && el.label == edit.label && el.counter_value == clamp_safe_int(edit.value) { matched = true }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+/// Returns the widget with all non-superseded in-flight optimistic edits overlaid on top of `authoritative`.
+pub fn HomeWidgets.effective_widget(h: HomeWidgets, id: str) -> Option<HomeWidget> {
+    let idx = h.find_at(id)
+    if idx == std.u64.MAX { return .None }
+    let w = h.authoritative[idx].clone()
+    for p in h.pending_edits {
+        if p.widget_id == id { apply_edits_to_widget_seq(mut w, p.req_id, p.items.clone(), p.counters.clone(), h.applied_seq) }
+    }
+    .Some(w)
+}
+
+pub fn HomeWidgets.effective_widgets(h: HomeWidgets) -> Vec<HomeWidget> {
+    let out: Vec<HomeWidget> = []
+    for base in h.authoritative {
+        let w = base.clone()
+        for p in h.pending_edits {
+            if p.widget_id == w.id { apply_edits_to_widget_seq(mut w, p.req_id, p.items.clone(), p.counters.clone(), h.applied_seq) }
+        }
+        out.push(move w)
+    }
+    out
+}
+
+// ── Stream lifecycle & RPC dispatch ──
+
+pub fn App.home_widgets_subscribe(mut s: App) {
+    if s.connect.widgets.sub > 0 { let old = s.connect.widgets.sub; s.hang_up(old) }
+    s.connect.widgets.sub_gen += 1
+    let g = s.connect.widgets.sub_gen
+    s.connect.widgets.want_sub = true
+    s.connect.widgets.error = ""
+    s.connect.widgets.unsupported = false
+    s.connect.widgets.interrupted = false
+    s.connect.widgets.sub = s.ask("conn:hw:sub:$g", "homeWidgets.subscribe", "{}")
+}
+
+pub fn App.home_widgets_unsubscribe(mut s: App) {
+    s.connect.widgets.want_sub = false
+    s.connect.widgets.sub_gen += 1
+    if s.connect.widgets.sub > 0 { let old = s.connect.widgets.sub; s.hang_up(old); s.connect.widgets.sub = 0 }
+}
+
+pub fn App.home_widgets_apply_edits(mut s: App, id: str, items: Vec<HomeWidgetItemEdit>, counters: Vec<HomeWidgetCounterEdit>) {
+    if !s.may_here("orchestration:operate") { return }
+    let idx = s.connect.widgets.find_at(id)
+    if idx == std.u64.MAX { return }
+    s.connect.widgets.next_edit_id += 1
+    let req_id = s.connect.widgets.next_edit_id
+    let base_updated = s.connect.widgets.authoritative[idx].updated_at.clone()
+    s.connect.widgets.pending_edits.push(PendingWidgetEdit {
+        req_id, widget_id: id.clone(), base_updated_at: base_updated,
+        items: items.clone(), counters: counters.clone(),
+    })
+    let payload = encode_home_widget_edits(id, items, counters)
+    let _ = s.ask("conn:hw:edits:$req_id:$id", "homeWidgets.applyEdits", payload)
+}
+
+pub fn App.home_widgets_toggle_item(mut s: App, widget_id: str, element_wire_idx: i64, item_wire_idx: i64) {
+    if !s.may_here("orchestration:operate") { return }
+    let .Some(w) = s.connect.widgets.effective_widget(widget_id) else { return }
+    for el in w.elements {
+        if el.wire_index != element_wire_idx || el.kind != "list" || !el.toggleable { continue }
+        for it in el.items {
+            if it.wire_index != item_wire_idx { continue }
+            s.home_widgets_apply_edits(widget_id, [HomeWidgetItemEdit { element: element_wire_idx, item: item_wire_idx, text: it.text.clone(), done: !it.done }], [])
+            return
+        }
+    }
+}
+
+pub fn App.home_widgets_step_counter(mut s: App, widget_id: str, element_wire_idx: i64, delta: i64) {
+    if !s.may_here("orchestration:operate") { return }
+    let .Some(w) = s.connect.widgets.effective_widget(widget_id) else { return }
+    for el in w.elements {
+        if el.wire_index != element_wire_idx || el.kind != "counter" { continue }
+        let step = if el.step > 0 { el.step } else { 1i64 }
+        let .Some(next_val) = checked_counter_step(el.counter_value, delta, step) else { return }
+        s.home_widgets_apply_edits(widget_id, [], [HomeWidgetCounterEdit { element: element_wire_idx, label: el.label.clone(), value: next_val }])
+        return
+    }
+}
+
+pub fn App.home_widgets_delete(mut s: App, id: str) {
+    if !s.may_here("orchestration:operate") || id.is_empty() || s.connect.widgets.deleting == id { return }
+    s.connect.widgets.deleting = id.clone()
+    s.connect.widgets.confirm_delete = ""
+    let _ = s.ask("conn:hw:del:$id", "homeWidgets.delete", encode_home_widget_delete(id))
+}
+
+priv fn parse_edit_tag(rest: str) -> (u64, str) {
+    let cut = rest.find(":") ?? return (0u64, rest.clone())
+    let n = rest[0..cut].parse_i64() ?? 0
+    (if n > 0 { n.to_u64() } else { 0u64 }, rest[cut + 1..rest.len()].clone())
+}
+
+pub fn App.home_widgets_answer(mut s: App, what: str, raw: str) {
+    if what.starts_with("sub:") {
+        let g = what[4..what.len()].parse_i64() ?? 0
+        if g <= 0 || g.to_u64() != s.connect.widgets.sub_gen { return }
+        if raw == "null" {
+            // Terminal empty stream exit: clear active sub handle so reconnect can re-subscribe cleanly.
+            s.connect.widgets.sub = 0
+            return
+        }
+        let next = read_home_widgets_snapshot(raw)
+        s.connect.widgets.authoritative = next
+        s.connect.widgets.loaded = true
+        s.connect.widgets.unsupported = false
+        s.connect.widgets.interrupted = false
+        s.connect.widgets.error = ""
+        // Retain independent in-flight pending edits across newer snapshots; only drop edits whose
+        // widget disappeared or whose target fields have already converged in the new snapshot.
+        let kept: Vec<PendingWidgetEdit> = []
+        for p in s.connect.widgets.pending_edits {
+            let idx = s.connect.widgets.find_at(p.widget_id)
+            if idx == std.u64.MAX { continue }
+            if pending_edit_converged(s.connect.widgets.authoritative[idx], p) { continue }
+            kept.push(p.clone())
+        }
+        s.connect.widgets.pending_edits = kept
+        return
+    }
+    if what.starts_with("edits:") {
+        let (req_id, id) = parse_edit_tag(what[6..what.len()].clone())
+        let applied = json_i64(raw, "applied")
+        let updated = json_text(raw, "updatedAt")
+        s.connect.widgets.last_applied = applied
+        s.connect.widgets.last_updated_at = updated.clone()
+        // Pop the matching pending edit; if `applied == 0`, authoritative is NOT updated so that edit rolls back cleanly
+        // while leaving any newer pending edits intact!
+        let found: Option<PendingWidgetEdit> = .None
+        let kept: Vec<PendingWidgetEdit> = []
+        for p in s.connect.widgets.pending_edits {
+            if p.req_id == req_id { found = .Some(p.clone()) } else { kept.push(p.clone()) }
+        }
+        s.connect.widgets.pending_edits = kept
+        if applied > 0 {
+            if found is .Some(done_edit) {
+                let idx = s.connect.widgets.find_at(id)
+                if idx != std.u64.MAX {
+                    let w = s.connect.widgets.authoritative[idx].clone()
+                    apply_edits_to_widget_seq(mut w, req_id, done_edit.items.clone(), done_edit.counters.clone(), s.connect.widgets.applied_seq)
+                    if !updated.is_empty() && (w.updated_at.is_empty() || updated >= w.updated_at) { w.updated_at = updated }
+                    s.connect.widgets.authoritative[idx] = move w
+                    for it in done_edit.items {
+                        let fkey = hw_item_field_key(id, it)
+                        if req_id > (s.connect.widgets.applied_seq.lookup(fkey) ?? 0u64) {
+                            s.connect.widgets.applied_seq.insert(fkey, req_id)
+                        }
+                    }
+                    for c in done_edit.counters {
+                        let fkey = hw_counter_field_key(id, c)
+                        if req_id > (s.connect.widgets.applied_seq.lookup(fkey) ?? 0u64) {
+                            s.connect.widgets.applied_seq.insert(fkey, req_id)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if what.starts_with("del:") {
+        let id: str = what[4..what.len()].clone()
+        let gone = json_text(raw, "id")
+        let target = if gone.is_empty() { id } else { gone }
+        s.connect.widgets.authoritative.retain { w => w.id != target }
+        s.connect.widgets.pending_edits.retain { p => p.widget_id != target }
+        if s.connect.widgets.deleting == target { s.connect.widgets.deleting = "" }
+    }
+}
+
+pub fn App.home_widgets_ended(mut s: App, what: str, why: str) {
+    if what.starts_with("sub:") {
+        let g = what[4..what.len()].parse_i64() ?? 0
+        if g <= 0 || g.to_u64() != s.connect.widgets.sub_gen { return }
+        s.connect.widgets.sub = 0
+        let low = lower(why)
+        if low.contains("interrupt") {
+            s.connect.widgets.interrupted = true
+            s.connect.widgets.error = "The connection dropped before the widgets loaded."
+        } else if low.contains("not found") || low.contains("unknown method") || low.contains("unsupported") || low.contains("not implemented") {
+            s.connect.widgets.unsupported = true
+            s.connect.widgets.error = "This environment's server does not support Home Screen widgets yet."
+        } else {
+            s.connect.widgets.error = if why.trim().is_empty() { "An error occurred." } else { why.clone() }
+        }
+        return
+    }
+    if what.starts_with("del:") {
+        s.connect.widgets.deleting = ""
+        let detail = if why.trim().is_empty() { "An error occurred." } else { why.clone() }
+        s.say("Could not delete widget. $detail")
+        return
+    }
+    if what.starts_with("edits:") {
+        let (req_id, _) = parse_edit_tag(what[6..what.len()].clone())
+        // Roll back only the failed optimistic edit, preserving any subsequent user taps.
+        s.connect.widgets.pending_edits.retain { p => p.req_id != req_id }
+        if !why.trim().is_empty() { s.say(why) }
+    }
+}
+
+priv fn App.dispatch_widget_action(mut s: App, widget: HomeWidget, action: HomeWidgetAction) {
+    match action.kind {
+        "url" => {
+            if action.url.starts_with("https://") {
+                if agent_redirect_url(action.url) is .Some(safe) { s.dom.tell('J', "talk-open", safe) }
+            }
+        },
+        "prompt" => {
+            if !s.may_here("orchestration:operate") || widget.thread_id.is_empty() || action.text.trim().is_empty() { return }
+            let m = s.fresh()
+            let i = s.thread_at(widget.thread_id)
+            let how = if i == std.u64.MAX || s.threads[i].run.is_empty() {
+                ",\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}"
+            } else {
+                ",\"dispatchMode\":{\"type\":\"queue_after_active\"}"
+            }
+            s.command("message.dispatch", widget.thread_id.clone(), ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$m\",\"text\":${quote(action.text)},\"attachments\":[]$how")
+        },
+        "runTask" => {
+            if !s.may_here("orchestration:operate") || action.task_id.is_empty() { return }
+            let _ = s.ask("conn:hw:task:${action.task_id}", "scheduledTasks.runNow", "{\"id\":${quote(action.task_id)}}")
+        },
+        _ => {},
+    }
+}
+
+pub fn App.home_widgets_event(mut s: App, name: str, id: str, value: str) -> bool {
+    let _ = value
+    match name {
+        "hw-subscribe" => s.home_widgets_subscribe(),
+        "hw-unsubscribe" => s.home_widgets_unsubscribe(),
+        "hw-delete-ask" => { if s.may_here("orchestration:operate") { s.connect.widgets.confirm_delete = id.clone() } },
+        "hw-delete-cancel" => { s.connect.widgets.confirm_delete = "" },
+        "hw-delete" => s.home_widgets_delete(id),
+        "hw-toggle" => {
+            let parts = [p.clone() for p in id.split("\t")]
+            if parts.len() >= 3 {
+                s.home_widgets_toggle_item(parts[0].clone(), parts[1].parse_i64() ?? -1, parts[2].parse_i64() ?? -1)
+            }
+        },
+        "hw-inc" => {
+            let parts = [p.clone() for p in id.split("\t")]
+            if parts.len() >= 2 { s.home_widgets_step_counter(parts[0].clone(), parts[1].parse_i64() ?? -1, 1) }
+        },
+        "hw-dec" => {
+            let parts = [p.clone() for p in id.split("\t")]
+            if parts.len() >= 2 { s.home_widgets_step_counter(parts[0].clone(), parts[1].parse_i64() ?? -1, -1) }
+        },
+        "hw-open-thread" => { if !id.is_empty() { s.select(id) } },
+        "hw-action" => {
+            // Typed action id resolved from current effective widget:
+            // "el\t<widget_id>\t<el_wire_idx>" or "row\t<widget_id>\t<el_wire_idx>\t<row_wire_idx>"
+            let parts = [p.clone() for p in id.split("\t")]
+            if parts.len() < 3 { return true }
+            let scope = parts[0].clone()
+            let wid = parts[1].clone()
+            let el_idx = parts[2].parse_i64() ?? -1
+            let .Some(w) = s.connect.widgets.effective_widget(wid) else { return true }
+            for el in w.elements {
+                if el.wire_index != el_idx { continue }
+                if scope == "el" && el.kind == "button" { s.dispatch_widget_action(w, el.action); return true }
+                if scope == "row" && el.kind == "row" && parts.len() >= 4 {
+                    let row_idx = parts[3].parse_i64() ?? -1
+                    for it in el.row_items {
+                        if it.wire_index == row_idx && it.kind == "button" { s.dispatch_widget_action(w, it.action); return true }
+                    }
+                }
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+// ── Views (verbatim T3 Code copy from HomeWidgetsScreen.tsx, HomeWidgetCard.tsx, TimelineAssistantRows.tsx) ──
+
+priv fn row_item_summary(it: HomeWidgetRowItem) -> str {
+    match it.kind {
+        "text" => it.text.clone(),
+        "gauge" | "button" => it.label.clone(),
+        _ => "",
+    }
+}
+
+pub fn home_widget_summary(w: HomeWidget) -> str {
+    let parts: Vec<str> = []
+    for el in w.elements {
+        let piece = match el.kind {
+            "text" => el.text.clone(),
+            "gauge" | "button" => el.label.clone(),
+            "counter" => "${el.label} ${el.counter_value}",
+            "list" => joined([it.text.clone() for it in el.items], ", "),
+            "row" => joined([row_item_summary(it) for it in el.row_items if !row_item_summary(it).is_empty()], " · "),
+            _ => "",
+        }
+        if !piece.is_empty() { parts.push(piece) }
+    }
+    joined(parts, " · ")
+}
+
+priv fn hw_tone_class(tone: str) -> str {
+    match tone {
+        "secondary" => "text-muted-foreground",
+        "accent" => "text-primary",
+        "success" => "text-success-foreground",
+        "warning" => "text-warning-foreground",
+        "danger" => "text-destructive",
+        _ => "text-foreground",
+    }
+}
+
+priv fn hw_text_class(style: str, tone: str) -> str {
+    let size = match style {
+        "metric" => "text-2xl font-semibold tabular-nums",
+        "title" => "text-base font-medium",
+        "caption" => "text-xs text-muted-foreground",
+        _ => "text-sm",
+    }
+    if tone.is_empty() { size.clone() } else { "$size ${hw_tone_class(tone)}" }
+}
+
+priv fn v_hw_row_item(it: HomeWidgetRowItem, widget_id: str, el_wire_idx: i64, can_operate: bool) -> str {
+    match it.kind {
+        "text" => "<p class=\"min-w-0 truncate ${hw_text_class(it.style, it.tone)}\">${esc(it.text)}</p>",
+        "gauge" => {
+            let pct = (it.value * 100.0 + 0.5).to_i64()
+            let shown = if it.value_text.is_empty() { "$pct%" } else { it.value_text.clone() }
+            "<div class=\"space-y-1\"><div class=\"flex items-baseline justify-between gap-2 text-xs text-muted-foreground\"><span class=\"truncate\">${esc(it.label)}</span><span class=\"tabular-nums\">${esc(shown)}</span></div><div class=\"h-1.5 overflow-hidden rounded-full bg-muted\"><div class=\"h-full rounded-full bg-primary\" style=\"width:$pct%\"></div></div></div>"
+        },
+        "button" => {
+            let off = if it.action.kind != "url" && !can_operate { "disabled=\"\"" } else { "" }
+            v_button("outline:xs", "hw-action", "row\t$widget_id\t$el_wire_idx\t${it.wire_index}", off, esc(it.label))
+        },
+        _ => "",
+    }
+}
+
+pub fn v_home_widget_element(el: HomeWidgetEl, widget_id: str, can_operate: bool) -> str {
+    let widx = el.wire_index
+    match el.kind {
+        "text" => "<p class=\"${hw_text_class(el.style, el.tone)}\">${esc(el.text)}</p>",
+        "gauge" => {
+            let pct = (el.gauge_value * 100.0 + 0.5).to_i64()
+            let shown = if el.value_text.is_empty() { "$pct%" } else { el.value_text.clone() }
+            "<div class=\"space-y-1\"><div class=\"flex items-baseline justify-between gap-2 text-xs text-muted-foreground\"><span class=\"truncate\">${esc(el.label)}</span><span class=\"tabular-nums\">${esc(shown)}</span></div><div class=\"h-1.5 overflow-hidden rounded-full bg-muted\"><div class=\"h-full rounded-full bg-primary\" style=\"width:$pct%\"></div></div></div>"
+        },
+        "list" => {
+            let rows = ""
+            let limit = if el.items.len() > 4 { 4u64 } else { el.items.len() }
+            for k in 0..limit {
+                let it: view HomeWidgetListItem = el.items[k]
+                let mark = if !it.has_done { "<span aria-hidden=\"true\">•</span>" } else if it.done { icon("check", "size-3.5 shrink-0 text-muted-foreground") } else { "<span aria-hidden=\"true\" class=\"inline-block size-3.5 shrink-0 rounded-xs border border-border\"></span>" }
+                let label_cls = if it.done { "text-muted-foreground line-through" } else { "text-foreground" }
+                let inner = "$mark<span class=\"min-w-0 truncate $label_cls\">${esc(it.text)}</span>${if it.detail.is_empty() { "" } else { "<span class=\"ms-auto shrink-0 text-xs text-muted-foreground\">${esc(it.detail)}</span>" }}"
+                if el.toggleable && can_operate {
+                    rows.push("<li><button type=\"button\" data-act=\"hw-toggle\" data-id=\"${esc(widget_id)}\t$widx\t${it.wire_index}\" class=\"flex w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-sm hover:bg-accent/50\">$inner</button></li>")
+                } else {
+                    rows.push("<li class=\"flex items-center gap-1.5 text-sm\">$inner</li>")
+                }
+            }
+            "<ul class=\"space-y-1\">$rows</ul>"
+        },
+        "counter" => {
+            let off = if can_operate { "" } else { "disabled=\"\"" }
+            let minus = v_button("outline:xs", "hw-dec", "$widget_id\t$widx", "aria-label=\"Decrease ${esc(el.label)}\" $off", "−")
+            let plus = v_button("outline:xs", "hw-inc", "$widget_id\t$widx", "aria-label=\"Increase ${esc(el.label)}\" $off", "+")
+            "<div class=\"flex items-center justify-between gap-2 text-sm\"><span class=\"min-w-0 truncate ${hw_tone_class(el.tone)}\">${esc(el.label)}</span><span class=\"flex shrink-0 items-center gap-1.5\">$minus<span class=\"min-w-6 text-center font-medium tabular-nums\">${el.counter_value}</span>$plus</span></div>"
+        },
+        "button" => {
+            let off = if el.action.kind != "url" && !can_operate { "disabled=\"\"" } else { "" }
+            v_button("outline:xs", "hw-action", "el\t$widget_id\t$widx", off, esc(el.label))
+        },
+        "row" => {
+            let cols = ""
+            for it in el.row_items { cols.push("<div class=\"min-w-0 flex-1\">${v_hw_row_item(it, widget_id, widx, can_operate)}</div>") }
+            "<div class=\"flex items-start gap-3\">$cols</div>"
+        },
+        _ => "",
+    }
+}
+
+/// Live preview card for one widget id (matching `HomeWidgetCard.tsx`), with desktop platform note.
+pub fn App.v_home_widget_card(s: App, widget_id: str) -> str {
+    let h: view HomeWidgets = s.connect.widgets
+    let head = "<div class=\"flex items-center gap-1.5 text-xs text-muted-foreground\">${icon("layout-grid", "size-3.5 shrink-0")}<span>Home Screen widget</span></div>"
+    let .Some(w) = h.effective_widget(widget_id) else {
+        let msg = if !h.error.is_empty() { "This widget couldn't load. Check that its environment is connected." } else if !h.loaded { "Loading widget…" } else { "This widget was deleted." }
+        return "<div class=\"mx-1 space-y-2 rounded-xl border border-border bg-card px-3.5 py-3 text-sm\">$head<p class=\"text-sm text-muted-foreground\">$msg</p></div>"
+    }
+    let can_op = s.may_here("orchestration:operate")
+    let preview = "<p class=\"truncate text-base font-medium text-foreground\">${esc(w.title)}</p>"
+    let limit = if w.elements.len() > 5 { 5u64 } else { w.elements.len() }
+    for i in 0..limit { preview.push(v_home_widget_element(w.elements[i], w.id, can_op)) }
+    let note = "<p class=\"text-xs text-muted-foreground\">Home Screen widgets aren't supported on this platform. The next version of the T3 Code phone app can add this widget.</p>"
+    "<div data-k=\"hw:${esc(w.id)}\" class=\"mx-1 space-y-2.5 rounded-xl border border-border bg-card px-3.5 py-3 text-sm\">$head<div class=\"space-y-1.5\">$preview</div>$note</div>"
+}
+
+/// Settings page view for Home Screen widgets (matching `HomeWidgetsScreen.tsx`).
+pub fn App.v_home_widgets_page(s: App, env_label: str, can_operate: bool) -> str {
+    let h: view HomeWidgets = s.connect.widgets
+    let widgets = h.effective_widgets()
+    let intro = "<p class=\"text-xs text-muted-foreground\">Ask an agent for a widget, such as “a widget with my open PRs”. Then add the T3 Code widget to your Home Screen and pick it.</p>"
+    let status = if !h.error.is_empty() {
+        "<p role=\"alert\" class=\"px-4 py-3 text-xs text-destructive\">${esc(h.error)}</p>"
+    } else if !h.loaded {
+        "<p role=\"status\" class=\"px-4 py-3 text-xs text-muted-foreground\">Loading widgets…</p>"
+    } else if widgets.is_empty() {
+        "<p class=\"px-4 py-3 text-xs text-muted-foreground\">No widgets yet.</p>"
+    } else { "" }
+    let rows = ""
+    for w in widgets {
+        let sum = home_widget_summary(w)
+        let thread_btn = if w.thread_id.is_empty() { "" } else { v_button("ghost:xs", "hw-open-thread", w.thread_id, "", "Open thread") }
+        let confirming = h.confirm_delete == w.id
+        let del_ui = if confirming {
+            "<span class=\"inline-flex items-center gap-1.5 text-xs\"><span class=\"text-muted-foreground\">Delete widget?</span>${v_button("outline:xs", "hw-delete-cancel", "", "", "Cancel")}${v_button("destructive:xs", "hw-delete", w.id, if h.deleting == w.id { "disabled=\"\"" } else { "" }, "Delete")}</span>"
+        } else {
+            v_button("outline:xs", "hw-delete-ask", w.id, "aria-label=\"Actions for ${esc(w.title)}\"${if !can_operate || h.deleting == w.id { " disabled=\"\"" } else { "" }}", "Delete")
+        }
+        rows.push("<div data-k=\"hw-row:${esc(w.id)}\" class=\"flex items-start justify-between gap-3 border-t border-border/50 px-4 py-3 first:border-t-0\"><div class=\"min-w-0 flex-1 space-y-0.5\"><p class=\"truncate text-sm font-medium text-foreground\">${esc(w.title)}</p>${if sum.is_empty() { "" } else { "<p class=\"line-clamp-2 text-xs text-muted-foreground\">${esc(sum)}</p>" }}</div><div class=\"flex shrink-0 items-center gap-1.5\">$thread_btn$del_ui</div></div>")
+    }
+    let section_title = if env_label.is_empty() { "Home Screen widgets" } else { env_label.clone() }
+    "<section aria-label=\"Home Screen widgets\" class=\"space-y-3\">$intro<div class=\"rounded-xl border border-border bg-card\"><h3 class=\"border-b border-border/50 px-4 py-2 text-xs font-medium text-muted-foreground\">${esc(section_title)}</h3>$status$rows</div></section>"
+}

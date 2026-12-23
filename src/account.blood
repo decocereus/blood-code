@@ -70,10 +70,15 @@ pub fn relay_reason(why: str) -> str {
     let status = json_i64(why, "status")
     let body = json_at(why, "body")
     if status == 0 {
-        if json_text(why, "kind") == "session" { return "The T3 Connect session token is unavailable." }
+        let k = json_text(why, "kind")
+        if k == "session" { return relay_session_error_message("token-unavailable") }
+        if one_of("token-failed token-timeout token-unavailable deregister link-t3chat unlink-t3chat decide-host-request load-data", k) { return relay_session_error_message(k) }
+        if k == "dpop" { return browser_dpop_error_message(json_text(why, "stage")) }
+        let rd = relay_diag_detail(k, why)
+        if !rd.is_empty() { return rd }
         let said = json_text(why, "detail")
         if said.starts_with("Could not obtain") || said.starts_with("Timed out obtaining") { return said }
-        return if json_text(why, "kind") == "timeout" { "T3 Connect timed out. Try again." } else { "Could not reach T3 Connect. Check your network." }
+        return if k == "timeout" { "T3 Connect timed out. Try again." } else { "Could not reach T3 Connect. Check your network." }
     }
     if status == 504 && relay_text(body).is_empty() { return "T3 Connect timed out. Try again." }
     if json_text(body, "_tag") == "RelayInternalError" || (status >= 500 && relay_text(body).is_empty()) { return "T3 Connect is unavailable. Try again." }
@@ -149,11 +154,13 @@ pub fn App.account_event(mut s: App, name: str, id: str, value: str) -> bool {
             let who = json_text(value, "id")
             // Someone who was signed out here a moment ago is new; who was signed in already is not.
             let fresh = s.connect.acct.state == "out" && id == "in"
+            let changed_user = s.connect.acct.id != who || (s.connect.acct.state == "in" && id != "in")
             if s.connect.acct.id != who { let relay = s.connect.acct.relay.clone(); s.connect.acct = Account { relay, id: who, page: s.connect.acct.page.clone(), ..Account.new() } }
             s.connect.acct.state = id.clone()
-            s.connect.acct.relay = json_text(value, "relay")
+            s.connect.acct.relay = normalize_secure_relay_url(json_text(value, "relay")) ?? ""
             s.connect.acct.muted = json_i64(value, "muted")
             s.connect.acct.skip = json_at(value, "skip") == "true"
+            if changed_user { s.connect.front.auth.reset_for_account_change() }
             if fresh { s.connect.link.fresh = true; s.link_read() }
             if id != "in" && !s.connect.link.setup.is_empty() { s.setup_end() }
             s.account_changed()
@@ -166,14 +173,18 @@ pub fn App.account_event(mut s: App, name: str, id: str, value: str) -> bool {
         "acct-open" => s.dom.tell('J', "acctOpen", id),
         "acct-pull" => { for n in id.split(" ") { s.acct_pull(n) } },
         "acct-drop-ask" => { s.connect.acct.asked = if s.connect.acct.asked == id { "" } else { id.clone() } },
-        "acct-drop" => { if s.connect.acct.leaving.is_empty() { s.connect.acct.leaving = id.clone(); s.acct_ask("drop:$id", "DELETE", "/v1/client/environment-links/${percent(id)}", "") } },
+        "acct-drop" => {
+            if !s.connect.acct.signed() { s.say(relay_session_error_message("deregister")); return true }
+            if s.connect.acct.leaving.is_empty() { s.connect.acct.leaving = id.clone(); s.acct_ask("drop:$id", "DELETE", "/v1/client/environment-links/${percent(id)}", "") }
+        },
         "acct-chat" => {
+            if !s.connect.acct.signed() { s.say(relay_session_error_message(if id == "link" { "link-t3chat" } else { "unlink-t3chat" })); return true }
             if !s.connect.acct.chat.is_empty() { return true }
             s.connect.acct.chat = id.clone()
             if id == "link" { s.acct_ask("chat-link", "POST", "/v1/client/t3chat-link-requests", "") } else { s.acct_ask("chat-unlink", "DELETE", "/v1/client/t3chat-link", "") }
         },
-        "acct-approve" => s.acct_decide(id, true),
-        "acct-reject" => s.acct_decide(id, false),
+        "acct-approve" => { if !s.connect.acct.signed() { s.say(relay_session_error_message("decide-host-request")); return true }; s.acct_decide(id, true) },
+        "acct-reject" => { if !s.connect.acct.signed() { s.say(relay_session_error_message("decide-host-request")); return true }; s.acct_decide(id, false) },
         "acct-review" => { for (_, r) in json_each(json_at(s.connect.acct.pull("hosts").raw, "requests")) { if json_text(r, "requestId") == id { s.connect.acct.reviewed = id.clone(); s.connect.acct.reviewed_key = "${json_text(r, "hostKeyThumbprint")} ${json_text(r, "environmentPublicKey")}" } } },
         // Not now: nothing new is told for a day.
         "acct-mute" => s.acct_mute(),
@@ -257,6 +268,7 @@ priv fn App.account_changed(mut s: App) {
 
 /// Requests of machines are looked for while someone is signed in and wants to hear of them.
 pub fn App.account_tick(mut s: App) {
+    s.server_probe_tick()
     s.link_tick()
     s.add_tick()
     s.lk_tick()

@@ -1,0 +1,128 @@
+namespace hemo
+
+priv fn pl_out(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "sanitize_linked_prompt counts UTF-16 code units and preserves multiline indentation" {
+    let clean = sanitize_linked_prompt("Hello\u{200B}world\u{202E}!")
+    assert clean.text == "Helloworld!" && clean.hidden_characters == 2
+    assert sanitize_linked_prompt("a\u{200D}b").hidden_characters == 1
+    assert sanitize_linked_prompt("\u{1F469}\u{200D}\u{1F4BB}").hidden_characters == 0
+
+    // Multiline indentation & multi-blank-line trim (matching upstream trimMessageText & SLASH_COMMAND_PATTERN)
+    assert trim_message_text("\n  \n\t\n  line 1\n    line 2  ") == "  line 1\n    line 2"
+    assert trim_message_text("  /help\nmore") == "/help\nmore"
+    assert trim_message_text("  /review-pr\nmore") == "/review-pr\nmore"
+    // A path with a second slash is NOT a slash command, so multiline indentation is preserved!
+    assert trim_message_text("  /usr/local/bin\n  line 2") == "  /usr/local/bin\n  line 2"
+    assert trim_message_text("  single line  ") == "single line"
+
+    // 4000 emoji = 16000 UTF-8 bytes, but exactly 8000 UTF-16 code units -> allowed!
+    let ok_emoji = ""
+    for _ in 0..4000 { ok_emoji.push("🦀") }
+    assert utf16_code_units(ok_emoji) == 8000
+    assert parse_thread_link_prompt("?prompt=$ok_emoji").2.is_empty()
+    // 4001 emoji = 8002 UTF-16 code units -> rejected!
+    let too_big = "${ok_emoji}🦀"
+    assert parse_thread_link_prompt("?prompt=$too_big").2 == "This prompt is longer than 8,000 characters, so T3 Code did not open it."
+
+    let (ok, _, err) = parse_thread_link_prompt("?prompt=%E2%80%8B%E2%80%8B")
+    assert !ok && err == "This prompt had only hidden characters, so it may be malicious. T3 Code did not open it."
+}
+
+test "deep-link and repository parsing enforce exact origin, scheme, segments, and fragments" {
+    assert prompt_link_app_path("https://app.t3.codes/new?prompt=hi#sec", "https://app.t3.codes") == .Some("/new?prompt=hi")
+    assert prompt_link_app_path("t3code-canary://threads/env1/t9?prompt=hi", "https://app.t3.codes") == .Some("/env1/t9?prompt=hi")
+    // Reject origin prefix spoofing, invalid schemes, and empty segments!
+    assert prompt_link_app_path("https://app.t3.codes.evil.com/new?prompt=hi", "https://app.t3.codes") is .None
+    assert prompt_link_app_path("t3code-123://new?prompt=hi", "https://app.t3.codes") is .None
+    assert prompt_link_app_path("t3code-a-b://new?prompt=hi", "https://app.t3.codes") is .None
+    assert prompt_link_app_path("https://app.t3.codes/threads/env1//t9", "https://app.t3.codes") is .None
+
+    // Strict GitHub shorthand, encoded dot segments, & PR safe-int ceiling
+    assert parse_prompt_link_repo("pingdotgg/t3code") is .Some(_)
+    assert parse_prompt_link_repo("-bad/repo") is .None
+    assert parse_prompt_link_repo("https://github.com/a/b/c") is .None
+    assert parse_prompt_link_repo("https://gitlab.com/group/sub/repo") is .Some(_)
+    assert parse_prompt_link_repo("https://gitlab.com/org/%2e%2e/repo") is .None
+    assert parse_prompt_link_repo("https://codeberg.org/%2E/repo") is .None
+    assert parse_prompt_link_repo("https://gitlab.com/org/.%2e/repo") is .None
+    assert parse_prompt_link_pr("https://gitlab.com/group/sub/repo/-/merge_requests/15") is .Some(_)
+    assert parse_prompt_link_pr("https://github.com/a/b/-/merge_requests/15") is .None
+    assert parse_prompt_link_pr("pingdotgg/t3code#42") is .Some(_)
+    assert parse_prompt_link_pr("pingdotgg/t3code/42") is .Some(_)
+    assert parse_prompt_link_pr("pingdotgg/t3code#9007199254740991") is .Some(_)
+    assert parse_prompt_link_pr("pingdotgg/t3code#9007199254740992") is .None
+    assert parse_prompt_link_pr("pingdotgg/t3code#0") is .None
+    assert parse_prompt_link_pr("pingdotgg/t3code#01") is .None
+}
+
+test "linked prompt guards live composer state (prep, pkeys, unsent id, exact draft), runs per-file cleanup without busy underflow" {
+    let s = App.new()
+    s.open = ""
+    s.menus.unsent.open = "draft-1"
+    s.draft = "  exact draft  "
+    // Exact equality check: trimmed match ("exact draft") still prompts because s.draft != "exact draft"
+    assert s.composer_has_user_content("exact draft")
+    s.draft = ""
+    s.menus.sending = true
+    s.menus.keys.after = "stay"
+    s.menus.fill.refs.push("{\"contextId\":\"c1\"}")
+    s.menus.held.push(Held { key: "f1", name: "a.png", mime: "image/png", size: 12, url: "", image: true, chip: false, seen: false, up: "att-1", pct: 100, bad: "", source: "" })
+    s.comp.prep.push(Prep { key: "p1", name: "b.png", url: "" })
+    s.comp.keys.all.push(PKeys { owner: "@", thread: "", list: [PKey { id: 1, name: "API_KEY", value: "sk-1", line: "" }] })
+    s.comp.keys.busy = "@"
+    s.comp.keys.queue = [1]
+    s.menus.aid.value = "sk-secret"
+    s.menus.aid.busy = 1
+
+    // Pending composer state triggers confirmation bound to (machine, owner="@", unsent="draft-1", draft="")
+    s.place_linked_prompt(LinkedPrompt { text: "Safe prompt", hidden_characters: 2 }, [])
+    assert s.connect.front.prompt.replace_pending && s.draft.is_empty()
+    assert s.connect.front.prompt.hidden_warning_title == "This prompt had hidden characters, it may be malicious"
+    assert s.connect.front.prompt.hidden_warning_desc == "T3 Code removed 2 hidden characters. Read the prompt before you send it."
+
+    // Switching unsent draft ID invalidates the bound replacement so stale confirm does nothing
+    s.menus.unsent.open = "draft-2"
+    assert s.prompt_links_event("pl-replace-draft", "", "")
+    assert !s.connect.front.prompt.replace_pending && s.draft.is_empty()
+
+    // Confirm on the SAME (machine, owner, unsent_draft_id, exact draft)
+    s.place_linked_prompt(LinkedPrompt { text: "Verified prompt", hidden_characters: 1 }, [])
+    assert s.connect.front.prompt.replace_pending
+    let _ = pl_out(mut s)
+    assert s.prompt_links_event("pl-replace-draft", "", "")
+    let wire = pl_out(mut s)
+    assert !s.connect.front.prompt.replace_pending
+    assert !s.menus.sending && s.menus.keys.after.is_empty()
+    assert s.menus.held.is_empty() && s.comp.prep.is_empty() && !s.pkeys_at("@") && s.comp.keys.busy.is_empty() && s.comp.keys.queue.is_empty()
+    assert s.menus.fill.refs.is_empty() && s.menus.aid.value.is_empty()
+    // Must NOT zero menus.aid.busy so in-flight compression -1 callbacks never underflow!
+    assert s.menus.aid.busy == 1
+    assert s.draft == "Verified prompt"
+    // Must emit per-file drop-file + unprep + attachments.delete + drop-files + draft-chips!
+    assert wire.contains("drop-file") && wire.contains("unprep") && wire.contains("attachments.delete")
+    assert wire.contains("drop-files") && wire.contains("draft-chips")
+    // Notice set, AND separate hidden-character warning stays intact!
+    assert s.notice.contains("Prompt added from a link.")
+    assert s.connect.front.prompt.hidden_warning_title == "This prompt had hidden characters, it may be malicious"
+    assert v_new_thread_link_view(s.connect.front.prompt).contains("T3 Code removed 1 hidden character.")
+}
+
+test "hosted prompt link landing and new thread view render all states and re-validate clone/checkout URLs" {
+    let p = PromptLinkState.new()
+    p.begin("landing", "{\"appPath\":\"/new?prompt=Hello%E2%80%8Bworld&repo=pingdotgg/t3code&provider=claude&model=opus\",\"canContinue\":true,\"onPhone\":false}")
+    let html = v_hosted_prompt_link_landing(p)
+    assert html.contains("Open this prompt") && html.contains("This prompt had hidden characters, it may be malicious")
+    assert html.contains("Repository pingdotgg/t3code · Model claude opus") && html.contains("Open in desktop app")
+
+    let s = App.new()
+    assert s.prompt_links_event("pl-clone", "javascript:alert(1)", "")
+    assert s.connect.front.prompt.status == "failed" && s.connect.front.prompt.fail_message == "This link names a repository T3 Code cannot read."
+    assert s.prompt_links_event("pl-checkout", "https://evil.example/a/b/pull/1", "")
+    assert s.connect.front.prompt.status == "failed" && s.connect.front.prompt.fail_message == "This link names a pull request T3 Code cannot read."
+}

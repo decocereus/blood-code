@@ -1,0 +1,694 @@
+/// Agent sign-in and approval standalone routes (`/approve-agent` and `/connect-agent`).
+/// Every user-facing string matches upstream T3 Code verbatim:
+/// - apps/web/src/components/auth/ApproveAgentSurface.tsx
+/// - apps/web/src/components/auth/ConnectAgentSurface.tsx
+/// - apps/web/src/components/auth/ConnectAgentSurface.logic.ts
+/// - packages/client-runtime/src/state/connectMcpApproval.ts
+/// - packages/contracts/src/auth.ts (parseMcpApprovalCode)
+namespace hemo
+
+pub const AUTH_AGENT_UNREACHABLE: str = "Could not reach this environment. Try again."
+pub const AUTH_AGENT_CONNECT_UNAVAILABLE: str = "Could not reach that environment through T3 Connect with this account."
+pub const AUTH_AGENT_UNSAFE_REDIRECT: str = "The environment returned an address this page will not open."
+pub const AUTH_AGENT_DECISION_FAILED: str = "The sign-in could not continue."
+pub const AUTH_AGENT_ARM_DELAY_MS: i64 = 700
+
+/// Access metadata for `AuthMcpClientAccess` (verbatim from `ConnectAgentSurface.tsx` + `runtimeModeConfig.ts`).
+pub fn mcp_access_label(access: str) -> str {
+    match access {
+        "read-only" => "Read only",
+        "approval-required" => "Supervised",
+        "auto-accept-edits" => "Auto-accept edits",
+        "auto" => "Auto",
+        "full-access" => "Full access",
+        _ => access.clone(),
+    }
+}
+
+pub fn mcp_access_description(access: str) -> str {
+    match access {
+        "read-only" => "Read projects and threads. Cannot start, message or change anything.",
+        "approval-required" => "Ask before commands and file changes.",
+        "auto-accept-edits" => "Auto-approve edits, ask before other actions.",
+        "auto" => "Supported providers approve routine actions; others still ask.",
+        "full-access" => "Allow commands and edits without prompts.",
+        _ => "",
+    }
+}
+
+pub fn mcp_access_icon(access: str) -> str {
+    match access {
+        "read-only" => "eye",
+        "approval-required" => "lock",
+        "auto-accept-edits" => "pen-line",
+        "auto" => "shield-check",
+        "full-access" => "shield-off",
+        _ => "shield",
+    }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn is_pairing_alphabet_byte(b: u8) -> bool {
+    (b >= '2' && b <= '9') ||
+    (b >= 'A' && b <= 'H') ||
+    (b >= 'J' && b <= 'N') ||
+    (b >= 'P' && b <= 'Z')
+}
+
+/// Parses a level-bound MCP approval code (`READ-`, `SUPERVISED-`, `EDITS-`, `AUTO-`, `FULL-` + 12 alphabet chars).
+/// Rejects any non-ASCII bytes before slicing so multibyte UTF-8 can never trap.
+/// Returns `(access, normalized_code)` or `("", "")` for any other code.
+pub fn parse_mcp_approval_code(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 32 { return ("", "") }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) >= 128u8 { return ("", "") }
+    }
+    let cut = trimmed.find("-") ?? return ("", "")
+    let token_start = cut + 1
+    if trimmed.len() < token_start || trimmed.len() - token_start != 12 { return ("", "") }
+    let p_bytes = std.bytes.Bytes.new()
+    for i in 0..cut { p_bytes.push_byte(ascii_upper_byte(trimmed.byte(i))) }
+    let prefix = p_bytes.to_str() ?? return ("", "")
+    let access = match prefix {
+        "READ" => "read-only",
+        "SUPERVISED" => "approval-required",
+        "EDITS" => "auto-accept-edits",
+        "AUTO" => "auto",
+        "FULL" => "full-access",
+        _ => "",
+    }
+    if access.is_empty() { return ("", "") }
+    let t_bytes = std.bytes.Bytes.new()
+    for i in token_start..trimmed.len() {
+        let up = ascii_upper_byte(trimmed.byte(i))
+        if !is_pairing_alphabet_byte(up) { return ("", "") }
+        t_bytes.push_byte(up)
+    }
+    let token = t_bytes.to_str() ?? return ("", "")
+    (access.clone(), "$prefix-$token")
+}
+
+// ── Strict RFC host & OAuth redirect validation ──
+
+priv fn is_valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let n: i64 = 0
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if b < '0' || b > '9' { return false }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    n >= 1 && n <= 65535
+}
+
+priv fn is_valid_ipv4_octet(seg: str) -> i64 {
+    if seg.is_empty() || seg.len() > 3 { return -1 }
+    if seg.len() > 1 && seg.byte(0) == '0' { return -1 }
+    let n: i64 = 0
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < '0' || b > '9' { return -1 }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    if n >= 0 && n <= 255 { n } else { -1 }
+}
+
+priv fn is_loopback_ipv4(name: str) -> bool {
+    let parts = [p.clone() for p in name.split(".")]
+    if parts.len() != 4 { return false }
+    let o0 = is_valid_ipv4_octet(parts[0])
+    let o1 = is_valid_ipv4_octet(parts[1])
+    let o2 = is_valid_ipv4_octet(parts[2])
+    let o3 = is_valid_ipv4_octet(parts[3])
+    o0 == 127 && o1 >= 0 && o2 >= 0 && o3 >= 0
+}
+
+pub fn split_authority_host_port(authority: str) -> Option<(str, str)> {
+    if authority.is_empty() { return .None }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == '@' || b == '\\' || b == '/' || b == '?' || b == '#' { return .None }
+    }
+    if authority.byte(0) == '[' {
+        let close = authority.find("]") ?? return .None
+        let host: str = authority[0..close + 1].clone()
+        if close + 1 == authority.len() { return .Some((host, "")) }
+        if authority.byte(close + 1) != ':' { return .None }
+        let port: str = authority[close + 2..authority.len()].clone()
+        if !is_valid_port(port) { return .None }
+        return .Some((host, port))
+    }
+    if authority.contains("[") || authority.contains("]") { return .None }
+    let colon = authority.find(":") ?? authority.len()
+    if colon == authority.len() { return .Some((authority.clone(), "")) }
+    let port: str = authority[colon + 1..authority.len()].clone()
+    if port.contains(":") || !is_valid_port(port) { return .None }
+    let host: str = authority[0..colon].clone()
+    if host.is_empty() { return .None }
+    .Some((host, port))
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_ipv4_address(addr: str) -> bool {
+    let parts = [p.clone() for p in addr.split(".")]
+    if parts.len() != 4 { return false }
+    is_valid_ipv4_octet(parts[0]) >= 0 &&
+    is_valid_ipv4_octet(parts[1]) >= 0 &&
+    is_valid_ipv4_octet(parts[2]) >= 0 &&
+    is_valid_ipv4_octet(parts[3]) >= 0
+}
+
+priv fn is_valid_ipv6_group(seg: str) -> bool {
+    if seg.is_empty() || seg.len() > 4 { return false }
+    for i in 0..seg.len() { if !is_hex_byte(seg.byte(i)) { return false } }
+    true
+}
+
+priv fn count_ipv6_side(side: str, allow_ipv4_tail: bool) -> i64 {
+    if side.is_empty() { return 0 }
+    let parts = [p.clone() for p in side.split(":")]
+    let groups: i64 = 0
+    for i in 0..parts.len() {
+        let seg: view str = parts[i]
+        if seg.contains(".") {
+            if !allow_ipv4_tail || i + 1 != parts.len() || !is_valid_ipv4_address(seg) { return -1 }
+            groups += 2
+        } else {
+            if !is_valid_ipv6_group(seg) { return -1 }
+            groups += 1
+        }
+    }
+    groups
+}
+
+/// Strict RFC 3986 IPv6 literal check: rejects `[:::]`, multiple `::`, >8 groups, and malformed embedded IPv4.
+priv fn is_valid_ipv6_literal(host: str) -> bool {
+    if host.len() < 4 || host.byte(0) != '[' || host.byte(host.len() - 1) != ']' { return false }
+    let inner: str = host[1..host.len() - 1].clone()
+    if inner.contains(":::") { return false }
+    let dbl = inner.find("::") ?? std.u64.MAX
+    if dbl == std.u64.MAX {
+        if inner.starts_with(":") || inner.ends_with(":") { return false }
+        return count_ipv6_side(inner, true) == 8
+    }
+    let left: str = inner[0..dbl].clone()
+    let right: str = inner[dbl + 2..inner.len()].clone()
+    if right.contains("::") { return false }
+    if left.starts_with(":") || left.ends_with(":") || right.starts_with(":") || right.ends_with(":") { return false }
+    let lc = count_ipv6_side(left, false)
+    let rc = count_ipv6_side(right, true)
+    lc >= 0 && rc >= 0 && (lc + rc) < 8
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return false } }
+    true
+}
+
+priv fn is_numeric_ipv4_like_label(lbl: str) -> bool {
+    if is_all_digits(lbl) { return true }
+    let low = lower(lbl)
+    if low.starts_with("0x") && low.len() > 2 {
+        for i in 2..low.len() { if !is_hex_byte(low.byte(i)) { return false } }
+        return true
+    }
+    false
+}
+
+pub fn is_valid_dns_or_ip_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.byte(0) == '[' { return is_valid_ipv6_literal(host) }
+    if host.starts_with(".") || host.ends_with(".") { return false }
+    let labels = [p.clone() for p in host.split(".")]
+    for lbl in labels {
+        if lbl.is_empty() || lbl.len() > 63 { return false }
+        if lbl.byte(0) == '-' || lbl.byte(lbl.len() - 1) == '-' { return false }
+        for i in 0..lbl.len() {
+            let b = lbl.byte(i)
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { return false }
+        }
+    }
+    // Reject malformed numeric hosts (e.g. `999.999.999.999`, `127.1`, `12345`, `0x7f.1`, `foo.123`).
+    let last: view str = labels[labels.len() - 1]
+    if is_numeric_ipv4_like_label(last) {
+        return is_valid_ipv4_address(host)
+    }
+    true
+}
+
+/// Whether `host` (or `host:port`) is a strict loopback host (`localhost`, `127.x.y.z`, or `[::1]`).
+pub fn is_loopback_host(host: str) -> bool {
+    let .Some((h_raw, _)) = split_authority_host_port(host.trim().clone()) else { return false }
+    let h = lower(h_raw)
+    if h == "localhost" || h == "[::1]" { return true }
+    is_loopback_ipv4(h)
+}
+
+/// Only strict `https://` (with valid host/port, no userinfo/backslash/control chars)
+/// or strict loopback `http://` may carry a sign-in redirect; everything else is refused.
+pub fn agent_redirect_url(url: str) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 || b == ' ' { return .None }
+    }
+    let https = trimmed.starts_with("https://")
+    let http = trimmed.starts_with("http://")
+    if !https && !http { return .None }
+    let start: u64 = if https { 8 } else { 7 }
+    let end = trimmed.len()
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority: str = trimmed[start..end].clone()
+    let .Some((host, _)) = split_authority_host_port(authority) else { return .None }
+    if http {
+        if !is_loopback_host(authority) { return .None }
+        return .Some(trimmed.clone())
+    }
+    if !is_valid_dns_or_ip_host(host) { return .None }
+    .Some(trimmed.clone())
+}
+
+/// Matches `resolveMcpAccess` in `ConnectAgentSurface.logic.ts`.
+pub fn resolve_mcp_access(requested: str, ceiling: str, has_code: bool) -> str {
+    let base = if !requested.is_empty() { requested.clone() } else if has_code { "auto" } else { "read-only" }
+    if base != "read-only" && !ceiling.is_empty() && is_runtime_mode_above(base, ceiling) {
+        ceiling.clone()
+    } else {
+        base
+    }
+}
+
+/// Details returned by `/oauth/mcp/approval` for one agent sign-in request.
+@derive(Default)
+pub struct McpApprovalDetails {
+    client_name: str
+    environment_host: str
+    redirect_host: str
+    csrf_token: str
+    one_click_access: Vec<str>
+    ceiling_org: str
+    ceiling_mode: str
+}
+
+pub fn read_mcp_approval_details(raw: str) -> McpApprovalDetails {
+    let one_click: Vec<str> = [unquoted(v) for (_, v) in json_each(json_at(raw, "oneClickAccess"))]
+    McpApprovalDetails {
+        client_name: json_text(raw, "clientName"),
+        environment_host: json_text(raw, "environmentHost"),
+        redirect_host: json_text(raw, "redirectHost"),
+        csrf_token: json_text(raw, "csrfToken"),
+        one_click_access: one_click,
+        ceiling_org: json_text(raw, "runtimeModeCeiling.organization"),
+        ceiling_mode: json_text(raw, "runtimeModeCeiling.maxRuntimeMode"),
+    }
+}
+
+/// Matches `resolveApprovalDecision` in `ConnectAgentSurface.logic.ts`.
+/// Returns JSON for `AuthMcpApprovalDecision`, or `""` when nothing can be sent yet.
+pub fn resolve_approval_decision(code: str, access: str, details: McpApprovalDetails) -> str {
+    let trimmed = code.trim()
+    if !trimmed.is_empty() {
+        let (code_access, _) = parse_mcp_approval_code(trimmed)
+        let chosen = if code_access.is_empty() { access.clone() } else { code_access }
+        if chosen.is_empty() { return "" }
+        return "{\"_tag\":\"pairing-code\",\"access\":${quote(chosen)},\"code\":${quote(trimmed)}}"
+    }
+    if !details.csrf_token.is_empty() && !access.is_empty() && details.one_click_access.contains(access) {
+        return "{\"_tag\":\"browser-session\",\"access\":${quote(access)},\"csrfToken\":${quote(details.csrf_token)}}"
+    }
+    ""
+}
+
+/// State for `/approve-agent` and `/connect-agent` standalone routes.
+pub struct AuthAgent {
+    /// "approve" for `/approve-agent`, "connect" for `/connect-agent`.
+    route: str
+    environment_id: str
+    environment_url: str
+    environment_label: str
+    query: str
+    framed: bool
+    clerk_loaded: bool
+    clerk_failed: bool
+    signed_in: bool
+    session_ready: bool
+    account_id: str
+    /// Monotonic generation counter to reject stale async approval/decision/arm answers.
+    request_gen: u64
+    /// "loading", "invalid", "ready"
+    status: str
+    invalid_message: str
+    details: McpApprovalDetails
+    requested_access: str
+    pairing_code: str
+    /// Always starts false; armed only after a real 700ms shell timer for the current generation.
+    armed: bool
+    /// "", "approve", "deny"
+    pending: str
+    error_message: str
+}
+
+pub fn AuthAgent.new() -> AuthAgent {
+    AuthAgent {
+        route: "", environment_id: "", environment_url: "", environment_label: "", query: "",
+        framed: false, clerk_loaded: false, clerk_failed: false, signed_in: false, session_ready: false,
+        account_id: "", request_gen: 1,
+        status: "loading", invalid_message: "", details: McpApprovalDetails.default(),
+        requested_access: "", pairing_code: "", armed: false, pending: "", error_message: "",
+    }
+}
+
+pub fn AuthAgent.begin(mut a: AuthAgent, route: str, raw: str) {
+    let next_gen = a.request_gen + 1
+    a = AuthAgent.new()
+    a.request_gen = next_gen
+    a.route = route.clone()
+    a.environment_id = json_text(raw, "environmentId")
+    a.environment_url = json_text(raw, "environmentUrl")
+    a.environment_label = json_text(raw, "environmentLabel")
+    a.query = json_text(raw, "query")
+    a.framed = json_at(raw, "framed") == "true"
+    a.clerk_loaded = json_at(raw, "clerkLoaded") == "true"
+    a.clerk_failed = json_at(raw, "clerkFailed") == "true"
+    a.signed_in = json_at(raw, "signedIn") == "true"
+    a.session_ready = json_at(raw, "sessionReady") == "true"
+    a.account_id = json_text(raw, "accountId")
+    let st = json_text(raw, "status")
+    if !st.is_empty() { a.status = st }
+    a.invalid_message = json_text(raw, "message")
+    let det = json_at(raw, "details")
+    if !det.is_empty() && det != "null" { a.details = read_mcp_approval_details(det); a.status = "ready" }
+    // Security invariant: never trust incoming `armed`; must arm via real 700ms timer.
+    a.armed = false
+}
+
+/// Clears sensitive approval state on account change or sign-out and bumps generation.
+pub fn AuthAgent.reset_for_account_change(mut a: AuthAgent) {
+    a.request_gen += 1
+    a.status = "loading"
+    a.invalid_message = ""
+    a.details = McpApprovalDetails.default()
+    a.requested_access = ""
+    a.pairing_code = ""
+    a.armed = false
+    a.pending = ""
+    a.error_message = ""
+    a.environment_url = ""
+    a.environment_label = ""
+}
+
+/// True when the route has all prerequisites to fetch `/oauth/mcp/approval`.
+pub fn AuthAgent.ready_to_load(a: AuthAgent) -> bool {
+    if a.route == "connect" { return true }
+    if a.route == "approve" {
+        return !a.environment_id.is_empty() && !a.framed && !a.clerk_failed && a.clerk_loaded && a.signed_in && a.session_ready
+    }
+    false
+}
+
+/// Enforces route, framing, and hosted-session guards before any decision can be sent.
+pub fn AuthAgent.decision_allowed(a: AuthAgent) -> bool {
+    if a.status != "ready" || !a.pending.is_empty() { return false }
+    a.ready_to_load()
+}
+
+pub fn AuthAgent.effective_access(a: AuthAgent) -> str {
+    let require_choice = a.route == "approve"
+    if require_choice && a.requested_access.is_empty() { return "" }
+    let ceiling = if a.status == "ready" { a.details.ceiling_mode.clone() } else { "" }
+    resolve_mcp_access(a.requested_access, ceiling, !a.pairing_code.trim().is_empty())
+}
+
+pub fn AuthAgent.approve_level(a: AuthAgent) -> str {
+    let (code_access, _) = parse_mcp_approval_code(a.pairing_code)
+    if !code_access.is_empty() { code_access } else { a.effective_access() }
+}
+
+pub fn AuthAgent.can_approve(a: AuthAgent) -> bool {
+    if !a.decision_allowed() || !a.armed { return false }
+    let access = a.effective_access()
+    if access.is_empty() { return false }
+    !resolve_approval_decision(a.pairing_code, access, a.details).is_empty()
+}
+
+/// Applies an approval or decision transport answer (`details`, `redirect`, `refused`, `error`).
+/// Ignores stale answers whose `gen` does not match `a.request_gen`.
+/// Returns redirect URL when a safe redirect should be followed.
+pub fn AuthAgent.apply_answer(mut a: AuthAgent, phase: str, raw: str) -> Option<str> {
+    let gen_raw = json_at(raw, "gen")
+    if !gen_raw.is_empty() {
+        let g = json_i64(raw, "gen")
+        if g <= 0 || g.to_u64() != a.request_gen { return .None }
+    }
+    let env_url = json_text(raw, "environmentUrl")
+    if !env_url.is_empty() { a.environment_url = env_url }
+    let env_label = json_text(raw, "environmentLabel")
+    if !env_label.is_empty() { a.environment_label = env_label }
+    let kind = json_text(raw, "kind")
+    match kind {
+        "redirect" => {
+            let url = json_text(raw, "url")
+            if agent_redirect_url(url) is .Some(safe) { return .Some(safe) }
+            if phase == "load" {
+                a.status = "invalid"
+                a.armed = false
+                a.invalid_message = AUTH_AGENT_UNSAFE_REDIRECT.clone()
+            } else {
+                a.pending = ""
+                a.error_message = AUTH_AGENT_UNSAFE_REDIRECT.clone()
+            }
+        },
+        "ok" | "details" => {
+            if phase == "load" {
+                let d = json_at(raw, "details")
+                let parsed = read_mcp_approval_details(if d.is_empty() { json_at(raw, "value") } else { d })
+                let valid_host = if split_authority_host_port(parsed.redirect_host) is .Some((h, _)) { is_valid_dns_or_ip_host(h) } else { false }
+                if !valid_host {
+                    a.status = "invalid"
+                    a.armed = false
+                    a.invalid_message = AUTH_AGENT_UNSAFE_REDIRECT.clone()
+                } else {
+                    a.details = parsed
+                    a.status = "ready"
+                    a.armed = false
+                    a.error_message = ""
+                }
+            } else {
+                a.pending = ""
+                a.error_message = AUTH_AGENT_DECISION_FAILED.clone()
+            }
+        },
+        "refused" | "error" => {
+            let msg = json_text(raw, "message")
+            let shown = if msg.is_empty() { AUTH_AGENT_UNREACHABLE.clone() } else { msg }
+            if phase == "load" {
+                a.status = "invalid"
+                a.armed = false
+                a.invalid_message = shown
+            } else {
+                a.pending = ""
+                a.error_message = shown
+            }
+        },
+        _ => {
+            if phase == "load" {
+                a.status = "invalid"
+                a.armed = false
+                a.invalid_message = AUTH_AGENT_UNREACHABLE.clone()
+            } else {
+                a.pending = ""
+                a.error_message = AUTH_AGENT_DECISION_FAILED.clone()
+            }
+        },
+    }
+    .None
+}
+
+// ── Events ──
+
+pub fn App.auth_agent_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "agent-code" => { s.connect.front.auth.pairing_code = value.clone() },
+        "agent-access" => { s.connect.front.auth.requested_access = id.clone() },
+        "agent-arm" => {
+            let g = id.parse_i64() ?? -1
+            if g > 0 && g.to_u64() == s.connect.front.auth.request_gen && s.connect.front.auth.status == "ready" {
+                s.connect.front.auth.armed = value == "on"
+            } else if value == "off" {
+                s.connect.front.auth.armed = false
+            }
+        },
+        "agent-clerk" => {
+            let was_ready = s.connect.front.auth.ready_to_load()
+            let next_missing = json_at(value, "missing") == "true"
+            let next_loaded = json_at(value, "loaded") == "true" || next_missing
+            let next_failed = json_at(value, "failed") == "true" || next_missing
+            let next_signed = !next_failed && json_at(value, "signedIn") == "true"
+            let next_session = next_signed && json_at(value, "sessionReady") == "true"
+            let next_acct = if next_signed { json_text(value, "accountId") } else { "" }
+            let changed = (s.connect.front.auth.signed_in && !next_signed) || (!s.connect.front.auth.account_id.is_empty() && next_acct != s.connect.front.auth.account_id) || (next_failed && !s.connect.front.auth.clerk_failed)
+            s.connect.front.auth.clerk_loaded = next_loaded
+            s.connect.front.auth.clerk_failed = next_failed
+            s.connect.front.auth.signed_in = next_signed
+            s.connect.front.auth.session_ready = next_session
+            s.connect.front.auth.account_id = next_acct
+            if changed {
+                s.connect.front.auth.reset_for_account_change()
+                s.dom.tell('J', "agentDisarm", "")
+                s.dom.tell('J', "agentResetAuth", "${s.connect.front.auth.request_gen}")
+            }
+            let now_ready = s.connect.front.auth.ready_to_load()
+            if now_ready && (!was_ready || changed) {
+                if !changed { s.connect.front.auth.request_gen += 1 }
+                s.connect.front.auth.status = "loading"
+                s.connect.front.auth.armed = false
+                s.dom.tell('J', "agentLoad", "${s.connect.front.auth.request_gen}")
+            }
+        },
+        "agent-retry-clerk" => s.dom.tell('J', "agentRetryClerk", ""),
+        "agent-sign-in" => s.dom.tell('J', "agentSignIn", ""),
+        "agent-sign-out" => {
+            s.connect.front.auth.reset_for_account_change()
+            s.dom.tell('J', "agentDisarm", "")
+            s.dom.tell('J', "agentResetAuth", "${s.connect.front.auth.request_gen}")
+            s.dom.tell('J', "agentSignOut", "")
+        },
+        "agent-loaded" => {
+            let was_ready = s.connect.front.auth.status == "ready"
+            if s.connect.front.auth.apply_answer("load", value) is .Some(safe) {
+                s.dom.tell('J', "agentRedirect", safe)
+            } else if !was_ready && s.connect.front.auth.status == "ready" {
+                s.dom.tell('J', "agentArm", "${s.connect.front.auth.request_gen}")
+            }
+        },
+        "agent-decided" => {
+            if s.connect.front.auth.apply_answer("decide", value) is .Some(safe) { s.dom.tell('J', "agentRedirect", safe) }
+        },
+        "agent-approve" => {
+            if !s.connect.front.auth.can_approve() { return true }
+            let access = s.connect.front.auth.effective_access()
+            let decision = resolve_approval_decision(s.connect.front.auth.pairing_code, access, s.connect.front.auth.details)
+            if decision.is_empty() { return true }
+            s.connect.front.auth.pending = "approve"
+            s.connect.front.auth.error_message = ""
+            s.dom.tell('J', "agentDecide", "{\"gen\":${s.connect.front.auth.request_gen},\"decision\":$decision}")
+        },
+        "agent-deny" => {
+            if !s.connect.front.auth.decision_allowed() { return true }
+            s.connect.front.auth.pending = "deny"
+            s.connect.front.auth.error_message = ""
+            s.dom.tell('J', "agentDecide", "{\"gen\":${s.connect.front.auth.request_gen},\"decision\":{\"_tag\":\"deny\"}}")
+        },
+        _ => return false,
+    }
+    true
+}
+
+// ── Views (verbatim from ApproveAgentSurface.tsx and ConnectAgentSurface.tsx) ──
+
+priv fn auth_ceiling_reason(d: McpApprovalDetails, access: str) -> str {
+    if d.ceiling_org.is_empty() || d.ceiling_mode.is_empty() || access == "read-only" { return "" }
+    if !is_runtime_mode_above(access, d.ceiling_mode) { return "" }
+    managed_runtime_mode_ceiling_message(d.ceiling_org, d.ceiling_mode)
+}
+
+priv fn v_access_option(access: str, selected: bool, disabled_reason: str) -> str {
+    let label = mcp_access_label(access)
+    let detail = if !disabled_reason.is_empty() { disabled_reason.clone() } else { mcp_access_description(access) }
+    let cls = if selected {
+        "border-primary bg-background ring-2 ring-inset ring-primary/25 dark:border-transparent dark:bg-primary/10 dark:ring-1 dark:ring-primary/30"
+    } else {
+        "border-border bg-background hover:bg-muted/50 dark:border-transparent dark:bg-white/[0.035] dark:hover:bg-accent"
+    }
+    let ic = icon(mcp_access_icon(access), "mt-0.5 size-4 shrink-0 ${if selected { "text-primary" } else { "text-muted-foreground" }}")
+    let dis = if disabled_reason.is_empty() { "" } else { "disabled=\"\" " }
+    "<button type=\"button\" role=\"radio\" aria-checked=\"${yes(selected)}\" ${dis}data-act=\"agent-access\" data-id=\"$access\" class=\"flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 text-left outline-none transition-[background-color,border-color,box-shadow] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background $cls\">$ic<span class=\"min-w-0\"><span class=\"block text-sm font-medium text-foreground\">${esc(label)}</span><span class=\"block text-xs text-muted-foreground\">${esc(detail)}</span></span></button>"
+}
+
+priv fn v_mcp_consent(a: AuthAgent, accepts_code: bool, footer: str) -> str {
+    if a.status == "loading" {
+        return v_alone_page("Agent sign-in", "Checking the sign-in request", "One moment while this environment verifies the agent's request.", "<div class=\"mt-6 flex items-center\" role=\"status\">${icon("loader-circle", "size-5 animate-spin text-muted-foreground")}</div>")
+    }
+    if a.status == "invalid" {
+        return v_alone_page("Agent sign-in", "This sign-in cannot continue", esc(a.invalid_message), "<p class=\"mt-4 text-sm text-muted-foreground\">Close this page and start the sign-in again from your agent.</p>$footer")
+    }
+    let d: view McpApprovalDetails = a.details
+    let desc = if !a.environment_label.is_empty() {
+        "This agent wants to use the threads in every project on <span class=\"font-medium text-foreground\">${esc(a.environment_label)}</span> (${esc(d.environment_host)})."
+    } else {
+        "This agent wants to use the threads in every project on <span class=\"font-medium text-foreground\">${esc(d.environment_host)}</span>."
+    }
+    let goes_to = if is_loopback_host(d.redirect_host) {
+        "${esc(d.redirect_host)}<span class=\"font-normal text-muted-foreground\"> on the computer that opened this page</span>"
+    } else {
+        "${esc(d.redirect_host)}<span class=\"font-normal text-muted-foreground\"> · whoever runs it gets this access</span>"
+    }
+    let dl = "<dl class=\"mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm\"><dt class=\"text-muted-foreground\">App</dt><dd class=\"min-w-0 break-words\">${esc(d.client_name)} <span class=\"text-muted-foreground\">· name set by the app</span></dd><dt class=\"text-muted-foreground\">Access goes to</dt><dd class=\"min-w-0 break-words font-medium\">$goes_to</dd></dl><p class=\"mt-2 text-xs text-muted-foreground\">Only approve a sign-in you just started.</p>"
+    let code_block = if accepts_code {
+        let dis = if a.pending.is_empty() { "" } else { "disabled=\"\"" }
+        "<div class=\"space-y-2\">${v_front_field("agent-code", "Sign-in code", "Paste a code", "autocomplete=\"one-time-code\" value=\"${esc(a.pairing_code)}\" $dis")}<p class=\"text-xs text-muted-foreground\">Get one from Use T3 Code in another app (MCP), Settings → Sharing &amp; access, or <code>t3 auth pairing create</code> on this machine.</p></div>"
+    } else { "" }
+    let (code_access, _) = parse_mcp_approval_code(a.pairing_code)
+    let access = a.effective_access()
+    let access_block = if !code_access.is_empty() {
+        "<p class=\"text-sm\"><span class=\"text-muted-foreground\">Access</span> <span class=\"font-medium\">${esc(mcp_access_label(code_access))}</span></p>"
+    } else {
+        let radios = ""
+        for opt in ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] {
+            radios.push(v_access_option(opt, opt == access, auth_ceiling_reason(d, opt)))
+        }
+        "<div class=\"space-y-2\"><span id=\"connect-agent-access-label\" class=\"text-sm font-medium\">What it may do</span><div role=\"radiogroup\" aria-labelledby=\"connect-agent-access-label\" class=\"flex flex-col gap-2\">$radios</div><p class=\"text-xs text-muted-foreground\">Beyond read only, it can start, message and stop threads, and none of them can run with more than the mode you pick.</p></div>"
+    }
+    let err = if a.error_message.is_empty() { "" } else { v_alarm("", esc(a.error_message)) }
+    let level = a.approve_level()
+    let approve_text = if a.pending == "approve" { "Approving…" } else if level.is_empty() { "Choose what it may do" } else { "Approve ${mcp_access_label(level)}" }
+    let deny_text = if a.pending == "deny" { "Denying…" } else { "Deny" }
+    let approve_btn = v_button("default:sm", "agent-approve", "", if a.can_approve() { "" } else { "disabled=\"\"" }, esc(approve_text))
+    let deny_btn = v_button("outline:sm", "agent-deny", "", if a.pending.is_empty() { "" } else { "disabled=\"\"" }, esc(deny_text))
+    let body = "$dl<form class=\"mt-6 space-y-5\" data-submit=\"agent-approve\">$code_block$access_block$err<div class=\"flex flex-wrap gap-2\">$approve_btn$deny_btn</div></form>$footer"
+    v_alone_page("Agent sign-in", "Connect ${esc(d.client_name)}", desc, body)
+}
+
+/// Renders `/approve-agent` (matching `ApproveAgentSurface.tsx`).
+pub fn v_approve_agent_page(a: AuthAgent) -> str {
+    if a.environment_id.is_empty() {
+        return v_alone_page("Agent sign-in", "This sign-in link is incomplete", "Close this page and start the sign-in again from your agent.", "")
+    }
+    if a.framed {
+        return v_alone_page("Agent sign-in", "Open this page in its own window", "For your safety, agent sign-ins cannot be approved inside another site.", "")
+    }
+    if a.clerk_failed {
+        return v_alone_page("Agent sign-in", "Could not load sign-in", "T3 Connect sign-in did not load. Check your connection, then try again.", "<div class=\"mt-6\">${v_button("default:sm", "agent-retry-clerk", "", "", "Retry sign-in")}</div>")
+    }
+    if !a.clerk_loaded || (a.signed_in && !a.session_ready) {
+        return v_alone_page("Agent sign-in", "Connecting to T3 Connect", "One moment while your account loads.", "<div class=\"mt-6 flex items-center\" role=\"status\">${icon("loader-circle", "size-5 animate-spin text-muted-foreground")}</div>")
+    }
+    if !a.signed_in {
+        return v_alone_page("Agent sign-in", "Sign in to approve", "Sign in to T3 Connect with the account this environment is linked to.", "<div class=\"mt-6\">${v_button("default:sm", "agent-sign-in", "", "", "Sign in")}</div>")
+    }
+    let code_link = if a.environment_url.is_empty() { "" } else {
+        let base = if a.environment_url.ends_with("/") { a.environment_url[0..a.environment_url.len() - 1].clone() } else { a.environment_url.clone() }
+        let href = if a.query.is_empty() { "$base/connect-agent" } else { "$base/connect-agent?${a.query}" }
+        "<a href=\"${esc(href)}\" class=\"inline-flex items-center text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline\">Use a sign-in code instead</a>"
+    }
+    let footer = "<div class=\"mt-6 flex flex-wrap gap-2\">$code_link${v_button("ghost:xs", "agent-sign-out", "", "", "Use another account")}</div>"
+    v_mcp_consent(a, false, footer)
+}
+
+/// Renders `/connect-agent` (matching `ConnectAgentSurface.tsx`).
+pub fn v_connect_agent_page(a: AuthAgent) -> str {
+    v_mcp_consent(a, true, "")
+}
