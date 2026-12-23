@@ -6,7 +6,7 @@ const save = (name, blob) => { const a = document.createElement('a'); a.href = t
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 let later, stay
 Object.assign(extra, {
-  'talk-draft': t => { const d = box(); if (!d) return; d.textContent = t; if (document.activeElement === d && t) { const r = document.createRange(); r.selectNodeContents(d); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r) } },
+  'talk-draft': t => { const p = extra.pen?.(), d = box(); if (p) p.set(t); else if (d) d.textContent = t },
   'talk-later': id => { clearTimeout(later); later = setTimeout(() => app.event('talk-later', '', id), 200) },
   'talk-open': u => window.open(u, '_blank', 'noreferrer'),
   'talk-save': v => { const [u, name] = cut(v); save(name || 'file', u) },

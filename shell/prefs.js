@@ -18,7 +18,7 @@ export const wear = all => {
   if (ms) doc.dataset.panelAnimations = 'true'; else delete doc.dataset.panelAnimations
 }
 // Enter makes a new line where the reader sends with ⌘Enter: always, or once the text has more than one line.
-extra.holds = e => e.altKey || (!(e.metaKey || e.ctrlKey) && (now.sendShortcut === 'mod-enter' || (now.sendShortcut === 'mod-enter-multiline' && (e.target.innerText ?? '').replace(/\n$/, '').includes('\n'))))
+extra.holds = e => e.altKey || (!(e.metaKey || e.ctrlKey) && (now.sendShortcut === 'mod-enter' || (now.sendShortcut === 'mod-enter-multiline' && (e.target.closest?.('[data-input=draft]')?.pen?.said() ?? e.target.innerText ?? '').replace(/\n$/, '').includes('\n'))))
 extra.title = t => { document.title = t }
 // Sounds. A browser plays them only after the reader touched the page once.
 let ear, playing = {}; const sounds = {}

@@ -92,5 +92,5 @@ Object.assign(extra, {
   'panel-note-clear': () => { const f = field(); off = true; hide(); if (!f) return; f.more = []; const at = f.selectionEnd; f.setSelectionRange(at, at); f.blur() },
   'panel-note-open': () => { held = null; hide(); const f = field(); if (document.activeElement === f) f?.blur(); requestAnimationFrame(() => { const t = find('[data-note-draft] textarea'); if (t) { t.focus({ preventScroll: true }); t.setSelectionRange(t.value.length, t.value.length) } }) },
   // A note taken away here leaves the message too, with the space behind it.
-  'panel-note-cut': id => { const e = find('[data-input=draft]') ?? find('[contenteditable=true][role=textbox]'), n = [...e?.querySelectorAll('[data-raw]') ?? []].find(n => n.dataset.raw.endsWith(`/${id})`)); if (!n) return; const next = n.nextSibling; if (next?.nodeType === 3 && next.data[0] === ' ') next.data = next.data.slice(1); n.remove(); queueMicrotask(() => e.dispatchEvent(new InputEvent('input', { bubbles: true }))) },
+  'panel-note-cut': id => queueMicrotask(() => extra.pen?.()?.cut(raw => raw.endsWith(`/${id})`))),
 })

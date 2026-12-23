@@ -16,7 +16,7 @@ on('onMenuAction', a => { if (a === 'paste-as-text') { plain = Date.now() + 1000
 addEventListener('keydown', e => { if (e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyV') plain = Date.now() + 1000 }, true)
 addEventListener('paste', e => {
   const armed = Date.now() <= plain; plain = 0; const t = e.clipboardData?.getData('text/plain'), box = e.target.closest?.('[data-input=draft]')
-  if (!armed || !t || !box || !e.clipboardData.files.length) return; e.preventDefault(); e.stopPropagation(); document.execCommand('insertText', false, t)
+  if (!armed || !t || !box || !e.clipboardData.files.length) return; e.preventDefault(); e.stopPropagation(); if (box.pen) box.pen.paste(t); else document.execCommand('insertText', false, t)
 }, true)
 
 // The word about the quit keys stays a moment after a tap, so it can be read.

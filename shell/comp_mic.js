@@ -1,5 +1,5 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
-import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'
+import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js''./menus.js'; import { pen } from './comp_rich.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
@@ -97,14 +97,12 @@ async function finish(m) {
   }
   ear = null; app.event('menus-mic-text', '', text)
 }
-// Where the words go: the place of the caret when speaking began. A range moves along with what is typed around it.
+// Where the words go: the place of the caret when speaking began. It moves along with what is typed around it.
 let spot = null
 const mark = m => {
-  const e = box(), s = getSelection(); spot = null; m.draft = { text: '', selection: { start: 0, end: 0 } }; if (!e || m.field) return
-  const all = document.createRange(), size = r => r.toString().length; all.selectNodeContents(e); const text = all.toString()
-  if (s.rangeCount && e.contains(s.anchorNode)) spot = s.getRangeAt(0).cloneRange(); else { spot = all.cloneRange(); spot.collapse(false) }
-  if (text && size(spot) === text.length) spot.collapse(false)
-  const head = document.createRange(); head.selectNodeContents(e); head.setEnd(spot.startContainer, spot.startOffset); const start = size(head), end = start + size(spot), from = Math.max(0, start - 1024), to = Math.min(end, start + 1024); m.draft = { text: text.slice(from, to) + text.slice(end, end + 1024), selection: { start: start - from, end: to - from } }
+  const p = pen(); spot?.drop(); spot = null; m.draft = { text: '', selection: { start: 0, end: 0 } }; if (!p || m.field) return
+  spot = p.spot(); const text = p.said(); let { start, end } = spot.get(); if (text && end - start === text.length) { spot.from = spot.to; start = end }
+  const from = Math.max(0, start - 1024), to = Math.min(end, start + 1024); m.draft = { text: text.slice(from, to) + text.slice(end, end + 1024), selection: { start: start - from, end: to - from } }
 }
 const LETTER = String.raw`\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Hangul}\p{Script=Bengali}\p{Script=Devanagari}\p{Script=Arabic}`
 const L_END = RegExp(`(?:(?![\\p{M}\\p{Pd}])[${LETTER}0-9]\\p{M}*|[.!?,:;)\\]}'"।॥؟،؛۔])$`, 'u'), R_HEAD = RegExp(`^(?:[(\\[{'"]|(?!\\p{P})[${LETTER}0-9])`, 'u'), T_HEAD = RegExp(`^(?!\\p{P})[${LETTER}\\p{N}]`, 'u'), T_END = RegExp(`(?![\\p{M}\\p{Pd}])[${LETTER}\\p{N}]\\p{M}*$`, 'u')
@@ -136,12 +134,10 @@ Object.assign(extra, {
   'mic-key': () => app.event('menus-mic-key'),
   'mic-skip': () => ear?.skip?.(),
   'mic-put': v => {
-    const e = box(); if (!e) return; const s = getSelection(), was = s.rangeCount && e.contains(s.anchorNode) ? s.getRangeAt(0) : null, focus = document.activeElement
-    let r = spot && e.contains(spot.startContainer) && e.contains(spot.endContainer) ? spot : null; if (!r) { r = document.createRange(); r.selectNodeContents(e); r.collapse(false) } spot = null
-    const away = was && !(was.startContainer === r.startContainer && was.startOffset === r.startOffset) ? was.cloneRange() : null, part = (from, to) => { const x = document.createRange(); x.selectNodeContents(e); if (from) x.setStart(from.endContainer, from.endOffset); if (to) x.setEnd(to.startContainer, to.startOffset); return x.toString() }
-    const text = r.collapsed ? spaced(part(null, r).slice(-8), v, part(r, null).slice(0, 3)) : v
-    s.removeAllRanges(); s.addRange(r); if (!document.execCommand('insertText', false, text)) { r.deleteContents(); r.insertNode(document.createTextNode(text)); r.collapse(false); e.dispatchEvent(new InputEvent('input', { bubbles: true })) }
-    if (away) { s.removeAllRanges(); s.addRange(away) } if (focus && focus !== e && focus !== document.body) focus.focus({ preventScroll: true })
+    const p = pen(); if (!p) return; const t = p.said(), now = p.range(), { start, end } = spot?.live() ? spot.get() : { start: t.length, end: t.length }; spot?.drop(); spot = null
+    const text = start === end ? spaced(t.slice(0, start).slice(-8), v, t.slice(end, end + 3)) : v, more = text.length - (end - start), after = n => n >= end ? n + more : n
+    // A caret that went elsewhere meanwhile stays there.
+    if (now.start === start && now.end === end) p.edit(start, end, text); else p.edit(start, end, text, after(now.start), after(now.end))
   },
   'mic-models': async place => { try { app.event('menus-mic-models', own(), JSON.stringify((await list(place)).models)) } catch { app.event('menus-mic-models', own(), '') } },
   'mic-get': async v => {

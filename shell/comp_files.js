@@ -89,7 +89,7 @@ Object.assign(extra, {
     x.onload = () => { if (x.status < 200 || x.status > 299) return bad(`Upload rejected (${x.status})`); if (going.get(key) === x) going.delete(key); app.event('menus-held-up', key, id) }
     x.onerror = () => bad('Upload failed'); x.ontimeout = () => bad('Upload timed out'); x.send(f)
   },
-  'drop-file': k => { going.get(k)?.abort(); going.delete(k); held.delete(k); states.delete(k); drop([k]); const c = chips(k); if (c.length) { for (const x of c) x.remove(); draft().dispatchEvent(new InputEvent('input', { bubbles: true })) } },
+  'drop-file': k => { going.get(k)?.abort(); going.delete(k); held.delete(k); states.delete(k); drop([k]); extra.pen?.()?.cut(raw => raw.includes(`_${k})`)) },
   // How a file in the text stands. Its chip is in the box and not drawn again, so it is changed where it is.
   'chip-state': v => {
     states.set(JSON.parse(v).key, v)

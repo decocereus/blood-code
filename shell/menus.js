@@ -1,5 +1,5 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello } from './main.js'; import './menus_keys.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'
+import { extra, hello } from './main.js'; import './menus_keys.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.hemo, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 Object.assign(extra, {
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
@@ -7,22 +7,21 @@ Object.assign(extra, {
   press: q => find(q)?.click(),
   // Puts text or a chip where the caret is, in place of the word that asked for it.
   put: v => {
-    const { cut, text, chip } = JSON.parse(v), e = draft(), s = getSelection(); if (!e.contains(s.anchorNode)) return
-    while (cut && s.toString().length < cut.length) { const n = s.toString().length; s.modify('extend', 'backward', 'character'); if (s.toString().length === n) break }
-    const r = s.getRangeAt(0), end = r.endContainer, more = text.endsWith(' ') || chip; if (more && end.nodeType === 3 && end.data[r.endOffset] === ' ') r.setEnd(end, r.endOffset + 1)
-    if (!chip) { s.removeAllRanges(); s.addRange(r); document.execCommand(text ? 'insertText' : 'delete', false, text); return }
-    const t = document.createElement('template'), gap = document.createTextNode(' '); t.innerHTML = chip; r.deleteContents(); r.insertNode(gap); r.insertNode(t.content.firstElementChild); s.collapse(gap, 1); e.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    const { cut, text, chip } = JSON.parse(v), p = pen(); if (!p) return; const t = p.said(), { start, end } = p.range(); if (chip) p.known(chip)
+    const from = cut && t.slice(0, start).endsWith(cut) ? start - cut.length : start, put = chip ? text + ' ' : text, to = put.endsWith(' ') && t[end] === ' ' ? end + 1 : end
+    p.edit(from, to, put)
   },
-  'put-all': v => { for (const p of JSON.parse(v)) { const e = draft(), s = getSelection(); if (!e.contains(s.anchorNode)) { e.focus({ preventScroll: true }); if (rested && e.contains(rested.startContainer)) { s.removeAllRanges(); s.addRange(rested) } else { s.selectAllChildren(e); s.collapseToEnd() } } if (/\S$/.test(said(e))) document.execCommand('insertText', false, ' '); extra.put(JSON.stringify(p)) } },
+  // The same without a word before it: something from elsewhere comes to where the caret was last.
+  'put-all': v => { const p = pen(); if (!p) return; draft().focus({ preventScroll: true }); for (const one of JSON.parse(v)) { const { start } = p.range(); if (/\S$/.test(p.said().slice(0, start))) p.edit(start, p.range().end, ' '); extra.put(JSON.stringify(one)) } },
   'pick-files': () => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.onchange = () => hold(i.files); i.click() },
-  'drop-files': () => { sent = { html: draft()?.innerHTML ?? '', files: [...held] }; drop([...held.keys()]); held.clear() },
+  'drop-files': () => { sent = { text: pen()?.said() ?? '', files: [...held] }; drop([...held.keys()]); held.clear() },
   'keep-file': async k => { const f = await stow(k); if (f) held.set(k, f); app.event('menus-keep-file', k, f ? URL.createObjectURL(f) : '') },
-  'caret-end': () => { const e = draft(), s = getSelection(); e.focus({ preventScroll: true }); s.selectAllChildren(e); s.collapseToEnd() },
+  'caret-end': () => pen()?.end(),
   // Files of a message that came back to the draft are read again, so they can leave with it once more.
   again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.hemoServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return null } })); app.event('menus-held-back', '', JSON.stringify(all.filter(Boolean))) },
   // The draft with its links drawn as chips.
-  'draft-chips': h => { const e = draft(); if (!e) return; e.innerHTML = h; extra['chips-again'](); e.dispatchEvent(new InputEvent('input', { bubbles: true })); extra['caret-end']() },
-  undraft: () => { const e = draft(); if (!sent || !e || e.textContent.trim()) return; for (const [k, f] of sent.files) { held.set(k, f); stow(k, f) } e.innerHTML = sent.html; extra['chips-again'](); e.dispatchEvent(new InputEvent('input', { bubbles: true })) },
+  'draft-chips': h => { const p = pen(); if (!p) return; p.set(p.known(h)); extra['chips-again'](); p.tell(); p.end() },
+  undraft: () => { const p = pen(); if (!sent || !p?.empty()) return; for (const [k, f] of sent.files) { held.set(k, f); stow(k, f) } p.set(sent.text); extra['chips-again'](); p.tell() },
   // The palette's input holds what its view starts with, and the caret goes behind it.
   pal: v => requestAnimationFrame(() => { const e = find('[data-input=menus-pal]'); if (!e) return; if (e.value !== v) e.value = v; e.focus({ preventScroll: true }); e.setSelectionRange(v.length, v.length); extra['pal-top']() }),
   'pal-top': () => { const l = find('[data-command-palette] [data-fade], [data-command-palette] [data-slot=scroll-area-viewport]'); if (l) l.scrollTop = 0 },
@@ -38,23 +37,20 @@ Object.assign(extra, {
 // What was picked, pasted or dropped for the next message.
 let sent
 export { held, shrink, take }
-document.addEventListener('paste', e => { if (e.target.closest?.('[data-input=draft]') && e.clipboardData.files.length) { e.preventDefault(); hold(e.clipboardData.files) } }, true)
+document.addEventListener('paste', e => { if (e.target.closest?.('[data-input=draft]') && e.clipboardData.files.length && !carries(e.clipboardData)) { e.preventDefault(); hold(e.clipboardData.files) } }, true)
 const files = e => e.dataTransfer?.types.includes('Files'), over_ = on => find('[data-chat-composer-surface]')?.classList[on ? 'add' : 'remove']('bg-accent/45', 'ring-1', 'ring-inset', 'ring-primary/70')
 document.addEventListener('dragover', e => { if (files(e)) { e.preventDefault(); over_(true) } })
 document.addEventListener('dragleave', e => { if (!e.relatedTarget) over_(false) })
 document.addEventListener('drop', e => { if (files(e)) { e.preventDefault(); over_(false); hold(e.dataTransfer.files) } })
-// The draft as it is sent: a chip counts as the text it stands for.
-const draft = () => find('[data-input=draft]'), said = n => n.nodeType === 3 ? n.data : n.dataset?.raw ?? (n.localName === 'br' ? '\n' : [...n.childNodes].map(said).join(''))
+const draft = () => find('[data-input=draft]')
 const caret = edited => {
-  const e = draft(), s = getSelection(); if (!e || !s.isCollapsed || !e.contains(s.anchorNode)) return
-  const r = document.createRange(), b = find('[data-chat-composer-main-surface]').getBoundingClientRect(); r.selectNodeContents(e); r.setEnd(s.anchorNode, s.anchorOffset)
-  const before = said(r.cloneContents()), after = said(e).slice(before.length)
-  app.event('menus-caret', [edited, after.trim() ? 1 : 0, ...[b.x, b.y, b.width, innerHeight].map(v => Math.round(v * 100)), after.match(/^\S*/)[0]].join(' '), before)
+  const p = pen(); if (!p || document.activeElement !== draft()) return; const { start, end } = p.range(); if (start !== end) return
+  const t = p.mute() ? '' : p.said(), after = t.slice(start), b = find('[data-chat-composer-main-surface]').getBoundingClientRect()
+  app.event('menus-caret', [edited, after.trim() ? 1 : 0, ...[b.x, b.y, b.width, innerHeight].map(v => Math.round(v * 100)), after.match(/^\S*/)[0]].join(' '), t.slice(0, start))
 }
 const fill = () => find('[data-r=layer] [data-fill]')
-document.addEventListener('input', e => { if (e.target !== draft()) return; if (e.target.querySelector('[data-raw]')) app.event('draft', '', said(e.target).replace(/\n$/, '')); if (held.size) app.event('menus-check'); caret(1) })
-let rested
-document.addEventListener('selectionchange', () => { const s = getSelection(); if (s.rangeCount && draft()?.contains(s.anchorNode)) rested = s.getRangeAt(0).cloneRange(); if (fill()) caret(0) })
+document.addEventListener('input', e => { if (e.target !== draft()) return; if (held.size) app.event('menus-check'); caret(1) })
+document.addEventListener('pen-moved', () => { if (fill()) caret(0) })
 // Tab or → takes the suggested prompt, Escape puts it away.
 window.addEventListener('keydown', e => { if (e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !find('[data-r=hint] [data-act=menus-tip]') || find('[data-r=layer]')?.firstElementChild) return; const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (to) { e.preventDefault(); e.stopImmediatePropagation(); app.event(to) } }, true)
 addEventListener('resize', () => { if (fill()) caret(0) })
@@ -193,5 +189,5 @@ document.addEventListener('scroll', e => { const v = e.target; if (!v.matches?.(
 
 // A chip in the message box that was clicked stays marked until the caret goes elsewhere.
 let ringed; const unring = () => { ringed?.classList.remove('ProseMirror-selectednode'); ringed = null }
-document.addEventListener('click', e => { const n = e.target.closest?.('[data-input=draft] [contenteditable=false]'); if (n === ringed) return; unring(); if (n?.closest('.composer-tiptap')) { ringed = n; n.classList.add('ProseMirror-selectednode') } })
+document.addEventListener('click', e => { const n = e.target.closest?.('[data-input=draft] [data-raw]'); if (n === ringed) return; unring(); if (n?.closest('.composer-tiptap')) { ringed = n; n.classList.add('ProseMirror-selectednode') } })
 document.addEventListener('input', unring); document.addEventListener('keydown', e => { if (e.target.dataset?.input === 'draft') unring() })

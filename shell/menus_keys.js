@@ -14,7 +14,7 @@ const spelled = e => {
   if (letter && !/^[a-z]$/.test(k) && (e.altKey || /[^\x00-\x7f]/.test(k))) all.push(letter); if (SIGNS[e.code]) all.push(SIGNS[e.code]); if (number) all.push(number)
   return [...new Set(all)].map(x => [...mods, x].join('+')).filter(x => table.has(x))
 }
-const first = () => { const e = find('[data-input=draft]'), s = getSelection(); if (!s.isCollapsed || !s.rangeCount || !e?.contains(s.anchorNode)) return false; const r = document.createRange(); r.selectNodeContents(e); r.setEnd(s.anchorNode, s.anchorOffset); return !r.toString() }
+const first = () => { const p = extra.pen?.(), r = p?.range(); return !!r && !r.start && !r.end }
 const here = e => { const on = deep(), box = on?.dataset?.input === 'draft'; return [e.repeat && 'again', mac && 'isMac', window.desktopBridge ? 'isDesktop' : 'isWeb', on?.closest('[data-term]') && 'terminalFocus', (on?.localName === 'webview' || on?.closest('[data-preview-panel-mode]') && !on.closest('x-chat')) && 'previewFocus', (on?.closest(WRITES) || on?.getRootNode().host?.closest(WRITES)) && 'editableFocus', box && 'composerFocus', claims && 'undoMine', box && first() && 'caretFirst'].filter(Boolean).join(' ') }
 /// True when the key was one of the table's and did something. Asked twice about the same press, it answers for the first time only.
 export const take = e => {

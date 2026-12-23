@@ -32,14 +32,13 @@ let soon, over
 Object.assign(extra, {
   // Choices stay where T3 Code keeps them, so both frontends open the same list.
   workKeep: v => { const { key, value } = JSON.parse(v); localStorage.setItem(key, JSON.stringify(value)) },
-  workValue: v => { const { input, value } = JSON.parse(v), e = find(`[data-input="${input}"]`); if (!e) return; if ('value' in e) e.value = value; else e.textContent = value; e.dispatchEvent(new Event('input', { bubbles: true })); e.focus({ preventScroll: true }); if (!('value' in e)) getSelection()?.collapse(e, e.childNodes.length) },
+  workValue: v => { const { input, value } = JSON.parse(v), e = find(`[data-input="${input}"]`); if (!e) return; if (e.pen) { e.pen.set(value); e.pen.tell(); return e.pen.end() } if ('value' in e) e.value = value; else e.textContent = value; e.dispatchEvent(new Event('input', { bubbles: true })); e.focus({ preventScroll: true }); if (!('value' in e)) getSelection()?.collapse(e, e.childNodes.length) },
   // Puts words and chips after what is in the composer already. Words and chips that are there stay as they are.
   workCarry: v => {
-    const { words, chips, raws } = JSON.parse(v), e = find('[data-input=draft]'); if (!e) return
-    const text = n => n.nodeType === 3 ? n.data : n.dataset?.raw ? '' : n.localName === 'br' ? '\n' : [...n.childNodes].map(text).join(''), had = `\n\n${text(e).replace(/[ \t]+$/gm, '').trim()}\n\n`
-    if (words && !had.includes(`\n\n${words.trim()}\n\n`)) { while (e.lastChild && (e.lastChild.nodeType === 3 ? !(e.lastChild.data = e.lastChild.data.trimEnd()) : e.lastChild.localName === 'br')) e.lastChild.remove(); e.append((e.childNodes.length ? '\n\n' : '') + words.trim()) }
-    chips.forEach((c, i) => { if (all('[data-raw]', e).some(x => x.dataset.raw === raws[i])) return; const t = document.createElement('template'); t.innerHTML = c; if (e.childNodes.length && !/\s$/.test(e.lastChild.data ?? '')) e.append(' '); e.append(t.content.firstElementChild, ' ') })
-    e.dispatchEvent(new InputEvent('input', { bubbles: true })); extra['caret-end']()
+    const { words, chips, raws } = JSON.parse(v), p = extra.pen?.(); if (!p) return; let t = p.said(); const had = `\n\n${t.replace(/!?\[[^\]\n]*\]\([^)\s]*\)/g, '').replace(/[ \t]+$/gm, '').trim()}\n\n`
+    if (words && !had.includes(`\n\n${words.trim()}\n\n`)) { t = t.trimEnd(); t += (t ? '\n\n' : '') + words.trim() }
+    chips.forEach((c, i) => { if (t.includes(raws[i])) return; p.known(c); t += (t && !/\s$/.test(t) ? ' ' : '') + raws[i] + ' ' })
+    p.set(t); p.tell(); p.end()
   },
   // Spoken words go where the caret is, with a space where two words would touch; then what waited for them happens.
   workHeard: v => {
