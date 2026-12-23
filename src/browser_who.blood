@@ -1,0 +1,459 @@
+/// Settings → Browser: the browser's profiles, clearing and removing what they keep, and the window that brings cookies over from another browser.
+/// The desktop app reads the other browser's cookies and keeps them; shell/browser_who.js asks it. No cookie ever comes here. Wording is T3 Code's.
+namespace hemo
+
+priv const WHO_MOST: u64 = 24
+priv const WHO_LONG: u64 = 48
+priv const WHO_GONE: str = "That profile is no longer available. Choose where to import these cookies."
+
+/// A profile being emptied: how many answers are still due, and whether one of them was no.
+priv struct WhoWipe { n: i64, id: str, name: str, drops: bool, due: i64, bad: bool }
+
+pub struct WhoPage {
+    /// Whether the app keeps profiles, and the browsers it found: nothing while it looks.
+    can: bool, found: str
+    wipes: Vec<WhoWipe>, wiped: i64, wrong: str
+    /// The window: its step, the browser it reads, and where from and where to. Nothing in `to` is a new profile, which will be `fresh`.
+    step: str, source: str, from: str, to: str, fresh: str, gone: bool
+    /// Whether the import goes on by itself once access is allowed, whether access was looked at before, and how it stands now.
+    goes_on: bool, looked: bool, allowed: bool, blind: bool, opening: bool
+    why: str, words: str
+    got: i64, left: i64, sites: Vec<str>, into: str
+    /// Answers for a window that was closed meanwhile count for nothing.
+    turn: i64
+}
+
+pub fn WhoPage.new() -> WhoPage { WhoPage { can: false, found: "", wipes: [], wiped: 0, wrong: "", step: "", source: "", from: "", to: "", fresh: "", gone: false, goes_on: false, looked: false, allowed: false, blind: false, opening: false, why: "", words: "", got: 0, left: 0, sites: [], into: "", turn: 0 } }
+
+// What there is
+
+/// The profiles that keep something: all but the private one.
+priv fn App.who_list(s: App) -> Vec<(str, str)> { [(id.clone(), name.clone()) for (id, name) in s.web_profiles() if id != "incognito"] }
+
+priv fn App.who_known(s: App, id: str) -> bool { for (k, _) in s.web_profiles() { if k == id { return true } }; false }
+
+priv fn App.who_name(s: App, id: str) -> str { for (k, n) in s.web_profiles() { if k == id { return n.clone() } }; "" }
+
+priv fn App.who_full(s: App) -> bool { json_each(s.set_raw("d:browserProfiles")).len() >= WHO_MOST }
+
+/// `base`, or `base 2` and so on when a profile has that name.
+priv fn App.who_free(s: App, base: str) -> str {
+    let taken: Vec<str> = [name.clone() for (_, name) in s.web_profiles()]
+    let name = base.clone()
+    let n: i64 = 2
+    while taken.contains(name) { name = "$base $n"; n += 1 }
+    name
+}
+
+/// Every machine keeps its pages apart, so a profile is emptied for each of them.
+priv fn App.who_places(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.here_id().is_empty() { out.push(s.here_id()) }
+    for m in s.machines.list { if !m.on && !m.off && !out.contains(m.id) { out.push(m.id.clone()) } }
+    out
+}
+
+/// The machines with a browser of their own.
+priv fn App.who_servers(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.can_serve() { out.push(s.machine_id()) }
+    for p in s.update.places { if !out.contains(p.id) && json_at(p.env, "capabilities.serverBrowser") == "true" { out.push(p.id.clone()) } }
+    out
+}
+
+priv fn App.who_clears(s: App) -> bool { (s.desk.who.can || !s.who_servers().is_empty()) && !s.who_places().is_empty() }
+
+priv fn App.who_dropping(s: App) -> bool { for w in s.desk.who.wipes { if w.drops { return true } }; false }
+
+/// Nothing may be changed while cookies come in.
+priv fn App.who_busy(s: App) -> bool { s.desk.who.step == "importing" }
+
+/// Whether the window in front must stay: what it does cannot be taken back.
+pub fn App.who_stays(s: App) -> bool { (s.kit.layer == "desk:who-import" && s.who_busy()) || (s.kit.layer == "desk:who-drop" && s.who_dropping()) }
+
+// The row
+
+pub fn App.v_who(s: App, id: str, title: str, about: str) -> str {
+    let off = !s.pages.settings.desktop
+    let held = if off || s.who_busy() { "disabled=\"\" " } else { "" }
+    let first = s.web_profile()
+    let rows = ""
+    for (k, name) in s.who_list() {
+        let own = k != "default"
+        let dim = if off { " opacity-64" } else { "" }
+        let label = if own { v_text("who:$k", name, "", "Rename $name", "w-full max-w-56", "${held}maxlength=\"$WHO_LONG\"") } else { "<span dir=\"auto\" class=\"truncate text-sm text-foreground$dim\">${esc(name)}</span>" }
+        rows.push("<div class=\"flex items-center gap-3 px-3 py-2${if rows.is_empty() { "" } else { " border-t border-border/60" }}\"><span class=\"flex min-w-0 flex-1 items-center gap-2\">$label${if k == first { "<span class=\"flex$dim\"><span class=\"${esc(css("badge"))}\" data-slot=\"badge\">Default</span></span>" } else { "" }}</span>${v_button("ghost:icon-xs", "menu-who-more", k, "${held}aria-haspopup=\"menu\" data-slot=\"menu-trigger\" aria-label=\"${esc(name)} options\"", icon("ellipsis-vertical", ""))}</div>")
+    }
+    v_line(id, title, "", about, v_button("outline:sm", "menu-who-add", "", "${held}aria-haspopup=\"menu\" data-slot=\"menu-trigger\"", "${icon("plus", "")}Add profile"), "<div class=\"mt-2 mb-2 overflow-hidden rounded-lg border border-border/60\">$rows</div>", false)
+}
+
+/// Under the button, ending where it ends.
+priv fn App.who_menu(s: App, rows: str, tall: i64) -> str {
+    let k: view Kit = s.kit
+    let low = k.y + k.h + 4
+    w_menu("position:fixed;right:${k.wide - k.x - k.w}px;${if low + tall > k.tall - 8 && k.y > tall { "bottom:${k.tall - k.y + 4}px" } else { "top:${low}px" }}", rows)
+}
+
+priv fn who_item(act: str, id: str, off: bool, body: str) -> str { w_item(if off { "menus-none" } else { act.clone() }, id, if off { "data-disabled=\"\" aria-disabled=\"true\"" } else { "" }, esc(body)) }
+
+priv fn App.v_who_add(s: App) -> str {
+    let full = s.who_full()
+    let rows = who_item("who-new", "", full, "Blank profile")
+    let n: i64 = 3
+    if full { rows.push(who_item("", "", true, "You’ve reached the profile limit")); n += 1 }
+    rows.push(w_menu_line())
+    let list = ""
+    for (_, b) in json_each(s.desk.who.found) {
+        if one_of("notInstalled unsupportedPlatform", json_text(b, "unavailable")) { continue }
+        n += 1
+        list.push(who_item("who-import", json_text(b, "id"), s.desk.near.is_empty(), json_text(b, "name")))
+    }
+    let no = policy_denies(s.set_data("config.managedPolicy"), "browserCookieImport", "importing browser cookies")
+    if !no.is_empty() { list = who_item("", "", true, no) }
+    else if s.desk.who.found.is_empty() { list = who_item("", "", true, "Looking for browsers…") }
+    else if list.is_empty() { list = who_item("", "", true, "No supported browsers found") }
+    else if s.desk.near.is_empty() { list.push(who_item("", "", true, "Connect to an environment to import cookies")); n += 1 }
+    rows.push("<div role=\"group\">${w_menu_title("Import from")}$list</div>")
+    s.who_menu(rows, n * 28 + 40)
+}
+
+priv fn App.v_who_more(s: App) -> str {
+    let id = s.kit.about.clone()
+    let clears = s.who_clears()
+    let rows = who_item("who-first", id, id == s.web_profile() || !s.pages.settings.scope.is_empty(), "Set as default")
+    rows.push(who_item(if s.who_servers().is_empty() { "who-clear" } else { "who-clear-ask" }, id, !clears, "Clear cookies and cache"))
+    if id != "default" { rows.push(who_item("who-drop-ask", id, !clears, "Remove profile and data").replace("data-variant=\"default\"", "data-variant=\"destructive\"")) }
+    if !clears { rows.push(w_menu_line()); rows.push(who_item("", "", true, if s.machines.list.is_empty() { "Checking environments…" } else { "Connect to an environment to clear profile data" })) }
+    s.who_menu(rows, 140)
+}
+
+priv fn App.v_who_drop(s: App) -> str {
+    let id = s.kit.about.clone()
+    let clears = s.who_clears()
+    let busy = s.who_dropping()
+    let html = v_ask("Remove “${s.who_name(id)}”?", "Its cookies and logins are deleted. Desktop tabs already open in this profile stay open until you close them; server browser tabs close now.", if busy { "Removing…" } else { "Remove profile" }, "who-drop", id, true)
+    let more = if s.desk.who.wrong.is_empty() { "" } else { "<p aria-live=\"polite\" class=\"text-sm text-destructive\">${esc(s.desk.who.wrong)}</p>" }
+    if !clears { more.push("<p class=\"text-sm text-muted-foreground\">Connect to an environment to remove this profile and its data.</p>") }
+    html = html.replace("</p></div><div class=\"flex flex-col-reverse", "</p>$more</div><div class=\"flex flex-col-reverse")
+    if busy || !clears { html = html.replace("data-act=\"who-drop\"", "disabled=\"\" data-act=\"who-drop\"") }
+    if busy { html.replace("data-act=\"layer-close\"", "disabled=\"\" data-act=\"layer-close\"") } else { html }
+}
+
+// The window
+
+priv fn who_tile(act: str, id: str, on: bool, title: str, under: str) -> str {
+    "<button type=\"button\" aria-pressed=\"$on\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background ${if on { "border-primary bg-primary/8" } else { "border-border/60 hover:border-border hover:bg-muted/40" }}\"><span class=\"min-w-0\"><span class=\"block truncate text-sm font-medium text-foreground\">${esc(title)}</span>${if under.is_empty() { "" } else { "<span class=\"block truncate text-xs tabular-nums text-muted-foreground\">${esc(under)}</span>" }}</span><span class=\"grid size-4 shrink-0 place-items-center rounded-full border ${if on { "border-primary bg-primary text-primary-foreground" } else { "border-input" }}\">${if on { icon("check", "size-2.5") } else { "" }}</span></button>"
+}
+
+priv fn who_head(t: str) -> str { "<p class=\"text-xs font-medium uppercase tracking-wide text-muted-foreground\">$t</p>" }
+
+priv fn who_cookies(n: i64) -> str { "${commas(n)} cookie${if n == 1 { "" } else { "s" }}" }
+
+pub fn who_sites(list: Vec<str>) -> str {
+    let n = list.len()
+    if n == 0 { return "" }
+    if n == 1 { return list[0].clone() }
+    let out = ""
+    for i in 0..(if n <= 3 { n - 1 } else { 3 }) { if i > 0 { out.push(", ") }; out.push(list[i]) }
+    if n <= 3 { "$out and ${list[n - 1]}" } else { "$out and ${n - 3} more" }
+}
+
+/// Why the app could not do it, from its words, and those of an organization that forbids it.
+pub fn who_reason(said: str) -> (str, str) {
+    let end = " importing browser cookies is not allowed."
+    let no = "'s policy does not allow importing browser cookies."
+    let a = said.find("The managed policy at ") ?? said.len()
+    let b = said.find_from(end, a) ?? said.len()
+    if b < said.len() { return ("readFailed", said[a..b + end.len()].clone()) }
+    let c = said.find(no) ?? said.len()
+    if c < said.len() {
+        let gap = said[0..c].rfind(": ") ?? std.u64.MAX
+        return ("readFailed", said[if gap == std.u64.MAX { 0 } else { gap + 2 }..c + no.len()].clone())
+    }
+    for why in "notInstalled needsKeychainApproval keychainItemMissing needsFullDiskAccess browserRunning unsupportedPlatform keychainUnavailable unknownSource unknownSourceProfile sessionUnavailable profileNotSaved profileLimitReached".split(" ") { if said.contains("failed: $why.") { return (why.clone(), "") } }
+    ("readFailed", "")
+}
+
+priv fn who_says(why: str) -> str {
+    match why {
+        "notInstalled" => "Not installed on this machine.",
+        "needsKeychainApproval" => "Needs Keychain access to read its cookies.",
+        "keychainItemMissing" => "No encryption key in your Keychain. Sign in to that browser once, then retry.",
+        "needsFullDiskAccess" => "Give T3 Code Full Disk Access in System Settings → Privacy & Security, then retry.",
+        "browserRunning" => "Quit the browser first so its cookie database can be read.",
+        "unsupportedPlatform" => "Importing from this browser isn't possible on this platform.",
+        "keychainUnavailable" => "The system keyring could not be accessed. Make sure your desktop keyring is running and unlocked, then retry.",
+        "unknownSource" => "That browser is no longer available to import from.",
+        "unknownSourceProfile" => "That browser profile no longer exists.",
+        "sessionUnavailable" => "The target profile could not be opened.",
+        "profileNotSaved" => "The cookies were imported, but the new profile couldn't be saved. Try again.",
+        "profileLimitReached" => "You've reached the profile limit. Delete a profile or import into an existing one.",
+        _ => "The browser's cookie database could not be read.",
+    }
+}
+
+/// What to do first about a browser as the app describes it, and why it cannot be read.
+pub fn who_first(source: str) -> (str, str) {
+    if source.is_empty() { return ("blocked", "unknownSource") }
+    let no = json_text(source, "unavailable")
+    if no == "browserRunning" { return ("quit", "") }
+    if no == "needsFullDiskAccess" { return ("disk", "") }
+    if !no.is_empty() { return ("blocked", no) }
+    if json_each(json_at(source, "profiles")).is_empty() { ("blocked", "unknownSourceProfile") } else { ("configure", "") }
+}
+
+/// The window without its foot, and without the room for a body it does not have.
+priv fn who_trim(html: str, body: bool, foot: bool) -> str {
+    let out = html.clone()
+    let last = " data-slot=\"dialog-footer\"></div>"
+    let b = out.find(last) ?? std.u64.MAX
+    if !foot && b != std.u64.MAX { let a = out[0..b].rfind("<div ") ?? b; out = "${out[0..a]}${out[b + last.len()..out.len()]}" }
+    let c = out.find("<div role=\"presentation\" class=\"relative size-full min-h-0") ?? out.len()
+    let d = out.find_from("<div class=\"flex flex-col-reverse", c) ?? out.len()
+    if !body && d < out.len() { out = "${out[0..c]}${out[d..out.len()]}" }
+    out
+}
+
+priv fn who_wait(t: str) -> str { "<div class=\"flex items-center gap-3 py-2\">${icon("loader-circle", "motion-safe:animate-spin size-4 text-muted-foreground").replace("aria-hidden=\"true\"", "role=\"status\" aria-label=\"Loading\"")}<span class=\"text-sm text-muted-foreground\">$t</span></div>" }
+
+priv fn App.v_who_import(s: App) -> str {
+    let w: view WhoPage = s.desk.who
+    let from = json_text(w.source, "name")
+    let place = s.who_place()
+    let no = v_button("outline:default", "layer-close", "", "", if w.step == "blocked" { "Close" } else { "Cancel" })
+    match w.step {
+        "quit" => who_trim(v_form("Quit $from to import", "$from is open, so its cookies can’t be read yet. Quit it, then continue.", "", "$no${v_button("default:default", "who-again", "browser", "", "I’ve quit it")}"), false, true),
+        "disk" => {
+            let ready = w.allowed
+            let end = if ready { "<span role=\"status\" class=\"flex items-center gap-1 text-xs text-success\">${icon("circle-check", "size-4")}Allowed</span>" } else { v_button("outline:xs", "who-allow", "", if w.opening { "disabled=\"\"" } else { "" }, "Allow") }
+            let body = "<div data-who-disk=\"\" class=\"space-y-2\"><div class=\"flex items-center gap-3 rounded-lg border px-3 py-2\">${icon("hard-drive", "size-8 shrink-0 text-muted-foreground")}<div class=\"min-w-0 flex-1\"><p class=\"font-medium\">Full Disk Access</p><p class=\"text-xs text-muted-foreground\">Read ${esc(from)}'s cookies for this import.</p></div>$end</div></div>"
+            if w.blind { body.push("<p role=\"status\" class=\"mt-3 text-xs text-muted-foreground\">Could not check permissions. We'll try again automatically.</p>") }
+            if !ready { body.push("<p class=\"mt-3 text-xs text-muted-foreground\">${if w.looked { "Access is still required. Quit and reopen T3 Code if you just allowed it, then retry the import." } else { "If access doesn't update after you allow it, quit and reopen T3 Code, then retry the import." }}</p>") }
+            v_form("Let T3 Code read $from’s cookies", "To import cookies from $from, T3 Code needs Full Disk Access. Turn it on in System Settings, then come back to finish the import. You can revoke it again once the import is done.", body, "$no${v_button("default:default", if w.goes_on { "who-go" } else { "who-again" }, "disk", if ready && !w.opening { "" } else { "disabled=\"\"" }, "Continue")}")
+        },
+        "checking" | "checking-disk" => { let disk = w.step == "checking-disk"; who_trim(v_form("Checking $from", if disk { "Checking Full Disk Access." } else { "Checking whether the browser has closed." }, who_wait(if disk { "Checking access…" } else { "Checking…" }), ""), true, false) },
+        // It has no cross, and a click beside it does nothing.
+        "importing" => {
+            let html = who_trim(v_form("Importing cookies", "This may take a moment.", who_wait("Importing…"), ""), true, false)
+            let cut = html.rfind("</form><button") ?? std.u64.MAX
+            if cut != std.u64.MAX { html = "${html[0..cut]}</form></div></div></div>" }
+            html.replace("data-act=\"layer-close\"", "data-act=\"menus-none\"")
+        },
+        "done" => {
+            let title = if w.got > 0 { "Imported ${who_cookies(w.got)}" } else if w.left > 0 { "Skipped ${who_cookies(w.left)}" } else { "No cookies found" }
+            let about = if w.got > 0 { "Added to ${w.into} for $place.${if w.left > 0 { " ${who_cookies(w.left)} skipped." } else { "" }}" } else if w.left > 0 { "No cookies were imported for $place." } else { "There were no cookies to import for $place." }
+            let list = if w.sites.is_empty() { "" } else { "${who_head("Skipped")}<p class=\"mt-1 text-sm text-foreground\">${esc(who_sites(w.sites))}</p>" }
+            who_trim(v_form(title, about, list, v_button("default:default", "layer-close", "", "", "Done")), !list.is_empty(), true)
+        },
+        "blocked" => {
+            let again = w.words.is_empty() && one_of("needsKeychainApproval keychainItemMissing keychainUnavailable readFailed sessionUnavailable profileNotSaved", w.why)
+            who_trim(v_form("Couldn’t import from $from", if w.words.is_empty() { who_says(w.why) } else { w.words.clone() }, "", "$no${if again { v_button("default:default", "who-go", "", "", "Try again") } else { "" }}"), false, true)
+        },
+        _ => {
+            let full = s.who_full()
+            let left = who_head("From")
+            for (_, p) in json_each(json_at(w.source, "profiles")) {
+                let dir = json_text(p, "directory")
+                let n = json_at(p, "cookieCount")
+                left.push(who_tile("who-from", dir, dir == w.from, json_text(p, "name"), if n.is_empty() || n == "null" { "" } else if n == "0" { "no cookies" } else { who_cookies(n.parse_i64() ?? 0) }))
+            }
+            let right = who_head("Into")
+            if !full { right.push(who_tile("who-into", "", w.to.is_empty(), "New profile", "Created for these cookies")) }
+            for (k, name) in s.who_list() { right.push(who_tile("who-into", k, k == w.to, name, "Existing profile")) }
+            let gone = !w.to.is_empty() && !s.who_known(w.to)
+            let none = w.to.is_empty() && full
+            let bad = if w.gone || gone { WHO_GONE } else if none { "You've reached the profile limit. Choose an existing profile to import into." } else { "" }
+            let body = "<div class=\"flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4\"><section class=\"flex-1 space-y-2\">$left</section><div class=\"flex shrink-0 items-center justify-center text-muted-foreground\">${icon("arrow-down", "size-4 sm:hidden")}${icon("arrow-right", "hidden size-4 sm:block")}</div><section class=\"flex-1 space-y-2\">$right</section></div>${if bad.is_empty() { "" } else { "<p role=\"alert\" class=\"mt-3 text-sm text-destructive\">$bad</p>" }}"
+            v_form("Import from $from", "Choose which cookies to import for $place.", body, "$no${v_button("default:default", "who-go", "", if w.from.is_empty() || gone || none { "disabled=\"\"" } else { "" }, "Import")}")
+        },
+    }
+}
+
+/// This computer, whose cookies they become.
+priv fn App.who_place(s: App) -> str { let n = if s.desk.near == s.machine_id() { s.machine.clone() } else { s.machine_name(s.desk.near) }; if n.trim().is_empty() || one_of("local", lower(n)) || lower(n) == "local environment" { "This device" } else { n } }
+
+pub fn App.who_layer(s: App) -> str {
+    match s.kit.layer { "desk:who-add" => s.v_who_add(), "desk:who-more" => s.v_who_more(), "desk:who-drop" => s.v_who_drop(), "desk:who-import" => s.v_who_import(), "desk:who-clear" => v_ask("Clear “${s.who_name(s.kit.about)}”’s cookies and cache?", "You are signed out of its sites. Server browser tabs open in this profile close now.", "Clear data", "who-clear", s.kit.about, true), _ => "" }
+}
+
+// Doing
+
+/// A field was left with a new name.
+pub fn App.who_typed(mut s: App, id: str, value: str) {
+    let name = value.trim().clone()
+    // The field shows the name it has again.
+    if name.is_empty() || s.who_busy() || name == s.who_name(id) { s.dom.tell('J', "who-back", "who:$id"); return }
+    let out = ""
+    for (_, p) in json_each(s.set_raw("d:browserProfiles")) { out.push("${if out.is_empty() { "" } else { "," }}${if json_text(p, "id") == id { json_put(p, "name", quote(name)) } else { p.clone() }}") }
+    s.set_put("d:browserProfiles", "[$out]")
+}
+
+priv fn App.who_put(mut s: App, id: str, name: str) {
+    let old = s.set_raw("d:browserProfiles")
+    let new = "{\"id\":${quote(id)},\"name\":${quote(name)},\"kind\":\"persistent\"}"
+    s.set_put("d:browserProfiles", if json_each(old).is_empty() { "[$new]" } else { "${old[0..old.rfind("]") ?? old.len()]},$new]" })
+}
+
+priv fn App.who_wipe(mut s: App, id: str, name: str, drops: bool) {
+    let places = s.who_places()
+    let servers = s.who_servers()
+    let app = s.desk.who.can && !places.is_empty()
+    s.desk.who.wiped += 1
+    let n = s.desk.who.wiped
+    s.desk.who.wipes.push(WhoWipe { n, id: id.clone(), name: name.clone(), drops, due: servers.len().to_i64() + 1, bad: !app && servers.is_empty() })
+    s.dom.tell('J', "who-wipe", "{\"n\":$n,\"id\":${quote(id)},\"places\":${if app { std.json.encode<Vec<str>>(places) } else { "[]" }}}")
+    for m in servers { if !s.up_ask(m, "who:$n", "preview.clearProfile", "{\"profileId\":${quote(id)}}") { s.who_part(n, false) } }
+}
+
+/// One of the answers about a profile that is emptied.
+priv fn App.who_part(mut s: App, n: i64, good: bool) {
+    let at = std.u64.MAX
+    for i in 0..s.desk.who.wipes.len() { if s.desk.who.wipes[i].n == n { at = i } }
+    if at == std.u64.MAX { return }
+    s.desk.who.wipes[at].due -= 1
+    if !good { s.desk.who.wipes[at].bad = true }
+    if s.desk.who.wipes[at].due > 0 && good { return }
+    let w = s.desk.who.wipes.remove(at) ?? return
+    if !w.drops {
+        // An empty name is a profile that never came to be.
+        if w.name.is_empty() { return }
+        if w.bad { s.work_say("Could not clear ${w.name}'s data", false) } else { s.work_say("Cleared ${w.name}'s cookies and cache", true) }
+        return
+    }
+    if w.bad { s.desk.who.wrong = "Profile data could not be deleted. Try again."; return }
+    let out = ""
+    for (_, p) in json_each(s.set_raw("d:browserProfiles")) { if json_text(p, "id") != w.id { out.push("${if out.is_empty() { "" } else { "," }}$p") } }
+    s.set_put("d:browserProfiles", "[$out]")
+    if s.set_text("d:browserDefaultProfileId") == w.id { s.set_put("d:browserDefaultProfileId", "\"default\"") }
+    if s.kit.layer == "desk:who-drop" { s.close_layer() }
+}
+
+/// A server's answer, which says nothing but that it is done. True when it was one of these.
+pub fn App.who_ended(mut s: App, kind: str, good: bool) -> bool {
+    let what: str = if kind.starts_with("fleet:") { kind[6..kind.len()].clone() } else { kind.clone() }
+    if !what.starts_with("up:who:") { return false }
+    s.who_part(what[7..what.len()].parse_i64() ?? 0, good)
+    true
+}
+
+priv fn App.who_step(mut s: App, step: str, why: str) {
+    s.desk.who.step = step.clone()
+    s.desk.who.why = why.clone()
+    s.desk.who.words = ""
+    if step == "disk" { s.desk.who.allowed = false; s.desk.who.blind = false; s.dom.tell('J', "who-watch", json_text(s.desk.who.source, "id")) }
+}
+
+/// The browser as it is now. A profile of it that is gone gives way to its first.
+priv fn App.who_source(mut s: App, source: str) {
+    s.desk.who.source = source.clone()
+    let first = ""
+    for (_, p) in json_each(json_at(source, "profiles")) { let dir = json_text(p, "directory"); if dir == s.desk.who.from { return }; if first.is_empty() { first = dir } }
+    s.desk.who.from = first
+}
+
+priv fn App.who_found(s: App, id: str) -> str { for (_, b) in json_each(s.desk.who.found) { if json_text(b, "id") == id { return b.clone() } }; "" }
+
+priv fn App.who_go(mut s: App) {
+    if s.who_busy() || s.kit.layer != "desk:who-import" { return }
+    if !s.desk.who.to.is_empty() && !s.who_known(s.desk.who.to) { s.desk.who.gone = true; s.who_step("configure", ""); return }
+    s.desk.who.gone = false
+    s.who_step("importing", "")
+    let w: view WhoPage = s.desk.who
+    let ask = "{\"n\":${w.turn},\"ask\":{\"environmentId\":${quote(if s.desk.env.is_empty() { s.desk.near.clone() } else { s.desk.env.clone() })},\"sourceId\":${quote(json_text(w.source, "id"))},\"sourceProfileDirectory\":${quote(w.from)},\"targetProfileId\":${quote(if w.to.is_empty() { w.fresh.clone() } else { w.to.clone() })}}}"
+    s.dom.tell('J', "who-import", ask)
+}
+
+/// The cookies are in. A new profile is only kept when there are some.
+priv fn App.who_got(mut s: App, raw: str) {
+    let to = s.desk.who.to.clone()
+    let got = json_i64(raw, "imported")
+    if !to.is_empty() && !s.who_known(to) { s.who_step("blocked", "readFailed"); return }
+    let into = if to.is_empty() { json_text(s.desk.who.source, "name") } else { s.who_name(to) }
+    if to.is_empty() && got > 0 {
+        let fresh = s.desk.who.fresh.clone()
+        if s.who_known(fresh) { into = s.who_name(fresh) }
+        else if s.who_full() { s.who_wipe(fresh, "", false); s.who_step("blocked", "profileLimitReached"); return }
+        else { into = s.who_free(into); s.who_put(fresh, into) }
+    }
+    s.desk.who.got = got
+    s.desk.who.left = json_i64(raw, "skipped")
+    s.desk.who.sites = [unquoted(d) for (_, d) in json_each(json_at(raw, "skippedDomains"))]
+    s.desk.who.into = into
+    s.who_step("done", "")
+}
+
+/// True when the event was one of these.
+pub fn App.who_event(mut s: App, name: str, id: str, value: str) -> bool {
+    let mine = id == "${s.desk.who.turn}" && !s.desk.who.step.is_empty()
+    match name {
+        "who-can" => { s.desk.who.can = true },
+        "menu-who-add" => { s.show_layer("desk:who-add", ""); s.dom.tell('J', "who-find", "") },
+        "menu-who-more" => s.show_layer("desk:who-more", id),
+        "who-found" => { if !value.is_empty() { s.desk.who.found = value.clone() } else if s.desk.who.found.is_empty() { s.desk.who.found = "[]" } },
+        "who-new" => { s.close_layer(); if !s.who_busy() && !s.who_full() { s.dom.tell('J', "who-new", "") } },
+        "who-made" => { if !s.who_busy() && !s.who_full() { let free = s.who_free("New profile"); s.who_put(id, free) } },
+        "who-first" => { s.close_layer(); s.set_put("d:browserDefaultProfileId", quote(id)) },
+        "who-clear-ask" => s.show_layer("desk:who-clear", id),
+        "who-clear" => {
+            let called = s.who_name(id)
+            s.close_layer()
+            if s.who_busy() { return true }
+            if !s.who_clears() { s.work_say("Could not clear $called's data\nYou're not connected to a server yet.", false); return true }
+            s.who_wipe(id, called, false)
+        },
+        "who-drop-ask" => { s.desk.who.wrong = ""; s.show_layer("desk:who-drop", id) },
+        "who-drop" => {
+            if s.who_busy() || s.who_dropping() { return true }
+            s.desk.who.wrong = ""
+            if !s.who_clears() { s.desk.who.wrong = "Connect to an environment before removing this profile."; return true }
+            s.who_wipe(id, s.who_name(id), true)
+        },
+        "who-wiped" => s.who_part(id.parse_i64() ?? 0, value == "yes"),
+        "who-late" => { let n = id.parse_i64() ?? 0; s.who_part(n, false) },
+        "who-import" => {
+            let source = s.who_found(id)
+            if s.who_busy() || source.is_empty() || s.desk.near.is_empty() { return true }
+            s.desk.who.turn += 1
+            s.desk.who.from = ""
+            s.desk.who.gone = false
+            s.desk.who.looked = false
+            s.desk.who.goes_on = false
+            s.desk.who.opening = false
+            s.desk.who.to = if s.who_full() { s.who_list()[0].0.clone() } else { "" }
+            s.who_source(source)
+            let (step, why) = who_first(source)
+            s.show_layer("desk:who-import", "")
+            s.who_step(step, why)
+            s.dom.tell('J', "who-name", "${s.desk.who.turn}")
+        },
+        "who-named" => { if mine { s.desk.who.fresh = value.clone() } },
+        "who-from" => { s.desk.who.from = id.clone() },
+        "who-into" => { s.desk.who.to = id.clone(); s.desk.who.gone = false },
+        "who-again" => { let disk = id == "disk"; s.who_step(if disk { "checking-disk" } else { "checking" }, ""); s.dom.tell('J', "who-again", "${s.desk.who.turn}") },
+        // The browsers looked at once more; nothing when that failed.
+        "who-seen" => {
+            if !value.is_empty() { s.desk.who.found = value.clone() }
+            if !mine || !s.desk.who.step.starts_with("checking") { return true }
+            let source = if value.is_empty() { "" } else { s.who_found(json_text(s.desk.who.source, "id")) }
+            if !source.is_empty() { s.who_source(source) }
+            let (step, why) = who_first(source)
+            if s.desk.who.step == "checking-disk" && step == "disk" { s.desk.who.looked = true }
+            s.who_step(step, why)
+        },
+        "who-allow" => { if !s.desk.who.opening { s.desk.who.opening = true; s.dom.tell('J', "who-allow", "") } },
+        "who-opened" => { s.desk.who.opening = false; if value != "yes" { s.work_say("Could not open System Settings\nOpen Privacy & Security → Full Disk Access manually.", false) } },
+        "who-access" => { s.desk.who.blind = value == "blind"; if value != "blind" { s.desk.who.allowed = value == "yes" } },
+        "who-go" => s.who_go(),
+        "who-got" => { if mine { s.show_layer("desk:who-import", ""); s.who_got(value) } },
+        "who-not" => {
+            if !mine { return true }
+            s.show_layer("desk:who-import", "")
+            let (why, words) = who_reason(value)
+            if why == "browserRunning" { s.who_step("quit", "") }
+            else if why == "needsFullDiskAccess" { s.desk.who.goes_on = true; s.desk.who.looked = true; s.who_step("disk", "") }
+            else { s.who_step("blocked", why); s.desk.who.words = words }
+        },
+        _ => { return false },
+    }
+    true
+}

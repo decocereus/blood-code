@@ -124,4 +124,4 @@ Object.assign(extra, {
 })
 
 // The rest of what the app offers, after the links above are in place.
-import('./app_own.js'); import('./ports.js'); import('./ssh_ask.js'); import('./edit_far.js'); import('./ssh.js')
+import('./app_own.js'); import('./ports.js'); import('./ssh_ask.js'); import('./edit_far.js'); import('./ssh.js'); import('./browser_who.js')
