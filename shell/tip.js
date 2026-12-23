@@ -21,5 +21,7 @@ document.addEventListener('focusin', e => { const t = e.target.closest?.('[data-
 document.addEventListener('focusout', e => { if (on === e.target) hide() })
 addEventListener('pointerdown', hide, true)
 addEventListener('keydown', e => { if (e.key === 'Escape') hide() }, true)
+// Words that were cut off also show at a press.
+document.addEventListener('click', e => { const t = e.target.closest?.('[data-act=comp-more]'); if (t) show(t) })
 document.addEventListener('scroll', e => { if (box && e.target.contains?.(on)) hide() }, true)
 new MutationObserver(() => { if (on && !on.isConnected) hide(); else if (box && on.dataset.say !== box.textContent) show(on) }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-say'] })

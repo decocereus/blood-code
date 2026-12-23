@@ -1,5 +1,5 @@
 // What the message box needs from the browser: ⌘ held or not, the stash in localStorage, the arrows at the edge of the draft, long pastes. Decisions are in src/comp*.blood.
-import { extra, hello } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'; import { link } from './desktop.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
 // Send shows what a click would do while ⌘ is held, over it or on the keyboard.
 let other = false; const mod = on => { if (on !== other) { other = on; app.event('comp-other', '', on ? '1' : '') } }
@@ -85,5 +85,15 @@ document.addEventListener('paste', e => {
   const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); extra.hold([f]).then(() => app.event('comp-pasted', f.name, String(f.size)))
 }, true)
 // Shift adds a model to the chosen ones of a new thread.
-document.addEventListener('click', e => { const r = e.shiftKey && e.target.closest?.('[data-model-picker-content] [data-act]'); if (r?.dataset.act === 'menus-model') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many', r.dataset.id) } }, true)
+document.addEventListener('click', e => { const r = e.shiftKey && e.target.closest?.('[data-model-picker-content] [data-act]'); if (r?.dataset?.act === 'menus-model') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many', r.dataset.id) } }, true)
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.shiftKey && !e.isComposing && e.target.dataset?.input === 'menus-find' && find('[data-model-picker-content]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many-hot') } }, true)
+
+// A notice whose words are cut off gets a button that shows them all. The words are in its `data-say`, see tip.js.
+const cuts = () => { for (const e of document.querySelectorAll('[data-r=stack] [data-cut]')) { const b = e.nextElementSibling, no = e.scrollWidth <= e.clientWidth || e.clientWidth < 2; if (b?.dataset.act === 'comp-more' && b.hidden !== no) b.hidden = no } }
+let due = 0; const soon = () => { due ||= requestAnimationFrame(() => { due = 0; cuts() }) }
+new MutationObserver(soon).observe(document.getElementById('root'), { childList: true, subtree: true }); addEventListener('resize', soon)
+// The address `/new?prompt=…` opens a new thread with these words, as T3 Code's own page does.
+if (/\/new\/?$/.test(location.pathname)) {
+  const to = 'https://app.t3.codes/new' + location.search; history.replaceState(null, '', location.pathname.replace(/new\/?$/, '') + location.hash)
+  let first = setInterval(() => { if (!window.ready) return; clearInterval(first); setTimeout(() => link(to), 400) }, 100)
+}

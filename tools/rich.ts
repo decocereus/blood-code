@@ -12,9 +12,12 @@ const stand: Record<string, string> = {
   markdownMath: "export const markdownMathRanges = () => []",
   modelSearch: "export const rankModelPickerSearch = () => []",
 }
+// The packages that end up in the file, for their licence texts.
+const packs = new Set<string>(), fs = require("fs")
 const made = await Bun.build({ entrypoints: [import.meta.dir + "/rich.src.ts"], target: "browser", format: "esm", minify: true, plugins: [{ name: "t3", setup(b) {
   b.onResolve({ filter: /^@t3tools\/contracts$/ }, () => ({ path: "contracts", namespace: "stand" }))
   b.onResolve({ filter: /(assistantCitations|threadLinks|secret-request|modelSearch|shared\/markdownMath|\.\/markdownMath)(\.ts)?$/ }, a => a.importer.includes("composerEditor") && a.path.includes("markdownMath") ? undefined : { path: a.path.includes("secret-request") ? "secretRequest" : a.path.replace(/.*\/|\.ts$/g, ""), namespace: "stand" })
+  b.onLoad({ filter: /node_modules/ }, a => { packs.add(/^.*\/node_modules\/(?:@[^/]+\/)?[^/]+/.exec(a.path)![0]); return undefined })
   b.onLoad({ filter: /.*/, namespace: "stand" }, a => ({ contents: stand[a.path], loader: "js" }))
   b.onResolve({ filter: /^@t3tools\/client-runtime\/composer-editor\// }, a => ({ path: run + "composerEditor/" + a.path.split("/").at(-1)!.replace(/-(.)/g, (_, c) => c.toUpperCase()) + ".ts" }))
   b.onResolve({ filter: /^@t3tools\/client-runtime\/composer-model-mentions$/ }, () => ({ path: run + "composerModelMentions.ts" }))
@@ -23,5 +26,12 @@ const made = await Bun.build({ entrypoints: [import.meta.dir + "/rich.src.ts"], 
 } }] })
 if (!made.success) throw Error(made.logs.join("\n"))
 const code = await made.outputs[0].text(); if (code.includes(process.env.HOME!)) throw Error("a path of this computer is in it")
-await Bun.write(import.meta.dir + "/../shell/comp_pen.js", "// Made by tools/rich.ts from T3 Code's message editor, Tiptap and ProseMirror (all MIT, see T3-LICENSE). Do not edit.\n" + code)
-console.log(code.length)
+const texts = new Map<string, string[]>()
+for (const dir of [...packs].sort()) {
+  const about = JSON.parse(fs.readFileSync(dir + "/package.json", "utf8")), file = fs.readdirSync(dir).find((f: string) => /^licen[sc]e/i.test(f))
+  const words = file ? fs.readFileSync(dir + "/" + file, "utf8").trim() : "(no licence file in the package; its package.json says: " + (about.license ?? "nothing") + ")"
+  texts.set(words, [...new Set([...(texts.get(words) ?? []), about.name + " " + about.version])])
+}
+await Bun.write(import.meta.dir + "/../shell/PEN-LICENSES", "What is inside comp_pen.js besides T3 Code's own code (T3-LICENSE). Written by tools/rich.ts.\n\n" + [...texts].map(([words, names]) => names.join("\n") + "\n\n" + words).join("\n\n----------\n\n") + "\n")
+await Bun.write(import.meta.dir + "/../shell/comp_pen.js", "// Made by tools/rich.ts from T3 Code's message editor (T3-LICENSE), Tiptap, ProseMirror and others (PEN-LICENSES). Do not edit.\n" + code)
+console.log(code.length, packs.size)
