@@ -1,0 +1,782 @@
+/// The rest of the Changes tab: what each thread was looking at, commits, the branch to compare with, repositories inside a project,
+/// the changes of a single tool call, and what stands there while something loads, fails or is empty.
+namespace hemo
+
+pub struct RevCommit { sha: str, subject: str, at: i64 }
+/// A branch as Git names it. `remote` is the name of its remote, empty for a local one.
+pub struct RevRef { name: str, remote: str }
+/// A row of the compare picker: a local branch, the same branch on a remote, or both.
+pub struct RevChoice { label: str, local: str, remote: str }
+pub struct RevRepo { path: str, name: str, cwd: str }
+/// The patch of one repository in a turn. The thread's own folder has no `path`.
+pub struct RevPart { path: str, name: str, rel: str, diff: str }
+/// What a thread was looking at last.
+pub struct RevPick { thread: str, scope: str, base: str, repo: str }
+
+pub struct Review {
+    /// The scope new threads start with: `branch`, `tree` or `latest`.
+    usual: str, kept: Vec<RevPick>, at: str
+    /// True while the scope follows the newest turn.
+    follow: bool
+    /// Only tracked files are listed so far. `token` asks for the others.
+    part: bool, token: str
+    /// The one patch there is was cut, and the list does not say every file.
+    cut: bool
+    /// An answer came back at all, so an empty list means no changes.
+    got: bool
+    subject: str
+    log: Vec<RevCommit>, log_wait: bool, log_more: bool, log_error: str
+    refs: Vec<RevRef>
+    repos: Vec<RevRepo>, repos_at: str, repo: str
+    parts: Vec<RevPart>, only: str
+    /// What a tool call recorded when it left no patch, and how many files it says it changed.
+    said: Vec<(str, str)>, told: i64
+    batch: u64
+}
+
+pub fn Review.new() -> Review {
+    Review { usual: "branch", kept: [], at: "\n", follow: false, part: false, token: "", cut: false, got: false, subject: "", log: [], log_wait: false, log_more: false, log_error: "", refs: [], repos: [], repos_at: "", repo: "", parts: [], only: "", said: [], told: 0, batch: 0 }
+}
+
+// What each thread looks at
+
+/// Brings back what the open thread was looking at.
+pub fn App.rev_seat(mut s: App) {
+    let last = s.turn_last()
+    if s.panel.diff.more.at != s.open {
+        s.panel.diff.more.at = s.open.clone()
+        s.panel.diff.more.follow = false
+        s.panel.diff.more.repo = ""
+        s.panel.diff.more.only = ""
+        s.panel.diff.base = ""
+        let usual = s.panel.diff.more.usual.clone()
+        s.panel.diff.scope = if usual == "latest" { "branch" } else { usual.clone() }
+        s.panel.diff.more.follow = usual == "latest"
+        for k in s.panel.diff.more.kept {
+            if k.thread != s.open { continue }
+            s.panel.diff.scope = k.scope.clone()
+            s.panel.diff.base = k.base.clone()
+            s.panel.diff.more.repo = k.repo.clone()
+            s.panel.diff.more.follow = k.scope == "latest"
+        }
+    }
+    if s.panel.diff.more.follow { s.panel.diff.scope = if last > 0 { "turn:$last" } else { "branch" } }
+    // A turn that is gone, after a rewind, gives way to the newest one.
+    if s.panel.diff.scope.starts_with("turn:") && last > 0 && !s.turns().contains(turn_at(s.panel.diff.scope)) { s.panel.diff.scope = "turn:$last" }
+}
+
+/// True when a project holds folders with repositories of their own.
+pub fn App.tracks_folders(s: App, project: str) -> bool { let p = s.project(project); p != std.u64.MAX && inner(s.projects[p].raw, "trackedFolders").len() > 2 }
+
+pub fn turn_at(scope: str) -> i64 { if scope.starts_with("turn:") { scope[5..scope.len()].parse_i64() ?? 0 } else { 0 } }
+
+priv fn App.rev_keep(mut s: App) {
+    let pick = RevPick { thread: s.open.clone(), scope: if s.panel.diff.more.follow { "latest" } else { s.panel.diff.scope.clone() }, base: s.panel.diff.base.clone(), repo: s.panel.diff.more.repo.clone() }
+    s.panel.diff.more.kept.retain { k => k.thread != pick.thread }
+    s.panel.diff.more.kept.push(move pick)
+    while s.panel.diff.more.kept.len() > 60 { let _ = s.panel.diff.more.kept.remove(0) ?? break }
+    s.panel_keep()
+}
+
+/// Shows these changes in the open thread from now on: `branch`, `tree`, `turn:<n>`, `commit:<sha>` or `tool:<item>`.
+pub fn App.rev_choose(mut s: App, scope: str) {
+    s.rev_seat()
+    s.panel.diff.more.follow = false
+    s.panel.diff.more.only = ""
+    s.panel.diff.scope = scope.clone()
+    s.rev_keep()
+}
+
+/// What is written down of this, as fields of an object.
+pub fn App.rev_kept(s: App) -> str {
+    let r: view Review = s.panel.diff.more
+    let h = std.bytes.Bytes.new()
+    h.push_str(",\"diffs\":{\"usual\":${quote(r.usual)},\"kept\":[")
+    let first = true
+    for k in r.kept {
+        if k.scope.starts_with("tool:") { continue }
+        h.push_str("${if first { "" } else { "," }}{\"thread\":${quote(k.thread)},\"scope\":${quote(k.scope)},\"base\":${quote(k.base)},\"repo\":${quote(k.repo)}}")
+        first = false
+    }
+    h.push_str("]}")
+    h.to_str() ?? ""
+}
+
+pub fn App.rev_recall(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(d) = c.opt_field("diffs")? else { return }
+    s.panel.diff.more.usual = d.str_or("usual", "branch")?
+    s.panel.diff.more.kept = []
+    let .Some(kept) = d.opt_field("kept")? else { return }
+    while kept.next_elem()? is .Some(k) { s.panel.diff.more.kept.push(RevPick { thread: k.str_or("thread", "")?, scope: k.str_or("scope", "branch")?, base: k.str_or("base", "")?, repo: k.str_or("repo", "")? }) }
+}
+
+// Repositories
+
+/// Asks which repositories the thread can reach besides its own folder, when it is another folder than before.
+pub fn App.rev_repos(mut s: App) {
+    let root = s.panel_cwd()
+    let t = s.thread_at(s.open)
+    let tree = if t != std.u64.MAX { s.threads[t].worktree.clone() } else { "" }
+    let project = if t != std.u64.MAX { s.threads[t].project.clone() } else { s.project_open() }
+    let at = "$project $tree $root"
+    if s.panel.diff.more.repos_at == at { return }
+    s.panel.diff.more.repos_at = at
+    s.panel.diff.more.repos = []
+    if !s.tracks_folders(project) { return }
+    if tree.is_empty() { let _ = s.ask("panel:diff-folders", "workspace.listFolders", "{\"projectId\":${quote(project)}}") }
+    else { let _ = s.ask("panel:diff-task", "workspace.taskFolder", "{\"worktreePath\":${quote(tree)}}") }
+}
+
+priv fn App.rev_repo(s: App) -> Option<u64> {
+    let r: view Review = s.panel.diff.more
+    for i in 0..r.repos.len() { if r.repos[i].path == r.repo { return .Some(i) } }
+    if !r.repos.is_empty() && s.rev_plain() { return .Some(0) }
+    .None
+}
+
+/// True when the thread's own folder is known to be no repository.
+priv fn App.rev_plain(s: App) -> bool { let g = s.git_now(); g.known && !g.local.isRepo }
+
+/// The folder Git is asked in.
+pub fn App.rev_cwd(s: App) -> str { if s.rev_repo() is .Some(i) { s.panel.diff.more.repos[i].cwd.clone() } else { s.panel_cwd() } }
+
+/// Where a file of the list is on disk.
+pub fn App.rev_full(s: App, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    let scope: view str = s.panel.diff.scope
+    if scope.starts_with("tool:") { return "${s.panel_cwd()}/$path" }
+    if scope.starts_with("turn:") {
+        let best: u64 = 0
+        let full = ""
+        for p in s.panel.diff.more.parts {
+            if p.path.is_empty() || p.rel.is_empty() || p.rel.len() < best || !path.starts_with("${p.rel}/") { continue }
+            best = p.rel.len()
+            for r in s.panel.diff.more.repos { if r.path == p.path { full = "${r.cwd}/${path[p.rel.len() + 1..path.len()]}" } }
+        }
+        if !full.is_empty() { return full }
+    } else if s.rev_repo() is .Some(i) { return "${s.panel.diff.more.repos[i].cwd}/$path" }
+    let g = s.git_now()
+    let top: str = if g.known { g.local.workingTree.rootPath ?? "" } else { "" }
+    "${if top.is_empty() { s.panel_cwd() } else { top }}/$path"
+}
+
+/// The files of a turn from one repository or all of them, each named from the thread's folder.
+priv fn App.rev_turn(mut s: App) {
+    let several = s.panel.diff.more.parts.any { p => !p.path.is_empty() }
+    let only = s.panel.diff.more.only.clone()
+    if !s.panel.diff.more.parts.any({ p => p.path == only || (only == "." && p.path.is_empty()) }) { only = "" }
+    let list: Vec<Changed> = []
+    for p in s.panel.diff.more.parts {
+        if several && !only.is_empty() && only != (if p.path.is_empty() { "." } else { p.path }) { continue }
+        for one in read_patches(p.diff) {
+            let f = one.clone()
+            if !p.rel.is_empty() { f.path = "${p.rel}/${f.path}"; if !f.was.is_empty() { f.was = "${p.rel}/${f.was}" } }
+            list.push(f)
+        }
+    }
+    s.diff_take(move list)
+}
+
+// Answers
+
+pub fn App.rev_answer(mut s: App, kind: str, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match kind {
+        "diff-turn" => {
+            s.panel.diff.wait = 0
+            s.panel.diff.error = ""
+            s.panel.diff.more.got = true
+            s.panel.diff.more.parts = []
+            let own = v.str_or("diff", "")?
+            s.panel.diff.more.cut = own.trim().ends_with("[truncated]")
+            if !own.trim().is_empty() { s.panel.diff.more.parts.push(RevPart { path: "", name: s.rev_folder(), rel: "", diff: own }) }
+            if v.opt_field("repositories")? is .Some(all) {
+                while all.next_elem()? is .Some(r) {
+                    let one = RevPart { path: r.str_or("repositoryPath", "")?, name: r.str_or("name", "")?, rel: r.str_or("relativePath", "")?, diff: r.str_or("diff", "")? }
+                    if one.diff.trim().ends_with("[truncated]") { s.panel.diff.more.cut = true }
+                    if !one.diff.trim().is_empty() { s.panel.diff.more.parts.push(move one) }
+                }
+            }
+            s.rev_turn()
+        },
+        "diff-tool" => {
+            s.panel.diff.wait = 0
+            s.panel.diff.error = ""
+            s.panel.diff.more.got = true
+            if v.opt_field("item")? is .Some(item) {
+                let raw = std.text.from_utf8_lossy(item.raw()?)
+                let (patch, said, cut) = tool_patch(raw, s.panel_cwd())
+                s.panel.diff.more.said = said
+                s.panel.diff.more.cut = cut
+                s.panel.diff.more.told = members(inner(raw, "changes")).len().to_i64()
+                let list = read_patches(patch)
+                if s.panel.diff.blind { for f in mut list { f.patch = calm_patch(f.patch) } }
+                s.diff_take(move list)
+            }
+        },
+        "diff-commits" => {
+            let r = mut_log()
+            if v.opt_field("commits")? is .Some(list) { while list.next_elem()? is .Some(c) { r.push(RevCommit { sha: c.str_or("sha", "")?, subject: c.str_or("subject", "")?, at: iso_ms(c.str_or("committedAt", "")?) }) } }
+            s.panel.diff.more.log = move r
+            s.panel.diff.more.log_wait = false
+            s.panel.diff.more.log_error = ""
+            s.panel.diff.more.log_more = v.bool_or("truncated", false)?
+        },
+        "diff-refs-local" | "diff-refs-remote" => {
+            let far = kind == "diff-refs-remote"
+            let left = mut_refs()
+            for r in s.panel.diff.more.refs { if r.remote.is_empty() == far { left.push(RevRef { name: r.name.clone(), remote: r.remote.clone() }) } }
+            if v.opt_field("refs")? is .Some(list) { while list.next_elem()? is .Some(c) { let name = c.str_or("name", "")?; left.push(RevRef { name: name.clone(), remote: if far { c.str_or("remoteName", name[0..name.find("/") ?? name.len()].clone())? } else { "" } }) } }
+            s.panel.diff.more.refs = move left
+        },
+        "diff-folders" => {
+            let root = s.panel_cwd()
+            if v.opt_field("folders")? is .Some(list) { while list.next_elem()? is .Some(f) { let path = f.str_or("path", "")?; if f.str_or("state", "")? == "git" && path != root { s.panel.diff.more.repos.push(RevRepo { path: path.clone(), name: f.str_or("name", "")?, cwd: path }) } } }
+        },
+        "diff-task" => {
+            if v.opt_field("taskFolder")? is .Some(t) { if t.kind()? is .Object { if t.opt_field("repositories")? is .Some(list) { while list.next_elem()? is .Some(f) { s.panel.diff.more.repos.push(RevRepo { path: f.str_or("repositoryPath", "")?, name: f.str_or("name", "")?, cwd: f.str_or("worktreePath", "")? }) } } } }
+        },
+        _ => { return false },
+    }
+    s.panel.diff.version += 1
+    true
+}
+
+priv fn mut_log() -> Vec<RevCommit> { [] }
+priv fn mut_refs() -> Vec<RevRef> { [] }
+
+/// An answer that is an error.
+pub fn App.rev_ended(mut s: App, kind: str, raw: str) {
+    let e = inner_error(raw)
+    let why = field(e, "detail")
+    if why.is_empty() { why = field(e, "message") }
+    if why.is_empty() { why = "Something went wrong. Please try again." }
+    if kind == "diff-list" || kind == "diff-turn" || kind == "diff-tool" { s.panel.diff.wait = 0; s.panel.diff.error = why }
+    else if kind == "diff-commits" { s.panel.diff.more.log_wait = false; s.panel.diff.more.log_error = why }
+    else if kind.starts_with("diff-files:") { let n = kind[kind.rfind(" #") ?? 0..kind.len()].clone(); for f in mut s.panel.diff.files { if n == " #${f.batch}" && !f.here { f.bad = true } } }
+    s.panel.diff.version += 1
+}
+
+// The changes of one tool call
+
+/// The header of a patch without the folder the agent works in, as other changes name their files.
+priv fn near_name(t: str, root: str) -> str { let q = t.replace("\"", ""); for lead in ["a/", "b/", ""] { if q.starts_with("$lead$root/") { return "$lead${q[lead.len() + root.len() + 1..q.len()]}" } }; q }
+
+/// The names in a patch's headers, plain and from the thread's folder. An `Index:` patch gets the header the others have.
+pub fn near_patch(patch: str, root: str) -> str {
+    let h = std.bytes.Bytes.with_capacity(patch.len() + 64)
+    // `named` once a `diff --git` line said which files the next hunks are about; `minus` waits for the name on the other side.
+    let (head, named) = (true, false)
+    let minus = ""
+    let prior = ""
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            head = true
+            named = true
+            let cut = line.rfind(" \"b/") ?? line.rfind(" b/") ?? line.len()
+            if cut < line.len() { h.push_str("diff --git ${near_name(line[11..cut].clone(), root)} ${near_name(line[cut + 1..line.len()].clone(), root)}\n") } else { h.push_str(line); h.push_str("\n") }
+        }
+        else if line.starts_with("Index: ") { head = true; named = false }
+        else if head && line.starts_with("====") {}
+        else if (head || prior.is_empty()) && line.starts_with("--- ") { head = true; minus = side_named("a/", line, root) }
+        else if head && line.starts_with("+++ ") {
+            let plus = side_named("b/", line, root)
+            if !named {
+                let from = if minus == "/dev/null" || minus.is_empty() { "a/${plus[2..plus.len()]}" } else { minus.clone() }
+                let to = if plus == "/dev/null" { "b/${from[2..from.len()]}" } else { plus.clone() }
+                h.push_str("diff --git $from $to\n${if minus == "/dev/null" { "new file mode 100644\n" } else if plus == "/dev/null" { "deleted file mode 100644\n" } else { "" }}")
+            }
+            h.push_str("--- $minus\n+++ $plus\n")
+        }
+        else {
+            if line.starts_with("@@") { head = false; named = false }
+            h.push_str(line)
+            h.push_str("\n")
+        }
+        prior = line.clone()
+    }
+    h.to_str() ?? ""
+}
+
+/// The file after `---` or `+++`, with the letter of its side.
+priv fn side_named(side: str, line: str, root: str) -> str {
+    let name = near_name(line[4..line.find("\t") ?? line.len()].clone(), root).trim()
+    if name == "/dev/null" || name.starts_with("a/") || name.starts_with("b/") { name } else { "$side$name" }
+}
+
+priv fn cut_off(t: str) -> (str, bool) { let end = "\n… output truncated for transport"; if t.ends_with(end) { (t[0..t.len() - end.len()].clone(), true) } else { (t.clone(), false) } }
+
+/// The patch of a file change as the agent recorded it. Without one, what it recorded instead: the content before and after.
+pub fn tool_patch(raw: str, root: str) -> (str, Vec<(str, str)>, bool) {
+    let changes = members(inner(raw, "changes"))
+    let first = if changes.is_empty() { "" } else { changes[0].clone() }
+    let what = field(first, "operation")
+    let whole = field(raw, "operation")
+    if what.is_empty() { what = if whole == "create" { "add" } else { whole.clone() } }
+    let (diff, cut_a) = cut_off(field(raw, "diffStr"))
+    let has_diff = raw.contains("\"diffStr\"")
+    let (old, cut_b) = cut_off(field(raw, "oldStr"))
+    let (new, cut_c) = cut_off(field(raw, "newStr"))
+    let has_old = raw.contains("\"oldStr\"") || (has_diff && diff.is_empty() && what == "delete")
+    let has_new = raw.contains("\"newStr\"") || (has_diff && diff.is_empty() && what == "add")
+    let cut = cut_a || cut_b || cut_c
+    let name = field(raw, "fileName")
+    let to = field(first, "path")
+    if to.is_empty() { to = name.clone() }
+    let from = field(first, "oldPath")
+    if from.is_empty() { from = to.clone() }
+    let none: Vec<(str, str)> = []
+    let head = tool_head(from, to, what)
+    if diff.trim().is_empty() {
+        if !cut && field(raw, "status") == "completed" && changes.len() <= 1 && has_old && has_new && old != new {
+            let made = line_patch(old, new)
+            if !made.is_empty() { return (near_patch("$head$made", root), none, false) }
+        }
+        let said = none
+        if has_old { said.push(("Recorded content before", old)) }
+        if has_new { said.push(("Recorded content after", new)) }
+        return ("", said, cut)
+    }
+    let several = changes.len() > 1 && (diff.starts_with("Index: ") || diff.starts_with("diff --git "))
+    let content = !several && (what == "add" || what == "delete") && !diff.contains("\n@@ ") && !diff.trim_start().starts_with("@@ ") && !diff.contains("\nBinary files ")
+    if content && !(diff.starts_with("diff --git ") || diff.starts_with("--- ") || diff.starts_with("Index: ")) {
+        // The whole content of a file that was added or deleted, without signs.
+        let h = std.bytes.Bytes.with_capacity(diff.len() + 256)
+        let end = diff.ends_with("\n")
+        let body = if end { diff[0..diff.len() - 1].clone() } else { diff.clone() }
+        let n = body.split("\n").len()
+        h.push_str("$head@@ -${if what == "add" { "0,0" } else { "1,$n" }} +${if what == "add" { "1,$n" } else { "0,0" }} @@\n")
+        for line in body.split("\n") { h.push_str(if what == "add" { "+" } else { "-" }); h.push_str(line); h.push_str("\n") }
+        if !end { h.push_str("\\ No newline at end of file\n") }
+        return (near_patch(h.to_str() ?? "", root), none, cut)
+    }
+    if diff.trim_start().starts_with("@@ ") { return (near_patch("$head${diff.trim_start()}", root), none, cut) }
+    if diff.starts_with("Index: ") && !several && (what == "add" || what == "delete") && diff.contains("\n@@") { return (near_patch("$head${diff[(diff.find("\n@@") ?? 0) + 1..diff.len()]}", root), none, cut) }
+    (near_patch(diff, root), none, cut)
+}
+
+priv fn tool_head(from: str, to: str, what: str) -> str {
+    let mode = if what == "add" { "new file mode 100644\n" } else if what == "delete" { "deleted file mode 100644\n" } else if from != to { "rename from $from\nrename to $to\n" } else { "" }
+    "diff --git a/$from b/$to\n$mode--- ${if what == "add" { "/dev/null" } else { "a/$from" }}\n+++ ${if what == "delete" { "/dev/null" } else { "b/$to" }}\n"
+}
+
+/// The lines two texts share, in order, as pairs of places. Gives up on the middle after a thousand edits.
+pub fn same_lines(a: Vec<str>, b: Vec<str>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] { out.push((head, head)); head += 1 }
+    let (n, m) = (a.len() - head, b.len() - head)
+    let tail: u64 = 0
+    while tail < n && tail < m && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    n -= tail
+    m -= tail
+    if n > 0 && m > 0 {
+        let most = if n + m < 1000 { n + m } else { 1000 }
+        let zero = most + 1
+        let far: Vec<u64> = []
+        for _ in 0..2 * most + 3 { far.push(0) }
+        let steps: Vec<Vec<u64>> = []
+        let done = false
+        for d in 0..most + 1 {
+            steps.push(far.clone())
+            let at = zero - d
+            while at <= zero + d {
+                let x = if at == zero - d || (at != zero + d && far[at - 1] < far[at + 1]) { far[at + 1] } else { far[at - 1] + 1 }
+                let y = x + zero - at
+                while x < n && y < m && a[head + x] == b[head + y] { x += 1; y += 1 }
+                far[at] = x
+                if x >= n && y >= m { done = true; break }
+                at += 2
+            }
+            if done { break }
+        }
+        if done {
+            let back: Vec<(u64, u64)> = []
+            let (x, y) = (n, m)
+            let d = steps.len() - 1
+            loop {
+                let was: view Vec<u64> = steps[d]
+                let at = zero + x - y
+                let down = at == zero - d || (at != zero + d && was[at - 1] < was[at + 1])
+                let px = if d == 0 { 0 } else if down { was[at + 1] } else { was[at - 1] }
+                let py = if d == 0 { 0 } else if down { px + zero - at - 1 } else { px + zero + 1 - at }
+                let sx = if d == 0 || down { px } else { px + 1 }
+                while x > sx && y > 0 { x -= 1; y -= 1; back.push((head + x, head + y)) }
+                if d == 0 { break }
+                x = px
+                y = py
+                d -= 1
+            }
+            back.reverse()
+            for p in back { out.push(p) }
+        }
+    }
+    for k in 0..tail { out.push((head + n + k, head + m + k)) }
+    out
+}
+
+/// The hunks that turn one text into another, with three lines around each change.
+pub fn line_patch(old: str, new: str) -> str {
+    let (a, b) = (rev_lines(old), rev_lines(new))
+    // Each row is a sign and the line's place in both texts.
+    let rows: Vec<(u8, u64, u64)> = []
+    let (i, j): (u64, u64) = (0, 0)
+    for (x, y) in same_lines(a, b) {
+        while i < x { rows.push(('-', i, j)); i += 1 }
+        while j < y { rows.push(('+', i, j)); j += 1 }
+        rows.push((' ', i, j))
+        i += 1
+        j += 1
+    }
+    while i < a.len() { rows.push(('-', i, j)); i += 1 }
+    while j < b.len() { rows.push(('+', i, j)); j += 1 }
+    let h = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < rows.len() {
+        if rows[at].0 == ' ' { at += 1; continue }
+        let from = if at < 3 { 0 } else { at - 3 }
+        let end = at + 1
+        let quiet: u64 = 0
+        let k = at
+        while k < rows.len() && quiet <= 6 { if rows[k].0 == ' ' { quiet += 1 } else { quiet = 0; end = k + 1 }; k += 1 }
+        let to = if end + 3 < rows.len() { end + 3 } else { rows.len() }
+        let (less, more): (u64, u64) = (0, 0)
+        for r in from..to { if rows[r].0 != '+' { less += 1 }; if rows[r].0 != '-' { more += 1 } }
+        h.push_str("@@ -${if less == 0 { rows[from].1 } else { rows[from].1 + 1 }},$less +${if more == 0 { rows[from].2 } else { rows[from].2 + 1 }},$more @@\n")
+        for r in from..to { let (c, x, y) = rows[r]; h.push_str(if c == ' ' { " ${a[x]}\n" } else if c == '-' { "-${a[x]}\n" } else { "+${b[y]}\n" }) }
+        at = to
+    }
+    h.to_str() ?? ""
+}
+
+priv fn rev_lines(t: str) -> Vec<str> { let out: Vec<str> = []; for l in t.lines() { out.push(l.clone()) }; out }
+
+// The compare picker
+
+/// Local branches first, each with the remote one of the same name (origin's before others), then what only a remote has.
+pub fn ref_choices(refs: Vec<RevRef>, head: str) -> Vec<RevChoice> {
+    let out: Vec<RevChoice> = []
+    let used: Vec<str> = []
+    for l in refs {
+        if !l.remote.is_empty() || l.name == head { continue }
+        let far = ""
+        for r in refs { if !r.remote.is_empty() && !used.contains(r.name) && r.name == "${r.remote}/${l.name}" && (far.is_empty() || r.remote == "origin") { far = r.name.clone() } }
+        if !far.is_empty() { used.push(far.clone()) }
+        out.push(RevChoice { label: l.name.clone(), local: l.name.clone(), remote: far })
+    }
+    for r in refs { if !r.remote.is_empty() && !used.contains(r.name) { out.push(RevChoice { label: r.name.clone(), local: "", remote: r.name.clone() }) } }
+    out
+}
+
+priv fn App.rev_ask_refs(mut s: App) {
+    let find = s.panel.diff.find.trim()
+    let query = if find.is_empty() { "" } else { ",\"query\":${quote(find)}" }
+    let cwd = quote(s.rev_cwd())
+    for side in ["local", "remote"] { let _ = s.ask("panel:diff-refs-$side", "vcs.listRefs", "{\"cwd\":$cwd,\"includeMatchingRemoteRefs\":true,\"refKind\":\"$side\"$query,\"limit\":100}") }
+}
+
+// Drawing
+
+priv const REV_NOTE: str = "shrink-0 border-b border-border/70 bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground"
+
+/// The name of the project's own folder in the repository pickers.
+priv fn App.rev_folder(s: App) -> str { let p = s.project(s.project_open()); let t = s.thread_at(s.open); if t != std.u64.MAX { p = s.project(s.threads[t].project) }; if p != std.u64.MAX { s.projects[p].title.clone() } else { "Project folder" } }
+
+/// Files of tests among the changes.
+priv fn App.rev_tests(s: App) -> i64 { let n: i64 = 0; for f in s.panel.diff.files { if is_test(file_kind(f.path)) { n += 1 } }; n }
+
+/// True when a file is left out because test files are hidden. One that was asked for stays.
+pub fn App.rev_hides(s: App, f: Changed) -> bool { s.pages.work.no_tests && !f.asked_for && is_test(file_kind(f.path)) }
+
+/// Whole-panel words, when no changes can be shown at all.
+pub fn App.rev_gate(s: App) -> str {
+    let scope: view str = s.panel.diff.scope
+    if scope.starts_with("tool:") { return "" }
+    if s.rev_plain() && s.panel.diff.more.repos.is_empty() && !scope.starts_with("turn:") { return "Turn diffs are unavailable because this project is not a git repository." }
+    if scope.starts_with("turn:") && s.turn_last() == 0 { return "No completed turns yet." }
+    if !scope.starts_with("turn:") && !s.reads_here() { return "This connection cannot read local diffs." }
+    ""
+}
+
+/// What stands in place of the list when it has nothing to show, or nothing when it has.
+pub fn App.rev_empty(s: App) -> str {
+    let d: view Diff = s.panel.diff
+    let gate = s.rev_gate()
+    if !gate.is_empty() { return "<div class=\"flex h-full flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground/70\">$gate</div>" }
+    if d.files.is_empty() {
+        if !d.more.said.is_empty() {
+            let h = std.bytes.Bytes.new()
+            h.push_str("<div class=\"min-h-0 flex-1 space-y-3 overflow-auto p-3 text-xs\"><p class=\"text-muted-foreground\">The provider recorded file content without a diff.</p>")
+            for (label, t) in d.more.said { h.push_str("<div class=\"space-y-1\"><p class=\"text-muted-foreground\">$label</p><pre class=\"overflow-auto font-mono text-2xs${if d.nowrap { "" } else { " whitespace-pre-wrap wrap-break-word" }}\">${if t.is_empty() { "Empty content." } else { esc(t) }}</pre></div>") }
+            h.push_str("</div>")
+            return h.to_str() ?? ""
+        }
+        if d.wait > 0 {
+            let scope: view str = d.scope
+            return w_diff_ghost(if scope.starts_with("tool:") { "Loading tool call diff..." } else if scope.starts_with("turn:") { "Loading checkpoint diff..." } else if scope == "tree" { "Loading uncommitted changes..." } else if scope.starts_with("commit:") { "Loading commit..." } else { "Loading changes..." })
+        }
+        return "<div class=\"flex h-full items-center justify-center px-3 py-2 text-xs text-muted-foreground/70\"><p>${if d.more.got && d.error.is_empty() && !d.scope.starts_with("tool:") { "No net changes in this selection." } else { "No patch available for this selection." }}</p></div>"
+    }
+    let n = s.rev_tests()
+    if s.pages.work.no_tests && n > 0 && n == d.files.len().to_i64() && !d.files.any({ f => f.asked_for }) {
+        return "<div class=\"flex h-full flex-wrap items-center justify-center gap-2 px-3 py-2 text-xs text-muted-foreground/70\"><p>$n test file${if n == 1 { "" } else { "s" }} hidden</p>${v_button("link:sm", "panel-tests", "", "", "Show test files")}</div>"
+    }
+    ""
+}
+
+/// The lines between the toolbar and the list: what is missing from it, or why there is none.
+pub fn App.rev_notes(s: App) -> str {
+    let d: view Diff = s.panel.diff
+    let out = ""
+    if !s.rev_gate().is_empty() { return out }
+    let git = !d.scope.starts_with("turn:") && !d.scope.starts_with("tool:")
+    if d.more.part && (!d.error.is_empty() || d.more.got) { out.push("<p class=\"$REV_NOTE\">${if d.error.is_empty() { "Showing tracked changes. Checking untracked files..." } else { "Showing tracked changes. Untracked changes could not be loaded. Refresh to retry." }}</p>") }
+    if d.more.cut { out.push("<p class=\"$REV_NOTE\">This preview exceeds the size limit. Changes shown are incomplete.${if git && !d.more.part { " Totals include all changes." } else { "" }}</p>") }
+    let had = d.files.len().to_i64()
+    if d.scope.starts_with("tool:") && had > 0 && d.more.told > had { out.push("<p class=\"$REV_NOTE\">This tool call changed ${d.more.told} files. The recorded patch omits ${d.more.told - had} of them.</p>") }
+    if !d.error.is_empty() && d.files.is_empty() { out.push("<div class=\"px-3\"><p class=\"mb-2 text-2xs text-error/80\">${esc(d.error)}</p></div>") }
+    out
+}
+
+/// The address of a commit where the project's code lives, or nothing.
+pub fn commit_page(home: str, sha: str) -> str {
+    if !home.starts_with("http") { return "" }
+    let at = if home.ends_with("/") { home[0..home.len() - 1].clone() } else { home.clone() }
+    let low = lower(at)
+    "$at/${if low.contains("gitlab") { "-/commit" } else if low.contains("bitbucket") { "commits" } else { "commit" }}/$sha"
+}
+
+priv fn App.rev_home(s: App) -> str {
+    if s.rev_repo() is .Some(_) { return "" }
+    let t = s.thread_at(s.open)
+    s.pages.work.homes.get(if t != std.u64.MAX { s.threads[t].project } else { s.project_open() }) ?? ""
+}
+
+/// What the commit is called: its first line once that is known.
+pub fn App.commit_name(s: App, sha: str) -> str {
+    if s.panel.diff.head == sha && !s.panel.diff.more.subject.is_empty() { return s.panel.diff.more.subject.clone() }
+    for c in s.panel.diff.more.log { if c.sha == sha { return c.subject.clone() } }
+    ""
+}
+
+/// A button that opens a list of repositories.
+priv fn rev_picker(act: str, name: str) -> str { v_button("ghost-muted:xs", act, "", "aria-haspopup=\"menu\" aria-expanded=\"false\" data-rev=\"repo\" aria-label=\"Repository: ${esc(name)}\"", "<span dir=\"auto\" class=\"truncate\">${esc(name)}</span>${icon("chevron-down", "size-3.5 shrink-0 opacity-70")}").replace("data-rev=\"repo\"", "").replace("inline-flex shrink-0", "inline-flex min-w-14 max-w-48 shrink") }
+
+/// Finishes the toolbar: names, links and buttons the captured one does not have.
+pub fn App.rev_dress(s: App, name: str, html: str) -> str {
+    let d: view Diff = s.panel.diff
+    let out = html.replace("aria-label=\"Diff scope: Changes\"", "aria-label=\"Diff scope: ${esc(name)}\"")
+    let several = d.scope.starts_with("turn:") && d.more.parts.any { p => !p.path.is_empty() }
+    let git = !d.scope.starts_with("turn:") && !d.scope.starts_with("tool:")
+    let more = ""
+    if d.scope.starts_with("commit:") {
+        let sha = d.scope[7..d.scope.len()].clone()
+        let to = commit_page(s.rev_home(), sha)
+        more = if to.is_empty() { "<span class=\"shrink-0 font-mono text-xs text-muted-foreground\">${short_sha(sha)}</span>" } else { "<a href=\"${esc(to)}\" target=\"_blank\" rel=\"noopener noreferrer\" title=\"${esc(to)}\" class=\"shrink-0 font-mono text-xs text-muted-foreground underline underline-offset-4\">${short_sha(sha)}</a>" }
+        out = out.replace("[:hover,[data-pressed]]:bg-secondary/90 max-w-full\"", "[:hover,[data-pressed]]:bg-secondary/90 max-w-full min-w-0 shrink\"")
+    }
+    if git && !d.more.repos.is_empty() { more.push(rev_picker("menu-panel-repo", if s.rev_repo() is .Some(i) { d.more.repos[i].name } else { s.rev_folder() })) }
+    if several {
+        let on = "All repositories"
+        for p in d.more.parts { if d.more.only == (if p.path.is_empty() { "." } else { p.path }) { on = p.name.clone() } }
+        more.push(rev_picker("menu-panel-part", on))
+        out = out.replace("[:hover,[data-pressed]]:bg-secondary/90 max-w-full\"", "[:hover,[data-pressed]]:bg-secondary/90 max-w-full min-w-14 shrink\"")
+    }
+    if several || d.scope.starts_with("commit:") {
+        // The scope's own button gives way when the names do not fit.
+        let at = out.find("menu-panel-scope") ?? 0
+        out = "${out[0..at].clone().replace("relative inline-flex shrink-0", "relative inline-flex")}${out[at..out.len()]}"
+        out = out.replace("flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]", "flex shrink-0 items-center gap-0 [-webkit-app-region:no-drag]")
+    }
+    if !more.is_empty() { let at = (out.find_from("</button>", out.find("menu-panel-scope") ?? 0) ?? 0) + 9; out = "${out[0..at]}$more${out[at..out.len()]}" }
+    if d.scope == "branch" {
+        let head = if d.head.is_empty() { if s.branch.is_empty() { "HEAD" } else { s.branch.clone() } } else { d.head.clone() }
+        let base = if !d.base_now.is_empty() { d.base_now.clone() } else if !d.base.is_empty() { d.base.clone() } else { "Automatic" }
+        out = out.replace("<div class=\"flex min-w-0 max-w-full items-center gap-2 overflow-hidden text-xs text-muted-foreground\">", "<div class=\"flex min-w-0 max-w-full items-center gap-2 overflow-hidden text-xs text-muted-foreground\" title=\"${esc(head)} → ${esc(base)}\" aria-label=\"Comparing ${esc(head)} against ${esc(base)}\">").replace("aria-label=\"Change comparison target\"", "aria-label=\"Change comparison target. Currently ${esc(base)}\"")
+    }
+    let busy = d.wait > 0 || d.files.any { f => f.open && f.asked && !f.here && !f.bad }
+    out = if busy { out.replace("aria-label=\"Refresh diff\"", "aria-label=\"Refreshing diff\" title=\"Refreshing diff…\"").replace("lucide lucide-refresh-cw", "lucide lucide-refresh-cw motion-safe:animate-spin") } else { out.replace("aria-label=\"Refresh diff\"", "aria-label=\"Refresh diff\" title=\"Refresh diff\"") }
+    if !git || !s.rev_gate().is_empty() { out = out.replace("data-act=\"panel-refresh\"", "data-act=\"panel-refresh\" hidden") }
+    out = out.replace("aria-label=\"Disable diff line wrapping\"", if d.nowrap { "aria-label=\"Enable diff line wrapping\" title=\"Enable line wrapping\"" } else { "aria-label=\"Disable diff line wrapping\" title=\"Disable line wrapping\"" })
+    if !d.blind { out = out.replace("Show whitespace changes", "Hide whitespace changes") }
+    let tests = s.rev_tests()
+    let at = out[0..out.find("data-act=\"panel-tree\"") ?? 0].rfind("<button") ?? 0
+    let end = (out.find_from("</button>", at) ?? 0) + 9
+    if tests > 0 && at > 0 {
+        let hide = s.pages.work.no_tests
+        let b = out[at..end].clone()
+        b = b.replace("aria-label=\"Show file tree\"", "aria-label=\"Hide test files\" title=\"${if hide { "Show $tests hidden test file${if tests == 1 { "" } else { "s" }}" } else { "Hide test files" }}\"").replace("data-act=\"panel-tree\"", "data-act=\"panel-tests\"").replace(" data-pressed=\"\"", "").replace("aria-pressed=\"false\"", "aria-pressed=\"$hide\"${if hide { " data-pressed=\"\"" } else { "" }}")
+        let glyph = b.find("<svg") ?? b.len()
+        b = "${b[0..glyph]}${icon("flask-conical-off", "size-3.5")}</button>"
+        out = "${out[0..at]}$b${out[at..out.len()]}"
+    }
+    if d.tree { out = out.replace("aria-label=\"Show file tree\"", "aria-label=\"Hide file tree\"") }
+    let list = out.find("data-watch=\"panel-diff\"") ?? 0
+    let body = out[0..list].rfind("<div class=\"flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background\">") ?? 0
+    let notes = s.rev_notes()
+    if !notes.is_empty() && body > 0 { let to = body + "<div class=\"flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background\">".len(); out = "${out[0..to]}$notes${out[to..out.len()]}" }
+    out
+}
+
+/// The mark behind a file's name when its lines did not come, or not all of them.
+pub fn v_file_state(f: Changed) -> str {
+    if f.bad { v_button("ghost-muted:icon-micro", "panel-diff-retry", f.path, "aria-label=\"Retry loading diff\" title=\"Retry loading diff\"", icon("rotate-cw", "size-3")) }
+    else if f.cut { v_button("ghost-muted:icon-micro", "panel-diff-part", f.path, "aria-label=\"Partial diff preview\" title=\"This file is too large to show in full. Counts include all changes.\"", icon("info", "size-3")) }
+    else { "" }
+}
+
+// Menus
+
+priv fn dim_row(t: str) -> str { p_panel_menu_row("", "", "", esc(t)).replace("aria-keyshortcuts=\"T\"", "data-disabled=\"\" aria-disabled=\"true\"").replace(" data-act=\"\"", "").replace(" data-id=\"\"", "") }
+
+priv fn rev_radio(act: str, id: str, on: bool, body: str) -> str { mark(p_panel_radio(id, on_off(on), "$on", "\u{1}"), " data-checked=\"\"").replace("data-act=\"panel-scope\"", "data-act=\"$act\"").replace("<span>\u{1}</span>", body) }
+
+/// The menu of scopes with one of its own menus open beside it.
+priv fn App.rev_side(s: App, main: str, width: i64, tall: i64, row: i64, more: str, body: str) -> str {
+    let k: view Kit = s.kit
+    let left = if k.x + 164 + width <= k.wide - 8 { k.x + 164 } else if k.x - width - 4 >= 8 { k.x - width - 4 } else { 8 }
+    let top = k.y + k.h + 4 + row * 28
+    if top + tall > k.tall - 8 { top = if k.tall - 8 - tall > 8 { k.tall - 8 - tall } else { 8 } }
+    "<div class=\"contents\">$main${p_panel_menu("position:fixed;left:${left}px;top:${top}px;width:${width}px;max-width:calc(100vw - 16px);max-height:${tall}px;z-index:61", body).replace("max-h-(--available-height)", more)}</div>"
+}
+
+pub fn App.rev_layer(s: App) -> str {
+    let d: view Diff = s.panel.diff
+    let h = std.bytes.Bytes.new()
+    match s.kit.layer {
+        "menu:panel-scope" | "menu:panel-turns" | "menu:panel-commits" => {
+            let last = s.turn_last()
+            let turns = s.turns()
+            let own = !(s.rev_plain() && d.more.repos.is_empty())
+            let row: i64 = 0
+            if own { h.push_str(rev_radio("panel-scope", "branch", d.scope == "branch", "<span>Changes</span>")); h.push_str(rev_radio("panel-scope", "tree", d.scope == "tree", "<span>Uncommitted</span>")); row = 2 }
+            if last > 0 { h.push_str(rev_radio("panel-scope", "latest", d.scope == "turn:$last", "<span>Latest turn</span>")); row += 1 }
+            let at_turns = row
+            if last > 0 { h.push_str(p_panel_scope_more().replace("Commits", "Turn").replace("menu-panel-commits", "menu-panel-turns").replace("aria-haspopup", "data-hover-act=\"menu-panel-turns\" aria-haspopup").replace("aria-expanded=\"false\"", if s.kit.layer == "menu:panel-turns" { "aria-expanded=\"true\" data-popup-open=\"\"" } else { "aria-expanded=\"false\"" })); row += 1 }
+            if own { h.push_str(p_panel_scope_more().replace("aria-haspopup", "data-hover-act=\"menu-panel-commits\" aria-haspopup").replace("aria-expanded=\"false\"", if s.kit.layer == "menu:panel-commits" { "aria-expanded=\"true\" data-popup-open=\"\"" } else { "aria-expanded=\"false\"" })) }
+            let main = p_panel_menu("${s.beside(160, 200, true)}z-index:60", h.to_str() ?? "")
+            if s.kit.layer == "menu:panel-scope" { return main }
+            let b = std.bytes.Bytes.new()
+            if s.kit.layer == "menu:panel-turns" {
+                for n in turns {
+                    let at: i64 = 0
+                    for i in s.items { if i.kind == "checkpoint" && turn_of(i.run) == n { at = if i.end > 0 { i.end } else { i.at } } }
+                    b.push_str(rev_radio("panel-scope", "turn:$n", d.scope == "turn:$n", "<span class=\"flex items-center gap-2\"><span>Turn $n</span><span class=\"ml-auto text-xs tabular-nums text-muted-foreground\">${clock(at, s.zone)}</span></span>"))
+                }
+                return s.rev_side(main, 180, min_of(turns.len().to_i64() * 28 + 12, 320), at_turns, "max-h-80", b.to_str() ?? "")
+            }
+            let home = s.rev_home()
+            for c in d.more.log {
+                let on = d.scope == "commit:${c.sha}"
+                let to = commit_page(home, c.sha)
+                b.push_str("<div class=\"flex items-center rounded-sm hover:bg-accent has-data-highlighted:bg-accent has-focus-visible:bg-accent [&_[data-checked]]:bg-transparent [&_[data-highlighted]]:bg-transparent${if on { " bg-foreground/[0.08]" } else { "" }}\">")
+                b.push_str(rev_radio("panel-scope", "commit:${c.sha}", on, "<span class=\"flex items-center gap-3\"><span class=\"min-w-0 flex-1 truncate\" dir=\"auto\">${esc(c.subject)}</span><span class=\"shrink-0 text-xs tabular-nums text-muted-foreground\">${past(c.at, s.now)}</span></span>").replace("rounded-sm px-2", "rounded-sm min-w-0 flex-1 px-2").replace("role=\"menuitemradio\"", "role=\"menuitemradio\" title=\"${esc(c.subject)}\""))
+                b.push_str(if to.is_empty() { "<span class=\"shrink-0 px-2 font-mono text-xs text-muted-foreground\">${short_sha(c.sha)}</span>" } else { "<a role=\"menuitem\" tabindex=\"-1\" class=\"flex min-h-8 shrink-0 cursor-pointer items-center rounded-sm px-2 py-1 outline-none sm:min-h-7\" href=\"${esc(to)}\" target=\"_blank\" rel=\"noopener noreferrer\" aria-label=\"Open commit ${short_sha(c.sha)}\"><span class=\"font-mono text-xs text-muted-foreground underline underline-offset-4\">${short_sha(c.sha)}</span></a>" })
+                b.push_str("</div>")
+            }
+            let n = d.more.log.len()
+            let foot = if !s.reads_here() { "This connection cannot read local diffs." } else if !d.more.log_error.is_empty() { d.more.log_error.clone() } else if d.more.log_wait && n == 0 { "Loading commits..." } else if n == 0 { "No commits on this branch." } else if d.more.log_more { "Showing latest $n commit${if n == 1 { "" } else { "s" }}" } else { "" }
+            if !foot.is_empty() { b.push_str(dim_row(foot)) }
+            s.rev_side(main, 384, min_of((n.to_i64() + if foot.is_empty() { 0 } else { 1 }) * 28 + 12, 320), row, "max-h-80", b.to_str() ?? "")
+        },
+        "menu:panel-repo" => {
+            let on = if s.rev_repo() is .Some(i) { d.more.repos[i].path.clone() } else { "" }
+            if !s.rev_plain() { h.push_str(rev_radio("panel-repo", "", on.is_empty(), "<span dir=\"auto\" class=\"min-w-0 truncate\">${esc(s.rev_folder())}</span>")) }
+            for r in d.more.repos { h.push_str(rev_radio("panel-repo", r.path, on == r.path, "<span dir=\"ltr\" class=\"min-w-0 truncate\">${esc(r.name)}</span>")) }
+            p_panel_menu("${s.beside(200, 320, true)};width:auto;max-width:18rem;z-index:60", h.to_str() ?? "").replace("max-h-(--available-height)", "max-h-80")
+        },
+        "menu:panel-part" => {
+            h.push_str(rev_radio("panel-part", "", d.more.only.is_empty(), "<span>All repositories</span>"))
+            for p in d.more.parts {
+                let key = if p.path.is_empty() { "." } else { p.path.clone() }
+                let more = if p.rel.is_empty() || p.rel == p.name { "" } else { "<span dir=\"ltr\" class=\"ml-auto min-w-0 truncate text-xs text-muted-foreground\">${esc(p.rel)}</span>" }
+                h.push_str(rev_radio("panel-part", key, d.more.only == key, "<span class=\"flex min-w-0 items-center gap-3\"><span dir=\"auto\" class=\"min-w-0 truncate\">${esc(p.name)}</span>$more</span>"))
+            }
+            p_panel_menu("${s.beside(220, 320, true)};width:auto;max-width:18rem;z-index:60", h.to_str() ?? "").replace("max-h-(--available-height)", "max-h-80")
+        },
+        "menu:panel-base" => {
+            let find = lower(d.find.trim())
+            let hot = s.menus.focus.clone()
+            if find.is_empty() { h.push_str(ref_row("", d.base.is_empty(), hot, "Automatic", "")) }
+            let any = find.is_empty()
+            for c in ref_choices(d.more.refs, if d.head.is_empty() { s.branch } else { d.head }) {
+                if !find.is_empty() && !lower(c.label).contains(find) && !lower(c.remote).contains(find) { continue }
+                any = true
+                let id = if !c.remote.is_empty() && d.base == c.remote { c.remote.clone() } else if !c.local.is_empty() { c.local.clone() } else { c.remote.clone() }
+                let side = if !c.local.is_empty() && !c.remote.is_empty() { "<div class=\"flex justify-end\">${v_switch(d.base == c.remote, "Use remote version of ${c.label}", "panel-base-far", "${c.local}\n${c.remote}", false).replace("class=\"inline-flex", "class=\"[--thumb-size:--spacing(3)]! inline-flex")}</div>" } else if c.local.is_empty() { "<span class=\"flex justify-end text-muted-foreground\" title=\"Remote only\">${icon("check", "size-3").replace("aria-hidden=\"true\"", "role=\"img\" aria-label=\"Remote only\"")}</span>" } else { "" }
+                h.push_str(ref_row(id, d.base == id, hot, c.label, side))
+            }
+            let rows = h.to_str() ?? ""
+            let out = p_panel_refs("${s.beside(288, 368, true)};z-index:60", rows)
+            if any { out } else { out.replace("<div role=\"listbox\"", "<div class=\"p-2 text-center text-base text-muted-foreground sm:text-sm\" data-slot=\"combobox-empty\">No matching refs.</div><div role=\"listbox\"") }
+        },
+        _ => "",
+    }
+}
+
+priv fn min_of(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+priv fn past(at: i64, now: i64) -> str { let t = ago(at, now); if t == "now" { "just now" } else { "$t ago" } }
+
+priv fn ref_row(id: str, on: bool, hot: str, name: str, side: str) -> str {
+    let row = mark(p_panel_ref(id, on_off(on), "$on", name), " data-selected=\"\"").replace("</span></div></div></div>", "</span>$side</div></div></div>")
+    if hot == "ref:$id" { row.replace("role=\"option\"", "role=\"option\" data-highlighted=\"\"") } else { row }
+}
+
+// Events
+
+pub fn App.rev_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menu-panel-turns" => s.show_layer("menu:panel-turns", ""),
+        "menu-panel-commits" => {
+            let base = if s.panel.diff.base.is_empty() { "" } else { ",\"baseRef\":${quote(s.panel.diff.base)}" }
+            s.panel.diff.more.log_wait = true
+            if s.reads_here() { let _ = s.ask("panel:diff-commits", "review.getBranchCommits", "{\"cwd\":${quote(s.rev_cwd())}$base}") }
+            s.show_layer("menu:panel-commits", "")
+        },
+        "menu-panel-repo" => s.show_layer("menu:panel-repo", ""),
+        "menu-panel-part" => s.show_layer("menu:panel-part", ""),
+        "menu-panel-base" => { s.panel.diff.find = ""; s.menus.focus = ""; s.rev_ask_refs(); s.show_layer("menu:panel-base", ""); s.dom.tell('J', "panel-focus", "[data-input=panel-find-ref]") },
+        "panel-find-ref" => { s.panel.diff.find = value.clone(); s.menus.focus = ""; s.rev_ask_refs() },
+        "panel-ref-key" => {
+            let ids: Vec<str> = []
+            let find = lower(s.panel.diff.find.trim())
+            if find.is_empty() { ids.push("") }
+            for c in ref_choices(s.panel.diff.more.refs, if s.panel.diff.head.is_empty() { s.branch } else { s.panel.diff.head }) { if find.is_empty() || lower(c.label).contains(find) || lower(c.remote).contains(find) { ids.push(if !c.remote.is_empty() && s.panel.diff.base == c.remote { c.remote.clone() } else if !c.local.is_empty() { c.local.clone() } else { c.remote.clone() }) } }
+            if ids.is_empty() { return true }
+            let at: i64 = -1
+            for i in 0..ids.len() { if s.menus.focus == "ref:${ids[i]}" { at = i.to_i64() } }
+            if value == "Enter" { let pick = if at < 0 { ids[0].clone() } else { ids[at.to_u64()].clone() }; return s.rev_event("panel-base", pick, "") }
+            at = if value == "ArrowDown" { if at + 1 >= ids.len().to_i64() { 0 } else { at + 1 } } else if at <= 0 { ids.len().to_i64() - 1 } else { at - 1 }
+            s.menus.focus = "ref:${ids[at.to_u64()]}"
+            s.dom.tell('J', "panel-near", "[data-slot=combobox-item][data-highlighted]")
+        },
+        "panel-scope" => {
+            if id == "latest" { let n = s.turn_last(); s.panel.diff.more.usual = "latest"; if n > 0 { s.rev_choose("turn:$n") } }
+            else if id == s.panel.diff.scope && id.starts_with("commit:") { s.rev_choose("branch") }
+            else { if id == "branch" || id == "tree" { s.panel.diff.more.usual = id.clone() }; s.rev_choose(id) }
+            s.close_layer()
+        },
+        "panel-base" => { s.panel.diff.base = id.clone(); s.rev_choose("branch"); s.close_layer() },
+        "panel-base-far" => { let two = id.split("\n"); if two.len() > 1 { s.panel.diff.base = if s.panel.diff.base == two[1] { two[0].clone() } else { two[1].clone() }; s.rev_choose("branch") } },
+        "panel-repo" => {
+            s.close_layer()
+            if s.panel.diff.more.repo == id { return true }
+            s.panel.diff.more.repo = id.clone()
+            s.panel.diff.base = ""
+            s.panel.diff.more.log = []
+            s.panel.diff.more.refs = []
+            let scope = if s.panel.diff.scope == "tree" { "tree" } else { "branch" }
+            s.rev_choose(scope)
+        },
+        "panel-part" => { s.close_layer(); s.panel.diff.more.only = id.clone(); s.rev_turn() },
+        "panel-tests" => { for f in mut s.panel.diff.files { f.asked_for = false }; let _ = s.work_event("work-tests", "", "") },
+        "panel-diff-retry" => { for f in mut s.panel.diff.files { if f.path == id { f.bad = false; f.asked = false; f.open = true } } },
+        "panel-diff-part" => {},
+        "panel-diff-tool" => { s.rev_choose("tool:$id"); s.panel_show("diff") },
+        "panel-diff-open" => { let full = s.rev_full(id); let near = s.within(full); s.open_file(if near.is_empty() { full } else { near }, 0) },
+        "panel-diff-menu" => { let full = s.rev_full(id); let near = s.within(full); s.files_load(); if near.is_empty() { return s.media_on("menu-media-link", full, "") }; return s.pen_event("menu-panel-node", near, "") },
+        _ => { return false },
+    }
+    s.panel.diff.version += 1
+    true
+}

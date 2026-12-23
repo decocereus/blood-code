@@ -1,0 +1,378 @@
+/// Answers to an agent's questions: what counts as one, the files each carries, and where the reader's own draft
+/// waits while the message box belongs to a question.
+namespace hemo
+
+/// Where a question's text and files are kept while another one is in front. A thread's own draft is under its id.
+priv fn App.ask_key(s: App, at: u64) -> str { "${s.open}|${s.talk.ask.request}|$at" }
+
+/// The name of what the message box holds now.
+pub fn App.box_here(s: App) -> str {
+    if s.open.is_empty() { return "@" }
+    if s.asking() { s.ask_key(s.talk.ask.at) } else { s.open.clone() }
+}
+
+/// How many files hang on a question, and whether one of them is not on the server yet.
+priv fn App.ask_load_of(s: App, at: u64) -> (i64, bool) {
+    if at == s.talk.ask.at { return (s.menus.held.len().to_i64(), !s.held_ready()) }
+    let .Some(b) = s.menus.aid.boxes.get_view(s.ask_key(at)) else { return (0, false) }
+    (b.held.len().to_i64(), b.held.any({ h => h.up.is_empty() }))
+}
+
+/// What is sent for one question as JSON, "" while it has no answer.
+pub fn answer_of(q: Question, words: Option<str>, picks: Vec<str>, files: i64, waits: bool) -> str {
+    if waits { return "" }
+    // Neither text nor files can stand in for a number of options that must be chosen.
+    let strict = q.many && q.must && q.counted
+    let said = ""
+    let has = false
+    if q.custom && words is .Some(w) { said = if q.seeded { w.clone() } else { w.trim().clone() }; has = q.seeded || !said.is_empty() }
+    if !said.is_empty() && !strict { return quote(said) }
+    if q.optional && q.choices.is_empty() { return "\"\"" }
+    let bare = has || (q.custom && files > 0)
+    if !q.many { return if !picks.is_empty() { quote(picks[0]) } else if bare { "\"\"" } else { "" } }
+    if picks.is_empty() { return if strict { "" } else if bare { "\"\"" } else if q.must { "" } else { "[]" } }
+    if picks.len().to_i64() < (if q.counted { q.least } else { 1 }) { return "" }
+    let all: Vec<str> = []
+    for p in picks { all.push(quote(p)) }
+    "[${keep_list(all)}]"
+}
+
+/// The answers of a card outside the message box, which takes words and choices only.
+pub fn Asking.json(a: Asking) -> str {
+    let all: Vec<str> = []
+    for q in a.list { let v = answer_of(q, a.words.lookup(q.id), a.picks.lookup(q.id) ?? [], 0, false); if !v.is_empty() { all.push("${quote(q.id)}:$v") } }
+    "{${keep_list(all)}}"
+}
+
+priv fn App.ask_answer(s: App, at: u64) -> str {
+    let q: view Question = s.talk.ask.list[at]
+    let (files, waits) = s.ask_load_of(at)
+    answer_of(q, s.talk.ask.words.lookup(q.id), s.talk.ask.picks.lookup(q.id) ?? [], files, waits)
+}
+
+/// True when the question has an answer, or may go without one.
+pub fn App.ask_may(s: App, at: u64) -> bool {
+    if !s.ask_answer(at).is_empty() { return true }
+    let (_, waits) = s.ask_load_of(at)
+    s.talk.ask.list[at].optional && !waits
+}
+
+pub fn App.ask_whole(s: App) -> bool { for i in 0..s.talk.ask.list.len() { if !s.ask_may(i) { return false } }; true }
+
+// The message box goes from one to the other
+
+priv fn App.box_put(mut s: App, key: str) {
+    let b = Box { draft: s.draft.clone(), held: std.mem.replace(mut s.menus.held, []), refs: std.mem.replace(mut s.menus.fill.refs, []) }
+    if b.draft.is_empty() && b.held.is_empty() { let _ = s.menus.aid.boxes.remove(key) ?? return; return }
+    s.menus.aid.boxes.insert(key.clone(), move b)
+}
+
+priv fn App.box_get(mut s: App, key: str) {
+    let b = s.menus.aid.boxes.remove(key) ?? Box { draft: "", held: [], refs: [] }
+    s.menus.held = b.held.clone()
+    s.menus.fill.refs = b.refs.clone()
+    s.box_say(b.draft)
+    s.keep_wake()
+}
+
+/// Puts text in the box, with its links drawn as chips. Plain text does not take the keyboard from where it is.
+priv fn App.box_say(mut s: App, text: str) {
+    if !text.contains("](") { if s.draft != text { s.type_in(text) }; return }
+    s.draft = text.clone()
+    let html = s.draft_html(text)
+    s.dom.tell('J', "draft-chips", html)
+}
+
+/// A question is there: the reader's own draft goes aside, and what was answered so far comes back.
+pub fn App.ask_open(mut s: App, item: str) {
+    s.box_put(s.open.clone())
+    let focus = s.talk.ask.focus
+    let raw = if s.talk.facts.lookup(item) is .Some(f) { f.raw.clone() } else { "" }
+    let request = field(raw, "requestId")
+    let a = s.comp.answers.remove(request) ?? Asking.new()
+    a.request = request
+    a.item = item.clone()
+    a.focus = focus
+    a.sent = false
+    a.dismiss = field(raw, "responseMode") == "message"
+    a.list = read_questions(raw)
+    if a.at >= a.list.len() { a.at = 0 }
+    for i in 0..a.list.len() {
+        let id = a.list[i].id.clone()
+        if a.words.contains(id) { continue }
+        let kept = if s.menus.aid.boxes.get_view("${s.open}|${a.request}|$i") is .Some(b) { b.draft.clone() } else { "" }
+        if !kept.is_empty() { a.words.insert(id, kept) } else if a.list[i].seeded { let seed = a.list[i].seed.clone(); a.words.insert(id, seed) }
+    }
+    s.talk.ask = move a
+    if s.asking() { s.ask_show() } else { s.box_get(s.open.clone()) }
+}
+
+priv fn App.ask_show(mut s: App) {
+    let at = s.talk.ask.at
+    let words = s.talk.ask.words.lookup(s.talk.ask.list[at].id) ?? ""
+    s.box_get(s.ask_key(at))
+    s.box_say(words)
+}
+
+pub fn App.ask_turn(mut s: App, at: u64) {
+    s.box_put(s.ask_key(s.talk.ask.at))
+    s.talk.ask.at = at
+    s.ask_show()
+}
+
+/// The thread is left while it asks: the answer so far waits for the reader to come back.
+pub fn App.ask_leave(mut s: App) {
+    if s.talk.ask.request.is_empty() { return }
+    let focus = s.talk.ask.focus
+    let was = std.mem.replace(mut s.talk.ask, Asking.new())
+    s.talk.ask.focus = focus
+    let request = was.request.clone()
+    s.comp.answers.insert(request, move was)
+}
+
+/// The question is gone. With an answer its files left too; without one, what was written is the reader's own draft again.
+pub fn App.ask_close(mut s: App) {
+    let focus = s.talk.ask.focus
+    if s.asking() {
+        s.box_put(s.ask_key(s.talk.ask.at))
+        if s.talk.ask.sent {
+            for i in 0..s.talk.ask.list.len() {
+                let b = s.menus.aid.boxes.remove(s.ask_key(i)) ?? continue
+                for h in b.held { s.dom.tell('J', "drop-file", h.key) }
+            }
+        }
+    }
+    s.talk.ask = Asking.new()
+    s.talk.ask.focus = focus
+    s.ask_sweep("")
+    s.box_get(s.open.clone())
+}
+
+/// Answers of this thread that belong to no open question join the reader's own draft.
+priv fn App.ask_sweep(mut s: App, but: str) {
+    let mark = "${s.open}|"
+    let old: Vec<str> = []
+    for k in s.menus.aid.boxes.keys() { if k.starts_with(mark) && (but.is_empty() || !k.starts_with("$mark$but|")) { old.push(k.clone()) } }
+    if old.is_empty() { return }
+    old.sort()
+    for k in old { let b = s.menus.aid.boxes.remove(k) ?? continue; s.box_join(b.draft, b.held.clone(), b.refs) }
+}
+
+/// Adds text and files to the reader's own draft of this thread while it is aside.
+priv fn App.box_join(mut s: App, text: str, held: Vec<Held>, refs: Vec<str>) {
+    let own = s.menus.aid.boxes.remove(s.open) ?? Box { draft: "", held: [], refs: [] }
+    let more = text.trim().clone()
+    if !more.is_empty() { own.draft = if own.draft.trim().is_empty() { more } else { "${own.draft.trim_end()}\n\n$more" } }
+    for h in held { own.held.push(h.clone()) }
+    for r in refs { if !own.refs.contains(r) { own.refs.push(r.clone()) } }
+    if own.draft.is_empty() && own.held.is_empty() { return }
+    s.menus.aid.boxes.insert(s.open.clone(), move own)
+}
+
+/// Answers left behind by a question that ended while another thread was open come back once the thread is here.
+pub fn App.ask_look(mut s: App) {
+    if s.comp.looked == s.open || s.items.is_empty() || s.talk.thread != s.open { return }
+    s.comp.looked = s.open.clone()
+    if !s.talk.ask.item.is_empty() { s.ask_sweep(s.talk.ask.request.clone()); return }
+    let mark = "${s.open}|"
+    let any = false
+    for k in s.menus.aid.boxes.keys() { if k.starts_with(mark) { any = true } }
+    if !any { return }
+    s.box_put(s.open.clone())
+    s.ask_sweep("")
+    s.box_get(s.open.clone())
+}
+
+/// An option was picked: text and files that stood for the answer go to the reader's own draft. False when they do not fit.
+pub fn App.ask_aside(mut s: App) -> bool {
+    let own: u64 = if s.menus.aid.boxes.get_view(s.open) is .Some(b) { b.held.len() } else { 0 }
+    if !s.menus.held.is_empty() && own + s.menus.held.len() > 100 { s.work_tell("The attachment limit has been reached.", "error"); return false }
+    let words = s.draft.clone()
+    if words.trim().is_empty() && s.menus.held.is_empty() { return true }
+    let held = std.mem.replace(mut s.menus.held, [])
+    let refs: Vec<str> = []
+    for r in s.menus.fill.refs { if words.contains("/${field(r, "contextId")})") { refs.push(r.clone()) } }
+    s.menus.fill.refs = []
+    s.box_join(words, held, refs)
+    if !words.trim().is_empty() { s.work_tell("Your typed text was set aside\nIt will be back in the composer once the question is answered.", "info") }
+    true
+}
+
+/// A captured window that the question cannot take waits with the reader's own draft.
+pub fn App.hold_aside(mut s: App, h: Held) { let none: Vec<str> = []; s.box_join("", [h.clone()], none) }
+
+/// True when a file with this key is in a draft that is aside.
+pub fn App.box_has(s: App, key: str) -> bool {
+    for k in s.menus.aid.boxes.keys() { if s.menus.aid.boxes.get_view(k) is .Some(b) { for h in b.held { if h.key == key { return true } } } }
+    false
+}
+
+// Sending them
+
+priv fn indented(t: str) -> str { "  ${t.replace("\n", "\n  ")}" }
+
+priv fn safe_part(t: str) -> str { t.replace("<t3_context", "&lt;t3_context").replace("</t3_context", "&lt;/t3_context").replace("<context>", "&lt;context>").replace("<context ", "&lt;context ").replace("</context", "&lt;/context") }
+
+/// What a chip stands for, in words an agent reads. "" for kinds that stay links.
+priv fn record_words(r: str) -> str {
+    let kind = field(r, "kind")
+    if kind == "terminal" {
+        let from = number(r, "lineStart")
+        let out = "terminal: ${field(r, "terminalLabel")}"
+        for l in field(r, "text").split("\n") { if from > number(r, "lineEnd") { break }; out.push("\n$from | $l"); from += 1 }
+        return out
+    }
+    if kind == "review-comment" {
+        let out = "file: ${field(r, "filePath")}\nrange: ${field(r, "rangeLabel")} (${number(r, "startIndex")}-${number(r, "endIndex")})\nsection: ${field(r, "sectionTitle")}"
+        let text = field(r, "text").trim().clone()
+        let diff = field(r, "diff").trim_end().clone()
+        let fence = field(r, "fenceLanguage")
+        if !text.is_empty() { out.push("\ncomment:\n${indented(text)}") }
+        if !diff.is_empty() { out.push("\n${if fence.is_empty() { "diff" } else { fence }}:\n${indented(diff)}") }
+        return out
+    }
+    if kind == "preview-annotation" {
+        let title = field(r, "pageTitle").trim().clone()
+        let out = "page: ${if title.is_empty() { field(r, "pageUrl") } else { title }}\nurl: ${field(r, "pageUrl")}"
+        let said = field(r, "comment").trim().clone()
+        if !said.is_empty() { out.push("\ncomment: $said") }
+        if !field(r, "targetSummary").is_empty() { out.push("\ntargets: ${field(r, "targetSummary")}") }
+        return out
+    }
+    ""
+}
+
+/// The text of an answer with its chips as links and words an agent can follow: an answer has no records of its own.
+pub fn reader_text(text: str, refs: Vec<str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let mid = text.find_from("](t3-context://", at) ?? text.len()
+        if mid == text.len() { break }
+        let from = text[at..mid].rfind("[") ?? text.len()
+        let end = text.find_from(")", mid) ?? text.len()
+        if from == text.len() || end == text.len() { break }
+        from += at
+        let label = text[from + 1..mid].clone()
+        let link = text[mid + 2..end].clone()
+        let id = link[(link.rfind("/") ?? 0) + 1..link.len()].clone()
+        let with = text[from..end + 1].clone()
+        for r in refs {
+            if field(r, "contextId") != id { continue }
+            let kind = field(r, "kind")
+            let home = field(r, "environmentId")
+            let to = field(r, "threadId")
+            if kind == "thread" { with = "[$label](${if home.is_empty() { "t3-thread://v1/$to" } else { "t3-thread://v2/$home/$to" }})"; break }
+            let words = record_words(r)
+            if words.is_empty() { break }
+            let name = kind.replace("-", " ")
+            with = "[${upper(name[0..1])}${name[1..name.len()]}: ${safe_part(label.replace(";", " "))}; ref=$id]\n\n<t3_context version=\"1\">\n<context kind=\"$kind\" id=\"$id\">\n${safe_part(words)}\n</context>\n</t3_context>"
+            break
+        }
+        out.push(text[at..from])
+        out.push(with)
+        at = end + 1
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// On to the next question, or away with the answers when this was the last.
+pub fn App.ask_next(mut s: App) {
+    let at = s.talk.ask.at
+    if s.talk.ask.sent || s.talk.ask.dead(s) || !s.ask_may(at) { return }
+    if at + 1 < s.talk.ask.list.len() { s.ask_turn(at + 1); return }
+    if !s.ask_whole() { return }
+    let answers: Vec<str> = []
+    let files: Vec<str> = []
+    // Notes and terminal lines stay with the thread's own draft, also when their chip is in an answer.
+    let own: Vec<str> = if s.menus.aid.boxes.get_view(s.open) is .Some(b) { b.refs.clone() } else { [] }
+    for i in 0..s.talk.ask.list.len() {
+        let q = s.talk.ask.list[i].clone()
+        let refs = own.clone()
+        let held: Vec<Held> = []
+        if i == at { for r in s.menus.fill.refs { refs.push(r.clone()) }; held = s.menus.held.clone() } else if s.menus.aid.boxes.get_view(s.ask_key(i)) is .Some(b) { for r in b.refs { refs.push(r.clone()) }; held = b.held.clone() }
+        let answer = s.ask_answer(i)
+        if answer.starts_with("\"") && answer.contains("t3-context://") {
+            let said = s.talk.ask.words.lookup(q.id) ?? ""
+            answer = quote(reader_text(if q.seeded { said } else { said.trim().clone() }, refs))
+        }
+        if !answer.is_empty() { answers.push("${quote(q.id)}:$answer") }
+        if !held.is_empty() { files.push("${quote(q.id)}:${held_list(held)}") }
+    }
+    let request = s.talk.ask.request.clone()
+    let with = if files.is_empty() { "" } else { ",\"attachmentsByQuestionId\":{${keep_list(files)}}" }
+    // An answer that starts a turn of its own may go to another provider the reader picked.
+    let k = s.thread_at(s.open)
+    let pick = s.pick_now().json()
+    let model = if s.talk.ask.dismiss && k != std.u64.MAX && json_text(pick, "instanceId") != s.threads[k].agent { ",\"modelSelection\":$pick" } else { "" }
+    s.undo_saw("runtime-request.respond", s.open.clone())
+    s.talk.ask.sent = true
+    let id = s.fresh()
+    let _ = s.ask("comp:answer:$request", "orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},\"requestId\":${quote(request)},\"answers\":{${keep_list(answers)}}$with$model}")
+}
+
+pub fn App.ask_dismiss(mut s: App) {
+    if !s.asking() || s.talk.ask.sent || s.lost { return }
+    let request = s.talk.ask.request.clone()
+    s.talk.ask.leaving = true
+    s.talk.ask.sent = true
+    let id = s.fresh()
+    let _ = s.ask("comp:shoo:$request", "orchestration.dispatchCommand", "{\"type\":\"thread.user-input.dismiss\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},\"requestId\":${quote(request)}}")
+}
+
+/// The answer did not arrive: it is still in the box.
+pub fn App.ask_refused(mut s: App, kind: str, why: str) {
+    let shoo = kind.starts_with("comp:shoo:")
+    let request = if shoo { kind[10..kind.len()] } else { kind[12..kind.len()] }
+    if s.talk.ask.request == request { s.talk.ask.sent = false; s.talk.ask.leaving = false }
+    s.work_tell(if !why.is_empty() { why.clone() } else if shoo { "Failed to dismiss the question." } else { "Failed to submit user input." }, "error")
+}
+
+/// What the server says about who can still answer: "live", "message", "not_resumable", and "live+" when a refusal may say why.
+pub fn App.ask_heard(mut s: App, raw: str) {
+    s.compact_heard(raw)
+    let can = json_at(raw, "responseCapability")
+    let kind = json_text(can, "type")
+    if kind.is_empty() { return }
+    s.comp.asks.insert(json_text(raw, "id"), if json_at(can, "supportsFeedback") == "true" { "$kind+" } else { kind })
+}
+
+/// True when the agent that asked is gone, so no answer can reach it.
+priv fn Asking.dead(a: Asking, s: App) -> bool { (s.comp.asks.lookup(a.request) ?? "") == "not_resumable" }
+
+/// The question in front can not be changed now.
+pub fn App.ask_still(s: App) -> bool { s.talk.ask.sent || s.talk.ask.dead(s) }
+
+/// What the empty box says while a question or a request for permission waits.
+pub fn App.ask_hint(s: App) -> str {
+    if s.asking() {
+        let q: view Question = s.talk.ask.list[s.talk.ask.at]
+        return if !q.custom { "Choose an option above" } else if q.choices.is_empty() { "Type your answer" } else { "Type your own answer, or leave this blank to use the selected option" }
+    }
+    for i in s.items { if i.kind == "approval_request" && (i.status == "waiting" || i.status == "pending") {
+        let request = if s.talk.facts.get_view(i.id) is .Some(f) { field(f.raw, "requestId") } else { "" }
+        return if (s.comp.asks.lookup(request) ?? "live+").ends_with("+") { "Send feedback to decline this request" } else { "Send a message to decline and redirect the agent" }
+    } }
+    ""
+}
+
+/// True when the request for permission in front takes the reason for a refusal.
+pub fn App.comp_feeds(s: App) -> bool { let .Some(r) = s.waiting_on() else { return false }; (s.comp.asks.lookup(r) ?? "live+").ends_with("+") }
+
+/// A message while a request for permission waits declines it: with the words as the reason, or all of them before the message
+/// itself goes. False when nothing may be sent.
+pub fn App.comp_decline(mut s: App, text: str, context: str) -> bool {
+    let .Some(first) = s.waiting_on() else { return true }
+    if s.comp_feeds() {
+        if !s.menus.held.is_empty() || !context.is_empty() { s.work_tell("Send approval feedback without attachments or added context.", "error"); return false }
+        let id = s.fresh()
+        s.comp.out.push(Sent { id: "feed-$id", thread: s.open.clone(), text: text.clone(), held: [], refs: [], cut: 0 })
+        let _ = s.ask("comp:sent:feed-$id", "orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},\"requestId\":${quote(first)},\"decision\":\"decline\",\"feedback\":${quote(text)}}")
+        return true
+    }
+    let all: Vec<str> = []
+    for i in s.items { if i.kind == "approval_request" && (i.status == "waiting" || i.status == "pending") { all.push(i.request.clone()) } }
+    for r in all { s.command("runtime-request.respond", s.open.clone(), ",\"requestId\":${quote(r)},\"decision\":\"decline\"") }
+    true
+}

@@ -1,0 +1,268 @@
+/// The other repositories of a thread, in its details card: the worktrees of its task folder, or the tracked repositories it changed and the ones the reader added.
+namespace hemo
+
+/// A repository the thread's agent changed. `ran` is the last turn that did.
+pub struct RepoScope { id: str, path: str, name: str, cwd: str, ran: i64 }
+pub struct RepoPin { thread: str, path: str, name: str }
+/// One line. `kind` is worktree, changed or pinned.
+pub struct RepoLine { path: str, name: str, cwd: str, kind: str }
+pub struct RepoWatch { at: str, id: u64, far: bool }
+
+pub struct Repos {
+    scopes: Vec<RepoScope>, pins: Vec<RepoPin>
+    /// The folder of the open thread these were asked for, its task folder as the server told it, and the project's folders for the menu.
+    at: str, task: str, folders: str, wrong: str
+    all: bool, open: str, adding: str, back: bool
+    /// What git says about each folder that is shown.
+    states: Vec<GitState>, watch: Vec<RepoWatch>
+}
+
+pub fn Repos.new() -> Repos { Repos { scopes: [], pins: [], at: "", task: "", folders: "", wrong: "", all: false, open: "", adding: "", back: false, states: [], watch: [] } }
+
+const REPO_LINES: u64 = 4
+
+// What is known
+
+/// The thread's record names the repositories it reaches.
+pub fn App.repos_shot(mut s: App, raw: str) {
+    s.panel.repos.scopes = []
+    for (_, x) in json_each(json_at(raw, "checkpointScopes")) { s.repos_scope(x) }
+    for (_, x) in json_each(json_at(raw, "checkpoints")) { s.repos_mark(x) }
+}
+
+pub fn App.repos_scope(mut s: App, x: str) {
+    let (id, path, cwd) = (json_text(x, "id"), json_text(x, "repositoryPath"), json_text(x, "cwd"))
+    if path.is_empty() { return }
+    let name = json_text(x, "label")
+    if name.is_empty() { name = base_of(cwd) }
+    s.panel.repos.scopes.retain { k => k.id != id }
+    s.panel.repos.scopes.push(RepoScope { id, path, name, cwd, ran: -1 })
+}
+
+pub fn App.repos_mark(mut s: App, x: str) {
+    if json_text(x, "runId").is_empty() { return }
+    let (id, n) = (json_text(x, "scopeId"), json_at(x, "ordinalWithinScope").parse_i64() ?? -1)
+    for k in mut s.panel.repos.scopes { if k.id == id && n > k.ran { k.ran = n } }
+}
+
+priv fn App.repo_tree(s: App) -> str { let t = s.thread_at(s.open); if t == std.u64.MAX { "" } else { s.threads[t].worktree.clone() } }
+
+/// Whether the thread can reach repositories besides its own folder.
+pub fn App.repos_reach(s: App) -> bool { if s.repo_tree().is_empty() { s.tracks_folders(s.project_open()) } else { !s.panel.repos.task.is_empty() } }
+
+/// The repositories the thread shows: its worktrees, or what the reader added and what it changed, the latest first.
+pub fn App.repo_lines(s: App) -> Vec<RepoLine> {
+    let r: view Repos = s.panel.repos
+    let changed: Vec<RepoScope> = []
+    for k in r.scopes { changed.push(k.clone()) }
+    changed.sort_by { a, b => if a.ran != b.ran { if a.ran > b.ran { .Less } else { .Greater } } else { natural(a.name, b.name) } }
+    let out: Vec<RepoLine> = []
+    if !r.task.is_empty() {
+        let trees: Vec<RepoLine> = []
+        for (_, x) in json_each(json_at(r.task, "repositories")) { trees.push(RepoLine { path: json_text(x, "repositoryPath"), name: json_text(x, "name"), cwd: json_text(x, "worktreePath"), kind: "worktree" }) }
+        for k in changed { for t in trees { if t.path == k.path && !out.any({ o => o.path == t.path }) { out.push(t.clone()) } } }
+        for t in trees { if !out.any({ o => o.path == t.path }) { out.push(t.clone()) } }
+        // A repository inside one of those worktrees, such as a submodule.
+        let root = json_text(r.task, "root")
+        for k in changed { if !trees.any({ t => t.path == k.path }) && (k.cwd == root || k.cwd.starts_with("$root/")) { out.push(RepoLine { path: k.path.clone(), name: k.name.clone(), cwd: k.cwd.clone(), kind: "changed" }) } }
+        return out
+    }
+    let own = s.root()
+    if s.repos_reach() { for p in r.pins { if p.thread == s.open && p.path != own && !out.any({ o => o.path == p.path }) { out.push(RepoLine { path: p.path.clone(), name: p.name.clone(), cwd: p.path.clone(), kind: "pinned" }) } } }
+    for k in changed { if k.path != own && !out.any({ o => o.path == k.path }) { out.push(RepoLine { path: k.path.clone(), name: k.name.clone(), cwd: k.cwd.clone(), kind: "changed" }) } }
+    out
+}
+
+/// The tracked repositories that can still be added.
+pub fn App.repos_left(s: App) -> Vec<(str, str)> {
+    let r: view Repos = s.panel.repos
+    let lines = s.repo_lines()
+    let own = if r.task.is_empty() { s.root() } else { json_text(r.task, "projectRoot") }
+    let out: Vec<(str, str)> = []
+    for (_, f) in json_each(r.folders) {
+        let path = json_text(f, "path")
+        if json_text(f, "state") == "git" && path != own && !lines.any({ l => l.path == path }) { out.push((path, json_text(f, "name"))) }
+    }
+    out
+}
+
+pub fn App.repo_state(s: App, cwd: str) -> GitState { for g in s.panel.repos.states { if g.at == cwd { return g.clone() } }; GitState.new(cwd) }
+
+/// Whether the card has anything to say here at all.
+pub fn App.repos_shown(s: App) -> bool { s.detail_on("repositories") && s.reads_here() && (s.repos_reach() || !s.repo_lines().is_empty()) }
+
+// Asking
+
+/// Follows the folders that are on screen, and lets go of the others. Only the opened one asks its host.
+pub fn App.repos_tend(mut s: App) {
+    if s.lost { return }
+    let tree = s.repo_tree()
+    let at = "${s.open} $tree"
+    if s.panel.repos.at != at {
+        s.panel.repos.at = at
+        s.panel.repos.task = ""
+        s.panel.repos.open = ""
+        s.panel.repos.all = false
+        s.panel.repos.adding = ""
+        s.pages.work.git.aim = ""
+        if !tree.is_empty() && s.reads_here() { s.repos_task() }
+    }
+    let want: Vec<RepoLine> = []
+    if s.repos_shown() { let lines = s.repo_lines(); for i in 0..lines.len() { if s.panel.repos.all || i < REPO_LINES { want.push(lines[i].clone()) } } }
+    let old = std.mem.replace(mut s.panel.repos.watch, [])
+    let kept: Vec<RepoWatch> = []
+    for w in old { if want.any({ l => l.cwd == w.at && w.far == (l.path == s.panel.repos.open) }) { kept.push(RepoWatch { at: w.at.clone(), id: w.id, far: w.far }) } else { s.hang_up(w.id) } }
+    for l in want {
+        if kept.any({ w => w.at == l.cwd }) { continue }
+        let far = l.path == s.panel.repos.open
+        let id = s.ask("panel:repos-git:${l.cwd}", "subscribeVcsStatus", "{\"cwd\":${quote(l.cwd)},\"includeRemote\":$far,\"omitWorkingTreeFiles\":true}")
+        kept.push(RepoWatch { at: l.cwd.clone(), id: id, far: far })
+    }
+    s.panel.repos.watch = move kept
+}
+
+priv fn App.repos_task(mut s: App) { let _ = s.ask("panel:repos-task", "workspace.taskFolder", "{\"worktreePath\":${quote(s.repo_tree())}}") }
+
+/// A new connection was asked nothing yet.
+pub fn App.repos_again(mut s: App) { s.panel.repos.watch = []; s.panel.repos.at = "" }
+
+pub fn App.repos_answer(mut s: App, what: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if what.starts_with("repos-git:") {
+        let cwd = what[10..what.len()].clone()
+        let g = s.repo_state(cwd)
+        g.hear(v)?
+        s.panel.repos.states.retain { x => x.at != cwd }
+        s.panel.repos.states.push(g)
+        return
+    }
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    if what == "repos-task" { let t = json_at(raw, "taskFolder"); s.panel.repos.task = if t.starts_with("{") { t } else { "" } }
+    else if what == "repos-folders" { s.panel.repos.folders = json_at(raw, "folders") }
+    else if what.starts_with("repos-add:") {
+        s.panel.repos.adding = ""
+        s.panel.repos.task = raw
+        s.panel.repos.all = true
+        s.panel.repos.open = field_of(what[10..what.len()].clone(), 0)
+    }
+}
+
+pub fn App.repos_ended(mut s: App, what: str, raw: str) {
+    let e = inner_error(raw)
+    let why = field(e, "detail")
+    if why.is_empty() { why = field(e, "message") }
+    if what.starts_with("repos-git:") { let cwd = what[10..what.len()].clone(); let g = s.repo_state(cwd); if !g.known { g.bad = why }; s.panel.repos.states.retain { x => x.at != cwd }; s.panel.repos.states.push(g) }
+    else if what == "repos-folders" { s.panel.repos.wrong = if why.is_empty() { "Something went wrong. Please try again." } else { why } }
+    else if what.starts_with("repos-add:") { s.panel.repos.adding = ""; s.work_say("Could not add ${field_of(what[10..what.len()].clone(), 1)}\n$why", false) }
+}
+
+// Drawing
+
+priv fn App.v_repo(s: App, l: RepoLine) -> str {
+    let g = s.repo_state(l.cwd)
+    let acts = s.detail_on("gitActions")
+    let can = acts || l.kind == "pinned"
+    let open = can && s.panel.repos.open == l.path
+    let said = if !g.known { g.bad.clone() } else if !g.local.isRepo { "Not a Git repository" } else if g.branch().is_empty() { "Detached HEAD" } else { g.branch() }
+    let end = ""
+    if g.known && g.local.isRepo {
+        let t: view GitTree = g.local.workingTree
+        let pull = if g.remote.pr is .Some(p) { "<span class=\"font-sans font-normal text-muted-foreground\">#${p.number}</span>" } else { "" }
+        let sum = if t.insertions > 0 || t.deletions > 0 || g.local.hasWorkingTreeChanges { "<span role=\"group\" aria-label=\"${commas(t.insertions)} additions, ${commas(t.deletions)} deletions\" class=\"flex items-baseline gap-2\"><span aria-hidden=\"true\" class=\"text-diff-addition-foreground\">+${git_total(t.insertions)}</span><span aria-hidden=\"true\" class=\"text-diff-deletion-foreground\">-${git_total(t.deletions)}</span></span>" } else { "" }
+        end = "<span class=\"ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums\">$pull$sum</span>"
+    }
+    let mark = icon(if open { "chevron-down" } else { "chevron-right" }, "$G_QUIET${if can { "" } else { " invisible" }}")
+    let line = "$mark<span class=\"flex min-w-0 flex-1 items-baseline gap-1.5\"><span dir=\"auto\" class=\"min-w-0 max-w-2/3 truncate\">${esc(l.name)}</span><span dir=\"ltr\" class=\"min-w-0 flex-1 truncate font-normal text-muted-foreground\">${esc(said)}</span>$end</span>"
+    let head = if can { "<button type=\"button\" class=\"$G_ROW\" aria-expanded=\"$open\" data-act=\"panel-repo-open\" data-id=\"${esc(l.path)}\">$line</button>" } else { "<div class=\"$G_ROW\">$line</div>" }
+    let body = ""
+    if open {
+        let git = if acts { s.v_git_beside(g, l.name) } else { "" }
+        let drop = if l.kind == "pinned" { repo_quiet("panel-repo-drop", l.path, "", "${icon("pin-off", G_QUIET)}<span class=\"$G_NAME\">Remove from this thread</span>") } else { "" }
+        body = "<div class=\"flex flex-col ps-4\">$git$drop</div>"
+    }
+    "<div role=\"group\" aria-label=\"Repository ${esc(l.name)}\" class=\"flex flex-col\">$head$body</div>"
+}
+
+priv fn repo_quiet(act: str, id: str, more: str, body: str) -> str { "<button type=\"button\" class=\"${G_ROW.replace("text-foreground/80", "text-muted-foreground hover:text-foreground/80")}\" data-act=\"$act\" data-id=\"${esc(id)}\" $more>$body</button>" }
+
+pub fn App.v_repo_lines(s: App) -> str {
+    if !s.repos_shown() { return "" }
+    let r: view Repos = s.panel.repos
+    let lines = s.repo_lines()
+    let reach = s.repos_reach()
+    let h = ""
+    if lines.is_empty() && reach && !s.git_home().local.isRepo { h.push("<p class=\"px-2.5 py-2 text-xs/5 text-muted-foreground\">${if r.task.is_empty() { "Repositories appear here once this thread changes them." } else { "This thread has no repository worktrees yet." }}</p>") }
+    for i in 0..lines.len() { if r.all || i < REPO_LINES { h.push(s.v_repo(lines[i])) } }
+    if lines.len() > REPO_LINES { h.push(repo_quiet("panel-repo-all", "", "aria-expanded=\"${r.all}\"", "<span class=\"ms-6.5 $G_NAME\">${if r.all { "Show fewer" } else { "Show ${lines.len() - REPO_LINES} more" }}</span>")) }
+    if reach && (r.task.is_empty() || (!s.open.is_empty() && s.may_here("orchestration:operate"))) {
+        let on = s.kit.layer == "menu:panel-repos"
+        h.push(repo_quiet("menu-panel-repos", "", "aria-haspopup=\"menu\" aria-expanded=\"$on\"${if on { " data-popup-open=\"\"" } else { "" }}${if r.adding.is_empty() { "" } else { " disabled=\"\"" }}", "${icon("plus", G_QUIET)}<span class=\"$G_NAME\">${if r.adding.is_empty() { "Other repositories..." } else { "Adding a worktree of ${esc(r.adding)}..." }}</span>"))
+    }
+    h
+}
+
+/// The details with this part filled in, under the thread's own version control.
+pub fn App.repos_tied(s: App, html: str) -> str {
+    let mine = s.v_repo_lines()
+    if mine.is_empty() { return html.clone() }
+    let at = html.find("<div data-thread-details-block-id=\"repositories\"") ?? return html.clone()
+    let from = (html.find_from("<div data-thread-details-block=\"true\">", at) ?? return html.clone()) + 38
+    "${html[0..from]}$mine${html[from..html.len()]}"
+}
+
+pub fn App.v_repo_menu(s: App) -> str {
+    let r: view Repos = s.panel.repos
+    let rows = ""
+    if r.folders.is_empty() { rows = menu_row("", "", esc(if r.wrong.is_empty() { "Loading repositories..." } else { r.wrong.clone() }), true) } else {
+        for (path, name) in s.repos_left() { rows.push(menu_row("panel-repo-add", "$path\t$name", "${icon("folder-git", "")}<span class=\"min-w-0 truncate\" dir=\"auto\">${esc(name)}</span>", false)) }
+        if rows.is_empty() { rows = menu_row("", "", "No other repositories", true) }
+    }
+    w_menu(s.beside(224, 280, true), rows)
+}
+
+// Events
+
+pub fn App.repos_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-panel-repos" => {
+            s.panel.repos.back = s.kit.layer == "menu:panel-details"
+            s.panel.repos.folders = ""
+            s.panel.repos.wrong = ""
+            let _ = s.ask("panel:repos-folders", "workspace.listFolders", "{\"projectId\":${quote(s.project_open())}}")
+            s.show_layer("menu:panel-repos", "")
+        },
+        "panel-repo-open" => { s.panel.repos.open = if s.panel.repos.open == id { "" } else { id.clone() } },
+        "panel-repo-all" => { s.panel.repos.all = !s.panel.repos.all },
+        "panel-repo-drop" => { let at = s.open.clone(); s.panel.repos.pins.retain { p => p.thread != at || p.path != id }; s.panel_keep() },
+        "panel-repo-add" => {
+            let (path, name) = (field_of(id, 0), field_of(id, 1))
+            if s.panel.repos.back { s.show_layer("menu:panel-details", "") } else { s.close_layer() }
+            if !s.panel.repos.task.is_empty() {
+                if !s.panel.repos.adding.is_empty() { return true }
+                s.panel.repos.adding = name.clone()
+                let _ = s.ask("panel:repos-add:$path\t$name", "workspace.addTaskFolderRepository", "{\"threadId\":${quote(s.open)},\"repositoryPath\":${quote(path)}}")
+                return true
+            }
+            let had: u64 = 0
+            for p in s.panel.repos.pins { if p.thread == s.open { had += 1 } }
+            s.panel.repos.pins.push(RepoPin { thread: s.open.clone(), path: path.clone(), name })
+            if had >= REPO_LINES { s.panel.repos.all = true }
+            s.panel.repos.open = path
+            s.panel_keep()
+        },
+        _ => { return false },
+    }
+    true
+}
+
+// Remembering
+
+pub fn App.repos_kept(s: App) -> str {
+    let h = ""
+    for p in s.panel.repos.pins { if !p.thread.is_empty() { h.push("${if h.is_empty() { "" } else { "," }}{\"thread\":${quote(p.thread)},\"path\":${quote(p.path)},\"name\":${quote(p.name)}}") } }
+    ",\"repos\":[$h]"
+}
+
+pub fn App.repos_recall(mut s: App, t: str) {
+    s.panel.repos.pins = []
+    for (_, p) in json_each(json_at(t, "repos")) { s.panel.repos.pins.push(RepoPin { thread: json_text(p, "thread"), path: json_text(p, "path"), name: json_text(p, "name") }) }
+}

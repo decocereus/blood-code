@@ -1,0 +1,267 @@
+/// Keeps the page equal to the HTML the views return, with the fewest changes.
+///
+/// A view returns HTML. `Dom.paint` parses it, compares it with what the page already shows and writes
+/// patches for the shell. An element with `data-k` keeps its identity when it moves. An element with
+/// `data-r` is a region: another `paint` owns what is inside it, so a busy region redraws alone.
+namespace hemo
+
+pub struct Attr { name: str, value: str }
+
+/// `tag` is empty for text.
+pub struct Node { id: u32, tag: str, key: str, text: str, attrs: Vec<Attr>, kids: Vec<Node> }
+
+priv fn Node.element(tag: str) -> Node { Node { id: 0u32, tag: tag.clone(), key: "", text: "", attrs: [], kids: [] } }
+
+/// `fixed` children were settled and are never compared again.
+priv struct Region { id: u32, html: str, fixed: u64, kids: Vec<Node> }
+
+priv struct Pen { out: std.bytes.Bytes, next: u32, born: Vec<str>, born_id: Vec<u32>, gone: Vec<str> }
+
+/// `places` are the regions whose name starts with `media:`. Two of them may ask for the same medium, so each
+/// name ends with the number of its element.
+pub struct Dom { pen: Pen, regions: Map<str, Region>, places: Vec<str> }
+
+priv fn place_name(name: str, id: u32) -> str { if name.starts_with("media:") { "$name#$id" } else { name.clone() } }
+
+pub fn Dom.new() -> Dom {
+    let regions: Map<str, Region> = Map.new()
+    regions.insert("root", Region { id: 1u32, html: "", fixed: 0, kids: [] })
+    Dom { pen: Pen { out: std.bytes.Bytes.new(), next: 1u32, born: [], born_id: [], gone: [] }, regions, places: [] }
+}
+
+pub fn Dom.has(s: Dom, name: str) -> bool { s.regions.contains(name) }
+
+/// True while a region is on the page and nothing was painted in it yet.
+pub fn Dom.is_blank(s: Dom, name: str) -> bool {
+    if s.regions.get_view(name) is .Some(r) { r.html.is_empty() && r.kids.is_empty() } else { false }
+}
+
+/// Shows `html` in the region. Does nothing when the region is not on the page or already shows it.
+pub fn Dom.paint(mut s: Dom, name: str, html: str) { s.show(name, html, false) }
+
+/// Lets the next paint change what was settled in the region too.
+pub fn Dom.loosen(mut s: Dom, name: str) { if s.regions.remove(name) is .Some(r) { r.fixed = 0; r.html = ""; s.regions.insert(name.clone(), move r) } }
+
+/// Like `paint`, and what is shown now stays: later paints only add and change what follows.
+pub fn Dom.settle(mut s: Dom, name: str, html: str) { s.show(name, html, true) }
+
+priv fn Dom.show(mut s: Dom, name: str, html: str, keep: bool) {
+    let .Some(r) = s.regions.remove(name) else { return }
+    if r.html != html || keep {
+        let fixed = r.fixed
+        patch_kids(mut s.pen, r.id, mut r.kids, fixed, parse(html))
+        r.html = html.clone()
+        if keep { r.fixed = r.kids.len(); r.html = "" }
+    }
+    s.regions.insert(name.clone(), move r)
+    let less = false
+    let i: u64 = 0
+    while i < s.pen.gone.len() {
+        if s.pen.gone[i].starts_with("media:") { less = true }
+        // What was drawn in a region leaves with it, and so do the regions in there.
+        if s.regions.remove(s.pen.gone[i]) is .Some(was) { for k in was.kids { forget(mut s.pen, k) } }
+        i += 1
+    }
+    if less { let gone = s.pen.gone.clone(); s.places.retain { p => !gone.contains(p) } }
+    s.pen.gone.clear()
+    for i in 0..s.pen.born.len() {
+        if s.pen.born[i].starts_with("media:") { s.places.push(s.pen.born[i].clone()) }
+        s.regions.insert(s.pen.born[i].clone(), Region { id: s.pen.born_id[i], html: "", fixed: 0, kids: [] })
+    }
+    s.pen.born.clear()
+    s.pen.born_id.clear()
+}
+
+// Patches: a tag byte, then numbers (u32le) and strings (length, bytes). shell/shell.js reads them.
+
+priv fn Pen.word(mut p: Pen, t: str) { p.out.push_u32_le(t.len().to_u32()); p.out.push_str(t) }
+
+/// A message to the shell that is not about the page: send a frame, focus, copy, store.
+pub fn Dom.tell(mut s: Dom, tag: u8, a: str, b: str) { s.pen.out.push_byte(tag); s.pen.word(a); s.pen.word(b) }
+
+pub fn Dom.pending(s: Dom) -> u64 { s.pen.out.len() }
+
+pub fn Dom.drain(mut s: Dom, mut into: [u8]) {
+    let from = s.pen.out.view_of()
+    for i in 0..from.len() { into[i] = from[i] }
+    s.pen.out.clear()
+}
+
+priv fn Pen.set(mut p: Pen, id: u32, name: str, value: str) {
+    p.out.push_byte('a'); p.out.push_u32_le(id); p.word(name); p.word(value)
+}
+
+/// Creates `n` and everything in it after `prev` (0: first) and gives every node its id.
+priv fn create(mut p: Pen, mut n: Node, parent: u32, prev: u32) {
+    p.next += 1u32
+    n.id = p.next
+    p.out.push_byte(if n.tag.is_empty() { 't' } else { 'n' })
+    p.out.push_u32_le(n.id); p.out.push_u32_le(parent); p.out.push_u32_le(prev)
+    if n.tag.is_empty() { p.word(n.text); return }
+    p.word(n.tag)
+    for a in n.attrs {
+        p.set(n.id, a.name, a.value)
+        if a.name == "data-r" { p.born.push(place_name(a.value, n.id)); p.born_id.push(n.id) }
+    }
+    let last: u32 = 0u32
+    for i in 0..n.kids.len() { create(mut p, mut n.kids[i], n.id, last); last = n.kids[i].id }
+}
+
+priv fn forget(mut p: Pen, n: Node) {
+    if n.key.starts_with("r:") { p.gone.push(place_name(n.key[2..n.key.len()].clone(), n.id)) }
+    for k in n.kids { forget(mut p, k) }
+}
+
+priv fn patch(mut p: Pen, mut old: Node, move new: Node) {
+    if old.tag.is_empty() {
+        if old.text != new.text { p.out.push_byte('x'); p.out.push_u32_le(old.id); p.word(new.text); old.text = new.text.clone() }
+        return
+    }
+    for a in new.attrs {
+        let same = false
+        for b in old.attrs { if b.name == a.name { same = b.value == a.value; break } }
+        if !same { p.set(old.id, a.name, a.value) }
+    }
+    for b in old.attrs {
+        let kept = false
+        for a in new.attrs { if b.name == a.name { kept = true; break } }
+        if !kept { p.out.push_byte('d'); p.out.push_u32_le(old.id); p.word(b.name) }
+    }
+    old.attrs = std.mem.replace(mut new.attrs, [])
+    if !old.key.starts_with("r:") {
+        let id = old.id
+        patch_kids(mut p, id, mut old.kids, 0, std.mem.replace(mut new.kids, []))
+    }
+}
+
+priv fn patch_kids(mut p: Pen, parent: u32, mut old: Vec<Node>, from: u64, move new: Vec<Node>) {
+    let none = std.u64.MAX
+    let total = old.len() - from
+    let used: Vec<bool> = []
+    for _ in 0..total { used.push(false) }
+    let pick: Vec<u64> = []
+    let start: u64 = 0
+    for n in new {
+        let found = none
+        for step in 0..total {
+            let j = (start + step) % total
+            if !used[j] && old[from + j].tag == n.tag && old[from + j].key == n.key { found = j; break }
+        }
+        if found != none { used[found] = true; start = found + 1 }
+        pick.push(found)
+    }
+    let pool: Vec<Option<Node>> = []
+    for _ in 0..total { pool.push(.Some(old.pop() ?? Node.element(""))) }
+    pool.reverse()
+    for j in 0..total {
+        if !used[j] {
+            if std.mem.replace(mut pool[j], .None) is .Some(n) { p.out.push_byte('r'); p.out.push_u32_le(n.id); forget(mut p, n) }
+        }
+    }
+    let prev: u32 = if from > 0 { old[from - 1].id } else { 0u32 }
+    let reach: u64 = 0
+    let fresh = std.mem.replace(mut new, [])
+    fresh.reverse()
+    for i in 0..pick.len() {
+        let .Ok(n) = try fresh.pop() else { return }
+        let j = pick[i]
+        if j == none {
+            create(mut p, mut n, parent, prev)
+            prev = n.id
+            old.push(move n)
+        } else if std.mem.replace(mut pool[j], .None) is .Some(was) {
+            if j < reach { p.out.push_byte('m'); p.out.push_u32_le(was.id); p.out.push_u32_le(parent); p.out.push_u32_le(prev) } else { reach = j }
+            patch(mut p, mut was, move n)
+            prev = was.id
+            old.push(move was)
+        }
+    }
+}
+
+// Reading HTML. It is always our own, so it is well formed: every element is closed or void.
+
+priv fn is_void(t: str) -> bool { t == "br" || t == "hr" || t == "img" || t == "input" || t == "col" || t == "source" }
+
+priv fn is_name_end(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '>' || c == '/' || c == '=' }
+
+pub fn parse(t: str) -> Vec<Node> {
+    let stack: Vec<Node> = [Node.element("")]
+    let at: u64 = 0
+    let n = t.len()
+    while at < n {
+        if t.byte(at) != '<' {
+            let end = t.find_from("<", at) ?? n
+            let top = stack.len() - 1
+            stack[top].kids.push(Node { id: 0u32, tag: "", key: "", text: unescape(t[at..end].clone()), attrs: [], kids: [] })
+            at = end
+            continue
+        }
+        let end = t.find_from(">", at) ?? n
+        if at + 1 < n && t.byte(at + 1) == '/' {
+            if stack.len() > 1 {
+                let done = stack.pop() ?? Node.element("")
+                let top = stack.len() - 1
+                stack[top].kids.push(move done)
+            }
+            at = end + 1
+            continue
+        }
+        let i = at + 1
+        while i < n && !is_name_end(t.byte(i)) { i += 1 }
+        let node = Node.element(t[at + 1..i].clone())
+        while i < n && t.byte(i) != '>' {
+            let c = t.byte(i)
+            if c == ' ' || c == '\n' || c == '\t' || c == '/' { i += 1; continue }
+            let from = i
+            while i < n && !is_name_end(t.byte(i)) { i += 1 }
+            let name = t[from..i].clone()
+            let value = ""
+            if i + 1 < n && t.byte(i) == '=' {
+                let close = t.find_from("\"", i + 2) ?? n
+                value = unescape(t[i + 2..close].clone())
+                i = close + 1
+            }
+            if name == "data-k" { node.key = move value; continue }
+            if name == "data-r" { node.key = "r:$value" }
+            node.attrs.push(Attr { name, value })
+        }
+        at = i + 1
+        if is_void(node.tag) { let top = stack.len() - 1; stack[top].kids.push(move node) } else { stack.push(move node) }
+    }
+    while stack.len() > 1 {
+        let done = stack.pop() ?? Node.element("")
+        let top = stack.len() - 1
+        stack[top].kids.push(move done)
+    }
+    std.mem.replace(mut stack[0].kids, [])
+}
+
+pub fn esc_into(mut b: std.bytes.Bytes, t: str) {
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c != '&' && c != '<' && c != '>' && c != '"' { continue }
+        b.push_str(t[from..i])
+        b.push_str(if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else if c == '>' { "&gt;" } else { "&quot;" })
+        from = i + 1
+    }
+    b.push_str(t[from..t.len()])
+}
+
+pub fn esc(t: str) -> str { let b = std.bytes.Bytes.with_capacity(t.len() + 16); esc_into(mut b, t); b.to_str() ?? "" }
+
+pub fn unescape(t: str) -> str {
+    if !t.contains("&") { return t.clone() }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let amp = t.find_from("&", at) ?? t.len()
+        out.push(t[at..amp])
+        if amp >= t.len() { break }
+        let end = t.find_from(";", amp) ?? t.len()
+        let name: view str = if end < t.len() { t[amp + 1..end] } else { "" }
+        let got = if name == "amp" { "&" } else if name == "lt" { "<" } else if name == "gt" { ">" } else if name == "quot" { "\"" } else if name == "#39" || name == "apos" { "'" } else if name == "nbsp" { "\u{a0}" } else { "" }
+        if got.is_empty() { out.push("&"); at = amp + 1 } else { out.push(got); at = end + 1 }
+    }
+    out
+}

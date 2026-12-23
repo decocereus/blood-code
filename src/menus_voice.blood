@@ -1,0 +1,226 @@
+/// Speaking instead of typing: the page records, the machine the reader chose writes. The recording belongs to the draft it was
+/// begun in, also while another thread is open. How it looks is in comp_voice.blood, the microphone itself in shell/comp_mic.js.
+namespace hemo
+
+pub struct Mic {
+    /// "", "open" (starting), "on" (records), "write" (being transcribed), "clean" (being tidied up), "bad" (failed).
+    state: str
+    /// What failed: a short code, the words for it, and what can be done: "retry", "settings" or nothing.
+    code: str, wrong: str, act: str
+    /// The draft it belongs to, as `box_here` names it, and what to do with the message when the words are there.
+    thread: str, then: str, raw: bool
+    /// The key that started it was let go before the microphone was open.
+    let_go: bool
+    /// What this page can do: "mic", "apple", "near" (the machine in use is this computer).
+    can: str
+    setup: MicSetup
+}
+
+/// Getting a speech model the first time.
+pub struct MicSetup {
+    place: str, step: i64, id: str, name: str, size: i64, got: i64, checks: bool, lang: str, best: bool
+    /// Downloading; without the window, beside the microphone; the list could not be read; what went wrong; the list of microphones is open.
+    busy: bool, inline: bool, failed: bool, wrong: str, picks: bool
+    status: str
+}
+
+pub fn MicSetup.new() -> MicSetup { MicSetup { place: "", step: 0, id: "", name: "", size: 0, got: -1, checks: false, lang: "", best: false, busy: false, inline: false, failed: false, wrong: "", picks: false, status: "" } }
+pub fn Mic.new() -> Mic { Mic { state: "", code: "", wrong: "", act: "", thread: "", then: "", raw: false, let_go: false, can: "mic near", setup: MicSetup.new() } }
+
+/// It records or its words are on the way.
+pub fn App.mic_busy(s: App) -> bool { one_of("open on write clean", s.menus.mic.state) }
+
+/// The same for the draft in front.
+pub fn App.mic_here(s: App) -> bool { s.mic_busy() && s.pages.work.ear.field.is_empty() && s.menus.mic.thread == s.box_here() }
+
+/// Another question of the same request is still being spoken to, so the answers cannot leave yet.
+pub fn App.mic_beside(s: App) -> bool { s.asking() && s.mic_busy() && s.pages.work.ear.field.is_empty() && !s.mic_here() && s.menus.mic.thread.starts_with("${s.open}|${s.talk.ask.request}|") }
+
+/// Why speaking makes no sense in the box now.
+pub fn App.mic_off(s: App) -> bool { s.lost || (s.open.is_empty() && s.home.is_empty()) || s.waiting_on() is .Some(_) || (s.asking() && (s.ask_still() || !s.talk.ask.list[s.talk.ask.at].custom)) }
+
+/// Whether the microphone is offered at all: never where T3 Code has nothing that could write the words down.
+pub fn App.mic_offered(s: App) -> bool {
+    let m: view Mic = s.menus.mic
+    if !one_of(m.can, "mic") { return false }
+    if s.mic_raw() { return true }
+    let where = s.hear_where()
+    if where == "off" { return false }
+    if where == "device" { return one_of(m.can, "apple") }
+    let chosen = s.set_raw("d:@voice").len() >= 5
+    if !chosen && !one_of(m.can, "near") { return false }
+    let cut = where.find(":") ?? 0
+    let place: str = where[cut + 1..where.len()].clone()
+    if place != s.here_id() { return !s.place_name(place).is_empty() }
+    let can = s.set_data("config.environment")
+    json_at(can, "capabilities.${if where.starts_with("local:") { "voiceTranscription" } else { "cloudVoiceTranscription" }}") != "false"
+}
+
+/// The model takes sound and the reader wants it sent as it is.
+pub fn App.mic_raw(s: App) -> bool { s.set_raw("d:@raw") == "true" && !s.asking() && s.hears_now() }
+
+priv fn mic_term(t: str) -> str { lower(t.trim()) }
+
+/// The words the reader and the project taught, each once; the project's spelling wins. And what only helps to listen: the project's name.
+pub fn mic_words(own: str, project: str, hints: Vec<str>) -> (str, str) {
+    let seen: Vec<str> = []
+    let out = ""
+    for list in [project.clone(), own.clone()] {
+        for (_, w) in json_each(list) {
+            let term = json_text(w, "term")
+            if term.is_empty() || seen.contains(mic_term(term)) { continue }
+            seen.push(mic_term(term))
+            let also = ""
+            for (_, a) in json_each(json_at(w, "aliases")) {
+                let one = unquoted(a)
+                if seen.contains(mic_term(one)) { continue }
+                seen.push(mic_term(one))
+                also.push("${if also.is_empty() { "" } else { "," }}${quote(one)}")
+            }
+            out.push("${if out.is_empty() { "" } else { "," }}{\"term\":${quote(term)},\"aliases\":[$also]}")
+        }
+    }
+    let extra = ""
+    for h in hints {
+        let t = h.trim().clone()
+        if t.is_empty() || t.len() > 50 || seen.contains(mic_term(t)) { continue }
+        seen.push(mic_term(t))
+        extra.push("${if extra.is_empty() { "" } else { "," }}${quote(t)}")
+    }
+    ("[$out]", if extra.is_empty() { "" } else { "[$extra]" })
+}
+
+priv fn mic_list(raw: str) -> str { if raw.starts_with("[") { raw.clone() } else { "[]" } }
+
+/// Everything the page needs to record for this draft, as JSON.
+pub fn App.mic_plan(s: App) -> str {
+    let where = s.hear_where()
+    let field = s.pages.work.ear.field.clone()
+    let cut = where.find(":") ?? where.len()
+    let lead: str = where[0..cut].clone()
+    let place: str = if cut < where.len() { where[cut + 1..where.len()].clone() } else { "" }
+    if place == s.here_id() { place = "" }
+    let kind = if where == "device" { "device" } else if lead == "local" { "here" } else { "cloud" }
+    let project = s.project(s.project_open())
+    let named = if project == std.u64.MAX { "" } else { s.projects[project].title.clone() }
+    let own = if project == std.u64.MAX { "" } else { json_at(json_at(s.pages.settings.vals.get("s:projectSettingsOverrides") ?? "{}", s.projects[project].id), "speechProjectCustomWords") }
+    if own.is_empty() { own = s.set_raw("s:speechProjectCustomWords") }
+    let tidies = s.set_raw("d:@voiceclean").len() > 4
+    let cue = if tidies { s.set_text("d:speechCorrectionWord").trim().clone() } else { "" }
+    let (words, hints) = mic_words(mic_list(s.set_raw("d:speechCustomWords")), mic_list(own), [cue.clone(), named])
+    let cue_part = if cue.is_empty() { "" } else { ",\"speechCorrectionWord\":${quote(cue)}" }
+    let tongue = s.set_text("d:speechLanguage")
+    let options = "{\"speechLanguage\":${quote(if tongue.is_empty() { "auto" } else { tongue })},\"speechTranslateToEnglish\":${s.set_raw("d:speechTranslateToEnglish") == "true"},\"speechCustomWords\":$words${if hints.is_empty() { "" } else { ",\"speechHints\":$hints" }},\"speechRemoveFillerWords\":${s.set_raw("d:speechRemoveFillerWords") != "false"}$cue_part,\"speechSilenceFiltering\":${s.set_raw("d:speechSilenceFiltering") != "false"}}"
+    let clean = if tidies { "{\"speechCustomWords\":$words,\"speechPostProcessingPrompt\":${quote(s.set_text("d:speechPostProcessingPrompt"))}$cue_part}" } else { "null" }
+    let mics = ""
+    for (id, _, _) in s.mic_order() { mics.push("${if mics.is_empty() { "" } else { "," }}${quote(id)}") }
+    let model = if lead == "openrouter" { s.hear_model() } else { "" }
+    "{\"owner\":${quote(if field.is_empty() { s.box_here() } else { field })},\"field\":${quote(field)},\"kind\":\"$kind\",\"place\":${quote(place)},\"provider\":${quote(lead)},\"company\":${quote(cloud_company(lead))},\"model\":${quote(model)},\"raw\":${field.is_empty() && s.mic_raw()},\"hears\":${field.is_empty() && !s.asking() && s.hears_now()},\"mics\":[$mics],\"options\":$options,\"clean\":$clean}"
+}
+
+pub fn App.mic_clear(mut s: App) { s.menus.mic.state = ""; s.menus.mic.code = ""; s.menus.mic.wrong = ""; s.menus.mic.act = ""; s.menus.mic.then = ""; s.menus.mic.let_go = false }
+
+pub fn App.mic_start(mut s: App) {
+    let field = !s.pages.work.ear.field.is_empty()
+    if s.mic_busy() || s.lost || (!field && s.mic_off()) { return }
+    if s.menus.mic.setup.busy { if !s.menus.mic.setup.inline { s.show_layer("menus:mic", "") }; return }
+    let raw = !field && s.mic_raw()
+    if !raw {
+        if s.hear_where() == "off" { s.say("Voice input is off. Turn it on in Settings → Voice."); return }
+        if s.set_raw("d:@voice").len() < 5 {
+            // This press is the reader's word for it, as the sound stays on this computer.
+            if !one_of(s.menus.mic.can, "near") || s.here_id().is_empty() { let _ = s.kit_event("page", "settings/voice", ""); return }
+            s.dom.tell('J', "set-grant", "[\"@voice\",{\"kind\":\"environment\",\"environmentId\":${quote(s.here_id())}}]")
+        }
+    }
+    let plan = s.mic_plan()
+    s.mic_clear()
+    s.menus.mic.state = "open"
+    s.menus.mic.thread = s.box_here()
+    s.menus.mic.raw = raw
+    s.dom.tell('J', "mic-start", plan)
+}
+
+priv fn App.mic_stop(mut s: App) {
+    if s.menus.mic.state == "open" { s.menus.mic.let_go = true; return }
+    if s.menus.mic.state != "on" { return }
+    s.menus.mic.state = "write"
+    s.dom.tell('J', "mic-stop", "")
+}
+
+/// A message sent while it is still being spoken waits for its words. True when it does.
+pub fn App.mic_waits(mut s: App) -> bool {
+    if !s.mic_here() { return false }
+    if s.menus.mic.state == "open" { return true }
+    s.menus.mic.then = if s.menus.alternate { "menus-other" } else { "send" }
+    if s.menus.mic.state == "on" { s.mic_stop() }
+    true
+}
+
+/// Sound that is sent as it is has no other place than the box it was recorded in.
+pub fn App.mic_turn(mut s: App) { if s.menus.mic.raw && s.mic_busy() && s.menus.mic.thread != s.box_here() { s.mic_clear(); s.dom.tell('J', "mic-drop", "") } }
+
+/// The words are there: into the draft they belong to, and away with it when that was asked for.
+priv fn App.mic_said(mut s: App, value: str) {
+    let said = value.trim().clone()
+    let then = s.menus.mic.then.clone()
+    let key = s.menus.mic.thread.clone()
+    s.mic_clear()
+    if said.is_empty() { s.menus.mic.state = "bad"; s.menus.mic.code = "no-speech"; s.dom.tell('J', "mic-later", ""); return }
+    if key == s.box_here() {
+        s.dom.tell('J', "mic-put", said)
+        if !then.is_empty() { s.dom.tell('J', "mic-then", then) }
+        return
+    }
+    let b = s.menus.aid.boxes.remove(key) ?? Box { draft: "", held: [], refs: [] }
+    b.draft = if b.draft.trim().is_empty() { said } else { "${b.draft.trim_end()} $said" }
+    let t = s.thread_at(key)
+    if !then.is_empty() && t != std.u64.MAX && b.held.is_empty() && b.refs.is_empty() && !s.lost {
+        // The reader went on to another thread after Send: the message still goes to the one it was spoken in.
+        let id = s.fresh()
+        let queue = !s.threads[t].run.is_empty() && (s.menus.follow == "queue") != (then == "menus-other")
+        let way = if queue { ",\"dispatchMode\":{\"type\":\"queue_after_active\"}" } else { ",\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}" }
+        s.comp.out.push(Sent { id: "m-$id", thread: key.clone(), text: b.draft.clone(), held: [], refs: [], cut: 0 })
+        let _ = s.ask("comp:sent:m-$id", "orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":${quote(key)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$id\",\"text\":${quote(b.draft)},\"attachments\":[]$way}")
+        return
+    }
+    s.menus.aid.boxes.insert(key, move b)
+}
+
+pub fn App.mic_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("menus-mic") { return false }
+    if name == "menus-mic-bad" { let cut = id.find("|") ?? id.len(); s.menus.mic.code = id[0..cut].clone(); s.menus.mic.act = if cut < id.len() { id[cut + 1..id.len()].clone() } else { "" } }
+    if s.ear_told(name, value) { return true }
+    match name {
+        "menus-mic" => { if s.menus.mic.state == "on" { s.mic_stop() } else { s.mic_start() } },
+        "menus-mic-key" => {
+            if s.menus.mic.state == "on" { s.mic_stop() } else if !s.mic_busy() && s.mic_offered() && !s.mic_off() {
+                let mode = s.set_text("d:voiceShortcutMode")
+                s.dom.tell('J', "mic-held", if mode.is_empty() { "auto" } else { mode })
+                s.mic_start()
+            }
+        },
+        "menus-mic-hears" => s.work_offer("This model accepts audio. You can turn on raw audio in Voice settings.", "info", "menus-mic-settings", "", "Voice settings", false),
+        "menus-mic-let" => s.mic_stop(),
+        "menus-mic-can" => { s.menus.mic.can = value.clone() },
+        "menus-mic-warm" => { let where = s.hear_where(); if !s.mic_busy() && !s.mic_raw() && where.starts_with("local:") && s.set_raw("d:@voice").len() >= 5 && !s.lost && s.menus.mic.setup.id.is_empty() { let place: str = where[6..where.len()].clone(); s.dom.tell('J', "mic-warm", if place == s.here_id() { "" } else { place }) } },
+        "menus-mic-on" => { if s.menus.mic.state == "open" { s.menus.mic.state = "on"; if s.menus.mic.let_go { s.menus.mic.let_go = false; s.mic_stop() } } },
+        "menus-mic-write" => { if s.menus.mic.state == "open" { s.menus.mic.state = "write" } },
+        "menus-mic-clean" => { if s.menus.mic.state == "write" { s.menus.mic.state = "clean" } },
+        "menus-mic-skip" => s.dom.tell('J', "mic-skip", ""),
+        "menus-mic-rough" => s.work_tell("Transcript cleanup failed\n${if value.is_empty() { "" } else { "$value " }}The original transcript was added.", "warning"),
+        "menus-mic-off" => { s.mic_clear(); s.dom.tell('J', "mic-drop", "") },
+        "menus-mic-later" => { if s.menus.mic.code == "no-speech" { s.mic_clear() } },
+        "menus-mic-bad" => { s.menus.mic.state = "bad"; s.menus.mic.wrong = value.clone(); s.menus.mic.then = "" },
+        "menus-mic-unfit" => { s.mic_clear(); s.work_tell("Voice input is not available${if value.is_empty() { "" } else { "\n$value" }}", "error") },
+        "menus-mic-settings" => { s.close_layer(); if s.menus.mic.state == "bad" { s.mic_clear(); s.dom.tell('J', "mic-drop", "") }; let _ = s.kit_event("page", "settings/voice", "") },
+        "menus-mic-open" => { let key = s.menus.mic.thread.clone(); let end = key.find("|") ?? key.len(); let to: str = key[0..end].clone(); if to == "@" { s.event("new", "", "") } else { s.page_off(); if s.open != to { s.event("open", to, "") } } },
+        "menus-mic-kept" => { let then = s.menus.mic.then.clone(); s.mic_clear(); if !then.is_empty() { s.dom.tell('J', "mic-then", then) } },
+        "menus-mic-text" => s.mic_said(value),
+        _ => { return s.mic_setup_event(name, id, value) },
+    }
+    true
+}
+
+/// The model the message would go to takes sound as it is.
+pub fn App.hears_now(s: App) -> bool { let p = s.pick_now(); let i = s.agent_at(p.agent); i != std.u64.MAX && s.menus.agents[i].hears.contains(p.model) }

@@ -1,0 +1,112 @@
+/// Deleting a thread that was the last one in its worktree: asks whether the worktree goes too, and removes it afterwards.
+namespace hemo
+
+/// One thread on its way out. `path` is the worktree nobody else uses, `drops` whether it goes too.
+pub struct TreeDrop { thread: str, project: str, root: str, path: str, drops: bool }
+
+/// The last part of a path, which is how a worktree is named.
+pub fn tree_name(path: str) -> str {
+    let p = path.trim().replace("\\", "/")
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let last = if p.contains("/") { p[(p.rfind("/") ?? 0) + 1..p.len()].clone() } else { p.clone() }
+    if last.is_empty() { path.trim().clone() } else { last }
+}
+
+priv fn same_or_inside(root: str, path: str) -> bool {
+    let r = root.clone()
+    while r.len() > 1 && r.ends_with("/") { r = r[0..r.len() - 1].clone() }
+    path == r || path.starts_with(if r == "/" { "/" } else { "$r/" })
+}
+
+/// The worktree only this thread uses. Removing it takes the folder, so nobody's folder may be inside it either.
+pub fn App.tree_alone(s: App, id: str, path: str) -> bool {
+    if path.is_empty() { return false }
+    for t in s.threads { if t.id != id && !t.worktree.is_empty() && same_or_inside(path, t.worktree) { return false } }
+    for (_, t) in json_each(json_at(s.set_data("archive"), "threads")) { let w = held_text(t, "worktreePath"); if json_text(t, "id") != id && !w.is_empty() && same_or_inside(path, w) { return false } }
+    for p in s.projects { if same_or_inside(path, p.root) { return false } }
+    true
+}
+
+/// Whether the server removes the worktree of a deleted thread by itself.
+priv fn App.tree_goes(s: App, project: str) -> bool {
+    let own = json_at(json_at(s.pages.settings.vals.get("s:projectSettingsOverrides") ?? "{}", project), "worktreeCleanup")
+    if own.is_empty() || own == "null" { own = s.pages.settings.vals.get("s:worktreeCleanup") ?? "" }
+    match json_text(own, "mode") { "custom" => json_text(own, "rules.worktreeOnDelete") == "true", "off" => false, _ => json_text(s.pages.settings.vals.get("s:storageCleanup") ?? "{}", "worktreeOnDelete") == "true" }
+}
+
+/// Deletes a thread, after a word about its worktree when it was the last one there.
+pub fn App.tree_delete(mut s: App, id: str) {
+    let d = TreeDrop { thread: id.clone(), project: "", root: "", path: "", drops: false }
+    let i = s.thread_at(id)
+    if i != std.u64.MAX { d.project = s.threads[i].project.clone(); d.path = s.threads[i].worktree.trim().clone() }
+    else { for (_, t) in json_each(json_at(s.set_data("archive"), "threads")) { if json_text(t, "id") == id { d.project = json_text(t, "projectId"); d.path = held_text(t, "worktreePath") } } }
+    let p = s.project(d.project)
+    if p != std.u64.MAX { d.root = s.projects[p].root.clone() }
+    let loose = s.menus.mv.loose.clone()
+    let ask = !d.root.is_empty() && (loose.is_empty() || d.root != loose) && s.host_of(id).is_empty() && !s.lost && s.tree_alone(id, d.path) && !s.tree_goes(d.project)
+    if !ask { s.command("thread.delete", id, ""); return }
+    s.pages.work.git.drops.retain { x => x.thread != id }
+    s.pages.work.git.drops.push(d.clone())
+    // Threads this page does not know may work there too, so the server's list decides.
+    let _ = s.ask("work:git:tree:who:$id", "orchestration.getWorktreeThreadIds", "{\"worktreePath\":${quote(d.path)}}")
+}
+
+priv fn App.tree_at(s: App, id: str) -> u64 { for i in 0..s.pages.work.git.drops.len() { if s.pages.work.git.drops[i].thread == id { return i } }; std.u64.MAX }
+
+/// The thread goes. What follows for its worktree waits until it is gone.
+pub fn App.tree_word(mut s: App, id: str, drops: bool) {
+    let i = s.tree_at(id)
+    if i == std.u64.MAX { return }
+    if !drops { s.pages.work.git.drops.retain { x => x.thread != id }; s.command("thread.delete", id, ""); return }
+    s.pages.work.git.drops[i].drops = true
+    s.undo_saw("thread.delete", id)
+    let made = s.fresh()
+    let _ = s.ask("work:git:tree:gone:$id", "orchestration.dispatchCommand", "{\"type\":\"thread.delete\",\"commandId\":\"$made\",\"threadId\":${quote(id)}}")
+}
+
+/// Who else is in the worktree, as the server says.
+priv fn others_in(raw: str, id: str) -> bool { for (_, t) in json_each(json_at(raw, "threadIds")) { if unquoted(t) != id { return true } }; false }
+
+pub fn App.tree_answer(mut s: App, kind: str, raw: str) {
+    let (what, id) = tree_kind(kind)
+    let i = s.tree_at(id)
+    if i == std.u64.MAX { return }
+    let d = s.pages.work.git.drops[i].clone()
+    match what {
+        "who" => { if others_in(raw, id) { s.tree_word(id, false) } else { s.pages.work.git.asks = id.clone(); s.show_layer("menu:work-git-tree", id) } },
+        // Another thread may have come in while the question was open.
+        "gone" => { if s.tree_alone(id, d.path) { let _ = s.ask("work:git:tree:sure:$id", "orchestration.getWorktreeThreadIds", "{\"worktreePath\":${quote(d.path)}}") } else { s.pages.work.git.drops.retain { x => x.thread != id } } },
+        "sure" => { if others_in(raw, id) { s.pages.work.git.drops.retain { x => x.thread != id } } else { let _ = s.ask("work:git:tree:off:$id", "vcs.removeWorktree", "{\"cwd\":${quote(d.root)},\"path\":${quote(d.path)},\"force\":true}") } },
+        "off" => { let _ = s.ask("work:git:tree:seen:$id", "vcs.refreshStatus", "{\"cwd\":${quote(d.root)}}") },
+        _ => { s.pages.work.git.drops.retain { x => x.thread != id } },
+    }
+}
+
+pub fn App.tree_ended(mut s: App, kind: str, why: str, stopped: bool) {
+    let (what, id) = tree_kind(kind)
+    let i = s.tree_at(id)
+    if i == std.u64.MAX { return }
+    if stopped { s.pages.work.git.drops.retain { x => x.thread != id }; return }
+    // An end without a value and without a refusal is a yes.
+    if why.is_empty() { s.tree_answer(kind, "{}"); return }
+    let d = s.pages.work.git.drops[i].clone()
+    match what {
+        "who" => { s.tree_word(id, false); return },
+        "gone" => s.say(why),
+        "off" => { s.work_tell("Failed to delete worktree\nCould not remove ${tree_name(d.path)}. $why", "error"); s.dom.tell('J', "workLater", "work-unsaid 0") },
+        "seen" => { s.work_tell("Worktree deleted, but Git status refresh failed\n$why", "error"); s.dom.tell('J', "workLater", "work-unsaid 0") },
+        _ => {},
+    }
+    s.pages.work.git.drops.retain { x => x.thread != id }
+}
+
+priv fn tree_kind(kind: str) -> (str, str) { let rest = kind[14..kind.len()].clone(); let cut = rest.find(":") ?? rest.len(); (rest[0..cut].clone(), rest[(if cut < rest.len() { cut + 1 } else { cut })..rest.len()].clone()) }
+
+/// The question was closed without a yes: the thread goes, the worktree stays.
+pub fn App.tree_shut(mut s: App) { let id = std.mem.replace(mut s.pages.work.git.asks, ""); if !id.is_empty() { s.tree_word(id, false) } }
+
+pub fn App.v_git_tree(s: App) -> str {
+    let i = s.tree_at(s.pages.work.git.asks)
+    if i == std.u64.MAX { return "" }
+    "<div data-git-dialog=\"\">${p_menus_back()}${p_menus_confirm("Delete the worktree too?", "This thread is the only one linked to this worktree:\n${tree_name(s.pages.work.git.drops[i].path)}").replace("data-act=\"menus-sure\"", "data-act=\"work-git-tree-yes\"")}</div>"
+}

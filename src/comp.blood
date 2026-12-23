@@ -1,0 +1,440 @@
+/// The message box beyond its text: what Send and Stop are right now, messages on their way and those that came back,
+/// and the notices tucked above it.
+namespace hemo
+
+/// A message on its way. `cut` is set when the connection broke before the server answered.
+pub struct Sent { id: str, thread: str, text: str, held: Vec<Held>, refs: Vec<str>, cut: i64 }
+
+pub struct Comp {
+    /// "", "pending" since `stop_at`, "late" when the server took too long, "landed" for a moment after a clicked Stop worked.
+    stop: str, stop_for: str, stop_run: str, stop_at: i64, clicked: bool
+    /// ⌘ is held, so Send does the other of steering and queueing.
+    other: bool
+    out: Vec<Sent>, lost: Vec<Sent>
+    /// Threads whose next message keeps the whole history although it could be compacted first.
+    whole: Vec<str>
+    stash: Stash, past: Past
+    /// How each provider stands, notices about them put away, and the one that is looked at again.
+    stands: Map<str, Stand>, dismissed: Vec<str>, asking: str
+    /// The backends whose models the picker shows, as "provider/backend".
+    subs: Vec<str>
+    /// Pictures that are made ready for the message.
+    prep: Vec<Prep>
+    /// The file of a message that is opened over the page.
+    peek: Peek
+    /// Reports to OpenAI, what this browser keeps for a machine by name, and what Pi's extensions say.
+    reports: Vec<Report>, kept: Map<str, str>, pi: str
+    /// Answers begun in threads that were left, by request; who can answer each request; the thread looked through for old
+    /// answers; and whether the box takes no typing now.
+    answers: Map<str, Asking>, asks: Map<str, str>, looked: str, still: str
+}
+
+pub fn Comp.new() -> Comp { Comp { stop: "", stop_for: "", stop_run: "", stop_at: 0, clicked: false, other: false, out: [], lost: [], whole: [], stash: Stash.new(), past: Past.new(), stands: Map.new(), dismissed: [], asking: "", subs: [], prep: [], peek: Peek.new(), reports: [], kept: Map.new(), pi: "", answers: Map.new(), asks: Map.new(), looked: "", still: "" } }
+
+// What Send and Stop are
+
+/// Brings the state of Stop up to what the thread does now.
+pub fn App.comp_step(mut s: App) {
+    let t = s.thread_at(s.open)
+    let run = if t == std.u64.MAX { "" } else { s.threads[t].run.clone() }
+    if s.comp.stop_for != s.open { s.comp.stop_for = s.open.clone(); s.comp.stop = ""; s.comp.stop_run = run.clone() }
+    let waits = s.comp.stop == "pending" || s.comp.stop == "late"
+    if !run.is_empty() && run != s.comp.stop_run { s.comp.stop_run = run.clone(); s.comp.stop = "" }
+    else if waits && run.is_empty() {
+        s.comp.stop = if s.comp.clicked { "landed" } else { "" }
+        if s.comp.clicked { s.dom.tell('J', "comp-landed", "") }
+    } else if s.comp.stop == "landed" && !run.is_empty() { s.comp.stop = "" }
+    if s.comp.stop == "pending" && s.now - s.comp.stop_at > 10000 { s.comp.stop = "late" }
+    s.comp_cut()
+    s.notes_step()
+}
+
+pub fn App.comp_stop(mut s: App, clicked: bool) {
+    let t = s.thread_at(s.open)
+    if t == std.u64.MAX || s.threads[t].run.is_empty() || s.lost { return }
+    if s.comp.stop_for == s.open && s.comp.stop == "pending" { return }
+    s.comp.stop_for = s.open.clone()
+    s.comp.stop_run = s.threads[t].run.clone()
+    s.comp.stop = "pending"
+    s.comp.stop_at = s.now
+    s.comp.clicked = clicked
+    let run = s.threads[t].run.clone()
+    s.undo_saw("run.interrupt", s.open.clone())
+    let id = s.fresh()
+    let _ = s.ask("comp:stop:$run", "orchestration.dispatchCommand", "{\"type\":\"run.interrupt\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},\"runId\":${quote(run)}}")
+}
+
+/// True while a message to the open thread, or a new thread, has not been answered by the server.
+pub fn App.comp_busy(s: App) -> bool {
+    if s.open.is_empty() { return s.launch > 0 }
+    for o in s.comp.out { if o.thread == s.open { return true } }
+    false
+}
+
+/// A message to a running thread waits for its end: by the reader's choice, or because the turn takes nothing in.
+pub fn App.comp_queues(s: App) -> bool { !s.talk.steers || (s.menus.follow == "queue") != (s.comp.other || s.menus.alternate) }
+
+priv fn c_stop(s: App) -> str {
+    let waits = s.comp.stop == "pending"
+    let b = p_stop()
+    if waits { return b.replace("aria-label=\"Stop generation\"", "aria-label=\"Stopping\" title=\"Stopping…\" disabled=\"\"") }
+    let key = s.key_said("thread.stop")
+    b.replace("aria-label=\"Stop generation\"", "aria-label=\"Stop generation\" title=\"Interrupt${if key.is_empty() { "" } else { " (${esc(key)})" }}\"")
+}
+
+/// Stop beside the buttons of a question.
+pub fn App.v_stop_small(s: App) -> str {
+    let t = s.thread_at(s.open)
+    let stopping = s.comp.stop_for == s.open && (s.comp.stop == "pending" || s.comp.stop == "late")
+    if !stopping && (t == std.u64.MAX || s.threads[t].run.is_empty()) { "" } else { c_stop(s).replace("size-8 sm:h-8 sm:w-8", "size-8 sm:size-7") }
+}
+
+priv fn c_send_label(running: bool, queues: bool, compacts: bool) -> str {
+    if compacts { "Compact and send" } else if running && queues { "Queue message" } else if running { "Steer message" } else { "Submit message" }
+}
+
+/// Everything at the end of the message box.
+pub fn App.v_send(s: App) -> str {
+    if s.asking() { return s.v_ask_send() }
+    let t = s.thread_at(s.open)
+    let running = t != std.u64.MAX && !s.threads[t].run.is_empty()
+    let editing = !s.talk.editing.is_empty()
+    let bare = s.nothing() && !s.mic_here()
+    let held = s.menus.sending
+    let stopping = s.comp.stop_for == s.open && (s.comp.stop == "pending" || s.comp.stop == "late")
+    if (running || stopping) && bare && !editing && !held { return c_stop(s) }
+    let resumes = !s.open.is_empty() && bare && !editing && !running && (!s.resumable().is_empty() || s.talk.held)
+    let busy = s.comp_busy()
+    let tokens = if resumes || editing { -1 } else { s.compact_tokens() }
+    let whole = s.comp.whole.contains(s.open)
+    let compacts = tokens >= 0 && !whole
+    let queues = running && s.comp_queues()
+    let label = if resumes { "Resume thread" } else if editing { "Update queued message" } else { c_send_label(running, queues, compacts) }
+    let no = s.send_blocked()
+    let state = if s.lost { "Environment disconnected" } else if held { "Sending when ready" } else if !no.is_empty() { no } else if s.mic_here() && s.menus.mic.state == "open" { "Preparing voice input" } else if busy { if s.open.is_empty() && s.menus.spot.fresh { "Preparing worktree" } else if editing { "Updating queued message" } else { "Submitting message" } } else { "" }
+    let size = if tokens >= 0 { context_tokens(tokens) } else { "" }
+    let tip = if !state.is_empty() { state.clone() } else if compacts { "Summarize $size tokens of history, then send" } else if running && !editing && s.talk.steers { s.steer_tip() } else { label.clone() }
+    let off = held || busy || s.lost || !no.is_empty() || (s.mic_here() && s.menus.mic.state == "open") || (bare && !resumes)
+    let button = p_submit("bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground", "false")
+        .replace("aria-label=\"Submit message\" aria-disabled=\"false\"", "aria-label=\"${esc(if state.is_empty() { label } else { state })}\"${if off { " disabled=\"\"" } else { "" }}${if held || busy { " aria-busy=\"true\"" } else { "" }}")
+    if held || busy { button = swap_icon(button, icon("loader-circle", "size-4 motion-safe:animate-spin")) }
+    else if resumes { button = swap_icon(button, icon("play", "size-4 fill-current")).replace("type=\"submit\"", "type=\"button\" data-act=\"talk-resume\"") }
+    else if editing { button = swap_icon(button, icon("check", "size-4")) }
+    else if queues { button = swap_icon(button, icon("list-plus", "size-4")) }
+    else if running { button = swap_icon(button, icon("corner-up-right", "size-4")) }
+    // A disabled button hears no pointer, so the words are on what holds it.
+    let out = "<span class=\"inline-flex\" title=\"${esc(tip)}\">$button</span>"
+    if tokens >= 0 { out = "<div data-chat-composer-compact-send=\"true\" class=\"flex items-center gap-2\">${c_compact(size, whole)}$out</div>" }
+    if stopping { "$out${c_stop(s)}" } else { out }
+}
+
+priv fn c_compact(size: str, whole: bool) -> str {
+    let tip = if whole { "Next send keeps all $size tokens.\nClick to compact first" } else { "Next send compacts $size tokens first.\nClick to keep full history" }
+    "<button type=\"button\" data-act=\"comp-whole\" class=\"flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 font-medium text-base text-foreground/80 tabular-nums outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 sm:text-sm aria-pressed:bg-accent/60 aria-pressed:text-foreground [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:text-muted-foreground\" aria-pressed=\"${yes(!whole)}\" aria-label=\"Compact $size tokens of history before sending\" title=\"$tip\">${icon("minimize-2", "")}<span class=\"@max-[480px]/composer-surface:hidden\">${if whole { "Keep" } else { "Compact" }}</span><span class=\"text-muted-foreground\">$size</span></button>"
+}
+
+priv fn App.steer_tip(s: App) -> str {
+    let key = s.key_said("composer.sendAlternate")
+    let ways = "⌘-click${if key.is_empty() { "" } else { " or $key" }}"
+    if s.menus.follow == "queue" { "Click to queue, $ways to steer" } else { "Click to steer, $ways to queue" }
+}
+
+/// Why nothing can be sent although something was typed, or nothing.
+priv fn App.send_blocked(s: App) -> str { let lost = s.held_lost(); if !lost.is_empty() { lost } else if s.reporting() { "Sending feedback" } else if s.asking() { "" } else { s.stand_blocks() } }
+
+// Compacting first
+
+/// How many tokens the next message would have read again because the provider forgot them, when compacting them first is
+/// offered. -1 when it is not.
+pub fn App.compact_tokens(s: App) -> i64 {
+    let u: view Usage = s.living.usage
+    let t = s.thread_at(s.open)
+    if t == std.u64.MAX || s.living.thread != s.open || u.used < 200000 || s.lost || s.menus.fill.fresh || s.talk.held { return -1 }
+    if !s.threads[t].run.is_empty() || !s.running().is_empty() || s.asking() || s.waiting() { return -1 }
+    let pick = s.pick_now()
+    let i = s.agent_at(pick.agent)
+    if i == std.u64.MAX || s.menus.agents[i].driver != "claudeAgent" || pick.agent != s.threads[t].agent { return -1 }
+    if s.idle_mode(pick.agent) == "off" || s.compact_hushed() { return -1 }
+    let at = iso_ms(u.at)
+    if at == 0 || s.now < at + (if u.stays > 0 { u.stays } else { 4200000 }) { return -1 }
+    u.used
+}
+
+/// What a provider's threads do when they rest: "off", "onReturn" or "beforeCacheExpires".
+priv fn App.idle_mode(s: App, agent: str) -> str {
+    let own = unquoted(json_at(json_at(json_at(s.set_raw("s:providerInstances"), agent), "config"), "idleCompaction"))
+    if !own.is_empty() && own != "default" && own != "null" { return own }
+    let all = s.set_text("s:idleCompaction")
+    if !all.is_empty() { return all }
+    let old = s.set_raw("s:compactIdleThreads")
+    if old == "true" { "beforeCacheExpires" } else if old.starts_with("\"") { unquoted(old) } else { "onReturn" }
+}
+
+priv fn App.waiting(s: App) -> bool { for i in s.items { if i.kind == "approval_request" && (i.status == "waiting" || i.status == "pending") { return true } }; false }
+
+// Sending to a thread
+
+/// What stops a message before anything looks at it. The words stay in the box.
+pub fn App.comp_stay(mut s: App) -> bool {
+    if s.mic_waits() || s.mic_beside() { return true }
+    if s.nothing() { return false }
+    if s.lost { s.work_tell("Not connected: message not sent\nReconnecting to the environment. Try again once it is connected.", "warning"); return true }
+    if !s.send_blocked().is_empty() { return true }
+    if s.comp_busy() { s.work_tell("Still sending your previous message.\nSend again once it goes through or fails.", "info"); return true }
+    false
+}
+
+/// Sends what was typed to the open thread. `rest` is its files and what its links stand for.
+pub fn App.comp_send(mut s: App, id: str, text: str, rest: str) {
+    let thread = s.open.clone()
+    let way = s.delivery()
+    let slash = text == "/compact" || text.starts_with("/compact ") || text.starts_with("/compact\n")
+    if !slash && !s.comp.whole.contains(thread) && s.compact_tokens() >= 0 {
+        // The turn that compacts goes first and the message waits for it.
+        let model = s.sown()
+        let first = s.fresh()
+        let _ = s.ask("comp:compact:$thread", "orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$first-c\",\"threadId\":${quote(thread)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$first-c\",\"text\":\"/compact\",\"attachments\":[],\"idleCompaction\":\"onReturn\"$model,\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}}")
+        way = "$model,\"dispatchMode\":{\"type\":\"queue_after_active\"}"
+    }
+    s.undo_saw("message.dispatch", thread)
+    s.comp.out.push(Sent { id: "m-$id", thread: thread.clone(), text: text.clone(), held: s.menus.held.clone(), refs: s.menus.fill.refs.clone(), cut: 0 })
+    let _ = s.ask("comp:sent:m-$id", "orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":${quote(thread)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$id\",\"text\":${quote(text)}$rest$way}")
+}
+
+pub fn App.comp_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if kind == "comp:stand" { s.comp.asking = ""; s.menus_config(v)?; return }
+    if kind.starts_with("comp:report:") { s.report_ended(kind[12..kind.len()].clone(), "sent", v.str_or("feedbackId", "")?); return }
+    if kind.starts_with("comp:sent:") { let id = kind[10..kind.len()].clone(); s.comp.out.retain { o => o.id != id } }
+}
+
+/// A command of this area that the server refused. True when it said so itself.
+pub fn App.comp_ended(mut s: App, kind: str, why: str) -> bool {
+    if kind.starts_with("menus:up:") { s.held_failed(kind[9..kind.len()].clone(), why); return true }
+    if !kind.starts_with("comp:") { return false }
+    if kind.starts_with("comp:report:") { s.report_ended(kind[12..kind.len()].clone(), "failed", why); return true }
+    if kind == "comp:stand" { s.comp.asking = ""; s.work_tell("Refresh provider status\n${if why.is_empty() { "An error occurred." } else { why }}", "error"); return true }
+    if kind.starts_with("comp:stop:") {
+        if s.comp.stop_run == kind[10..kind.len()] { s.comp.stop = "" }
+        s.work_tell("Could not stop the agent${if why.is_empty() { "" } else { "\n$why" }}", "error")
+    } else if kind.starts_with("comp:sent:") { s.comp_back(kind[10..kind.len()].clone(), why, false) }
+    else if kind.starts_with("comp:file:") {
+        // An upload is kept for a day.
+        let i = s.held_at(kind[10..kind.len()])
+        if i != std.u64.MAX { let name = s.menus.held[i].name.clone(); let key = s.menus.held[i].key.clone(); s.let_go(key); s.work_tell("Some attachments were not restored\n$name: stashed files are kept for 24 hours and this upload expired. Attach the file again.", "warning") }
+    } else if kind.starts_with("comp:answer:") || kind.starts_with("comp:shoo:") { s.ask_refused(kind, why) }
+    else if kind.starts_with("comp:compact:") { s.work_tell("Could not compact first${if why.is_empty() { "" } else { "\n$why" }}", "error") }
+    true
+}
+
+/// A new connection: whether what was on its way arrived shows in the thread.
+pub fn App.comp_again(mut s: App) { for o in mut s.comp.out { o.cut = s.now + 1 } }
+
+/// What was on its way when the connection broke and is not in its thread came back.
+priv fn App.comp_cut(mut s: App) {
+    if s.lost || s.comp.out.is_empty() { return }
+    let back: Vec<str> = []
+    let there: Vec<str> = []
+    for o in s.comp.out {
+        if o.cut == 0 || o.thread != s.open || s.now - o.cut < 3000 { continue }
+        let here = false
+        for i in s.items { if i.kind == "user_message" && i.text.trim() == o.text { here = true } }
+        for (_, l) in s.talk.letters.entries() { if field(l, "text").trim() == o.text { here = true } }
+        if here { there.push(o.id.clone()) } else { back.push(o.id.clone()) }
+    }
+    if !there.is_empty() { s.comp.out.retain { o => !there.contains(o.id) } }
+    for id in back { s.comp_back(id, "The connection was lost.", true) }
+}
+
+/// A message that did not go out: back into an empty box, or kept so it can be copied when something new was typed.
+priv fn App.comp_back(mut s: App, id: str, why: str, unsure: bool) {
+    let at = std.u64.MAX
+    for i in 0..s.comp.out.len() { if s.comp.out[i].id == id { at = i } }
+    if at == std.u64.MAX { return }
+    let o = s.comp.out.remove(at) ?? return
+    let title = if unsure { "Message may not have been sent" } else { "Message not sent" }
+    let because = if why.is_empty() { "The server refused that." } else { why.clone() }
+    if s.open == o.thread && s.nothing() && s.talk.editing.is_empty() {
+        s.menus.held = o.held.clone()
+        s.menus.fill.refs = o.refs.clone()
+        s.draft = reply_off(o.text)
+        let html = s.draft_html(s.draft)
+        s.dom.tell('J', "draft-chips", html)
+        s.work_tell("$title\n$because", "error")
+        return
+    }
+    if s.open != o.thread && !s.menus.aid.boxes.contains(o.thread) {
+        s.menus.aid.boxes.insert(o.thread.clone(), Box { draft: reply_off(o.text), held: o.held.clone(), refs: o.refs.clone() })
+        s.work_tell("$title\n$because It is in that thread's message box again.", "error")
+        return
+    }
+    if o.text.is_empty() { s.work_offer("$title\nYour new draft was kept.", "error", "", "", "", true); return }
+    s.work_offer("$title\nYour new draft was kept. Copy the failed message to send it again.", "error", "comp-copy", o.id, "Copy message", true)
+    s.comp.lost.push(move o)
+}
+
+/// Every change of the words. One that waits for its files is let go of when it is edited.
+pub fn App.comp_typed(mut s: App, value: str) {
+    if s.menus.sending && value.trim() != s.draft.trim() && s.menus.aid.busy == 0 { s.comp_unhold() }
+    if s.comp.stash.open && value != s.draft { s.comp.stash.open = false }
+    if value != s.comp.past.text { s.comp.past.at = "" }
+}
+
+priv fn App.comp_unhold(mut s: App) { s.menus.sending = false; s.menus.alternate = false; s.menus.keys.after = "" }
+
+pub fn App.comp_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if s.comp_file_event(name, id, value) || s.peek_event(name, id, value) || s.notes_event(name, id, value) { return true }
+    if !name.starts_with("comp-") { return false }
+    if s.stash_event(name, id, value) || s.stand_event(name, id) { return true }
+    match name {
+        "comp-landed" => { if s.comp.stop == "landed" { s.comp.stop = "" } },
+        "comp-other" => { s.comp.other = value == "1" },
+        "comp-whole" => { let t = s.open.clone(); if s.comp.whole.contains(t) { s.comp.whole.retain { x => x != t } } else { s.comp.whole.push(t) }; s.comp_unhold() },
+        "comp-unhold" => { s.comp_unhold(); s.menus.focus = "draft" },
+        "comp-unfresh" => { s.menus.fill.fresh = false; s.menus.focus = "draft" },
+        "comp-copy" => { for o in s.comp.lost { if o.id == id { s.dom.tell('Y', o.text, "") } }; s.comp.lost.retain { o => o.id != id }; s.work_tell("Copied to clipboard", "success") },
+        "comp-past" => s.past_step(id == "up", value == "1"),
+        "comp-reply" => s.reply_to(id, value),
+        "comp-unreply" => { s.reply_drop(); s.menus.focus = "draft" },
+        "comp-past-drawn" => s.past_drawn(),
+        "comp-paste" => { let n = value.parse_i64() ?? 0; s.paste_take(id, n) },
+        "comp-pasted" => s.work_tell("Large paste attached as $id\n${size_name(value.parse_i64() ?? 0)} · Use ⌘⇧V to keep a large paste inline.", "info"),
+        _ => { return false },
+    }
+    true
+}
+
+// Notices
+
+/// One notice above the message box. The parts are HTML. `off` is the event that puts it away, with the words for its button.
+pub struct Notice { key: str, kind: str, icon: str, title: str, more: str, acts: str, off: str, off_said: str }
+
+priv const N_OUT: str = "[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--contrast-foreground)_8%,transparent))] dark:[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--color-white)_5%,transparent))] [html[data-theme-id]_&amp;]:[--chat-composer-attached-outline:var(--chat-composer-outline,var(--app-theme-toolbar-border))] dark:[html[data-theme-id]:not([data-theme-id=t3-chat])_&amp;]:[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--app-theme-input)_30%,var(--background)))] dark:[html[data-theme-id=t3-chat]_&amp;]:[--chat-composer-attached-outline:#241e28]"
+priv const N_WARN: str = "[--chat-composer-attached-outline:color-mix(in_srgb,var(--warning)_28%,transparent)] [--chat-composer-attached-tint:color-mix(in_srgb,var(--warning)_8%,transparent)]"
+priv const N_BAD: str = "[--chat-composer-attached-outline:color-mix(in_srgb,var(--error)_32%,transparent)] [--chat-composer-attached-tint:color-mix(in_srgb,var(--error)_8%,transparent)]"
+priv const N_TUCK: str = "[--chat-composer-attachment-overlap:calc(1rem+1px)] before:rounded-t-2xl before:mask-t-from-transparent before:mask-t-from-4 before:mask-t-to-black before:mask-t-to-4"
+priv const N_FREE: str = "[--chat-composer-attachment-overlap:0px] before:rounded-2xl"
+pub const N_ICON: str = "col-start-1 row-start-1 flex w-(--composer-banner-icon-column) min-w-0 flex-none items-center justify-center text-muted-foreground [&amp;&gt;svg]:size-3"
+priv const N_DOCK: str = "mx-auto -mb-[calc(1rem+1px)] w-[calc(100%-2*var(--chat-composer-drawer-inset))] [&amp;:has(+[data-slot=composer-banner-attachment])]:[--chat-composer-attached-seam:transparent] [&amp;+[data-slot=composer-banner-attachment]_[data-composer-banner-surface=attached]]:before:rounded-none [&amp;+[data-slot=composer-banner-attachment]_[data-composer-banner-surface=attached]]:before:border-t-0 [&amp;+[data-slot=composer-banner-attachment]_[data-composer-banner-surface=attached]]:[--composer-banner-corner-top:var(--control-radius)] flex items-end gap-1 not-has-data-[composer-banner-surface=attached]:hidden"
+priv const N_COLUMN: str = "flex min-w-0 flex-1 flex-col empty:hidden [&amp;&gt;[data-slot=composer-banner-attachment]]:w-full [&amp;&gt;[data-slot=composer-banner-attachment]:last-child]:mb-0"
+
+/// The class of a banner's surface. `free` is a card of its own, not tucked under what follows it.
+pub fn n_root(kind: str, free: bool, roomy: bool) -> str {
+    let c = A_ROOT
+    if kind == "warning" { c = c.replace(N_OUT, N_WARN) } else if kind == "error" { c = c.replace(N_OUT, N_BAD) }
+    if kind == "warning" || kind == "error" { c = c.replace("[--chat-composer-attached-tint:transparent] ", "") }
+    if free { c = c.replace(N_TUCK, N_FREE).replace("dark:supports-[(backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px))]:before:bg-composer-seam-above ", "") }
+    if roomy { c.replace("[--composer-banner-padding-block:--spacing(1)]", "[--composer-banner-padding-block:--spacing(1.25)]") } else { c }
+}
+
+/// A small button of a notice.
+pub fn n_button(act: str, id: str, label: str) -> str {
+    p_talk_button(act, id, label).replace("[--control-icon-color:currentColor] border-transparent text-muted-foreground", "[--control-icon-color:var(--contrast-muted-foreground)] border-transparent text-foreground").replace(" [:hover,[data-pressed]]:text-foreground", "")
+}
+
+pub fn n_banner(n: Notice, free: bool) -> str {
+    let off = if n.off.is_empty() { "" } else { "<button type=\"button\" class=\"$A_ONE\" data-slot=\"button\" data-act=\"${esc(n.off)}\" data-id=\"${esc(n.key)}\" aria-label=\"${esc(n.off_said)}\">${icon("x", "size-3.5")}</button>" }
+    let acts = if n.acts.is_empty() && off.is_empty() { "" } else { "<span data-slot=\"composer-banner-actions\" class=\"${A_ACTS.replace(" flex-nowrap", " flex-wrap min-w-14 sm:min-w-12")}\">${n.acts}$off</span>" }
+    let more = if n.more.is_empty() { "" } else { "<span class=\"w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only\">${n.more}</span>" }
+    let role = if n.kind == "error" || n.kind == "warning" { " role=\"alert\"" } else { "" }
+    let card = "<div data-composer-banner-surface=\"${if free { "detached" } else { "attached" }}\" data-variant=\"${n.kind}\" class=\"${n_root(n.kind, free, true)}\" data-slot=\"composer-banner\" data-composer-banner-width=\"fill\"$role><div class=\"$A_ROW\" data-composer-banner-row=\"true\" data-composer-banner-layout=\"wrap-actions\"><span aria-hidden=\"true\" data-slot=\"composer-banner-icon\" class=\"$N_ICON h-(--composer-banner-icon-column) self-start\">${n.icon}</span><span data-slot=\"composer-banner-content\" class=\"${A_BODY.replace("items-center", "items-baseline whitespace-nowrap")}\"><span class=\"min-w-0 truncate font-medium leading-7 sm:leading-6\">${n.title}</span>$more</span>$acts</div></div>"
+    if free { "<div data-composer-banner-stack=\"true\" data-k=\"n:${esc(n.key)}\" class=\"transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none\">$card</div>" }
+    else { "<div data-slot=\"composer-banner-attachment\" data-composer-banner-stack=\"true\" data-k=\"n:${esc(n.key)}\" class=\"$A_ATT\">$card</div>" }
+}
+
+/// Those that stand nearest to the words.
+priv fn App.notices_near(s: App) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    if s.reply_notice() is .Some(n) { out.push(n) }
+    out
+}
+
+/// The notices of the open thread or of the new one, first to last.
+priv fn App.notices(s: App) -> Vec<Notice> {
+    let out = s.notes()
+    if s.menus.fill.fresh && !s.waiting() { out.push(Notice { key: "fresh-session", kind: "default", icon: icon("eraser", ""), title: "Your next message starts a fresh session", more: "The agent won't see earlier messages in this thread.", acts: "", off: "comp-unfresh", off_said: "Keep the current session" }) }
+    if s.menus.sending && !s.nothing() {
+        let n = s.comp.prep.len()
+        let title = if n == 1 { "Sending once image is ready" } else if n > 1 { "Sending once $n images are ready" } else { "Sending message" }
+        out.push(Notice { key: "held-composer-send", kind: "info", icon: icon("loader-circle", "animate-spin"), title: "<span aria-live=\"polite\">$title</span>", more: "Edit or press Esc to cancel", acts: n_button("comp-unhold", "", "Cancel"), off: "", off_said: "" })
+    }
+    out
+}
+
+/// The cards of a banner drawn elsewhere, without the dock around them.
+priv fn undock(html: str) -> str {
+    if html.is_empty() { return "" }
+    let a = html.find(">") ?? return html.clone()
+    let b = html.find_from(">", a + 1) ?? return html.clone()
+    if !html.ends_with("</div></div>") { return html.clone() }
+    html[b + 1..html.len() - 12].clone()
+}
+
+priv fn n_free(html: str) -> str { html.replace("data-composer-banner-surface=\"attached\"", "data-composer-banner-surface=\"detached\"").replace(N_TUCK, N_FREE).replace(A_ATT.replace(" transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none", ""), "") }
+
+pub fn App.comp_paint(mut s: App) {
+    let list = s.notices()
+    let limits = undock(s.v_limits_now())
+    let ask = undock(s.v_ask())
+    let away = s.v_conn()
+    let new = s.open.is_empty()
+    if s.dom.has("stack") {
+        let cards = ""
+        if !new {
+            cards.push(s.v_news())
+            for n in list { if ask.is_empty() || n.key == "held-composer-send" { cards.push(n_banner(n, false)) } }
+            if ask.is_empty() { cards.push(limits) }
+            cards.push(away)
+            if ask.is_empty() { cards.push(s.v_news_near()); for n in s.notices_near() { cards.push(n_banner(n, false)) } }
+        }
+        cards.push(s.v_aloud())
+        cards.push(ask)
+        s.dom.paint("stack", "<div data-slot=\"composer-banner-attachment\" class=\"$N_DOCK\"><div class=\"$N_COLUMN\">$cards</div>${s.v_stash_badge()}</div>${s.v_stash_drawer()}")
+    }
+    if s.dom.has("stack-below") {
+        let cards = ""
+        if new { cards.push(n_free(s.v_news())); for n in list { cards.push(n_banner(n, true)) }; cards.push(n_free(away)); cards.push(n_free(limits)) }
+        s.dom.paint("stack-below", if cards.is_empty() { "" } else { "<div class=\"absolute inset-x-0 top-full flex flex-col gap-1 pt-4 [@media(max-height:34rem)]:static\">$cards</div>" })
+    }
+}
+
+/// Adds the place for the notices of a new thread, which stand apart under its message box so it never moves.
+pub fn comp_frame(page: str) -> str { page.replace("<div class=\"relative\"><div data-slot=\"composer-shell\"", "<div class=\"contents\" data-r=\"stack-below\"></div><div class=\"relative\"><div data-slot=\"composer-shell\"") }
+
+/// The key a command has now, as it is written in hints: "⌘S".
+pub fn App.key_said(s: App, command: str) -> str {
+    let i = s.menus.keys.rules.len()
+    while i > 0 { i -= 1; if s.menus.keys.rules[i].command == command { return keys_said(s.menus.keys.rules[i].key) } }
+    ""
+}
+
+// Pasting
+
+/// The most one message may hold, in letters.
+const PASTE_MOST: i64 = 120000
+
+/// Decides what becomes of pasted text: `n` is its size in bytes, `about` "letters picked plain". The page asks before it
+/// lets the paste through and is told "file <name>", "no" or nothing.
+priv fn App.paste_take(mut s: App, about: str, n: i64) {
+    let parts: Vec<i64> = []
+    for p in about.split(" ") { parts.push(p.parse_i64() ?? 0) }
+    if parts.len() != 3 || parts[2] == 1 || n == 0 { return }
+    let full = s.draft.len().to_i64() - parts[1] + parts[0] > PASTE_MOST
+    if !full && n < 32768 { return }
+    let can = s.menus.held.len() < 100 && (!s.asking() || s.ask_takes_files())
+    if !can {
+        if !full { return }
+        s.work_tell("Pasted text is too large for this message\nRemove some text or an attachment, then paste again.", "error")
+        s.dom.tell('J', "comp-paste-is", "no")
+        return
+    }
+    if n > 52428800 {
+        if !full { return }
+        s.work_tell("Pasted text is too large to attach\nReduce the clipboard contents or save a smaller excerpt as a file.", "error")
+        s.dom.tell('J', "comp-paste-is", "no")
+        return
+    }
+    let name = "pasted-text.txt"
+    let k: i64 = 2
+    while s.menus.held.any({ h => lower(h.name) == name }) { name = "pasted-text-$k.txt"; k += 1 }
+    s.dom.tell('J', "comp-paste-is", "file $name")
+}

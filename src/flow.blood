@@ -1,0 +1,670 @@
+/// Workflows: their runs and the questions they ask, as the server tells them, and everything the reader does about them.
+/// `flow_words` says what a run is doing, `flow_list` draws the list and a question, `flow_run` one run, `flow_files` the files that define them.
+namespace hemo
+
+/// A run without its steps. Times are milliseconds, 0 for none; `result` and `subject` are JSON.
+pub struct FlowRun { id: str, flow: str, title: str, status: str, detail: str, result: str, tags: str, subject: str, parent: str, step: str, at: str, at_ms: i64, done: i64, pauses: i64, retired: bool, resumes: i64, started: i64, updated: i64, ended: i64 }
+
+pub struct FlowChoice { value: str, about: str, why: bool }
+
+/// A question that waits for a person. `thread` is the agent that may know more, `host` the machine it is on when that is another one.
+pub struct FlowAsk { key: str, run: str, name: str, kind: str, title: str, body: str, links: Vec<(str, str)>, choices: Vec<FlowChoice>, asked: i64, thread: str, host: str }
+
+/// A row of the list: a run, a question, or both.
+pub struct FlowRow { key: str, run: str, ask: Option<FlowAsk>, title: str, flow: str, tags: str, item: str }
+
+/// Something a run touched. `at` is its address as JSON, `steps` the steps that touched it.
+pub struct FlowRef { kind: str, key: str, title: str, url: str, state: str, at: str, steps: Vec<str> }
+
+pub struct FlowTold { row: FlowRow, choice: str }
+
+pub struct FlowPage {
+    /// The machine on show, empty for the one in use, and which others have workflows on: "true", "false" or "" while asked.
+    host: str, seats: Map<str, str>
+    live: u64, shell: u64, known: bool, wrong: str, trouble: str, turn: i64
+    names: Vec<str>, kinds: Vec<(str, str)>, runs: Vec<FlowRun>, asks: Vec<FlowAsk>
+    at: Map<str, u64>, kids: Map<str, Vec<u64>>, asked: Map<str, Vec<u64>>
+    /// Each run that was read by itself, as JSON, and for which state of the list it was.
+    whole: Map<str, str>, stamps: Map<str, str>, bad: Map<str, str>
+    find: str, kind: str, newest: bool, flow: str, skipped: bool
+    picked: Option<FlowRow>, reading: bool, over: bool, item: str, page: str
+    told: Vec<FlowTold>, sent: Map<str, str>, fails: Map<str, str>, why: Map<str, str>, armed: str, need: str, more_why: Vec<str>
+    /// The step that is looked at, whether all of what an agent said shows, and since when this run is open here.
+    step: str, all: bool, since: i64, shown: str, busy: str
+    /// Where the keyboard is, how far the list is scrolled, how tall it and a row are.
+    area: str, top: i64, tall: i64, row: i64
+    dirty: bool, minute: i64, second: i64, layer: str
+    /// This page's own sign-in on that machine, and which loading of the files the list last told of.
+    me: str, told_rev: i64
+    files: FlowFiles
+}
+
+pub fn FlowPage.new() -> FlowPage {
+    FlowPage { host: "", seats: Map.new(), live: 0, shell: 0, known: false, wrong: "", trouble: "", turn: 0, names: [], kinds: [], runs: [], asks: [], at: Map.new(), kids: Map.new(), asked: Map.new(), whole: Map.new(), stamps: Map.new(), bad: Map.new(), find: "", kind: "*", newest: false, flow: "", skipped: false, picked: .None, reading: false, over: false, item: "", page: "", told: [], sent: Map.new(), fails: Map.new(), why: Map.new(), armed: "", need: "", more_why: [], step: "", all: false, since: 0, shown: "", busy: "", area: "list", top: 0, tall: 900, row: 32, dirty: true, minute: 0, second: 0, layer: "", me: "", told_rev: 0, files: FlowFiles.new() }
+}
+
+pub fn is_flow(page: str) -> bool { page == "workflows" || page.starts_with("workflows/") }
+
+priv fn flow_ms(raw: str, key: str) -> i64 { let t = json_text(raw, key); if t.is_empty() { 0 } else { iso_ms(t) } }
+
+/// A value as JSON, empty for none.
+priv fn flow_raw(raw: str, key: str) -> str { let v = json_at(raw, key); if v == "null" { "" } else { v } }
+
+pub fn flow_list_of(raw: str) -> Vec<str> { [v.clone() for (_, v) in json_each(raw)] }
+
+pub fn read_flow_run(raw: str) -> FlowRun {
+    let tags = [unquoted(t) for t in flow_list_of(json_at(raw, "tags"))]
+    FlowRun {
+        id: json_text(raw, "runId"), flow: json_text(raw, "workflow"), title: json_text(raw, "title"), status: json_text(raw, "status"), detail: json_text(raw, "detail"), result: flow_raw(raw, "result"), tags: joined(tags, " "), subject: flow_raw(raw, "subject"),
+        parent: json_text(raw, "parentRunId"), step: json_text(raw, "parentStep"), at: json_text(raw, "progress.step.name"), at_ms: flow_ms(raw, "progress.step.startedAt"), done: json_i64(raw, "progress.done"), pauses: json_i64(raw, "pauses"), retired: json_at(raw, "retired") == "true",
+        resumes: flow_ms(raw, "resumesAt"), started: flow_ms(raw, "startedAt"), updated: flow_ms(raw, "updatedAt"), ended: flow_ms(raw, "endedAt"),
+    }
+}
+
+priv fn web_link(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+/// What a question shows. Parts that are missing or of another shape are left out.
+pub fn read_ask(raw: str) -> FlowAsk {
+    let r = json_at(raw, "request")
+    let details = flow_list_of(json_at(r, "choiceDetails"))
+    let choices: Vec<FlowChoice> = []
+    for c in flow_list_of(json_at(r, "choices")) {
+        if !c.starts_with("\"") { continue }
+        let x = FlowChoice { value: unquoted(c), about: "", why: false }
+        for d in details { if json_at(d, "value") == c { x.about = json_text(d, "description").trim().clone(); x.why = json_at(d, "requireReason") == "true" } }
+        choices.push(move x)
+    }
+    let links: Vec<(str, str)> = []
+    for l in flow_list_of(json_at(r, "links")) { let (name, url) = (json_text(l, "label"), json_text(l, "url")); if !name.trim().is_empty() && web_link(url) { links.push((name, url)) } }
+    let (run, name) = (json_text(raw, "runId"), json_text(raw, "name"))
+    let title = json_text(r, "title")
+    let body = json_text(r, "data.body")
+    FlowAsk { key: "$run\t$name", title: if title.trim().is_empty() { name.clone() } else { title }, run, name, kind: json_text(raw, "kind"), body: if body.trim().is_empty() { "" } else { body }, links, choices, asked: flow_ms(raw, "askedAt"), thread: json_text(raw, "thread.threadId"), host: json_text(raw, "thread.environmentId") }
+}
+
+pub fn read_ref(raw: str) -> FlowRef {
+    let steps = [unquoted(x) for x in flow_list_of(json_at(raw, "steps"))]
+    FlowRef { kind: json_text(raw, "kind"), key: json_text(raw, "key"), title: json_text(raw, "title"), url: json_text(raw, "url"), state: json_text(raw, "state"), at: json_at(raw, "address"), steps }
+}
+
+/// Which run is where, whose it is, and what it asks: looked up again and again while drawing.
+pub fn FlowPage.index(mut f: FlowPage) {
+    f.at = Map.new(); f.kids = Map.new(); f.asked = Map.new()
+    for i in 0..f.runs.len() { f.at.insert(f.runs[i].id.clone(), i) }
+    let none: Vec<u64> = []
+    for i in 0..f.runs.len() { let p = f.runs[i].parent.clone(); if !p.is_empty() && f.at.contains(p) { let list = f.kids.get(p) ?? none.clone(); list.push(i); f.kids.insert(p, list) } }
+    for k in f.kids.keys() { let list = f.kids.get(k) ?? none.clone(); list.sort_by { a, b => f.runs[a].started.cmp(f.runs[b].started) }; f.kids.insert(k.clone(), list) }
+    for i in 0..f.asks.len() { let r = f.asks[i].run.clone(); let list = f.asked.get(r) ?? none.clone(); list.push(i); f.asked.insert(r, list) }
+}
+
+pub fn FlowPage.under_way(f: FlowPage, run: str) -> bool { let i = f.at.lookup(run) ?? return false; f.runs[i].ended == 0 }
+
+/// One frame of the list: all of it, or what changed in it.
+pub fn FlowPage.take(mut f: FlowPage, raw: str) {
+    let part = json_text(raw, "_tag") == "changed"
+    let runs = [read_flow_run(r) for r in flow_list_of(json_at(raw, "runs"))]
+    let asks = [read_ask(a) for a in flow_list_of(json_at(raw, "questions"))]
+    if part {
+        let gone = [unquoted(x) for x in flow_list_of(json_at(raw, "removed"))]
+        let shut = ["${json_text(x, "runId")}\t${json_text(x, "name")}" for x in flow_list_of(json_at(raw, "closed"))]
+        for r in runs { gone.push(r.id.clone()) }
+        for a in asks { shut.push(a.key.clone()) }
+        f.runs.retain { r => !gone.contains(r.id) }
+        f.asks.retain { a => !shut.contains(a.key) }
+        for r in runs { f.runs.push(r.clone()) }
+        for a in asks { f.asks.push(a.clone()) }
+    } else {
+        f.runs = runs
+        f.asks = asks
+        f.names = []
+        f.kinds = []
+        for w in flow_list_of(json_at(raw, "workflows")) {
+            f.names.push(json_text(w, "name"))
+            for k in flow_list_of(json_at(w, "asks")) { f.kinds.push((json_text(k, "kind"), json_text(k, "label"))) }
+        }
+    }
+    if !json_at(raw, "definition").is_empty() { f.trouble = json_text(raw, "definition.problem"); f.told_rev = json_i64(raw, "definition.revision") }
+    f.runs.sort_by { a, b => if a.started != b.started { b.started.cmp(a.started) } else { b.id.cmp(a.id) } }
+    f.asks.sort_by { a, b => if a.asked != b.asked { a.asked.cmp(b.asked) } else { a.key.cmp(b.key) } }
+    f.known = true
+    f.wrong = ""
+    f.turn += 1
+    f.index()
+}
+
+/// A run that the list leaves out, read by itself, joins it with its questions.
+priv fn FlowPage.join(mut f: FlowPage, raw: str) {
+    let run = read_flow_run(json_at(raw, "run"))
+    if f.at.contains(run.id) || run.id.is_empty() { return }
+    f.runs.push(run)
+    for q in flow_list_of(json_at(raw, "questions")) { let a = read_ask(q); if !(f.asks.any { x => x.key == a.key }) { f.asks.push(a) } }
+    f.index()
+}
+
+// Which machine
+
+priv fn App.flow_link(s: App) -> u64 { s.link_of(s.pages.flow.host) }
+
+/// Whether workflows are on where the reader is.
+pub fn App.flow_here(s: App) -> bool { s.near_on("workflowsEnabled") == "true" }
+
+/// The machines that have workflows on: the one in use first, empty, then the others.
+pub fn App.flow_seats(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.flow_here() { out.push("") }
+    for l in s.fleet.links { if l.tie == .Up && (s.pages.flow.seats.lookup(l.id) ?? "") == "true" { out.push(l.id.clone()) } }
+    out
+}
+
+/// Other machines are asked once whether they have workflows on.
+priv fn App.flow_ask_seats(mut s: App) {
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        if s.fleet.links[k].tie != .Up { let _ = s.pages.flow.seats.remove(id); continue }
+        if s.pages.flow.seats.contains(id) { continue }
+        s.pages.flow.seats.insert(id.clone(), "")
+        s.fleet_ask(k, "flow:on\u{1}$id", "server.getSettings", "{}")
+    }
+}
+
+/// Asks the machine on show.
+pub fn App.flow_send(mut s: App, what: str, method: str, payload: str) -> u64 {
+    let host = s.pages.flow.host.clone()
+    if host.is_empty() { return s.ask("flow:$what", method, payload) }
+    let k = s.link_of(host)
+    if k == std.u64.MAX { return 0 }
+    s.fleet_ask(k, "flow:$what\u{1}$host", method, payload)
+    1
+}
+
+pub fn App.flow_sit(mut s: App, host: str) {
+    if s.pages.flow.host == host { return }
+    s.flow_quiet()
+    let seats = s.pages.flow.seats.clone()
+    s.pages.flow = FlowPage.new()
+    s.pages.flow.seats = seats
+    s.pages.flow.host = host.clone()
+}
+
+priv fn App.flow_quiet(mut s: App) { if s.pages.flow.host.is_empty() && s.pages.flow.live > 0 { let id = s.pages.flow.live; s.hang_up(id) }; s.pages.flow.live = 0 }
+
+// The address: workflows, workflows/queue, workflows/run/ID, workflows/files, workflows/file/NAME
+
+pub fn App.flow_at(s: App) -> (str, str) {
+    let p: str = s.place()
+    if !p.starts_with("workflows/") { return ("", "") }
+    let rest: str = p[10..p.len()].clone()
+    let cut = rest.find("/") ?? return (rest, "")
+    (rest[0..cut].clone(), un_percent(rest[cut + 1..rest.len()].clone()))
+}
+
+pub fn un_percent(t: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '%' && i + 2 < t.len() { let n = std.num.parse_i64_radix(t[i + 1..i + 3], 16) ?? -1; if n >= 0 { b.push_byte(n.to_u8()); i += 3; continue } }
+        b.push_byte(t.byte(i)); i += 1
+    }
+    b.to_str() ?? t.clone()
+}
+
+/// Opens the page on a run, from anywhere. `host` is the machine it is on.
+pub fn App.flow_go(mut s: App, host: str, run: str) {
+    let at = if host == s.machine_id() { "" } else { host.clone() }
+    s.flow_sit(at)
+    s.page_to("workflows/run/$run")
+}
+
+pub fn App.flow_queue(s: App) -> bool { s.flow_at().0 == "queue" }
+
+/// What is asked for while the page is open: the list, and the run that is looked at.
+priv fn App.flow_want(mut s: App) {
+    if s.shell == 0 || s.lost { return }
+    if s.pages.flow.shell != s.shell { s.pages.flow.shell = s.shell; if s.pages.flow.host.is_empty() { s.pages.flow.live = 0 }; s.pages.flow.stamps = Map.new() }
+    if !(s.flow_seats().contains(s.pages.flow.host)) { return }
+    if s.pages.flow.live == 0 { let h = s.pages.flow.host.clone(); s.dom.tell('J', "flowMe", h); s.pages.flow.live = s.flow_send("live", "workflows.subscribe", "{\"changes\":true}") }
+    let (mode, _) = s.flow_at()
+    if mode == "files" || mode == "file" { s.files_want(); return }
+    if !s.pages.flow.known { return }
+    for run in s.flow_reads() {
+        let stamp = if s.pages.flow.at.lookup(run) is .Some(i) && s.pages.flow.runs[i].ended > 0 { "${s.pages.flow.runs[i].updated}" } else { "t${s.pages.flow.turn}" }
+        if (s.pages.flow.stamps.lookup(run) ?? "") == stamp { continue }
+        s.pages.flow.stamps.insert(run.clone(), stamp)
+        let _ = s.flow_send("get:$run", "workflows.get", "{\"runId\":${quote(run)}}")
+    }
+}
+
+/// The runs whose steps are needed: the picked one, the one that asks in it, and the one a link named.
+priv fn App.flow_reads(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let (mode, id) = s.flow_at()
+    if mode == "run" { out.push(id) }
+    if s.pages.flow.picked is .Some(r) {
+        if !out.contains(r.run) { out.push(r.run.clone()) }
+        if r.ask is .Some(a) { if !out.contains(a.run) { out.push(a.run.clone()) } }
+        let i = s.pages.flow.at.get(r.run) ?? return out
+        let up = s.pages.flow.runs[i].parent.clone()
+        if !up.is_empty() && !s.pages.flow.at.contains(up) { out.push(up) }
+    }
+    out
+}
+
+// Answers
+
+
+/// `kind` ends in the machine that answered when that is not the one in use. An answer for a machine that is not on show any more is dropped.
+pub fn App.flow_heard(mut s: App, kind: str, raw: str) {
+    let cut = kind.find("\u{1}") ?? kind.len()
+    let what: str = kind[5..cut].clone()
+    let from: str = if cut < kind.len() { kind[cut + 1..kind.len()].clone() } else { "" }
+    if what == "on" { s.pages.flow.seats.insert(from, json_at(raw, "workflowsEnabled")); s.pages.flow.dirty = true; return }
+    if what.starts_with("app:") { s.mcp_app_heard(what[4..what.len()].clone(), raw); return }
+    if what.starts_with("child:") { if what[6..what.len()] == s.open { s.pages.apps.work = raw.clone() }; return }
+    if what.starts_with("about:") { s.flow_about_told(what[6..what.len()].clone(), from, raw); return }
+    if from != s.pages.flow.host { return }
+    s.pages.flow.dirty = true
+    // A list that ended is asked for again.
+    if what == "live" && raw == "null" { s.pages.flow.live = 0; return }
+    if what == "live" {
+        let was = s.pages.flow.asks.clone()
+        s.pages.flow.take(raw)
+        s.flow_settle(was)
+    } else if what.starts_with("get:") {
+        let id: str = what[4..what.len()].clone()
+        s.pages.flow.whole.insert(id.clone(), raw.clone())
+        let _ = s.pages.flow.bad.remove(id)
+        s.pages.flow.join(raw)
+    } else if what.starts_with("answer:") { s.flow_answered(what[7..what.len()].clone()) }
+    else if what.starts_with("resume:") || what.starts_with("cancel:") { s.pages.flow.busy = "" }
+    else if what.starts_with("file") { s.files_heard(what, raw) }
+}
+
+/// True when a request of these pages ended with nothing to say, or was refused.
+pub fn App.flow_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if exit.str_or("_tag", "")? != "Failure" { if exit.opt_field("value")? is .Some(_) { return false }; s.flow_heard(kind, "null"); return true }
+    let raw = std.text.from_utf8_lossy(exit.raw()?)
+    if raw.contains("\"_tag\":\"Interrupt\"") { return true }
+    s.flow_not(kind, flow_refusal(raw))
+    true
+}
+
+pub fn flow_refusal(raw: str) -> str {
+    if raw.contains("\"EnvironmentAuthorizationError\"") { return "This sign-in does not cover that. Connect this machine again with a new link." }
+    for c in flow_list_of(json_at(raw, "cause")) {
+        for k in ["error.problem", "error.message"] { let t = json_text(c, k); if !t.trim().is_empty() { return t } }
+    }
+    "The server refused that."
+}
+
+pub fn App.flow_not(mut s: App, kind: str, why: str) {
+    let cut = kind.find("\u{1}") ?? kind.len()
+    let what: str = kind[5..cut].clone()
+    let from: str = if cut < kind.len() { kind[cut + 1..kind.len()].clone() } else { "" }
+    if what == "on" { s.pages.flow.seats.insert(from, "false"); return }
+    if what.starts_with("app:") { s.mcp_app_not(what[4..what.len()].clone(), why); return }
+    if what.starts_with("child:") { if what[6..what.len()] == s.open { s.pages.apps.work_bad = why.clone() }; return }
+    if from != s.pages.flow.host || what.starts_with("about:") { return }
+    s.pages.flow.dirty = true
+    if what == "live" { s.pages.flow.wrong = why.clone(); return }
+    if what.starts_with("get:") { s.pages.flow.bad.insert(what[4..what.len()].clone(), why.clone()); return }
+    if what.starts_with("answer:") { let key: str = what[7..what.len()].clone(); let _ = s.pages.flow.sent.remove(key); s.pages.flow.fails.insert(key, why.clone()); return }
+    if what.starts_with("resume:") || what.starts_with("cancel:") { s.pages.flow.busy = ""; s.work_say("Could not ${if what.starts_with("resume:") { "resume" } else { "cancel" }} the run\n$why", false); return }
+    if what.starts_with("file") { s.files_not(what, why) }
+}
+
+// Rows
+
+/// The first question open in a run or in one it started.
+priv fn FlowPage.first_ask(f: FlowPage, i: u64) -> Option<FlowAsk> {
+    if f.asked.lookup(f.runs[i].id) is .Some(list) { if list.len() > 0 { return .Some(f.asks[list[0]].clone()) } }
+    if f.kids.lookup(f.runs[i].id) is .Some(list) { for k in list { if f.first_ask(k) is .Some(a) { return .Some(a) } } }
+    .None
+}
+
+/// Whether a run waits for a person, itself or through one it started.
+pub fn FlowPage.needs(f: FlowPage, i: u64) -> bool {
+    if f.runs[i].status == "paused" || f.asked.contains(f.runs[i].id) { return true }
+    if f.kids.lookup(f.runs[i].id) is .Some(list) { for k in list { if f.needs(k) { return true } } }
+    false
+}
+
+/// The piece of work a run belongs to.
+pub fn FlowPage.root(f: FlowPage, id: str) -> str {
+    let now = id.clone()
+    for _ in 0..50 { let i = f.at.get(now) ?? return now; let up = f.runs[i].parent.clone(); if up.is_empty() || !f.at.contains(up) { return now }; now = up }
+    now
+}
+
+priv fn FlowPage.involves(f: FlowPage, i: u64, name: str) -> bool {
+    if f.runs[i].flow == name { return true }
+    if f.kids.lookup(f.runs[i].id) is .Some(list) { for k in list { if f.involves(k, name) { return true } } }
+    false
+}
+
+/// What a row is about: a pull request, an issue or something else.
+pub fn flow_item(subject: str) -> str {
+    let kind = json_text(subject, "kind")
+    if kind == "pullRequest" { return "pr" }
+    if kind == "issue" { return "issue" }
+    let url = json_text(subject, "url")
+    if has_number(url, "/pull/") || has_number(url, "/pulls/") { "pr" } else if has_number(url, "/issues/") { "issue" } else { "other" }
+}
+
+priv fn has_number(url: str, mark: str) -> bool { let i = (url.find(mark) ?? return false) + mark.len(); i < url.len() && url.byte(i) >= '0' && url.byte(i) <= '9' }
+
+pub fn FlowPage.run_row(f: FlowPage, i: u64) -> FlowRow {
+    let r: view FlowRun = f.runs[i]
+    FlowRow { key: "run:${r.id}", run: r.id.clone(), ask: f.first_ask(i), title: r.title.clone(), flow: r.flow.clone(), tags: r.tags.clone(), item: flow_item(r.subject) }
+}
+
+pub fn FlowPage.ask_row(f: FlowPage, a: FlowAsk) -> FlowRow {
+    let i = f.at.get(a.run) ?? return FlowRow { key: a.key.clone(), run: a.run.clone(), ask: .Some(a.clone()), title: a.title.clone(), flow: "", tags: "", item: "other" }
+    let row = f.run_row(i)
+    row.key = a.key.clone()
+    row.ask = .Some(a.clone())
+    row
+}
+
+priv fn FlowRow.has(r: FlowRow, find: str) -> bool {
+    let hay = lower("${if r.ask is .Some(a) { a.title.clone() } else { "" }} ${r.title} ${r.flow} ${r.tags}")
+    for w in lower(find).split(" ") { if !w.trim().is_empty() && !hay.contains(w.trim()) { return false } }
+    true
+}
+
+/// How many runs were skipped as not theirs to do. Those another run started stay, as a step of that one.
+pub fn FlowPage.passed(f: FlowPage) -> i64 { let n: i64 = 0; for r in f.runs { if r.status == "skipped" && r.parent.is_empty() { n += 1 } }; n }
+
+/// Whether a question is still to be decided here.
+pub fn FlowPage.open(f: FlowPage, key: str) -> bool { f.asks.any { a => a.key == key } && !(f.told.any { t => t.row.ask is .Some(a) && a.key == key }) }
+
+pub fn FlowPage.choice(f: FlowPage, key: str) -> str { for t in f.told { if t.row.ask is .Some(a) { if a.key == key { return t.choice.clone() } } }; "" }
+
+/// The list as it shows. In the queue, what was answered or closed meanwhile keeps its place.
+pub fn FlowPage.rows(f: FlowPage, queue: bool) -> Vec<FlowRow> {
+    let out: Vec<FlowRow> = []
+    if queue {
+        for a in f.asks { out.push(f.ask_row(a)) }
+        for t in f.told { if !(out.any { r => r.key == t.row.key }) { out.push(t.row.clone()) } }
+        if f.picked is .Some(p) { if p.ask is .Some(a) { if a.key == p.key && !(out.any { r => r.key == p.key }) { out.push(p.clone()) } } }
+        out.retain { r => (f.kind == "*" || (r.ask is .Some(a) && a.kind == f.kind)) && r.has(f.find) }
+        let up = f.newest
+        out.sort_by { a, b =>
+            let x = if a.ask is .Some(q) { q.asked } else { 0i64 }
+            let y = if b.ask is .Some(q) { q.asked } else { 0i64 }
+            if x != y { if up { y.cmp(x) } else { x.cmp(y) } } else { a.key.cmp(b.key) }
+        }
+        return out
+    }
+    let ranks: Vec<(i64, i64, u64)> = []
+    let picked = if f.picked is .Some(p) { p.run.clone() } else { "" }
+    for i in 0..f.runs.len() {
+        let r: view FlowRun = f.runs[i]
+        if !r.parent.is_empty() && f.at.contains(r.parent) { continue }
+        if r.status == "skipped" && !f.skipped && r.id != picked { continue }
+        if !f.flow.is_empty() && !f.involves(i, f.flow) { continue }
+        ranks.push((if f.needs(i) { 0 } else if r.ended == 0 { 1 } else { 2 }, -r.updated, i))
+    }
+    ranks.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    for (_, _, i) in ranks { let r = f.run_row(i); if r.has(f.find) { out.push(r) } }
+    out
+}
+
+/// The row a pick stands for in this list: itself, its question, or its piece of work.
+pub fn FlowPage.spot(f: FlowPage, rows: Vec<FlowRow>, p: FlowRow) -> u64 {
+    for i in 0..rows.len() { if rows[i].key == p.key { return i } }
+    if p.ask is .Some(a) { for i in 0..rows.len() { if rows[i].ask is .Some(b) { if b.key == a.key { return i } } } }
+    let top = f.root(p.run)
+    for i in 0..rows.len() { if rows[i].run == p.run || rows[i].run == top { return i } }
+    std.u64.MAX
+}
+
+/// The row that is in front, whether or not the list has it. None while nothing is picked and nothing can be.
+pub fn App.flow_now(s: App) -> Option<FlowRow> {
+    let f: view FlowPage = s.pages.flow
+    if f.picked is .Some(p) {
+        // As it is now: its question may have come or gone.
+        if p.key.starts_with("run:") { if f.at.lookup(p.run) is .Some(i) { let r = f.run_row(i); if r.ask is .None { if p.ask is .Some(a) { if !f.choice(a.key).is_empty() && f.runs[i].ended == 0 && s.now - f.runs[i].updated < 1500 { return .Some(p.clone()) } } }; return .Some(r) } }
+        return .Some(p.clone())
+    }
+    .None
+}
+
+/// Picks what the page opens on when nothing is picked: the run in the address, else the first row that can be.
+priv fn App.flow_settle(mut s: App, was: Vec<FlowAsk>) {
+    if !s.pages.flow.known { return }
+    let (mode, id) = s.flow_at()
+    let queue = mode == "queue"
+    let held = if s.pages.flow.picked is .Some(p) { p.run.clone() } else { "" }
+    if mode == "run" && held != id && s.pages.flow.page != s.place() {
+        let i = s.pages.flow.at.get(id) ?? return
+        s.pages.flow.page = s.place()
+        let row = s.pages.flow.run_row(i)
+        s.flow_pick(row, true)
+        return
+    }
+    if mode == "run" && !s.pages.flow.at.contains(id) { return }
+    let rows = s.pages.flow.rows(queue)
+    if s.pages.flow.picked is .Some(p) {
+        let i = s.pages.flow.spot(rows, p)
+        // The queue shows questions: a run without one makes room for the first that waits.
+        if i != std.u64.MAX { if queue && p.key != rows[i].key { let row = rows[i].clone(); s.flow_pick(row, false) }; return }
+        if !queue || p.ask is .Some(_) { return }
+        s.pages.flow.picked = .None
+    }
+    for r in rows { if !queue || (r.ask is .Some(a) && s.pages.flow.open(a.key)) { let row = r.clone(); s.flow_pick(row, false); return } }
+    let _ = was
+}
+
+/// Puts a row in front. What was open over the one before it closes.
+pub fn App.flow_pick(mut s: App, row: FlowRow, read: bool) {
+    let same = s.pages.flow.picked is .Some(p) && p.key == row.key
+    s.pages.flow.picked = .Some(row.clone())
+    s.pages.flow.armed = ""
+    s.pages.flow.need = ""
+    if read { s.pages.flow.reading = true }
+    if !same { s.pages.flow.step = ""; s.pages.flow.all = false; s.pages.flow.since = s.now; s.pages.flow.item = ""; if row.ask is .None { s.pages.flow.over = false } }
+    s.pages.flow.dirty = true
+}
+
+/// The next row in this direction that can be stopped at; the same one at either end.
+pub fn FlowPage.beside(f: FlowPage, rows: Vec<FlowRow>, from: u64, down: bool, queue: bool) -> u64 {
+    let stops: Vec<u64> = []
+    for i in 0..rows.len() { if !queue || i == from || (rows[i].ask is .Some(a) && f.open(a.key)) { stops.push(i) } }
+    if stops.is_empty() { return std.u64.MAX }
+    for k in 0..stops.len() { if stops[k] == from { return stops[if down { if k + 1 < stops.len() { k + 1 } else { k } } else if k > 0 { k - 1 } else { 0 }] } }
+    if down { stops[0] } else { stops[stops.len() - 1] }
+}
+
+// Answering
+
+priv fn App.flow_ask_now(s: App) -> Option<FlowAsk> { if s.flow_now() is .Some(r) { if r.ask is .Some(a) { if s.pages.flow.open(a.key) { return .Some(a.clone()) } } }; .None }
+
+/// Sends an answer. One that needs a reason asks for it first.
+priv fn App.flow_submit(mut s: App, a: FlowAsk, choice: str) {
+    if s.pages.flow.sent.contains(a.key) || !s.pages.flow.open(a.key) { return }
+    let why: str = (s.pages.flow.why.get(a.key) ?? "").trim().clone()
+    let must = a.choices.any { c => c.value == choice && c.why }
+    if must && why.is_empty() { s.pages.flow.armed = choice.clone(); s.pages.flow.need = choice.clone(); s.dom.tell('J', "flowFocus", "[data-flow-why]"); return }
+    s.pages.flow.armed = ""
+    s.pages.flow.need = ""
+    let _ = s.pages.flow.fails.remove(a.key)
+    s.pages.flow.sent.insert(a.key.clone(), choice.clone())
+    let _ = s.flow_send("answer:${a.key}", "workflows.answer", "{\"runId\":${quote(a.run)},\"name\":${quote(a.name)},\"choice\":${quote(choice)}${if why.is_empty() { "" } else { ",\"reason\":${quote(why)}" }}}")
+}
+
+/// The answer landed. The queue goes on to the next question unless the reader went elsewhere meanwhile.
+priv fn App.flow_answered(mut s: App, key: str) {
+    let choice = s.pages.flow.sent.get(key) ?? return
+    let _ = s.pages.flow.sent.remove(key)
+    let _ = s.pages.flow.why.remove(key)
+    let row: Option<FlowRow> = .None
+    for a in s.pages.flow.asks { if a.key == key { row = .Some(s.pages.flow.ask_row(a)) } }
+    if row is .None { if s.pages.flow.picked is .Some(p) { if p.ask is .Some(a) { if a.key == key { row = .Some(p.clone()) } } } }
+    let .Some(told) = row else { return }
+    told.key = key.clone()
+    let queue = s.flow_queue()
+    let rows = s.pages.flow.rows(queue)
+    let here = s.pages.flow.picked is .Some(p) && p.key == key
+    s.pages.flow.told.push(FlowTold { row: told, choice })
+    if !queue || !here { return }
+    let at = std.u64.MAX
+    for i in 0..rows.len() { if rows[i].key == key { at = i } }
+    if at == std.u64.MAX { return }
+    let next = std.u64.MAX
+    for i in at + 1..rows.len() { if next == std.u64.MAX && rows[i].ask is .Some(a) { if s.pages.flow.open(a.key) { next = i } } }
+    if next == std.u64.MAX { for i in 0..at { if rows[i].ask is .Some(a) { if s.pages.flow.open(a.key) { next = i } } } }
+    if next == std.u64.MAX { s.pages.flow.picked = .None; s.pages.flow.reading = false } else { let row = rows[next].clone(); s.flow_pick(row, false) }
+}
+
+// What the reader does
+
+pub fn App.flow_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "mapp-own" => return true,
+        "mapp" => { s.mcp_app_event(id, value); return true },
+        "mcp-app-yes" => { s.mcp_app_yes(); return true },
+        "menu-child-work" => { s.child_work_open(); return true },
+        "child-work-again" => { s.child_work_ask(); return true },
+        _ => {},
+    }
+    if !name.starts_with("flow") && !name.starts_with("menu-flow") { return false }
+    s.pages.flow.dirty = true
+    if name.starts_with("flow-file-") { return s.flow_files_event(name, id, value) }
+    match name {
+        "flow-mode" => { s.pages.flow.over = false; s.pages.flow.item = ""; s.page_to(if id == "queue" { "workflows/queue" } else { "workflows" }); let none: Vec<FlowAsk> = []; s.flow_settle(none) },
+        "flow-find" => { s.pages.flow.find = value.clone(); s.pages.flow.top = 0 },
+        "flow-skipped" => { s.pages.flow.skipped = !s.pages.flow.skipped },
+        "flow-all" => { s.pages.flow.find = ""; s.pages.flow.kind = "*"; let none: Vec<FlowAsk> = []; s.flow_settle(none) },
+        "flow-row" => { let q = s.flow_queue(); for r in s.pages.flow.rows(q) { if r.key == id { s.flow_pick(r, true); s.dom.tell('J', "flowFocus", "[role=listbox]"); return true } } },
+        "flow-scroll" => { let p = [n.parse_i64() ?? 0 for n in value.split(" ")]; if p.len() == 3 && p[2] > 0 { if p[0] == s.pages.flow.top && p[1] == s.pages.flow.tall && p[2] == s.pages.flow.row { s.pages.flow.dirty = false } else { s.pages.flow.top = p[0]; s.pages.flow.tall = p[1]; s.pages.flow.row = p[2] } } },
+        "flow-wide" => { s.pages.near.wide = value.parse_i64() ?? 0 },
+        "flow-area" => { if s.pages.flow.area == id { s.pages.flow.dirty = false } else { s.pages.flow.area = id.clone() } },
+        "flow-key" => s.flow_key(id, value),
+        "flow-back" => { s.pages.flow.reading = false },
+        "flow-choose" => { if s.flow_ask_now() is .Some(a) { s.flow_submit(a, id) } },
+        "flow-disarm" => { s.pages.flow.armed = ""; s.pages.flow.need = "" },
+        "flow-why" => { if s.pages.flow.picked is .Some(p) { if p.ask is .Some(a) { if value.is_empty() { let _ = s.pages.flow.why.remove(a.key) } else { s.pages.flow.why.insert(a.key.clone(), value.clone()) } } } },
+        "flow-over" => { s.pages.flow.over = !s.pages.flow.over; s.pages.flow.item = ""; s.pages.flow.reading = true; s.dom.tell('J', "flowFocus", if s.pages.flow.over { "[data-flow-run]" } else { "[role=listbox]" }) },
+        "flow-item" => { let to = if s.pages.flow.item == id { "" } else { id.clone() }; s.pages.flow.item = to.clone(); s.pages.flow.reading = true; s.dom.tell('J', "flowFocus", if to.is_empty() { "[role=listbox]" } else { "[data-flow-item]" }) },
+        "flow-item-page" => s.flow_item_page(),
+        "flow-item-close" => s.flow_key("Escape", "viewer"),
+        "flow-me" => { if id == s.pages.flow.host { s.pages.flow.me = value.clone() } },
+        "flow-run" => { let h = s.pages.flow.host.clone(); s.pages.flow.item = ""; s.pages.flow.over = false; s.flow_go(if h.is_empty() { s.machine_id() } else { h }, id); let none: Vec<FlowAsk> = []; s.flow_settle(none) },
+        "flow-from" => { let cut = id.find("\u{1}") ?? 0; s.close_layer(); s.flow_go(id[0..cut].clone(), id[cut + 1..id.len()].clone()) },
+        "flow-step" => { s.pages.flow.step = id.clone(); s.pages.flow.all = false; s.dom.tell('J', "flowShow", "[data-flow-panel]") },
+        "flow-said" => { s.pages.flow.all = !s.pages.flow.all },
+        "flow-leave" => { s.pages.flow.page = ""; s.page_to("workflows"); s.pages.flow.reading = false; let none: Vec<FlowAsk> = []; s.flow_settle(none) },
+        "flow-resume" => { if s.pages.flow.busy.is_empty() { s.pages.flow.busy = id.clone(); let _ = s.flow_send("resume:$id", "workflows.resume", "{\"runId\":${quote(id)}}") } },
+        "menu-flow-file" | "menu-flow-file-drop" => s.show_layer(if name == "menu-flow-file" { "menu:flow-file" } else { "menu:flow-file-drop" }, ""),
+        "menu-flow-cancel" => { if s.pages.flow.busy.is_empty() { s.show_layer("menu:flow-cancel", id) } },
+        "flow-cancel" => { s.close_layer(); s.pages.flow.busy = id.clone(); let _ = s.flow_send("cancel:$id", "workflows.cancel", "{\"runId\":${quote(id)}}") },
+        "flow-files" => { s.page_to("workflows/files") },
+        "flow-labs" => { let _ = s.kit_event("page", "settings/labs", "") },
+        _ => return false,
+    }
+    true
+}
+
+/// What was picked in one of the page's lists.
+pub fn App.flow_chosen(mut s: App, key: str, value: str) {
+    s.pages.flow.dirty = true
+    let none: Vec<FlowAsk> = []
+    match key {
+        "flow:kind" => { s.pages.flow.kind = value.clone(); s.flow_settle(none) },
+        "flow:order" => { s.pages.flow.newest = value == "newest" },
+        "flow:of" => { s.pages.flow.flow = value.clone(); s.pages.flow.top = 0; s.flow_settle(none) },
+        "flow:seat" => { let files = s.flow_at().0; s.flow_sit(if value == "-" { "" } else { value.clone() }); s.page_to(if files == "files" || files == "file" { "workflows/files" } else { "workflows" }) },
+        _ => { return },
+    }
+    s.dom.tell('J', "flowFocus", "[role=listbox]")
+}
+
+/// A key the page takes. `area` is where the keyboard was: the list, the run or item, a control.
+priv fn App.flow_key(mut s: App, key: str, area: str) {
+    if key == "j" || key == "k" || key == "ArrowDown" || key == "ArrowUp" {
+        let queue = s.flow_queue()
+        let rows = s.pages.flow.rows(queue)
+        let from = if s.pages.flow.picked is .Some(p) { s.pages.flow.spot(rows, p) } else { std.u64.MAX }
+        let to = s.pages.flow.beside(rows, from, key == "j" || key == "ArrowDown", queue)
+        if to == std.u64.MAX || to == from { return }
+        // A linked item stays open while its keyboard is there and the next row has one too.
+        let linked = !s.pages.flow.item.is_empty()
+        let over = s.pages.flow.over
+        let row = rows[to].clone()
+        s.flow_pick(row, false)
+        s.pages.flow.over = over && rows[to].ask is .Some(_)
+        if linked { let all = s.flow_links(rows[to]).0; if !all.is_empty() && all[0].kind == json_text(s.flow_subject(rows[to].run), "kind") { s.pages.flow.item = all[0].id() } }
+        s.dom.tell('J', "flowRow", "$to")
+        if area != "list" { s.dom.tell('J', "flowFocus", if !s.pages.flow.item.is_empty() { "[data-flow-item]" } else if rows[to].ask is .None || s.pages.flow.over { "[data-flow-run]" } else { "[role=listbox]" }) }
+        return
+    }
+    if key == "o" { if s.pages.flow.picked is .Some(p) { if p.ask is .Some(_) { let _ = s.flow_event("flow-over", "", "") } else { s.pages.flow.reading = true; s.dom.tell('J', "flowFocus", "[data-flow-run]") } }; return }
+    if key == "l" {
+        if !s.pages.flow.item.is_empty() { let _ = s.flow_event("flow-item", s.pages.flow.item.clone(), ""); return }
+        if s.flow_now() is .Some(r) { let all = s.flow_links(r).0; if !all.is_empty() { let _ = s.flow_event("flow-item", all[0].id(), "") } }
+        return
+    }
+    if key == "r" { if s.flow_ask_now() is .Some(_) { s.dom.tell('J', "flowFocus", "[data-flow-why]") }; return }
+    if key == "Escape" {
+        if area == "list" && !s.pages.flow.armed.is_empty() { s.pages.flow.armed = ""; s.pages.flow.need = "" }
+        else if !s.pages.flow.item.is_empty() { s.pages.flow.item = ""; s.dom.tell('J', "flowFocus", if s.pages.flow.over { "[data-flow-run]" } else { "[role=listbox]" }) }
+        else if s.pages.flow.over { s.pages.flow.over = false; s.dom.tell('J', "flowFocus", "[role=listbox]") }
+        else { s.pages.flow.reading = false; s.dom.tell('J', "flowFocus", "[role=listbox]") }
+        return
+    }
+    let .Some(a) = s.flow_ask_now() else { return }
+    if key == "Enter" { if !s.pages.flow.armed.is_empty() { let c = s.pages.flow.armed.clone(); s.flow_submit(a, c) }; return }
+    let n = key.parse_i64() ?? return
+    if n < 1 || n.to_u64() > a.choices.len() || s.pages.flow.sent.contains(a.key) { return }
+    let c = a.choices[n.to_u64() - 1].clone()
+    s.pages.flow.armed = c.value.clone()
+    s.pages.flow.need = ""
+    s.dom.tell('J', "flowFocus", if c.why && (s.pages.flow.why.get(a.key) ?? "").trim().is_empty() { "[data-flow-why]" } else if area == "viewer" { "" } else { "[role=listbox]" })
+}
+
+// The page
+
+pub fn App.flow_page(s: App, page: str) -> str {
+    if !is_flow(page) { return "" }
+    "<main data-flow=\"\" class=\"relative flex min-w-0 w-full flex-1 flex-col bg-background surface-grain h-dvh min-h-0 overflow-hidden overscroll-y-none\" data-slot=\"sidebar-inset\"><div class=\"flex min-h-0 min-w-0 flex-1\"><div data-workspace-area=\"workflows\" data-workspace-order=\"1\" aria-label=\"Workflows\" role=\"region\" tabindex=\"-1\" class=\"flex min-h-0 min-w-0 flex-1 flex-col bg-background outline-none\"><div class=\"contents\" data-r=\"flow-head\"></div><div class=\"contents\" data-r=\"flow-body\"></div></div></div></main>"
+}
+
+pub fn App.flow_layer(s: App) -> str {
+    let own = s.mcp_app_layer()
+    if !own.is_empty() { return own }
+    if s.kit.layer == "menu:flow-cancel" {
+        let i = s.pages.flow.at.get(s.kit.about) ?? return ""
+        return v_ask("Cancel ${s.pages.flow.runs[i].title}?", "Its agents stop and the run cannot be resumed.", "Cancel run", "flow-cancel", s.kit.about, true)
+    }
+    s.files_layer()
+}
+
+/// Painted when something changed, each minute, and each second while the run on show is under way.
+pub fn App.flow_paint(mut s: App) {
+    s.flow_ask_seats()
+    s.flow_about_want()
+    s.mcp_app_paint()
+    if !is_flow(s.place()) { if s.pages.flow.live > 0 || !s.pages.flow.page.is_empty() { s.dom.tell('J', "flowSide", ""); s.flow_quiet(); s.pages.flow.page = ""; s.pages.flow.known = false; s.pages.flow.item = ""; s.pages.flow.over = false }; return }
+    if s.pages.flow.page.is_empty() { s.dom.tell('J', "flowSide", "on") }
+    // The page is opened on a machine that has workflows on, when the one in use has not.
+    let seats = s.flow_seats()
+    if s.pages.flow.host.is_empty() && !s.flow_here() && !seats.is_empty() && s.pages.flow.page.is_empty() { s.flow_sit(seats[0].clone()) }
+    if s.pages.flow.page != s.place() { let none: Vec<FlowAsk> = []; s.pages.flow.dirty = true; s.flow_settle(none); if s.flow_at().0 != "run" { s.pages.flow.page = s.place() } }
+    s.flow_want()
+    let live = if s.flow_now() is .Some(r) { (r.ask is .None || s.pages.flow.over) && s.pages.flow.under_way(r.run) } else { false }
+    if s.pages.flow.minute != s.now / 60000 || (live && s.pages.flow.second != s.now / 1000) { s.pages.flow.dirty = true }
+    if s.pages.flow.layer != s.kit.layer { s.pages.flow.layer = s.kit.layer.clone(); s.pages.flow.dirty = true }
+    if !s.pages.flow.dirty && s.dom.has("flow-body") && !s.dom.is_blank("flow-body") { s.flow_item_paint(); return }
+    s.pages.flow.dirty = false
+    s.pages.flow.minute = s.now / 60000
+    s.pages.flow.second = s.now / 1000
+    let head = s.v_flow_head()
+    s.dom.paint("flow-head", head)
+    let body = s.v_flow_body()
+    s.dom.paint("flow-body", body)
+    let rows = s.v_flow_rows()
+    s.dom.paint("flow-rows", rows)
+    let now = "${s.flow_queue()} ${s.pages.flow.known}"
+    if s.pages.flow.shown != now { s.pages.flow.shown = now; s.dom.tell('J', "flowOpened", "") }
+    s.flow_item_paint()
+}

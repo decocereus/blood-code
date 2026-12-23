@@ -1,0 +1,111 @@
+import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, sit, unpair } from './link.js'; import * as page from './front.js'
+const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
+const errors = window.hemoErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
+const draft = () => find('[data-input=draft]'), scroller = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
+const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
+// What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
+export const hello = []
+export const extra = {
+  // The address keeps the open thread, so a reload comes back to it.
+  here: id => { if (at) history.replaceState(null, '', '#/' + encodeURIComponent(at.id) + (id ? '/' + id : '')) },
+  // And the page open in place of it or over it.
+  page: p => { const at = location.hash.split('?')[0]; history.replaceState(null, '', (p ? (at || '#') + '?' + p : at) || location.pathname) },
+  // After sleep the socket may only look open: it is let go and made again at once.
+  afresh: () => { const was = ws; ws = undefined; was?.close(); tries = 0; connect() },
+  base: () => ws ? new URL(ws.url.replace(/^ws/, 'http')).origin : location.origin,
+  // Playback asks for a frame at a time.
+  // Machines: Blood draws the list, the sign-in happens in link.js.
+  pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
+  unpair: id => { unpair(id); if (at?.id === id) location.reload(); else pick().catch(() => { }) },
+  // When the next attempt is due, in milliseconds. src/connect.blood decides it.
+  redial: ms => { clearTimeout(timer); timer = setTimeout(connect, +ms) },
+  machineOff: id => switchTo(id, false), machineOn: id => switchTo(id, true),
+  // Another machine is in use from now on. Its open socket is taken over; the one before stays a moment, so what was just sent still arrives.
+  seat: id => {
+    const m = list.find(m => m.id === id); if (!m) return; const was = ws, s = extra.fleetTake?.(id); at = m; clearTimeout(timer); localStorage.setItem('blood:machine', id)
+    if (was) setTimeout(() => was.close(), 2000); if (s) adopt(s); else { ws = undefined; queueMicrotask(connect) }
+    extra.here(''); queueMicrotask(() => { for (const f of hello) f() })
+  },
+  // The older part of a thread.
+  past: async v => { const [id, from] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', id, raw)) },
+}
+let beat
+const old = path => request(path, '', 'GET')
+let ws, canvas, code = ''
+async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
+const on = {
+  E: e => { errors.push(e); console.warn('hemo', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
+  C: () => { const d = draft(); d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => extra[k]?.(v), T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
+  K: css => wearCss(sheet, css),
+}
+const front = page.front.name, guest = front === 'guest' ? await import('./guest.js') : undefined
+const app = window.hemo = await boot(await (await fetch('./hemo.wasm')).arrayBuffer(), { root: document.getElementById('root'), send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
+const stick = f => { const end = near(); f(); if (end) bottom() }
+// The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
+async function look() {
+  const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
+  app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: await b?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
+  const w = get('chat_thread_sidebar_width'); if (w > 180) document.querySelector('[data-slot=sidebar-wrapper]').style.setProperty('--sidebar-width', w + 'px')
+}
+if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
+extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
+if (front) app.event('front', front, JSON.stringify(await page.about(extra)))
+app.tick(); await look()
+const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room(); setInterval(() => stick(app.tick), 1000)
+// Where a click was, so Blood can put a menu next to it.
+const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
+// Threads settled long ago come in as the reader nears the end of the list.
+let rest = 0; document.addEventListener('scroll', e => { const s = e.target; if (rest || !s.contains?.(find('[data-r=list]')) || s.scrollHeight - s.scrollTop - s.clientHeight > 900 || !find('[data-r=list] [data-id="shelf:settled"][aria-expanded=true]')) return; rest = setTimeout(() => { rest = 0 }, 250); app.event('older') }, true)
+const layer = () => find('[data-r=layer]')?.firstElementChild
+document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
+document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })
+document.addEventListener('click', e => {
+  const any = e.target.closest('button,[role=button],[data-act]'), b = e.target.closest('[data-act]'); if (!any || any.type === 'submit') return
+  if (!b || (any !== b && b.contains(any))) return app.event('missing', (any.getAttribute('aria-label') ?? any.textContent).trim().slice(0, 40))
+  const a = b.dataset.act, box = b.closest('[data-code-block], .chat-markdown-codeblock') ?? b.parentElement?.parentElement
+  if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
+  else if (a === 'look') { e.preventDefault(); localStorage.setItem('blood:look', localStorage.getItem('blood:look') === 't3' ? 'blood' : 't3'); location.reload() } else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '') }
+  shade()
+})
+document.addEventListener('input', e => { const k = e.target.dataset?.input; if (k) app.event(k, '', e.target.value ?? e.target.innerText.replace(/\n$/, '')) })
+document.addEventListener('submit', e => { e.preventDefault(); app.event(e.target.dataset.submit ?? 'send') })
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && find('[data-machines]')) { e.preventDefault(); return app.event('machine-close') }
+  if (layer() && ['Escape', 'ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); return app.event(e.key === 'Escape' ? 'layer-close' : 'layer-key', e.key) }
+  if (e.target.dataset?.input === 'draft' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && !extra.holds?.(e)) { e.preventDefault(); app.event('send') }
+  if ((e.metaKey || e.ctrlKey) && e.key === 'n') { e.preventDefault(); app.event('new') }
+})
+// One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
+let list = [], at, seat = place(), timer, first = location.hash.split('?')[1] ?? ''
+async function pick() {
+  list = await machines(); const want = [localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
+  at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
+  app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
+}
+async function connect() {
+  clearTimeout(timer); let mine
+  try {
+    await pick(); if (!at) return; mine = at; app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
+    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.thread) { app.event('open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
+  } catch (e) { if (at !== mine) return; on.E(String(e)); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
+}
+// Takes a socket as the one in use.
+function adopt(s) { ws = s; s.up ||= s.readyState === 1; sit(s.url); window.hemoServer = new URL(s.url).origin.replace(/^ws/, 'http'); s.onmessage = e => { if (ws === s) stick(() => app.frame(e.data)) }; s.onclose = () => { if (ws !== s) return; ws = undefined; s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' })) } }
+// A machine that is switched off leaves the page. When it was the one in use, the next one takes over.
+async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); location.hash = ''; location.reload() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
+addEventListener('online', () => app.event('conn-net', '', 'on')); addEventListener('offline', () => app.event('conn-net', '', 'off')); if (!navigator.onLine) app.event('conn-net', '', 'off')
+document.addEventListener('visibilitychange', () => { if (!document.hidden) app.event('conn-wake') }); window.desktopBridge?.onSystemResume?.(() => app.event('conn-wake'))
+hello.push(look, () => app.event('panel-server', '', window.hemoServer ?? ''))
+if (front) { for (const f of ['talk', 'media']) import(`./${f}.js`); fetch('./panel_icons.svg').then(r => r.text()).then(t => { const e = document.createElement('div'); e.innerHTML = t; e.firstElementChild.style.position = 'absolute'; document.body.append(e.firstElementChild) }).catch(() => {}); page.open({ pair, extra }) } else {
+connect()
+import('./talk.js').finally(() => import('./menus.js').then(() => { import('./snap.js'); import('./comp.js'); import('./comp_mic.js') })); import('./panel.js'); import('./settings.js'); import('./work.js').then(() => import('./git.js')); import('./fleet.js'); import('./flow.js'); import('./mcp_app.js'); import('./graft.js'); import('./media.js'); import('./live_stage.js'); import('./reserve.js'); import('./sidebar.js'); import('./device.js'); import('./chat.js'); import('./talk.js').finally(() => Promise.allSettled(['menus', 'panel', 'settings', 'work', 'fleet'].map(f => import(`./${f}.js`))).then(() => { import('./desktop.js'); import('./browser.js') })) }
+// Blood Code's own Mac app: the bar at the top moves the window.
+if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
+
+// Marks that are pictures, once for the whole page.
+fetch('./marks.svg').then(r => r.ok ? r.text() : '').then(t => document.body.insertAdjacentHTML('beforeend', t)).catch(() => {})
+import('./update.js')
+import('./home.js')
+// The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.
+Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) location.reload() }; l.listen(again); a.start(again) })

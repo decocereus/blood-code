@@ -1,0 +1,268 @@
+/// What a running command prints, live, under its opened row and in the details above the message box.
+/// The server sends the text so far and then every addition, with the terminal's colours and redraws in it.
+namespace hemo
+
+/// Most text one command keeps, as the server does.
+priv const ECHO_MOST: u64 = 65536
+
+/// One command being listened to. `old` holds the lines that left the screen, which nothing changes any more.
+pub struct Echo { item: str, thread: str, ask: u64, screen: Screen, old: Vec<str>, sizes: Vec<u64>, size: u64, cut: bool, running: bool, got: bool, wrong: str, drawn: str, stale: bool }
+
+priv fn echo_screen() -> Screen { let s = Screen.new(64, 300); s.quiet = true; s }
+
+pub fn Echo.new(item: str, thread: str) -> Echo {
+    Echo { item: item.clone(), thread: thread.clone(), ask: 0, screen: echo_screen(), old: [], sizes: [], size: 0, cut: false, running: true, got: false, wrong: "", drawn: "", stale: true }
+}
+
+// Colours. The sixteen a terminal names are T3's own, one set for a light page and one for a dark one.
+
+priv fn echo_rgb(c: u32, dark: bool) -> u32 {
+    if c >= 0x1000000u32 { return c - 0x1000000u32 }
+    let v = c - 1u32
+    if v < 16u32 {
+        let night = [0x3b4048u32, 0xf47067u32, 0x57ab5au32, 0xc69026u32, 0x539bf5u32, 0xb083f0u32, 0x39c5cfu32, 0xadbac7u32, 0x768390u32, 0xff938au32, 0x6bc46du32, 0xdaaa3fu32, 0x6cb6ffu32, 0xdcbdfbu32, 0x56d4ddu32, 0xcdd9e5u32]
+        let day = [0x24292fu32, 0xcf222eu32, 0x116329u32, 0x7d4e00u32, 0x0550aeu32, 0x8250dfu32, 0x1b7c83u32, 0x6e7781u32, 0x57606au32, 0xa40e26u32, 0x1a7f37u32, 0x633c01u32, 0x0969dau32, 0x6639bau32, 0x3192aau32, 0x8c959fu32]
+        return if dark { night[v.to_u64()] } else { day[v.to_u64()] }
+    }
+    if v >= 232u32 { let g = 8u32 + (v - 232u32) * 10u32; return g * 65536u32 + g * 256u32 + g }
+    let k = v - 16u32
+    let step = [0u32, 95u32, 135u32, 175u32, 215u32, 255u32]
+    step[(k / 36u32).to_u64()] * 65536u32 + step[(k / 6u32 % 6u32).to_u64()] * 256u32 + step[(k % 6u32).to_u64()]
+}
+
+priv fn echo_part(v: u32) -> f64 { let c = v.to_f64() / 255.0; if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
+priv fn echo_light(v: u32) -> f64 { 0.2126 * echo_part(v / 65536u32) + 0.7152 * echo_part(v / 256u32 % 256u32) + 0.0722 * echo_part(v % 256u32) }
+
+priv fn echo_hex(v: u32) -> str {
+    let d = "0123456789abcdef"
+    let out = "#"
+    let part = 0x100000u32
+    while part > 0u32 { let k = (v / part % 16u32).to_u64(); out.push(d[k..k + 1]); part = part / 16u32 }
+    out
+}
+
+/// The colour of the letters and of what is behind them; -1 for the page's own.
+priv fn echo_pair(c: Cell, dark: bool) -> (i64, i64) {
+    let fore: i64 = if c.fg == 0u32 { -1 } else { echo_rgb(c.fg, dark).to_i64() }
+    let back: i64 = if c.bg == 0u32 { -1 } else { echo_rgb(c.bg, dark).to_i64() }
+    if c.attr & REVERSE != 0u32 { let was = if fore < 0 { echo_rgb(8u32, dark).to_i64() } else { fore }; fore = back; back = was }
+    // A badge like PASS on green counts on the terminal's own colours. Its text stays readable here too.
+    if back >= 0 {
+        let b = echo_light(back.to_u32())
+        let poor = fore < 0
+        if !poor { let f = echo_light(fore.to_u32()); poor = (if f > b { (f + 0.05) / (b + 0.05) } else { (b + 0.05) / (f + 0.05) }) < 3.0 }
+        if poor { fore = if b > 0.3 { 0x1f2328 } else { 0xffffff } }
+    }
+    (fore, back)
+}
+
+priv fn echo_two(name: str, day: i64, night: i64) -> str {
+    if day < 0 { return "" }
+    if day == night { return "$name:${echo_hex(day.to_u32())};" }
+    "$name:light-dark(${echo_hex(day.to_u32())},${echo_hex(night.to_u32())});"
+}
+
+priv fn echo_style(c: Cell) -> str {
+    let (day, day_back) = echo_pair(c, false)
+    let (night, night_back) = echo_pair(c, true)
+    let out = "${echo_two("color", day, night)}${echo_two("background-color", day_back, night_back)}"
+    if c.attr & BOLD != 0u32 { out.push("font-weight:600;") }
+    if c.attr & DIM != 0u32 { out.push("opacity:.65;") }
+    if c.attr & ITALIC != 0u32 { out.push("font-style:italic;") }
+    let under = c.attr & UNDER != 0u32
+    let struck = c.attr & STRUCK != 0u32
+    if under || struck { out.push("text-decoration-line:${if under && struck { "underline line-through" } else if under { "underline" } else { "line-through" }};") }
+    out
+}
+
+priv const ECHO_LOOKS: u32 = 175u32
+
+/// One row of the screen as HTML and how many letters it has. `runs` is true when the next row carries it on.
+priv fn echo_row(cells: Vec<Cell>, odd: Vec<str>, runs: bool) -> (str, u64) {
+    let n = if runs { cells.len() } else { used_of(cells) }
+    let h = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let c = cells[i]
+        let plain = c.fg == 0u32 && c.bg == 0u32 && c.attr & ECHO_LOOKS == 0u32
+        if !plain { h.push_str("<span style=\""); h.push_str(echo_style(c)); h.push_str("\">") }
+        while i < n && cells[i].fg == c.fg && cells[i].bg == c.bg && cells[i].attr & ECHO_LOOKS == c.attr & ECHO_LOOKS {
+            let x = cells[i]
+            i += 1
+            if x.attr & TAIL != 0u32 { continue }
+            if x.ch == 38u32 { h.push_str("&amp;") } else if x.ch == 60u32 { h.push_str("&lt;") } else if x.ch == 62u32 { h.push_str("&gt;") } else { put_char(mut h, x.ch, odd) }
+        }
+        if !plain { h.push_str("</span>") }
+    }
+    (h.to_str() ?? "", n)
+}
+
+/// Takes in terminal text. A line feed alone starts a new line at its beginning, as when a shell pipes.
+pub fn Echo.feed(mut e: Echo, given: str) {
+    let t = given.replace("\n", "\r\n")
+    let from: u64 = 0
+    while from < t.len() {
+        let to = if from + 4096 < t.len() { from + 4096 } else { t.len() }
+        while to < t.len() && t.byte(to) & 0xC0 == 0x80 { to += 1 }
+        e.screen.feed(t[from..to])
+        from = to
+        let gone = std.mem.replace(mut e.screen.back, [])
+        for i in 0..gone.len() {
+            let on = if i + 1 < gone.len() { gone[i + 1].on } else { e.screen.grid[0].on }
+            let (html, size) = echo_row(gone[i].cells, e.screen.odd, on)
+            if !on { html.push("\n"); size += 1 }
+            e.old.push(html); e.sizes.push(size); e.size += size
+        }
+        let drop: u64 = 0
+        while e.size > ECHO_MOST && drop < e.sizes.len() { e.size -= e.sizes[drop]; drop += 1 }
+        if drop > 0 {
+            e.cut = true
+            let (kept, left): (Vec<str>, Vec<u64>) = ([], [])
+            for i in drop..e.old.len() { kept.push(e.old[i].clone()); left.push(e.sizes[i]) }
+            e.old = kept
+            e.sizes = left
+        }
+    }
+}
+
+/// Everything there is to read, as HTML. Rows below the last text are left out.
+pub fn Echo.text(e: Echo) -> str {
+    let last = e.screen.rows
+    while last > 0 && used_of(e.screen.grid[last - 1].cells) == 0 { last -= 1 }
+    if last == 0 && e.old.is_empty() { return "" }
+    let h = std.bytes.Bytes.new()
+    for t in e.old { h.push_str(t) }
+    for i in 0..last {
+        let on = i + 1 < last && e.screen.grid[i + 1].on
+        let (html, _) = echo_row(e.screen.grid[i].cells, e.screen.odd, on)
+        h.push_str(html)
+        if !on && i + 1 < last { h.push_str("\n") }
+    }
+    h.to_str() ?? ""
+}
+
+priv const ECHO_GRIP: str = "<div role=\"separator\" aria-orientation=\"horizontal\" aria-label=\"Resize command output\" aria-valuemin=\"16\" tabindex=\"0\" data-echo-grip=\"\" class=\"group -mx-3 -mb-1.5 flex h-3 cursor-row-resize touch-none items-center justify-center outline-none select-none any-pointer-coarse:h-5\"><span aria-hidden=\"true\" class=\"h-0.5 w-8 rounded-full bg-muted-foreground/35 group-hover:bg-muted-foreground group-focus-visible:bg-primary group-active:bg-primary\"></span></div>"
+
+/// What the box under a command shows.
+pub fn echo_box(e: Echo, small: bool) -> str {
+    if e.drawn.is_empty() {
+        if !e.wrong.is_empty() { return "<div class=\"text-destructive\">Couldn't load output: ${esc(e.wrong)}</div>" }
+        if !e.got { return "<div class=\"text-muted-foreground italic\">Loading output…</div>" }
+        return if e.running { "" } else { "<div class=\"text-muted-foreground italic\">No output.</div>" }
+    }
+    "<div data-echo=\"\" class=\"overflow-auto text-muted-foreground ${if small { "max-h-16 whitespace-pre" } else { "max-h-80" }}\">${if e.cut { "<div class=\"italic\">Earlier output not shown</div>" } else { "" }}${e.drawn}</div>$ECHO_GRIP"
+}
+
+// Listening
+
+/// Whether this server sends what a command prints. An older one only has the whole output at the end.
+pub fn App.echoes(s: App) -> bool { s.talk.streams }
+
+/// The one command of the line above the message box, listened to until it prints, because only then its details say more than the line.
+priv fn App.echo_probe(s: App) -> str {
+    if s.talk.kin.shown.contains("work") || s.talk.kin.duties.len() != 1 { return "" }
+    let d: view Duty = s.talk.kin.duties[0]
+    if d.forced || d.item >= s.items.len() || !d.mono { return "" }
+    let it: view Item = s.items[d.item]
+    if it.kind != "command_execution" || it.status != "running" || s.talk.printed.contains(it.id) { "" } else { it.id.clone() }
+}
+
+/// The commands someone looks at now.
+priv fn App.echo_wanted(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in s.unfolded {
+        if !key.starts_with("tool:") { continue }
+        for i in s.items { if i.kind == "command_execution" && i.id == key[5..key.len()] { out.push(i.id.clone()); break } }
+    }
+    if s.talk.kin.shown.contains("work") || s.talk.kin.shown.contains("user") {
+        for d in s.talk.kin.duties { if d.item < s.items.len() && s.items[d.item].kind == "command_execution" && s.items[d.item].status == "running" && !out.contains(s.items[d.item].id) { out.push(s.items[d.item].id.clone()) } }
+    }
+    let probe = s.echo_probe()
+    if !probe.is_empty() && !out.contains(probe) { out.push(probe) }
+    out
+}
+
+/// The connection is new, so what was listened to is asked for again.
+pub fn App.echo_again(mut s: App) { for e in mut s.talk.echoes { e.ask = 0; if !e.running { continue }; e.wrong = "" } }
+
+/// Listens to what is on screen and to nothing else, and shows what came in.
+pub fn App.echo_paint(mut s: App) {
+    if s.talk.echoes.is_empty() && s.unfolded.is_empty() && s.talk.kin.duties.is_empty() { return }
+    if !s.echoes() { return }
+    let want = s.echo_wanted()
+    let quit: Vec<u64> = []
+    let here = s.open.clone()
+    for i in 0..s.talk.echoes.len() {
+        let e: view Echo = s.talk.echoes[i]
+        // What a finished command printed stays for when its row is opened again.
+        if e.ask > 0 && (e.thread != here || !want.contains(e.item)) { quit.push(e.ask) }
+    }
+    s.talk.echoes.retain { e => e.thread == here && (want.contains(e.item) || !e.running) }
+    for id in quit { s.hang_up(id) }
+    for id in want {
+        let at = s.echo_at(id)
+        if at == std.u64.MAX { at = s.talk.echoes.len(); s.talk.echoes.push(Echo.new(id, here)) }
+        if s.talk.echoes[at].ask == 0 && s.talk.echoes[at].running && s.talk.echoes[at].wrong.is_empty() {
+            let n = s.ask("talk:echo:$id", "orchestration.subscribeCommandOutput", "{\"threadId\":${quote(here)},\"itemId\":${quote(id)}}")
+            s.talk.echoes[at].ask = n
+        }
+        let stale = s.talk.echoes[at].stale
+        for place in ["echo:$id", "echoes:$id"] {
+            if stale || s.dom.is_blank(place) { s.dom.paint(place, echo_box(s.talk.echoes[at], place.starts_with("echoes:") && s.talk.kin.duties.len() > 1)) }
+        }
+        s.talk.echoes[at].stale = false
+    }
+}
+
+priv fn App.echo_at(s: App, id: str) -> u64 { for i in 0..s.talk.echoes.len() { if s.talk.echoes[i].item == id { return i } }; std.u64.MAX }
+
+/// One part of the stream: the whole text so far, or what was added to it.
+pub fn App.echo_heard(mut s: App, id: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let at = s.echo_at(id)
+    if at == std.u64.MAX { return }
+    let whole = v.str_or("kind", "")? == "replace"
+    if whole {
+        s.talk.echoes[at].screen = echo_screen()
+        s.talk.echoes[at].old = []
+        s.talk.echoes[at].sizes = []
+        s.talk.echoes[at].size = 0
+        s.talk.echoes[at].cut = false
+    }
+    if v.bool_or("truncated", false)? { s.talk.echoes[at].cut = true }
+    s.talk.echoes[at].feed(v.str_or("text", "")?)
+    s.talk.echoes[at].running = v.bool_or("running", false)?
+    s.talk.echoes[at].got = true
+    s.talk.echoes[at].wrong = ""
+    s.talk.echoes[at].drawn = s.talk.echoes[at].text()
+    s.talk.echoes[at].stale = true
+    if !s.talk.echoes[at].drawn.is_empty() && !s.talk.printed.contains(id) { s.talk.printed.push(id.clone()); s.stale.push("now:") }
+}
+
+/// The stream is over: the command ended, or the server could not say what it printed.
+pub fn App.echo_ended(mut s: App, id: str, why: str) {
+    let at = s.echo_at(id)
+    if at == std.u64.MAX { return }
+    s.talk.echoes[at].wrong = why.clone()
+    s.talk.echoes[at].stale = true
+}
+
+/// What a failed request says went wrong, empty when it only ended.
+pub fn exit_said(exit: std.json.Cursor) -> str fails { std.json.Bad } {
+    if exit.str_or("_tag", "")? != "Failure" || std.text.from_utf8_lossy(exit.raw()?).contains("\"_tag\":\"Interrupt\"") { return "" }
+    let why = ""
+    if exit.opt_field("cause")? is .Some(causes) { if causes.kind()? is .Array { if causes.next_elem()? is .Some(first) { if first.opt_field("error")? is .Some(e) { if e.kind()? is .Object { text(e, "message", mut why)? } } } } }
+    if why.is_empty() { "The server refused that." } else { why }
+}
+
+/// A command as it was typed, how it stands, and what it printed. A long one shows four lines until asked for more:
+/// shell/chat.js knows whether it is longer than that.
+pub fn App.shell_card(s: App, id: str, command: str, status: str, output: str) -> str {
+    let open = s.unfolded.contains("shell:$id")
+    let more = "<button type=\"button\" data-slot=\"inline-button\" data-echo-more=\"\"${if open { "" } else { " hidden=\"\"" }} class=\"$NOW_BTN text-muted-foreground mt-1\" aria-expanded=\"$open\" data-act=\"talk-shell\" data-id=\"${esc(id)}\">${if open { "Show less" } else { "Show more" }}</button>"
+    let head = if command.is_empty() { "" } else { "<span aria-hidden=\"true\" class=\"font-mono text-muted-foreground select-none\">$$</span><div class=\"min-w-0 flex-1\"><div data-echo-command=\"\" class=\"font-mono whitespace-pre-wrap wrap-anywhere text-foreground/85${if open { "" } else { " line-clamp-4" }}\"><span>${shell_html(command)}</span></div>$more</div>" }
+    let top = if head.is_empty() && status.is_empty() { "" } else { "<div class=\"flex items-baseline gap-2 bg-foreground/5 px-3 py-1.5\">$head$status</div>" }
+    "<div class=\"overflow-hidden rounded-lg border border-border bg-code text-(length:--font-size-code,var(--text-xs)) select-text\">$top$output</div>"
+}
+
+/// The box for output: with a `place` what comes in goes there, else `body` is all there is.
+pub fn echo_frame(place: str, body: str) -> str { "<div role=\"region\" aria-label=\"Output\"${if place.is_empty() { "" } else { " data-r=\"${esc(place)}\"" }} class=\"border-t border-border px-3 py-1.5 font-mono whitespace-pre-wrap wrap-anywhere first:border-t-0 empty:hidden\">$body</div>" }

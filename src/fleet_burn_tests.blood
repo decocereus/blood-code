@@ -1,0 +1,233 @@
+namespace hemo
+
+const AT: i64 = 1000000
+const BURN_RUNS: str = ",\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\""
+
+fn souls_of(list: Vec<Soul>) -> Vec<str> { [o.key.clone() for o in list] }
+
+fn one_turn(n: i64, state: str, used: i64, more: str) -> str { "{\"id\":\"t$n\",\"ordinal\":$n,\"runAttemptId\":\"a$n\",\"status\":\"$state\",\"tokenUsage\":{\"usedTokens\":$used,\"maxTokens\":200000,\"updatedAt\":\"2026-12-23T07:59:50.000Z\"}$more}" }
+
+fn burn_of(turns: str) -> Burn fails { std.json.Bad } { let b = Burn.new(); b.read(std.json.Cursor.new(std.bytes.of_str("{\"providerTurns\":[$turns]}")))?; b }
+
+test "a run adds what its context grew by, however rarely it is asked" {
+    let a = Burn.new()
+    for (i, used) in [(0i64, 50000i64), (1, 52000), (2, 61000), (3, 61000), (4, 70000)] { a.take("t", 40000, used, 200000, AT + i * 10000) }
+    let b = Burn.new()
+    b.take("t", 40000, 50000, 200000, AT)
+    b.take("t", 40000, 70000, 200000, AT + 40000)
+    assert a.whole && !a.cut
+    assert a.grown == 30000
+    assert b.grown == 30000
+    assert a.full() == 35
+}
+
+test "a shortened context is said to be a least, and an unknown beginning says nothing" {
+    let a = Burn.new()
+    a.take("t", 1000, 150000, 200000, AT)
+    a.take("t", 1000, 30000, 200000, AT + 10000)
+    a.take("t", 1000, 34000, 200000, AT + 20000)
+    assert a.cut
+    assert a.grown == 153000
+    let b = Burn.new()
+    b.take("t", -1, 9000, 0, AT)
+    assert !b.whole
+    assert b.full() == -1
+    // Emptied between two runs: where this one began is not known either.
+    let c = Burn.new()
+    c.take("t", 90000, 9000, 0, AT)
+    assert !c.whole
+}
+
+test "the rate is what the last minute added, and it is not guessed from one reading" {
+    let b = Burn.new()
+    b.take("t", 0, 10000, 200000, AT)
+    assert b.rate(AT + 5000) == -1
+    b.take("t", 0, 16000, 200000, AT + 30000)
+    assert b.rate(AT + 30000) == 12000
+    b.take("t", 0, 20000, 200000, AT + 70000)
+    assert b.rate(AT + 70000) == 10000
+    // Nothing new for a minute: nothing flows.
+    assert b.rate(AT + 131000) == 0
+}
+
+test "the turns of a thread: the run is the last one, and turns of an agent's own helpers do not count" {
+    let took = ",\"turnTokenUsage\":{\"usageStatus\":\"complete\",\"inputTokens\":900000,\"cachedInputTokens\":850000,\"cacheCreationTokens\":30000,\"outputTokens\":12000,\"reasoningTokens\":4000,\"otherUsage\":{\"inputTokens\":5000,\"outputTokens\":100}}"
+    let live = burn_of("${one_turn(1, "completed", 40000, took)},{\"id\":\"own\",\"ordinal\":9,\"runAttemptId\":null,\"status\":\"running\",\"tokenUsage\":{\"usedTokens\":7}},${one_turn(2, "running", 47000, "")}")?
+    assert live.turn == "t2"
+    assert live.grown == 7000 && live.whole
+    assert !live.took.known
+    let done = burn_of(one_turn(1, "completed", 40000, took))?
+    assert done.took.known && done.took.all() == 917100
+    assert run_said(done.took).contains("${tokens_said(850000)} read again from the cache, ${tokens_said(50000)} read for the first time, ${tokens_said(12000)} written")
+    let none = burn_of("{\"id\":\"x\",\"ordinal\":1,\"status\":\"running\",\"tokenUsage\":null}")?
+    assert none.used == 0 && none.rate(AT) == -1
+}
+
+test "two machines that read the same folder count it once" {
+    let one = "{\"sources\":[{\"fingerprint\":{\"provider\":\"claude\",\"resolvedHomePath\":\"/h\",\"hostId\":\"a\",\"volumeId\":\"v\"}}],\"buckets\":[{\"provider\":\"claude\",\"sourcePath\":\"/h\",\"n\":1}]}"
+    let other = one.replace("\"hostId\":\"a\"", "\"hostId\":\"b\"")
+    assert json_each(json_at(usage_joined([one.clone(), one.clone()]), "buckets")).len() == 1
+    assert json_each(json_at(usage_joined([one, other]), "buckets")).len() == 2
+}
+
+test "figures are short and steady" {
+    assert [rough(n) for n in [0i64, 947, 4210, 9960, 38400, 999600, 1340000, 414000000]] == ["0", "940", "4.2K", "10K", "38K", "1M", "1.3M", "414M"]
+    assert pace_of(-1) < 0.0
+    assert pace_of(2000) < pace_of(20000) && pace_of(20000) < pace_of(90000) && pace_of(900000000) <= 1.0
+}
+
+test "the graph leaves a gap where nobody looked" {
+    let (line, _, top) = trail_path([(AT, 10), (AT + 5000, 40), (AT + 90000, 20), (AT + 95000, 30)], AT + 95000, 240.0, 34.0)
+    assert top == 40
+    assert line.split("M").len() == 3
+    let (none, area, _) = trail_path([], AT, 240.0, 34.0)
+    assert none.is_empty() && area.is_empty()
+}
+
+test "a folded group keeps only who asks, also a helper, and stays folded on this device" {
+    let s = pair_of("${far_thread("ask", FAR_ASK)},${far_thread("run", BURN_RUNS)},${far_thread("h", "$FAR_ASK${far_of("run")}")},${far_thread("w", "$BURN_RUNS${far_of("run")}")}")?
+    // Helpers start folded, one that asks is there all the same.
+    assert s.fleet.flow.order.len() == 4
+    assert s.needs() == 2
+    let _ = far_told(mut s)
+    s.event("fleet-fold", "#m2/p:q", "")
+    s.fleet_paint()
+    assert s.fleet.flow.order == ["#m2/p:q", "m2/ask", "m2/h"]
+    let told = far_told(mut s)
+    assert told.contains("fleetFold") && told.contains("#m2/p:q")
+    let f = Fold.new()
+    f.read(s.fleet.fold.json())
+    assert f.shut("#m2/p:q") && !f.shut("#m2/p:other")
+    s.event("fleet-fold-all", "", "")
+    s.fleet_paint()
+    assert s.fleet.flow.order.len() == 4
+}
+
+test "with everything folded a new group starts folded, and one opened again stays open" {
+    let f = Fold.new()
+    f.all = true
+    f.turn("#a")
+    assert !f.shut("#a") && f.shut("#new")
+    let g = Fold.new()
+    g.read(f.json())
+    assert !g.shut("#a") && g.shut("#new")
+}
+
+test "helpers fold under their thread and are counted there" {
+    let s = pair_of("${far_thread("run", BURN_RUNS)},${far_thread("a", "$BURN_RUNS${far_of("run")}")},${far_thread("b", "$BURN_RUNS${far_of("run")}")}")?
+    assert s.v_fleet().contains("2 helpers")
+    assert s.fleet.flow.order == ["#m2/p:q", "m2/run"]
+    s.event("fleet-fold", "m2/run", "")
+    s.fleet_paint()
+    assert s.fleet.flow.order == ["#m2/p:q", "m2/run", "m2/a", "m2/b"]
+    assert s.v_fleet().contains("2 helpers") && s.v_fleet().contains("1 agent working")
+}
+
+test "while the reader is in the list nobody changes places, and then they do" {
+    let s = pair_of("${far_thread("a", BURN_RUNS)},${far_thread("h", "$BURN_RUNS${far_of("a")}")},${far_thread("b", ",\"latestRunCompletedAt\":\"2026-12-23T07:10:00.000Z\",\"lastVisitedAt\":\"2026-12-23T07:41:00.000Z\"")}")?
+    assert souls_of(s.fleet.souls) == ["m2/a", "m2/h", "m2/b"]
+    s.event("fleet-eyes", "", "1")
+    s.fleet_paint()
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.patched\",\"threadId\":\"b\",\"patch\":{\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:20:00.000Z\"}}"))?
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.patched\",\"threadId\":\"h\",\"patch\":{\"status\":\"completed\",\"activeRunId\":null}}"))?
+    assert souls_of(s.fleet.souls) == ["m2/a", "m2/h", "m2/b"]
+    assert s.fleet.souls[1].set == 3
+    assert s.fleet.fold.late
+    s.event("fleet-latest", "", "")
+    s.fleet_paint()
+    assert souls_of(s.fleet.souls) == ["m2/b", "m2/a"]
+    assert !s.fleet.fold.late
+}
+
+test "only a few are asked for their use at a time, and nobody while the page is not seen" {
+    let list: Vec<str> = [far_thread("t$i", BURN_RUNS) for i in 0..12]
+    let s = pair_of(std.text.join(list, ","))?
+    // Nobody is asked while the reader does not look at tokens.
+    s.fleet_burns()
+    assert s.fleet.burn.burns.len() == 0
+    s.event("fleet-figures", "", "")
+    let n: u64 = 0
+    for (_, v) in s.fleet.links[0].asks.entries() { if v.starts_with("tale:burn:") { n += 1 } }
+    assert n == 5
+    s.event("fleet-away", "", "1")
+    s.fleet.links[0].asks = Map.new()
+    s.tick(s.now + 60000, 0)
+    s.fleet_paint()
+    for (_, v) in s.fleet.links[0].asks.entries() { assert !v.starts_with("tale:burn:") && !v.starts_with("tale:today:") }
+}
+
+test "a tube ends at its line wherever the page is scrolled to" {
+    let f = Flow.new()
+    f.knots = [Knot { id: "", label: "", up: true, y: 0.0, aim: 0.0, r: 0.0, busy: 1, need: 0, all: 1, fresh: 0.0 }]
+    f.trunks = [Vein.new("", 0)]
+    let g = Vein.new("#g", 0)
+    g.set = 1
+    g.y = 900.0
+    g.aim = 900.0
+    f.veins = [move g]
+    f.stems = [Vein.new("stem", 0)]
+    let t = Vein.new("t", 0)
+    t.set = 1
+    t.y = 940.0
+    t.aim = 940.0
+    f.twigs = [move t]
+    f.busy = 1
+    f.wide = 480.0
+    f.tall = 900.0
+    f.band = 450.0
+    f.laid = true
+    let out: Vec<f32> = [0.0 for _i in 0..flow_floats()]
+    let at: f32 = 0.0
+    for _i in 0..60 {
+        at += 30.0
+        let _ = f.step(0.0083, at, at - 128.0, 1156.0, mut out)
+        assert f.twigs[0].py[FLOW_M - 1] == 940.0
+        assert f.veins[0].py[FLOW_M - 1] == 900.0 || at > 1100.0
+        // The chamber comes after, but never far.
+        assert f.lag <= 0.0 && f.lag >= -46.0
+    }
+    for _i in 0..60 { let _ = f.step(0.0083, at, at - 128.0, 1156.0, mut out) }
+    assert f.lag > -0.1
+}
+
+test "a run that ends sends one pulse to the chamber" {
+    let s = pair_of(far_thread("run", BURN_RUNS))?
+    s.fleet.flow.laid = true
+    s.fleet.flow.tall = 900.0
+    s.fleet.flow.band = 450.0
+    let out: Vec<f32> = [0.0 for _i in 0..flow_floats()]
+    for _i in 0..30 { let _ = s.fleet.flow.step(0.0167, 0.0, -128.0, 1156.0, mut out) }
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.patched\",\"threadId\":\"run\",\"patch\":{\"status\":\"completed\",\"activeRunId\":null,\"latestRunCompletedAt\":\"2026-12-23T07:59:59.000Z\"}}"))?
+    assert s.fleet.flow.pulses.len() == 1
+    let gone = 0u64
+    for i in 0..600 { let _ = s.fleet.flow.step(0.0167, 0.0, -128.0, 1156.0, mut out); if s.fleet.flow.pulses.is_empty() && gone == 0 { gone = i } }
+    assert gone > 40 && gone < 240
+}
+
+test "the names of machines never stand on the chamber or on each other" {
+    for (n, y) in [(1u64, 200.0f32), (1, 700.0), (2, 150.0), (2, 600.0), (3, 150.0), (3, 450.0), (4, 300.0)] {
+        let f = Flow.new()
+        f.knots = [Knot { id: "$i", label: "", up: true, y: y + i.to_f32() * 90.0, aim: y + i.to_f32() * 90.0, r: 14.0, busy: 1, need: 0, all: 1, fresh: 0.0 } for i in 0..n]
+        f.trunks = [Vein.new("$i", 0) for i in 0..n]
+        f.wide = 480.0
+        f.tall = 900.0
+        f.band = 450.0
+        f.laid = true
+        let out: Vec<f32> = [0.0 for _i in 0..flow_floats()]
+        let _ = f.step(0.0167, 0.0, -128.0, 1156.0, mut out)
+        // Three lines of 18 pixels, upwards or downwards from where they stand.
+        let last: f32 = -100.0
+        for k in 0..n {
+            let (a, b) = if out[9 + k * 2] > 0.5 { (out[8 + k * 2] - 54.0, out[8 + k * 2]) } else { (out[8 + k * 2], out[8 + k * 2] + 54.0) }
+            assert a >= last
+            let (_, hy, hr) = f.heart()
+            assert b < hy - hr || a > hy + hr
+            last = b
+        }
+    }
+}
+
+test "a limit keeps the name of a model as it is" {
+    assert limit_said("Weekly") == "weekly"
+    assert limit_said("Fable") == "Fable"
+}

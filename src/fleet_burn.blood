@@ -1,0 +1,444 @@
+/// What the agents use. The server keeps, for a run that is under way, only the newest answer of the model: how much
+/// of its context is filled. So what an agent took in and wrote is how much that grew. What it read again from the
+/// cache is not in it; the server adds that up once the run ends, and the reader sees it then.
+namespace hemo
+
+/// One agent's use. `base` is how full its context was when the run began, `used` how full it is, `most` its size (0: not said).
+/// `grown` is what the run added. `whole` when that is known from the start of the run, `cut` when the context was
+/// emptied on the way, so what was added in between is not known.
+pub struct Burn {
+    turn: str, base: i64, used: i64, most: i64, seen: i64, grown: i64, whole: bool, cut: bool
+    /// How much had been added, and when. Only the last minutes.
+    marks: Vec<(i64, i64)>
+    /// When it was asked, for which state of the thread, how long the answer was, and whether one is on its way.
+    asked: i64, stamp: str, size: u64, busy: bool
+    /// What a run took that ended: all the server counted.
+    took: Took
+}
+
+/// `input` holds what came from the cache (`cached`) and what was put there; `think` is a part of `out`; `other` is what its own helpers took.
+@derive(Copy, Default)
+pub struct Took { known: bool, part: bool, input: i64, cached: i64, made: i64, out: i64, think: i64, other: i64 }
+
+pub fn Took.all(t: Took) -> i64 { t.input + t.out + t.other }
+
+/// The use of the page: every few seconds how much all agents took in a minute, and what the machines counted today.
+pub struct Ledger {
+    burns: Map<str, Burn>, trail: Vec<(i64, i64)>, noted: i64
+    /// By machine: its answer, when it was asked, and when it may be asked again after a refusal.
+    today: Map<str, str>, today_at: Map<str, i64>, sum: UseSum, summed: str, limits_at: i64
+}
+
+pub fn Ledger.new() -> Ledger { Ledger { burns: Map.new(), trail: [], noted: 0, today: Map.new(), today_at: Map.new(), sum: use_sum("{}", [], "", 0, 1, 0), summed: "", limits_at: 0 } }
+
+pub fn Burn.new() -> Burn { Burn { turn: "", base: -1, used: 0, most: 0, seen: 0, grown: 0, whole: false, cut: false, marks: [], asked: 0, stamp: "", size: 0, busy: false, took: Took.default() } }
+
+/// The name of a limit within a line. Names of models keep their capitals.
+pub fn limit_said(label: str) -> str { if label == "Session" || label == "Weekly" || label == "Monthly" || label == "Daily" { lower(label) } else { label.clone() } }
+
+/// How long the graph is, and how far its points are apart.
+pub const TRAIL_LONG: i64 = 600000
+priv const TRAIL_STEP: i64 = 5000
+priv const MINUTE: i64 = 60000
+
+/// Takes over one reading. `base` is what the context held when this turn began, -1 when that is not known.
+pub fn Burn.take(mut b: Burn, turn: str, base: i64, used: i64, most: i64, at: i64) {
+    if most > 0 { b.most = most }
+    if turn != b.turn {
+        b.turn = turn.clone()
+        b.base = base
+        b.whole = base >= 0 && used >= base
+        b.cut = false
+        b.grown = if b.whole { used - base } else { 0 }
+        b.used = used
+        b.seen = at
+        b.marks = [(at, b.grown)]
+        return
+    }
+    if at <= b.seen { return }
+    if used >= b.used { b.grown += used - b.used } else { b.cut = true }
+    b.used = used
+    b.seen = at
+    b.marks.push((at, b.grown))
+    while b.marks.len() > 2 && b.marks[1].0 < at - 3 * MINUTE { let _ = b.marks.remove(0) ?? (0, 0) }
+}
+
+/// How many tokens it added in the last minute. -1 while that is not known: it takes two readings.
+pub fn Burn.rate(b: Burn, now: i64) -> i64 {
+    if b.marks.is_empty() { return -1 }
+    let from = 0u64
+    for i in 0..b.marks.len() { if b.marks[i].0 <= now - MINUTE { from = i } }
+    let (at, had) = b.marks[from]
+    if at <= now - MINUTE { return b.grown - had }
+    // Watched for less than a minute.
+    if b.marks.len() < 2 || now - at < 12000 { return -1 }
+    (b.grown - had) * MINUTE / (now - at)
+}
+
+/// How full the context is, in percent. -1 when its size is not known.
+pub fn Burn.full(b: Burn) -> i64 { if b.most <= 0 || b.used <= 0 { return -1 }; let p = (b.used * 100 + b.most / 2) / b.most; if p > 100 { 100 } else { p } }
+
+priv fn read_took(c: std.json.Cursor) -> Took fails { std.json.Bad } {
+    let t = Took.default()
+    let state = c.str_or("usageStatus", "")?
+    if state == "unavailable" || state.is_empty() { return t }
+    t.part = state == "partial"
+    t.input = c.i64_or("inputTokens", 0)?
+    t.out = c.i64_or("outputTokens", 0)?
+    t.cached = c.i64_or("cachedInputTokens", 0)?
+    t.made = c.i64_or("cacheCreationTokens", 0)?
+    t.think = c.i64_or("reasoningTokens", 0)?
+    if c.opt_field("otherUsage")? is .Some(o) { if o.kind()? is .Object { t.other = o.i64_or("inputTokens", 0)? + o.i64_or("outputTokens", 0)? } }
+    t.known = t.input + t.out > 0
+    t
+}
+
+/// Reads the turns of a thread: the last one is the run, the one before says how full the context was.
+pub fn Burn.read(mut b: Burn, v: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(list) = v.opt_field("providerTurns")? else { return }
+    let last = -1i64
+    let id = ""
+    let live = false
+    let (used, most, at) = (-1i64, 0i64, 0i64)
+    let base = -1i64
+    let first = true
+    let took = Took.default()
+    while list.next_elem()? is .Some(t) {
+        // The turns of an agent's own helpers stand among its own.
+        if t.str_or("runAttemptId", "")?.is_empty() && last >= 0 { continue }
+        let n = t.i64_or("ordinal", 0)?
+        if n < last { continue }
+        if last >= 0 { base = used; first = false }
+        last = n
+        id = t.str_or("id", "")?
+        let state = t.str_or("status", "")?
+        live = state == "running" || state == "pending"
+        used = -1
+        if t.opt_field("tokenUsage")? is .Some(u) { if u.kind()? is .Object { used = u.i64_or("usedTokens", -1)?; most = u.i64_or("maxTokens", 0)?; at = iso_ms(u.str_or("updatedAt", "")?) } }
+        took = Took.default()
+        if t.opt_field("turnTokenUsage")? is .Some(u) { if u.kind()? is .Object { took = read_took(u)? } }
+    }
+    if last < 0 { return }
+    b.took = took
+    if used < 0 { return }
+    b.take(id, if first { 0 } else { base }, used, most, at)
+    if !live { b.marks = [] }
+}
+
+// Asking
+
+/// Asks for the turns of those at work, every ten seconds each, and once for those that ended. Only a few are on their way at a time.
+pub fn App.fleet_burns(mut s: App) {
+    if s.fleet.fold.away || !s.fleet.fold.figures { return }
+    let way: u64 = 0
+    let due: Vec<(i64, u64)> = []
+    for i in 0..s.fleet.souls.len() {
+        let o: view Soul = s.fleet.souls[i]
+        if s.fleet.burn.burns.get_view(o.key) is .Some(b) {
+            if b.busy && s.now - b.asked < 20000 { way += 1; continue }
+            let t = s.soul_thread(o)
+            let stamp = burn_stamp(t, o.set)
+            // A thread with hundreds of runs answers with all of them, so it is asked less often.
+            let wait: i64 = if o.set != 1 && b.stamp == stamp { continue } else if b.stamp != stamp { 0 } else if b.size > 60000 { 30000 } else { 10000 }
+            if s.now - b.asked >= wait { due.push((b.asked, i)) }
+        } else if o.set != 3 { due.push((0, i)) }
+    }
+    due.sort_by { a, b => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), x => x } }
+    for (_, i) in due {
+        if way >= 5 { return }
+        way += 1
+        let key = s.fleet.souls[i].key.clone()
+        let set = s.fleet.souls[i].set
+        let link = s.fleet.souls[i].link
+        let t = s.soul_thread(s.fleet.souls[i])
+        let b = s.fleet.burn.burns.remove(key) ?? Burn.new()
+        b.asked = s.now
+        b.busy = true
+        b.stamp = burn_stamp(t, set)
+        s.fleet.burn.burns.insert(key.clone(), move b)
+        s.fleet_ask(link, "tale:burn:$key", "orchestration.getThreadProjection", "{\"threadId\":${quote(t.id)},\"fields\":[\"providerTurns\"]}")
+    }
+}
+
+/// A run that is under way is asked again and again, one that ended once.
+priv fn burn_stamp(t: Thread, set: u64) -> str { if set == 1 { "run ${t.run}" } else { "end $set ${t.finished}" } }
+
+pub fn App.burn_came(mut s: App, key: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(b) = s.fleet.burn.burns.remove(key) else { return }
+    b.busy = false
+    b.size = v.raw()?.len()
+    b.read(v)?
+    s.fleet.burn.burns.insert(key.clone(), move b)
+}
+
+/// What the machines counted today, once a minute, and the limits of the plans every five. Nothing is asked again soon after a refusal.
+pub fn App.fleet_today(mut s: App) {
+    if s.fleet.fold.away || s.set_raw("d:@zone") == "null" { return }
+    s.limits_look()
+    if !s.fleet.fold.figures { return }
+    let zone = s.set_text("d:@zone")
+    let here = s.now + s.zone * 60000
+    let day = iso(here)[0..10].clone()
+    let list: Vec<(str, u64)> = [(s.machine_id(), std.u64.MAX)]
+    for k in 0..s.fleet.links.len() { if s.fleet.links[k].tie == .Up { list.push((s.fleet.links[k].id.clone(), k)) } }
+    for (id, link) in list {
+        if link == std.u64.MAX && (s.lost || s.shell == 0) { continue }
+        if s.now < (s.fleet.burn.today_at.lookup(id) ?? 0) { continue }
+        // An answer brings this down to a minute.
+        s.fleet.burn.today_at.insert(id.clone(), s.now + 600000)
+        s.fleet_ask(link, "tale:today:$id", "server.getUsageSummary", "{\"timeZone\":${quote(zone)},\"resolution\":\"day\",\"sinceDay\":\"$day\",\"untilDay\":\"$day\",\"maxStaleMs\":45000}")
+    }
+}
+
+/// The server sent the limits when the page began, so it is only asked to look again.
+priv fn App.limits_look(mut s: App) {
+    if s.fleet.burn.limits_at == 0 { s.fleet.burn.limits_at = s.now }
+    if !s.lost && s.shell > 0 && s.now - s.fleet.burn.limits_at >= 300000 {
+        s.fleet.burn.limits_at = s.now
+        s.fleet_ask(std.u64.MAX, "tale:limits", "server.refreshProviders", "{\"limitsOnly\":true,\"fresh\":false}")
+    }
+}
+
+/// What is left of the plans of the machine in use.
+priv fn App.plans(s: App) -> Vec<LimitPool> {
+    let list: Vec<(str, str)> = []
+    for a in s.menus.agents { if a.enabled && !a.limits.is_empty() { list.push((a.id.clone(), "{\"driver\":${quote(a.driver)},\"instanceId\":${quote(a.id)},\"displayName\":${quote(a.name)},\"usageLimits\":${a.limits}}")) } }
+    s.limit_pools(list)
+}
+
+pub fn App.today_came(mut s: App, id: str, raw: str) {
+    s.fleet.burn.today.insert(id.clone(), raw.clone())
+    s.fleet.burn.today_at.insert(id.clone(), s.now + MINUTE)
+    let parts: Vec<str> = []
+    for (_, v) in s.fleet.burn.today.entries() { parts.push(v.clone()) }
+    let all = usage_joined(parts)
+    if all == s.fleet.burn.summed { return }
+    s.fleet.burn.sum = use_sum(all, [], "", 0, 86400000, 0)
+    s.fleet.burn.sum.models.sort_by { a, b => b.tokens.cmp(a.tokens) }
+    s.fleet.burn.summed = all
+}
+
+/// The answers of several machines as one. Two of them may read the same folder, which counts once.
+pub fn usage_joined(parts: Vec<str>) -> str {
+    let seen: Vec<str> = []
+    let sources = ""
+    let buckets = ""
+    for raw in parts {
+        let mine: Vec<str> = []
+        for (_, src) in json_each(json_at(raw, "sources")) {
+            let who = json_text(src, "fingerprint.provider")
+            let home = json_text(src, "fingerprint.resolvedHomePath")
+            let print = "$who\t$home\t${json_text(src, "fingerprint.hostId")}\t${json_text(src, "fingerprint.volumeId")}"
+            if seen.contains(print) { continue }
+            seen.push(print)
+            mine.push("$who\t$home")
+            if !sources.is_empty() { sources.push(",") }
+            sources.push(src)
+        }
+        for (_, b) in json_each(json_at(raw, "buckets")) {
+            if !mine.contains("${json_text(b, "provider")}\t${json_text(b, "sourcePath")}") { continue }
+            if !buckets.is_empty() { buckets.push(",") }
+            buckets.push(b)
+        }
+    }
+    "{\"sources\":[$sources],\"buckets\":[$buckets]}"
+}
+
+// Adding up
+
+/// What some agents add in a minute, what their runs added, and how many of them say so.
+@derive(Copy, Default)
+pub struct Sum { rate: i64, grown: i64, known: u64, cut: bool }
+
+priv fn Sum.add(mut n: Sum, b: Burn, now: i64) {
+    let r = b.rate(now)
+    if r >= 0 { n.rate += r; n.known += 1 }
+    if b.whole { n.grown += b.grown }
+    if b.cut { n.cut = true }
+}
+
+/// The use of a group, a machine (by its link) or, with neither, the page. Only what works now.
+pub fn App.burn_sum(s: App, nest: str, link: Option<u64>) -> Sum {
+    let n = Sum.default()
+    for o in s.fleet.souls {
+        if o.set != 1 || (!nest.is_empty() && o.nest != nest) { continue }
+        if link is .Some(k) { if o.link != k { continue } }
+        if s.fleet.burn.burns.get_view(o.key) is .Some(b) { n.add(b, s.now) }
+    }
+    n
+}
+
+/// The same for a thread and its helpers.
+pub fn App.burn_helpers(s: App, host: str) -> Sum {
+    let n = Sum.default()
+    for o in s.fleet.souls { if o.host == host && o.set == 1 { if s.fleet.burn.burns.get_view(o.key) is .Some(b) { n.add(b, s.now) } } }
+    n
+}
+
+/// Notes what all agents take in a minute, for the graph.
+pub fn App.fleet_note(mut s: App) {
+    if s.now - s.fleet.burn.noted < TRAIL_STEP { return }
+    s.fleet.burn.noted = s.now
+    let n = s.burn_sum("", .None)
+    let idle = true
+    for o in s.fleet.souls { if o.set == 1 { idle = false; break } }
+    if n.known > 0 || idle { s.fleet.burn.trail.push((s.now, n.rate)) }
+    while !s.fleet.burn.trail.is_empty() && s.fleet.burn.trail[0].0 < s.now - TRAIL_LONG - TRAIL_STEP { let _ = s.fleet.burn.trail.remove(0) ?? (0, 0) }
+    // What left the page is forgotten.
+    let gone: Vec<str> = []
+    for k in s.fleet.burn.burns.keys() { let here = false; for o in s.fleet.souls { if o.key == k { here = true; break } }; if !here { gone.push(k.clone()) } }
+    for k in gone { let _ = s.fleet.burn.burns.remove(k) }
+}
+
+/// How fast its blood flows, 0 to 1: by what it takes in a minute, on a scale of tens. -1 when nobody says.
+pub fn pace_of(rate: i64) -> f32 {
+    if rate < 0 { return -1.0 }
+    let v = (1.0 + rate.to_f32() / 400.0).ln() / 5.6
+    if v > 1.0 { 1.0 } else { v }
+}
+
+// Words
+
+/// Rounded so a line does not flicker: "940", "4.2K", "38K", "1.3M".
+pub fn rough(n: i64) -> str {
+    if n < 1000 { return "${n / 10 * 10}" }
+    if n < 10000 { let t = (n + 50) / 100; return if t % 10 == 0 { "${t / 10}K" } else { "${t / 10}.${t % 10}K" } }
+    if n < 999500 { return "${(n + 500) / 1000}K" }
+    let t = (n + 50000) / 100000
+    if t >= 1000 || t % 10 == 0 { "${(t + 5) / 10}M" } else { "${t / 10}.${t % 10}M" }
+}
+
+/// What an agent took, in words for those who point at it or listen.
+pub fn run_said(t: Took) -> str {
+    let part = if t.part { "At least " } else { "" }
+    let out = "$part${tokens_said(t.all())} tokens in this run: ${tokens_said(t.cached)} read again from the cache, ${tokens_said(t.input - t.cached)} read for the first time, ${tokens_said(t.out)} written"
+    if t.think > 0 { out.push(", ${tokens_said(t.think)} of that thinking") }
+    if t.other > 0 { out.push(", and ${tokens_said(t.other)} by its own helpers and summaries") }
+    "$out."
+}
+
+/// The figures at the end of an agent's line. Each has its own column, and one that nobody told stays empty.
+pub fn App.v_burn(s: App, key: str, set: u64) -> str {
+    // The columns are there before their figures are: then only words change, and no line moves.
+    let none = if set == 1 { "<span class=\"f-new\" title=\"\">\u{A0}</span><span class=\"f-rate\" title=\"\">\u{A0}</span><span class=\"f-full\" title=\"\">\u{A0}</span>" } else { "" }
+    let .Some(b) = s.fleet.burn.burns.get_view(key) else { return none }
+    if set == 2 || (set == 0 && b.took.known) { return if b.took.known { "<span title=\"${run_said(b.took)}\">${tokens_said(b.took.all())} tokens</span>" } else { "" } }
+    if set > 1 { return "" }
+    let rate = if set == 1 { b.rate(s.now) } else { -1 }
+    let full = b.full()
+    let more = if b.cut { "+" } else { "" }
+    let (new_, new_t) = if b.whole && set == 1 { ("${rough(b.grown)}$more new", "${count_said(b.grown)} tokens read for the first time or written in this run${if b.cut { ", not counting what was added while its context was shortened" } else { "" }}. What it reads again from the cache is counted when the run ends.") } else { ("\u{A0}", "") }
+    let (rate_, rate_t) = if rate >= 0 { ("${rough(rate)}/min", "New tokens the server recorded in the last minute") } else { ("\u{A0}", "") }
+    let (full_, full_t) = if full >= 0 { ("$full% full", "${count_said(b.used)} of ${count_said(b.most)} tokens of its context are in use") } else { ("\u{A0}", "") }
+    if set == 0 { return if full >= 0 { "<span class=\"f-full\" title=\"$full_t\">$full_</span>" } else { "" } }
+    "<span class=\"f-new\" title=\"$new_t\">$new_</span><span class=\"f-rate\" title=\"$rate_t\">$rate_</span><span class=\"f-full\" title=\"$full_t\">$full_</span>"
+}
+
+/// The line of the graph in a box `wide` by `tall`, newest at the right, and its highest point. A pause leaves a gap.
+pub fn trail_path(trail: Vec<(i64, i64)>, now: i64, wide: f64, tall: f64) -> (str, str, i64) {
+    // A young graph fills its box; from ten minutes on it moves.
+    let long = if trail.is_empty() { TRAIL_LONG } else { now - trail[0].0 }
+    if long < 2 * MINUTE { long = 2 * MINUTE } else if long > TRAIL_LONG { long = TRAIL_LONG }
+    let top: i64 = 1
+    for (_, v) in trail { if v > top { top = v } }
+    let line = ""
+    let area = ""
+    let was: i64 = 0
+    let x0 = 0.0f64
+    let x1 = 0.0f64
+    for (at, v) in trail {
+        let x = wide - (now - at).to_f64() / long.to_f64() * wide
+        if x < 0.0 { continue }
+        let y = tall - v.to_f64() / top.to_f64() * (tall - 3.0) - 1.0
+        if was == 0 || at - was > 20000 {
+            if was != 0 { area.push("L${chart_px(x1)},${chart_px(tall)}L${chart_px(x0)},${chart_px(tall)}Z") }
+            line.push("M${chart_px(x)},${chart_px(y)}")
+            area.push("M${chart_px(x)},${chart_px(y)}")
+            x0 = x
+        } else { line.push("L${chart_px(x)},${chart_px(y)}"); area.push("L${chart_px(x)},${chart_px(y)}") }
+        x1 = x
+        was = at
+    }
+    if was != 0 { area.push("L${chart_px(x1)},${chart_px(tall)}L${chart_px(x0)},${chart_px(tall)}Z") }
+    (line, area, top)
+}
+
+/// The one limit that agents at work are about to meet, or nothing: from 15% left. A plan nobody uses now is not worth a line.
+pub fn App.v_tight(s: App) -> str {
+    let users: Vec<str> = []
+    for o in s.fleet.souls { if o.set > 1 || o.link != std.u64.MAX { continue }; let id = s.threads[o.at].agent.clone(); for a in s.menus.agents { if a.id == id && !users.contains(a.driver) { users.push(a.driver.clone()) } } }
+    let least = 16i64
+    let say = ""
+    for p in s.plans() {
+        if !users.contains(p.driver) { continue }
+        for w in p.windows {
+            let left = pool_left(w)
+            if left >= least { continue }
+            least = left
+            let ends: i64 = 0
+            for raw in w.raws { let e = iso_ms(json_text(raw, "resetsAt")); if e > s.now && (ends == 0 || e < ends) { ends = e } }
+            say = "<b>${esc(pool_name(p.driver))}</b> ${if left <= 0 { "has used up its ${esc(limit_said(w.label))} limit" } else { "has $left% of its ${esc(limit_said(w.label))} limit left" }}.${if ends > 0 { " It resets in ${left_said(ends - s.now)}." } else { "" }}"
+        }
+    }
+    if say.is_empty() { "" } else { "<button type=\"button\" class=\"f-tight\" data-act=\"page\" data-id=\"usage\">$say</button>" }
+}
+
+/// The use of all agents, above the groups: now, today, and what the plans have left.
+pub fn App.v_usage_view(s: App) -> str {
+    let n = s.burn_sum("", .None)
+    let l: view Ledger = s.fleet.burn
+    if !s.fleet.fold.figures { return s.v_tight() }
+    let now = if n.known > 0 { rough(n.rate) } else { "0" }
+    let known = n.known > 0
+    let day = l.sum.tokens()
+    let fresh = day - l.sum.cached
+    let pools = s.plans()
+    let (line, area, top) = trail_path(l.trail, s.now, 240.0, 34.0)
+    let graph = "<svg class=\"f-trail\" viewBox=\"0 0 240 34\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"The last ten minutes, at most ${rough(top)} a minute\"><path class=\"f-base\" d=\"M0,33.5H240\"></path><path class=\"f-area\" d=\"$area\"></path><path class=\"f-line\" d=\"$line\"></path></svg>"
+    let first = "<div class=\"f-cell f-now\" title=\"Tokens that working agents read for the first time or wrote in the last minute, over the last ten minutes. What they read again from the cache is not in it.\"><p>${if known || s.fleet.flow.busy == 0 { "<b>$now</b> new tokens a minute" } else { "<b>…</b> new tokens a minute" }}</p>$graph</div>"
+    // It holds its place until a machine answered, or for eight seconds when none may.
+    let waits = l.today_at.is_empty()
+    for (_, at) in l.today_at.entries() { if at - s.now > 592000 { waits = true } }
+    let second = if l.today.is_empty() && waits { "<div class=\"f-cell f-day\"><p>Counting today</p></div>" } else { "" }
+    if day > 0 {
+        let bar = ""
+        let names = ""
+        let at: u64 = 0
+        let rest = day
+        for m in l.sum.models {
+            if at >= 3 || m.tokens * 100 < day { break }
+            rest -= m.tokens
+            let name = if s.models.get_view("${user_field(m.agent, 3)}/${m.id}") is .Some(x) { x.name.clone() } else { model_said(m.id) }
+            bar.push("<i style=\"flex-grow:${m.tokens * 1000 / day + 1}\" data-n=\"$at\"></i>")
+            names.push("<span data-n=\"$at\">${esc(name)} ${(m.tokens * 100 + day / 2) / day}%</span>")
+            at += 1
+        }
+        if rest * 100 > day { bar.push("<i style=\"flex-grow:${rest * 1000 / day + 1}\" data-n=\"3\"></i>"); names.push("<span data-n=\"3\">Others ${(rest * 100 + day / 2) / day}%</span>") }
+        second = "<button type=\"button\" class=\"f-cell f-day\" data-act=\"page\" data-id=\"usage\" title=\"${tokens_said(l.sum.cached)} read again from the cache, ${tokens_said(l.sum.input + l.sum.made)} read for the first time, ${tokens_said(l.sum.out)} written, ${tokens_said(l.sum.think)} of that thinking. All use the agents' own files record on ${if l.today.len() > 1 { "these machines" } else { "this machine" }}, T3 Code or not.\"><p><b>${tokens_said(day)}</b> tokens today, ${tokens_said(fresh)} new</p><div class=\"f-split\">$bar</div><p class=\"f-names\">$names</p></button>"
+    }
+    let third = ""
+    // A limit nobody has touched says nothing, unless none was touched.
+    let used = false
+    for p in pools { for w in p.windows { if pool_left(w) < 100 { used = true } } }
+    for p in pools {
+        let parts = ""
+        let k: u64 = 0
+        for w in p.windows {
+            let left = pool_left(w)
+            if k >= 2 { break }
+            if used && left >= 100 { continue }
+            k += 1
+            let ends: i64 = 0
+            for raw in w.raws { let e = iso_ms(json_text(raw, "resetsAt")); if e > s.now && (ends == 0 || e < ends) { ends = e } }
+            parts.push("<span class=\"f-left\"${if left <= 15 { " data-low=\"\"" } else { "" }} title=\"${esc(w.label)}: $left% left${if ends > 0 { ", starts again in ${left_said(ends - s.now)}" } else { "" }}\"><b>$left%</b> ${esc(limit_said(w.label))}</span>")
+        }
+        if k > 0 { third.push("<p class=\"f-plan\"><b>${esc(pool_name(p.driver))}</b><span>$parts</span></p>") }
+    }
+    if !third.is_empty() { third = "<div class=\"f-cell f-plans\"><p>Left of your plans</p>$third</div>" }
+    "<div class=\"f-cells\">$first$second$third</div>"
+}
+
+priv fn pool_name(driver: str) -> str { if driver == "claudeAgent" { return "Claude" }; let at = user_driver(driver); if at == std.u64.MAX { driver.clone() } else { user_field(at, 1) } }
+
+/// What is left of a limit, on average over the accounts that have it.
+priv fn pool_left(w: LimitWindow) -> i64 { let n = w.raws.len().to_i64(); if n == 0 { return 100 }; let sum: i64 = 0; for r in w.raws { sum += window_left(r) }; (sum + n / 2) / n }

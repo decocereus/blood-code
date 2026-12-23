@@ -1,0 +1,265 @@
+/// Prompts set aside for later. They lie in the browser where T3 Code keeps its own, so both show the same ones.
+namespace hemo
+
+pub struct StashFile { id: str, name: str, mime: str, size: i64, up: str, source: str }
+
+/// One stashed prompt without its pictures' bytes. `shots` are addresses of small copies.
+pub struct Stashed { id: str, at: i64, text: str, secret: str, shots: Vec<str>, files: Vec<StashFile>, homes: Vec<str>, dropped: Vec<str>, unread: Vec<str>, pending: i64, refs: Vec<str> }
+
+pub struct Stash { list: Vec<Stashed>, open: bool, hot: str, beat: i64, busy: bool, was: str, wait: str }
+
+pub fn Stash.new() -> Stash { Stash { list: [], open: false, hot: "", beat: 0, busy: false, was: "", wait: "" } }
+
+priv fn stash_names(raw: str) -> Vec<str> { let out: Vec<str> = []; for (_, x) in json_each(raw) { out.push(unquoted(x)) }; out }
+
+priv fn stash_read(raw: str) -> Stashed {
+    let files: Vec<StashFile> = []
+    let homes: Vec<str> = []
+    for (_, f) in json_each(json_at(raw, "files")) {
+        files.push(StashFile { id: json_text(f, "id"), name: json_text(f, "name"), mime: json_text(f, "mimeType"), size: json_i64(f, "sizeBytes"), up: json_text(f, "attachmentId"), source: json_at(f, "source") })
+        homes.push(json_text(f, "environmentId"))
+    }
+    let refs: Vec<str> = []
+    for (_, r) in json_each(json_at(raw, "records")) { refs.push(r.clone()) }
+    Stashed { id: json_text(raw, "id"), at: iso_ms(json_text(raw, "createdAt")), text: json_text(raw, "prompt"), secret: json_text(raw, "secretEnvironmentId"), shots: stash_names(json_at(raw, "shots")), files, homes, dropped: stash_names(json_at(raw, "droppedImageNames")), unread: stash_names(json_at(raw, "unreadableImageNames")), pending: json_i64(raw, "pendingImageCount"), refs }
+}
+
+/// What a row says: the first letters of the prompt, or what is attached to it.
+pub fn stash_line(e: Stashed) -> str {
+    let plain = said_plain(e.text)
+    let out = ""
+    let gap = false
+    let n: i64 = 0
+    for c in plain.trim().chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { gap = true; continue }
+        if gap { out.push(" "); n += 1; gap = false }
+        if n >= 90 { return "${out.trim()}…" }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    if !out.is_empty() { return out }
+    let shots = e.shots.len() + e.dropped.len() + e.unread.len() + e.pending.to_u64()
+    let all = shots + e.files.len()
+    let end = if all == 1 { "" } else { "s" }
+    if all == 0 { "(empty)" } else if shots > 0 && !e.files.is_empty() { "($all attachment$end)" } else if shots > 0 { "($all image$end)" } else { "($all file$end)" }
+}
+
+/// Without the space at its end; space at the start can be code.
+priv fn stash_end(t: str) -> str { let n = t.len(); while n > 0 && (t.byte(n - 1) == ' ' || t.byte(n - 1) == '\n' || t.byte(n - 1) == '\t') { n -= 1 }; t[0..n].clone() }
+
+// Setting aside
+
+/// ⌘S: the draft goes to the stash. With nothing written the only stashed prompt comes back, or the list opens.
+pub fn App.stash_key(mut s: App) {
+    if s.asking() { s.stash_turn(); return }
+    if s.menus.aid.busy > 0 { s.work_tell("Still compressing a pasted image.\nStash again once it finishes compressing.", "info"); return }
+    if s.nothing() {
+        if s.comp.stash.list.len() == 1 && s.comp.stash.list[0].pending == 0 { let id = s.comp.stash.list[0].id.clone(); s.stash_back(id) } else { s.stash_turn() }
+        return
+    }
+    if s.comp.stash.busy { return }
+    // A queued message whose files or chips the stash cannot hold stays where it is.
+    if !s.talk.editing.is_empty() && s.talk.letters.get_view(s.talk.editing) is .Some(m) { if inner(m, "attachments").len() > 2 || !inner(m, "context").is_empty() { return } }
+    for h in s.menus.held { if h.up.is_empty() && !h.image { s.work_tell("Wait for file uploads before stashing this prompt", "error"); return } }
+    let here = s.machine_id()
+    let text = stash_end(s.draft)
+    // A chip at the very end needs a space after it to be read as one.
+    if text.ends_with(")") && text.contains("](t3-context://") { text.push(" ") }
+    let files: Vec<str> = []
+    let shots: Vec<str> = []
+    for h in s.menus.held {
+        let source = if h.source.is_empty() { "" } else { ",\"source\":${h.source}" }
+        let base = "{\"id\":${quote(h.key)},\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}$source"
+        if h.image { shots.push("$base}") } else { files.push("$base,\"attachmentId\":${quote(h.up)},\"environmentId\":${quote(here)}}") }
+    }
+    let refs: Vec<str> = []
+    for r in s.menus.fill.refs { if text.contains("/${field(r, "contextId")})") && !refs.contains(r) { refs.push(r.clone()) } }
+    let id = "blood-${s.nonce}-${s.now}-${s.next}"
+    let secret = if text.contains("secret") && text.contains(".t3/") { ",\"secretEnvironmentId\":${quote(here)}" } else { "" }
+    s.comp.stash.busy = true
+    s.comp.stash.was = s.draft.clone()
+    s.dom.tell('J', "stash-put", "{\"id\":\"$id\",\"createdAt\":\"${iso(s.now)}\",\"prompt\":${quote(text)}$secret,\"attachments\":[${keep_list(shots)}]${if files.is_empty() { "" } else { ",\"files\":[${keep_list(files)}]" }},\"droppedImageNames\":[],\"unreadableImageNames\":[],\"pendingImageCount\":0${if refs.is_empty() { "" } else { ",\"records\":[${keep_list(refs)}]" }}}")
+}
+
+/// The browser kept it, or could not.
+priv fn App.stash_kept(mut s: App, how: str, more: str) {
+    s.comp.stash.busy = false
+    match how {
+        "full" => { s.work_tell("Stash is full\nThe stash holds 100 prompts. Restore or delete one to make room; the composer was left as-is.", "warning"); return },
+        "bad" => { s.work_tell("Could not stash this prompt\nBrowser storage rejected the write, so the composer was left as-is. Free up site data and try again.", "error"); return },
+        "memory" => s.work_tell("Stashed prompt will not survive a reload\nBrowser storage is unavailable, so this stash is kept in memory only for this session.", "warning"),
+        _ => {},
+    }
+    if !more.is_empty() { s.work_tell("Some images were not stashed\n$more", "warning") }
+    s.comp.stash.beat += 1
+    if s.draft != s.comp.stash.was { return }
+    if !s.talk.editing.is_empty() {
+        // The queued message moves: it leaves the queue once it is safe in the stash.
+        let run = s.talk.editing.clone()
+        s.menus.held = []
+        let _ = s.queue_event("talk-queue-drop", run, "")
+        if !s.talk.editing.is_empty() { let _ = s.queue_event("talk-queue-cancel", run, "") }
+        return
+    }
+    // The files' uploads belong to the stashed prompt now; pictures are kept as bytes, so theirs can go.
+    for h in s.menus.held { if h.image && !h.up.is_empty() { let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(h.up)}}") } }
+    s.menus.held = []
+    s.menus.fill.refs = []
+    s.draft = ""
+    s.dom.tell('J', "drop-files", "")
+    s.dom.tell('C', "", "")
+}
+
+// Bringing back
+
+priv fn App.stash_turn(mut s: App) { s.comp.stash.open = !s.comp.stash.open; s.comp.stash.hot = if s.comp.stash.list.is_empty() { "" } else { s.comp.stash.list[0].id.clone() } }
+
+priv fn App.stash_at(s: App, id: str) -> u64 { for i in 0..s.comp.stash.list.len() { if s.comp.stash.list[i].id == id { return i } }; std.u64.MAX }
+
+priv fn App.stash_no(mut s: App, e: Stashed) -> bool {
+    let here = s.machine_id()
+    if (!e.secret.is_empty() && e.secret != here) || e.homes.any({ h => h != here }) { s.work_tell("Stashed files belong to another environment\nRestore this prompt in the environment that received its files.", "error"); return true }
+    for r in e.refs { if field(r, "kind") == "thread" { let home = field(r, "environmentId"); if !home.is_empty() && home != here && !s.reached(home) { s.work_tell("Stashed thread mentions belong to another environment\nRestore this prompt in an environment that can read those threads.", "error"); return true } } }
+    if s.asking() {
+        if e.refs.any({ r => field(r, "kind") == "environment" }) { s.work_tell("Stashed machines can't go in an answer\nRestore this prompt after the agent's question is answered.", "error") } else { s.work_tell("Restore this prompt after the agent's question is answered.", "error") }
+        return true
+    }
+    if e.pending > 0 { s.work_tell("Restore this prompt once its images are saved.", "info"); return true }
+    false
+}
+
+priv fn App.stash_back(mut s: App, id: str) {
+    let i = s.stash_at(id)
+    if i == std.u64.MAX { return }
+    let e = s.comp.stash.list[i].clone()
+    if s.stash_no(e) { return }
+    s.comp.stash.open = false
+    s.menus.focus = "draft"
+    // Only the browser has the pictures; it takes the prompt out of the stash and hands it over whole.
+    s.dom.tell('J', "stash-take", id)
+}
+
+/// The prompt came out of the stash: `raw` is it, with an address for each picture.
+priv fn App.stash_came(mut s: App, raw: str, durable: bool) {
+    let e = stash_read(raw)
+    if !durable { s.work_tell("Restored prompt may reappear in the stash\nBrowser storage rejected the update, so this entry could still be there after a reload.", "warning") }
+    for r in e.refs { if !s.menus.fill.refs.contains(r) { s.menus.fill.refs.push(r.clone()) } }
+    let text = e.text.clone()
+    let over: Vec<str> = []
+    for f in e.files {
+        if s.held_at(f.id) != std.u64.MAX { continue }
+        if s.menus.held.len() >= 100 { over.push(f.name.clone()); text = stash_cut(text, "file_${f.id}"); continue }
+        if !text.contains("/file_${f.id})") { text.push("${if text.is_empty() || text.ends_with(" ") { "" } else { " " }}[${f.name.replace("[", " ").replace("]", " ")}](t3-context://v1/file/file_${f.id}) ") }
+        s.menus.held.push(Held { key: f.id.clone(), name: f.name.clone(), mime: f.mime.clone(), size: f.size, url: "", image: false, chip: true, seen: false, up: f.up.clone(), pct: -1, bad: "", source: f.source.clone() })
+        let _ = s.ask("comp:file:${f.id}", "assets.createUrl", "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":${quote(f.up)}}}")
+    }
+    for (_, a) in json_each(json_at(raw, "attachments")) {
+        let key = json_text(a, "id")
+        let name = json_text(a, "name")
+        if s.held_at(key) != std.u64.MAX { continue }
+        if s.menus.held.len() >= 100 { over.push(name.clone()); text = stash_cut(text, "image_$key"); continue }
+        let h = Held { key: key.clone(), name: name.clone(), mime: json_text(a, "mimeType"), size: json_i64(a, "sizeBytes"), url: json_text(a, "url"), image: true, chip: text.contains("/image_$key)"), seen: false, up: "", pct: -1, bad: "", source: json_at(a, "source") }
+        let _ = s.ask("menus:up:$key", "attachments.createUploadUrl", "{\"type\":\"image\",\"name\":${quote(name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+        s.menus.held.push(move h)
+    }
+    let all = if s.draft.trim().is_empty() { text } else if text.is_empty() { s.draft.clone() } else { "${stash_end(s.draft)}\n\n$text" }
+    s.draft = all.clone()
+    let html = s.draft_html(all)
+    s.dom.tell('J', "draft-chips", html)
+    let why: Vec<str> = []
+    if !e.dropped.is_empty() { why.push("${joined(e.dropped, ", ")} exceeded the stash size limit when this prompt was saved.") }
+    if !e.unread.is_empty() { why.push("${joined(e.unread, ", ")} could not be read when this prompt was saved.") }
+    if !over.is_empty() { why.push("${joined(over, ", ")} could not be restored: the composer is at its 100-attachment limit.") }
+    if !why.is_empty() { s.work_tell("Some attachments were not restored\n${joined(why, " ")}", "warning") }
+}
+
+/// Text without the chip that stands for this file.
+priv fn stash_cut(text: str, id: str) -> str {
+    let mark = text.find("/$id)") ?? return text.clone()
+    let open = text[0..mark].rfind("[") ?? return text.clone()
+    let from = if open > 0 && text[open - 1..open] == "!" { open - 1 } else { open }
+    "${text[0..from]}${text[mark + id.len() + 2..text.len()]}"
+}
+
+priv fn App.stash_drop(mut s: App, id: str) {
+    let i = s.stash_at(id)
+    if i == std.u64.MAX { return }
+    let e = s.comp.stash.list[i].clone()
+    let here = s.machine_id()
+    for k in 0..e.files.len() { if e.homes[k] == here { let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(e.files[k].up)}}") } }
+    if s.comp.stash.list.len() == 1 { s.comp.stash.open = false }
+    else if s.comp.stash.hot == id { let next = if i + 1 < s.comp.stash.list.len() { i + 1 } else { 0 }; s.comp.stash.hot = s.comp.stash.list[next].id.clone() }
+    s.dom.tell('J', "stash-drop", id)
+}
+
+pub fn App.stash_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "comp-stash" => { s.comp.stash.list = []; for (_, e) in json_each(value) { s.comp.stash.list.push(stash_read(e)) } },
+        "comp-stash-kept" => s.stash_kept(id, value),
+        "comp-stash-came" => s.stash_came(value, id != "bad"),
+        "comp-stash-stuck" => s.work_tell("Stash entry may come back\nBrowser storage rejected the delete, so this prompt could reappear after a reload.", "warning"),
+        "comp-stash-open" => s.stash_turn(),
+        "comp-stash-back" => s.stash_back(id),
+        "comp-stash-drop" => s.stash_drop(id),
+        "comp-stash-hot" => { s.comp.stash.hot = id.clone() },
+        "comp-stash-press" => {
+            if !s.comp.stash.open { return true }
+            let n = s.comp.stash.list.len()
+            let at = s.stash_at(s.comp.stash.hot)
+            match id {
+                "Escape" => { s.comp.stash.open = false },
+                "ArrowDown" => { if n > 0 { s.comp.stash.hot = s.comp.stash.list[if at == std.u64.MAX { 0 } else { (at + 1) % n }].id.clone() } },
+                "ArrowUp" => { if n > 0 { s.comp.stash.hot = s.comp.stash.list[if at == std.u64.MAX || at == 0 { n - 1 } else { at - 1 }].id.clone() } },
+                "Enter" => { if at != std.u64.MAX { let e = s.comp.stash.hot.clone(); s.stash_back(e) } },
+                "Backspace" => { if at != std.u64.MAX { let e = s.comp.stash.hot.clone(); s.stash_drop(e) } },
+                _ => {},
+            }
+            s.dom.tell('J', "stash-reveal", "")
+        },
+        _ => { return false },
+    }
+    true
+}
+
+// Drawing
+
+/// The tab at the shoulder of the message box, there while something is stashed.
+pub fn App.v_stash_badge(s: App) -> str {
+    let st: view Stash = s.comp.stash
+    let n = st.list.len()
+    if n == 0 { return "" }
+    let beat = if st.beat == 0 { "" } else if st.beat % 2 == 0 { " animate-stash-pulse-row-alt" } else { " animate-stash-pulse-row" }
+    let pulse = if st.beat == 0 { "" } else { " animate-stash-pulse-count transition-[opacity,translate] duration-180 ease-out starting:translate-y-0.5 starting:opacity-0 motion-reduce:transition-none" }
+    let tone = if st.open { "pointer-events-none text-foreground" } else { "text-muted-foreground hover:text-foreground" }
+    "<div data-composer-banner-surface=\"attached\" data-variant=\"default\" class=\"${n_root("default", false, true).replace(" @container ", " w-fit max-w-full flex-none ")} ml-auto\" data-slot=\"composer-banner\" data-composer-banner-width=\"content\" data-composer-shoulder-tab=\"\"><button type=\"button\" data-act=\"comp-stash-open\" class=\"$A_ROW transition-colors duration-200 $tone$beat\" data-composer-banner-row=\"true\" data-composer-banner-layout=\"inline\" data-prompt-stash-badge=\"true\" aria-label=\"Stashed prompts: $n. Open stash.\" aria-expanded=\"${yes(st.open)}\"><span aria-hidden=\"true\" data-slot=\"composer-banner-icon\" class=\"$N_ICON\">${icon("bookmark", "")}</span><span data-slot=\"composer-banner-content\" class=\"$A_BODY\">Stash</span><span data-slot=\"composer-banner-actions\" class=\"$A_ACTS\"><span data-k=\"beat:${st.beat}\" class=\"inline-flex min-w-(--composer-banner-icon-column,1em) flex-none justify-center font-medium tabular-nums text-muted-foreground$pulse\">$n</span></span></button></div>"
+}
+
+/// The open stash: a drawer over what is tucked above the message box.
+pub fn App.v_stash_drawer(s: App) -> str {
+    let st: view Stash = s.comp.stash
+    if !st.open { return "" }
+    let rows = ""
+    if st.list.is_empty() {
+        let key = s.key_said("composer.stash")
+        rows = "<li class=\"$A_ROW\" data-composer-banner-row=\"true\" data-composer-banner-layout=\"inline\"><span aria-hidden=\"true\" data-slot=\"composer-banner-icon\" class=\"$N_ICON\"></span><span data-slot=\"composer-banner-content\" class=\"$A_BODY text-muted-foreground\">Nothing stashed yet.${if key.is_empty() { "" } else { " Press ${esc(key)} with a prompt in the composer to stash it." }}</span></li>"
+    }
+    for e in st.list {
+        let line = stash_line(e)
+        let hot = e.id == st.hot
+        let more = ""
+        let lost = e.dropped.len() + e.unread.len()
+        if e.pending > 0 { more.push("<span class=\"shrink-0 text-muted-foreground\">saving ${e.pending} image${if e.pending == 1 { "" } else { "s" }}…</span>") }
+        else if lost > 0 { more.push("<span class=\"shrink-0 text-warning-foreground\">$lost image${if lost == 1 { "" } else { "s" }} dropped</span>") }
+        if !e.shots.is_empty() {
+            let shots = ""
+            for i in 0..(if e.shots.len() > 3 { 3 } else { e.shots.len() }) { shots.push("<img src=\"${esc(e.shots[i])}\" alt=\"\" aria-hidden=\"true\" class=\"size-4 rounded border border-border/70 object-cover\">") }
+            more.push("<span class=\"flex shrink-0 items-center -space-x-1.5\">$shots</span>")
+        }
+        if !e.files.is_empty() { more.push("<span class=\"flex shrink-0 items-center gap-1 text-muted-foreground\">${icon("file", "size-3")}${e.files.len()}</span>") }
+        more.push("<time datetime=\"${iso(e.at)}\" class=\"shrink-0 text-muted-foreground tabular-nums max-sm:hidden\">${since(e.at, s.now)}</time>")
+        more.push("<button type=\"button\" class=\"$A_ONE z-10\" data-slot=\"button\" data-act=\"comp-stash-drop\" data-id=\"${esc(e.id)}\" aria-label=\"Delete stashed prompt\">${icon("x", "size-3.5")}</button>")
+        rows.push("<li data-k=\"stash:${esc(e.id)}\" data-stash-entry=\"${esc(e.id)}\"${if hot { " data-highlighted=\"\"" } else { "" }} class=\"$A_ROW relative rounded-sm${if hot { " bg-accent text-accent-foreground forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2" } else { "" }}\" data-composer-banner-row=\"true\" data-composer-banner-layout=\"inline\"><span aria-hidden=\"true\" data-slot=\"composer-banner-icon\" class=\"$N_ICON\">${icon("file-text", "")}</span><span data-slot=\"composer-banner-content\" class=\"$A_BODY\"><button type=\"button\" class=\"min-w-0 flex-1 cursor-pointer truncate text-start text-foreground/80 outline-none before:absolute before:inset-0 before:rounded-sm focus-visible:before:ring-2 focus-visible:before:ring-inset focus-visible:before:ring-ring\" data-stash-restore=\"${esc(e.id)}\" data-act=\"comp-stash-back\" data-id=\"${esc(e.id)}\" dir=\"auto\" aria-label=\"Restore stashed prompt: ${esc(line)}\">${esc(line)}</button></span><span data-slot=\"composer-banner-actions\" class=\"$A_ACTS\">$more</span></li>")
+    }
+    let chevron = "<span aria-hidden=\"true\" class=\"$A_ONE pointer-events-none\" data-slot=\"button\">${icon("chevron-down", "size-3.5")}</span>"
+    "<div class=\"relative\"><div class=\"absolute inset-x-0 bottom-0\"><div data-slot=\"composer-banner-attachment\" class=\"$A_ATT\"><div data-composer-banner-surface=\"attached\" data-variant=\"default\" class=\"${n_root("default", false, false)} flex min-h-0 flex-col focus:outline-none after:shrink-0\" data-slot=\"composer-banner\" data-composer-banner-width=\"fill\" tabindex=\"-1\" data-composer-stash-drawer=\"true\"><button type=\"button\" data-act=\"comp-stash-open\" class=\"$A_ROW\" data-composer-banner-row=\"true\" data-composer-banner-layout=\"inline\" aria-label=\"Close stash\" aria-expanded=\"true\"><span aria-hidden=\"true\" data-slot=\"composer-banner-icon\" class=\"$N_ICON\">${icon("bookmark", "")}</span><span data-slot=\"composer-banner-content\" class=\"$A_BODY text-muted-foreground\">Stash</span><span data-slot=\"composer-banner-actions\" class=\"$A_ACTS\"><span class=\"inline-flex min-w-(--composer-banner-icon-column,1em) flex-none justify-center font-medium tabular-nums text-muted-foreground\">${st.list.len()}</span>$chevron</span></button><div class=\"h-auto max-h-[min(24rem,40dvh)] overflow-y-auto overscroll-contain\"><ul role=\"list\" aria-label=\"Stashed prompts\" class=\"grid gap-px\">$rows</ul></div></div></div></div></div>"
+}

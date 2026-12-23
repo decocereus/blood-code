@@ -1,0 +1,216 @@
+/// Files that came with a message, in a tab beside the thread, and files of the draft in a window over the page.
+/// Such a file goes by a path of its own that says everything about it: `given:<id>`, its size and type, and its name at the end.
+namespace hemo
+
+/// `id` is the server's, or `draft-<key>` for a file that has not been sent.
+pub struct Given { id: str, name: str, mime: str, size: i64 }
+
+/// What the open file does now: it is being saved or added to the chat, and the addresses of files of the draft.
+pub struct GivenBusy { saves: bool, adds: bool, local: Map<str, str> }
+pub fn GivenBusy.new() -> GivenBusy { GivenBusy { saves: false, adds: false, local: Map.new() } }
+
+pub fn is_given(path: str) -> bool { path.starts_with("given:") }
+
+pub fn Given.path(g: Given) -> str { "given:${g.id}\t${g.size}\t${g.mime.replace("/", "|")}\t/${g.name.replace("/", "-").replace("\n", " ").replace("\t", " ")}" }
+
+pub fn given_file(path: str) -> Given {
+    let bits: Vec<str> = []
+    for b in path.split("\t") { bits.push(b.clone()) }
+    while bits.len() < 4 { bits.push("") }
+    Given { id: bits[0].replace("given:", ""), size: bits[1].parse_i64() ?? 0, mime: bits[2].replace("|", "/"), name: base_of(bits[3]) }
+}
+
+priv fn Given.of_draft(g: Given) -> bool { g.id.starts_with("draft-") }
+priv fn Given.key(g: Given) -> str { if g.of_draft() { g.id[6..g.id.len()].clone() } else { "" } }
+
+/// The kind of a file whose name says nothing, by its type.
+pub fn given_kind(path: str) -> str {
+    if !is_given(path) { return "text" }
+    let mime = lower(given_file(path).mime)
+    match mime {
+        "application/pdf" => "pdf", "text/html" => "html", "text/markdown" => "markdown", "text/csv" | "text/tab-separated-values" => "table"
+        "application/zip" | "application/gzip" | "application/x-tar" => "archive", "application/vnd.sqlite3" | "application/x-sqlite3" => "sqlite"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/bmp" | "image/svg+xml" => "image"
+        _ => if mime.starts_with("video/") { "video" } else if mime.starts_with("audio/") { "audio" } else { "text" },
+    }
+}
+
+/// What the server is asked for.
+pub fn given_wants(path: str) -> str { let g = given_file(path); "{\"_tag\":\"attachment\",\"attachmentId\":${quote(g.id)},\"fileName\":${quote(g.name)},\"mimeType\":${quote(g.mime)},\"disposition\":\"inline\"}" }
+
+/// Starts reading what the view needs: an address first, then the text or the picture behind it.
+pub fn App.given_ask(mut s: App, path: str) {
+    if s.panel.files.cwd.is_empty() { return }
+    let k = s.look_file(path)
+    let g = given_file(path)
+    if g.of_draft() && s.panel.looks.list[k].url.is_empty() {
+        s.panel.looks.list[k].asked = true
+        s.panel.looks.list[k].url = s.panel.given.local.lookup(g.key()) ?? ""
+        if s.panel.looks.list[k].url.is_empty() { s.panel.looks.list[k].stage = "failed"; s.panel.looks.list[k].code = "document-unavailable"; return }
+        s.look_read(k)
+    } else { s.look_ask(k) }
+    s.given_take(path)
+}
+
+/// Puts a picture in its place once its address is known, and reads the source of a page that is shown as text.
+pub fn App.given_take(mut s: App, path: str) {
+    let (k, i) = (s.look_file(path), s.sheet_at(path))
+    let url = s.panel.looks.list[k].url.clone()
+    if url.is_empty() || s.panel.files.sheets[i].asked { return }
+    let kind = look_kind(path)
+    if kind == "image" { s.panel.files.sheets[i].asked = true; s.panel.files.sheets[i].picture = url; s.panel.files.sheets[i].here = true; s.panel.files.version += 1 }
+    else if kind == "html" && s.panel.files.sheets[i].plain { s.panel.files.sheets[i].asked = true; s.given_read(k, url) }
+}
+
+priv fn App.given_read(mut s: App, k: u64, url: str) {
+    s.dom.tell('J', "look-open", "{\"key\":${quote(s.panel.looks.list[k].key)},\"url\":${quote(url)},\"name\":${quote(base_of(s.panel.looks.list[k].path))},\"how\":\"text\",\"limit\":0,\"part\":1048576}")
+}
+
+/// Texts that are drawn whole are read up to a megabyte. Others are read as far as they go.
+pub fn given_part(path: str) -> i64 { match look_kind(path) { "markdown" | "mermaid" => if is_given(path) { 1048576 } else { 0 }, _ => 0 } }
+
+/// The text has arrived. `part` says that there is more of it.
+pub fn App.given_said(mut s: App, path: str, part: bool) {
+    let i = s.sheet_at(path)
+    s.panel.files.sheets[i].here = true
+    // Nobody may write in it.
+    s.panel.files.sheets[i].cut = true
+    s.panel.files.sheets[i].tried = if part { "part" } else { "" }
+    s.panel.files.version += 1
+}
+
+/// The view, when it is not drawn like a file of the project.
+pub fn App.v_given_view(s: App, path: str, i: u64) -> str {
+    let k = s.look_index("${s.panel.files.cwd}\t$path")
+    if k == std.u64.MAX { return look_loading() }
+    let l: view Look = s.panel.looks.list[k]
+    let g = given_file(path)
+    if l.stage == "failed" {
+        if l.code == "document-unavailable" || l.code == "read-failed" { return look_failure(if l.code == "read-failed" { "The file could not be loaded. Try again." } else { "The attachment is unavailable." }, "", "panel-given-again", "Try again") }
+        if !is_bytes(l.kind) && l.kind != "html" { return look_none(look_why(l.code), true) }
+    }
+    if l.kind == "video" && l.stage != "failed" {
+        if l.url.is_empty() { return look_loading() }
+        return "<div class=\"flex min-h-0 flex-1 items-center justify-center bg-black\"><video data-k=\"${esc(l.url)}\" data-given-clip=\"${esc(path)}\" controls=\"\" playsinline=\"\" src=\"${esc(l.url)}\" aria-label=\"${esc(g.name)}\" class=\"max-h-full max-w-full\"></video></div>"
+    }
+    if l.kind == "video" || (l.kind == "audio" && l.stage == "failed") { return look_failure("Unable to load ${l.kind}.", "", "panel-given-again", "Try again") }
+    if !s.panel.files.sheets[i].error.is_empty() { return look_failure(s.panel.files.sheets[i].error, "", "panel-given-again", "Try again") }
+    ""
+}
+
+/// Over a text of which only the start is shown.
+pub fn App.given_note(s: App, path: str) -> str {
+    let i = s.sheet_now()
+    if i == std.u64.MAX || s.panel.files.sheets[i].tried != "part" || looks_at(path, s.panel.files.sheets[i].plain) { return "" }
+    let n = given_file(path).size
+    look_notice("Preview limited to the first 1 MB${if n > 0 { " of a ${commas(n)} byte file" } else { "" }}. Save the file to read it in full.")
+}
+
+/// `4 KB`, as it is written beside the name.
+pub fn given_size(n: i64) -> str { if n <= 0 { "" } else { look_size(n) } }
+
+priv fn given_act(label: str, act: str, id: str, mark: str, off: bool) -> str { v_button("ghost:icon-sm", act, id, "aria-label=\"$label\" title=\"$label\"${if off { " disabled=\"\"" } else { "" }}", icon(mark, "size-3.5")) }
+priv fn given_turn(label: str, act: str, mark: str, on: bool) -> str { v_button("ghost:icon-sm", act, "", "aria-label=\"$label\" title=\"$label\" aria-pressed=\"$on\"${if on { " data-pressed=\"\"" } else { "" }}", icon(mark, "size-3.5")) }
+
+/// Where it is from, its name and size, and what can be done with it.
+pub fn App.v_given_bar(mut s: App, path: str) -> str {
+    let g = given_file(path)
+    let i = s.sheet_at(path)
+    let k = s.look_index("${s.panel.files.cwd}\t$path")
+    let f: view Sheet = s.panel.files.sheets[i]
+    let kind = look_kind(path)
+    let lost = k == std.u64.MAX || s.panel.looks.list[k].stage == "failed" || !f.error.is_empty()
+    let text = !is_bytes(kind) && kind != "image" && !looks_at(path, f.plain) && f.here && !lost
+    let raw = text && (f.plain || !has_source(kind))
+    let h = std.bytes.Bytes.new()
+    h.push_str("<div class=\"flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-background px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent\" data-surface-subheader=\"true\"><div class=\"flex min-w-0 flex-1 items-center text-xs\"><span class=\"shrink-0 px-0.5 text-muted-foreground\">${if g.of_draft() { "Draft" } else { "Attachment" }}</span>${icon("chevron-right", "mx-1 size-3.5 shrink-0 text-muted-foreground/60")}<span aria-current=\"page\" dir=\"auto\" class=\"min-w-0 truncate px-0.5 font-medium text-foreground\">${esc(g.name)}</span>")
+    if g.size > 0 { h.push_str("<span class=\"ml-2 shrink-0 text-muted-foreground\">${given_size(g.size)}</span>") }
+    h.push_str("</div>")
+    if raw { h.push_str(given_turn(if s.panel.files.nowrap { "Enable word wrap" } else { "Disable word wrap" }, "panel-file-wrap", "text-wrap", !s.panel.files.nowrap)) }
+    if has_source(kind) { let (label, look) = source_toggle(kind, f.plain); h.push_str(given_turn(label, "panel-file-page", look, !f.plain)) }
+    if text { h.push_str(given_act(if f.tried == "part" { "Copy preview" } else { "Copy contents" }, "panel-file-copy", "", "copy", false)) }
+    if k != std.u64.MAX && !s.panel.looks.list[k].url.is_empty() {
+        h.push_str(given_act(if s.panel.given.saves { "Preparing file…" } else { "Save file" }, "panel-given-save", path, "download", s.panel.given.saves))
+        if !g.of_draft() && !s.panel.alone { h.push_str(given_act("Add to chat", "panel-given-add", path, "message-square-plus", s.panel.given.adds)) }
+    }
+    if g.of_draft() { h.push_str(given_act("Remove from draft", "panel-given-off", g.key(), "trash-2", false)); h.push_str(given_act("Close", "layer-close", "", "x", false)) }
+    h.push_str("</div>")
+    h.to_str() ?? ""
+}
+
+/// The window over the page that shows a file of the draft.
+pub fn App.v_given_over(s: App) -> str {
+    let name = given_file(s.kit.about).name
+    "<div>${p_menus_back()}<div class=\"fixed inset-0 z-50 grid grid-rows-[1fr_auto_3fr] justify-items-center p-4\" data-slot=\"dialog-viewport\" data-act=\"layer-close\"><div role=\"dialog\" tabindex=\"-1\" aria-label=\"${esc(name)}\" data-slot=\"dialog-popup\" data-act=\"live-stay\" class=\"dropdown-glass relative row-start-2 flex min-h-0 w-full min-w-0 flex-col rounded-2xl border text-popover-foreground shadow-lg/5 h-[min(85vh,52rem)] max-w-4xl overflow-hidden\"><div class=\"flex min-h-0 flex-1 flex-col\" data-r=\"over-body\"></div></div></div></div>"
+}
+
+/// Opens a file that came with a message beside the thread. The tab that shows the folder tree makes room for it.
+pub fn App.given_open(mut s: App, raw: str) {
+    let mime = field(raw, "mimeType")
+    let g = Given { id: field(raw, "id"), name: field(raw, "name"), mime: if mime.is_empty() { "application/octet-stream" } else { mime }, size: number(raw, "sizeBytes") }
+    let i = s.side()
+    let left: Vec<str> = []
+    for t in s.panel.sides[i].tabs { if t != "files" { left.push(t.clone()) } }
+    s.panel.sides[i].tabs = move left
+    s.panel_show("file:${g.path()}")
+    s.panel.files.version += 1
+}
+
+priv fn App.given_url(s: App, path: str) -> str { let k = s.look_index("${s.panel.files.cwd}\t$path"); if k == std.u64.MAX { "" } else { s.panel.looks.list[k].url.clone() } }
+
+/// A chip of the draft was pressed. `url` is where the page keeps a file that is not sent.
+priv fn App.draft_chip(mut s: App, raw: str, url: str) {
+    if raw.contains("](t3-context://v1/file/file_") || raw.contains("](t3-context://v1/image/image_") {
+        let key = raw[(raw.rfind("_") ?? 0) + 1..raw.len() - 1].clone()
+        let i = s.held_at(key)
+        if i == std.u64.MAX { return }
+        let h: view Held = s.menus.held[i]
+        let g = Given { id: "draft-$key", name: h.name.clone(), mime: h.mime.clone(), size: h.size }
+        if h.image { let _ = s.event("menus-peek", key, ""); return }
+        if url.is_empty() { s.work_tell("${g.name} was not saved with this draft. Attach it again to send it.", "error"); return }
+        s.panel.given.local.insert(key.clone(), url.clone())
+        s.show_layer("menu:given-file", g.path())
+        s.panel.files.showed = ""
+        s.panel.files.version += 1
+        return
+    }
+    let from = raw.rfind("](") ?? return
+    let to: str = raw[from + 2..raw.len() - 1].clone()
+    if to.contains("://") || to.is_empty() { return }
+    let _ = s.open_path(percent_read(to))
+}
+
+pub fn App.given_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "panel-chip" => s.draft_chip(id, value),
+        "panel-given-again" => {
+            let i = s.sheet_now()
+            if i == std.u64.MAX { return true }
+            let path = s.panel.files.sheets[i].path.clone()
+            s.panel.files.sheets[i].error = ""; s.panel.files.sheets[i].asked = false; s.panel.files.sheets[i].picture = ""; s.panel.files.sheets[i].wide = 0; s.panel.files.sheets[i].here = false
+            let k = s.look_file(path)
+            s.panel.looks.list[k].stage = "loading"; s.panel.looks.list[k].asked = false; s.panel.looks.list[k].url = ""; s.panel.looks.list[k].code = ""
+            s.panel.files.version += 1
+        },
+        // A picture or a film the browser could not show.
+        "panel-given-bad" => {
+            let i = s.sheet_at(id)
+            s.panel.files.sheets[i].error = "Unable to load $value."
+            s.panel.files.sheets[i].tried = "again"
+            s.panel.files.version += 1
+        },
+        "panel-given-save" => { let url = s.given_url(id); if url.is_empty() || s.panel.given.saves { return true }; s.panel.given.saves = true; s.dom.tell('J', "given-save", "{\"name\":${quote(given_file(id).name)},\"url\":${quote(url)}}") },
+        "panel-given-saved" => { s.panel.given.saves = false; if !value.is_empty() { s.work_tell("Could not save file\n$value", "error") } },
+        "panel-given-add" => {
+            let (g, url) = (given_file(id), s.given_url(id))
+            if url.is_empty() || s.panel.given.adds { return true }
+            s.panel.given.adds = true
+            s.dom.tell('J', "given-add", "{\"name\":${quote(g.name)},\"mime\":${quote(g.mime)},\"thread\":${quote(s.open)},\"url\":${quote(url)}}")
+        },
+        // The bytes are here; they go into the draft only when it is still the one that was asked for.
+        "panel-given-added" => { s.panel.given.adds = false; if !value.is_empty() { s.work_tell("Unable to add to chat\n$value", "error") } else if id == s.open { s.dom.tell('J', "given-put", "") } },
+        "panel-given-off" => { s.close_layer(); let _ = s.event("menus-held-off", id, "") },
+        _ => { return false },
+    }
+    true
+}

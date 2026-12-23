@@ -1,0 +1,85 @@
+/// What a machine under strain makes the page say, and how long it stays quiet when told to.
+namespace hemo
+
+priv const WEAK: str = "{\"memory\":\"severe\",\"cpu\":\"none\",\"io\":\"none\",\"disk\":\"severe\",\"diskFreeBytes\":2147483648,\"heaviestAgents\":[{\"threadId\":\"t1\",\"agent\":\"claude\",\"memoryBytes\":3221225472,\"cpuCores\":1.5},{\"threadId\":null,\"agent\":\"codex\",\"memoryBytes\":1048576,\"cpuCores\":null}],\"severeSince\":{\"memory\":100,\"disk\":200}}"
+
+test "which strains are told about" {
+    assert strain_kinds(WEAK) == ["memory", "disk"]
+    assert strain_kinds(WEAK.replace("\"severeSince\"", "\"macOSMemory\":null,\"severeSince\"")) == ["disk"]
+    let mac = "{\"memory\":\"elevated\",\"cpu\":\"severe\",\"io\":\"none\",\"disk\":\"none\",\"diskFreeBytes\":null,\"heaviestAgents\":[],\"macOSMemory\":{\"since\":7,\"agentBytes\":1048576}}"
+    assert strain_kinds(mac) == ["memory", "cpu"]
+    assert strain_by(mac) == "memory"
+    assert strain_by("{\"memory\":\"elevated\",\"cpu\":\"severe\"}") == "cpu"
+    assert strain_why("memory", mac).starts_with("Local agents and their tools use about 1.00 MB.")
+    assert strain_why("disk", WEAK).starts_with("2.00 GB left where")
+    assert strain_kinds("{\"memory\":\"elevated\",\"cpu\":\"none\"}").is_empty()
+}
+
+test "a warning put away stays away for as long as was said" {
+    let one = Strain { id: "m", label: "Attic", raw: WEAK, kinds: strain_kinds(WEAK) }
+    let gone = strain_hide("", [one], "clear", 1000, 0)
+    assert strain_shown(gone, "m", WEAK, 9999999999).is_empty()
+    assert strain_shown(gone, "other", WEAK, 1000) == ["memory", "disk"]
+    // The same trouble again later is a new one.
+    assert strain_shown(gone, "m", WEAK.replace("\"memory\":100", "\"memory\":900"), 1000) == ["memory"]
+    let hour = strain_hide(gone, [Strain { id: "m", label: "Attic", raw: WEAK, kinds: ["memory"] }], "hour", 1000, 0)
+    assert json_each(hour).len() == 2
+    assert strain_shown(hour, "m", WEAK, 3600999).is_empty()
+    assert strain_shown(hour, "m", WEAK, 3601000) == ["memory"]
+    // Hides that ran out are dropped when another is written.
+    assert json_each(strain_hide(hour, [], "hour", 3601000, 0)).len() == 1
+}
+
+test "tomorrow is nine in the morning where the reader is" {
+    // 23:30 in a place five and a half hours ahead is 18:00 in UTC.
+    let now = iso_ms("2026-12-23T18:00:00.000Z")
+    assert iso(morning_after(now, 330)).starts_with("2026-12-24T03:30:00")
+    assert iso(morning_after(now, 0 - 480)).starts_with("2026-12-24T17:00:00")
+}
+
+test "words of the button" {
+    let a = Strain { id: "a", label: "Attic", raw: WEAK, kinds: ["memory"] }
+    let b = Strain { id: "b", label: "Barn", raw: WEAK, kinds: ["memory", "disk"] }
+    let c = Strain { id: "c", label: "Cellar", raw: WEAK, kinds: ["disk"] }
+    assert strain_said([a.clone()]) == "Attic is low on memory"
+    assert strain_said([a.clone(), b.clone()]) == "2 machines are low on memory"
+    assert strain_said([a, b, c]) == "3 machines need attention"
+    assert strain_said([]) == ""
+}
+
+test "the thread that weighs most is marked" {
+    assert culprit_said(WEAK, "t1") == "Using 3.00 GB while this machine is low on memory. Stopping it helps the rest."
+    assert culprit_said(WEAK, "t2") == ""
+    let busy = WEAK.replace("\"memory\":\"severe\"", "\"memory\":\"none\"").replace("\"cpu\":\"none\"", "\"cpu\":\"severe\"")
+    assert culprit_said(busy, "t1") == "Using 1.5 cores while this machine is overloaded. Stopping it helps the rest."
+    assert culprit_said(WEAK.replace("severe\"", "elevated\""), "t1") == ""
+}
+
+test "the load of a machine in rows" {
+    let host = "{\"cpuUtilization\":0.825,\"cpuCount\":12,\"availableMemoryBytes\":6184157184,\"totalMemoryBytes\":25769803776,\"diskFreeBytes\":47519711232,\"diskTotalBytes\":494384795648,\"disks\":[{\"mount\":\"/\",\"freeBytes\":47519711232,\"totalBytes\":494384795648,\"isT3Storage\":true}]}"
+    let calm = load_rows(host, "")
+    assert calm.contains("83%") && calm.contains("12 CPUs") && calm.contains("18.2 GB / 24.0 GB") && calm.contains("5.76 GB available")
+    assert calm.contains("44.3 GB free of 460 GB\n90% used · 1 disk · /")
+    assert !calm.contains("Disk I/O")
+    let tight = load_rows(host, WEAK.replace("\"io\":\"none\"", "\"io\":\"elevated\""))
+    assert tight.contains("Almost out of disk space · 2.00 GB free") && tight.contains("Elevated wait time") && tight.contains("bg-error")
+    assert load_rows(host.replace("0.825", "null"), "").contains("Unavailable")
+    let two = host.replace("}]}", "},{\"mount\":\"/Volumes/B\",\"label\":\"Backup\",\"freeBytes\":0,\"totalBytes\":1073741824}]}")
+    assert load_rows(two, "").contains("44.3 GB free across 2 disks") && load_rows(two, "").contains("Backup: 1.00 GB / 1.00 GB, 100%")
+}
+
+test "a database worth making smaller" {
+    let b = "{\"databaseBytes\":13958643712,\"reclaimableBytes\":3435973836,\"incrementalVacuumEnabled\":false,\"compactCommand\":\"t3 compact\",\"canReclaim\":true}"
+    assert room_worth(b) && !room_worth(b.replace("false", "true")) && !room_worth(b.replace("3435973836", "1073741823")) && !room_worth("")
+    assert gib_said(3435973836) == "3.2 GiB"
+    assert reclaim_minutes(b) == 5
+    assert reclaim_minutes("{\"databaseBytes\":10,\"reclaimableBytes\":10}") == 1
+}
+
+test "cleanup has something to do" {
+    let none = "{\"worktreeKeepWhen\":\"uncommitted-changes\",\"worktreeAfterDays\":null,\"worktreeOnMerge\":false}"
+    assert !cleans(none, "{}")
+    assert cleans(none.replace("null", "30"), "{}")
+    assert cleans(none, "{\"p\":{\"worktreeCleanup\":{\"mode\":\"custom\",\"rules\":{\"worktreeOnMerge\":true}}}}")
+    assert !cleans(none, "{\"p\":{\"worktreeCleanup\":{\"mode\":\"off\"}}}")
+}

@@ -1,0 +1,389 @@
+/// How hard each machine works: the warning at the foot of the sidebar, the mark on threads that weigh most, and the machine's load in the details card.
+/// Words and markup are T3 Code's (MIT, T3 Tools Inc.).
+namespace hemo
+
+pub struct Load {
+    /// What each machine last said about its strain, and its last sample, as it wrote them.
+    strains: Map<str, str>, hosts: Map<str, str>, bases: Map<str, str>
+    /// When a sample was last asked for, and of which machine.
+    asked: i64, about: str
+    /// The thread being stopped by force, and machines that were asked to rebuild their database.
+    stopping: str, rebuilding: Vec<str>, heard: Vec<str>
+}
+
+pub fn Load.new() -> Load { Load { strains: Map.new(), hosts: Map.new(), bases: Map.new(), asked: 0, about: "", stopping: "", rebuilding: [], heard: [] } }
+
+/// A machine with the warnings that show about it, the most pressing first.
+pub struct Strain { id: str, label: str, raw: str, kinds: Vec<str> }
+
+const LOAD_KINDS: str = "memory disk cpu io"
+const LOAD_HOUR: i64 = 3600000
+
+/// "null" says something else than nothing at all here.
+priv fn mac_of(raw: str) -> str { for (k, v) in json_each(raw) { if k == "macOSMemory" { return v.clone() } }; "" }
+
+priv fn strain_rank(level: str) -> i64 { match level { "severe" => 2, "elevated" => 1, _ => 0 } }
+
+/// macOS warns before its worst pressure can suspend the whole app; it says null where the agents are not the cause.
+pub fn strain_kinds(raw: str) -> Vec<str> {
+    let mac = mac_of(raw)
+    let out: Vec<str> = []
+    for k in LOAD_KINDS.split(" ") {
+        let level = json_text(raw, k)
+        let on = level == "severe"
+        if k == "memory" { if mac == "null" { on = false } else if mac.starts_with("{") && level == "elevated" { on = true } }
+        if on { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Whether the heaviest agents are listed by "memory" or by "cpu".
+pub fn strain_by(raw: str) -> str { if !json_at(raw, "macOSMemory").starts_with("{") && strain_rank(json_text(raw, "cpu")) > strain_rank(json_text(raw, "memory")) { "cpu" } else { "memory" } }
+
+/// When this trouble began, "null" from a server that does not say.
+priv fn strain_since(raw: str, kind: str) -> str {
+    let mac = json_at(raw, "macOSMemory")
+    let at = if kind == "memory" && mac.starts_with("{") { json_at(mac, "since") } else { json_at(raw, "severeSince.$kind") }
+    if at.is_empty() { "null" } else { at }
+}
+
+/// The warnings the reader has not put away. "Until it clears" is about one spell of trouble; the next one shows again.
+pub fn strain_shown(hides: str, id: str, raw: str, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in strain_kinds(raw) {
+        let hid = false
+        for (_, h) in json_each(hides) {
+            if json_text(h, "environmentId") != id || json_text(h, "kind") != k { continue }
+            let until = json_at(h, "until")
+            if until.is_empty() || until == "null" { let since = json_at(h, "since"); if (if since.is_empty() { "null" } else { since }) == strain_since(raw, k) { hid = true } }
+            else if now < json_i64(h, "until") { hid = true }
+        }
+        if !hid { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Nine in the morning of the next day where the reader is.
+pub fn morning_after(now: i64, zone: i64) -> i64 { ((now + zone * 60000) / 86400000 + 1) * 86400000 + 9 * LOAD_HOUR - zone * 60000 }
+
+/// Puts the shown warnings away. `how` is "clear", "hour" or "tomorrow".
+pub fn strain_hide(hides: str, list: Vec<Strain>, how: str, now: i64, zone: i64) -> str {
+    let kept: Vec<str> = []
+    for (_, h) in json_each(hides) {
+        let until = json_at(h, "until")
+        let gone = !until.is_empty() && until != "null" && now >= json_i64(h, "until")
+        for s in list { if s.id == json_text(h, "environmentId") && s.kinds.contains(json_text(h, "kind")) { gone = true } }
+        if !gone { kept.push(h.clone()) }
+    }
+    for s in list {
+        for k in s.kinds {
+            let since = strain_since(s.raw, k)
+            let until = if how == "tomorrow" { "${morning_after(now, zone)}" } else if how == "hour" || since == "null" { "${now + LOAD_HOUR}" } else { "null" }
+            kept.push("{\"environmentId\":${quote(s.id)},\"kind\":\"$k\",\"since\":$since,\"until\":$until}")
+        }
+    }
+    "[${up_join(kept, ",")}]"
+}
+
+pub fn strain_title(kind: str, name: str) -> str {
+    match kind {
+        "memory" => if name.is_empty() { "Low on memory" } else { "$name is low on memory" },
+        "disk" => if name.is_empty() { "Almost out of disk space" } else { "$name is almost out of disk space" },
+        "io" => if name.is_empty() { "Disk I/O waits" } else { "Disk I/O waits on $name" },
+        _ => if name.is_empty() { "Machine overloaded" } else { "$name is overloaded" },
+    }
+}
+
+/// What the button in the sidebar is called.
+pub fn strain_said(list: Vec<Strain>) -> str {
+    if list.is_empty() { return "" }
+    if list.len() == 1 { return strain_title(list[0].kinds[0], list[0].label) }
+    let first = list[0].kinds[0].clone()
+    for s in list { if s.kinds[0] != first { return "${list.len()} machines need attention" } }
+    "${list.len()} machines ${match first { "memory" => "are low on memory", "disk" => "are almost out of disk space", "io" => "have disk I/O waits", _ => "are overloaded" }}"
+}
+
+priv fn mac_said(raw: str) -> str {
+    let n = json_at(raw, "macOSMemory.agentBytes")
+    if n.is_empty() || n == "null" { "macOS can include local agents and their tools in T3 Code’s memory total." } else { "Local agents and their tools use about ${bytes_said(json_i64(raw, "macOSMemory.agentBytes"))}. macOS can include this in T3 Code’s memory total." }
+}
+
+/// `raw` is empty when several machines are told about at once.
+pub fn strain_why(kind: str, raw: str) -> str {
+    match kind {
+        "memory" => if json_at(raw, "macOSMemory").starts_with("{") { mac_said(raw) } else { "Agents keep waiting while the system frees up memory, so they may stop responding. Stopping the largest agent helps the rest." },
+        "disk" => {
+            let free = json_at(raw, "diskFreeBytes")
+            if free.is_empty() || free == "null" { "Agents fail once the disk is full. Remove worktrees you no longer need." } else { "${bytes_said(json_i64(raw, "diskFreeBytes"))} left where T3 Code keeps its data and worktrees. Agents fail once it is full. Remove worktrees you no longer need." }
+        },
+        "cpu" => "Some tasks are waiting for a free CPU.",
+        _ => "Some tasks are waiting for disk reads or writes.",
+    }
+}
+
+/// What an agent uses, in what the list is ranked by.
+pub fn agent_uses(agent: str, by: str) -> str {
+    let n = json_at(agent, "cpuCores")
+    if by == "memory" || n.is_empty() || n == "null" { bytes_said(json_i64(agent, "memoryBytes")) } else { "$n ${if n == "1" { "core" } else { "cores" }}" }
+}
+
+/// What a row says about a thread whose agent is among the heaviest while its machine struggles.
+pub fn culprit_said(raw: str, thread: str) -> str {
+    if raw.is_empty() || !(json_at(raw, "macOSMemory").starts_with("{") || json_text(raw, "memory") == "severe" || json_text(raw, "cpu") == "severe") { return "" }
+    let by = strain_by(raw)
+    for (_, a) in json_each(json_at(raw, "heaviestAgents")) {
+        if json_text(a, "threadId") == thread { return "Using ${agent_uses(a, by)} while this machine is ${if by == "memory" { "low on memory" } else { "overloaded" }}. Stopping it helps the rest." }
+    }
+    ""
+}
+
+// What machines say
+
+/// A line of a machine's settings stream.
+pub fn App.load_heard(mut s: App, id: str, raw: str) {
+    let what = json_text(raw, "type")
+    let now = if what == "hostPressureUpdated" { json_at(raw, "payload") } else if what.ends_with("napshot") { json_at(raw, "config.hostPressure") } else { "" }
+    if !now.starts_with("{") { return }
+    if (s.load.strains.lookup(id) ?? "") != now { s.load.strains.insert(id.clone(), now); s.list_old = true }
+}
+
+/// The machine's own word. The machine in use may have spoken before it was known by its name.
+priv fn App.load_of(s: App, id: str) -> str {
+    if !s.up_on(id) { return "" }
+    let v = s.load.strains.lookup(id) ?? ""
+    if v.is_empty() && id == s.machine_id() { s.load.strains.lookup("") ?? "" } else { v }
+}
+
+pub fn App.strained(s: App) -> Vec<Strain> {
+    let out: Vec<Strain> = []
+    let ids: Vec<str> = [s.machine_id()]
+    for l in s.fleet.links { if !ids.contains(l.id) { ids.push(l.id.clone()) } }
+    let hides = s.set_raw("d:@pressure")
+    for id in ids {
+        let raw = s.load_of(id)
+        if raw.is_empty() { continue }
+        let kinds = strain_shown(hides, id, raw, s.now)
+        if !kinds.is_empty() { out.push(Strain { id: id.clone(), label: s.up_name(id), raw, kinds }) }
+    }
+    out
+}
+
+/// The note about a thread's agent, empty when it is no burden.
+pub fn App.load_note(s: App, t: Thread) -> str { if s.load.strains.len() == 0 { "" } else { culprit_said(s.load_of(if t.host.is_empty() { s.machine_id() } else { t.host.clone() }), t.id) } }
+
+pub fn App.v_load_mark(s: App, t: Thread) -> str {
+    let note = esc(s.load_note(t))
+    if note.is_empty() { "" } else { "<span role=\"img\" aria-label=\"$note\" title=\"$note\" class=\"inline-flex shrink-0\">${icon("triangle-alert", "size-3 shrink-0 text-warning-foreground")}</span>" }
+}
+
+// The foot of the sidebar
+
+pub fn App.v_load_button(s: App) -> str {
+    let said = esc(strain_said(s.strained()))
+    if said.is_empty() { return "" }
+    "<li class=\"group/menu-item relative ms-auto shrink-0 [[data-sidebar-update]+&amp;]:ms-0\"><button type=\"button\" data-act=\"menu-load\" aria-haspopup=\"dialog\" aria-label=\"$said\" title=\"$said\" class=\"inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-warning-foreground outline-hidden ring-ring transition-colors hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset\"${if s.kit.layer == "up:load" { " data-popup-open=\"\"" } else { "" }}>${icon("triangle-alert", "size-4")}</button></li>"
+}
+
+priv fn v_strain_why(kinds: Vec<str>, raw: str, name: str) -> str {
+    let h = ""
+    for k in kinds { h.push("<div class=\"${if h.is_empty() { "" } else { "mt-3" }}\"><h2 class=\"font-semibold text-sm leading-none\"><span class=\"wrap-anywhere\">${esc(strain_title(k, name))}</span></h2><p class=\"mt-1 max-w-64 text-2xs text-muted-foreground\">${esc(strain_why(k, raw))}</p></div>") }
+    h
+}
+
+/// Whether this device may stop an agent of that machine by force.
+priv fn App.may_force(s: App, id: str) -> bool { if s.up_place(id) is .Some(p) { p.can("orchestration:operate") && json_at(p.env, "capabilities.threadForceStop") == "true" } else { false } }
+
+priv fn App.v_strain_agents(s: App, m: Strain) -> str {
+    let by = strain_by(m.raw)
+    let rows = ""
+    let soft = "inline-flex shrink-0 cursor-pointer items-center font-medium underline-offset-2 hover:underline text-muted-foreground hover:text-foreground disabled:pointer-events-none disabled:opacity-64"
+    let stops = s.may_force(m.id)
+    for (_, a) in json_each(json_at(m.raw, "heaviestAgents")) {
+        let id = json_text(a, "threadId")
+        let i = if id.is_empty() { std.u64.MAX } else { s.thread_at(id) }
+        let name = if i != std.u64.MAX { s.threads[i].title.clone() } else if id.is_empty() { "${json_text(a, "agent")} (shared)" } else { json_text(a, "agent") }
+        let title = if i == std.u64.MAX { "<span dir=\"auto\" class=\"min-w-0 flex-1 truncate\">${esc(name)}</span>" } else { "<span class=\"min-w-0 flex-1 truncate\"><button type=\"button\" data-act=\"load-open\" data-id=\"${esc(id)}\" class=\"max-w-full cursor-pointer truncate font-medium text-foreground underline-offset-2 hover:underline\">${esc(name)}</button></span>" }
+        let moves = i != std.u64.MAX && s.threads[i].host.is_empty() && s.threads[i].run.is_empty() && s.links_offered()
+        let move_ = if moves { "<button type=\"button\" data-act=\"load-move\" data-id=\"${esc(id)}\" class=\"$soft\">Move</button>" } else { "" }
+        let busy = s.load.stopping == id
+        let stop = if stops && !id.is_empty() { "<button type=\"button\" data-act=\"load-stop\" data-id=\"${esc("${m.id}\t$id")}\" class=\"$soft\"${if busy { " disabled=\"\"" } else { "" }}>${if busy { "Force stopping..." } else { "Force stop" }}</button>" } else { "" }
+        rows.push("<li class=\"flex min-w-0 items-center gap-2 text-xs\">$title<span class=\"shrink-0 text-muted-foreground tabular-nums\">${agent_uses(a, by)}</span>$move_$stop</li>")
+    }
+    if rows.is_empty() { "" } else { "<ul class=\"mt-2 flex flex-col gap-1\">$rows</ul>" }
+}
+
+/// Whether threads can go to other machines from here.
+priv fn App.links_offered(s: App) -> bool { if s.up_place(s.machine_id()) is .Some(p) { json_at(p.env, "capabilities.peerLinks") == "true" && json_at(s.set_data("config.managedPolicy"), "limits.linkedEnvironments") != "false" } else { false } }
+
+/// Each trouble is explained once; each machine then lists its own and its agents.
+pub fn App.v_load_card(s: App) -> str {
+    let list = s.strained()
+    if list.is_empty() { return "" }
+    let body = ""
+    if list.len() == 1 { body = "${v_strain_why(list[0].kinds, list[0].raw, list[0].label)}${s.v_strain_agents(list[0])}" } else {
+        let all: Vec<str> = []
+        for k in LOAD_KINDS.split(" ") { if (list.any { m => m.kinds.contains(k) }) { all.push(k.clone()) } }
+        body = v_strain_why(all, "", "")
+        for m in list {
+            let own = [strain_title(k, "") for k in m.kinds]
+            body.push("<section class=\"mt-3 border-t border-border/60 pt-2\"><p dir=\"auto\" class=\"truncate text-xs font-medium\">${esc(m.label)}</p>${if all.len() > 1 { "<p class=\"mt-0.5 text-2xs text-muted-foreground\">${esc(up_join(own, " · "))}</p>" } else { "" }}${if m.kinds.contains("memory") && json_at(m.raw, "macOSMemory").starts_with("{") { "<p class=\"mt-1 text-2xs text-muted-foreground\">${esc(mac_said(m.raw))}</p>" } else { "" }}${s.v_strain_agents(m)}</section>")
+        }
+    }
+    let clears = !(list.any { m => !json_at(m.raw, "severeSince").starts_with("{") })
+    let ways = "${if clears { v_button("ghost:compact", "load-hide", "clear", "", "${icon("circle-check", "")}<span class=\"me-auto\">Until it clears</span>") } else { "" }}${v_button("ghost:compact", "load-hide", "hour", "", "${icon("clock", "")}<span class=\"me-auto\">For 1 hour</span>")}${v_button("ghost:compact", "load-hide", "tomorrow", "", "${icon("calendar-clock", "")}<span class=\"me-auto\">Until tomorrow</span>")}"
+    "$body<div role=\"group\" aria-label=\"Dismiss notice\" class=\"mt-3 border-t border-border/60 pt-2\"><p class=\"text-xs text-muted-foreground\">Dismiss notice</p><div class=\"-mx-2 mt-1 flex flex-col\">$ways</div></div>"
+}
+
+// The machine's load in the details card
+
+/// Percent of a share, kept between nothing and all.
+priv fn filled_of(used: i64, all: i64) -> i64 { if all <= 0 || used <= 0 { 0 } else if used >= all { 100 } else { (used * 200 / all + 1) / 2 } }
+
+pub fn load_row(name: str, fill: i64, level: str, value: str, about: str) -> str {
+    let bar = if fill < 0 { "" } else { "<span class=\"relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20 forced-colors:outline\">${if fill > 0 { "<span class=\"absolute inset-y-0 left-0 rounded-full forced-colors:bg-[Highlight] ${match level { "severe" => "bg-error", "elevated" => "bg-warning", _ => "bg-muted-foreground" }}\" style=\"width: max($fill%, 6px);\"></span>" } else { "" }}</span>" }
+    let ink = match level { "severe" => "text-error-foreground", "elevated" => "text-warning-foreground", _ => if fill < 0 { "text-muted-foreground" } else { "text-foreground/80" } }
+    "<div tabindex=\"0\" aria-label=\"$name: ${esc(value)}. ${esc(about)}\" title=\"${esc(about)}\" class=\"col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.08] cursor-default\"><span class=\"max-w-28 truncate text-muted-foreground group-hover:text-foreground\">$name</span>$bar<span class=\"text-end font-medium whitespace-nowrap tabular-nums${if fill < 0 { " col-span-2" } else { "" }} $ink\">${esc(value)}</span></div>"
+}
+
+pub struct Disk { name: str, free: i64, all: i64, own: bool }
+
+/// The machine's disks. The first is the one the row is about: where T3 keeps its data, or everything together when the server does not say.
+pub fn disks_of(raw: str) -> (Option<Disk>, Vec<Disk>) {
+    let list: Vec<Disk> = []
+    let free: i64 = 0
+    let all: i64 = 0
+    for (_, d) in json_each(json_at(raw, "disks")) {
+        let (most, left) = (json_i64(d, "totalBytes"), json_i64(d, "freeBytes"))
+        if most <= 0 { continue }
+        if left < 0 { left = 0 }
+        if left > most { left = most }
+        let label = json_text(d, "label")
+        list.push(Disk { name: if label.is_empty() || label == "null" { json_text(d, "mount") } else { label }, free: left, all: most, own: json_at(d, "isT3Storage") == "true" })
+        free += left
+        all += most
+    }
+    let most = json_i64(raw, "diskTotalBytes")
+    if most > 0 { let left = json_i64(raw, "diskFreeBytes"); return (.Some(Disk { name: "", free: if left > most { most } else { left }, all: most, own: true }), list) }
+    if all > 0 { return (.Some(Disk { name: "", free, all, own: false }), list) }
+    (.None, list)
+}
+
+/// What the disk's row tells under the pointer.
+pub fn disk_said(first: Disk, list: Vec<Disk>, level: str, low: i64) -> str {
+    let out: Vec<str> = []
+    let left = if first.own { if low >= 0 && low < first.free { low } else { first.free } } else { low }
+    let free = if left < 0 { "" } else { " · ${bytes_said(left)} free" }
+    if level == "severe" { out.push("Almost out of disk space$free"); out.push("Agents fail once the disk is full. Free space or remove unused worktrees.") } else if level == "elevated" { out.push("Running low on disk space$free") }
+    let same = list.len() == 1 && (!first.own || (list[0].all == first.all && list[0].free == first.free))
+    if list.len() > 1 {
+        let (f, a): (i64, i64) = (0, 0)
+        for d in list { f += d.free; a += d.all }
+        out.push("${bytes_said(f)} free across ${list.len()} disks")
+        out.push("${bytes_said(a - f)} / ${bytes_said(a)} used (${filled_of(a - f, a)}%)")
+    } else {
+        out.push("${bytes_said(first.free)} free of ${bytes_said(first.all)}")
+        out.push("${filled_of(first.all - first.free, first.all)}% used${if same { " · 1 disk · ${list[0].name}" } else { "" }}")
+    }
+    if !same { for d in list { out.push("${d.name}${if d.own { " (T3)" } else { "" }}: ${bytes_said(d.all - d.free)} / ${bytes_said(d.all)}, ${filled_of(d.all - d.free, d.all)}%") } }
+    up_join(out, "\n")
+}
+
+pub fn load_rows(host: str, strain: str) -> str {
+    let cpu = json_at(host, "cpuUtilization")
+    let share = (milli(host, "cpuUtilization") + 5) / 10
+    if share > 100 { share = 100 }
+    let busy = strain_rank(json_text(strain, "cpu")) > 0
+    let n = json_i64(host, "cpuCount")
+    let blind = cpu.is_empty() || cpu == "null"
+    let h = load_row("CPU", if blind { -1 } else { share }, json_text(strain, "cpu"), if blind { "Unavailable" } else { "$share%" }, if busy { "Some tasks are waiting for a free CPU." } else { "$n CPU${if n == 1 { "" } else { "s" }}" })
+    let (all, left) = (json_i64(host, "totalMemoryBytes"), json_i64(host, "availableMemoryBytes"))
+    let tight = strain_rank(json_text(strain, "memory")) > 0
+    h.push(load_row("Memory", if all > 0 { filled_of(all - left, all) } else { -1 }, json_text(strain, "memory"), "${bytes_said(all - left)} / ${bytes_said(all)}", if tight { "Agents keep waiting while the system frees up memory." } else { "${bytes_said(left)} available" }))
+    let (first, list) = disks_of(host)
+    if first is .Some(d) {
+        let low = json_at(strain, "diskFreeBytes")
+        h.push(load_row("Disk", filled_of(d.all - d.free, d.all), json_text(strain, "disk"), "${bytes_said(d.all - d.free)} / ${bytes_said(d.all)}", disk_said(d, list, json_text(strain, "disk"), if low.is_empty() || low == "null" { -1 } else { json_i64(strain, "diskFreeBytes") })))
+    }
+    let io = json_text(strain, "io")
+    if strain_rank(io) > 0 { h.push(load_row("Disk I/O", -1, io, if io == "severe" { "High wait time" } else { "Elevated wait time" }, "Some tasks are waiting for disk reads or writes.")) }
+    h
+}
+
+/// The machine the open thread runs on.
+priv fn App.load_place(s: App) -> str { let h = if s.open.is_empty() { "" } else { s.host_of(s.open) }; if h.is_empty() { s.machine_id() } else { h } }
+
+pub fn App.v_load(s: App) -> str {
+    if !s.detail_on("machineLoad") { return "" }
+    let id = s.load_place()
+    let host = s.load.hosts.lookup(id) ?? ""
+    if host.is_empty() || !s.up_on(id) { return "" }
+    "<div data-thread-details-unit=\"true\" class=\"not-has-[[data-thread-details-block]&gt;*]:hidden border-border/65 [[data-thread-details-unit]:has([data-thread-details-block]&gt;*)~&amp;]:border-t\"><div data-thread-details-block-id=\"machineLoad\" class=\"group/block relative\"><div data-thread-details-block=\"true\"><section data-thread-details-compact-rows=\"true\" aria-label=\"Machine load\" class=\"px-2 pt-2 pb-2.5 border-border/65\"><div class=\"grid gap-x-3 text-xs\" style=\"grid-template-columns:auto minmax(1.5rem,1fr) auto\">${load_rows(host, s.load_of(id))}</div></section></div></div></div>"
+}
+
+/// Once a second. A sample is asked for every quarter of a minute while the card can be seen; a machine that went away loses its old one.
+pub fn App.load_tick(mut s: App) {
+    for id in [k.clone() for k in s.load.hosts.keys()] { if !s.up_on(id) { let _ = s.load.hosts.remove(id); s.load.asked = 0 } }
+    s.load.heard = [x.clone() for x in s.load.heard if s.up_on(x)]
+    if !s.detail_on("machineLoad") || !s.details || s.fleet.fold.away || !s.kit.page.is_empty() { return }
+    let id = s.load_place()
+    if id.is_empty() || (s.load.about == id && s.now - s.load.asked < 15000) { return }
+    if s.up_ask(id, "load:host:$id", "server.getHostResources", "{}") { s.load.about = id; s.load.asked = s.now }
+}
+
+// Answers and clicks
+
+/// An answer. `what` begins after "up:load:".
+pub fn App.load_told(mut s: App, what: str, raw: str) {
+    let cut = what.find(":") ?? return
+    let rest: str = what[cut + 1..what.len()].clone()
+    match what[0..cut] {
+        "host" => s.load.hosts.insert(rest, raw.clone()),
+        "base" => s.load.bases.insert(rest, raw.clone()),
+        "room" => { let b = s.load.bases.lookup(rest) ?? ""; s.say("Reclaiming ${gib_said(json_i64(b, "reclaimableBytes"))} on ${s.up_name(rest)}. T3 Code there restarts and is back in about ${reclaim_minutes(b)} min.") },
+        "stop" => {
+            s.load.stopping = ""
+            let n = json_each(json_at(raw, "sharedWithThreadIds")).len()
+            match json_text(raw, "outcome") {
+                "releasing" => s.say("Turn stopped; the agent is still shutting down"),
+                "shared" => s.say("Turn stopped; the agent process kept running. ${if n == 0 { "It is shared with other working threads. Stop those to free it." } else if n == 1 { "It is shared with 1 working thread. Stop that thread to free it." } else { "It is shared with $n working threads. Stop those to free it." }}"),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn App.load_not(mut s: App, what: str, why: str) {
+    let cut = what.find(":") ?? return
+    let rest: str = what[cut + 1..what.len()].clone()
+    match what[0..cut] {
+        "room" => { s.load.rebuilding.retain { x => x != rest }; s.say("Could not reclaim space on ${s.up_name(rest)}. ${if why.is_empty() { "An error occurred." } else { why }}") },
+        "stop" => { s.load.stopping = ""; s.say("Could not force stop the agent. $why") },
+        "base" => s.load.heard.retain { x => x != rest },
+        _ => {},
+    }
+}
+
+pub fn App.load_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-load" => { if s.kit.layer == "up:load" { s.close_layer() } else { s.show_layer("up:load", "") } },
+        "load-hide" => { let next = strain_hide(s.set_raw("d:@pressure"), s.strained(), id, s.now, s.zone); s.set_put("d:@pressure", next); s.close_layer(); s.list_old = true },
+        "load-open" => { s.close_layer(); s.select(id) },
+        "load-move" => { s.close_layer(); s.away_open(id) },
+        "load-stop" => {
+            let cut = id.find("\t") ?? return true
+            let (place, thread): (str, str) = (id[0..cut].clone(), id[cut + 1..id.len()].clone())
+            if !s.load.stopping.is_empty() || !s.may_force(place) { return true }
+            if s.up_ask(place, "load:stop:$thread", "orchestration.forceStopThread", "{\"threadId\":${quote(thread)}}") { s.load.stopping = thread }
+        },
+        "menu-room" => s.show_layer("up:room", id),
+        "load-room" => {
+            s.close_layer()
+            if s.up_ask(id, "load:room:$id", "server.reclaimDatabaseSpace", "{}") { s.load.rebuilding.push(id.clone()) }
+        },
+        "load-room-copy" => { s.dom.tell('Y', json_text(s.load.bases.lookup(id) ?? "", "compactCommand"), ""); s.say("Command copied") },
+        "load-room-off" => { let off = [unquoted(v) for (_, v) in json_each(s.set_raw("d:@rooms"))]; off.push(id.clone()); s.set_put("d:@rooms", list_json(off)) },
+        _ => return false,
+    }
+    true
+}

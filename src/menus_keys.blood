@@ -1,0 +1,326 @@
+/// The keys that work everywhere. The server keeps the reader's table, so a key changed in T3 Code counts here too; the browser says what is pressed and where the caret is.
+namespace hemo
+
+/// One line of the table: the key as "mod+k", its command and the condition as T3 writes it in JSON.
+priv struct KeyRule { key: str, command: str, when: str }
+
+pub struct KeyTable {
+    rules: Vec<KeyRule>
+    /// Tabs closed beside a thread, the last one last.
+    closed: Vec<(str, str)>
+    /// What follows a sent message: "new" starts a thread, "to:<id>" opens one, "stay" keeps the page while a new thread starts.
+    after: str
+    /// Whether the window is light now.
+    light: bool
+}
+
+pub fn KeyTable.new() -> KeyTable { KeyTable { rules: [], closed: [], after: "", light: false } }
+
+/// Reads the table and tells the page which keys are in it.
+pub fn App.keys_heard(mut s: App, raw: str) {
+    s.menus.keys.rules = []
+    let list = ""
+    for (_, b) in json_each(raw) {
+        let r = KeyRule { key: binding_key(b), command: json_text(b, "command"), when: json_at(b, "whenAst") }
+        for k in [key_same(r.key, true), key_same(r.key, false)] { if !list.contains("\n$k\n") { list.push("\n$k\n") } }
+        s.menus.keys.rules.push(move r)
+    }
+    s.dom.tell('J', "key-table", list)
+}
+
+/// Whether a condition holds. `here` has the names that are true, with a space around each.
+pub fn key_holds(node: str, here: str) -> bool {
+    if node.is_empty() || node == "null" { return true }
+    match json_text(node, "type") {
+        "identifier" => { let n = json_text(node, "name"); n == "true" || (n != "false" && here.contains(" $n ")) },
+        "not" => !key_holds(json_at(node, "node"), here),
+        "and" => key_holds(json_at(node, "left"), here) && key_holds(json_at(node, "right"), here),
+        "or" => key_holds(json_at(node, "left"), here) || key_holds(json_at(node, "right"), here),
+        _ => false,
+    }
+}
+
+/// The table's own way to write a key: on a Mac "mod" is ⌘, elsewhere it is Ctrl.
+priv fn key_same(key: str, mac: bool) -> str {
+    let out: Vec<str> = []
+    let body = if key.ends_with("++") { key[0..key.len() - 2].clone() } else { key[0..key.rfind("+") ?? 0].clone() }
+    for p in body.split("+") { if !p.is_empty() { out.push(if p == "mod" { if mac { "meta" } else { "ctrl" } } else { p.clone() }) } }
+    let last = if key.ends_with("+") { "+" } else { key[(key.rfind("+") ?? std.u64.MAX).wrapping_add(1)..key.len()].clone() }
+    let line = ""
+    for m in ["meta", "ctrl", "alt", "shift"] { if out.contains(m) { line.push("$m+") } }
+    "$line$last"
+}
+
+/// What a pressed key starts, or nothing. The last line that fits counts; a project's script comes after everything else.
+pub fn App.key_command(s: App, key: str, here: str) -> str {
+    let mac = here.contains(" isMac ")
+    let hard = s.menus.send == "mod-enter" || (s.menus.send == "mod-enter-multiline" && s.draft.trim().contains("\n"))
+    let script = ""
+    let i = s.menus.keys.rules.len()
+    while i > 0 {
+        i -= 1
+        let r: view KeyRule = s.menus.keys.rules[i]
+        let own = key_same(r.key, mac)
+        // Where ⌘Enter is what sends, its other meanings move to ⇧⌘Enter.
+        if hard && r.key == "mod+enter" && one_of("composer.sendAlternate composer.sendBackground composer.sendAndNextThread", r.command) { own = key_same("mod+shift+enter", mac) }
+        // Right after a notice, taking back is its own even while the caret is in a text field.
+        let around = if r.command == "thread.undo" && here.contains(" undoMine ") { here.replace(" editableFocus ", " ") } else { here.clone() }
+        if own != key || !key_holds(r.when, around) { continue }
+        if !r.command.starts_with("script.") { return r.command.clone() }
+        if script.is_empty() { script = r.command.clone() }
+    }
+    script
+}
+
+/// Where the reader is, in the table's words. `seen` is what only the page can tell.
+priv fn App.key_place(s: App, seen: str) -> str {
+    let out = " $seen "
+    let tab = s.panel_tab()
+    for (on, name) in [(s.drawer_on(), "terminalOpen"), (tab == "web" || tab.starts_with("web:"), "previewOpen"), (s.panel_on(), "rightPanelOpen"), (s.open.is_empty(), "draftThreadRoute"), (!s.running().is_empty(), "turnRunning"), (s.kit.layer == "menus:model", "modelPickerOpen"), (s.kit.page == "usage", "usagePageOpen"), (s.nothing() && s.talk.editing.is_empty(), "composerEmpty")] { if on { out.push("$name ") } }
+    out
+}
+
+/// Runs a command. False leaves the key to whatever has the focus.
+pub fn App.key_do(mut s: App, command: str, again: bool, here: str) -> bool {
+    let front = s.kit.layer.clone()
+    let pal = front == "menus:palette"
+    let window = is_window(s.kit.page)
+    let chat = !window && !pal && s.place().is_empty()
+    let open = s.open.clone()
+    let at = s.thread_at(open)
+    let last = command[(command.rfind(".") ?? std.u64.MAX).wrapping_add(1)..command.len()].clone()
+    match command {
+        "sidebar.toggle" => { s.key_tell("sidebar", again); return true },
+        "navigation.back" => { s.key_tell("back", false); return true },
+        "navigation.forward" => { s.key_tell("forward", false); return true },
+        "workspace.focusNext" => { if !again { s.dom.tell('J', "area", "1") }; return true },
+        "workspace.focusPrevious" => { if !again { s.dom.tell('J', "area", "-1") }; return true },
+        "commandPalette.toggle" => { if !again { s.pal_open("", "") }; return true },
+        "filePicker.toggle" => { if !again { s.pal_open("files", "") }; return true },
+        "projectSearch.toggle" => { if !again { s.pal_open("words", "") }; return true },
+        "theme.select" => { if !again { s.pal_open("", "theme") }; return true },
+        "appearance.cycle" => { if !again { s.appear_next() }; return true },
+        "themeEditor.toggle" => { if !again { s.pal_pick("theme-editor") }; return true },
+        "usage.open" => { if s.kit.page == "usage" { return false }; if !again { s.menus_close(); s.menus.focus = ""; s.page_to("usage") }; return true },
+        "view.reopenClosed" => { if pal || s.menus.keys.closed.is_empty() { return false }; if !again { s.key_reopen() }; return true },
+        _ => {},
+    }
+    if command.starts_with("usage.") { return false }
+    if pal {
+        match command {
+            "thread.pin" => { let hot = s.pal_hot(); if !hot.starts_with("in:") { return false }; if !again { s.pal_key("Pin") }; return true },
+            "chat.find" => { if at == std.u64.MAX { return false }; if !again { s.menus_close(); s.find_open() }; return true },
+            "chat.new" => {}, "chat.newLocal" => {}, "chat.newWithoutProject" => {}, "thread.copyReference" => {},
+            _ => { return false },
+        }
+    }
+    match command {
+        "chat.new" => { if window { return false }; if !again { s.key_new() }; return true },
+        "chat.newLocal" => { if window { return false }; if !again { let p = s.project_open(); if p.is_empty() { s.pal_open("", "newin") } else { s.page_off(); s.start_in(p) } }; return true },
+        "chat.newWithoutProject" => { if window { return false }; if !again { s.page_off(); s.pal_pick("scratch") }; return true },
+        "thread.previous" => { if again || window { return false }; return s.key_step(false) },
+        "thread.next" => { if again || window { return false }; return s.key_step(true) },
+        "editor.openFavorite" => { if s.root().is_empty() { return false }; if !again { s.event("open-in", "", "") }; return true },
+        "thread.undo" => { return s.undo_last() },
+        _ => {},
+    }
+    if command.starts_with("thread.jump.") { let list = s.key_rows_shown(); let i = std.num.parse_u64(last) ?? 0; if window || i == 0 || i > list.len() { return false }; if !again { let id = list[i - 1].clone(); s.select(id) }; return true }
+    if command == "chat.find" || command == "thread.copyReference" { if !(chat || pal) || at == std.u64.MAX { return false }; if !again { if command == "chat.find" { s.menus_close(); s.find_open() } else { s.thread_do("link", open) } }; return true }
+    if !chat { return false }
+    let lies = !front.is_empty()
+    if command != "preview.toggle" && command.starts_with("preview.") { return if again && command == "preview.find" { false } else { s.web_key(command) } }
+    match command {
+        "terminal.toggle" => { if lies { return false }; if !again { let _ = s.panel_event("panel-drawer", "", "") } },
+        "rightPanel.toggle" => { if lies { return false }; if !again { let _ = s.panel_event("panel-toggle", "", "") } },
+        "rightPanel.toggleMaximized" => { if lies { return false }; if !again { let _ = s.panel_event("panel-full", "", "") } },
+        "rightPanel.new" => { if !again { s.dom.tell('J', "key-press", "[data-act=menu-panel-add]") } },
+        "rightPanel.close" => { let tab = s.panel_tab(); if lies || tab.is_empty() { return false }; if !again { s.tabs_shut() } },
+        "threadPanel.toggle" => { if !again { s.event("details", "", "") } },
+        "diff.toggle" => { if !again { if s.panel_tab() == "diff" { let _ = s.panel_event("panel-toggle", "", "") } else { s.panel_show("diff") } } },
+        "preview.toggle" => { if !again { if s.panel_tab() == "web" || s.panel_tab().starts_with("web:") { let _ = s.panel_event("panel-toggle", "", "") } else { s.web_front() } } },
+        "terminal.split" => { if !again { let id = s.panel.terms.here.clone(); let _ = s.panel_event("panel-term-right", id, "") } },
+        "terminal.splitVertical" => { if !again { let id = s.panel.terms.here.clone(); let _ = s.panel_event("panel-term-down", id, "") } },
+        "terminal.new" => { if !again { let id = s.panel.terms.here.clone(); let _ = s.panel_event("panel-term-new", id, "") } },
+        "terminal.close" => { if !again { let id = s.panel.terms.here.clone(); let _ = s.panel_event("panel-term-close", id, "") } },
+        "terminal.previous" => { if !again { s.term_step(false) } },
+        "terminal.next" => { if !again { s.term_step(true) } },
+        "thread.stop" => { if lies || s.running().is_empty() { return false }; if !again { s.event("stop", "key", "") } },
+        "thread.steerQueuedMessage" => { if s.talk.queue.is_empty() { return false }; if !again { let _ = s.queue_event("talk-queue-next", "", "") } },
+        "thread.editQueuedMessage" => { if s.talk.queue.is_empty() || !here.contains(" caretFirst ") { return false }; if !again { let _ = s.queue_event("talk-queue-last", "", "") } },
+        "composer.sendAlternate" => { if !again { s.event("menus-other", "", "") } },
+        "composer.sendBackground" => { if !again { s.key_send(if open.is_empty() { "stay" } else { "new" }) } },
+        "composer.sendAndNewThread" => { if !again { s.key_send("new") } },
+        "composer.sendAndNextThread" => { if !again { let to = s.key_beside(true); s.key_send(if to.is_empty() { "new" } else { "to:$to" }) } },
+        "composer.stash" => { if !again && !lies { s.stash_key() } },
+        "composer.dictation" => { if !again { if s.kit.layer.is_empty() && s.place().is_empty() && s.pages.work.ear.field.is_empty() { s.dom.tell('J', "mic-key", "") } else { s.dom.tell('J', "key-press", "[data-act=menus-mic]") } } },
+        "composer.increaseEffort" => { if !again { s.effort_step(true) } },
+        "composer.decreaseEffort" => { if !again { s.effort_step(false) } },
+        "modelPicker.toggle" => { if front == "menus:model" { s.menus_close() } else if !again { s.dom.tell('J', "key-press", "[data-act=menu-model]") } },
+        "composer.effort" => { if !again { s.dom.tell('J', "key-press", "[data-act=menu-model]") } },
+        "composer.mode" => { if !again { s.dom.tell('J', "key-press", "[data-act=menu-access], [data-act=menu-model]") } },
+        "composer.host" => { if !again { s.dom.tell('J', "key-press", "[data-act=menu-run-on], [data-act=menu-context]") } },
+        "composer.workspace" => { if !again { s.dom.tell('J', "key-press", "[data-act=menu-space], [data-act=menu-context]") } },
+        "composer.branch" => { if !again { s.dom.tell('J', "key-press", "main [data-act=menu-refs]") } },
+        "composer.previousWorktree" => { if !open.is_empty() { return false }; if !again { let _ = s.place_event("menus-space", "last") } },
+        "modelPicker.nextProvider" => { s.tab_step(true) },
+        "modelPicker.previousProvider" => { s.tab_step(false) },
+        "thread.settle" => { if at == std.u64.MAX { return false }; if !again { s.thread_do(if s.threads[at].settled { "unsettle" } else { "settle" }, open) } },
+        "thread.pin" => { if at == std.u64.MAX { return false }; if !again { s.thread_do(if s.threads[at].pinned { "unpin" } else { "pin" }, open) } },
+        "thread.toggleRead" => { if at == std.u64.MAX { return false }; if !again { s.thread_do("unread", open) } },
+        "thread.regenerateTitle" => { if at == std.u64.MAX { return false }; if !again { s.thread_do("retitle", open) } },
+        "thread.recent.next" => { if again { return true }; let list = s.pal_recent(false); if list.is_empty() { return false }; let id = s.threads[list[0]].id.clone(); s.select(id) },
+        "thread.recent.previous" => { if again { return true }; let list = s.pal_recent(false); if list.is_empty() { return false }; let id = s.threads[list[list.len() - 1]].id.clone(); s.select(id) },
+        _ => {
+            if command.starts_with("modelPicker.jump.") { let list: Vec<MRow> = [r.clone() for r in s.model_rows() if r.kind == "model"]; let i = std.num.parse_u64(last) ?? 0; if i == 0 || i > list.len() { return false }; s.pick_model("${list[i - 1].agent}/${list[i - 1].slug}"); s.menus_close(); return true }
+            if command.starts_with("script.") && command.ends_with(".run") { if !again { let id = command[7..command.len() - 4].clone(); let _ = s.acts_event("menus-act-run", id, "") }; return true }
+            return false
+        },
+    }
+    true
+}
+
+priv fn App.key_tell(mut s: App, what: str, again: bool) { if !again { s.dom.tell('J', "key-do", what) } }
+
+/// A new thread where the reader is, or the choice of a project when there are several.
+priv fn App.key_new(mut s: App) {
+    let one = s.key_scope()
+    let p = if one.is_empty() { s.project_open() } else { one }
+    if p.is_empty() || (one.is_empty() && s.projects.len() > 1) { s.pal_open("", "newin"); return }
+    s.page_off()
+    s.start_in(p)
+}
+
+/// The project the sidebar is limited to, when it is one: the open thread's if that is among them, else the first.
+priv fn App.key_scope(s: App) -> str {
+    if s.menus.scopes.is_empty() { return "" }
+    let here = s.project_open()
+    if s.menus.scopes.contains(here) { here } else { s.menus.scopes[0].clone() }
+}
+
+/// The threads the sidebar shows, from top to bottom.
+pub fn App.key_rows_shown(s: App) -> Vec<str> {
+    let html = s.v_sidebar()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let at = html.find_from("data-act=\"open\"", from) ?? break
+        let head = html[0..at].rfind("<") ?? break
+        let end = html.find_from(">", at) ?? break
+        let tag = html[head..end].clone()
+        from = end
+        let k = (tag.find(" data-id=\"") ?? continue) + 10
+        let id = tag[k..tag.find_from("\"", k) ?? tag.len()].clone()
+        if !id.is_empty() && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+/// The thread under or over the open one; the list goes round.
+priv fn App.key_beside(s: App, down: bool) -> str {
+    let list = s.key_rows_shown()
+    if list.is_empty() { return "" }
+    for i in 0..list.len() { if list[i] == s.open { return if list.len() == 1 { "" } else { list[if down { (i + 1) % list.len() } else { (i + list.len() - 1) % list.len() }].clone() } } }
+    list[if down { 0 } else { list.len() - 1 }].clone()
+}
+
+priv fn App.key_step(mut s: App, down: bool) -> bool { let to = s.key_beside(down); if to.is_empty() { return false }; s.select(to); true }
+
+/// Sends, and goes on to `after` once the message has left.
+priv fn App.key_send(mut s: App, after: str) {
+    if s.nothing() { return }
+    s.menus.keys.after = after.clone()
+    s.submit()
+    s.key_sent()
+}
+
+/// Called after a message left. One that waits for its files comes here later.
+pub fn App.key_sent(mut s: App) {
+    if s.menus.sending || s.menus.keys.after.is_empty() { return }
+    let after = s.menus.keys.after.clone()
+    if after == "stay" { return }
+    s.menus.keys.after = ""
+    if !s.nothing() { return }
+    if after == "new" { let p = s.project_open(); s.start_in(p) } else { s.select(after[3..after.len()].clone()) }
+}
+
+/// A thread that started in the background leaves the page as it is.
+pub fn App.key_stays(mut s: App, id: str) -> bool {
+    if s.menus.keys.after != "stay" { return false }
+    s.menus.keys.after = ""
+    s.list_old = true
+    s.say("Started in background")
+    !id.is_empty()
+}
+
+/// Keeps a closed tab, so it can come back.
+pub fn App.key_closed(mut s: App, tab: str) {
+    let open = s.open.clone()
+    s.menus.keys.closed.retain { c => c.0 != open || c.1 != tab }
+    s.menus.keys.closed.push((open, tab.clone()))
+    if s.menus.keys.closed.len() > 25 { let _ = s.menus.keys.closed.remove(0) ?? return }
+}
+
+priv fn App.key_reopen(mut s: App) {
+    loop {
+        let (thread, tab) = s.menus.keys.closed.pop() ?? break
+        if !thread.is_empty() && s.thread_at(thread) == std.u64.MAX { continue }
+        s.page_off()
+        if s.open != thread { if thread.is_empty() { s.event("new", "", "") } else { s.select(thread) } }
+        if tab.starts_with("term:") { s.term_open("panel") } else if !s.web_reopen(tab) { s.panel_show(tab) }
+        break
+    }
+}
+
+/// The next reasoning level up or down; the ends stay.
+priv fn App.effort_step(mut s: App, up: bool) {
+    for t in s.traits_now() {
+        if !t.reasoning || t.toggle { continue }
+        for i in 0..t.choices.len() {
+            if quote(t.choices[i].id) != t.value { continue }
+            let to = if up { i + 1 } else if i == 0 { t.choices.len() } else { i - 1 }
+            if to < t.choices.len() { let _ = s.models_event("menus-level", "${t.id}=${quote(t.choices[to].id)}", "") }
+            return
+        }
+    }
+}
+
+/// The terminal beside the one in front, among those in the same place.
+priv fn App.term_step(mut s: App, down: bool) {
+    let here = s.panel.terms.here.clone()
+    let k = s.group_at(here)
+    if k == std.u64.MAX { return }
+    let side = s.side()
+    let below = s.panel.sides[side].groups[k].drawer
+    let ids: Vec<str> = []
+    for g in s.panel.sides[side].groups { if g.drawer == below { for id in g.ids { ids.push(id.clone()) } } }
+    for i in 0..ids.len() { if ids[i] == here { let to = ids[if down { (i + 1) % ids.len() } else { (i + ids.len() - 1) % ids.len() }].clone(); let _ = s.panel_event("panel-term-go", to, ""); return } }
+}
+
+/// The agent beside the one the model picker shows.
+priv fn App.tab_step(mut s: App, down: bool) {
+    let tabs: Vec<str> = [""]
+    for a in s.menus.agents { if a.enabled && !s.agent_off(a) { tabs.push(a.id.clone()) } }
+    for i in 0..tabs.len() { if tabs[i] == s.menus.tab { let to = tabs[if down { (i + 1) % tabs.len() } else { (i + tabs.len() - 1) % tabs.len() }].clone(); let _ = s.models_event("menus-tab", to, ""); return } }
+}
+
+/// `menus-press` carries the key as "meta+shift+k" with its other spellings after line breaks, and in `id` what the page sees. The answer comes before the event returns.
+pub fn App.press_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if name == "menus-light" { s.menus.keys.light = value == "true"; return true }
+    if name == "menus-walk" { s.key_walk(id, value); return true }
+    if name != "menus-press" { return false }
+    let again = id.starts_with("again ")
+    let here = s.key_place(id)
+    for key in value.split("\n") {
+        let command = s.key_command(key, here)
+        if command.is_empty() { continue }
+        if s.key_do(command, again, here) { s.dom.tell('J', "key-did", command) }
+        break
+    }
+    true
+}
+
+/// Back or forward: the thread and the page the address has now.
+priv fn App.key_walk(mut s: App, thread: str, page: str) {
+    if thread != s.open { if thread.is_empty() { s.event("new", "", "") } else { s.select(thread) } }
+    if page.is_empty() { s.kit.page = ""; s.pages.under = "" } else if s.kit.page != page { if !is_window(page) { s.kit.page = "" }; s.page_to(page) }
+}

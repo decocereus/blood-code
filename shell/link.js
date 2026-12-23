@@ -1,0 +1,188 @@
+// Finds the machines T3 Code already knows on this device and opens a socket to one of them.
+// Signing in needs WebCrypto and the key T3 Code keeps in IndexedDB, so it lives here and not in Blood.
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, ''), utf8 = s => new TextEncoder().encode(s), json = v => b64(utf8(JSON.stringify(v)))
+const sha = async s => b64(await crypto.subtle.digest('SHA-256', utf8(s))), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined), KEPT = 'blood:tokens', keep = () => { try { return JSON.parse(localStorage.getItem(KEPT)) ?? {} } catch { return {} } }
+const ACCESS = 'urn:ietf:params:oauth:token-type:access_token', BOOT = 'urn:t3:params:oauth:token-type:environment-bootstrap', EARLY = 120_000
+
+let key
+// The key T3 Code keeps for this device. Where there is none yet it is made as T3 Code makes it, so both use the same one.
+const keys = () => new Promise((ok, no) => { const o = indexedDB.open('t3code:cloud-auth', 1); o.onupgradeneeded = () => o.result.createObjectStore('keys'); o.onerror = () => no(o.error); o.onsuccess = () => ok(o.result) })
+const kept = (db, how, f) => new Promise((ok, no) => { const t = db.transaction('keys', how), r = f(t.objectStore('keys')); t.onerror = () => no(t.error); t.oncomplete = () => ok(r.result) }), NAME = 'relay-dpop-proof-key'
+const loadKey = () => key ??= (async () => {
+  const db = await keys(), EC = { name: 'ECDSA', namedCurve: 'P-256' }
+  try {
+    const had = await kept(db, 'readonly', s => s.get(NAME)); if (had) return had
+    const pair = await crypto.subtle.generateKey(EC, true, ['sign', 'verify']), { crv, kty, x, y } = await crypto.subtle.exportKey('jwk', pair.publicKey), privateKey = await crypto.subtle.importKey('jwk', await crypto.subtle.exportKey('jwk', pair.privateKey), EC, false, ['sign'])
+    const made = { privateKey, publicJwk: { kty, crv, x, y }, thumbprint: await sha(JSON.stringify({ crv, kty, x, y })) }
+    // Another window may have been first: the one that is stored counts.
+    return await kept(db, 'readwrite', s => { s.add(made, NAME); return s.get(NAME) }).catch(() => kept(db, 'readonly', s => s.get(NAME)))
+  } finally { db.close() }
+})().catch(e => { key = undefined; throw e })
+// What stands for this device's key in a request. A device that has none yet gets one, as T3 Code makes it.
+export const thumb = async () => { const k = await loadKey(); return k.thumbprint ?? sha(JSON.stringify({ crv: k.publicJwk.crv, kty: k.publicJwk.kty, x: k.publicJwk.x, y: k.publicJwk.y })) }
+// RFC 9449. A token is useless without a proof signed by this device's key.
+export async function proof(method, url, token) {
+  const k = await loadKey(), u = new URL(url), head = json({ typ: 'dpop+jwt', alg: 'ES256', jwk: k.publicJwk })
+  const body = json({ htm: method, htu: u.origin + u.pathname, jti: crypto.randomUUID(), iat: Math.floor(Date.now() / 1000), ...(token ? { ath: await sha(token) } : {}) })
+  return `${head}.${body}.${b64(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, k.privateKey, utf8(head + '.' + body)))}`
+}
+// What went wrong on the way to a machine, as src/connect.blood wants to hear it: where it stopped, and the answer if there was one.
+export const wrong = (step, why = {}, say) => Object.assign(Error(say ?? why.detail ?? `${step} ${why.status ?? why.kind ?? ''}`), { why: { step, ...why }, status: why.status })
+export async function ask(step, url, o = {}, more = {}) {
+  let r, text; try { r = await fetch(url, { signal: AbortSignal.timeout(15000), ...o }); text = await r.text() } catch (e) { throw wrong(step, { ...more, kind: e.name === 'TimeoutError' ? 'timeout' : 'network', detail: String(e.message ?? e) }) }
+  let body; try { body = JSON.parse(text) } catch { if (r.ok) throw wrong(step, { ...more, status: r.status, body: {} }) }
+  if (!r.ok) throw wrong(step, { ...more, status: r.status, body: body ?? {} }, `${new URL(url).pathname} ${r.status} ${text.slice(0, 200)}`)
+  return body
+}
+const post = (url, headers, form, more) => ask('host', url, { method: 'POST', headers, body: form && new URLSearchParams(form) }, more)
+// Every machine says who it is and which protocol it speaks. It has to be the one that was saved, and one this page understands.
+async function known(id, http, more) {
+  const d = await ask('host', new URL('/.well-known/t3/environment', http), {}, more)
+  if (id && d.environmentId !== id) throw wrong('other', { ...more, actual: d.environmentId, expected: id })
+  if ((d.orchestrationProtocolVersion ?? 1) !== 2) throw wrong('version', { ...more, body: d })
+  about.set(id ?? d.environmentId, d); return d
+}
+export const about = new Map()
+const trade = (http, token, type, extra, headers = {}, more) => post(new URL('/oauth/token', http), headers, { grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: token, subject_token_type: type, requested_token_type: ACCESS, ...extra }, more)
+
+// The machine in use, asked over HTTP with the same sign-in. Other machines get sockets too, so main.js says which one it is.
+let here
+const seats = new Map()
+export const sit = socket => { here = seats.get(socket) ?? seats.get(new URL(socket).href) }
+const seat = (socket, how) => { seats.set(socket, how); return socket }
+export const base = () => here?.http ?? ''
+export async function request(path, body, method = 'POST') {
+  if (!here) throw Error('This machine cannot be asked from here.')
+  const url = new URL(path, here.http).href, sign = here.bound ? { authorization: 'DPoP ' + here.token, dpop: await proof(method, url, here.token) } : { authorization: 'Bearer ' + here.token }
+  const r = await fetch(url, { method, headers: { ...sign, 'x-t3-orchestration-protocol': '2', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body || undefined, signal: AbortSignal.timeout(12000) })
+  if (!r.ok) throw Error(r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : `The machine answered ${r.status}.`)
+  return r.text()
+}
+// The same, for what is not JSON: any body goes out and the whole answer comes back.
+export const api = (path, o) => fetchAt(here, path, o)
+// The same machine for a while, also when another one comes into use meanwhile.
+export const pinned = () => { const at = here, go = (path, o) => fetchAt(at, path, o); go.http = (at?.http ?? window.hemoServer ?? location.origin).replace(/\/+$/, ''); return go }
+// Another machine this device has a connection to, by its id.
+const homes = new Map(), seatOf = id => id ? seats.get(homes.get(id)) : here
+export const apiAt = async (id, path, o) => { const at = seatOf(id); if (!at) throw Error('Connect to the read-aloud environment selected in Settings → Voice.'); return fetchAt(at, path, o) }
+export const baseAt = id => seatOf(id)?.http ?? window.hemoServer ?? location.origin
+async function fetchAt(at, path, o = {}) {
+  if (!at) return fetch(new URL(path, window.hemoServer ?? location.origin), { credentials: 'include', ...o })
+  const url = new URL(path, at.http).href, sign = at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(o.method ?? 'GET', url, at.token) } : { authorization: 'Bearer ' + at.token }
+  return fetch(url, { ...o, headers: { ...o.headers, ...sign, 'x-t3-orchestration-protocol': '2' } })
+}
+async function bearerSocket(http, ws, token) {
+  const { ticket } = await post(new URL('/api/auth/websocket-ticket', http), { authorization: 'Bearer ' + token }), w = new URL('/ws', ws)
+  w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('wsTicket', ticket); return seat(w.href, { http, token })
+}
+async function boundSocket(http, ws, token, more = { bound: true }) {
+  const at = new URL('/api/auth/websocket-ticket', http).href, { ticket } = await post(at, { authorization: 'DPoP ' + token, dpop: await proof('POST', at, token) }, undefined, more), w = new URL('/ws', ws)
+  const up = await proof('GET', `${w.protocol === 'wss:' ? 'https:' : 'http:'}//${w.host}${w.pathname}`, ticket)
+  w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('wsTicket', ticket); w.searchParams.set('dpop', up); return seat(w.href, { http, token, bound: true })
+}
+// The newest token for a machine, renewed with the machine itself when it is close to running out.
+async function bound(id, http, theirs) {
+  let t = [keep()[id], theirs].filter(x => x?.accessToken).sort((a, b) => b.expiresAtEpochMs - a.expiresAtEpochMs)[0]
+  if (!t || t.expiresAtEpochMs < Date.now()) throw wrong('device', { kind: 'authentication', detail: 'The sign-in for this machine ran out.' })
+  if (t.expiresAtEpochMs - Date.now() < EARLY) t = await renew(id, http, t.accessToken)
+  return t.accessToken
+}
+// A machine of the account: T3 Connect gives a code for it, and the machine gives a token for the code. T3 Code's own token serves while it lasts.
+const LENT = 'blood:relay', lent = () => { try { return JSON.parse(localStorage.getItem(LENT)) ?? {} } catch { return {} } }, minting = new Map()
+export const lender = id => id?.startsWith('learned:') && id.includes('@') ? id.slice(id.indexOf('@') + 1) : id
+function lend(id, direct, more) {
+  const k = id + '\n' + (direct ?? ''); if (minting.has(k)) return minting.get(k)
+  const p = (async () => {
+    const { mint } = await import('./account.js'), r = await mint(id), http = direct ?? r.endpoint.httpBaseUrl; await known(id, http, { ...more, bound: true })
+    const got = await trade(http, r.credential, BOOT, { client_label: 'Blood Code (unofficial)' }, { dpop: await proof('POST', new URL('/oauth/token', http).href) }, { ...more, bound: true })
+    const t = { accessToken: got.access_token, expiresAtEpochMs: Date.now() + got.expires_in * 1000, endpoint: r.endpoint }; localStorage.setItem(LENT, JSON.stringify({ ...lent(), [id]: t })); return t
+  })().finally(() => minting.delete(k)); minting.set(k, p); return p
+}
+async function borrowed(id, theirs, direct, more) {
+  let t = [lent()[id], theirs].filter(x => x?.accessToken && x.expiresAtEpochMs > Date.now() + 30_000).sort((a, b) => b.expiresAtEpochMs - a.expiresAtEpochMs)[0]
+  for (let fresh = !t; ; fresh = true) {
+    if (fresh) t = await lend(id, direct?.http, more)
+    const http = direct?.http ?? t.endpoint.httpBaseUrl, ws = direct?.ws ?? t.endpoint.wsBaseUrl
+    try { if (!fresh) await known(id, http, more); return await boundSocket(http, ws, t.accessToken, { ...more, bound: true }) } catch (e) {
+      // An old token may have been taken back, and an old tunnel moved. A new code settles both.
+      if (fresh || !(e.why?.status === 401 || (!direct && e.why?.step === 'host'))) throw e
+    }
+  }
+}
+async function renew(id, http, token) {
+  const r = await trade(http, token, ACCESS, {}, { dpop: await proof('POST', new URL('/oauth/token', http).href) }), t = { accessToken: r.access_token, expiresAtEpochMs: Date.now() + r.expires_in * 1000 }
+  localStorage.setItem(KEPT, JSON.stringify({ ...keep(), [id]: t })); return t
+}
+
+// Machines connected with a pairing link. T3 Code's sign-ins for this device stay T3 Code's.
+const PAIRS = 'blood:pairs', pairs = () => { try { return JSON.parse(localStorage.getItem(PAIRS)) ?? [] } catch { return [] } }, native = () => window.webkit?.messageHandlers?.blood
+export const unpair = id => localStorage.setItem(PAIRS, JSON.stringify(pairs().filter(p => p.id !== id)))
+// A link, an address with its code, or both apart. The machine says who it is first, so a wrong address never costs the code.
+export async function pair(link) {
+  const no = detail => wrong('pair', { detail }); let host, code
+  if (typeof link === 'object') ({ host, code } = link)
+  else {
+    // T3 Code gives a bare code when it does not know an address others can reach.
+    const [, where, only] = link.match(/^(?:((?:https?:\/\/)?[^\s/]+)\/?\s+)?([A-Z0-9]{8,24})$/) ?? []
+    if (only && !where) throw no('Enter a backend URL.')
+    if (only) { host = /^https?:/.test(where) ? where : 'http://' + where; code = only } else {
+      let u; try { u = new URL(link); if (u.searchParams.get('pairingUrl')) u = new URL(u.searchParams.get('pairingUrl')) } catch { throw no('Pairing URL is invalid.') }
+      const inner = u.hash.startsWith('#/') ? new URL(u.hash.slice(1), u.origin) : u
+      code = new URLSearchParams(inner.hash.slice(1)).get('token') ?? inner.searchParams.get('token'); host = inner.searchParams.get('host') ?? u.origin; if (!code) throw no('Pairing URL is missing its token.')
+    }
+  }
+  if (!/^[a-z][a-z\d+-]*:\/\//i.test(host)) host = 'https://' + host.replace(/^\/+/, '')
+  try { host = new URL(host.replace(/^ws/i, 'http')).origin } catch { throw no('Backend URL is invalid.') } if (!/^https?:/.test(host)) throw no('Backend URL is invalid.')
+  const env = await known(undefined, host), who = { client_label: 'Blood Code (unofficial)' }, url = new URL('/oauth/token', host).href
+  // A session tied to this device's key renews itself. That needs a machine that can, and a device that has a key.
+  const sign = env.capabilities?.accessTokenRenewal === true ? await proof('POST', url).catch(() => undefined) : undefined
+  const got = await trade(host, code, BOOT, who, sign && { dpop: sign }), until = Date.now() + got.expires_in * 1000
+  if (sign) localStorage.setItem(KEPT, JSON.stringify({ ...keep(), [env.environmentId]: { accessToken: got.access_token, expiresAtEpochMs: until } }))
+  unpair(env.environmentId); localStorage.setItem(PAIRS, JSON.stringify([...pairs(), { id: env.environmentId, label: env.label, http: host, until, ...(sign ? { bound: true } : { token: got.access_token }) }])); return env.environmentId
+}
+const paired = () => pairs().map(p => ({ id: p.id, label: p.label, ours: true, about: new URL(p.http).host, socket: async () => {
+  const ws = p.http.replace(/^http/, 'ws'), check = () => known(LAB.test(p.id) ? undefined : p.id, p.http)
+  if (!p.bound && p.until < Date.now()) throw wrong('host', { status: 401, body: { _tag: 'EnvironmentAuthInvalidError', reason: 'invalid_credential', credentialFailureReason: 'session_expired' } })
+  const [to] = await Promise.all([p.bound ? bound(p.id, p.http).then(t => boundSocket(p.http, ws, t)) : bearerSocket(p.http, ws, p.token), check()]); return to
+} }))
+// Names given by hand in tests, where the id is not the machine's own.
+const LAB = /^[a-z]+$/
+
+// The ways to one machine: the next one starts when the one before failed or has not answered for a second, and the first to answer wins.
+const first = (ways, none) => new Promise((ok, no) => {
+  let n = 0, open = 0, last = wrong('device', { kind: 'authentication', detail: none }), wait
+  const next = () => { clearTimeout(wait); const way = ways[n++]; if (!way) { if (!open) no(last); return } open++; wait = setTimeout(next, 1000); way().then(v => { clearTimeout(wait); n = ways.length; ok(v) }, e => { open--; last = e; next() }) }
+  next()
+})
+export async function machines() {
+  const known = await theirs(), ids = new Set(known.map(m => m.id)), all = [...known, ...paired().filter(p => !ids.has(p.id))]
+  for (const m of all) { m.off ??= off().includes(m.id); const open = m.socket; m.socket = async () => { const to = await open(); homes.set(m.id, to); return to } } return all
+}
+async function theirs() {
+  const out = [], b = bridge(); if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
+  for (const e of b.getLocalEnvironmentBootstraps?.() ?? []) if (e.httpBaseUrl && e.bootstrapToken) out.push({ id: e.id, label: e.label ?? 'This device', local: true, socket: async () => bearerSocket(e.httpBaseUrl, e.wsBaseUrl, (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token) })
+  let c; try { c = JSON.parse(await b.getConnectionCatalog?.() ?? 'null') } catch { } if (!c) return out
+  const seen = new Map()
+  for (const t of c.targets ?? []) {
+    if (!seen.has(t.environmentId)) { seen.set(t.environmentId, { id: t.environmentId, label: t.label, ways: [], off: !!c.disabledEnvironmentIds?.includes(t.environmentId) }); out.push(seen.get(t.environmentId)) }
+    const m = seen.get(t.environmentId), p = c.profiles?.find(p => p.connectionId === t.connectionId), cred = c.credentials?.find(x => x.connectionId === lender(t.connectionId))?.credential, relay = c.remoteDpopTokens?.find(x => x.environmentId === t.environmentId)
+    if (t._tag === 'BearerConnectionTarget' && p) {
+      // A token paired over https never goes out in the clear, not even to an address the machine told of itself.
+      if (/^http:/.test(p.httpBaseUrl) && lender(t.connectionId) !== t.connectionId && /^https:/.test(c.profiles.find(p => p.connectionId === lender(t.connectionId))?.httpBaseUrl)) continue
+      m.ways.unshift(async () => { const more = { via: 'direct' }, http = p.httpBaseUrl; if (p.authorization === 't3-connect') return borrowed(t.environmentId, relay, { http, ws: p.wsBaseUrl }, more); await known(t.environmentId, http, more); return cred?._tag === 'BearerConnectionCredential' ? bearerSocket(http, p.wsBaseUrl, cred.token) : boundSocket(http, p.wsBaseUrl, await bound(t.environmentId, http, cred), { ...more, bound: true }) })
+    } else if (t._tag === 'RelayConnectionTarget') { m.relay = true; m.ways.push(() => borrowed(t.environmentId, relay, undefined, { via: 'relay' })) }
+  }
+  for (const m of seen.values()) m.socket = () => first(m.ways, 'Blood Code cannot sign in to ' + m.label + ' yet.')
+  return out
+}
+
+// T3 Code's address is #/<machine>/<thread>, so what was open there says where to start here.
+export const place = () => { const [, machine, thread] = location.hash.match(/^#\/(?:threads\/)?([^/?]+)(?:\/([^/?]+))?/) ?? []; return { machine: decodeURIComponent(machine ?? ''), thread: thread ?? '' } }
+
+// Switching a machine off keeps it saved but leaves it alone. T3 Code's own list says so for its machines, a list of ours for the rest.
+const OFF = 'blood:off', off = () => { try { return JSON.parse(localStorage.getItem(OFF)) ?? [] } catch { return [] } }
+export async function enable(id, on) {
+  const b = bridge(); let c; try { c = JSON.parse(await b?.getConnectionCatalog?.() ?? 'null') } catch { }
+  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await b.setConnectionCatalog(JSON.stringify(c)) }
+  else localStorage.setItem(OFF, JSON.stringify([...off().filter(x => x !== id), ...(on ? [] : [id])]))
+}

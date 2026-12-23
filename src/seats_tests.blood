@@ -1,0 +1,154 @@
+/// Several machines in one list, and moving between them.
+namespace hemo
+
+priv fn seat_told(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn list_of(of: str, project: str, title: str, threads: Vec<str>) -> str {
+    let rows = ""
+    for t in threads { rows.push("${if rows.is_empty() { "" } else { "," }}{\"id\":\"$t\",\"projectId\":\"$project\",\"title\":\"Thread $t\",\"status\":\"idle\",\"createdAt\":\"2026-12-22T08:00:00.000Z\",\"updatedAt\":\"2026-12-23T07:00:00.000Z\"}") }
+    "{\"_tag\":\"Chunk\",\"requestId\":\"$of\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"$project\",\"title\":\"$title\",\"workspaceRoot\":\"/w/$project\"}],\"threads\":[$rows]}}]}"
+}
+
+/// On machine m1 with threads a and b; m2 has c and d.
+priv fn two_seats() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.start("test")
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true,\"ours\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"\",\"on\":false,\"ours\":true}]")
+    s.event("fleet-ready", "", "")
+    s.tick(s.now + 1000, 0)
+    s.frame(std.bytes.of_str(list_of("${s.shell}", "p1", "Copper", ["a", "b"])))?
+    s.event("fleet-up", "m2", "")
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p2", "copper", ["c", "d"])}"))?
+    // The first paint asks each machine for the pictures of its projects.
+    s.event("settings-find", "", "")
+    let _ = seat_told(mut s)
+    s
+}
+
+test "threads of every machine stand in one list and say where they are" {
+    let s = two_seats()?
+    assert [(t.id.clone(), t.host.clone()) for t in s.threads] == [("a", ""), ("b", ""), ("c", "m2"), ("d", "m2")]
+    let bar = s.v_sidebar()
+    for t in ["a", "b", "c", "d"] { assert bar.contains("Thread $t") }
+    assert bar.contains("Two")
+    // The page of all agents counts nobody twice.
+    assert s.gather().len() == 4
+}
+
+test "what is done to a thread goes to the machine it is on" {
+    let s = two_seats()?
+    s.event("settle", "a", "")
+    let mine = seat_told(mut s)
+    assert mine.contains("thread.settle") && !mine.contains("fleetSend")
+    s.event("settle", "c", "")
+    let far = seat_told(mut s)
+    assert far.contains("fleetSend") && far.contains("thread.settle")
+}
+
+test "opening a thread of another machine moves there and loses nothing" {
+    let s = two_seats()?
+    s.event("open", "a", "")
+    s.event("draft", "", "half a thought")
+    let _ = seat_told(mut s)
+    s.event("open", "c", "")
+    let said = seat_told(mut s)
+    assert s.open == "c"
+    assert s.machine == "Two"
+    assert s.machine_id() == "m2"
+    assert said.contains("seat")
+    assert said.contains("orchestration.subscribeThread")
+    assert s.draft.is_empty()
+    assert s.threads.len() == 4
+    assert (s.host_of("a"), s.host_of("c")) == ("m1", "")
+    // The list is whole at once, before either machine said anything more.
+    let bar = s.v_sidebar()
+    for t in ["a", "b", "c", "d"] { assert bar.contains("Thread $t") }
+    assert s.gather().len() == 4
+    // The new list of the machine replaces only its own.
+    s.frame(std.bytes.of_str(list_of("${s.shell}", "p2", "copper", ["c", "d", "e"])))?
+    assert s.threads.len() == 5
+    s.event("open", "a", "")
+    assert s.machine_id() == "m1"
+    assert s.draft == "half a thought"
+    assert s.threads.len() == 5
+}
+
+test "a new thread can be written on another machine" {
+    let s = two_seats()?
+    s.event("new", "", "")
+    s.event("draft", "", "do it there")
+    assert s.home == "p1"
+    // One project on both machines is offered once.
+    assert s.projects_by_use().len() == 1
+    let _ = seat_told(mut s)
+    s.event("menus-run-on", "m2", "")
+    assert s.machine_id() == "m2"
+    assert s.home == "p2"
+    assert s.draft == "do it there"
+    s.frame(std.bytes.of_str(list_of("${s.shell}", "p2", "copper", ["c", "d"])))?
+    assert s.home == "p2"
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"${s.shell}\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p2\",\"title\":\"copper\",\"workspaceRoot\":\"/w\"},{\"id\":\"p3\",\"title\":\"Newer\",\"workspaceRoot\":\"/n\"}],\"threads\":[{\"id\":\"n\",\"projectId\":\"p3\",\"title\":\"N\",\"status\":\"idle\",\"updatedAt\":\"2026-12-23T07:59:00.000Z\"}]}}]}"))?
+    assert s.home == "p2"
+    let _ = seat_told(mut s)
+    s.submit()
+    let said = seat_told(mut s)
+    assert said.contains("orchestration.launchThread") && said.contains("\"projectId\":\"p2\"")
+    assert !said.contains("fleetSend")
+}
+
+test "a machine that does not answer keeps its threads out of the way of commands" {
+    let s = two_seats()?
+    s.event("fleet-gone", "m2", "")
+    let _ = seat_told(mut s)
+    s.event("settle", "c", "")
+    assert !seat_told(mut s).contains("thread.settle")
+    assert s.notice.contains("Two does not answer")
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true,\"ours\":true}]")
+    assert s.threads.len() == 2
+}
+
+test "two machines with the same threads show them once" {
+    let s = two_seats()?
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p1", "Copper", ["a", "x"])}"))?
+    assert [(t.id.clone(), t.host.clone()) for t in s.threads] == [("a", ""), ("b", ""), ("x", "m2")]
+}
+
+
+test "threads settled long ago come from every machine" {
+    let s = two_seats()?
+    s.far(std.bytes.of_str("m2\n{\"_tag\":\"Chunk\",\"requestId\":\"${s.fleet.links[0].shell}\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p2\",\"title\":\"copper\",\"workspaceRoot\":\"/w\"}],\"threads\":[],\"olderSettled\":{\"before\":\"2026-12-01T00:00:00.000Z\",\"counts\":[{\"projectId\":\"p2\",\"count\":2}]}}}]}"))?
+    assert s.window_left() == 2
+    let _ = seat_told(mut s)
+    s.window_more()
+    s.window_more()
+    let said = seat_told(mut s)
+    assert said.split("getOlderSettledThreads").len() == 2 && said.contains("fleetSend")
+    s.far(std.bytes.of_str("m2\n{\"_tag\":\"Exit\",\"requestId\":\"${s.fleet.links[0].next}\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"threads\":[{\"id\":\"old\",\"projectId\":\"p2\",\"title\":\"Old\",\"status\":\"completed\",\"settledOverride\":\"settled\",\"settledAt\":\"2026-11-20T00:00:00.000Z\"}]}}}"))?
+    let i = s.thread_at("old")
+    assert i != std.u64.MAX && s.threads[i].host == "m2"
+    assert s.window_left() == 0
+    s.window_more()
+    assert !seat_told(mut s).contains("getOlderSettledThreads")
+}
+
+priv fn seat_hit(thread: str) -> str { "{\"matches\":[{\"threadId\":\"$thread\",\"projectId\":\"p2\",\"messageId\":\"m\",\"source\":\"user\",\"snippet\":\"copper wire\",\"messageCreatedAt\":\"2026-12-23T07:59:00.000Z\"}]}" }
+
+test "a search finds messages on every machine, whichever answers first" {
+    let s = two_seats()?
+    s.menus.seek.finds[SEEK_PAL].typed = "copper wire"
+    s.seek_go(SEEK_PAL)
+    s.seek_heard("1:copper wire", "m2", std.json.Cursor.new(std.bytes.of_str(seat_hit("c"))))?
+    assert s.menus.seek.finds[SEEK_PAL].pending()
+    s.seek_heard("1:copper wire", "", std.json.Cursor.new(std.bytes.of_str(seat_hit("a"))))?
+    assert !s.menus.seek.finds[SEEK_PAL].pending()
+    assert [(m.host.clone(), m.thread.clone()) for m in s.menus.seek.finds[SEEK_PAL].said] == [("m2", "c"), ("", "a")]
+    // An answer for older words changes nothing.
+    s.seek_heard("1:older words", "m2", std.json.Cursor.new(std.bytes.of_str(seat_hit("d"))))?
+    assert s.menus.seek.finds[SEEK_PAL].said.len() == 2
+}

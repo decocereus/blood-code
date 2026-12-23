@@ -1,0 +1,976 @@
+/// The changes of a pull request, drawn by the diff view of the panel, with the conversations and notes on its lines.
+namespace hemo
+
+pub struct Code {
+    /// What the files belong to: the pull request and the commit it is narrowed to.
+    asked: str, scope: str, error: str, waiting: bool, cut: bool, soft: bool, first: str
+    files: Vec<Changed>, split: bool, nowrap: bool, calm: bool, tree: bool
+    notes: Vec<Note>, count: i64
+    /// What the host says about each file, `viewed` or `dismissed`, and the ticks set here that it has not repeated yet.
+    seen: Map<str, str>, over: Map<str, bool>, seen_error: str, seen_cut: bool, last_tick: str
+    /// What each file is by its path, files whose text was kept back and whether they can be read one by one.
+    kinds: Map<str, str>, raws: Map<str, str>, held: Vec<HeldFile>, readable: bool, raw: str
+    /// Whether the conversations that have no line here are listed, how many commits the menu shows, and the file to scroll to.
+    loose: bool, commits: u64, goto: str, leap: i64
+    tree_top: i64, tree_high: i64
+    /// What is drawn of the files, how far down and how wide the reader sees, and the part that is drawn, in pixels.
+    drawn: str, top: i64, high: i64, wide: i64, from: i64, to: i64
+    /// Where the rest of the changes starts, and why it could not be read.
+    next: str, next_error: str
+    /// The note being written: where it hangs and its words.
+    at: Option<Note>, text: str
+    /// Folders closed in the tree.
+    shut: Vec<str>
+}
+
+pub fn Code.new() -> Code { Code { asked: "", scope: "", error: "", waiting: false, cut: false, soft: false, first: "", files: [], split: false, nowrap: false, calm: false, tree: false, notes: [], count: 0, seen: Map.new(), over: Map.new(), seen_error: "", seen_cut: false, last_tick: "", kinds: Map.new(), raws: Map.new(), held: [], readable: false, raw: "", loose: false, commits: 10, goto: "", leap: -1, tree_top: 0, tree_high: 900, drawn: "", top: 0, high: 900, wide: 0, from: 0, to: 0, next: "", next_error: "", at: .None, text: "", shut: [] } }
+
+/// Where a line stands, as a review wants to hear it; nothing for a line the host did not send.
+pub fn Line.place(l: Line, left: bool) -> str {
+    if l.full || l.kind == '@' { return "" }
+    if l.kind == '+' { return "{\"kind\":\"added\",\"newLine\":${l.new}}" }
+    if l.kind == '-' { return "{\"kind\":\"deleted\",\"oldLine\":${l.old}}" }
+    "{\"kind\":\"context\",\"oldLine\":${l.old},\"newLine\":${l.new},\"side\":\"${if left { "left" } else { "right" }}\"}"
+}
+
+/// The note on the lines from `a` to `b`. A host that takes a range gets both ends when nothing was left out between them, else the last line.
+pub fn Changed.note(f: Changed, a: (i64, bool), b: (i64, bool), ranged: bool) -> Option<Note> {
+    let x = f.row_of(a.1, a.0, false) ?? return .None
+    let y = f.row_of(b.1, b.0, false) ?? return .None
+    let end = b
+    let place = f.lines[y].place(b.1)
+    if place.is_empty() { return .None }
+    let start = ""
+    if ranged && x != y && !f.lines[x].place(a.1).is_empty() {
+        let (from, to) = if x < y { (x, y) } else { (y, x) }
+        let whole = true
+        for i in from..to { if f.lines[i].kind == '@' || f.lines[i].full { whole = false } }
+        if whole { start = f.lines[from].place(if x < y { a.1 } else { b.1 }); end = if x < y { b } else { a }; place = f.lines[to].place(end.1) }
+    }
+    .Some(Note { id: "", path: f.path.clone(), was: f.was.clone(), place, start, left: end.1, line: end.0, a: a, b: b, text: "" })
+}
+
+/// How many lines of the file come before a row, counting those still left out when the whole file is here.
+pub fn Changed.index_of(f: Changed, i: u64) -> i64 { let n: i64 = 0; for k in 0..i { if f.lines[k].kind != '@' { n += 1 } else if !f.whole.is_empty() { n += f.lines[k].old.to_i64() } }; n }
+
+pub fn side_name(old: bool) -> str { if old { "deletions" } else { "additions" } }
+
+/// The lines a note is about, as the agent reads them.
+pub fn Changed.bit(f: Changed, n: Note, d: Detail) -> Option<Bit> {
+    let (a, b) = (n.a, n.b)
+    let x = f.row_of(a.1, a.0, false) ?? return .None
+    let y = f.row_of(b.1, b.0, false) ?? return .None
+    if x > y { let c = x; x = y; y = c; let e = a; a = b; b = e }
+    let of = "pull-request-selection:${d.url}:pull-request-selection:${f.was}\u{0}${f.path}\u{0}${f.change}:${side_name(n.a.1)}:${n.a.0}:${side_name(n.b.1)}:${n.b.0}"
+    let id = context_id("review-comment_$of")
+    let made = LineNote { id: id.clone(), thread: "", section: "pull-request:${d.number}", title: "PR #${d.number} review (${w_field_text(d.url)})", path: f.path.clone(), from: a.0, from_old: a.1, to: b.0, to_old: b.1, text: "", open: false, range: f.range_name(x, y), diff: f.excerpt(x, y) }
+    let label = "#${d.number} ${note_label(f.path, made.range)}".replace("[", " ").replace("]", " ")
+    let raw = "[$label](t3-context://v1/review-comment/$id)"
+    .Some(Bit { id: id, raw: raw, record: made.record(f.index_of(x), f.index_of(y)), chip: p_menus_token(raw, "Review comment, $label. Show details", "--context-chip-accent:var(--context-chip-review-comment)", w_icon("message-circle", ""), label) })
+}
+
+/// Both sides of the file the host sent hold the lines of the patch, so the lines around them may be shown. It may have changed since.
+pub fn Changed.fits(f: Changed, was: str, whole: str) -> bool {
+    let (old, new) = (w_text_lines(was), w_text_lines(whole))
+    let (at, to): (u64, u64) = (0, 0)
+    let any = false
+    for l in read_patch(f.patch, "", []) {
+        if l.kind == '@' { continue }
+        any = true
+        let text = tight(" ${f.patch[l.at.to_u64()..l.end.to_u64()]}")
+        if l.kind != '-' { to = l.new.to_u64(); if to == 0 || to > new.len() || tight(" ${new[to - 1]}") != text { return false } }
+        if l.kind != '+' { at = l.old.to_u64(); if at == 0 || at > old.len() || tight(" ${old[at - 1]}") != text { return false } }
+    }
+    if !any { return true }
+    // What follows the last change is the same on both sides, so it is as long.
+    old.len() + to == new.len() + at || f.change == "new" || f.change == "deleted"
+}
+
+fn w_text_lines(t: str) -> Vec<str> { let out: Vec<str> = []; for l in t.split("\n") { out.push(l.clone()) }; out }
+
+pub fn Code.notes_json(c: Code) -> str {
+    let out: Vec<str> = []
+    for n in c.notes { out.push("{\"path\":${quote(n.path)}${if n.was.is_empty() { "" } else { ",\"oldPath\":${quote(n.was)}" }},\"position\":${n.place}${if n.start.is_empty() { "" } else { ",\"startPosition\":${n.start}" }},\"body\":${quote(n.text)}}") }
+    joined(out, ",")
+}
+
+/// A patch without the changes that only move spaces: both lines become one that did not change.
+pub fn calm_patch(patch: str) -> str {
+    let lines: Vec<str> = []
+    for l in patch.split("\n") { lines.push(l.clone()) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let inside = false
+    while i < lines.len() {
+        if lines[i].starts_with("@@") { inside = true }
+        if !inside || !lines[i].starts_with("-") { out.push(lines[i].clone()); i += 1; continue }
+        let a = i
+        while i < lines.len() && lines[i].starts_with("-") { i += 1 }
+        let b = i
+        while i < lines.len() && lines[i].starts_with("+") { i += 1 }
+        let same = b - a == i - b
+        if same { for k in 0..b - a { if tight(lines[a + k]) != tight(lines[b + k]) { same = false } } }
+        if same { for k in b..i { out.push(" ${lines[k][1..lines[k].len()]}") } } else { for k in a..i { out.push(lines[k].clone()) } }
+    }
+    joined(out, "\n")
+}
+
+/// The letters of a changed line without its sign and its spaces.
+pub fn tight(l: str) -> str { let t = ""; for c in l[1..l.len()].chars() { if c != ' ' && c != '\t' && c != '\r' { t.push_char(c) } }; t }
+
+/// Asks for the changes once for each pull request and commit.
+pub fn App.code_want(mut s: App) {
+    let o: view One = s.pages.work.one
+    if o.d is .None { return }
+    let want = "${o.key} ${o.code.scope}"
+    if o.code.asked == want { return }
+    s.pages.work.one.code.asked = want
+    s.pages.work.one.code.soft = false
+    s.pages.work.one.code.files = []
+    s.pages.work.one.code.error = ""
+    s.pages.work.one.code.cut = false
+    s.pages.work.one.code.next = ""
+    s.pages.work.one.code.next_error = ""
+    s.pages.work.one.code.top = 0
+    s.pages.work.one.code.held = []
+    s.pages.work.one.code.raws = Map.new()
+    s.pages.work.one.code.raw = ""
+    s.pages.work.one.code.last_tick = ""
+    s.pages.work.one.code.at = .None
+    s.pages.work.one.code.commits = 10
+    s.pages.work.one.code.loose = false
+    s.code_options()
+    s.code_read("")
+    let at = s.pages.work.one.where()
+    let key = s.pages.work.one.key.clone()
+    let _ = s.ask("work:one:viewed:$key", "pullRequests.filesViewed", "{$at}")
+}
+
+/// Reads the changes again after the host was asked for what it has now. Hidden, they wait until they are looked at.
+pub fn App.code_afresh(mut s: App) {
+    if s.pages.work.one.code.asked.is_empty() { return }
+    s.pages.work.one.code.asked = ""
+    if s.pages.work.one.tab == "code" { s.code_want() }
+}
+
+pub fn App.code_read(mut s: App, cursor: str) {
+    let o: view One = s.pages.work.one
+    let more = "${if cursor.is_empty() { "" } else { ",\"cursor\":${quote(cursor)}" }}${if o.code.scope.is_empty() { "" } else { ",\"commit\":${quote(o.code.scope)}" }}"
+    let v = "{\"key\":${quote(o.code.asked)},\"body\":{${o.where()}$more}}"
+    s.pages.work.one.code.waiting = true
+    s.dom.tell('J', "workDiff", v)
+}
+
+/// The layout is the one from the settings; wrapping and spaces keep what was last pressed here.
+pub fn App.code_options(mut s: App) {
+    let (split, wrap, blind) = (s.pages.settings.live.acts.split, s.pages.settings.live.acts.wrap, s.pages.settings.live.acts.blind)
+    s.pages.work.one.code.split = split
+    s.pages.work.one.code.nowrap = !(s.pages.work.own_wrap ?? wrap)
+    s.pages.work.one.code.calm = s.pages.work.own_calm ?? blind
+}
+
+pub fn App.code_came(mut s: App, key: str, value: str) {
+    let path = ""
+    let cut_at = key.find("\t") ?? 0
+    if cut_at > 0 { let cut = cut_at; if key[0..cut] != s.pages.work.one.code.asked { return }; path = key[cut + 1..key.len()].clone() }
+    else if s.pages.work.one.code.asked != key { return }
+    if path.is_empty() {
+        s.pages.work.one.code.waiting = false
+        if s.pages.work.one.code.soft || s.pages.work.one.code.files.is_empty() {
+            // The first part. Read again it only counts when something in it is new, and then the parts after it are out of date.
+            let same = s.pages.work.one.code.soft && s.pages.work.one.code.first == value
+            s.pages.work.one.code.soft = false
+            if same { return }
+            s.pages.work.one.code.first = value.clone()
+            s.pages.work.one.code.files = []
+            s.pages.work.one.code.held = []
+            s.pages.work.one.code.raws = Map.new()
+            s.pages.work.one.code.raw = ""
+            s.pages.work.one.code.cut = false
+        }
+    }
+    let next = ""
+    let ok = try {
+        let v = std.json.Cursor.new(value)
+        let patch = ""
+        while v.next_field()? is .Some(e) {
+            match std.text.from_utf8_lossy(e.key_raw) {
+                "patch" => { patch = e.value.as_str()?.clone() },
+                "truncated" => { if e.value.as_bool()? { s.pages.work.one.code.cut = true } },
+                "nextCursor" => { if e.value.kind()? is .Str { next = e.value.as_str()?.clone() } },
+                "withheldFilesReadable" => { if path.is_empty() && e.value.as_bool()? { s.pages.work.one.code.readable = true } },
+                "omittedFileStats" => {
+                    while path.is_empty() && e.value.next_elem()? is .Some(h) {
+                        let r = std.json.decode<Omitted>(std.text.from_utf8_lossy(h.raw()?))?
+                        s.pages.work.one.code.held.push(HeldFile { path: r.path.clone(), added: r.additions, removed: r.deletions, how: "" })
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !path.is_empty() { s.code_held(path, patch); return }
+        let list: Vec<Changed> = []
+        let old: Vec<Changed> = s.pages.work.one.code.files.clone()
+        for f in old { list.push(f.clone()) }
+        let parts = cut_patch(patch)
+        if parts.is_empty() && !patch.trim().is_empty() { s.pages.work.one.code.raw = patch.clone(); s.pages.work.one.code.cut = true }
+        let calm = s.pages.work.one.code.calm
+        for p in parts { let f = read_head(p); f.asked = true; f.here = true; s.pages.work.one.code.raws.insert(f.path.clone(), p.clone()); if calm { f.patch = calm_patch(p) }; list.push(move f) }
+        let paths: Vec<str> = []
+        for f in list { paths.push(f.path.clone()); s.pages.work.one.code.kinds.insert(f.path.clone(), file_kind(f.path)) }
+        let sorted: Vec<Changed> = []
+        for i in review_order(paths) { sorted.push(list[i].clone()) }
+        s.pages.work.one.code.files = move sorted
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { s.pages.work.one.code.error = "The changes could not be read."; return }
+    s.code_lay()
+    // The rest is read when the reader comes near the end.
+    s.pages.work.one.code.next = next
+}
+
+/// The text of a file the host had kept back. It opens unless the reader had folded it.
+priv fn App.code_held(mut s: App, path: str, patch: str) {
+    let parts = cut_patch(patch)
+    let f = if parts.is_empty() { read_head("") } else { read_head(parts[0]) }
+    let how = if read_patch(f.patch, "", []).is_empty() { "empty" } else { "here" }
+    for h in mut s.pages.work.one.code.held { if h.path == path { h.how = how.clone() } }
+    if how == "empty" { return }
+    f.asked = true; f.here = true
+    let _ = s.pages.work.one.code.raws.remove(path) ?? ""
+    for i in 0..s.pages.work.one.code.files.len() { if s.pages.work.one.code.files[i].path == path { s.pages.work.one.code.files[i] = f.clone() } }
+    let folds = s.code_folds()
+    if !folds.own.contains(path) { folds.own.insert(path.clone(), false) }
+    s.code_folded(move folds)
+    s.code_lay()
+}
+
+@derive(std.Json)
+priv struct Omitted { path: str, additions: i64, deletions: i64 }
+
+/// The folds of the files shown, which stay as they were left when the reader comes back.
+pub fn App.code_folds(s: App) -> Folds { s.pages.work.folds.lookup(s.pages.work.one.code.asked) ?? Folds { source: "", tests: "", own: Map.new() } }
+pub fn App.code_folded(mut s: App, move f: Folds) { let key = s.pages.work.one.code.asked.clone(); s.pages.work.folds.insert(key, f) }
+
+/// Folded by the reader's own choice, else with all files of its kind, else because it was looked at.
+pub fn App.is_shut(s: App, folds: Folds, path: str) -> bool {
+    if folds.own.lookup(path) is .Some(b) { return b }
+    let all = s.shut_by(folds, path)
+    if all.is_empty() { s.pages.work.one.code.is_seen(path) } else { all == "folded" }
+}
+
+/// What was last said about all files of this one's kind.
+priv fn App.shut_by(s: App, folds: Folds, path: str) -> str {
+    let all = if is_test(s.pages.work.one.code.kinds.lookup(path) ?? "") { folds.tests.clone() } else { folds.source.clone() }
+    if all.is_empty() && s.pages.settings.live.acts.folded { "folded" } else { all }
+}
+
+pub fn Code.is_seen(c: Code, path: str) -> bool { c.over.lookup(path) ?? ((c.seen.lookup(path) ?? "") == "viewed") }
+pub fn Code.is_stale(c: Code, path: str) -> bool { !c.over.contains(path) && (c.seen.lookup(path) ?? "") == "dismissed" }
+
+/// The files in the list: all, or all but the tests.
+pub fn App.is_shown(s: App, i: u64) -> bool {
+    let p = s.pages.work.one.code.files[i].path.clone()
+    !s.pages.work.no_tests || p == s.pages.work.one.code.goto || !is_test(s.pages.work.one.code.kinds.lookup(p) ?? "")
+}
+
+/// The part of the original's list that says how many files there are and how many were looked at.
+pub fn App.code_counts(s: App) -> (i64, str, i64, str) {
+    let c: view Code = s.pages.work.one.code
+    let told: i64 = 0
+    if s.pages.work.one.d is .Some(d) { told = d.changedFiles }
+    if !c.scope.is_empty() { if s.pages.work.one.a is .Some(a) { for k in a.commits { if k.oid == c.scope { told = k.changedFiles ?? 0 } } } }
+    if s.pages.work.no_tests { told = 0 }
+    let here: i64 = 0
+    let seen: i64 = 0
+    for i in 0..c.files.len() { if s.is_shown(i) { here += 1; if c.is_seen(c.files[i].path) { seen += 1 } } }
+    let n = if told > here { told } else { here }
+    let more = !c.next.is_empty()
+    let plus = if more && (told == 0 || told < n) { "+" } else { "" }
+    // The host's own count covers files that were not read yet.
+    let all: i64 = 0
+    for (p, how) in c.seen.entries() { if c.over.lookup(p) ?? (how == "viewed") { all += 1 } }
+    for (p, on) in c.over.entries() { if on && !c.seen.contains(p) { all += 1 } }
+    let host = if s.pages.work.one.d is .Some(d) { (d.capabilities.viewedFiles.clone() ?? "") == "host" } else { false }
+    if host && c.scope.is_empty() && !s.pages.work.no_tests && all <= n { return (n, plus, all, "") }
+    (n, plus, seen, if (more || here < n) && seen < all { "+" } else { "" })
+}
+
+/// Takes the patches as the host sent them, with or without what only moves spaces, and lays them out.
+pub fn App.code_again(mut s: App) {
+    let calm = s.pages.work.one.code.calm
+    for i in 0..s.pages.work.one.code.files.len() {
+        let raw = s.pages.work.one.code.raws.lookup(s.pages.work.one.code.files[i].path) ?? continue
+        s.pages.work.one.code.files[i].patch = if calm { calm_patch(raw) } else { raw }
+    }
+    s.code_lay()
+}
+
+/// Lays the files out for the width and the options in force.
+pub fn App.code_lay(mut s: App) {
+    let (split, wrap) = (s.pages.work.one.code.split, !s.pages.work.one.code.nowrap)
+    let wide = if s.pages.work.one.code.wide > 0 { s.pages.work.one.code.wide } else { s.work_width() }
+    let letter = s.panel.files.letter
+    for f in mut s.pages.work.one.code.files {
+        f.lay(split, wrap, wide, letter)
+        // More may follow the last change of a file that was only changed, and it can be opened.
+        if f.whole.is_empty() && (f.change == "change" || f.change == "rename-changed") && !f.lines.is_empty() && f.lines[f.lines.len() - 1].kind != '@' {
+            let gaps: u32 = 0u32
+            for l in f.lines { if l.kind == '@' { gaps += 1u32 } }
+            let at = f.lines.len().to_u32()
+            f.lines.push(Line { kind: '@', full: false, old: 0u32, new: gaps, at: 0u32, end: 0u32 })
+            if split && !f.one_sided() { f.pairs.push(Pair { left: at, right: at }) }
+            f.tops.push(f.tops[f.tops.len() - 1] + 24u32)
+        }
+    }
+}
+
+/// The version of the file in this change, as `index a..b` in its patch names it.
+pub fn w_revision(patch: str) -> str {
+    let i = patch.find("\nindex ") ?? return ""
+    let dots = patch.find_from("..", i) ?? return ""
+    let end = dots + 2
+    while end < patch.len() && patch.byte(end) != ' ' && patch.byte(end) != '\n' { end += 1 }
+    patch[dots + 2..end].clone()
+}
+
+pub fn App.code_viewed(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let out: Map<str, str> = Map.new()
+    let cut = v.bool_or("truncated", false)?
+    if v.opt_field("files")? is .Some(l) { while l.next_elem()? is .Some(e) { let path = e.str_or("path", "")?; out.insert(path, e.str_or("state", "")?) } }
+    s.pages.work.one.code.seen = out
+    s.pages.work.one.code.seen_cut = cut
+    s.pages.work.one.code.seen_error = ""
+    // A tick set here stands until the host was told and asked again.
+    let kept: Map<str, bool> = Map.new()
+    for (p, on) in s.pages.work.one.code.over.entries() {
+        let wait = false
+        for t in s.pages.work.ticks { if t.path == p { wait = true } }
+        for (_, list) in s.pages.work.flying { for t in list { if t.path == p { wait = true } } }
+        if wait { kept.insert(p.clone(), on) }
+    }
+    s.pages.work.one.code.over = kept
+}
+
+/// Sets or takes the tick of one file, or of all files from the last one that was ticked.
+priv fn App.code_tick(mut s: App, path: str, far: bool) {
+    let on = !s.pages.work.one.code.is_seen(path)
+    let from = if far { s.pages.work.one.code.last_tick.clone() } else { "" }
+    s.pages.work.one.code.last_tick = path.clone()
+    let (a, b) = (std.u64.MAX, std.u64.MAX)
+    for i in 0..s.pages.work.one.code.files.len() { if !s.is_shown(i) { continue }; let p = s.pages.work.one.code.files[i].path.clone(); if p == path { b = i }; if p == from { a = i } }
+    if b == std.u64.MAX { return }
+    if a == std.u64.MAX { a = b }
+    if a > b { let c = a; a = b; b = c }
+    let folds = s.code_folds()
+    let at = s.pages.work.one.where()
+    if s.pages.work.ticks_at != at { s.ticks_go() }
+    s.pages.work.ticks_at = at
+    s.pages.work.ticks_key = s.pages.work.one.key.clone()
+    for i in a..b + 1 {
+        if !s.is_shown(i) { continue }
+        let p = s.pages.work.one.code.files[i].path.clone()
+        let revision = if s.pages.work.one.code.scope.is_empty() { w_revision(s.pages.work.one.code.files[i].patch) } else { "" }
+        s.pages.work.ticks.retain { t => t.path != p }
+        s.pages.work.ticks.push(Tick { path: p.clone(), on: on, revision: revision })
+        s.pages.work.one.code.over.insert(p.clone(), on)
+        let _ = folds.own.remove(p) ?? false
+        if !s.shut_by(folds, p).is_empty() { folds.own.insert(p.clone(), on) }
+    }
+    s.code_folded(move folds)
+    s.dom.tell('J', "workLater", "work-ticks 400")
+}
+
+/// Sends the ticks that were set, together.
+pub fn App.ticks_go(mut s: App) {
+    if s.pages.work.ticks.is_empty() { return }
+    let list = std.mem.replace(mut s.pages.work.ticks, [])
+    let out: Vec<str> = []
+    for t in list { out.push("{\"path\":${quote(t.path)},\"viewed\":${t.on}${if t.revision.is_empty() { "" } else { ",\"revision\":${quote(t.revision)}" }}}") }
+    let (at, key) = (s.pages.work.ticks_at.clone(), s.pages.work.ticks_key.clone())
+    s.pages.work.flying.push((key.clone(), move list))
+    let _ = s.ask("work:ticks:$key", "pullRequests.setFilesViewed", "{$at,\"files\":[${joined(out, ",")}]}")
+}
+
+/// The host took the ticks, or refused them: then they go back to what they were.
+pub fn App.ticks_told(mut s: App, key: str, why: str) {
+    let list: Vec<Tick> = []
+    for i in 0..s.pages.work.flying.len() { if s.pages.work.flying[i].0 == key { let (_, l) = s.pages.work.flying.remove(i) ?? break; list = l; break } }
+    if s.pages.work.one.key != key { return }
+    if !why.is_empty() {
+        for t in list {
+            let later = false
+            for n in s.pages.work.ticks { if n.path == t.path { later = true } }
+            if !later { let _ = s.pages.work.one.code.over.remove(t.path) ?? false }
+        }
+        s.work_tell("Could not update viewed files", "error")
+    }
+    let at = s.pages.work.one.where()
+    let _ = s.ask("work:one:viewed:$key", "pullRequests.filesViewed", "{$at}")
+}
+
+pub fn App.code_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "work-diff" => { s.code_came(id, value) },
+        "work-diff-bad" => { let cut = id.find("\t") ?? 0; if cut > 0 { for h in mut s.pages.work.one.code.held { if h.path == id[cut + 1..id.len()] { h.how = "error" } }; return true }; if s.pages.work.one.code.asked == id { s.pages.work.one.code.waiting = false; if s.pages.work.one.code.soft { s.pages.work.one.code.soft = false; return true }; if s.pages.work.one.code.files.is_empty() { s.pages.work.one.code.error = value.clone() } else { s.pages.work.one.code.next_error = value.clone() } } },
+        "work-diff-again" => { s.pages.work.one.code.asked = ""; s.code_want() },
+        "work-commit" => { s.pages.work.one.tab = "code"; s.pages.work.one.scrolled = false; s.pages.work.one.code.scope = id.clone(); s.code_want() },
+        "menu-work-scope" => s.work_open("menu:work-scope", ""),
+        "work-scope" => { s.pages.work.one.code.scope = id.clone(); s.close_layer(); s.code_want() },
+        "work-scope-more" => { s.pages.work.one.code.commits += 10 },
+        "menu-work-options" => s.work_open("menu:work-options", ""),
+        "work-fold" => { let folds = s.code_folds(); let shut = s.is_shut(folds, id); folds.own.insert(id.clone(), !shut); s.code_folded(move folds) },
+        "work-fold-all" => {
+            let was = s.code_folds()
+            let shut = true
+            for i in 0..s.pages.work.one.code.files.len() { if s.is_shown(i) && !s.is_shut(was, s.pages.work.one.code.files[i].path) { shut = false } }
+            let all = if shut { "expanded" } else { "folded" }
+            let next = Folds { source: all.clone(), tests: if s.pages.work.no_tests { was.tests.clone() } else { all }, own: Map.new() }
+            // Tests that are hidden keep the folds they had.
+            if s.pages.work.no_tests { for (p, b) in was.own.entries() { if is_test(s.pages.work.one.code.kinds.lookup(p) ?? "") { next.own.insert(p.clone(), b) } } }
+            s.code_folded(move next)
+        },
+        "work-spaces" => { let on = !s.pages.work.one.code.calm; s.pages.work.own_calm = .Some(on); s.pages.work.one.code.at = .None; s.code_options(); s.code_again() },
+        "work-split" => { s.live_layout(id == "split"); s.pages.work.one.code.split = id == "split"; s.code_lay() },
+        "work-wrap" => { let on = s.pages.work.one.code.nowrap; s.pages.work.own_wrap = .Some(on); s.code_options(); s.code_lay() },
+        "work-tree" => { s.pages.work.tree = !s.pages.work.tree; let on = s.pages.work.tree; s.dom.tell('J', "workKeep", "{\"key\":\"t3code.pullRequestFileTreeOpen\",\"value\":$on}") },
+        "work-tests" => { s.pages.work.one.code.goto = ""; s.pages.work.no_tests = !s.pages.work.no_tests; let on = s.pages.work.no_tests; s.dom.tell('J', "workKeep", "{\"key\":\"t3code.diffHideTestFiles\",\"value\":$on}") },
+        "work-tree-wide" => { s.pages.work.tree_wide = value.parse_i64() ?? 0 },
+        "work-tree-all" => {
+            if !s.pages.work.one.code.shut.is_empty() { s.pages.work.one.code.shut = []; return true }
+            let list: Vec<str> = []
+            for f in s.pages.work.one.code.files { let up = parent_of(f.path); while !up.is_empty() { if !list.contains(up) { list.push(up.clone()) }; up = parent_of(up) } }
+            s.pages.work.one.code.shut = list
+        },
+        "work-loose" => { s.pages.work.one.code.loose = !s.pages.work.one.code.loose },
+        "work-held" => {
+            for h in mut s.pages.work.one.code.held { if h.path == id { h.how = "loading" } }
+            let o: view One = s.pages.work.one
+            let v = "{\"key\":${quote("${o.code.asked}\t$id")},\"body\":{${o.where()}${if o.code.scope.is_empty() { "" } else { ",\"commit\":${quote(o.code.scope)}" }},\"path\":${quote(id)}}}"
+            s.dom.tell('J', "workDiff", v)
+        },
+        "work-settled-here" => {
+            // `id` names the conversations under one line; the settled ones among them show or hide.
+            let shut = false
+            for t in id.split(" ") { if !t.is_empty() && !s.pages.work.one.flipped.contains("seen:$t") { shut = true } }
+            for t in id.split(" ") { if t.is_empty() { continue }; let key = "seen:$t"; s.pages.work.one.flipped.retain { k => k != key }; if shut { s.pages.work.one.flipped.push(key) } }
+        },
+        "work-thread-more" => {
+            let at = s.pages.work.one.where()
+            let key = s.pages.work.one.key.clone()
+            let next = if s.pages.work.one.strand(id) is .Some(t) { t.nextCommentsCursor.clone() ?? "" } else { "" }
+            if next.is_empty() || s.pages.work.one.more_busy.contains(id) { return true }
+            s.pages.work.one.more_busy.push(id.clone())
+            let _ = s.ask("work:more:$id\n$key", "pullRequests.threadComments", "{$at,\"threadId\":${quote(id)},\"cursor\":${quote(next)}}")
+        },
+        "work-goto" => {
+            if id.ends_with("/") {
+                let dir = id[0..id.len() - 1].clone()
+                let had = s.pages.work.one.code.shut.len()
+                s.pages.work.one.code.shut.retain { k => k != dir }
+                if had == s.pages.work.one.code.shut.len() { s.pages.work.one.code.shut.push(dir) }
+                return true
+            }
+            let folds = s.code_folds()
+            folds.own.insert(id.clone(), false)
+            s.code_folded(move folds)
+            s.pages.work.one.code.goto = id.clone()
+            s.pages.work.one.code.leap = 0
+        },
+        "work-viewed" => s.code_tick(id, value == "far"),
+        "work-ticks" => s.ticks_go(),
+        "work-rest" => { let next = s.pages.work.one.code.next.clone(); if !next.is_empty() && !s.pages.work.one.code.waiting && (id == "again" || s.pages.work.one.code.next_error.is_empty()) { s.pages.work.one.code.next_error = ""; s.code_read(next) } },
+        "work-gap" => {
+            // `id` is the file and which of its gaps: `0 2`.
+            let cut = id.find(" ") ?? return true
+            let (i, gap) = ((id[0..cut].parse_i64() ?? 0).to_u64(), (id[cut + 1..id.len()].parse_i64() ?? 0).to_u64())
+            if i >= s.pages.work.one.code.files.len() { return true }
+            while s.pages.work.one.code.files[i].more.len() <= gap { s.pages.work.one.code.files[i].more.push(0u32) }
+            s.pages.work.one.code.files[i].more[gap] = s.pages.work.one.code.files[i].more[gap] + 100u32
+            if s.pages.work.one.code.files[i].whole.is_empty() {
+                let f: view Changed = s.pages.work.one.code.files[i]
+                let commit = if s.pages.work.one.code.scope.is_empty() { "" } else { "\"commit\":${quote(s.pages.work.one.code.scope)}," }
+                let body = "{${s.pages.work.one.where()},$commit\"changeType\":\"${f.change}\",\"oldPath\":${quote(if f.was.is_empty() { f.path } else { f.was })},\"newPath\":${quote(f.path)}}"
+                let kind = "work:whole:${s.pages.work.one.code.asked}\n${f.path}"
+                let _ = s.ask(kind, "pullRequests.diffFileContents", body)
+            }
+            s.code_lay()
+        },
+        "work-note" => {
+            // `value` is where the picking began and ended, and whether the lines were dragged over: `12 additions 14 additions 1`.
+            let n: Vec<str> = []
+            for p in value.split(" ") { n.push(p.clone()) }
+            if n.len() < 4 { return true }
+            let (a, b) = ((n[0].parse_i64() ?? 0, n[1] == "deletions"), (n[2].parse_i64() ?? 0, n[3] == "deletions"))
+            let ranged = if s.pages.work.one.d is .Some(d) { d.capabilities.review.rangeComment ?? false } else { false }
+            let made: Option<Note> = .None
+            for f in s.pages.work.one.code.files { if f.path == id { made = f.note(a, b, ranged) } }
+            if made is .None { if n.len() > 4 { s.work_tell("Comments must be anchored to a line within the diff.", "info") }; s.pages.work.one.code.at = .None; return true }
+            s.pages.work.one.code.at = made
+            s.pages.work.one.code.text = ""
+        },
+        "work-note-text" => { s.pages.work.one.code.text = value.clone() },
+        "work-note-off" => { s.pages.work.one.code.at = .None },
+        "work-note-add" => {
+            if !s.may_note() { return s.code_event("work-note-agent", "", "") }
+            let text = s.pages.work.one.code.text.trim().clone()
+            if s.pages.work.one.code.at is .Some(n) && !text.is_empty() { let m = n.clone(); m.text = text; s.pages.work.one.code.count += 1; m.id = "n${s.pages.work.one.code.count}"; s.pages.work.one.code.notes.push(m); s.pages.work.one.code.at = .None }
+        },
+        "work-note-agent" => {
+            let text = s.pages.work.one.code.text.trim().clone()
+            let .Some(n) = s.pages.work.one.code.at else { return true }
+            let .Some(d) = s.pages.work.one.d else { return true }
+            if text.is_empty() { return true }
+            let bits: Vec<Bit> = [d.bit("")]
+            for f in s.pages.work.one.code.files { if f.path == n.path { if f.bit(n, d) is .Some(b) { bits.push(b) } } }
+            s.pages.work.one.code.at = .None
+            s.one_put(Carry { words: text, bits: move bits })
+        },
+        "work-notes-drop" => { s.pages.work.one.code.notes = [] },
+        "work-note-drop" => { s.pages.work.one.code.notes.retain { n => n.id != id } },
+        _ => { return false },
+    }
+    true
+}
+
+/// Line comments can be left on this pull request as it is shown; otherwise lines only go to an agent.
+pub fn App.may_note(s: App) -> bool { if s.pages.work.one.d is .Some(d) { d.capabilities.review.inlineComment && s.pages.work.one.code.scope.is_empty() } else { false } }
+
+/// The whole of a file whose hidden lines were asked for.
+pub fn App.code_whole(mut s: App, about: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let text = v.str_or("newContents", "")?
+    let was = v.str_or("oldContents", "")?
+    let cut = about.find("\n") ?? return
+    if s.pages.work.one.code.asked != about[0..cut] { return }
+    for f in mut s.pages.work.one.code.files { if f.path == about[cut + 1..about.len()] { if f.fits(was, text) { f.whole = text.clone() } else { f.more = [] } } }
+    s.pages.work.dirty = true
+    s.code_lay()
+}
+
+/// What the list of files says about itself: where it is scrolled to, how much fits, and rows that came out taller than was worked out.
+pub fn App.code_room(mut s: App, id: str, name: str, value: str) {
+    let n = value.split(" ")
+    if id == "work-files" {
+        if name == "panel-scroll" { s.pages.work.one.code.tree_top = n[0].parse_i64() ?? 0 } else if name == "panel-room" && n.len() > 1 { s.pages.work.one.code.tree_high = n[1].parse_i64() ?? 900 }
+        s.pages.work.dirty = true
+        return
+    }
+    match name {
+        "panel-scroll" => { s.pages.work.one.code.top = n[0].parse_i64() ?? 0 },
+        "panel-room" => {
+            if n.len() < 3 { return }
+            let wide = n[0].parse_i64() ?? 540
+            let letter = n[2].parse_i64() ?? 780
+            s.pages.work.one.code.high = n[1].parse_i64() ?? 900
+            if wide != s.pages.work.one.code.wide || letter != s.panel.files.letter { s.pages.work.one.code.wide = wide; s.panel.files.letter = letter; s.code_lay() }
+        },
+        _ => {
+            for one in value.split(";") {
+                let n = one.split(" ")
+                if n.len() < 3 { continue }
+                let (i, row, tall) = ((n[0].parse_i64() ?? 0).to_u64(), (n[1].parse_i64() ?? 0).to_u64(), (n[2].parse_i64() ?? 20).to_u32())
+                if i < s.pages.work.one.code.files.len() && !s.pages.work.one.code.files[i].picture.is_empty() { s.pages.work.one.code.files[i].picture_tall = tall; continue }
+                if i >= s.pages.work.one.code.files.len() || row + 1 >= s.pages.work.one.code.files[i].tops.len() { continue }
+                let two = s.pages.work.one.code.split && !s.pages.work.one.code.files[i].one_sided()
+                let was = s.pages.work.one.code.files[i].tops[row + 1] - s.pages.work.one.code.files[i].tops[row] - s.pages.work.one.code.files[i].hung_tall(row, two)
+                for k in row + 1..s.pages.work.one.code.files[i].tops.len() { s.pages.work.one.code.files[i].tops[k] = s.pages.work.one.code.files[i].tops[k] + tall - was }
+            }
+        },
+    }
+    s.pages.work.dirty = true
+}
+
+// Drawing
+
+pub const W_NOTE: str = "mx-3 my-2 rounded-xl border border-border/70 bg-background p-3 text-sm shadow-sm"
+
+/// One conversation on a line.
+pub fn App.v_thread(s: App, plain: Strand, d: Detail, beside: bool, inside: bool) -> str {
+    let o: view One = s.pages.work.one
+    let t = o.strand(plain.id) ?? plain.clone()
+    let fold = "${if inside { "code" } else { "loose" }}:${t.id}"
+    let on = o.unfolded(fold, inside || !t.isResolved)
+    let n = t.commentCount ?? t.comments.len().to_i64()
+    let said = false
+    // One change to a conversation at a time in this tab.
+    let busy = o.sends("reply\t") || o.sends("remark\t") || o.sends("resolve\t")
+    let off = if busy { "disabled" } else { "" }
+    for c in t.comments { if !seen_body(c.body).trim().is_empty() { said = true } }
+    let fix = w_btn("${p_work_c_compact()} ml-auto", "work-start", "finding:${t.id}", "", off, "${w_icon("hammer", "size-3")}${if beside { "Fix" } else { "Fix in a thread" }}")
+    let chat = if beside && said { w_btn("${p_work_c_compact()}${if fix.is_empty() { " ml-auto" } else { "" }}", "work-start", "chat:${t.id}", "", "", "${w_icon("message-square-plus", "size-3")}Add to chat") } else { "" }
+    let end = if d.may_resolve(t) { w_btn("${p_work_c_note_resolve()}${if fix.is_empty() && chat.is_empty() { " ml-auto" } else { "" }}", "work-resolve", t.id, "", off, if t.isResolved { "Unresolve" } else { "Resolve" }) } else { "" }
+    let body = ""
+    if on {
+        body.push("<div class=\"mt-2 space-y-3\">")
+        for c in t.comments {
+            let words = if o.edit == c.id { "<div class=\"mt-1\">${v_editor(o, "Edit comment", "", 6, repo_url(d.url))}</div>" } else { "<div class=\"mt-1 flex items-start gap-1\">${w_prose(c.body, repo_url(d.url), "min-w-0 flex-1 text-sm", false)}${if d.may_edit_remark(c) { v_pencil(c.id, "Edit comment") } else { "" }}</div>" }
+            body.push("<article data-k=\"${esc(c.id)}\" class=\"group min-w-0\"><div class=\"flex flex-wrap items-center gap-2 text-xs text-muted-foreground\"><span class=\"flex min-w-0 shrink\"><span class=\"flex min-w-0 items-baseline gap-1.5\">${w_face(c.login(), "size-4 self-center")}<span class=\"truncate font-medium text-foreground\">${esc(c.login())}</span></span></span><span>${w_time(c.createdAt, s.now)}</span>${s.v_reacts(c, d)}</div>$words</article>")
+        }
+        body.push("</div>")
+        if t.nextCommentsCursor is .Some(_) { let busy = o.more_busy.contains(t.id); body.push("<div class=\"mt-2\">${w_btn(p_work_c_note_reply().replace("mt-2", ""), "work-thread-more", t.id, "", if busy { "disabled" } else { "" }, if busy { "Loading..." } else { "Load more comments" })}</div>") }
+        if d.capabilities.review.reply && d.viewerPermissions.comment {
+            if o.edit == "reply:${t.id}" { body.push("<div class=\"mt-2\">${s.ear_cover("work-text", w_area_small("Reply", "Reply to this conversation", "work-text", o.draft))}<div class=\"mt-2 flex flex-wrap items-center justify-end gap-2\">${s.v_ear("work-text", p_work_c_mic(), false)}${w_btn(p_work_c_ghost_text(), "work-edit-off", "", "", "", "Cancel")}${w_btn(p_work_c_main(), "work-reply", t.id, "", if busy || (o.draft.trim().is_empty() && !s.ear_waits("work-text")) || s.ear_state("work-text") == "open" { "disabled" } else { "" }, "Reply")}</div></div>") }
+            else { body.push(w_btn("${p_work_c_note_reply()} mt-2", "work-edit", "reply:${t.id}", "", "", "Reply")) }
+        }
+    }
+    "<div data-k=\"t-${esc(t.id)}\" class=\"$W_NOTE${if on { "" } else { " py-1" }}\" contenteditable=\"false\"><div class=\"flex flex-wrap items-center gap-2 text-xs text-muted-foreground\">${if t.isResolved { w_icon("circle-check", "size-3.5 text-success-foreground") } else { w_icon("circle", "size-3.5") }}<button type=\"button\" class=\"hover:text-foreground\" aria-expanded=\"$on\" data-act=\"work-flip\" data-id=\"${esc(fold)}\">${if t.isResolved { "Resolved" } else { "Open" }} · $n ${if n == 1 { "comment" } else { "comments" }}</button>${if t.isOutdated { "<span>Outdated</span>" } else { "" }}$fix$chat$end</div>$body</div>"
+}
+
+/// The conversations on one line. Settled ones hide behind the faces of those who spoke, on the line itself.
+pub fn App.v_threads(s: App, list: Vec<Strand>, d: Detail, beside: bool) -> str {
+    let o: view One = s.pages.work.one
+    let ids: Vec<str> = []
+    let faces: Vec<str> = []
+    let all = true
+    let n: u64 = 0
+    for t in list {
+        if !t.isResolved { continue }
+        n += 1
+        ids.push(t.id.clone())
+        if !o.unfolded("seen:${t.id}", false) { all = false }
+        for c in t.comments { let who = c.login(); if !faces.contains(who) { faces.push(who) } }
+    }
+    let h = ""
+    if n > 0 {
+        if faces.is_empty() { faces.push("ghost") }
+        let say = if n == 1 { "Resolved conversation" } else { "$n resolved conversations" }
+        let row = ""
+        for i in 0..(if faces.len() < 3 { faces.len() } else { 3 }) { row.push(w_face(faces[i], "size-4 ring-1 ring-background")) }
+        h.push("<button type=\"button\" data-resolved-threads=\"\" aria-label=\"$say\" aria-expanded=\"$all\" data-work-tip=\"$say\" data-work-side=\"left\" data-act=\"work-settled-here\" data-id=\"${esc(joined(ids, " "))}\" class=\"absolute right-3 bottom-full flex h-[var(--diffs-line-height,20px)] cursor-pointer items-center -space-x-1 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset\" contenteditable=\"false\">$row</button>")
+    }
+    for t in list { if !t.isResolved || o.unfolded("seen:${t.id}", false) { h.push(s.v_thread(t, d, beside, true)) } }
+    h
+}
+
+/// The conversations that have no line in what is shown, by file.
+priv fn App.v_loose(s: App, d: Detail) -> str {
+    let c: view Code = s.pages.work.one.code
+    let .Some(a) = s.pages.work.one.a else { return "" }
+    let files: Vec<(str, str)> = []
+    let n: u64 = 0
+    for t in a.reviewThreads {
+        if s.code_place(t) is .Some(_) { continue }
+        n += 1
+        let path = t.path.clone() ?? ""
+        let at = std.u64.MAX
+        for i in 0..files.len() { if files[i].0 == path { at = i } }
+        if at == std.u64.MAX { at = files.len(); files.push((path, "")) }
+        files[at].1.push("<div>${if t.line is .Some(l) { "<p class=\"px-3 text-xs text-muted-foreground\">Line $l</p>" } else { "" }}${s.v_thread(t, d, !is_work(s.place()), false)}</div>")
+    }
+    if n == 0 { return "" }
+    let list = ""
+    if c.loose {
+        for (path, cards) in files { list.push("<div><p dir=\"ltr\" class=\"truncate px-3 text-xs text-muted-foreground\" data-work-tip=\"${esc(path)}\">${esc(path)}</p><div class=\"mt-1 space-y-2\">$cards</div></div>") }
+        list = "<div data-slot=\"collapsible-panel\" class=\"overflow-hidden\"><div class=\"max-h-64 space-y-1 overflow-auto px-1 pb-1\">$list</div></div>"
+    }
+    "<div class=\"shrink-0 border-b border-border/60\"><div><h2><button type=\"button\" aria-expanded=\"${c.loose}\" data-slot=\"collapsible-trigger\" data-act=\"work-loose\" class=\"flex w-full items-center gap-1.5 px-4 py-2 text-left text-xs text-muted-foreground cursor-pointer\"><span>${if c.next.is_empty() { "Conversations not on the current diff" } else { "Conversations not on the diff loaded so far" }}</span>${w_icon("chevron-right", "size-3.5 transition-transform${if c.loose { " rotate-90" } else { "" }}")}<span aria-hidden=\"true\" class=\"tabular-nums\">$n</span><span class=\"sr-only\">$n ${if n == 1 { "conversation" } else { "conversations" }}</span></button></h2>$list</div></div>"
+}
+
+pub fn w_note(n: Note) -> str { "<div data-k=\"${n.id}\" class=\"$W_NOTE border-dashed\" contenteditable=\"false\"><div class=\"flex items-center gap-2 text-xs text-muted-foreground\">${w_icon("message-square", "size-3.5")}<span>Pending. Sent when you submit the review</span>${w_btn("${p_work_c_icon_xs()} ml-auto", "work-note-drop", n.id, "Discard this comment", "", w_icon("trash-2", "size-3.5"))}</div><p class=\"mt-2 whitespace-pre-wrap leading-relaxed\" dir=\"ltr\">${esc(n.text)}</p></div>" }
+
+pub fn w_area_small(hint: str, label: str, input: str, value: str) -> str { "<span class=\"${p_work_c_area_sm()}\" data-size=\"sm\" data-slot=\"textarea-control\"><textarea class=\"field-sizing-content max-h-64 w-full rounded-[inherit] outline-none wrap-anywhere px-[calc(--spacing(2.5)-1px)] py-[calc(--spacing(1)-1px)] min-h-16.5 max-sm:min-h-19.5\" data-slot=\"textarea\" placeholder=\"$hint\" aria-label=\"$label\" data-input=\"$input\" data-work-focus=\"\">${esc(value)}</textarea></span>" }
+
+pub fn App.v_code_form(s: App, n: Note, can: bool) -> str {
+    let c: view Code = s.pages.work.one.code
+    let off = if (c.text.trim().is_empty() && !s.ear_waits("work-note-text")) || s.ear_state("work-note-text") == "open" { "disabled" } else { "" }
+    "<div data-diff-comment-annotation=\"true\" data-note-draft=\"\" class=\"px-3 py-2 font-sans text-foreground caret-foreground selection:bg-primary selection:text-primary-foreground\" contenteditable=\"false\">${s.ear_cover("work-note-text", w_area_small("Add a comment…", "Comment on lines ${esc(n.path)}:${n.line}", "work-note-text", c.text))}<div class=\"mt-1.5 flex flex-wrap items-center gap-1\"><span class=\"mr-auto text-3xs text-muted-foreground/70\">⌘ + Enter to send</span>${s.v_ear("work-note-text", p_work_c_mic(), false)}${w_btn(p_work_c_cancel(), "work-note-off", "", "", "", "Cancel")}${if can { "${w_btn(p_work_c_outline_sm(), "work-note-agent", "", "", off, "Add to agent")}${w_btn(p_work_c_main(), "work-note-add", "", "", off, "Add to review")}" } else { w_btn(p_work_c_main(), "work-note-agent", "", "", off, "Add to agent") }}</div></div>"
+}
+
+/// The row a line stands on.
+pub fn Changed.row_of(f: Changed, left: bool, line: i64, two: bool) -> Option<u64> {
+    for i in 0..f.lines.len() {
+        let l = f.lines[i]
+        if l.kind == '@' { continue }
+        if (left && l.kind != '+' && l.old.to_i64() == line) || (!left && l.kind != '-' && l.new.to_i64() == line) {
+            if !two { return .Some(i) }
+            for r in 0..f.pairs.len() { if f.pairs[r].left.to_u64() == i || f.pairs[r].right.to_u64() == i { return .Some(r) } }
+        }
+    }
+    .None
+}
+
+priv fn put_under(mut out: Vec<(str, bool, i64, str)>, left: bool, line: i64, html: str) {
+    let slot = note_slot("", left, line)
+    for i in 0..out.len() { if out[i].0 == slot { out[i].3.push(html); return } }
+    out.push((slot, left, line, html.clone()))
+}
+
+/// The file and the line a conversation stands on in what is shown: which file, the side and the number.
+priv fn App.code_place(s: App, t: Strand) -> Option<(u64, bool, i64)> {
+    let c: view Code = s.pages.work.one.code
+    if !c.scope.is_empty() { return .None }
+    let line = t.line ?? return .None
+    let path = t.path.clone() ?? return .None
+    for i in 0..c.files.len() {
+        if c.files[i].path != path || !s.is_shown(i) { continue }
+        let (left, n) = c.files[i].side_of((t.side.clone() ?? "right") == "left", line, c.split) ?? return .None
+        return .Some((i, left, n))
+    }
+    .None
+}
+
+/// Where words about a line hang. In one column an unchanged line stands there once, so both of its sides share one place.
+pub fn Changed.side_of(f: Changed, left: bool, line: i64, split: bool) -> Option<(bool, i64)> {
+    let r = f.row_of(left, line, false) ?? return .None
+    let l = f.lines[r]
+    if l.full { return .None }
+    if left && !split && l.kind == ' ' { .Some((false, l.new.to_i64())) } else { .Some((left, line)) }
+}
+
+/// What hangs under the lines of a file: the slot, the side and line, and its words. Several things under one line share a place.
+priv fn App.code_hung(s: App, i: u64, d: Detail) -> Vec<(str, bool, i64, str)> {
+    let c: view Code = s.pages.work.one.code
+    let f: view Changed = c.files[i]
+    let out: Vec<(str, bool, i64, str)> = []
+    if !c.scope.is_empty() { return out }
+    let beside = !is_work(s.place())
+    if s.pages.work.one.a is .Some(a) {
+        let spots: Vec<(bool, i64, Vec<Strand>)> = []
+        for t in a.reviewThreads {
+            let (k, left, line) = s.code_place(t) ?? continue
+            if k != i { continue }
+            let at = std.u64.MAX
+            for n in 0..spots.len() { if spots[n].0 == left && spots[n].1 == line { at = n } }
+            if at == std.u64.MAX { at = spots.len(); spots.push((left, line, [])) }
+            spots[at].2.push(t.clone())
+        }
+        for (left, line, list) in spots { put_under(mut out, left, line, s.v_threads(list, d, beside)) }
+    }
+    for n in c.notes { if n.path == f.path { if f.side_of(n.left, n.line, c.split) is .Some(p) { put_under(mut out, p.0, p.1, w_note(n)) } } }
+    if c.at is .Some(n) { if n.path == f.path { if f.side_of(n.left, n.line, c.split) is .Some(p) { put_under(mut out, p.0, p.1, s.v_code_form(n, s.may_note())) } } }
+    out
+}
+
+/// Tells the page that the files were drawn, and where to scroll when one of them was asked for.
+pub fn App.code_drawn(mut s: App) {
+    if s.pages.work.one.tab != "code" { return }
+    s.dom.tell('J', "workDrawn", "")
+    if s.pages.work.one.code.leap > 0 { let to = s.pages.work.one.code.leap - 1; s.pages.work.one.code.leap = -1; s.dom.tell('J', "workLeap", "$to") }
+}
+
+/// Draws the files: all of them, or from a few thousand lines on only the part within reach of the screen.
+pub fn App.code_draw(mut s: App) {
+    if s.pages.work.one.tab != "code" || s.pages.work.one.code.files.is_empty() { return }
+    let .Some(d) = s.pages.work.one.d.clone() else { return }
+    let n = s.pages.work.one.code.files.len()
+    let (split, wrap) = (s.pages.work.one.code.split, !s.pages.work.one.code.nowrap)
+    // A conversation seen open stays in view once it is settled.
+    let fresh: Vec<str> = []
+    if s.pages.work.one.a is .Some(a) { for t in a.reviewThreads { if !t.isResolved && !s.pages.work.one.flipped.contains("seen:${t.id}") { fresh.push("seen:${t.id}") } } }
+    for k in fresh { s.pages.work.one.flipped.push(k.clone()) }
+    let folds = s.code_folds()
+    let shown: Vec<bool> = []
+    for i in 0..n {
+        shown.push(s.is_shown(i))
+        let path = s.pages.work.one.code.files[i].path.clone()
+        s.pages.work.one.code.files[i].open = !s.is_shut(folds, path)
+        if s.pages.work.one.code.files[i].lines.is_empty() {
+            let kept = false
+            let bare = !s.pages.work.one.code.readable
+            for h in s.pages.work.one.code.held { if h.path == path { kept = true; if h.how == "empty" { bare = true } } }
+            if kept && !s.pages.work.one.code.files[i].picture.starts_with("http") { s.pages.work.one.code.files[i].picture = "held"; s.pages.work.one.code.files[i].picture_tall = if bare { 40u32 } else { 44u32 } }
+        }
+    }
+    let hung: Vec<Vec<(str, bool, i64, str)>> = []
+    let lines: u64 = 0
+    let total: i64 = 0
+    for i in 0..n {
+        let two = split && !s.pages.work.one.code.files[i].one_sided()
+        let list: Vec<(str, bool, i64, str)> = []
+        if shown[i] && s.pages.work.one.code.files[i].open {
+            lines += s.pages.work.one.code.files[i].tops.len() - 1
+            list = s.code_hung(i, d)
+        }
+        let want: Vec<Hung> = []
+        for (slot, left, line, _) in list { want.push(Hung { old: left, line: line, tall: s.panel.notes.talls.lookup("work|${s.pages.work.one.code.files[i].path}|$slot") ?? 90u32 }) }
+        let _ = s.pages.work.one.code.files[i].hang(want, two)
+        let span: (i64, i64) = (-1, -1)
+        if s.pages.work.one.code.at is .Some(m) {
+            if m.path == s.pages.work.one.code.files[i].path {
+                let x = s.pages.work.one.code.files[i].row_of(m.a.1, m.a.0, two) ?? std.u64.MAX
+                let y = s.pages.work.one.code.files[i].row_of(m.b.1, m.b.0, two) ?? std.u64.MAX
+                if x != std.u64.MAX && y != std.u64.MAX { span = if x < y { (x.to_i64(), y.to_i64()) } else { (y.to_i64(), x.to_i64()) } }
+            }
+        }
+        s.pages.work.one.code.files[i].picked = span
+        hung.push(move list)
+        if shown[i] && s.pages.work.one.code.leap == 0 && s.pages.work.one.code.files[i].path == s.pages.work.one.code.goto { s.pages.work.one.code.leap = total + 1; s.pages.work.one.code.top = total }
+        if shown[i] { total += s.pages.work.one.code.files[i].tall() }
+    }
+    let part = lines > 1500
+    let high = s.pages.work.one.code.high
+    if part && s.pages.work.one.code.top > total - high { s.pages.work.one.code.top = if total > high { total - high } else { 0 } }
+    let (from, to) = (s.pages.work.one.code.top - 400, s.pages.work.one.code.top + high + 400)
+    let h = std.bytes.Bytes.with_capacity(65536)
+    let y: i64 = 0
+    let start: i64 = -1
+    let end: i64 = 0
+    for i in 0..n {
+        if !shown[i] { continue }
+        let tall = s.pages.work.one.code.files[i].tall()
+        if part && (y + tall <= from || y >= to) { y += tall; continue }
+        let rows = s.pages.work.one.code.files[i].tops.len() - 1
+        let open = s.pages.work.one.code.files[i].open && rows > 0
+        let (a, b): (u64, u64) = (0, if open { rows } else { 0 })
+        if part && open {
+            a = row_at(s.pages.work.one.code.files[i].tops, from - y - 32)
+            b = row_at(s.pages.work.one.code.files[i].tops, to - y - 32) + 1
+            if b > rows { b = rows }
+            if a > b { a = b }
+        }
+        if start < 0 { start = y + (if a > 0 { s.pages.work.one.code.files[i].tops[a].to_i64() } else { 0 }) }
+        let html = if b > a { s.pages.work.one.code.files[i].v_rows(i, a, b, split, wrap).replace("data-act=\"panel-more\"", "data-act=\"work-gap\"") } else { "" }
+        h.push_str(s.v_code_file(i, d, html, hung[i]))
+        end = y + (if open && b < rows { 32 + s.pages.work.one.code.files[i].tops[b].to_i64() } else { tall })
+        y += tall
+    }
+    if !part {
+        s.pages.work.one.code.drawn = "<div data-span=\"-100000 100000000\" style=\"contain:layout style;display:flex;flex-direction:column\">${h.to_str() ?? ""}</div>"
+        return
+    }
+    let first = if start > 0 { start } else { 0 }
+    let far = end - first - high
+    let hold = if far > 0 { "top: -${far}px; bottom: -${far}px;" } else { "top: 0px;" }
+    s.pages.work.one.code.drawn = "<div data-span=\"${if start <= 0 { -100000 } else { start }} ${if end >= total { total + 100000 } else { end }}\" style=\"contain: layout style; height: ${total}px;\"><div style=\"contain: size layout; height: ${first}px;\"></div><div style=\"position: sticky; width: 100%; contain: inline-size layout style; isolation: isolate; display: flex; flex-direction: column; gap: 0px; $hold\">${h.to_str() ?? ""}</div></div>"
+}
+
+/// The one row of a file without lines: room for what is said or shown in their place.
+priv fn w_lone_row(i: u64, tall: u32) -> str { "<pre data-diff data-indicators=\"bars\" data-background data-diff-type=\"single\" data-overflow=\"wrap\" data-file=\"$i\" style=\"--diffs-min-number-column-width-default: 1ch;\"><code data-code data-unified data-container-size style=\"grid-row: span 1;\"><div data-gutter style=\"grid-row: span 1\"><div data-gutter-buffer=\"annotation\" data-buffer-size=\"1\" style=\"grid-row: span 1;\"></div></div><div data-content style=\"grid-row: span 1\"><div data-line-annotation=\"-1,-1\" data-row=\"0\" data-tall=\"$tall\"><div data-annotation-content><slot name=\"annotation-additions-0\"></slot></div></div></div></code></pre>" }
+
+priv fn App.v_code_file(s: App, i: u64, d: Detail, rows: str, hung: Vec<(str, bool, i64, str)>) -> str {
+    let c: view Code = s.pages.work.one.code
+    let f: view Changed = c.files[i]
+    let seen = c.is_seen(f.path)
+    let stale = c.is_stale(f.path)
+    let slots = ""
+    let inner = rows.clone()
+    let (added, removed) = (f.added, f.removed)
+    let cut = false
+    for h in c.held {
+        if h.path != f.path { continue }
+        if added == 0 && removed == 0 { added = h.added; removed = h.removed }
+        if h.how == "here" { cut = f.patch.contains(" more characters]") }
+        if !f.lines.is_empty() || !f.open || f.picture != "held" { continue }
+        let say = match h.how { "error" => "Couldn't load this diff.", "empty" => "No text diff for this file.", _ => "Diff too large to display." }
+        let act = if !c.readable || h.how == "empty" { "" } else { w_btn(W_WARN_MICRO, "work-held", f.path, "", if h.how == "loading" { "disabled" } else { "" }, match h.how { "loading" => "Loading...", "error" => "Retry", _ => "Load diff" }) }
+        inner = w_lone_row(i, f.picture_tall)
+        slots.push("<div slot=\"annotation-additions-0\" data-k=\"held\"><div class=\"relative font-sans text-foreground has-[>:not([data-resolved-threads])]:py-1\"><div class=\"flex items-center gap-2 bg-warning/8 px-3 py-2 text-xs text-warning-foreground\">${w_icon("triangle-alert", "size-3.5 shrink-0 text-warning")}<span>$say</span>$act</div></div></div>")
+    }
+    if f.open && f.picture.starts_with("http") { inner = w_lone_row(i, f.picture_tall); slots.push("<div slot=\"annotation-additions-0\" data-k=\"picture\"><div class=\"relative font-sans text-foreground has-[>:not([data-resolved-threads])]:py-1\"><div class=\"flex justify-center p-3\"><img src=\"${esc(f.picture)}\" alt=\"${esc(f.path)}\" class=\"max-w-full rounded-lg\"></div></div></div>") }
+    for (slot, _, _, body) in hung { slots.push("<div slot=\"$slot\" data-k=\"$slot\" data-note-slot=\"work|${esc(f.path)}|$slot\"><div class=\"relative font-sans text-foreground has-[>:not([data-resolved-threads])]:py-1\">$body</div></div>") }
+    let box = "<span ${if seen { "data-checked" } else { "data-unchecked" }}=\"\" role=\"checkbox\" tabindex=\"0\" aria-checked=\"$seen\" data-slot=\"checkbox\" aria-label=\"${if stale { "Changed" } else { "Viewed" }}\" class=\"${p_work_c_box()}\">${if seen { "<span data-checked=\"\" data-slot=\"checkbox-indicator\" class=\"${p_work_c_box_on()}\"><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" width=\"24\" height=\"24\" fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"3\" class=\"size-3.5 text-current sm:size-3\"><path d=\"M5.252 12.7 10.2 18.63 18.748 5.37\"></path></svg></span>" } else { "" }}</span>"
+    "<diffs-container data-k=\"${esc(f.path)}\" data-work-file=\"${esc(f.path)}\"${if cut { " data-cut-lines=\"\"" } else { "" }}><x-shade>${v_file_head(f)}$inner${if cut { "<style>[data-expand-button],[data-expand-all-button]{display:none!important}::highlight(t3-cut-line-note){color:var(--color-warning-foreground);background-color:color-mix(in srgb,var(--color-warning) 18%,transparent)}</style>" } else { "" }}</x-shade><div slot=\"header-prefix\">${w_btn("${p_work_c_fold()} mr-1", "work-fold", f.path, if f.open { "Collapse diff" } else { "Expand diff" }, "", w_icon(if f.open { "chevron-down" } else { "chevron-right" }, "size-4"))}</div><div slot=\"header-metadata\"><span class=\"flex items-center gap-3\">${if added == 0 && removed == 0 { "" } else { w_count(added, removed, "font-mono text-2xs") }}${if (d.capabilities.viewedFiles.clone() ?? "").is_empty() { "" } else { "<label data-viewed-toggle=\"\" data-act=\"work-viewed\" data-id=\"${esc(f.path)}\" class=\"flex h-8 w-18 shrink-0 cursor-pointer select-none items-center gap-1.5 text-2xs text-muted-foreground\">$box${if stale { "<span class=\"text-warning-foreground\" data-work-tip=\"This file has been pushed to since you marked it viewed.\" data-work-side=\"bottom\">Changed</span>" } else { "<span class=\"@max-xs:hidden\">Viewed</span>" }}</label>" }}</span></div>$slots</diffs-container>"
+}
+
+pub fn w_press(act: str, id: str, on: bool, label: str, mark: str) -> str { "<button type=\"button\"${if on { " data-pressed=\"\"" } else { "" }} aria-pressed=\"$on\" data-slot=\"toggle\" data-size=\"sm\" data-variant=\"ghost\" aria-label=\"$label\" class=\"${p_work_c_ghost_toggle()}\" data-act=\"$act\" data-id=\"$id\">${w_icon(mark, "size-3.5")}</button>" }
+
+/// A small sign with more to say.
+priv fn w_sign(mark: str, look: str, label: str, tip: str) -> str { "<span class=\"flex shrink-0 items-center\" data-work-tip=\"${esc(tip)}\" data-work-side=\"bottom\">${named_icon(mark, look, label)}</span>" }
+
+pub fn App.v_code(s: App) -> str {
+    let o: view One = s.pages.work.one
+    let c: view Code = o.code
+    let .Some(d) = o.d else { return "" }
+    let files: i64 = 0
+    let tests: i64 = 0
+    let hidden: i64 = 0
+    let shut = true
+    let folds = s.code_folds()
+    let paths: Vec<str> = []
+    let marks: Map<str, str> = Map.new()
+    for i in 0..c.files.len() {
+        let f: view Changed = c.files[i]
+        if is_test(c.kinds.lookup(f.path) ?? "") { tests += 1 }
+        if !s.is_shown(i) { hidden += 1; continue }
+        files += 1
+        if !s.is_shut(folds, f.path) { shut = false }
+        paths.push(f.path.clone())
+        marks.insert(f.path.clone(), if f.change == "new" { "added" } else if f.change == "deleted" { "deleted" } else if f.change.starts_with("rename") { "renamed" } else { "modified" })
+    }
+    // The commit in view, by its words, or by its number where there is no room for them.
+    let head = ""
+    if o.a is .Some(a) { for k in a.commits { if k.oid == c.scope { head = k.messageHeadline.clone() } } }
+    let scope = if c.scope.is_empty() { "All commits" } else if head.is_empty() { short_sha(c.scope) } else { head }
+    let any = if o.a is .Some(a) { !a.commits.is_empty() } else { !c.scope.is_empty() }
+    let pick = if !any { "" } else { w_btn(p_work_c_scope(), "menu-work-scope", "", "Diff scope: $scope", opened(s.kit.layer == "menu:work-scope"), "<span class=\"truncate${if c.scope.is_empty() { "" } else { " hidden @xl:inline" }}\" dir=\"ltr\">${esc(scope)}</span>${if c.scope.is_empty() { "" } else { "<span class=\"truncate font-mono @xl:hidden\">${esc(short_sha(c.scope))}</span>" }}${w_icon("chevron-down", "size-3.5 shrink-0 opacity-70")}") }
+    let (n, plus, seen, about) = s.code_counts()
+    let hid = "$hidden ${if hidden == 1 { "test file" } else { "test files" }} hidden"
+    let said = "<span class=\"flex shrink-0 items-center gap-1.5\"><span class=\"tabular-nums\">$n$plus ${if n == 1 && plus.is_empty() { "file" } else { "files" }}</span>${if hidden > 0 && (files > 0 || !c.next.is_empty()) { "<span class=\"hidden items-center gap-1.5 @2xl:flex\"><span aria-hidden=\"true\" class=\"text-muted-foreground/50\">·</span>${w_btn(W_LINK_XS, "work-tests", "", "", "", hid)}</span>" } else { "" }}</span>"
+    let ours = d.capabilities.viewedFiles.clone() ?? ""
+    if !ours.is_empty() && files > 0 {
+        said.push("$W_DOT<span class=\"flex min-w-0 items-center gap-1 tabular-nums\"><span class=\"shrink-0\">$seen$about / $n$plus</span><span class=\"truncate\">${if ours == "environment" { "viewed in T3 Code" } else { "viewed" }}</span>")
+        if ours == "environment" { said.push(w_sign("info", "text-muted-foreground size-3.5", "These ticks are kept here, not on the host", "This host keeps no shared record of which files you have read, so these ticks are kept by this environment. They follow you between the apps connected to it, but the host's own web UI will not show them.")) }
+        if !c.seen_error.is_empty() { said.push(w_sign("triangle-alert", "size-3.5 text-warning-foreground", "Your ticks could not be read", "The boxes below are whatever was last read, and empty if nothing has been read yet. ${c.seen_error}")) }
+        if c.seen_cut { said.push(w_sign("triangle-alert", "size-3.5 text-warning-foreground", "This count covers only part of the change", "This change has more files than the host will report ticks for in one read, so the count is short and some boxes below start empty.")) }
+        said.push("</span>")
+    }
+    if c.cut { said.push("$W_DOT${w_sign("triangle-alert", "size-3.5 text-warning-foreground", "Some of this diff was not shown", "The host withheld part of this diff: a binary file, or a change too large to inline.")}") }
+    if !c.scope.is_empty() && d.capabilities.review.inlineComment { said.push("$W_DOT${w_sign("message-square-off", "size-3.5", "Line comments are written from the whole change", "A comment is anchored to the whole change, so switch to All commits to write one.")}") }
+    let layout = "<div data-orientation=\"horizontal\" role=\"group\" data-size=\"segmented\" data-slot=\"toggle-group\" data-variant=\"segmented\" aria-label=\"Diff layout\" class=\"${p_work_c_toggles_diff()}\">${w_toggle("work-split", "stacked", !c.split, p_work_c_toggle(), "Stacked diff view", w_icon("rows-3", "size-3.5"))}${w_toggle("work-split", "split", c.split, p_work_c_toggle(), "Split diff view", w_icon("columns-2", "size-3.5"))}</div>"
+    let more = w_btn(W_DIFF_OPTIONS, "menu-work-options", "", "Diff options", opened(s.kit.layer == "menu:work-options"), w_icon("settings-2", "size-3.5"))
+    let tools = "$more<div class=\"hidden items-center gap-1 @lg:flex\">${w_press("work-spaces", "", c.calm, if c.calm { "Show whitespace changes" } else { "Hide whitespace changes" }, "pilcrow")}$layout${w_press("work-wrap", "", !c.nowrap, if c.nowrap { "Enable diff line wrapping" } else { "Disable diff line wrapping" }, "text-wrap").replace("data-act=", "data-work-tip=\"${if c.nowrap { "Enable" } else { "Disable" }} line wrapping\" data-act=")}</div>"
+    if files > 0 { tools.push(w_btn(p_work_c_ghost_code(), "work-fold-all", "", if shut { "Expand all files" } else { "Collapse all files" }, "", w_icon(if shut { "chevrons-up-down" } else { "chevrons-down-up" }, "size-3.5"))) }
+    if tests > 0 { tools.push(w_press("work-tests", "", s.pages.work.no_tests, "Hide test files", "flask-conical-off").replace("data-act=", "data-work-tip=\"${if s.pages.work.no_tests { "Show" } else { "Hide" }} test files\" data-act=")) }
+    if files > 0 { tools.push(w_press("work-tree", "", s.pages.work.tree, if s.pages.work.tree { "Hide file tree" } else { "Show file tree" }, "folder-tree")) }
+    let bar = "<div class=\"@container flex h-10 min-h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background px-4 text-xs text-muted-foreground\"><div class=\"flex min-w-0 flex-1 items-center gap-3 overflow-x-clip\">$pick<span class=\"flex min-w-0 items-center gap-1.5\">$said</span></div><div class=\"flex shrink-0 items-center gap-1\">$tools</div></div>"
+    // Before there is a list: loading, refused, unreadable or empty.
+    if files == 0 && (c.next.is_empty() || c.files.is_empty()) {
+        let body = if !c.error.is_empty() { s.w_no_diff(d, c.error) }
+            else if c.waiting || c.asked.is_empty() { w_diff_ghost() }
+            else if !c.raw.is_empty() { "<div class=\"space-y-4 px-4 py-5\">${w_raw(c.raw)}</div>" }
+            else if hidden > 0 { "<div class=\"flex flex-wrap items-center gap-2 px-4 py-5 text-sm text-muted-foreground\"><p>$hid</p><button type=\"button\" class=\"inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 [text-align:var(--inline-button-text-align,center)] [white-space:var(--inline-button-white-space,nowrap)] hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64 text-foreground\" data-act=\"work-tests\">Show test files</button></div>" }
+            else { "<p class=\"px-4 py-5 text-sm text-muted-foreground\">This ${if c.scope.is_empty() { "pull request" } else { "commit" }} has no file changes.</p>" }
+        return "<div class=\"flex h-full min-h-0 flex-col\">$bar<div tabindex=\"-1\" class=\"min-h-0 flex-1 overflow-auto outline-none\">$body</div></div>"
+    }
+    let h = std.bytes.Bytes.with_capacity(65536)
+    h.push_str(c.drawn)
+    if !c.next.is_empty() { h.push_str("<div data-work-rest=\"\" class=\"flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground\">${if !c.next_error.is_empty() { "<span>The rest of this diff could not be loaded.</span>${w_btn(p_work_c_outline_sm(), "work-rest", "again", "", "", "Retry")}" } else if c.waiting { "Loading more files..." } else { "" }}</div>") }
+    let body = h.to_str() ?? ""
+    let tree = ""
+    if s.pages.work.tree && files > 0 {
+        let row = if is_work(s.place()) { s.work_width() } else { s.panel.wide }
+        let first = if row * 2 / 5 > 320 { 320 } else if row * 2 / 5 < 192 { 192 } else { row * 2 / 5 }
+        let most = if row - 256 > first { if row - 256 > 560 { 560 } else { row - 256 } } else { first }
+        let wide = if s.pages.work.tree_wide > 0 { s.pages.work.tree_wide } else { first }
+        if wide > most { wide = most }
+        let open = c.shut.is_empty()
+        let foot = if c.next.is_empty() { "" } else { "<div class=\"shrink-0 border-t border-border/60 p-2\">${w_btn("${p_work_c_outline_sm()} w-full", "work-rest", "again", "", if c.waiting { "disabled" } else { "" }, if !c.next_error.is_empty() { "Retry" } else if c.waiting { "Loading more files..." } else { "Load more files" })}</div>" }
+        tree = "<aside aria-label=\"File explorer\" class=\"relative flex min-h-0 min-w-0 shrink-0 bg-background border-l border-border/60\" style=\"--resizable-width: ${wide}px; width: var(--resizable-width);\"><div role=\"separator\" aria-label=\"Resize PR Code files\" aria-orientation=\"vertical\" tabindex=\"0\" aria-valuenow=\"$wide\" aria-valuemin=\"192\" aria-valuemax=\"$most\" data-work-grip=\"tree\" class=\"group absolute inset-y-0 left-0 z-40 w-1 cursor-col-resize touch-none select-none any-pointer-coarse:w-2\"><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-y-0 left-0 w-px -translate-x-1/2 bg-transparent transition-colors duration-150 group-hover:bg-border group-focus-visible:bg-primary/60 group-active:bg-primary/60\"></span></div><div class=\"flex min-h-0 flex-1 flex-col bg-background\"><div class=\"flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 text-xs text-muted-foreground in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent\" data-surface-subheader=\"true\"><span class=\"px-1 font-medium text-foreground\">Files</span><span class=\"ml-auto tabular-nums\">$files</span>${w_btn(W_ICON_PLAIN, "work-tree-all", "", if open { "Collapse all folders" } else { "Expand all folders" }, "", w_icon(if open { "chevrons-down-up" } else { "chevrons-up-down" }, "size-3.5"))}</div>${tree_html(review_tree(paths, c.shut), "Pull request #${d.number} files", "work-files", "work-goto", c.tree_top, c.tree_high, "", marks, true)}$foot</div></aside>"
+    }
+    let still = !c.scope.is_empty() || c.at is .Some(_)
+    "<div class=\"flex h-full min-h-0 flex-col\">$bar${s.v_loose(d)}<div class=\"flex min-h-0 flex-1 overflow-hidden\"><div class=\"relative min-h-0 min-w-0 flex-1\"><div class=\"diff-render-surface [--code-background:var(--background)] outline-none @container h-full overflow-auto [scrollbar-gutter:stable]\" tabindex=\"-1\" data-watch=\"work-diff\"${if still { " data-still=\"\"" } else { "" }} data-work-scroll=\"code\" style=\"overflow-anchor:none\">$body</div></div>$tree</div>${if c.raw.is_empty() || !c.next.is_empty() { "" } else { "<div class=\"space-y-4 border-t border-border/60 px-4 py-5\">${w_raw(c.raw)}</div>" }}</div>"
+}
+
+priv fn bone(look: str) -> str { "<div class=\"bg-muted-foreground/15 motion-safe:animate-skeleton $look\" data-slot=\"skeleton\"></div>" }
+
+/// Grey shapes of files and lines while the changes are read.
+pub fn w_diff_ghost(say: str = "Loading pull request diff...") -> str {
+    let heads: Vec<str> = []
+    for wide in ["w-1/2 max-w-64", "w-2/5 max-w-52", "w-3/5 max-w-72"] { heads.push("<div class=\"flex h-8 items-center gap-2 px-2 pr-3\"><div class=\"flex size-5 shrink-0 items-center justify-center\">${bone("rounded-sm size-2.5")}</div>${bone("rounded-sm size-5 shrink-0")}${bone("rounded-full h-3 $wide")}<div class=\"ml-auto flex shrink-0 items-center gap-2\">${bone("rounded-full h-3 w-5")}${bone("rounded-full h-3 w-5")}</div></div>") }
+    let rows = ""
+    for wide in ["w-2/3", "w-4/5", "w-3/5"] { rows.push("<div class=\"flex items-center gap-3\">${bone("rounded-full h-2.5 w-5 shrink-0")}${bone("rounded-full h-2.5 $wide")}</div>") }
+    let line = "<div class=\"h-px flex-1 bg-border/40\"></div>"
+
+    "<div class=\"min-h-0 flex-1 overflow-hidden bg-background\" role=\"status\" aria-live=\"polite\" aria-label=\"$say\">${heads[0]}<div class=\"flex h-6 items-center gap-2 px-2 pr-3\">$line${bone("rounded-full h-2.5 w-24")}$line</div><div class=\"space-y-2 px-3 py-2\">$rows</div>${heads[1]}${heads[2]}<span class=\"sr-only\">$say</span></div>"
+}
+
+/// A patch that could not be read as files.
+priv fn w_raw(text: str) -> str { "<div class=\"space-y-2\"><p class=\"text-xs text-muted-foreground\">Unsupported diff format. Showing raw patch.</p><pre class=\"whitespace-pre-wrap break-words font-mono text-xs\">${esc(text)}</pre></div>" }
+
+/// What stands where the changes go when they could not be read.
+priv fn App.w_no_diff(s: App, d: Detail, why: str) -> str {
+    let host = forge_name(d.provider)
+    let low = lower(why)
+    let limit = low.contains("rate limit") || low.contains("rate-limited") || low.contains("rate_limited") || low.contains("too many requests")
+    let title = if limit { "$host rate limit reached" } else { "Couldn't load the changes" }
+    let say = if limit { "$host is temporarily limiting requests, so this diff couldn't be loaded. Try again after the limit resets, or view the changes on $host." } else { "The environment couldn't load this pull request's diff. Try again, or view the changes on $host." }
+    "<div class=\"$W_EMPTY_SMALL min-h-full\" data-slot=\"empty\" role=\"status\"><div class=\"flex size-11 items-center justify-center rounded-full bg-warning-surface text-warning\">${w_icon("triangle-alert", "size-5")}</div><div class=\"flex max-w-sm flex-col items-center text-center\" data-slot=\"empty-header\"><div class=\"font-semibold text-xl\" data-slot=\"empty-title\">$title</div><div class=\"text-muted-foreground text-sm [&>a:hover]:text-primary [&>a]:underline [&>a]:underline-offset-4 [[data-slot=empty-title]+&]:mt-1 [[data-slot=empty-description]+&]:mt-1\" data-slot=\"empty-description\">$say</div></div><div class=\"flex flex-wrap justify-center gap-2\">${w_btn(W_MAIN_SM, "work-diff-again", "", "", "", "${w_icon("refresh-cw", "")}Try again")}<a href=\"${esc(d.url)}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"$W_OUTLINE_A\" data-slot=\"button\">${w_icon("external-link", "")}Open on $host</a></div><details class=\"w-full max-w-lg text-xs text-muted-foreground\"><summary class=\"mx-auto w-fit cursor-pointer rounded-sm -outline-offset-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring\">Technical details</summary><pre class=\"scrollbar-gutter-both mt-3 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 p-3 text-left font-mono text-xs\">${esc(why)}</pre></details></div>"
+}
+
+pub const W_EMPTY_SMALL: str = "flex min-w-0 flex-1 flex-col items-center justify-center text-balance text-center gap-4 p-6 md:p-10 [&_[data-slot=empty-media]]:mb-0 [&_[data-slot=empty-title]]:text-[1.0625rem] [&_[data-slot=empty-title]]:leading-6 [&_[data-slot=empty-description]]:text-[0.8125rem] [&_[data-slot=empty-description]]:leading-[1.125rem]"
+
+/// The menu that stands in for the switches when the bar is narrow.
+pub fn App.v_code_options(s: App) -> str {
+    let c: view Code = s.pages.work.one.code
+    "${w_check("work-spaces", "", c.calm, "Hide whitespace changes")}${w_check("work-wrap", "", !c.nowrap, "Wrap lines")}${w_menu_line()}${w_radio(false, "work-split", "stacked", !c.split, "", "Stacked", "")}${w_radio(false, "work-split", "split", c.split, "", "Split", "")}"
+}

@@ -1,0 +1,176 @@
+/// What stays on the server until it is looked at: the older part of a long thread, threads settled long ago,
+/// and the threads of subagents that ended. A reader with thousands of threads starts as fast as one with ten.
+namespace hemo
+
+pub struct Window {
+    /// Threads settled before this moment are left out; how many there are, by project.
+    cut: i64, cut_text: str, counts: Map<str, i64>
+    /// Where the next page of them starts, and whether that was the last one.
+    from: str, from_id: str, last: bool, busy: bool
+    /// The open thread's older part: where it goes on, empty when all of it is here.
+    thread: str, cursor: str, loading: bool,
+    /// Until when a part that did not come is not asked for again: the wheel asks many times a second.
+    hold: i64
+    wrong: str
+}
+
+pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, thread: "", cursor: "", loading: false, hold: 0, wrong: "" } }
+
+pub const LIST_ASK: str = "{\"omitIdleSubagents\":true,\"omitOlderSettled\":true}"
+/// What this client can do with a long thread, sent with every request to follow one.
+pub const THREAD_ASK: str = ",\"acceptTextDeltas\":true,\"acceptBoundedSnapshot\":true,\"acceptPrunedOffWindowMessages\":true"
+
+/// Reads what the list left out.
+pub fn App.window_list(mut s: App, snap: std.json.Cursor) fails { std.json.Bad } {
+    let (thread, cursor) = (s.window.thread.clone(), s.window.cursor.clone())
+    s.window = Window.new()
+    s.window.thread = thread
+    s.window.cursor = cursor
+    s.window.list(snap)?
+}
+
+pub fn Window.list(mut w: Window, snap: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(o) = snap.opt_field("olderSettled")? else { return }
+    w.cut_text = o.str_or("before", "")?
+    w.cut = iso_ms(w.cut_text)
+    w.from = w.cut_text.clone()
+    w.last = w.cut == 0
+    let .Some(all) = o.opt_field("counts")? else { return }
+    while all.next_elem()? is .Some(c) { w.counts.insert(c.str_or("projectId", "")?, c.i64_or("count", 0)?) }
+}
+
+priv fn Window.old(w: Window, t: Thread) -> bool { t.settled && t.settled_at > 0 && t.settled_at < w.cut && !t.archived && !t.beside() }
+
+/// How many of a machine's settled threads are still there, in the projects the sidebar shows.
+priv fn App.window_rest(s: App, w: Window, host: str) -> u64 {
+    if w.last { return 0 }
+    let n: i64 = 0
+    let some = !s.menus.scopes.is_empty()
+    for (p, c) in w.counts.entries() { if !some || s.menus.scopes.contains(p) { n += c } }
+    for t in s.threads { if t.host == host && w.old(t) && (!some || s.menus.scopes.contains(t.project)) { n -= 1 } }
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+/// How many settled threads are still on the servers of all machines.
+pub fn App.window_left(s: App) -> u64 {
+    let n = s.window_rest(s.window, "")
+    for l in s.fleet.links { if l.known { n += s.window_rest(l.window, l.id) } }
+    n
+}
+
+priv fn Window.ask(w: Window) -> str { "{\"before\":{\"settledAt\":${quote(w.from)}${if w.from_id.is_empty() { "" } else { ",\"threadId\":${quote(w.from_id)}" }}},\"limit\":50}" }
+
+/// Asks every machine for the next threads settled long ago, unless they are on their way or all here.
+pub fn App.window_more(mut s: App) {
+    for k in 0..s.fleet.links.len() {
+        if s.fleet.links[k].tie != .Up || !s.fleet.links[k].known || s.fleet.links[k].window.last || s.fleet.links[k].window.busy { continue }
+        s.fleet.links[k].window.busy = true
+        let what = "window:${s.fleet.links[k].id}"
+        let ask = s.fleet.links[k].window.ask()
+        s.fleet_ask(k, what, "orchestration.getOlderSettledThreads", ask)
+    }
+    if s.window.last || s.window.busy || s.lost { return }
+    s.window.busy = true
+    let ask = s.window.ask()
+    let _ = s.ask("window:more", "orchestration.getOlderSettledThreads", ask)
+}
+
+/// Another machine sent some of its threads settled long ago.
+pub fn App.window_far(mut s: App, host: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let k = s.link_of(host)
+    if k == std.u64.MAX { return }
+    let n: u64 = 0
+    if v.opt_field("threads")? is .Some(list) {
+        while list.next_elem()? is .Some(t) {
+            let id = t.str_or("id", "")?
+            n += 1
+            s.fleet.links[k].window.from = t.str_or("settledAt", "")?
+            s.fleet.links[k].window.from_id = id.clone()
+            if s.fleet.links[k].thread_at(id) == std.u64.MAX { s.fleet.links[k].put_thread(id, t)?; s.far_thread(k, id) }
+        }
+    }
+    s.fleet.links[k].window.busy = false
+    if n < 50 { s.fleet.links[k].window.last = true }
+    s.list_old = true
+}
+
+/// True while a machine has more of them.
+priv fn App.window_open(s: App) -> bool { if !s.window.last { return true }; for l in s.fleet.links { if l.tie == .Up && !l.window.last { return true } }; false }
+
+/// A search looks through every title, so it brings in all of them.
+pub fn App.window_tick(mut s: App) { if s.window_open() && (!s.search.trim().is_empty() || s.kit.layer == "menus:palette") { s.window_more() } }
+
+/// A thread that was left out of the list, like a subagent's: asks for it and those around it.
+pub fn App.window_find(mut s: App, id: str) { if !id.is_empty() && s.thread_at(id) == std.u64.MAX && !s.threads.is_empty() { let _ = s.ask("window:family", "orchestration.getThreadFamily", "{\"threadId\":${quote(id)}}") } }
+
+pub fn App.window_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let more = kind == "window:more"
+    let n: u64 = 0
+    let .Some(list) = v.opt_field("threads")? else { return }
+    while list.next_elem()? is .Some(t) {
+        let id = t.str_or("id", "")?
+        n += 1
+        if more { s.window.from = t.str_or("settledAt", "")?; s.window.from_id = id.clone() }
+        if s.thread_at(id) == std.u64.MAX { s.put_thread(id, t)? }
+    }
+    if more { s.window.busy = false; if n < 50 { s.window.last = true } }
+    s.list_old = true
+}
+
+/// The server refused; the next look asks again.
+pub fn App.window_ended(mut s: App, kind: str) { if kind == "window:more" { s.window.busy = false; s.window.last = true } }
+
+/// The open thread arrived. `v` says whether there is more of it than this.
+pub fn App.window_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    s.window.thread = s.open.clone()
+    s.window.loading = false
+    s.window.wrong = ""
+    s.window.hold = 0
+    s.window.cursor = ""
+    if v.bool_or("hasMoreHistory", false)? { text(v, "historyCursor", mut s.window.cursor)? }
+}
+
+/// True when the thread began before what is here.
+pub fn App.window_past(s: App) -> bool { s.window.thread == s.open && !s.window.cursor.is_empty() }
+
+/// Asks for the part before what is here. It is large, so it comes compressed, outside the socket.
+pub fn App.window_back(mut s: App) {
+    if !s.window_past() || s.window.loading || s.now < s.window.hold { return }
+    s.window.loading = true
+    s.window.wrong = ""
+    s.dom.tell('J', "past", "${s.open}\n${s.window.cursor}")
+}
+
+/// The line over a thread that began before what is here. A press or the wheel at the top brings the rest.
+pub fn App.v_past(s: App) -> str {
+    if !s.window_past() { return "" }
+    let rule = "<span aria-hidden=\"true\" class=\"h-px flex-1 bg-border/70\"></span>"
+    let wrong = if s.window.wrong.is_empty() { "" } else { "<p role=\"status\" class=\"wrap-anywhere text-center text-muted-foreground text-xs\">${esc(s.window.wrong)}</p>" }
+    "<div class=\"messages-timeline-row-frame\"><div class=\"chat-content-lane flex flex-col gap-1.5 pb-2\"><button type=\"button\" aria-label=\"Load earlier turns\" data-act=\"talk-older\" class=\"flex w-full cursor-pointer items-center gap-3 py-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default\"${if s.window.loading { " disabled=\"\"" } else { "" }}>$rule<span class=\"shrink-0\">${if s.window.loading { "Loading earlier turns…" } else { "Load earlier turns" }}</span>$rule</button>$wrong</div></div>"
+}
+
+/// `id` is the thread it belongs to; nothing in `raw` when it did not come.
+pub fn App.window_came(mut s: App, id: str, raw: str) fails { std.json.Bad } {
+    if id != s.open || !s.window.loading { return }
+    s.window.loading = false
+    if raw.is_empty() { s.window.hold = s.now + 3000; s.window.wrong = "The older part of this thread could not be loaded."; return }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let next = ""
+    if c.bool_or("hasMoreHistory", false)? { text(c, "nextCursor", mut next)? }
+    s.window.cursor = next
+    if c.opt_field("subagents")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_helper(std.text.from_utf8_lossy(x.raw()?)) } } }
+    let list = c.field("items")?
+    let turns: u64 = 0
+    while list.next_elem()? is .Some(v) {
+        let theirs = v.str_or("visibility", "local")? != "local"
+        let raw = std.text.from_utf8_lossy(v.field("item")?.raw()?)
+        s.hear_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
+        let i = read_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
+        // What a fork took over stands before everything of its own.
+        if theirs { i.order -= 1000000000 }
+        if i.kind == "user_message" { turns += 1 }
+        s.put_item(i)
+    }
+    s.talk.turns += if turns < 20 { 20 } else { turns }
+    s.dom.tell('J', "talk-stay", "")
+}

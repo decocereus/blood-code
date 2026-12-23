@@ -1,0 +1,482 @@
+/// The Devices settings: the two switches with the tools they need, and every place devices come from.
+/// A source is one row: what it offers, what is wrong with it, and a window to change it.
+namespace hemo
+
+pub fn App.devices_needs(mut s: App) { s.set_follow("devices", "subscribeDeviceState", "{}") }
+
+priv fn src_words(raw: str) -> Vec<str> { [unquoted(v) for (_, v) in json_each(raw)] }
+
+/// This machine among the hosts the server lists.
+priv fn src_local(raw: str) -> str { for (_, h) in json_each(json_at(raw, "hosts")) { if json_text(h, "kind") == "local" { return h.clone() } }; "" }
+
+priv fn App.src_host(s: App, id: str) -> str {
+    for list in ["hosts", "easHosts", "simlockHosts"] { for (_, h) in json_each(json_at(s.set_data("devices"), list)) { if json_text(h, "id") == id { return h.clone() } } }
+    ""
+}
+
+/// "0.9.0" stands before "0.10.0".
+pub fn version_before(a: str, b: str) -> bool {
+    let left: Vec<str> = [p.clone() for p in a.split(".")]
+    let right: Vec<str> = [p.clone() for p in b.split(".")]
+    for i in 0..(if left.len() < right.len() { left.len() } else { right.len() }) {
+        let x = left[i].parse_i64() ?? -1
+        let y = right[i].parse_i64() ?? -1
+        if x != y { return x < y }
+    }
+    left.len() < right.len()
+}
+
+/// The version of a tool to name: the one that runs, else the one needed when it is there, else the newest.
+pub fn tool_version(t: str) -> str {
+    let run = json_text(t, "runningVersion")
+    if !run.is_empty() { return run }
+    let have = src_words(json_at(t, "installedVersions"))
+    let want = json_text(t, "requiredVersion")
+    if have.contains(want) { return want }
+    let best = ""
+    for v in have { if best.is_empty() || version_before(best, v) { best = v.clone() } }
+    best
+}
+
+priv fn src_tool_name(tool: str) -> str { if tool == "hub" { "Device hub" } else { "Agent device" } }
+
+/// The two switches of the page say which version of its tool each runs.
+pub fn App.device_about(s: App, key: str, about: str) -> str {
+    let _ = about
+    let hub = key == "s:enableDeviceSupport"
+    let tool = if hub { "hub" } else { "agent" }
+    let t = json_at(src_local(s.set_data("devices")), "tools.$tool")
+    let v = tool_version(t)
+    let (said, name) = if !v.is_empty() { ("v$v", "version $v") } else if t.is_empty() { ("Version unknown", "version unknown") } else { ("Not installed", "not installed") }
+    "${if hub { "Open simulators and emulators in the Device panel. Hub: " } else { "New agent sessions can open and drive these devices. agent-device: " }}<button type=\"button\" class=\"${esc(css("inline_why"))}\" data-slot=\"popover-trigger\" aria-label=\"${src_tool_name(tool)}: ${esc(name)}. Show details\" data-act=\"menu-set-devtool\" data-id=\"$tool\" aria-haspopup=\"dialog\">${esc(said)}</button>"
+}
+
+priv fn App.src_busy(s: App) -> bool { DvState.read(s.set_data("devices")).busy() }
+
+priv fn App.src_pending(s: App) -> str { for w in ["hub", "agent", "check", "update-hub", "update-agent"] { if s.set_busy("dev:$w") { return w.clone() } }; "" }
+
+/// Whether a switch of this page has to wait.
+pub fn App.device_waits(s: App, key: str) -> bool {
+    if key != "s:enableDeviceSupport" && key != "s:enableAgentDeviceAccess" { return false }
+    s.set_data("devices").is_empty() || !s.src_pending().is_empty() || s.src_busy() || (key == "s:enableAgentDeviceAccess" && s.set_raw("s:enableDeviceSupport") != "true")
+}
+
+/// A switch of this page, with what is happening because of it.
+pub fn App.device_switch(s: App, key: str, html: str) -> str {
+    let mine = match key { "s:enableDeviceSupport" => "hub", "s:enableAgentDeviceAccess" => "agent", _ => return html.clone() }
+    if s.src_pending() != mine { return html.clone() }
+    let word = match json_text(s.set_data("devices"), "hostStatus") { "installing" => "Installing…", "starting" => "Starting…", _ => "Updating…" }
+    "<p role=\"status\" class=\"flex items-center gap-2 text-xs text-muted-foreground\">${icon("loader-circle", "size-3 animate-spin")}$word</p>$html"
+}
+
+/// Both switches go through the device service, which sets up what they need.
+pub fn App.device_flip(mut s: App, key: str, on: bool) -> bool {
+    match key {
+        "s:enableDeviceSupport" => s.set_do("dev:hub", "device.configure", if on { "{\"enabled\":false,\"agentAccessEnabled\":false}" } else { "{\"enabled\":true,\"onboardingCompleted\":true}" }),
+        "s:enableAgentDeviceAccess" if s.pages.settings.scope.is_empty() => { let to = !on; s.set_do("dev:agent", "device.configure", "{\"agentAccessEnabled\":$to}") },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.v_devtool(s: App, tool: str) -> str {
+    let raw = s.set_data("devices")
+    let t = json_at(src_local(raw), "tools.$tool")
+    let have = src_words(json_at(t, "installedVersions"))
+    let want = json_text(t, "requiredVersion")
+    let run = json_text(t, "runningVersion")
+    let off = if !s.src_pending().is_empty() || s.src_busy() { "disabled=\"\"" } else { "" }
+    let wrong = let_wrong(s, "dev:update-$tool")
+    let rows = if t.is_empty() { "<p class=\"mt-3 text-xs text-muted-foreground\">Versions have not been checked.</p>" } else { "<div class=\"mt-4\"><dl class=\"grid grid-cols-[auto_1fr] gap-x-6 gap-y-1 text-xs\">${src_fact("Running", if run.is_empty() { "Not running" } else { run })}${src_fact("Required", want)}${src_fact("Installed", if have.is_empty() { "None" } else { joined(have, ", ") })}</dl></div>" }
+    let update = if json_at(raw, "supportsToolUpdate") == "true" && !t.is_empty() && !have.contains(want) { v_button("default:sm", "set-devtool", "update\t$tool", off, if s.set_busy("dev:update-$tool") { "Updating…" } else { "Update" }) } else { "" }
+    let check = if json_at(raw, "supportsToolInspection") == "true" { v_button("outline:sm", "set-devtool", "check\t$tool", off, if s.set_busy("dev:check") { "Checking…" } else { "Check versions" }) } else { "" }
+    s.v_box(320, 230, "<div role=\"dialog\" aria-label=\"${src_tool_name(tool)}\" class=\"p-1\"><h3 class=\"text-sm font-medium text-foreground\">${src_tool_name(tool)}</h3>$rows<p class=\"mt-4 border-t border-border/50 pt-3 text-xs text-muted-foreground\">Tools update automatically on this host when needed.</p><div class=\"mt-3 space-y-2\"><div class=\"flex flex-wrap gap-2\">$update$check</div>${if wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"text-xs text-destructive\">${esc(wrong)}</p>" }}</div></div>")
+}
+
+priv fn src_fact(name: str, v: str) -> str { "<dt class=\"text-muted-foreground\">$name</dt><dd class=\"text-right font-mono break-words\">${esc(v)}</dd>" }
+
+// The rows
+
+pub fn src_eas_limits(h: str) -> str { let n = json_at(h, "maxConcurrentSessions"); "Up to $n ${if n == "1" { "session" } else { "sessions" }} at once, each stopped after ${json_at(h, "maxSessionMinutes")} min or ${json_at(h, "idleMinutes")} idle min" }
+
+pub fn src_lease_limits(h: str) -> str { let n = json_at(h, "maxLeases"); "Up to $n ${if n == "1" { "device" } else { "devices" }} at once, each released after ${json_at(h, "maxLeaseMinutes")} min" }
+
+priv const SRC_APPLE: str = "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\" aria-hidden=\"true\" class=\"size-3.5 -translate-y-px\"><path d=\"M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701\"></path></svg>"
+priv const SRC_ANDROID: str = "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\" aria-hidden=\"true\" class=\"size-3.5\"><path d=\"m8 3-1-2m9 2 1-2\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" stroke-linecap=\"round\"></path><path fill-rule=\"evenodd\" d=\"M5 10a7 7 0 0 1 14 0H5Zm4-4a.8.8 0 1 0 0 1.6A.8.8 0 0 0 9 6Zm6 0a.8.8 0 1 0 0 1.6A.8.8 0 0 0 15 6Z\"></path><path d=\"M5 11h14v7a2 2 0 0 1-2 2v2a1.5 1.5 0 0 1-3 0v-2h-4v2a1.5 1.5 0 0 1-3 0v-2a2 2 0 0 1-2-2v-7Z\"></path><rect x=\"1\" y=\"11\" width=\"3\" height=\"8\" rx=\"1.5\"></rect><rect x=\"20\" y=\"11\" width=\"3\" height=\"8\" rx=\"1.5\"></rect></svg>"
+
+/// The platforms a source offers: one mark each, solid where available, muted where not.
+priv fn src_plats(host: str, title: str) -> str {
+    let out = ""
+    for p in ["ios", "android"] {
+        for (_, q) in json_each(json_at(host, "platforms")) {
+            if json_text(q, "platform") != p { continue }
+            let on = json_at(q, "available") == "true"
+            let name = dv_platform(p)
+            out.push("<button type=\"button\" data-act=\"menu-set-devplat\" data-id=\"${esc("${json_text(host, "id")}\t$p")}\" aria-label=\"${esc(title)}: $name ${if on { "available" } else { "not available" }}\" class=\"relative grid size-6 shrink-0 place-items-center rounded-md focus-visible:outline-hidden hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${if on { "text-foreground" } else { "text-muted-foreground/45" }}\">${if p == "ios" { SRC_APPLE } else { SRC_ANDROID }}</button>")
+        }
+    }
+    out
+}
+
+priv fn App.v_devplat(s: App, about: str) -> str {
+    let p = field_of(about, 1)
+    let host = s.src_host(field_of(about, 0))
+    let on = false
+    let why = ""
+    for (_, q) in json_each(json_at(host, "platforms")) { if json_text(q, "platform") == p { on = json_at(q, "available") == "true"; why = json_text(q, "reason") } }
+    if why.is_empty() && !on && json_text(host, "kind") == "local" { why = "Not set up on this machine." }
+    s.v_box(256, 80, "<div class=\"p-1\"><p class=\"text-sm font-medium\">${dv_platform(p)} ${if on { "available" } else { "not available" }}</p>${if on || why.is_empty() { "" } else { "<p class=\"mt-1 text-xs text-muted-foreground\">${esc(why)}</p>" }}</div>")
+}
+
+/// What is wrong with a ready source, in a few words.
+pub fn src_short(m: str) -> str {
+    let ios = json_at(m, "incompletePlatforms").contains("\"ios\"")
+    let droid = json_at(m, "incompletePlatforms").contains("\"android\"") || json_at(m, "androidDiscoveryIncomplete") == "true"
+    if ios && droid { "Device list may be incomplete" } else if ios { "iOS list may be incomplete" } else if droid { "Android list may be incomplete" } else { "" }
+}
+
+priv fn src_link(act: str, id: str, name: str, off: bool) -> str { "<button type=\"button\" class=\"${esc(css("inline_why"))}\" data-act=\"$act\" data-id=\"${esc(id)}\" ${if off { "disabled=\"\"" } else { "" }}>$name</button>" }
+
+/// One source. `id` names it among the hosts of the server, `key` is its list and its id among the settings, or empty for this machine.
+priv fn App.src_row(s: App, id: str, key: str, title: str, kind: str, about: str) -> str {
+    let raw = s.set_data("devices")
+    let on = s.set_raw("s:enableDeviceSupport") == "true"
+    let m = json_key(json_at(raw, "hostStatuses"), id)
+    let state = json_text(m, "status")
+    let detail = json_text(m, "detail")
+    let short = src_short(m)
+    let wait = if !on { "" } else if raw.is_empty() { "Loading" } else if s.set_busy("dev:try:$id") { "Testing connection" } else if state == "installing" || state == "starting" { "Starting" } else { "" }
+    let ssh = kind == "SSH"
+    let busy = s.set_busy("dev:again:$id")
+    let bad = if !on || !wait.is_empty() { "" }
+        else if state == "failed" { "<p role=\"status\" class=\"mt-1 flex flex-wrap items-center gap-1.5 text-xs text-destructive\"><span class=\"min-w-0 break-words\">${if !detail.is_empty() { esc(detail) } else if ssh { "Can't connect" } else { "Failed" }}</span>${if key.is_empty() { src_link("set-dev-again", id, "Refresh", busy) } else if ssh && json_at(raw, "supportsHostRetry") == "true" { src_link("set-dev-again", id, "Retry", busy) } else { "" }}</p>" }
+        else if state == "ready" && !short.is_empty() { "<p role=\"status\" class=\"mt-1 flex flex-wrap items-center gap-1.5 text-xs text-warning\"><span class=\"min-w-0 break-words\">$short</span>${if detail.is_empty() { "" } else { src_link("menu-set-devwhy", id, "Details", false) }}</p>" }
+        else { "" }
+    let side = if !wait.is_empty() { "<span role=\"status\" class=\"flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground\">${icon("loader-circle", "size-3 animate-spin")}$wait</span>" } else if on { "<div class=\"flex shrink-0 items-center gap-0.5\">${src_plats(s.src_host(id), title)}</div>" } else { "" }
+    let off = if s.src_locked() { "disabled=\"\"" } else { "" }
+    let tools = if key.is_empty() { "" } else { "<div class=\"flex shrink-0 items-center gap-1\">${v_button("outline:sm", "menu-set-devsource", key, off, "Edit")}${v_button("ghost-muted:icon-sm", "menu-set-devmore", key, "aria-label=\"More\" aria-haspopup=\"menu\" $off", icon("ellipsis-vertical", ""))}</div>" }
+    "<div data-k=\"source:${esc(id)}\" class=\"flex items-center gap-3 border-t border-border/60 px-3 py-3 first:border-t-0 sm:px-4\"><div class=\"min-w-0 flex-1\"><div class=\"flex min-w-0 items-center gap-1.5\"><p class=\"truncate text-sm font-medium\" dir=\"auto\">${esc(title)}</p>${if kind.is_empty() { "" } else { "<span class=\"shrink-0 rounded border border-border px-1 text-3xs uppercase tracking-wide text-muted-foreground\">$kind</span>" }}</div><p class=\"break-words text-xs text-muted-foreground\">${esc(about)}</p>$bad</div>$side$tools</div>"
+}
+
+/// A project cannot have sources of its own, and one change waits for the one before.
+priv fn App.src_locked(s: App) -> bool { !s.pages.settings.scope.is_empty() || s.set_busy("dev:save") }
+
+priv fn App.src_simlock(s: App) -> bool { s.set_raw("s:simlockDeviceHostsEnabled") == "true" && json_at(s.set_data("devices"), "supportsSimlockHosts") == "true" }
+
+pub fn App.v_dev_sources(s: App) -> str {
+    let raw = s.set_data("devices")
+    let here = json_text(src_local(raw), "id")
+    let out = if s.pages.settings.scope.is_empty() { "" } else { "<p class=\"px-3 py-2.5 text-xs text-muted-foreground sm:px-4\">Environment-wide setting. Select All projects to change it.</p>" }
+    out.push(s.src_row(here, "", "Local simulators", "", "Simulators and emulators installed on this environment's machine."))
+    for list in ["deviceHosts", "easDeviceHosts", "simlockDeviceHosts"] {
+        if (list == "easDeviceHosts" && json_at(raw, "supportsEasHosts") != "true") || (list == "simlockDeviceHosts" && !s.src_simlock()) { continue }
+        for (_, h) in json_each(s.set_raw("s:$list")) {
+            let id = json_text(h, "id")
+            let url = json_text(h, "gatewayUrl").replace("https://", "").replace("http://", "")
+            let (kind, about) = match list { "deviceHosts" => ("SSH", json_text(h, "target")), "easDeviceHosts" => ("Expo", src_eas_limits(h)), _ => ("Simlock", "$url · ${src_lease_limits(h)}") }
+            out.push(s.src_row(id, "$list\t$id", json_text(h, "label"), kind, about))
+        }
+    }
+    out
+}
+
+/// At the right of the heading of the sources.
+pub fn App.v_source_add(s: App) -> str { v_button("outline:sm", "menu-set-devkind", "", "aria-haspopup=\"menu\" ${if s.src_locked() { "disabled=\"\"" } else { "" }}", "${icon("plus", "size-3.5")}Add source${icon("chevron-down", "size-3.5")}") }
+
+priv fn App.v_source_menu(s: App) -> str { s.v_menu_end("${menu_line("menu-set-devsource", "deviceHosts\t", "Machine over SSH", "")}${if json_at(s.set_data("devices"), "supportsEasHosts") == "true" { menu_line("menu-set-devsource", "easDeviceHosts\t", "Expo Simulators", "") } else { "" }}${if s.src_simlock() { menu_line("menu-set-devsource", "simlockDeviceHosts\t", "Simlock pool (alpha)", "") } else { "" }}", 110) }
+
+priv fn App.v_source_more(s: App, key: str) -> str { s.v_menu_end("${if field_of(key, 0) == "deviceHosts" { menu_line("set-dev-try", field_of(key, 1), "Test connection", "") } else { "" }}${menu_line("set-dev-drop", key, "Remove", "text-destructive-foreground")}", 72) }
+
+// The window of a source
+
+priv fn src_text(s: App, name: str, key: str, hint: str, more: str) -> str { v_field(name, s.v_typed(key, "", hint, false).replace("data-slot=\"input\"", "data-slot=\"input\" data-enter=\"set-dev-save\" $more ${if s.set_busy("dev:save") { "disabled=\"\"" } else { "" }}")) }
+
+priv fn src_count(s: App, name: str, key: str, least: i64, most: i64) -> str { src_text(s, name, key, "", "type=\"number\" min=\"$least\" max=\"$most\"") }
+
+/// Where a machine is reached: a check answers for this and nothing else.
+priv fn App.src_way(s: App) -> str { "${s.typed("dev:target", "").trim()}\t${s.typed("dev:port", "").trim()}\t${s.typed("dev:file", "").trim()}" }
+
+/// The token of the form: `saved`, `new` or `cleared`.
+priv fn App.src_token(s: App) -> str { if !s.typed("dev:token", "").trim().is_empty() { "new" } else if s.typed("dev:kept", "") == "yes" { "saved" } else { "cleared" } }
+
+priv fn App.v_source_token(s: App, name: str, clear: str) -> str {
+    let state = s.src_token()
+    let hint = if state == "saved" { "••••••••" } else if s.typed("dev:list", "") == "easDeviceHosts" { "Optional" } else { "" }
+    let box = s.v_typed("dev:token", "", hint, true).replace("data-slot=\"input\"", "data-slot=\"input\" data-k=\"token:${s.typed("dev:turn", "0")}\" aria-label=\"$name\"")
+    "<div class=\"space-y-1.5\"><span class=\"mb-1.5 block text-xs font-medium text-foreground\">$name</span><div class=\"flex items-center gap-2\"><div class=\"min-w-0 flex-1\">$box</div>${if state == "cleared" { "" } else { v_button("ghost-muted:icon-sm", "set-dev-clear", "", "aria-label=\"$clear\"", icon("x", "size-3.5")) }}</div></div>"
+}
+
+priv fn App.src_number(s: App, key: str) -> i64 { s.typed(key, "").trim().parse_i64() ?? -1 }
+
+/// Why the window cannot be saved, or nothing. The first answer says whether to show it.
+pub fn App.src_problem(s: App) -> (bool, str) {
+    let label = s.typed("dev:label", "").trim()
+    let most = s.src_number("dev:most")
+    let minutes = s.src_number("dev:minutes")
+    let idle = s.src_number("dev:idle")
+    let port = s.typed("dev:port", "").trim()
+    match s.typed("dev:list", "") {
+        "deviceHosts" => if label.is_empty() || s.typed("dev:target", "").trim().is_empty() || !src_port(port) { (false, "Give the host a name and a target.") } else { (false, "") },
+        "easDeviceHosts" => if minutes > 0 && idle >= minutes { (true, "Idle minutes must be smaller than session minutes.") } else if label.is_empty() || most < 1 || most > 20 || minutes < 1 || minutes > 115 || idle < 1 || idle > 60 { (true, "Give the host a label and limits within the ranges shown.") } else { (true, "") },
+        _ => {
+            let url = s.typed("dev:url", "").trim()
+            if label.is_empty() { (!url.is_empty(), "Give the host a label.") } else if !src_origin(url) { (!url.is_empty(), "Enter the gateway's origin, such as https://gateway.example.ts.net:4700.") } else if most < 1 || most > 20 || minutes < 5 || minutes > 240 { (true, "Keep the limits within the ranges shown.") } else { (true, "") }
+        },
+    }
+}
+
+priv fn src_port(t: str) -> bool { if t.is_empty() { return true }; let n = t.parse_i64() ?? 0; n >= 1 && n <= 65535 }
+
+/// An address without a path, a question or a sign-in.
+pub fn src_origin(url: str) -> bool {
+    let rest: str = if url.starts_with("https://") { url[8..url.len()].clone() } else if url.starts_with("http://") { url[7..url.len()].clone() } else { return false }
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    !rest.is_empty() && !rest.contains("/") && !rest.contains("?") && !rest.contains("#") && !rest.contains("@") && !rest.contains(" ")
+}
+
+/// Another client or an agent removed the source while it was open here.
+priv fn App.src_removed(s: App) -> bool { let id = s.typed("dev:id", ""); !id.is_empty() && source_named(s.set_raw("s:${s.typed("dev:list", "")}"), id).is_empty() }
+
+priv fn App.v_source_form(s: App) -> str {
+    let list = s.typed("dev:list", "deviceHosts")
+    let new = s.typed("dev:id", "").is_empty()
+    let busy = s.set_busy("dev:save")
+    let (loud, problem) = s.src_problem()
+    let removed = s.src_removed()
+    let small = "text-xs text-muted-foreground"
+    let word = match list { "deviceHosts" => "device host", "easDeviceHosts" => "Expo host", _ => "Simlock host" }
+    let (about, body) = match list {
+        "deviceHosts" => ("Connect from ${esc(s.machine)}. Hosts on the same machine are skipped.", "${src_text(s, "SSH target", "dev:target", "user@host or SSH alias", "dir=\"ltr\"")}<details ${if s.typed("dev:more", "").is_empty() { "" } else { "open=\"\"" }} class=\"text-sm\"><summary class=\"cursor-pointer text-muted-foreground\" data-act=\"set-dev-open\" data-id=\"more\">SSH options</summary><div class=\"mt-3 grid grid-cols-[minmax(0,1fr)_7rem] gap-3\">${src_text(s, "Identity file", "dev:file", "SSH config default", "dir=\"ltr\"")}${src_text(s, "Port", "dev:port", "Default", "type=\"number\" min=\"1\" max=\"65535\"")}</div><p class=\"mt-2 $small\">Optional. Resolved separately on each environment.</p></details>${s.v_source_check(busy)}"),
+        "easDeviceHosts" => ("The environment's server signs in to Expo and starts the sessions. Without a token here it uses EXPO_TOKEN, then its eas login.", "${s.v_source_token("Expo access token", "Clear access token")}${s.v_source_expo(busy)}<div class=\"grid grid-cols-3 gap-3\">${src_count(s, "Sessions at once", "dev:most", 1, 20)}${src_count(s, "Session minutes", "dev:minutes", 1, 115)}${src_count(s, "Idle minutes", "dev:idle", 1, 60)}</div><p class=\"$small\">Expo Simulators needs a paid Expo account. A session runs for up to 115 minutes and stops early when it is idle for the idle minutes, so idle minutes must be less than session minutes.${if new { "" } else { " Saving restarts this host and stops its running sessions." }}</p>"),
+        _ => ("The environment's server leases devices from your Simlock gateway and releases them when they close.", "${src_text(s, "Gateway URL", "dev:url", "https://gateway.example.ts.net:4700", "type=\"url\"")}<div>${s.v_source_token("Agent token", "Clear agent token")}${s.v_source_pool()}</div><p class=\"$small\">Leases, drives, and streams devices. Create one with <code>simlock --gateway token create --role agent</code>, or leave it blank to add it later. A blank token uses the machine's <code>AGENT_DEVICE_DAEMON_AUTH_TOKEN</code> when its <code>AGENT_DEVICE_DAEMON_BASE_URL</code> is this gateway.</p><div class=\"grid grid-cols-2 gap-3\">${src_count(s, "Devices at once", "dev:most", 1, 20)}${src_count(s, "Lease minutes", "dev:minutes", 5, 240)}</div><p class=\"$small\">A lease ends after the lease minutes even while in use.${if new { "" } else { " Saving restarts this host, which releases its devices." }}</p>"),
+    }
+    let bad = if removed { "<p class=\"text-xs text-destructive\" role=\"alert\">This device host no longer exists.</p>" } else if loud && !problem.is_empty() { "<p class=\"text-xs text-destructive\" role=\"alert\">$problem</p>" } else { "" }
+    let ready = problem.is_empty() && !busy && !removed && !s.set_busy("dev:test")
+    v_form(if new { "Add $word" } else { "Edit $word" }, about, "<div class=\"grid gap-4\">${src_text(s, "Name", "dev:label", if list == "deviceHosts" { "Mac mini" } else { "" }, "")}$body$bad</div>", "${v_button("ghost:default", "layer-close", "", if busy { "disabled=\"\"" } else { "" }, "Cancel")}${v_button("default:default", "set-dev-save", "", if ready { "" } else { "disabled=\"\"" }, "${if busy { icon("loader-circle", "size-3 animate-spin") } else { "" }}Save host")}")
+}
+
+/// Whether the machine can be reached the way it stands in the window.
+priv fn App.v_source_check(s: App, busy: bool) -> str {
+    let mine = s.typed("dev:tested", "") == s.src_way()
+    let checks = s.set_busy("dev:test")
+    let wrong = if mine && !checks { let_wrong(s, "dev:test") } else { "" }
+    let got = if mine && !checks && wrong.is_empty() { s.set_data("dev:test") } else { "" }
+    let said = if checks { "Checking environments…" } else if !wrong.is_empty() { "1 of 1 failed" } else if !got.is_empty() { "Connection checks passed" } else { "Check access before saving" }
+    let able = !s.typed("dev:target", "").trim().is_empty() && src_port(s.typed("dev:port", "").trim())
+    let state = if checks { "${icon("loader-circle", "size-3 animate-spin")}Checking…" } else if !wrong.is_empty() { "${icon("x", "size-3")}Failed" } else if json_text(got, "kind") == "local" { "${icon("monitor", "size-3")}Already available locally" } else { "${icon("check", "size-3")}Connected" }
+    let plats = ""
+    if json_text(got, "kind") != "local" { for (_, p) in json_each(json_at(got, "platforms")) { let on = json_at(p, "available") == "true"; let name = dv_platform(json_text(p, "platform")); let why = json_text(p, "reason"); plats.push("<span tabindex=\"0\" title=\"${esc(if why.is_empty() { "$name available" } else { why })}\" class=\"inline-flex items-center gap-1\">${icon(if on { "check" } else { "minus" }, "size-3")}$name ${if on { "available" } else { "unavailable" }}</span>") } }
+    let row = if !checks && wrong.is_empty() && got.is_empty() { "" } else { "<ul class=\"border-t border-border/60 divide-y divide-border/40\"><li class=\"px-3 py-2.5 text-xs\"><div class=\"flex items-center justify-between gap-3\"><span dir=\"auto\" class=\"truncate font-medium\">${esc(s.machine)}</span><span class=\"flex shrink-0 items-center gap-1.5 ${if wrong.is_empty() { "text-muted-foreground" } else { "text-destructive" }}\">$state</span></div>${if plats.is_empty() { "" } else { "<div class=\"mt-1.5\"><div class=\"flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground\">$plats</div></div>" }}${if wrong.is_empty() { "" } else { "<details ${if s.typed("dev:show", "").is_empty() { "" } else { "open=\"\"" }} class=\"mt-1.5 text-muted-foreground\"><summary class=\"cursor-pointer\" data-act=\"set-dev-open\" data-id=\"show\">Show error</summary><p class=\"mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words\">${esc(wrong)}</p></details>" }}</li></ul>" }
+    "<div class=\"rounded-lg border border-border/60\"><div class=\"flex items-center justify-between gap-3 px-3 py-2.5\"><p role=\"status\" class=\"text-xs text-muted-foreground\">$said</p>${v_button("outline:sm", "set-dev-test", "", if busy || checks || !able { "disabled=\"\"" } else { "" }, "${if checks { icon("loader-circle", "size-3 animate-spin") } else { "" }}Test connection")}</div>$row</div>"
+}
+
+/// The Expo account behind the token, and the projects it offers.
+priv fn App.v_source_expo(s: App, busy: bool) -> str {
+    let checks = s.set_busy("dev:eas")
+    let fresh = !checks && s.typed("dev:asked", "") == s.src_key()
+    let wrong = if fresh { let_wrong(s, "dev:eas") } else { "" }
+    let got = if fresh && wrong.is_empty() { s.set_data("dev:eas") } else { "" }
+    let who = esc(json_text(got, "signedInAs"))
+    let said = if checks { "Checking the Expo account…" } else if !wrong.is_empty() { esc(wrong) } else if got.is_empty() { "Check the Expo account before choosing a project." } else { "Signed in as $who with ${match json_text(got, "credentialSource") { "settings" => "the access token saved here", "env" => "EXPO_TOKEN on the server", _ => "the server's eas login" }}." }
+    let on = s.typed("dev:app", "")
+    let list: Vec<(str, str)> = [("", "From the thread's project")]
+    let known = false
+    for (_, a) in json_each(json_at(got, "apps")) { if json_text(a, "id") == on { known = true } }
+    if !on.is_empty() && !known { list.push((on.clone(), on.clone())) }
+    for (_, a) in json_each(json_at(got, "apps")) { list.push((json_text(a, "id"), json_text(a, "fullName"))) }
+    "<div class=\"flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2.5\"><p role=\"status\" class=\"min-w-0 text-xs text-muted-foreground\">$said</p>${v_button("outline:sm", "set-dev-eas", "", if busy || checks { "disabled=\"\"" } else { "" }, "${if checks { icon("loader-circle", "size-3 animate-spin") } else { "" }}Check account")}</div><div class=\"space-y-1.5\"><span class=\"mb-1.5 block text-xs font-medium text-foreground\">Expo project</span>${v_pick_plain("Expo project", "dev:app", on, list)}<p class=\"text-xs text-muted-foreground\">Sessions bill the project's Expo account. \"From the thread's project\" reads extra.eas.projectId from the project's app config.</p></div>"
+}
+
+/// Whom the gateway takes the token for.
+priv fn App.v_source_pool(s: App) -> str {
+    if !src_origin(s.typed("dev:url", "").trim()) { return "" }
+    let blank = s.src_token() == "cleared"
+    let mine = s.typed("dev:asked", "") == s.src_key()
+    if s.set_busy("dev:sim") || !mine { return "<p class=\"mt-1.5 text-xs text-muted-foreground\">Checking…</p>" }
+    let wrong = let_wrong(s, "dev:sim")
+    if !wrong.is_empty() { return "<p class=\"mt-1.5 text-xs ${if blank { "text-muted-foreground" } else { "text-destructive" }}\">${esc(wrong)}</p>" }
+    let got = s.set_data("dev:sim")
+    let who = esc(json_text(got, "signedInAs"))
+    "<p class=\"mt-1.5 text-xs text-muted-foreground\">${if json_text(got, "tokenSource") == "env" { "Using this machine's agent-device token ($who)." } else { "Accepted as $who." }}</p>"
+}
+
+/// What an answer about the account stands for. Another address or token makes it stale.
+priv fn App.src_key(s: App) -> str { "${s.typed("dev:url", "").trim()}\t${s.src_token()}\t${s.typed("dev:token", "").trim()}" }
+
+priv fn source_named(raw: str, id: str) -> str { for (_, h) in json_each(raw) { if json_text(h, "id") == id { return h.clone() } }; "" }
+
+/// The list with this source in it, in its old place when it had one, or without it.
+pub fn sources_with(raw: str, id: str, one: str) -> str {
+    let out = "["
+    let done = one.is_empty()
+    for (_, h) in json_each(raw) {
+        let me = json_text(h, "id") == id
+        if me && one.is_empty() { continue }
+        if out.len() > 1 { out.push(",") }
+        if me { out.push(one); done = true } else { out.push(h) }
+    }
+    if !done { if out.len() > 1 { out.push(",") }; out.push(one) }
+    "$out]"
+}
+
+// Doing
+
+priv fn App.source_edit(mut s: App, key: str) {
+    s.type_off("dev:")
+    for w in ["dev:test", "dev:eas", "dev:sim"] { let _ = s.pages.settings.wrong.remove(w); let _ = s.pages.settings.data.remove(w); s.pages.settings.busy.retain { b => b != w } }
+    let list = field_of(key, 0)
+    let h = source_named(s.set_raw("s:$list"), field_of(key, 1))
+    if h.is_empty() && !field_of(key, 1).is_empty() { return }
+    s.type_put("dev:list", list)
+    if h.is_empty() { h = match list { "easDeviceHosts" => "{\"label\":\"Expo Simulators\",\"maxConcurrentSessions\":2,\"maxSessionMinutes\":30,\"idleMinutes\":10}", "simlockDeviceHosts" => "{\"label\":\"Simlock\",\"maxLeases\":2,\"maxLeaseMinutes\":60}", _ => "{}" } }
+    let eas = list == "easDeviceHosts"
+    for (k, from) in [("id", "id"), ("label", "label"), ("target", "target"), ("file", "identityFile"), ("app", "appId"), ("url", "gatewayUrl"), ("port", "port"), ("idle", "idleMinutes"), ("minutes", if eas { "maxSessionMinutes" } else { "maxLeaseMinutes" }), ("most", if eas { "maxConcurrentSessions" } else { "maxLeases" })] { let v = json_text(h, from); if v.is_empty() { v = json_at(h, from).replace("\"", "") }; if !v.is_empty() && v != "null" { s.type_put("dev:$k", v) } }
+    if !s.typed("dev:file", "").is_empty() || !s.typed("dev:port", "").is_empty() { s.type_put("dev:more", "yes") }
+    let token = json_at(h, if eas { "accessToken" } else { "agentToken" })
+    if !token.is_empty() && token != "\"\"" && token != "null" { s.type_put("dev:kept", "yes") }
+    s.show_layer("menu:set-devsource", "")
+    s.dom.tell('J', "set-focus", "dev:label")
+    if eas { s.src_ask_eas() }
+    // A new pool starts at the gateway this machine's agent-device already uses.
+    if list == "simlockDeviceHosts" { if h.contains("gatewayUrl") { s.src_ask_pool() } else { s.set_do("dev:found", "device.simlockIdentity", "{}") } }
+}
+
+priv fn App.src_ask_eas(mut s: App) {
+    let id = s.typed("dev:id", "")
+    s.type_put("dev:asked", s.src_key())
+    let load = match s.src_token() { "saved" => "{\"hostId\":${quote(id)}}", "new" => "{\"accessToken\":${quote(s.typed("dev:token", "").trim())}}", _ => "{\"accessToken\":\"\"}" }
+    s.set_do("dev:eas", "device.easAccount", load)
+}
+
+priv fn App.src_ask_pool(mut s: App) {
+    let url = s.typed("dev:url", "").trim()
+    if !src_origin(url) || s.typed("dev:asked", "") == s.src_key() { return }
+    s.type_put("dev:asked", s.src_key())
+    let more = match s.src_token() { "saved" => ",\"hostId\":${quote(s.typed("dev:id", ""))}", "new" => ",\"agentToken\":${quote(s.typed("dev:token", "").trim())}", _ => "" }
+    s.set_do("dev:sim", "device.simlockIdentity", "{\"gatewayUrl\":${quote(url)}$more}")
+}
+
+/// A machine as it stands in the window.
+priv fn App.src_machine(s: App, old: str) -> str {
+    let h = json_put(json_put(old, "kind", "\"ssh\""), "target", quote(s.typed("dev:target", "").trim()))
+    let file = s.typed("dev:file", "").trim()
+    let port = s.typed("dev:port", "").trim()
+    json_put(json_put(h, "identityFile", if file.is_empty() { "" } else { quote(file) }), "port", port)
+}
+
+/// The list as it is saved, with the source of the window in it.
+pub fn App.src_next(s: App, id: str) -> str {
+    let list = s.typed("dev:list", "")
+    let raw = s.set_raw("s:$list")
+    let old = source_named(raw, id)
+    let h = json_put(json_put(if old.is_empty() { "{}" } else { old.clone() }, "id", quote(id)), "label", quote(s.typed("dev:label", "").trim()))
+    if list == "deviceHosts" { return sources_with(raw, id, s.src_machine(h)) }
+    let eas = list == "easDeviceHosts"
+    let slot = if eas { "accessToken" } else { "agentToken" }
+    // A saved token arrives hidden. Sending it back as it came keeps it.
+    h = json_put(json_put(h, "kind", if eas { "\"eas\"" } else { "\"simlock\"" }), slot, match s.src_token() { "saved" => json_at(old, slot), "new" => quote(s.typed("dev:token", "").trim()), _ => "\"\"" })
+    h = json_put(json_put(h, if eas { "maxConcurrentSessions" } else { "maxLeases" }, "${s.src_number("dev:most")}"), if eas { "maxSessionMinutes" } else { "maxLeaseMinutes" }, "${s.src_number("dev:minutes")}")
+    let app = s.typed("dev:app", "").trim()
+    h = if eas { json_put(json_put(h, "idleMinutes", "${s.src_number("dev:idle")}"), "appId", if app.is_empty() { "" } else { quote(app) }) } else { json_put(h, "gatewayUrl", quote(s.typed("dev:url", "").trim())) }
+    sources_with(raw, id, h)
+}
+
+priv fn App.source_save(mut s: App) {
+    let (_, problem) = s.src_problem()
+    if !problem.is_empty() || s.set_busy("dev:save") || s.set_busy("dev:test") || s.src_removed() { return }
+    let list = s.typed("dev:list", "")
+    let id = s.typed("dev:id", "")
+    // The same destination added again takes the place of the one that stands there.
+    if id.is_empty() && list == "deviceHosts" { id = source_twin(s.set_raw("s:$list"), s.src_machine("{}")) }
+    if id.is_empty() { id = "${match list { "deviceHosts" => "ssh", "easDeviceHosts" => "eas", _ => "simlock" }}-${s.nonce}-${s.now}" }
+    s.src_write(list, s.src_next(id), "save")
+}
+
+/// The source that reaches the same place, by its id.
+pub fn source_twin(raw: str, one: str) -> str {
+    for (_, h) in json_each(raw) { if json_text(h, "target") == json_text(one, "target") && json_at(h, "port") == json_at(one, "port") && json_text(h, "identityFile") == json_text(one, "identityFile") { return json_text(h, "id") } }
+    ""
+}
+
+priv fn App.src_write(mut s: App, list: str, next: str, how: str) {
+    s.type_put("dev:how", "$list $how")
+    s.set_do("dev:save", "server.updateSettings", "{\"patch\":{${quote(list)}:$next}}")
+}
+
+/// What was asked under "dev:" is done.
+pub fn App.device_page_did(mut s: App, name: str, raw: str) -> bool {
+    if !name.starts_with("dev:") { return false }
+    let what: str = name[4..name.len()].clone()
+    match what {
+        "hub" | "agent" | "check" | "update-hub" | "update-agent" => { if json_at(raw, "hosts").len() > 2 { s.pages.settings.data.insert("devices", raw.clone()) } },
+        "test" | "eas" | "sim" => s.pages.settings.data.insert(name.clone(), raw.clone()),
+        "found" => { let url = json_text(raw, "gatewayUrl"); if !url.is_empty() && s.typed("dev:url", "").is_empty() && s.typed("dev:list", "") == "simlockDeviceHosts" { s.type_put("dev:url", url); s.src_ask_pool() } },
+        "save" => {
+            let list: str = s.typed("dev:how", "").split(" ")[0].clone()
+            let now = json_at(raw, list)
+            if !now.is_empty() { s.pages.settings.vals.insert("s:$list", now) }
+            if s.typed("dev:how", "").ends_with("save") { s.close_layer(); s.type_off("dev:") }
+        },
+        _ => { if what.starts_with("try:") { let h = source_named(s.set_raw("s:deviceHosts"), what[4..what.len()].clone()); s.say("${json_text(h, "label")}: connection checks passed. Connected or already available locally on each selected environment.") } },
+    }
+    true
+}
+
+/// What was asked under "dev:" was refused. A window says so itself, everything else in a notice.
+pub fn App.device_refused(mut s: App, kind: str, why: str) {
+    let name: str = kind[13..kind.len()].clone()
+    s.pages.settings.busy.retain { b => b != name }
+    s.pages.settings.wrong.insert(name.clone(), why.clone())
+    let what: str = name[4..name.len()].clone()
+    if what == "hub" || what == "agent" { s.say("Device settings not saved on all environments. $why") }
+    if what == "save" {
+        let how = s.typed("dev:how", "")
+        let word = if how.starts_with("easDeviceHosts") { "Expo host" } else if how.starts_with("simlock") { "Simlock host" } else { "Device host" }
+        s.say("$word not ${if how.ends_with("save") { "saved" } else { "removed" }} everywhere. ${s.machine}: $why")
+    }
+    if what.starts_with("try:") { let h = source_named(s.set_raw("s:deviceHosts"), what[4..what.len()].clone()); s.say("${json_text(h, "label")}: 1 of 1 environments failed. ${s.machine}: $why") }
+}
+
+/// A click inside the window about a tool leaves the window where it is.
+priv fn App.src_stay(mut s: App) {
+    let n: Vec<i64> = []
+    for p in field_of(s.kit.about, 1).split(" ") { n.push(p.parse_i64() ?? 0) }
+    if n.len() == 4 { s.kit.x = n[0]; s.kit.y = n[1]; s.kit.w = n[2]; s.kit.h = n[3] }
+}
+
+pub fn App.device_page_event(mut s: App, name: str, id: str, value: str) -> bool {
+    let _ = value
+    match name {
+        "menu-set-devtool" => { let _ = s.pages.settings.wrong.remove("dev:update-$id"); s.show_layer("menu:set-devtool", "$id\t${s.kit.x} ${s.kit.y} ${s.kit.w} ${s.kit.h}") },
+        "set-devtool" => { s.src_stay(); if s.src_pending().is_empty() { let tool = field_of(id, 1); if field_of(id, 0) == "update" { s.set_do("dev:update-$tool", "device.list", "{\"updateTool\":${quote(tool)}}") } else { s.set_do("dev:check", "device.list", "{\"inspectOnly\":true}") } } },
+        "menu-set-devkind" => s.show_layer("menu:set-devkind", ""),
+        "menu-set-devmore" => s.show_layer("menu:set-devmore", id),
+        "menu-set-devplat" => s.show_layer("menu:set-devplat", id),
+        "menu-set-devwhy" => s.show_layer("menu:set-devwhy", id),
+        "menu-set-devsource" => { s.close_layer(); s.source_edit(id) },
+        "set-dev-save" => s.source_save(),
+        "set-dev-drop" => { s.close_layer(); if s.src_locked() { return true }; let list = field_of(id, 0); let next = sources_with(s.set_raw("s:$list"), field_of(id, 1), ""); s.src_write(list, next, "drop") },
+        "set-dev-again" => s.set_do("dev:again:$id", "device.list", if json_text(s.src_host(id), "kind") == "local" { "{}" } else { "{\"retryHostId\":${quote(id)}}" }),
+        "set-dev-try" => { s.close_layer(); let h = source_named(s.set_raw("s:deviceHosts"), id); if !h.is_empty() { s.set_do("dev:try:$id", "device.testHost", h) } },
+        "set-dev-test" => { s.type_put("dev:tested", s.src_way()); let h = json_put(json_put(s.src_machine("{}"), "id", quote(if s.typed("dev:id", "").is_empty() { "ssh-check" } else { s.typed("dev:id", "") })), "label", quote(if s.typed("dev:label", "").trim().is_empty() { s.typed("dev:target", "").trim() } else { s.typed("dev:label", "").trim() })); s.set_do("dev:test", "device.testHost", h) },
+        "set-dev-open" => s.type_put("dev:$id", if s.typed("dev:$id", "").is_empty() { "yes" } else { "" }),
+        "set-dev-eas" => { if !s.set_busy("dev:eas") { s.src_ask_eas() } },
+        "set-dev-clear" => { s.type_put("dev:token", ""); s.type_put("dev:kept", ""); s.type_put("dev:turn", "${s.now}"); if s.typed("dev:list", "") == "simlockDeviceHosts" { s.src_ask_pool() } },
+        // The gateway is asked again once the reader rests after typing.
+        "set-dev-rest" => { if s.typed("dev:list", "") == "simlockDeviceHosts" && s.kit.layer == "menu:set-devsource" { s.src_ask_pool() } },
+        _ => return false,
+    }
+    true
+}
+
+pub fn App.device_page_layer(s: App, layer: str, about: str) -> str {
+    match layer {
+        "menu:set-devtool" => s.v_devtool(field_of(about, 0)),
+        "menu:set-devkind" => s.v_source_menu(),
+        "menu:set-devmore" => s.v_source_more(about),
+        "menu:set-devplat" => s.v_devplat(about),
+        "menu:set-devwhy" => s.v_box(384, 160, "<p class=\"p-2 whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground\">${esc(json_text(json_key(json_at(s.set_data("devices"), "hostStatuses"), about), "detail"))}</p>"),
+        "menu:set-devsource" => s.v_source_form(),
+        _ => "",
+    }
+}

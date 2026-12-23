@@ -1,0 +1,550 @@
+/// The usage window: what the agents used, as cost or tokens, and how much of their limits is left.
+namespace hemo
+
+pub struct Use {
+    /// The times asked for, and the answer they belong to.
+    from: i64, step: i64, count: i64, zone: str
+    raw: str, sum: UseSum, have: bool
+    /// The machines, and which of them count: every one, or those picked.
+    places: Vec<UsePlace>, every: bool, picked: Vec<str>
+    /// The time asked for now. `shown` and `sign` say what the shown figures belong to.
+    next: UseSpan, shown: str, sign: str
+    /// The reader asked for it to be read anew: usage, and limits.
+    fresh: bool, limits_fresh: bool
+    /// Folders that several machines share, and machines whose answer cannot be counted: the name, and whether it is the older side.
+    twice: Vec<str>, apart: Vec<(str, bool)>
+    /// Agents that shall not be read, while the question is open: the machine and the agent.
+    off: Vec<str>
+    /// The order of the machines while their menu is open.
+    order: Vec<str>
+    by_time: bool
+    /// The part of a chart under the pointer: which chart, and which day or hour. -1 for none.
+    plot: str, at: i64
+    /// When the limits were last looked at.
+    now: i64
+    /// What became of a reset, by account.
+    credits: Vec<(str, str)>
+    prices: PriceTable
+}
+
+pub fn Use.new() -> Use { Use { from: 0, step: 86400000, count: 0, zone: "UTC", raw: "", sum: use_sum("{}", [], "", 0, 1, 0), have: false, places: [], every: true, picked: [], next: UseSpan.none(), shown: "", sign: "", fresh: false, limits_fresh: false, twice: [], apart: [], off: [], order: [], by_time: false, plot: "", at: -1, now: 0, credits: [], prices: PriceTable.new() } }
+
+// What is shown, kept where T3 keeps it
+
+pub fn App.use_metric(s: App) -> str { let v = json_text(s.set_raw("d:@usage"), "metric"); if one_of("cost tokens limits", v) { v } else { "limits" } }
+
+pub fn App.use_days(s: App) -> i64 { let v = json_i64(s.set_raw("d:@usage"), "windowDays"); if v == 1 || v == 7 || v == 90 { v } else { 30 } }
+
+pub fn App.use_hidden(s: App) -> Vec<str> { [unquoted(v) for (_, v) in json_each(json_at(s.set_raw("d:@usage"), "hiddenProviders"))] }
+
+priv fn App.use_keep(mut s: App, key: str, value: str) {
+    let hidden = std.json.encode<Vec<str>>(s.use_hidden())
+    let all = "{\"metric\":${quote(s.use_metric())},\"windowDays\":${s.use_days()},\"hiddenProviders\":$hidden}"
+    s.set_put("d:@usage", json_put(all, key, value))
+}
+
+pub fn App.use_long(s: App) -> bool { s.set_text("s:timestampFormat") == "24-hour" }
+
+// The window
+
+pub fn App.v_usage_window(s: App) -> str { v_set_window("Usage", "<div class=\"flex min-h-0 min-w-0 flex-1 flex-col\"><div class=\"contents\" data-r=\"use-head\"></div><div role=\"presentation\" class=\"relative size-full overflow-hidden rounded-[inherit] min-h-0 flex-1\"><div tabindex=\"-1\" class=\"h-full max-h-[inherit] overflow-auto overscroll-contain rounded-[inherit] outline-none base-ui-disable-scrollbar\" data-slot=\"scroll-area-viewport\"><div class=\"mx-auto flex w-full flex-col gap-6 px-5 pt-6 pb-12 sm:px-6 max-w-5xl\" data-r=\"use-body\"></div></div></div></div>") }
+
+pub fn App.usage_paint(mut s: App) {
+    let head = s.v_use_head()
+    s.dom.paint("use-head", head)
+    s.reserve_count()
+    s.reserve_dress()
+    let body = s.v_use_body()
+    s.dom.paint("use-body", body)
+    s.reserve_draw(body.contains("rv-row"))
+}
+
+/// "Cost (C)": the name with the key that does the same.
+priv fn App.use_title(s: App, name: str, command: str) -> str {
+    for (_, b) in json_each(s.set_data("config.keybindings")) { if json_text(b, "command") == command { return "$name (${esc(std.text.join(key_caps(binding_key(b)), ""))})" } }
+    name.clone()
+}
+
+/// A few choices side by side, as T3's segmented group.
+pub fn v_toggles(name: str, act: str, on: str, list: Vec<(str, str, str)>) -> str {
+    let out = ""
+    for (id, label, title) in list { out.push("<button type=\"button\" aria-pressed=\"${yes(id == on)}\" ${if id == on { "data-pressed=\"\" " } else { "" }}data-slot=\"toggle\" data-size=\"segmented\" data-variant=\"segmented\" ${if title.is_empty() { "" } else { "title=\"$title\" " }}data-act=\"$act\" data-id=\"$id\" class=\"${esc(css("toggle"))}\">$label</button>") }
+    "<div role=\"group\" data-size=\"segmented\" data-slot=\"toggle-group\" data-variant=\"segmented\" aria-label=\"$name\" class=\"${esc(css("toggle_group"))}\">$out</div>"
+}
+
+priv const LENGTHS: str = "1=Past 24h=day;7=7 days=week;30=30 days=month;90=90 days=quarter"
+
+priv fn App.v_use_head(s: App) -> str {
+    let metric = s.use_metric()
+    let limits = metric == "limits"
+    let hidden = s.use_hidden()
+    let shown = 8 - hidden.len().to_i64()
+    let agents = if shown == 8 { "All providers" } else if shown == 0 { "No providers" } else { "$shown providers" }
+    if shown == 1 { for u in USERS.split(";") { let id: str = u[0..u.find("=") ?? 0].clone(); if !hidden.contains(id) { agents = user_field(user_at(id), 1) } } }
+    let slash = "<li aria-hidden=\"true\" class=\"flex shrink-0 items-center text-icon-muted\">/</li>"
+    let list = s.use_picked()
+    let places = if s.pages.settings.use.every { "All environments" } else if list.len() == 1 { s.pages.settings.use.places[list[0]].label.clone() } else { "${list.len()} environments" }
+    let wrong = !limits && !s.pages.settings.use.apart.is_empty()
+    for i in list { if !limits && !s.pages.settings.use.places[i].bad().is_empty() { wrong = true } }
+    let crumbs = "<nav aria-label=\"Usage breadcrumb\" class=\"min-w-0\"><ol class=\"m-0 flex min-w-0 list-none items-center gap-2 p-0 text-sm sm:gap-3\"><li class=\"flex min-w-0 items-center font-medium shrink-0 text-muted-foreground\"><h1>Usage</h1></li>$slash<li class=\"flex items-center font-medium text-muted-foreground min-w-10 shrink\"><button type=\"button\" class=\"${esc(css("inline_env"))}\" data-slot=\"menu-trigger\" aria-haspopup=\"menu\" data-act=\"menu-set-use-env\"><span data-slot=\"workspace-breadcrumb-text\" class=\"${esc(css("inline_text"))}\">${esc(places)}</span><span class=\"flex size-3.5 shrink-0 items-center justify-center text-muted-foreground\">${if wrong { "<span role=\"img\" aria-label=\"Some environments could not report usage\" class=\"contents\">${icon("circle-alert", "size-3.5 text-warning-foreground")}</span>" } else { icon("chevron-down", "size-3.5 opacity-60 transition-opacity group-hover/usage-environment:opacity-100") }}</span></button></li>$slash<li aria-current=\"page\" class=\"flex items-center font-medium text-foreground min-w-10\"><button type=\"button\" class=\"${esc(css("inline_more"))}\" data-slot=\"menu-trigger\" aria-haspopup=\"menu\" data-act=\"menu-set-use-agents\"><span class=\"min-w-0 truncate\">${esc(agents)}</span>${icon("chevron-down", "size-3.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover/usage-provider:opacity-100")}</button></li></ol></nav>"
+    let u: view Use = s.pages.settings.use
+    let span = if limits || u.count == 0 { "" } else {
+        let last = u.from + (u.count - 1) * u.step
+        let words = if u.step == 3600000 { "${day_said(u.from + s.zone * 60000)}, ${hour_said(u.from, s.zone, s.use_long())} to ${day_said(u.from + 86400000 + s.zone * 60000)}, ${hour_said(u.from + 86400000, s.zone, s.use_long())}" } else { "${day_said(u.from)} to ${day_said(last)}" }
+        "<span class=\"hidden min-w-0 truncate text-xs text-muted-foreground @7xl/usage-header:block\">$words</span>"
+    }
+    let lengths: Vec<(str, str, str)> = []
+    for l in LENGTHS.split(";") { let p: Vec<str> = []; for f in l.split("=") { p.push(f.clone()) }; lengths.push((p[0].clone(), p[1].clone(), s.use_title(p[1], "usage.period.${p[2]}"))) }
+    let period = if limits { "" } else { v_toggles("Usage period", "set-use-days", "${s.use_days()}", lengths) }
+    let kinds = v_toggles("Usage metric", "set-use-metric", metric, [("cost", "Cost", s.use_title("Cost", "usage.cost")), ("tokens", "Tokens", s.use_title("Tokens", "usage.tokens")), ("limits", "Limits", s.use_title("Limits", "usage.limits"))])
+    let busy = if limits { s.pages.settings.use.limits_fresh } else { s.pages.settings.use.fresh }
+    let deaf = busy || (!limits && s.use_shut())
+    let again = v_button("ghost:icon-sm", "set-use-again", "", "aria-label=\"${if limits { "Refresh limits" } else { "Refresh usage" }}\" aria-busy=\"${yes(busy)}\" ${if deaf { "disabled=\"\"" } else { "" }}", icon("refresh-cw", "size-3.5${if busy { " animate-spin" } else { "" }}"))
+    let small = ""
+    if !limits { for (id, label, _) in lengths { if id == "${s.use_days()}" { small.push(v_small("Usage period", "menu-set-use-lengths", label)) } } }
+    small.push(v_small("Usage metric", "menu-set-use-kinds", match metric { "cost" => "Cost", "tokens" => "Tokens", _ => "Limits" }))
+    "<header class=\"@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b ps-5 pe-2\"><div class=\"grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 py-2 @4xl/usage-header:flex\">$crumbs$span<div class=\"ms-auto hidden shrink-0 items-center justify-end gap-2 @4xl/usage-header:flex\">$period$kinds$again</div><div class=\"ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden\">$small$again</div></div>${v_close("Close")}</header>"
+}
+
+/// The button of a short list, for a narrow window.
+priv fn v_small(name: str, act: str, label: str) -> str { "<button type=\"button\" role=\"combobox\" aria-expanded=\"false\" aria-haspopup=\"listbox\" aria-label=\"$name\" data-slot=\"select-trigger\" data-act=\"$act\" class=\"${esc(css("select_ghost"))}\"><span data-slot=\"select-value\" class=\"min-w-0 flex-1 truncate\">$label</span><span data-slot=\"select-icon\" aria-hidden=\"true\">${icon("chevron-down", "-me-1 size-3.5 opacity-70")}</span></button>" }
+
+/// The provider the server told about, as JSON.
+pub fn App.set_agent(s: App, id: str) -> str { for (_, p) in json_each(s.set_data("config.providers")) { if json_text(p, "instanceId") == id { return p.clone() } }; "{}" }
+
+priv fn App.v_use_question(s: App, asks: Vec<(u64, str, str)>) -> str {
+    let busy = s.set_busy("access")
+    let any = false
+    let where: Vec<u64> = []
+    for (i, _, _) in asks { if !where.contains(i) { where.push(i) } }
+    let groups = ""
+    for w in where {
+        let rows = ""
+        let place: view UsePlace = s.pages.settings.use.places[w]
+        for (i, id, driver) in asks {
+            if i != w { continue }
+            let p = "{}"
+            for (_, a) in json_each(s.use_agents(i)) { if json_text(a, "instanceId") == id { p = a.clone() } }
+            let name = json_text(p, "displayName")
+            if name.is_empty() { name = lim_driver_name(driver) }
+            let key = "${place.id}\t$id"
+            let on = !s.pages.settings.use.off.contains(key)
+            if on { any = true }
+            let reads = match driver { "claudeAgent" => "Session history and sign-in", "grok" => "Session history and sign-in", "antigravity" => "Session history and sign-in", "opencode" => "Usage database and Go key", "cursor" => "Account usage from Cursor", _ => "Session history" }
+            rows.push("<div class=\"flex items-center gap-3 px-3.5 py-3\" data-k=\"ask:${esc(key)}\">${v_face(driver, json_text(p, "accentColor"), "", "", "size-5", "var(--card)")}<div class=\"flex min-w-0 flex-1 flex-col gap-0.5\"><span class=\"text-sm font-medium\">${esc(name)}</span><span class=\"text-xs text-muted-foreground\">$reads</span></div>${v_switch(on, name, "set-use-off", key, busy)}</div>")
+        }
+        groups.push("<section class=\"flex flex-col gap-2\">${if where.len() > 1 { "<h3 class=\"px-1 text-xs font-medium text-muted-foreground\">${esc(place.label)}</h3>" } else { "" }}${v_card(rows)}</section>")
+    }
+    "<section aria-labelledby=\"usage-access-title\" class=\"mx-auto flex min-h-[min(34rem,70vh)] w-full max-w-sm flex-col justify-center gap-5\"><div class=\"flex flex-col gap-1\"><h2 id=\"usage-access-title\" class=\"text-xl leading-snug font-semibold\">Show agent usage?</h2><p class=\"text-sm text-muted-foreground\">T3 Code reads these from each agent, system-wide. Pick which agents to allow.</p></div><div class=\"flex flex-col gap-4\">$groups</div><div class=\"flex justify-end gap-2\">${v_button("outline:default", "set-use-access", "no", if busy { "disabled=\"\"" } else { "" }, "Don't allow")}${v_button("default:default", "set-use-access", "yes", if busy || !any { "disabled=\"\"" } else { "" }, "Allow")}</div></section>"
+}
+
+pub fn user_driver(driver: str) -> u64 { let i = 0u64; for u in USERS.split(";") { if u.ends_with("=$driver") { return i }; i += 1 }; std.u64.MAX }
+
+pub fn v_bone(size: str) -> str { "<div class=\"bg-muted-foreground/15 motion-safe:animate-skeleton rounded-sm $size\" data-slot=\"skeleton\"></div>" }
+
+/// An empty place where a figure will be. `size` is its size, `round` a dot.
+priv fn v_soft(size: str, round: str) -> str { "<div class=\"bg-muted-foreground/15 motion-safe:animate-skeleton $round $size\" data-slot=\"skeleton\"></div>" }
+
+priv const TOTALS: str = "Processed tokens;Cached input;Uncached input;Output;Cache savings"
+
+priv fn v_use_bones() -> str {
+    let rows = ""
+    for i in 0..8 { rows.push("<div class=\"flex flex-col gap-1\"><div class=\"flex min-h-5 items-center justify-between gap-4\"><span class=\"flex items-center gap-2\">${v_soft("size-2 shrink-0", "rounded-full")}${v_soft("size-4 shrink-0", "rounded-full")}${v_bone("h-3.5 w-20")}</span>${v_bone("h-3.5 w-14")}</div>${v_bone("h-4 w-36")}</div>") }
+    let totals = ""
+    for l in TOTALS.split(";") { totals.push("<div class=\"flex flex-col gap-0.5\"><span class=\"text-xs text-muted-foreground\">$l</span>${v_bone("h-6 w-16")}</div>") }
+    "<section class=\"grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]\"><div class=\"flex flex-col gap-5\"><div class=\"flex flex-col gap-1\">${v_bone("h-10 w-36")}${v_bone("h-4 w-32")}</div>$rows</div><div class=\"flex flex-col gap-3\">${v_bone("h-5 w-24")}<div class=\"flex flex-col gap-1\">${v_bone("ml-16 h-56")}${v_bone("ml-16 h-4")}</div></div></section><section class=\"flex flex-col gap-2\"><h2 class=\"text-sm font-medium text-foreground\">Totals</h2><div class=\"grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5\">$totals</div></section><section class=\"grid gap-x-12 gap-y-8 lg:grid-cols-2\"><div class=\"flex flex-col gap-2.5\">${v_bone("h-5 w-28")}${v_bone("h-2")}${v_bone("h-4 w-72")}</div></section><section class=\"flex flex-col gap-3\"><div class=\"flex items-center justify-between gap-3\"><h2 class=\"text-sm font-medium text-foreground\">Breakdown</h2>${v_soft("h-7 w-28", "rounded-lg")}</div>${v_bone("h-44")}</section>"
+}
+
+priv fn App.v_use_body(s: App) -> str {
+    let asks = s.use_asks()
+    if !asks.is_empty() { return s.v_use_question(asks) }
+    let metric = s.use_metric()
+    let what = if metric == "limits" { "limits" } else { "usage" }
+    let u: view Use = s.pages.settings.use
+    let list = s.use_picked()
+    if list.is_empty() { return "<p class=\"text-sm text-muted-foreground\">${if u.places.is_empty() { "Connect" } else { "Select" }} an environment to see $what.</p>" }
+    if metric == "limits" { return s.v_limits() }
+    let bad = ""
+    let all = true
+    for i in list { let why = u.places[i].bad(); if why.is_empty() || !u.places[i].answer(u.next.key).is_empty() { all = false } else { bad.push("<p>${if list.len() > 1 { "${esc(u.places[i].label)}: " } else { "" }}${esc(why)}</p>") } }
+    if all && !u.have { return "<div class=\"space-y-2 py-12 text-center text-sm text-muted-foreground\">$bad</div>" }
+    if !u.have { return v_use_bones() }
+    s.v_use_sums(metric == "tokens")
+}
+
+priv fn v_metric(label: str, value: str, dim: str) -> str { "<div class=\"flex min-w-0 flex-col gap-0.5\"><dt class=\"text-xs text-muted-foreground\">$label</dt><dd class=\"text-base font-medium text-foreground tabular-nums$dim\">$value</dd></div>" }
+
+priv fn sessions_said(n: i64) -> str { "${count_said(n)} session${if n == 1 { "" } else { "s" }}" }
+
+/// The agents with something to show, most first.
+priv fn use_ranked(u: UseSum, tokens: bool) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0u64..8u64 { if u.agent_cost[i] > 0 || u.agent_tokens[i] > 0 { list.push(i) } }
+    let by = if tokens { u.agent_tokens.clone() } else { u.agent_cost.clone() }
+    list.sort_by { a, b => by[b].cmp(by[a]) }
+    list
+}
+
+priv fn figure(on: bool) -> str { if on { " transition-opacity opacity-40 delay-150" } else { " transition-opacity" } }
+
+priv fn App.v_use_sums(s: App, tokens: bool) -> str {
+    let w: view Use = s.pages.settings.use
+    let u: view UseSum = w.sum
+    let hourly = w.step == 3600000
+    let (whole, some) = s.use_loading()
+    let busy = whole || !some.is_empty()
+    let dim = figure(busy)
+    let all = u.tokens()
+    let out = ""
+    for n in u.notes { out.push("<p class=\"mb-4 text-sm text-muted-foreground\">${esc(n)}</p>") }
+    let ranked = use_ranked(u, tokens)
+    // One that is still read stands there without figures, in its place of the order.
+    for i in some { if !ranked.contains(i) { ranked.push(i) } }
+    let rows = ""
+    if !s.use_hidden().contains("codex") && s.use_shares() { rows.push("<div data-k=\"shared\" class=\"flex items-center justify-between gap-2 text-xs text-muted-foreground\"><span>ChatGPT shared usage</span>${v_manage("https://chatgpt.com/#settings/Usage", "ghost-muted:xs")}</div>") }
+    for i in ranked {
+        let mine = figure(whole || some.contains(i))
+        let waits = some.contains(i) && u.agent_cost[i] <= 0 && u.agent_tokens[i] <= 0
+        let gone = if waits { "$mine invisible" } else { mine.clone() }
+        let share = if tokens { "${share_said(u.agent_tokens[i], all)} of tokens · ${usd(u.agent_cost[i])}" } else { "${share_said(u.agent_cost[i], u.cost)} of cost · ${tokens_said(u.agent_tokens[i])} token${if u.agent_tokens[i] == 1 { "" } else { "s" }}" }
+        rows.push("<div class=\"flex flex-col gap-1\" data-k=\"agent:$i\"><dl class=\"flex items-baseline justify-between gap-4\"><dt class=\"flex min-w-0 items-center gap-2 text-sm text-foreground\"><span aria-hidden=\"true\" class=\"size-2 shrink-0 rounded-full\" style=\"background-color:${user_field(i, 2)}\"></span>${v_agent_mark(user_field(i, 3), "size-4")}<span class=\"flex min-w-0 items-baseline gap-1.5\"><span class=\"truncate\">${user_field(i, 1)}</span><span class=\"shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums$gone\">${sessions_said(u.agent_sessions[i])}</span></span></dt><dd class=\"shrink-0 text-sm font-medium text-foreground tabular-nums$mine\">${if waits { "-" } else if tokens { tokens_said(u.agent_tokens[i]) } else { usd(u.agent_cost[i]) }}</dd></dl><p class=\"text-xs text-muted-foreground$gone\">$share</p></div>")
+    }
+    let info = if tokens || u.bare == 0 { "" } else { v_button("inline_why", "menu-set-use-why", "API estimate excludes ${share_said(u.bare, u.records)} unpriced records.", "data-peek=\"\" aria-label=\"Unpriced usage details\"", icon("info", "size-3")) }
+    out.push("<section class=\"grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]\"><div class=\"flex min-w-0 flex-col gap-5\"><div class=\"flex flex-col gap-1\"><p class=\"text-4xl font-semibold text-foreground tabular-nums$dim\">${if tokens { tokens_said(all) } else { usd(u.cost) }}</p><p class=\"inline-flex items-center gap-1 text-xs text-muted-foreground\"><span><span class=\"${dim.trim()}\">${sessions_said(u.sessions)}</span>${if tokens { "" } else { " · API estimate" }}</span>$info</p></div>$rows</div><div class=\"flex min-w-0 flex-col gap-3\"><h2 class=\"text-sm font-medium text-foreground\">${if hourly { "Hourly" } else { "Daily" }} ${if tokens { "processed tokens" } else { "cost" }}</h2>${s.v_chart("all", u, use_order(ranked), tokens, if whole { ranked.clone() } else { some.clone() })}</div></section>")
+    let saved = if u.records == 0 || (!u.saved_all && !u.saved_some) { "Unavailable" } else if u.saved_all { usd(u.saved) } else { "${usd(u.saved)} (partial)" }
+    out.push("<section class=\"flex flex-col gap-2\"><h2 class=\"text-sm font-medium text-foreground\">Totals</h2><dl class=\"grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5\">${v_metric("Processed tokens", tokens_said(all), dim)}${v_metric("Cached input", tokens_said(u.cached), dim)}${v_metric("Uncached input", tokens_said(u.input), dim)}${v_metric("Output", tokens_said(u.out), dim)}${v_metric("Cache savings", saved, dim)}</dl></section>")
+    if all > 0 { out.push("<section class=\"grid gap-x-12 gap-y-8 lg:grid-cols-2$dim\">${if tokens { v_token_kinds(u) } else { "${v_cost_kinds(u)}${v_speeds(u)}" }}</section>") }
+    let table = if w.by_time { s.v_use_times(u, use_order(ranked), dim, if whole { ranked.clone() } else { some.clone() }) } else { v_use_models(u, tokens, whole, some) }
+    out.push("<section class=\"flex flex-col gap-3\"><div class=\"flex items-center justify-between gap-3\"><h2 class=\"text-sm font-medium text-foreground\">Breakdown</h2>${v_toggles("Usage breakdown", "set-use-by", if w.by_time { "time" } else { "model" }, [("model", "Model", ""), ("time", if hourly { "Hour" } else { "Day" }, "")])}</div>$table</section>")
+    "<div aria-busy=\"${yes(busy)}\" class=\"flex flex-col gap-6\">$out</div>"
+}
+
+priv fn use_order(list: Vec<u64>) -> Vec<u64> { let out = list.clone(); out.sort_by { a, b => a.cmp(b) }; out }
+
+priv fn use_ink(percent: i64) -> str { "color-mix(in oklab, var(--foreground) $percent%, var(--background))" }
+
+/// A bar cut into parts, with a legend. Parts of nothing are left out.
+priv fn v_share_bar(label: str, parts: Vec<(str, i64, i64)>, tokens: bool, aside: str) -> str {
+    let whole: i64 = 0
+    for (_, v, _) in parts { if v > 0 { whole += v } }
+    if whole == 0 { return "" }
+    let bar = ""
+    let list = ""
+    for (name, v, tone) in parts {
+        if v <= 0 { continue }
+        let said = if tokens { tokens_said(v) } else { usd(v) }
+        bar.push("<div class=\"h-full min-w-1 rounded-xs first:rounded-l-full last:rounded-r-full\" title=\"$name · $said · ${share_said(v, whole)}\" style=\"flex:${share_css(v, whole).replace("%", "")} 1 0;background-color:${use_ink(tone)}\"></div>")
+        list.push("<li class=\"flex items-center gap-1.5\"><span aria-hidden=\"true\" class=\"size-2 rounded-xs\" style=\"background-color:${use_ink(tone)}\"></span><span class=\"text-muted-foreground\">$name</span> <span class=\"text-foreground tabular-nums\">$said</span><span class=\"sr-only\">, ${share_said(v, whole)}</span></li>")
+    }
+    "<div class=\"flex min-w-0 flex-col gap-2.5\"><div class=\"flex items-baseline justify-between gap-3\"><h3 class=\"text-sm font-medium text-foreground\">$label</h3>$aside</div><div aria-hidden=\"true\" class=\"flex h-2 gap-0.5\">$bar</div><ul aria-label=\"$label\" class=\"flex flex-wrap gap-x-4 gap-y-1 text-xs\">$list</ul></div>"
+}
+
+priv fn v_token_kinds(u: UseSum) -> str {
+    let think = if u.think < u.out { u.think } else { u.out }
+    v_share_bar("Tokens by type", [("Input", u.input, 60), ("Cache read", u.cached, 30), ("Cache write", u.made, 72), ("Thinking", think, 44), (if think > 0 { "Other output" } else { "Output" }, u.out - think, 100)], true, "")
+}
+
+priv fn v_cost_kinds(u: UseSum) -> str {
+    let rest = u.cost - u.split[0] - u.split[1] - u.split[2] - u.split[3]
+    v_share_bar("Cost by type", [("Input", u.split[0], 60), ("Cache read", u.split[1], 30), ("Cache write", u.split[2], 72), ("Output", u.split[3], 100), ("Other", if rest >= 5000000 { rest } else { 0 }, 44)], false, "")
+}
+
+priv fn v_speeds(u: UseSum) -> str {
+    if u.fast + u.ultra <= 0 { return "" }
+    v_share_bar("Cost by speed", [("Standard", u.cost - u.fast - u.ultra, 34), ("Fast", u.fast, 66), ("Ultrafast", u.ultra, 100)], false, "<span class=\"text-xs text-muted-foreground\">Premium <span class=\"text-foreground tabular-nums\">${usd(u.premium)}</span></span>")
+}
+
+priv fn v_use_models(u: UseSum, tokens: bool, whole: bool, some: Vec<u64>) -> str {
+    let list = u.models.clone()
+    if tokens { list.sort_by { a, b => b.tokens.cmp(a.tokens) } }
+    let peak: i64 = 0
+    for m in list { let v = if tokens { m.tokens } else { m.cost }; if v > peak { peak = v } }
+    let rows = ""
+    let n: i64 = 0
+    let all = u.tokens()
+    for m in list {
+        n += 1
+        let dim = figure(whole || some.contains(m.agent))
+        let v = if tokens { m.tokens } else { m.cost }
+        let bar = if v > 0 { "<div aria-hidden=\"true\" class=\"mt-1.5 h-0.5 max-w-48$dim\"><div class=\"h-full rounded-full\" style=\"width:max(0.5rem, ${share_css(v, peak)});background-color:${user_field(m.agent, 2)}\"></div></div>" } else { "" }
+        let share = if tokens { share_said(m.tokens, all) } else if m.unknown() { "" } else { share_said(m.cost, u.cost) }
+        rows.push("<tr data-k=\"model:${m.agent}:${esc(m.id)}\" class=\"relative border-b border-border/50 text-right whitespace-nowrap text-muted-foreground tabular-nums transition-colors hover:bg-muted/50 has-focus-visible:bg-muted/50\"><td class=\"py-2.5 pr-3 pl-2 text-left text-xs\">$n</td><td class=\"py-2.5 text-left whitespace-normal\"><button type=\"button\" data-act=\"menu-set-use-model\" data-id=\"${user_field(m.agent, 0)}:${esc(m.id)}\" class=\"cursor-pointer flex items-center gap-2 text-left text-foreground outline-none after:absolute after:inset-0${if v > 0 { "" } else { " py-1" }}\">${v_agent_mark(user_field(m.agent, 3), "size-3.5")}${esc(m.id)}</button>$bar</td><td class=\"py-2.5 pl-6 text-foreground$dim\">${if m.unknown() { "<span class=\"text-muted-foreground\">Unpriced</span>" } else { usd(m.cost) }}</td><td class=\"hidden py-2.5 pl-6 sm:table-cell$dim\">$share</td><td class=\"py-2.5 pr-2 pl-6$dim\">${tokens_said(m.tokens)}</td></tr>")
+    }
+    if rows.is_empty() { rows = "<tr><td colspan=\"5\" class=\"py-6 text-center text-muted-foreground\">No activity in this window.</td></tr>" }
+    "<table class=\"w-full text-sm\"><thead><tr class=\"border-b border-border text-right text-xs text-muted-foreground\"><th class=\"py-2 pr-3 pl-2 text-left font-normal\">#</th><th class=\"w-full py-2 text-left font-normal\">Model</th><th class=\"py-2 pl-6 font-normal\">Cost</th><th class=\"hidden py-2 pl-6 font-normal sm:table-cell\">Share</th><th class=\"py-2 pr-2 pl-6 font-normal\">Tokens</th></tr></thead><tbody>$rows</tbody></table>"
+}
+
+/// " today" or " yesterday" after an hour of the last 24.
+priv fn App.use_which(s: App, at: i64) -> str {
+    let u = s.pages.settings.use
+    if u.step != 3600000 { "" } else if iso(at + s.zone * 60000)[0..10] == iso(u.from + 86400000 + s.zone * 60000)[0..10] { " today" } else { " yesterday" }
+}
+
+priv fn App.use_when(s: App, at: i64) -> str { if s.pages.settings.use.step == 3600000 { hour_said(at, s.zone, s.use_long()) } else { day_said(at) } }
+
+priv fn App.v_use_times(s: App, u: UseSum, agents: Vec<u64>, dim: str, faint: Vec<u64>) -> str {
+    let head = ""
+    for i in agents { head.push("<th class=\"py-2 pl-4 text-right font-normal\">${user_field(i, 1)}</th>") }
+    let rows = ""
+    for back in 0..u.times.len() {
+        let t: view UseTime = u.times[u.times.len() - 1 - back]
+        if !t.seen { continue }
+        let cells = ""
+        let cost: i64 = 0
+        let tokens: i64 = 0
+        for i in 0u64..8u64 { cost += t.cost[i]; tokens += t.tokens[i] }
+        for i in agents { cells.push("<td class=\"py-2 pl-4 text-right text-muted-foreground tabular-nums${figure(faint.contains(i))}\">${usd(t.cost[i])}</td>") }
+        rows.push("<tr data-k=\"time:${t.at}\" class=\"border-b border-border/50 transition-colors hover:bg-muted/50\"><td class=\"py-2 pl-2 text-foreground\">${s.use_when(t.at)}</td>$cells<td class=\"py-2 pl-4 text-right text-foreground tabular-nums$dim\">${usd(cost)}</td><td class=\"py-2 pr-2 pl-4 text-right text-muted-foreground tabular-nums$dim\">${tokens_said(tokens)}</td></tr>")
+    }
+    if rows.is_empty() { rows = "<tr><td colspan=\"${agents.len() + 3}\" class=\"py-6 text-center text-muted-foreground\">No activity in this window.</td></tr>" }
+    "<div class=\"overflow-x-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\" role=\"region\" aria-label=\"Usage breakdown by time\" tabindex=\"0\"><table class=\"w-full text-sm whitespace-nowrap\"><colgroup><col class=\"w-2/5\"></colgroup><thead><tr class=\"border-b border-border text-left text-xs text-muted-foreground\"><th class=\"py-2 pl-2 font-normal\">${if s.pages.settings.use.step == 3600000 { "Hour" } else { "Day" }}</th>$head<th class=\"py-2 pl-4 text-right font-normal\">Total</th><th class=\"py-2 pr-2 pl-4 text-right font-normal\">Tokens</th></tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+/// The chart: one line and its soft area an agent, all from zero.
+priv fn App.v_chart(s: App, name: str, u: UseSum, agents: Vec<u64>, tokens: bool, faint: Vec<u64>) -> str {
+    let peak: i64 = 0
+    for t in u.times { for i in agents { let v = if tokens { t.tokens[i] } else { t.cost[i] }; if v > peak { peak = v } } }
+    // Without a figure yet there are lines to read along, but nothing to read.
+    let blank = peak == 0 && !faint.is_empty()
+    let (step, top) = if blank { (1i64, 4i64) } else { chart_steps(peak, if tokens { 1 } else { 10000000 }) }
+    let marks = ""
+    let grid = ""
+    let v: i64 = 0
+    while v <= top {
+        let y = chart_y(v, top)
+        if !blank { marks.push("<span class=\"absolute right-0 -translate-y-1/2 text-3xs text-muted-foreground tabular-nums\" style=\"top:${chart_px(y / 260.0 * 100.0)}%\">${if v == 0 { "0" } else if tokens { tokens_said(v) } else { usd(v) }}</span>") }
+        grid.push("<line x1=\"0\" x2=\"960\" y1=\"${chart_px(y)}\" y2=\"${chart_px(y)}\" stroke=\"currentColor\" stroke-width=\"1\" class=\"text-border\" vector-effect=\"non-scaling-stroke\"></line>")
+        if step == 0 { break }
+        v += step
+    }
+    let areas = ""
+    let lines = ""
+    for i in use_ranked(u, tokens) {
+        let ys: Vec<f64> = []
+        for t in u.times { ys.push(chart_y(if tokens { t.tokens[i] } else { t.cost[i] }, top)) }
+        let line = chart_line(ys)
+        if line.is_empty() { continue }
+        areas.push("<path d=\"$line L960,260 L0,260 Z\" fill=\"${user_field(i, 2)}\" fill-opacity=\"0.12\" class=\"${figure(faint.contains(i)).trim()}\"></path>")
+        lines.push("<path d=\"$line\" fill=\"none\" stroke=\"${user_field(i, 2)}\" stroke-width=\"2\" vector-effect=\"non-scaling-stroke\" class=\"${figure(faint.contains(i)).trim()}\"></path>")
+    }
+    let w: view Use = s.pages.settings.use
+    let n = u.times.len()
+    let tip = ""
+    let rod = ""
+    if w.plot == name && w.at >= 0 && w.at.to_u64() < n {
+        let t: view UseTime = u.times[w.at.to_u64()]
+        let x = if n < 2 { 0.0 } else { w.at.to_f64() * 960.0 / (n - 1).to_f64() }
+        rod = "<line x1=\"${chart_px(x)}\" x2=\"${chart_px(x)}\" y1=\"8\" y2=\"260\" stroke=\"currentColor\" stroke-width=\"1\" class=\"text-muted-foreground\" vector-effect=\"non-scaling-stroke\"></line>"
+        let rows = ""
+        let whole: i64 = 0
+        for i in agents { let v = if tokens { t.tokens[i] } else { t.cost[i] }; whole += v; rows.push("<div class=\"flex items-center justify-between gap-3\"><span class=\"flex items-center gap-1.5 text-muted-foreground\">${v_agent_mark(user_field(i, 3), "size-3")}${user_field(i, 1)}</span><span class=\"tabular-nums text-foreground\">${if tokens { tokens_said(v) } else { usd(v) }}</span></div>") }
+        let day = s.use_which(t.at)
+        tip = "<div data-use-tip=\"\" class=\"surface-glass pointer-events-none absolute z-10 min-w-36 max-w-full rounded-xl border border-border/50 px-2.5 py-2 text-xs shadow-lg\" style=\"left:var(--usage-tooltip-left, 0px);top:var(--usage-tooltip-top, 0px)\"><div class=\"mb-1 text-muted-foreground\">${s.use_when(t.at)}$day</div>$rows<div class=\"mt-1 flex items-center justify-between gap-3 border-t border-border pt-1\"><span class=\"text-muted-foreground\">Total</span><span class=\"tabular-nums text-foreground\">${if tokens { tokens_said(whole) } else { usd(whole) }}</span></div></div>"
+    }
+    let ends = if n == 0 { "" } else { "<span>${s.use_when(u.times[0].at)}</span><span>${s.use_when(u.times[n / 2].at)}</span><span>${s.use_when(u.times[n - 1].at)}</span>" }
+    // The picture is for the eye; the same figures for a screen reader.
+    let read = ""
+    let heads = ""
+    for i in agents { heads.push("<th scope=\"col\">${user_field(i, 1)}</th>") }
+    heads.push("<th scope=\"col\">Total</th>")
+    for t in u.times {
+        let cells = ""
+        let whole: i64 = 0
+        for i in agents { let v = if tokens { t.tokens[i] } else { t.cost[i] }; whole += v; cells.push("<td>${if tokens { tokens_said(v) } else { usd(v) }}</td>") }
+        cells.push("<td>${if tokens { tokens_said(whole) } else { usd(whole) }}</td>")
+        read.push("<tr><th scope=\"row\">${s.use_when(t.at)}${s.use_which(t.at)}</th>$cells</tr>") }
+    "<div class=\"flex flex-col gap-1\"><div class=\"flex gap-2\"><div aria-hidden=\"true\" class=\"relative h-56 w-14 shrink-0\">$marks</div><div class=\"relative h-56 flex-1\" data-use-plot=\"$name\" data-n=\"$n\"><svg class=\"h-full w-full\" viewBox=\"0 0 960 260\" preserveAspectRatio=\"none\" aria-hidden=\"true\">$grid$areas$lines$rod</svg>$tip</div></div><div aria-hidden=\"true\" class=\"flex justify-between pl-16 text-3xs text-muted-foreground uppercase\">$ends</div><div class=\"sr-only\"><table><caption>${if w.step == 3600000 { "Hourly" } else { "Daily" }} ${if tokens { "processed tokens" } else { "cost" }} by provider</caption><thead><tr><th scope=\"col\">${if w.step == 3600000 { "Hour" } else { "Day" }}</th>$heads</tr></thead><tbody>$read</tbody></table></div></div>"
+}
+
+// One model
+
+priv fn App.v_use_model(s: App, key: str) -> str {
+    let w: view Use = s.pages.settings.use
+    let u = use_sum(w.raw, [], key, w.from, w.step, w.count)
+    if u.models.is_empty() { return "" }
+    let m: view UseModel = u.models[0]
+    let tokens = s.use_metric() == "tokens" || m.unknown()
+    let stats = v_big("Cost", if m.unknown() { "Unpriced" } else { usd(m.cost) })
+    stats.push(v_big("Tokens", tokens_said(m.tokens)))
+    let priced = m.tokens - m.bare_tokens
+    if priced > 0 && !m.unknown() { stats.push(v_big("Per 1M tokens", usd((m.cost.to_f64() * 1000000.0 / priced.to_f64()).to_i64()))) }
+    let input = m.input + m.cached + m.made
+    if input > 0 { stats.push(v_big("Cache hit", share_said(m.cached, input))) }
+    let body = "<div class=\"flex flex-col gap-8\"><dl class=\"grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4\">$stats</dl>${s.v_chart("model", u, [m.agent], tokens, [])}<div class=\"grid gap-x-10 gap-y-8 sm:grid-cols-2\">${if m.unknown() { "" } else { v_cost_kinds(u) }}${v_token_kinds(u)}${v_speeds(u)}</div></div>"
+    let head = "<div class=\"flex items-center gap-2\">${v_agent_mark(user_field(m.agent, 3), "size-5")}${p_menus_heading(esc(m.id))}</div>${p_menus_about("${user_field(m.agent, 1)}${if m.unknown() { "" } else { " · ${share_said(m.cost, w.sum.cost)} of cost" }}")}"
+    let foot = if m.bare_tokens > 0 { "<span class=\"text-xs text-muted-foreground sm:flex-1 self-center\">${tokens_said(m.bare_tokens)} token${if m.bare_tokens == 1 { " has" } else { "s have" }} no known price</span>${v_button("default:sm", "menu-set-use-prices", m.id, "", "Set price")}" } else { v_button("outline:sm", "layer-close", "", "", "Close") }
+    "<div>${p_menus_back()}${p_menus_dialog(head, body, foot).replace("max-w-lg", "max-w-3xl").replace("max-w-md", "max-w-3xl")}</div>"
+}
+
+priv fn v_big(label: str, value: str) -> str { "<div class=\"flex min-w-0 flex-col gap-0.5\"><dt class=\"text-xs text-muted-foreground\">$label</dt><dd class=\"text-2xl font-semibold text-foreground\">$value</dd></div>" }
+
+// Limits
+
+pub struct LimitPool { driver: str, windows: Vec<LimitWindow>, link: str }
+
+/// A limit and the accounts that have it: who, what is left, when it starts again.
+pub struct LimitWindow { key: str, rank: i64, label: str, raws: Vec<str>, names: Vec<str>, tints: Vec<str>, credits: Vec<i64>, ids: Vec<str> }
+
+/// The limits of these agents of a server, each kind once. The counting is in settings_limits.
+pub fn App.limit_pools(s: App, agents: Vec<(str, str)>) -> Vec<LimitPool> {
+    let list: Vec<str> = [p.clone() for (_, p) in agents]
+    let here = LimPlace { id: "here", label: "", agents: "[${joined(list, ",")}]", hubs: "[]" }.without(s.use_hidden_drivers())
+    let out: Vec<LimitPool> = []
+    for p in lim_pools(lim_accounts([here]), s.now) {
+        let windows: Vec<LimitWindow> = []
+        for w in p.shown() {
+            let one = LimitWindow { key: "${w.kind}:${w.id}", rank: 0, label: w.label.clone(), raws: [], names: [], tints: [], credits: [], ids: [] }
+            for m in w.members { let a: view LimAccount = p.accounts[m.who]; one.raws.push(m.span.raw.clone()); one.names.push(a.name.clone()); one.tints.push(a.tint.clone()); one.credits.push(json_i64(a.credits, "availableCount")); one.ids.push(a.named_id.clone()) }
+            windows.push(move one)
+        }
+        out.push(LimitPool { driver: p.driver.clone(), windows, link: "" })
+    }
+    out
+}
+
+/// The agents the reader took out of this page, by the name their servers use.
+pub fn App.use_hidden_drivers(s: App) -> Vec<str> { [user_field(user_at(h), 3) for h in s.use_hidden()] }
+
+// Layers and events
+
+pub fn App.usage_layer(s: App, layer: str, about: str) -> str {
+    let left = "left:${s.kit.x}px"
+    let right = "right:${s.kit.wide - s.kit.x - s.kit.w}px"
+    match layer {
+        "menu:set-use-env" => s.v_use_menu(s.v_use_env()),
+        "menu:set-use-agents" => {
+            let hidden = s.use_hidden()
+            let rows = "${w_check("set-use-agent", "all", hidden.is_empty(), "All providers")}$MENU_LINE"
+            for i in 0u64..8u64 { let id = user_field(i, 0); rows.push(w_check("set-use-agent", id, !hidden.contains(id), "${v_agent_mark(user_field(i, 3), "size-3.5")}<span class=\"truncate\">${user_field(i, 1)}</span>")) }
+            s.v_use_menu(rows)
+        },
+        "menu:set-use-lengths" => {
+            let rows = ""
+            for l in LENGTHS.split(";") { rows.push(v_choice("set-use-days", field_at(l, 0), "${s.use_days()}" == field_at(l, 0), field_at(l, 1))) }
+            s.v_choices(rows, 130)
+        },
+        "menu:set-use-kinds" => s.v_choices("${v_choice("set-use-metric", "cost", s.use_metric() == "cost", "Cost")}${v_choice("set-use-metric", "tokens", s.use_metric() == "tokens", "Tokens")}${v_choice("set-use-metric", "limits", s.use_metric() == "limits", "Limits")}", 100),
+        "menu:set-use-why" => s.v_use_why(about),
+        "menu:set-use-link" => s.v_use_link(about),
+        "menu:set-use-reset" => v_use_reset(about),
+        "menu:set-use-model" => s.v_use_model(about),
+        "menu:set-use-prices" => s.v_use_prices(),
+        "menu:set-use-limit" => s.v_use_limit(about),
+        _ => "",
+    }
+}
+
+priv const MENU_LINE: str = "<div role=\"separator\" aria-orientation=\"horizontal\" data-slot=\"menu-separator\" class=\"mx-2 my-1 h-px bg-border\"></div>"
+
+priv fn field_at(line: str, n: i64) -> str { let i: i64 = 0; for p in line.split("=") { if i == n { return p.clone() }; i += 1 }; "" }
+
+/// A menu under its button that stays open while things are ticked.
+priv fn App.v_use_menu(s: App, body: str) -> str {
+    let k: view Kit = s.kit
+    "<div class=\"z-[130]\" data-set-menu=\"\" style=\"position:fixed;left:${k.x}px;top:${k.y + k.h + 4}px;--anchor-width:${k.w}px;--available-height:${k.tall - k.y - k.h - 12}px\"><div role=\"menu\" tabindex=\"-1\" data-slot=\"menu-popup\" class=\"$GLASS\"><div class=\"max-h-(--available-height) w-full overflow-y-auto p-1\">$body</div></div></div>"
+}
+
+/// The machines, how far each is, and what the totals leave out.
+priv fn App.v_use_env(s: App) -> str {
+    let u: view Use = s.pages.settings.use
+    let told = s.use_metric() != "limits"
+    let list = s.use_picked()
+    let rows = "${w_check("set-use-env", "all", u.every, "All environments")}$MENU_LINE"
+    let pinned = false
+    for id in u.order {
+        let i = std.u64.MAX
+        for k in 0..u.places.len() { if u.places[k].id == id { i = k } }
+        if i == std.u64.MAX { continue }
+        let p: view UsePlace = u.places[i]
+        let on = s.pinned(id)
+        if pinned && !on { rows.push(MENU_LINE) }
+        pinned = on
+        rows.push(w_check("set-use-env", p.id, u.every || u.picked.contains(p.id), "<span dir=\"auto\" class=\"min-w-0 flex-1 truncate\">${esc(p.label)}</span>${if told { "<span class=\"shrink-0 text-xs ${if p.bad().is_empty() { "text-muted-foreground" } else { "text-destructive" }}\">${esc(s.use_status(i))}</span>" } else { "" }}${s.v_pin(id, p.label)}"))
+    }
+    if u.places.is_empty() { rows.push("<p class=\"px-2 py-2 text-xs text-muted-foreground\">No environments connected.</p>") }
+    if told {
+        let (some, waits) = (false, false)
+        let lines = ""
+        for i in list { let p: view UsePlace = u.places[i]; let there = !p.answer(u.next.key).is_empty(); if there { some = true } else if p.bad().is_empty() { waits = true }; if !p.bad().is_empty() { lines.push("<span>${esc(p.label)}: ${esc(p.bad())}</span>") } }
+        if some && waits { rows.push("<p class=\"px-2 py-2 text-xs text-muted-foreground\">Totals are partial while selected environments scan.</p>") }
+        for (label, older) in u.apart { lines.push("<span>${if older { "${esc(label)} runs an older server version and is excluded from totals." } else { "This client is older than the server on ${esc(label)}; its usage is excluded from totals." }}</span>") }
+        if !u.twice.is_empty() { lines.push("<span>Counted once across environments sharing a transcript directory: ${esc(joined(u.twice, ", "))}</span>") }
+        if !lines.is_empty() { rows.push("<div class=\"flex flex-col gap-1 border-t border-border px-2 py-2 text-xs text-muted-foreground\">$lines</div>") }
+    }
+    "$rows$MENU_LINE${w_item("menu-set-use-prices", "", "", "${icon("sliders-horizontal", "")}Model prices")}"
+}
+
+/// Whether an agent of a machine that counts draws on a ChatGPT plan.
+priv fn App.use_shares(s: App) -> bool {
+    for i in s.use_picked() { for (_, a) in json_each(s.use_agents(i)) { if json_text(a, "auth.status") == "authenticated" && json_at(a, "auth.subscriptionSharing") == "true" { return true } } }
+    false
+}
+
+pub fn App.usage_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "set-use-metric" => { s.use_keep("metric", quote(id)); s.pages.settings.use.at = -1; if s.kit.layer == "menu:set-use-kinds" { s.close_layer() } },
+        "set-use-days" => { s.use_keep("windowDays", id); s.pages.settings.use.at = -1; if s.kit.layer == "menu:set-use-lengths" { s.close_layer() } },
+        "set-use-env" => {
+            let all: Vec<str> = [p.id.clone() for p in s.pages.settings.use.places]
+            let on: Vec<str> = if s.pages.settings.use.every { all.clone() } else { s.pages.settings.use.picked.clone() }
+            if id == "all" { on = if s.pages.settings.use.every { [] } else { all.clone() } } else if on.contains(id) { on.retain { o => o != id } } else { on.push(id.clone()) }
+            s.pages.settings.use.every = on.len() == all.len()
+            s.pages.settings.use.picked = on
+            s.use_count()
+        },
+        "set-use-open" => s.dom.tell('J', "set-open", id),
+        "set-use-by" => { s.pages.settings.use.by_time = id == "time" },
+        "set-use-again" => s.use_again(),
+        "set-use-at" => { s.pages.settings.use.plot = id.clone(); s.pages.settings.use.at = value.parse_i64() ?? -1 },
+        "set-use-agent" => {
+            let hidden = s.use_hidden()
+            if id == "all" { let none = hidden.is_empty(); hidden = []; if none { for i in 0u64..8u64 { hidden.push(user_field(i, 0)) } } }
+            else if hidden.contains(id) { hidden.retain { h => h != id } } else { hidden.push(id.clone()) }
+            s.use_keep("hiddenProviders", std.json.encode<Vec<str>>(hidden))
+            s.use_count()
+        },
+        "set-use-off" => if s.pages.settings.use.off.contains(id) { s.pages.settings.use.off.retain { o => o != id } } else { s.pages.settings.use.off.push(id.clone()) },
+        "set-use-access" => s.use_allow(id == "yes"),
+        "set-use-key" => {
+            let k = key_pressed(id)
+            for (_, b) in json_each(s.set_data("config.keybindings")) {
+                let c = json_text(b, "command")
+                if !c.starts_with("usage.") || binding_key(b) != k { continue }
+                match c {
+                    "usage.open" => s.page_off(),
+                    "usage.cost" => s.use_keep("metric", "\"cost\""),
+                    "usage.tokens" => s.use_keep("metric", "\"tokens\""),
+                    "usage.limits" => s.use_keep("metric", "\"limits\""),
+                    _ => if s.use_metric() != "limits" { let days = match c { "usage.period.day" => "1", "usage.period.week" => "7", "usage.period.month" => "30", _ => "90" }; if s.usage_event("set-use-days", days, "") {} },
+                }
+            }
+        },
+        "menu-set-use-env" => { let ids: Vec<str> = [p.id.clone() for p in s.pages.settings.use.places]; s.pages.settings.use.order = s.pins_first(ids); s.show_layer("menu:set-use-env", "") },
+        "set-pin" => s.pin_machine(id),
+        "menu-set-use-lengths" => s.show_layer("menu:set-use-lengths", ""),
+        "menu-set-use-kinds" => s.show_layer("menu:set-use-kinds", ""),
+        "menu-set-use-why" => s.show_layer("menu:set-use-why", id),
+        "menu-set-use-link" => s.show_layer("menu:set-use-link", id),
+        "menu-set-use-reset" => s.show_layer("menu:set-use-reset", id),
+        "menu-set-use-agents" => s.show_layer("menu:set-use-agents", ""),
+        "menu-set-use-model" => { s.pages.settings.use.at = -1; s.show_layer("menu:set-use-model", id) },
+        "menu-set-use-limit" => s.show_layer("menu:set-use-limit", id),
+        "menu-set-use-prices" => s.price_open(id),
+        "set-use-credit" => { s.close_layer(); s.use_credit(id) },
+        _ => return s.price_event(name, id) || s.reserve_event(name, id),
+    }
+    true
+}
+
+/// A field whose name may hold dots, such as a model's id.
+pub fn json_field(raw: str, name: str) -> str { for (k, v) in json_each(raw) { if k == name { return v.clone() } }; "" }
+
+pub fn App.usage_did(mut s: App, name: str, raw: str) -> bool {
+    match name {
+        _ if name.starts_with("use:") => s.use_heard(name[4..name.len()].clone(), s.machine_id(), raw),
+        _ if name.starts_with("credit:") => s.use_credited(name[7..name.len()].clone(), raw),
+        "access" => if !s.set_busy("access") { s.pages.settings.use.off = []; for i in 0..s.pages.settings.use.places.len() { if s.pages.settings.use.places[i].link == std.u64.MAX { s.pages.settings.use.places[i].key = "" } } },
+        _ => return false,
+    }
+    true
+}

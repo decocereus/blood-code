@@ -1,0 +1,750 @@
+/// A terminal screen: escape codes in, a grid of cells out. Knows nothing about the page or the server.
+namespace hemo
+
+pub const BOLD: u32 = 1u32
+pub const DIM: u32 = 2u32
+pub const ITALIC: u32 = 4u32
+pub const UNDER: u32 = 8u32
+pub const REVERSE: u32 = 32u32
+pub const HIDDEN: u32 = 64u32
+pub const STRUCK: u32 = 128u32
+/// The first and the second half of a character two cells wide.
+pub const WIDE: u32 = 256u32
+pub const TAIL: u32 = 512u32
+priv const KEEP: u64 = 5000
+
+/// A cell whose letter carries accents holds this plus a place in `Screen.odd`.
+pub const ODD: u32 = 0x80000000u32
+
+/// One place on the screen. A colour is 0 for the theme's own, 1 to 256 for a palette entry, or 0x1000000 and an RGB value. `link` counts from 1 in `Screen.links`.
+@derive(Copy, Eq)
+pub struct Cell { ch: u32, fg: u32, bg: u32, attr: u32, link: u32 }
+
+/// `id` stays with a row while it scrolls, so the page moves its node instead of drawing it again.
+/// `on` when the row carries on the line above because it did not fit.
+pub struct Strip { cells: Vec<Cell>, id: u64, html: str, stale: bool, on: bool }
+
+@derive(Copy)
+pub struct Anchor { row: u64, col: u64, pen: Cell, line: bool }
+
+pub struct Screen {
+    rows: u64, cols: u64, grid: Vec<Strip>, back: Vec<Strip>, other: Vec<Strip>, alt: bool
+    row: u64, col: u64, full: bool, pen: Cell, saved: Anchor, main_at: Anchor, last: u32
+    top: u64, bottom: u64, next: u64
+    app_keys: bool, wrap: bool, origin: bool, insert: bool, shown: bool, bracket: bool, focus: bool, mouse: i64, sgr: bool, shape: i64
+    line0: bool, line1: bool, shift: bool
+    state: u8, nums: Vec<i64>, colon: Vec<bool>, mark: u8, mid: u8, text: std.bytes.Bytes
+    replies: str, title: str, quiet: bool
+    odd: Vec<str>, links: Vec<str>
+}
+
+pub fn Cell.blank() -> Cell { Cell { ch: 32u32, fg: 0u32, bg: 0u32, attr: 0u32, link: 0u32 } }
+
+pub fn Screen.new(rows: u64, cols: u64) -> Screen {
+    let p = Anchor { row: 0, col: 0, pen: Cell.blank(), line: false }
+    let s = Screen {
+        rows: rows, cols: cols, grid: [], back: [], other: [], alt: false
+        row: 0, col: 0, full: false, pen: Cell.blank(), saved: p, main_at: p, last: 32u32
+        top: 0, bottom: rows - 1, next: 0
+        app_keys: false, wrap: true, origin: false, insert: false, shown: true, bracket: false, focus: false, mouse: 0, sgr: false, shape: 0
+        line0: false, line1: false, shift: false
+        state: 0, nums: [], colon: [], mark: 0, mid: 0, text: std.bytes.Bytes.new()
+        replies: "", title: "", quiet: false, odd: [], links: []
+    }
+    for _ in 0..rows { let r = s.fresh_row(); s.grid.push(move r) }
+    s
+}
+
+/// An empty cell in the colour that erasing leaves behind.
+priv fn Screen.empty(s: Screen) -> Cell { Cell { ch: 32u32, fg: 0u32, bg: s.pen.bg, attr: 0u32, link: 0u32 } }
+
+priv fn Screen.fresh_row(mut s: Screen) -> Strip {
+    s.next += 1
+    let cells: Vec<Cell> = Vec.with_capacity(s.cols)
+    let e = s.empty()
+    for _ in 0..s.cols { cells.push(e) }
+    Strip { cells: move cells, id: s.next, html: "", stale: true, on: false }
+}
+
+/// How many cells a character takes.
+pub fn cells_of(c: u32) -> u64 {
+    if c < 0x300u32 { return 1 }
+    if c < 0x370u32 || (c >= 0x200Bu32 && c <= 0x200Fu32) || (c >= 0x20D0u32 && c <= 0x20FFu32) || (c >= 0xFE00u32 && c <= 0xFE0Fu32) || c == 0xFEFFu32 { return 0 }
+    if c < 0x1100u32 { return 1 }
+    if c <= 0x115Fu32 || (c >= 0x2E80u32 && c <= 0x303Eu32) || (c >= 0x3041u32 && c <= 0xA4CFu32) || (c >= 0xAC00u32 && c <= 0xD7A3u32) || (c >= 0xF900u32 && c <= 0xFAFFu32) || (c >= 0xFE30u32 && c <= 0xFE6Fu32) || (c >= 0xFF00u32 && c <= 0xFF60u32) || (c >= 0xFFE0u32 && c <= 0xFFE6u32) { return 2 }
+    if (c >= 0x1F300u32 && c <= 0x1F64Fu32) || (c >= 0x1F680u32 && c <= 0x1F6FFu32) || (c >= 0x1F900u32 && c <= 0x1F9FFu32) || (c >= 0x1FA70u32 && c <= 0x1FAFFu32) || (c >= 0x20000u32 && c <= 0x3FFFDu32) { return 2 }
+    if c == 0x231Au32 || c == 0x231Bu32 || c == 0x2705u32 || c == 0x274Cu32 || c == 0x2728u32 || c == 0x26A1u32 || c == 0x2B50u32 { return 2 }
+    1
+}
+
+/// The line drawing set that `ESC ( 0` turns on.
+priv fn line_drawing(c: u32) -> u32 {
+    if c < 96u32 || c > 126u32 { return c }
+    let set = [0x25C6u32, 0x2592u32, 0x2409u32, 0x240Cu32, 0x240Du32, 0x240Au32, 0xB0u32, 0xB1u32, 0x2424u32, 0x240Bu32, 0x2518u32, 0x2510u32, 0x250Cu32, 0x2514u32, 0x253Cu32, 0x23BAu32, 0x23BBu32, 0x2500u32, 0x23BCu32, 0x23BDu32, 0x251Cu32, 0x2524u32, 0x2534u32, 0x252Cu32, 0x2502u32, 0x2264u32, 0x2265u32, 0x3C0u32, 0x2260u32, 0xA3u32, 0xB7u32]
+    set[(c - 96u32).to_u64()]
+}
+
+// Reading
+
+pub fn Screen.feed(mut s: Screen, t: str) {
+    let i: u64 = 0
+    let n = t.len()
+    while i < n {
+        let b = t.byte(i)
+        let c: u32 = b.to_u32()
+        i += 1
+        if b >= 192 {
+            let more: u64 = if b >= 240 { 3 } else if b >= 224 { 2 } else { 1 }
+            c = if more == 3 { c & 7u32 } else if more == 2 { c & 15u32 } else { c & 31u32 }
+            for _ in 0..more { if i < n { c = (c << 6u32) | (t.byte(i).to_u32() & 63u32); i += 1 } }
+        }
+        if s.state == 0 {
+            if c >= 32u32 && c != 127u32 { s.put(c) } else { s.control(c) }
+            continue
+        }
+        s.step(c)
+    }
+}
+
+/// One character inside an escape code. States: 1 after ESC, 2 in a CSI, 3 in an OSC, 4 in a string nobody reads, 5 to 6 a character set, 7 after ESC #, 8 to 9 an ESC that may end 3 or 4.
+priv fn Screen.step(mut s: Screen, c: u32) {
+    let st = s.state
+    if st == 8 || st == 9 {
+        if c == 92u32 { if st == 8 { s.osc() }; s.state = 0; return }
+        s.state = 1
+        s.step(c)
+        return
+    }
+    if st == 3 || st == 4 {
+        if c == 7u32 { if st == 3 { s.osc() }; s.state = 0 }
+        else if c == 27u32 { s.state = if st == 3 { 8 } else { 9 } }
+        else if c == 24u32 || c == 26u32 { s.state = 0 }
+        else if st == 3 && c < 128u32 && s.text.len() < 4096 { s.text.push_byte(c.to_u8()) }
+        return
+    }
+    if c == 27u32 { s.state = 1; return }
+    if c == 24u32 || c == 26u32 { s.state = 0; return }
+    if c < 32u32 { s.control(c); return }
+    if st == 5 || st == 6 {
+        if st == 5 { s.line0 = c == 48u32 } else { s.line1 = c == 48u32 }
+        s.state = 0
+        return
+    }
+    if st == 7 {
+        s.state = 0
+        if c == 56u32 { for r in 0..s.rows { for k in 0..s.cols { s.grid[r].cells[k] = Cell { ch: 69u32, ..Cell.blank() } }; s.grid[r].stale = true } }
+        return
+    }
+    if st == 1 { s.escape(c); return }
+    if c >= 48u32 && c <= 57u32 {
+        if s.nums.is_empty() { s.nums.push(-1); s.colon.push(false) }
+        let k = s.nums.len() - 1
+        let v = if s.nums[k] < 0 { 0 } else { s.nums[k] }
+        if v < 100000 { s.nums[k] = v * 10 + (c - 48u32).to_i64() }
+    } else if c == 59u32 || c == 58u32 {
+        if s.nums.is_empty() { s.nums.push(-1); s.colon.push(false) }
+        if s.nums.len() < 32 { s.nums.push(-1); s.colon.push(c == 58u32) }
+    } else if c >= 60u32 && c <= 63u32 { s.mark = c.to_u8() }
+    else if c < 48u32 { s.mid = c.to_u8() }
+    else { s.state = 0; s.csi(c.to_u8()) }
+}
+
+priv fn Screen.control(mut s: Screen, c: u32) {
+    if c == 27u32 { s.state = 1 }
+    else if c == 13u32 { s.col = 0; s.full = false }
+    else if c == 10u32 || c == 11u32 || c == 12u32 { s.down(); s.grid[s.row].on = false }
+    else if c == 8u32 { if s.col > 0 { s.col -= 1 }; s.full = false }
+    else if c == 9u32 { let to = (s.col / 8 + 1) * 8; s.col = if to >= s.cols { s.cols - 1 } else { to } }
+    else if c == 14u32 { s.shift = true }
+    else if c == 15u32 { s.shift = false }
+}
+
+priv fn Screen.escape(mut s: Screen, c: u32) {
+    s.state = 0
+    match c.to_u8() {
+        '[' => { s.state = 2; s.nums.clear(); s.colon.clear(); s.mark = 0; s.mid = 0 },
+        ']' => { s.state = 3; s.text.clear() },
+        'P' => { s.state = 4 },
+        '_' => { s.state = 4 },
+        '^' => { s.state = 4 },
+        'X' => { s.state = 4 },
+        '(' => { s.state = 5 },
+        ')' => { s.state = 6 },
+        '#' => { s.state = 7 },
+        '7' => s.save(),
+        '8' => s.restore(),
+        'D' => s.down(),
+        'E' => { s.col = 0; s.full = false; s.down() },
+        'M' => { if s.row == s.top { s.scroll_down(s.top, 1) } else if s.row > 0 { s.row -= 1 }; s.full = false },
+        'c' => s.reset(),
+        _ => {},
+    }
+}
+
+priv fn Screen.reset(mut s: Screen) {
+    let fresh = Screen.new(s.rows, s.cols)
+    fresh.next = s.next + s.rows
+    for r in mut fresh.grid { r.id += s.next }
+    fresh.back = std.mem.replace(mut s.back, [])
+    fresh.quiet = s.quiet
+    fresh.odd = std.mem.replace(mut s.odd, [])
+    fresh.links = std.mem.replace(mut s.links, [])
+    let _ = std.mem.replace(mut s, move fresh)
+}
+
+priv fn Screen.save(mut s: Screen) { s.saved = Anchor { row: s.row, col: s.col, pen: s.pen, line: s.line0 } }
+
+priv fn Screen.restore(mut s: Screen) {
+    s.row = if s.saved.row < s.rows { s.saved.row } else { s.rows - 1 }
+    s.col = if s.saved.col < s.cols { s.saved.col } else { s.cols - 1 }
+    s.pen = s.saved.pen
+    s.line0 = s.saved.line
+    s.full = false
+}
+
+priv fn Screen.put(mut s: Screen, given: u32) {
+    let c = if s.shift { if s.line1 { line_drawing(given) } else { given } } else if s.line0 { line_drawing(given) } else { given }
+    let w = cells_of(c)
+    if w == 0 { s.accent(c); return }
+    if s.full && s.wrap { s.col = 0; s.full = false; s.down(); s.grid[s.row].on = true }
+    if w == 2 && s.col + 1 >= s.cols { if s.cols < 2 { return }; s.col = 0; s.down(); s.grid[s.row].on = true }
+    let (r, k) = (s.row, s.col)
+    if s.insert { s.open_cells(w) }
+    // Writing over half of a wide character leaves no half behind.
+    let old = s.grid[r].cells[k].attr
+    if old & TAIL != 0u32 && k > 0 { s.grid[r].cells[k - 1] = s.empty() }
+    if old & WIDE != 0u32 && k + 1 < s.cols { s.grid[r].cells[k + 1] = s.empty() }
+    let p = s.pen
+    s.grid[r].cells[k] = Cell { ch: c, fg: p.fg, bg: p.bg, attr: if w == 2 { p.attr | WIDE } else { p.attr }, link: p.link }
+    if w == 2 { s.grid[r].cells[k + 1] = Cell { ch: 32u32, fg: p.fg, bg: p.bg, attr: p.attr | TAIL, link: p.link } }
+    s.grid[r].stale = true
+    s.last = c
+    if k + w >= s.cols { s.col = s.cols - 1; s.full = true } else { s.col = k + w }
+}
+
+/// An accent or another mark that has no room of its own goes onto the letter before it.
+priv fn Screen.accent(mut s: Screen, c: u32) {
+    let k = if s.full { s.col } else if s.col > 0 { s.col - 1 } else { return }
+    let r = s.row
+    if s.grid[r].cells[k].attr & TAIL != 0u32 && k > 0 { k -= 1 }
+    let h = std.bytes.Bytes.new()
+    put_char(mut h, s.grid[r].cells[k].ch, s.odd)
+    // A letter with more marks than anyone reads is somebody's joke.
+    if h.len() > 40 { return }
+    put_char(mut h, c, [])
+    let t = h.to_str() ?? return
+    let at = s.odd.len()
+    for i in 0..s.odd.len() { if s.odd[i] == t { at = i; break } }
+    if at == s.odd.len() { if at > 4000 { return }; s.odd.push(move t) }
+    s.grid[r].cells[k].ch = ODD + at.to_u32()
+    s.grid[r].stale = true
+}
+
+priv fn Screen.down(mut s: Screen) {
+    s.full = false
+    if s.row == s.bottom { s.scroll_up(s.top, 1) } else if s.row + 1 < s.rows { s.row += 1 }
+}
+
+/// Moves the rows from `from` to the bottom edge up. What leaves the top of the main screen is kept.
+priv fn Screen.scroll_up(mut s: Screen, from: u64, times: u64) {
+    let n = if times > s.bottom - from + 1 { s.bottom - from + 1 } else { times }
+    for _ in 0..n {
+        let gone = s.grid.remove(from) ?? break
+        if from == 0 && s.top == 0 && !s.alt { s.back.push(move gone) }
+        let r = s.fresh_row()
+        s.grid.insert(s.bottom, move r) ?? {}
+    }
+    if s.back.len() > KEEP + 500 {
+        let cut = s.back.len() - KEEP
+        let old = std.mem.replace(mut s.back, [])
+        let k: u64 = 0
+        for r in move old { if k >= cut { s.back.push(move r) }; k += 1 }
+    }
+}
+
+priv fn Screen.scroll_down(mut s: Screen, from: u64, times: u64) {
+    let n = if times > s.bottom - from + 1 { s.bottom - from + 1 } else { times }
+    for _ in 0..n {
+        let _ = s.grid.remove(s.bottom) ?? break
+        let r = s.fresh_row()
+        s.grid.insert(from, move r) ?? {}
+    }
+}
+
+priv fn Screen.open_cells(mut s: Screen, n: u64) {
+    let e = s.empty()
+    let r = s.row
+    for _ in 0..n { let _ = s.grid[r].cells.pop() ?? Cell.blank(); s.grid[r].cells.insert(s.col, e) ?? {} }
+    s.grid[r].stale = true
+}
+
+/// From the cursor to the end of its row. The row still carries on the one above it: zsh does this at every line that got too long.
+priv fn Screen.wipe_rest(mut s: Screen) { let on = s.grid[s.row].on; s.wipe(s.row, s.col, s.cols); s.grid[s.row].on = on }
+
+priv fn Screen.wipe(mut s: Screen, r: u64, from: u64, to: u64) {
+    let e = s.empty()
+    for k in from..(if to < s.cols { to } else { s.cols }) { s.grid[r].cells[k] = e }
+    if from == 0 && to >= s.cols { s.grid[r].on = false }
+    if to >= s.cols && r + 1 < s.rows { s.grid[r + 1].on = false }
+    s.grid[r].stale = true
+}
+
+priv fn Screen.num(s: Screen, i: u64, or: i64) -> i64 { if i < s.nums.len() && s.nums[i] > 0 { s.nums[i] } else { or } }
+
+priv fn Screen.go(mut s: Screen, row: i64, col: i64) {
+    let low = if s.origin { s.top.to_i64() } else { 0 }
+    let high = if s.origin { s.bottom.to_i64() } else { s.rows.to_i64() - 1 }
+    let r = row + low
+    s.row = (if r < low { low } else if r > high { high } else { r }).to_u64()
+    s.col = (if col < 0 { 0 } else if col >= s.cols.to_i64() { s.cols.to_i64() - 1 } else { col }).to_u64()
+    s.full = false
+}
+
+/// Up and down stop at the edge of the scrolling part when they start inside it.
+priv fn Screen.climb(mut s: Screen, by: i64) {
+    let low: i64 = if s.row >= s.top { s.top.to_i64() } else { 0 }
+    let high: i64 = if s.row <= s.bottom { s.bottom.to_i64() } else { s.rows.to_i64() - 1 }
+    let r = s.row.to_i64() + by
+    s.row = (if r < low { low } else if r > high { high } else { r }).to_u64()
+    s.full = false
+}
+
+priv fn Screen.say(mut s: Screen, t: str) { if !s.quiet { s.replies = "${s.replies}$t" } }
+
+priv fn Screen.csi(mut s: Screen, f: u8) {
+    let n = s.num(0, 1)
+    let u = n.to_u64()
+    let up = if s.origin { s.row.to_i64() - s.top.to_i64() } else { s.row.to_i64() }
+    let at = s.col.to_i64()
+    if s.mark == '?' {
+        if f == 'h' || f == 'l' { for i in 0..s.nums.len() { let m = s.nums[i]; s.mode(m, f == 'h') } }
+        else if f == 'p' && s.mid == 36 { s.say("\u{1b}[?$n;${if n == 2026 || n == 2027 { "0" } else { "2" }}$$y") }
+        else if f == 'J' || f == 'K' { s.mark = 0; s.csi(f) }
+        return
+    }
+    if s.mark == '>' { if f == 'c' { s.say("\u{1b}[>0;276;0c") }; return }
+    if s.mark != 0 { return }
+    if s.mid == '!' { if f == 'p' { s.pen = Cell.blank(); s.insert = false; s.origin = false; s.wrap = true; s.app_keys = false; s.shown = true; s.top = 0; s.bottom = s.rows - 1 }; return }
+    if s.mid == ' ' { if f == 'q' { s.shape = s.num(0, 0) }; return }
+    if s.mid != 0 { return }
+    match f {
+        'm' => s.paint(),
+        'H' => s.go(n - 1, s.num(1, 1) - 1),
+        'f' => s.go(n - 1, s.num(1, 1) - 1),
+        'A' => s.climb(-n),
+        'B' => s.climb(n),
+        'e' => s.climb(n),
+        'C' => s.go(up, at + n),
+        'a' => s.go(up, at + n),
+        'D' => s.go(up, at - n),
+        'E' => { s.climb(n); s.col = 0 },
+        'F' => { s.climb(-n); s.col = 0 },
+        'G' => s.go(up, n - 1),
+        '`' => s.go(up, n - 1),
+        'd' => s.go(n - 1, at),
+        'J' => {
+            let k = s.num(0, 0)
+            if k == 0 { s.wipe_rest(); for r in s.row + 1..s.rows { s.wipe(r, 0, s.cols) } }
+            else if k == 1 { for r in 0..s.row { s.wipe(r, 0, s.cols) }; s.wipe(s.row, 0, s.col + 1) }
+            else if k == 2 { for r in 0..s.rows { s.wipe(r, 0, s.cols) } }
+            else if k == 3 { s.back.clear() }
+        },
+        'K' => { let k = s.num(0, 0); if k == 0 { s.wipe_rest() } else if k == 1 { s.wipe(s.row, 0, s.col + 1) } else { let on = s.grid[s.row].on; s.wipe(s.row, 0, s.cols); s.grid[s.row].on = on } },
+        'L' => { if s.row >= s.top && s.row <= s.bottom { s.scroll_down(s.row, u); s.col = 0 } },
+        'M' => { if s.row >= s.top && s.row <= s.bottom { s.lift(s.row, u); s.col = 0 } },
+        '@' => s.open_cells(if u > s.cols - s.col { s.cols - s.col } else { u }),
+        'P' => {
+            let e = s.empty()
+            let r = s.row
+            for _ in 0..(if u > s.cols - s.col { s.cols - s.col } else { u }) { let _ = s.grid[r].cells.remove(s.col) ?? break; s.grid[r].cells.push(e) }
+            s.grid[r].stale = true
+        },
+        'X' => s.wipe(s.row, s.col, s.col + u),
+        'S' => s.scroll_up(s.top, u),
+        'T' => s.scroll_down(s.top, u),
+        'b' => { let c = s.last; for _ in 0..(if u > 1000 { 1000 } else { u }) { s.put(c) } },
+        'Z' => { for _ in 0..u { if s.col > 0 { s.col = (s.col - 1) / 8 * 8 } } },
+        'I' => { for _ in 0..(if u > s.cols { s.cols } else { u }) { s.control(9u32) } },
+        'r' => {
+            let a = n.to_u64()
+            let b = s.num(1, s.rows.to_i64()).to_u64()
+            if b > s.rows { b = s.rows }
+            if a < b { s.top = a - 1; s.bottom = b - 1; s.go(0, 0) }
+        },
+        'h' => { if n == 4 { s.insert = true } },
+        'l' => { if n == 4 { s.insert = false } },
+        's' => s.save(),
+        'u' => s.restore(),
+        'n' => { if n == 6 { s.say("\u{1b}[${up + 1};${at + 1}R") } else if n == 5 { s.say("\u{1b}[0n") } },
+        'c' => s.say("\u{1b}[?62;22c"),
+        't' => { if n == 18 { s.say("\u{1b}[8;${s.rows};${s.cols}t") } },
+        _ => {},
+    }
+}
+
+/// Takes rows out from `from` down without keeping them.
+priv fn Screen.lift(mut s: Screen, from: u64, times: u64) {
+    let n = if times > s.bottom - from + 1 { s.bottom - from + 1 } else { times }
+    for _ in 0..n {
+        let _ = s.grid.remove(from) ?? break
+        let r = s.fresh_row()
+        s.grid.insert(s.bottom, move r) ?? {}
+    }
+}
+
+priv fn Screen.mode(mut s: Screen, m: i64, on: bool) {
+    match m {
+        1 => { s.app_keys = on },
+        6 => { s.origin = on; s.go(0, 0) },
+        7 => { s.wrap = on },
+        25 => { s.shown = on },
+        1004 => { s.focus = on },
+        1006 => { s.sgr = on },
+        2004 => { s.bracket = on },
+        1048 => { if on { s.save() } else { s.restore() } },
+        47 => s.swap(on, false),
+        1047 => s.swap(on, false),
+        1049 => s.swap(on, true),
+        _ => { if m == 1000 || m == 1002 || m == 1003 { s.mouse = if on { m } else { 0 } } },
+    }
+}
+
+/// Changes between the main screen and the one full-screen programs use.
+priv fn Screen.swap(mut s: Screen, on: bool, keep: bool) {
+    if s.alt == on { return }
+    s.alt = on
+    if on {
+        s.main_at = Anchor { row: s.row, col: s.col, pen: s.pen, line: s.line0 }
+        s.other = std.mem.replace(mut s.grid, [])
+        for _ in 0..s.rows { let r = s.fresh_row(); s.grid.push(move r) }
+    } else {
+        s.grid = std.mem.replace(mut s.other, [])
+        if keep { s.saved = s.main_at; s.restore() }
+    }
+    s.top = 0
+    s.bottom = s.rows - 1
+}
+
+priv fn Screen.paint(mut s: Screen) {
+    let link = s.pen.link
+    if s.nums.is_empty() { s.pen = Cell { link: link, ..Cell.blank() }; return }
+    let i: u64 = 0
+    while i < s.nums.len() {
+        let n = if s.nums[i] < 0 { 0 } else { s.nums[i] }
+        i += 1
+        if n == 0 { s.pen = Cell { link: link, ..Cell.blank() } }
+        else if n == 1 { s.pen.attr = s.pen.attr | BOLD }
+        else if n == 2 { s.pen.attr = s.pen.attr | DIM }
+        else if n == 3 { s.pen.attr = s.pen.attr | ITALIC }
+        else if n == 4 {
+            // 4:0 is no line, 4:1 to 4:5 are kinds of line.
+            if i < s.nums.len() && s.colon[i] { s.pen.attr = if s.nums[i] == 0 { s.off(UNDER) } else { s.pen.attr | UNDER }; i += 1 } else { s.pen.attr = s.pen.attr | UNDER }
+        }
+        else if n == 7 { s.pen.attr = s.pen.attr | REVERSE }
+        else if n == 8 { s.pen.attr = s.pen.attr | HIDDEN }
+        else if n == 9 { s.pen.attr = s.pen.attr | STRUCK }
+        else if n == 21 { s.pen.attr = s.pen.attr | UNDER }
+        else if n == 22 { s.pen.attr = s.off(BOLD | DIM) }
+        else if n == 23 { s.pen.attr = s.off(ITALIC) }
+        else if n == 24 { s.pen.attr = s.off(UNDER) }
+        else if n == 27 { s.pen.attr = s.off(REVERSE) }
+        else if n == 28 { s.pen.attr = s.off(HIDDEN) }
+        else if n == 29 { s.pen.attr = s.off(STRUCK) }
+        else if n >= 30 && n <= 37 { s.pen.fg = (n - 29).to_u32() }
+        else if n == 39 { s.pen.fg = 0u32 }
+        else if n >= 40 && n <= 47 { s.pen.bg = (n - 39).to_u32() }
+        else if n == 49 { s.pen.bg = 0u32 }
+        else if n >= 90 && n <= 97 { s.pen.fg = (n - 81).to_u32() }
+        else if n >= 100 && n <= 107 { s.pen.bg = (n - 91).to_u32() }
+        else if n == 38 || n == 48 || n == 58 {
+            if i >= s.nums.len() { return }
+            let how = s.nums[i]
+            let colons = s.colon[i]
+            i += 1
+            let color: u32 = 0u32
+            if how == 5 { if i < s.nums.len() { color = (s.nums[i] & 255).to_u32() + 1u32; if s.nums[i] < 0 { color = 1u32 } }; i += 1 }
+            else if how == 2 {
+                // With colons a colour space may stand before the three parts.
+                let k = i
+                while colons && k < s.nums.len() && s.colon[k] { k += 1 }
+                if colons && k - i > 3 { i += 1 }
+                let v: u32 = 0u32
+                for j in 0..3u64 { let x = if i + j < s.nums.len() && s.nums[i + j] > 0 { s.nums[i + j] } else { 0 }; v = v * 256u32 + (x & 255).to_u32() }
+                color = 0x1000000u32 + v
+                i = if colons { k } else { i + 3 }
+            }
+            if n == 38 { s.pen.fg = color } else if n == 48 { s.pen.bg = color }
+        }
+        // What is left of a group with colons belongs to the number before it.
+        while i < s.nums.len() && s.colon[i] { i += 1 }
+    }
+}
+
+priv fn Screen.off(s: Screen, bits: u32) -> u32 { s.pen.attr & (0xFFFFu32 ^ bits) }
+
+priv fn Screen.osc(mut s: Screen) {
+    let t = s.text.to_str() ?? ""
+    if t.starts_with("0;") || t.starts_with("2;") { s.title = t[2..t.len()].clone() }
+    if !t.starts_with("8;") { return }
+    let cut = t.find_from(";", 2) ?? return
+    let to = t[cut + 1..t.len()].clone()
+    if to.is_empty() { s.pen.link = 0u32; return }
+    for i in 0..s.links.len() { if s.links[s.links.len() - 1 - i] == to { s.pen.link = (s.links.len() - i).to_u32(); return } }
+    if s.links.len() < 20000 { s.links.push(move to); s.pen.link = s.links.len().to_u32() }
+}
+
+// Size
+
+pub fn Screen.resize(mut s: Screen, rows: u64, cols: u64) {
+    if rows == s.rows && cols == s.cols || rows < 1 || cols < 2 { return }
+    s.pen = Cell { bg: s.pen.bg, ..s.pen }
+    let old = s.rows
+    if cols != s.cols {
+        s.cols = cols
+        if s.alt {
+            fit(mut s.grid, cols)
+            let grid = std.mem.replace(mut s.grid, [])
+            s.grid = std.mem.replace(mut s.other, [])
+            let (row, col) = s.flow(s.main_at.row, s.main_at.col)
+            s.main_at.row = row
+            s.main_at.col = col
+            s.other = std.mem.replace(mut s.grid, move grid)
+        } else { let at = if s.full { s.col + 1 } else { s.col }; let (row, col) = s.flow(s.row, at); s.row = row; s.col = col }
+    }
+    s.rows = rows
+    // Taller shows rows that had scrolled away. Shorter drops empty rows under the cursor first, then scrolls.
+    if rows > old {
+        for _ in 0..rows - old {
+            if !s.alt && !s.back.is_empty() {
+                let last = s.back.len() - 1
+                let r = s.back.remove(last) ?? break
+                r.cells = refit(r.cells, cols)
+                r.stale = true
+                s.grid.insert(0, move r) ?? {}
+                s.row += 1
+            } else { let r = s.fresh_row(); s.grid.push(move r) }
+        }
+        if s.alt { while s.other.len() < rows { let r = s.fresh_row(); s.other.push(move r) } }
+    } else {
+        while s.grid.len() > rows {
+            if s.row + 1 < s.grid.len() { let _ = s.grid.pop() ?? break } else {
+                let r = s.grid.remove(0) ?? break
+                if !s.alt { s.back.push(move r) }
+                if s.row > 0 { s.row -= 1 }
+            }
+        }
+        while s.other.len() > rows { let _ = s.other.pop() ?? break }
+    }
+    s.top = 0
+    s.bottom = rows - 1
+    if s.row >= rows { s.row = rows - 1 }
+    if s.col >= cols { s.col = cols - 1 }
+    s.full = false
+}
+
+/// Cuts the lines of the main screen, and what scrolled away, to the new width. Gives where the cursor went.
+priv fn Screen.flow(mut s: Screen, row: u64, col: u64) -> (u64, u64) {
+    let cols = s.cols
+    let past = s.back.len()
+    let want = past + row
+    let all = std.mem.replace(mut s.back, [])
+    for r in std.mem.replace(mut s.grid, []) { all.push(Strip { cells: r.cells.clone(), id: r.id, html: r.html.clone(), stale: r.stale, on: r.on }) }
+    // Nothing is below the cursor but empty rows: they do not count.
+    let end = all.len()
+    while end > want + 1 && used_of(all[end - 1].cells) == 0 { end -= 1 }
+    let out: Vec<Strip> = Vec.with_capacity(all.len())
+    let (to_row, to_col): (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < end {
+        let j = i + 1
+        while j < end && all[j].on { j += 1 }
+        let line: Vec<Cell> = []
+        let mark = std.u64.MAX
+        for k in i..j {
+            if k == want { mark = line.len() + col }
+            let n = if k + 1 < j { all[k].cells.len() } else { used_of(all[k].cells) }
+            // A wide letter that did not fit left an empty cell at the edge.
+            if k + 1 < j && n > 0 && all[k + 1].cells[0].attr & WIDE != 0u32 && all[k].cells[n - 1] == Cell.blank() { n -= 1 }
+            for c in 0..n { line.push(all[k].cells[c]) }
+        }
+        let at: u64 = 0
+        let first = true
+        while first || at < line.len() {
+            let stop = if at + cols < line.len() { at + cols } else { line.len() }
+            if stop < line.len() && line[stop].attr & TAIL != 0u32 && stop > at + 1 { stop -= 1 }
+            let last = stop == line.len()
+            if mark != std.u64.MAX && mark >= at && (mark < stop || last) { to_row = out.len(); to_col = mark - at }
+            let cells: Vec<Cell> = Vec.with_capacity(cols)
+            for c in at..stop { cells.push(line[c]) }
+            while cells.len() < cols { cells.push(Cell.blank()) }
+            let id = if first { all[i].id } else { s.next += 1; s.next }
+            out.push(Strip { cells: move cells, id: id, html: "", stale: true, on: !first })
+            first = false
+            at = stop
+        }
+        i = j
+    }
+    // The cursor may stand past the last letter of a full row.
+    while to_col >= cols { to_col -= cols; to_row += 1; if to_row >= out.len() { let r = s.fresh_row(); r.on = true; out.push(move r) } }
+    while out.len() < s.rows { let r = s.fresh_row(); out.push(move r) }
+    let gone = out.len() - s.rows
+    if gone > to_row { gone = to_row }
+    let k: u64 = 0
+    for r in move out { if k < gone { s.back.push(move r) } else if k < gone + s.rows { s.grid.push(move r) }; k += 1 }
+    (to_row - gone, to_col)
+}
+
+/// How many cells of a row are used.
+pub fn used_of(cells: Vec<Cell>) -> u64 {
+    let n = cells.len()
+    while n > 0 && cells[n - 1].ch == 32u32 && cells[n - 1].bg == 0u32 && cells[n - 1].attr & (REVERSE | UNDER | STRUCK) == 0u32 { n -= 1 }
+    n
+}
+
+priv fn refit(cells: Vec<Cell>, cols: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.with_capacity(cols)
+    for i in 0..cols { out.push(if i < cells.len() { cells[i] } else { Cell.blank() }) }
+    out
+}
+
+priv fn fit(mut rows: Vec<Strip>, cols: u64) { for r in mut rows { r.cells = refit(r.cells, cols); r.stale = true } }
+
+// Drawing
+
+priv fn hex2(mut h: std.bytes.Bytes, v: u32) { let d = "0123456789abcdef"; h.push_byte(d.byte((v / 16u32).to_u64())); h.push_byte(d.byte((v % 16u32).to_u64())) }
+
+/// A colour as CSS. The first 16 follow the theme.
+priv fn put_color(mut h: std.bytes.Bytes, c: u32) {
+    let v = c - 1u32
+    if c >= 0x1000000u32 { v = c - 0x1000000u32 }
+    else if v < 16u32 { h.push_str("var(--a"); h.push_u64(v.to_u64()); h.push_str(")"); return }
+    else if v < 232u32 {
+        let k = v - 16u32
+        let step = [0u32, 95u32, 135u32, 175u32, 215u32, 255u32]
+        v = step[(k / 36u32).to_u64()] * 65536u32 + step[(k / 6u32 % 6u32).to_u64()] * 256u32 + step[(k % 6u32).to_u64()]
+    } else { let g = 8u32 + (v - 232u32) * 10u32; v = g * 65536u32 + g * 256u32 + g }
+    h.push_str("#")
+    hex2(mut h, v / 65536u32)
+    hex2(mut h, v / 256u32 % 256u32)
+    hex2(mut h, v % 256u32)
+}
+
+/// 0 for a letter the font has at one cell, 1 for lines and blocks that must touch, 2 for one that needs its room set.
+priv fn sort_of(c: Cell) -> u64 { if c.ch < 0x250u32 && c.attr & WIDE == 0u32 { 0 } else if c.ch >= 0x2500u32 && c.ch <= 0x259Fu32 { 1 } else { 2 } }
+
+/// One row as HTML: a span for every stretch of cells that looks the same.
+pub fn row_html(cells: Vec<Cell>, odd: Vec<str>) -> str {
+    let h = std.bytes.Bytes.with_capacity(256)
+    let end = cells.len()
+    while end > 0 && cells[end - 1].ch == 32u32 && cells[end - 1].bg == 0u32 && cells[end - 1].attr & (REVERSE | UNDER | STRUCK) == 0u32 { end -= 1 }
+    let i: u64 = 0
+    while i < end {
+        let c = cells[i]
+        let sort = sort_of(c)
+        let j = i + 1
+        let look = c.attr & 255u32
+        while j < end {
+            let d = cells[j]
+            if d.attr & TAIL != 0u32 { j += 1; continue }
+            if sort == 2 || d.fg != c.fg || d.bg != c.bg || d.attr & 255u32 != look { break }
+            if sort_of(d) != sort && !(sort == 0 && d.ch == 32u32) { break }
+            j += 1
+        }
+        let (fg, bg) = (c.fg, c.bg)
+        let back = look & REVERSE != 0u32
+        let plain = fg == 0u32 && bg == 0u32 && look == 0u32 && sort == 0
+        if !plain {
+            h.push_str("<span style=\"")
+            if back { h.push_str("color:"); if bg == 0u32 { h.push_str("var(--terminal-background)") } else { put_color(mut h, bg) }; h.push_str(";background:"); if fg == 0u32 { h.push_str("var(--terminal-foreground)") } else { put_color(mut h, fg) }; h.push_str(";") }
+            else {
+                if fg != 0u32 { h.push_str("color:"); put_color(mut h, fg); h.push_str(";") }
+                if bg != 0u32 { h.push_str("background:"); put_color(mut h, bg); h.push_str(";") }
+            }
+            if look & BOLD != 0u32 { h.push_str("font-weight:700;") }
+            if look & DIM != 0u32 { h.push_str("opacity:.6;") }
+            if look & ITALIC != 0u32 { h.push_str("font-style:italic;") }
+            if look & HIDDEN != 0u32 { h.push_str("visibility:hidden;") }
+            if look & (UNDER | STRUCK) != 0u32 { h.push_str("text-decoration:"); if look & UNDER != 0u32 { h.push_str("underline ") }; if look & STRUCK != 0u32 { h.push_str("line-through") }; h.push_str(";") }
+            h.push_str("display:inline-block;height:18px;vertical-align:top;")
+            if sort == 1 { h.push_str("line-height:18px;") }
+            if sort > 0 { h.push_str("overflow:hidden;width:"); h.push_u64(j - i); h.push_str("ch;") }
+            h.push_str("\">")
+        }
+        if sort == 1 { h.push_str("<span style=\"display:inline-block;transform:scaleY(1.2)\">") }
+        for k in i..j { if cells[k].attr & TAIL == 0u32 { put_char(mut h, cells[k].ch, odd) } }
+        if sort == 1 { h.push_str("</span>") }
+        if !plain { h.push_str("</span>") }
+        i = j
+    }
+    if end == 0 { h.push_str(" ") }
+    h.to_str() ?? ""
+}
+
+pub fn put_char(mut h: std.bytes.Bytes, c: u32, odd: Vec<str>) {
+    if c >= ODD { let k = (c - ODD).to_u64(); if k < odd.len() { h.push_str(esc(odd[k])) }; return }
+    if c == 60u32 { h.push_str("&lt;") } else if c == 62u32 { h.push_str("&gt;") } else if c == 38u32 { h.push_str("&amp;") } else if c == 34u32 { h.push_str("&quot;") }
+    else if c < 128u32 { h.push_byte(c.to_u8()) }
+    else if c < 0x800u32 { h.push_byte((192u32 | (c >> 6u32)).to_u8()); h.push_byte((128u32 | (c & 63u32)).to_u8()) }
+    else if c < 0x10000u32 { h.push_byte((224u32 | (c >> 12u32)).to_u8()); h.push_byte((128u32 | ((c >> 6u32) & 63u32)).to_u8()); h.push_byte((128u32 | (c & 63u32)).to_u8()) }
+    else { h.push_byte((240u32 | (c >> 18u32)).to_u8()); h.push_byte((128u32 | ((c >> 12u32) & 63u32)).to_u8()); h.push_byte((128u32 | ((c >> 6u32) & 63u32)).to_u8()); h.push_byte((128u32 | (c & 63u32)).to_u8()) }
+}
+
+/// The text of a row on the screen, for tests and copying.
+pub fn Screen.line(s: Screen, r: u64) -> str {
+    let h = std.bytes.Bytes.new()
+    for c in s.grid[r].cells { if c.attr & TAIL == 0u32 { put_char(mut h, c.ch, s.odd) } }
+    (h.to_str() ?? "").trim_end()
+}
+
+// Typing
+
+/// What a key sends. `mods` holds 1 for shift, 2 for alt, 4 for control and 8 for command.
+pub fn Screen.key(s: Screen, key: str, mods: i64) -> str {
+    let shift = mods & 1 != 0
+    let alt = mods & 2 != 0
+    let ctrl = mods & 4 != 0
+    let cmd = mods & 8 != 0
+    if cmd { return match key { "ArrowLeft" => "\u{1}", "ArrowRight" => "\u{5}", "Backspace" => "\u{15}", _ => "" } }
+    let m = 1 + (mods & 7)
+    let arrow = match key { "ArrowUp" => "A", "ArrowDown" => "B", "ArrowRight" => "C", "ArrowLeft" => "D", "Home" => "H", "End" => "F", _ => "" }
+    if !arrow.is_empty() {
+        if alt && !shift && !ctrl { if arrow == "D" { return "\u{1b}b" }; if arrow == "C" { return "\u{1b}f" } }
+        return if m > 1 { "\u{1b}[1;$m$arrow" } else if s.app_keys { "\u{1b}O$arrow" } else { "\u{1b}[$arrow" }
+    }
+    let page: i64 = match key { "Insert" => 2, "Delete" => 3, "PageUp" => 5, "PageDown" => 6, "F5" => 15, "F6" => 17, "F7" => 18, "F8" => 19, "F9" => 20, "F10" => 21, "F11" => 23, "F12" => 24, _ => 0 }
+    if page > 0 { return if m > 1 { "\u{1b}[$page;$m~" } else { "\u{1b}[$page~" } }
+    let low = match key { "F1" => "P", "F2" => "Q", "F3" => "R", "F4" => "S", _ => "" }
+    if !low.is_empty() { return if m > 1 { "\u{1b}[1;$m$low" } else { "\u{1b}O$low" } }
+    match key {
+        "Enter" => { return if alt { "\u{1b}\r" } else { "\r" } },
+        "Backspace" => { return if ctrl { "\u{8}" } else if alt { "\u{1b}\u{7f}" } else { "\u{7f}" } },
+        "Tab" => { return if shift { "\u{1b}[Z" } else { "\t" } },
+        "Escape" => { return "\u{1b}" },
+        _ => {},
+    }
+    if ctrl && key.len() == 1 {
+        let c = key.byte(0)
+        if c >= 'a' && c <= 'z' { return byte_str(c - 96) }
+        if c >= 'A' && c <= 'Z' { return byte_str(c - 64) }
+        if c >= '[' && c <= '_' { return byte_str(c - 64) }
+        if c == ' ' || c == '@' || c == '2' { return byte_str(0) }
+        if c == '/' || c == '-' { return byte_str(31) }
+        return ""
+    }
+    ""
+}
+
+priv fn byte_str(b: u8) -> str { let h = std.bytes.Bytes.new(); h.push_byte(b); h.to_str() ?? "" }
+
+/// What the mouse sends. `what` is 0 to 2 for a button, 64 or 65 for the wheel, plus 32 while moving; `up` when let go.
+pub fn Screen.point(s: Screen, what: i64, col: i64, row: i64, up: bool) -> str {
+    if s.mouse == 0 || (what & 32 != 0 && s.mouse < 1002) { return "" }
+    if s.sgr { return "\u{1b}[<$what;${col + 1};${row + 1}${if up { "m" } else { "M" }}" }
+    if col > 222 || row > 222 { return "" }
+    let h = std.bytes.Bytes.new()
+    h.push_str("\u{1b}[M")
+    h.push_byte(((if up { 3 } else { what }) + 32).to_u8())
+    h.push_byte((col + 33).to_u8())
+    h.push_byte((row + 33).to_u8())
+    h.to_str() ?? ""
+}

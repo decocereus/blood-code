@@ -1,0 +1,460 @@
+/// Pull requests that build on each other: the order of a thread's links, the stack a host keeps, and merging or rebasing one whole.
+namespace hemo
+
+@derive(std.Json)
+pub struct TieLayer { number: i64, headBranch: str, state: str }
+
+/// The stack a linked pull request was in when the server last read it. Layers go from the bottom up.
+@derive(std.Json)
+pub struct TieStack { id: str, number: i64, url: str, base: str, layers: Vec<TieLayer> }
+
+@derive(std.Json)
+pub struct Layer { number: i64, title: Option<str>, isDraft: Option<bool>, headSha: Option<str>, headBranch: str, state: str }
+
+@derive(std.Json)
+pub struct Stack { id: str, number: i64, url: str, base: str, layers: Vec<Layer> }
+
+/// Where a pull request of a list stands in its stack.
+@derive(std.Json)
+pub struct StackSpot { number: i64, position: i64, size: i64, base: str }
+
+/// What this session knows of the stack of one pull request. `fresh` once the host answered and nothing is asked again.
+pub struct Stacked { key: str, stack: Option<Stack>, known: bool, fresh: bool, error: str }
+
+/// One line of a thread's pull requests: how deep it sits, its chain, and on the first of a chain what kind it is and how many it has.
+pub struct TieLine { tie: PullTie, depth: i64, chain: str, kind: str, size: i64 }
+
+pub struct TieChain { native: bool, layers: Vec<PullTie>, depths: Vec<i64> }
+
+// The order of what a thread is linked to
+
+priv fn PullTie.when(t: PullTie) -> i64 { iso_ms(if t.snapshot is .Some(l) { l.updatedAt.clone() ?? t.linkedAt } else { t.linkedAt.clone() }) }
+
+priv fn PullTie.is_open(t: PullTie) -> bool { let (state, _) = t.stand(); state == "open" }
+
+/// A pull request that landed on a branch before the one from that branch was linked does not sit on it.
+priv fn PullTie.landed_before(t: PullTie, under: PullTie) -> bool {
+    let .Some(l) = t.snapshot else { return false }
+    if l.state == "open" { return false }
+    let at = iso_ms(l.mergedAt.clone() ?? l.closedAt.clone() ?? "")
+    let linked = iso_ms(under.linkedAt)
+    at > 0 && linked > 0 && at < linked
+}
+
+/// Which of these a pull request builds on: the one its base branch comes from.
+priv fn under_of(list: Vec<PullTie>, t: PullTie) -> u64 {
+    let none = std.u64.MAX
+    let .Some(l) = t.snapshot else { return none }
+    let base = l.baseBranch.clone() ?? return none
+    let all: Vec<u64> = []
+    let open: Vec<u64> = []
+    for i in 0..list.len() {
+        let o: view PullTie = list[i]
+        if o.host != t.host || o.repository != t.repository { continue }
+        let .Some(k) = o.snapshot else { continue }
+        if (k.headBranch.clone() ?? "") != base { continue }
+        all.push(i)
+        if o.is_open() { open.push(i) }
+    }
+    let i = if all.len() == 1 { all[0] } else if open.len() == 1 { open[0] } else { return none }
+    if list[i].key() == t.key() || t.landed_before(list[i]) { none } else { i }
+}
+
+/// The links grouped into stacks: those a host names first, then those whose branches build on each other.
+pub fn tie_chains(list: Vec<PullTie>) -> Vec<TieChain> {
+    let out: Vec<TieChain> = []
+    let rest: Vec<PullTie> = []
+    let ids: Vec<str> = []
+    for t in list {
+        let .Some(k) = t.stack else { rest.push(t.clone()); continue }
+        let id = "${t.host}/${t.repository} ${k.id}"
+        if ids.contains(id) { continue }
+        let members: Vec<PullTie> = []
+        for o in list { if o.stack is .Some(m) { if "${o.host}/${o.repository} ${m.id}" == id { members.push(o.clone()) } } }
+        // The answer that names the most of them is the newest.
+        let best: Vec<i64> = []
+        let most: u64 = 0
+        for m in members {
+            let .Some(q) = m.stack else { continue }
+            let order: Vec<i64> = [x.number for x in q.layers]
+            let has: u64 = 0
+            for o in members { if order.contains(o.number) { has += 1 } }
+            if has > most || (has == most && order.len() > best.len()) { best = order; most = has }
+        }
+        let sorted: Vec<PullTie> = []
+        for n in best { for m in members { if m.number == n { sorted.push(m.clone()) } } }
+        for m in members { if !best.contains(m.number) { sorted.push(m.clone()) } }
+        let depths: Vec<i64> = []
+        for i in 0..sorted.len() { depths.push(i.to_i64()) }
+        out.push(TieChain { native: true, layers: sorted, depths: depths })
+        ids.push(id)
+    }
+    let placed: Vec<bool> = [false for _ in rest]
+    for i in 0..rest.len() {
+        if under_of(rest, rest[i]) != std.u64.MAX || placed[i] { continue }
+        let chain = TieChain { native: false, layers: [], depths: [] }
+        let next: Vec<(u64, i64)> = [(i, 0)]
+        loop {
+            let (at, deep) = next.pop() ?? break
+            if placed[at] { continue }
+            placed[at] = true
+            chain.layers.push(rest[at].clone())
+            chain.depths.push(deep)
+            for back in 0..rest.len() { let k = rest.len() - 1 - back; if !placed[k] && under_of(rest, rest[k]) == at { next.push((k, deep + 1)) } }
+        }
+        out.push(chain)
+    }
+    for i in 0..rest.len() { if !placed[i] { out.push(TieChain { native: false, layers: [rest[i].clone()], depths: [0] }) } }
+    out
+}
+
+/// The lines of these chains, the one that changed last first.
+pub fn tie_lines(chains: Vec<TieChain>) -> Vec<TieLine> {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..chains.len() { let at: i64 = 0; for l in chains[i].layers { if l.when() > at { at = l.when() } }; order.push((-at, i)) }
+    order.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<TieLine> = []
+    for (_, i) in order {
+        let c: view TieChain = chains[i]
+        for k in 0..c.layers.len() { out.push(TieLine { tie: c.layers[k].clone(), depth: c.depths[k], chain: c.layers[0].key(), kind: if k > 0 || c.layers.len() == 1 { "" } else if c.native { "native" } else { "derived" }, size: c.layers.len().to_i64() }) }
+    }
+    out
+}
+
+/// The lines by number, by what is ready or by what waits for its author. A stack stays together.
+pub fn App.lines_by(s: App, lines: Vec<TieLine>, how: str) -> Vec<TieLine> {
+    if how == "updated" { return lines.clone() }
+    let groups: Vec<(str, i64, u64, Vec<TieLine>)> = []
+    for l in lines {
+        let rank = if how == "number" { l.tie.number } else { s.tie_rank(l.tie, how) }
+        let n = groups.len()
+        if n > 0 && groups[n - 1].3[0].chain == l.chain { if rank < groups[n - 1].1 { groups[n - 1].1 = rank }; groups[n - 1].3.push(l.clone()) }
+        else { groups.push((if how == "number" { "${l.tie.host}/${l.tie.repository}" } else { "" }, rank, n, [l.clone()])) }
+    }
+    groups.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else if a.1 != b.1 { if a.1 < b.1 { .Less } else { .Greater } } else if a.2 < b.2 { .Less } else { .Greater } }
+    let out: Vec<TieLine> = []
+    for g in groups { for l in g.3 { out.push(l.clone()) } }
+    out
+}
+
+/// Lower comes first.
+priv fn App.tie_rank(s: App, t: PullTie, how: str) -> i64 {
+    let state = "open"
+    let draft = false
+    let clash = false
+    let said = ""
+    let checks = ""
+    if t.snapshot is .Some(l) { state = l.state.clone(); draft = l.isDraft ?? false; clash = (l.mergeability.clone() ?? "") == "conflicting"; said = l.reviewDecision.clone() ?? ""; checks = l.checksState.clone() ?? "" }
+    if s.pull_known(t.key()) is .Some(d) { state = d.state.clone(); draft = d.isDraft; clash = d.mergeability == "conflicting"; checks = checks_state(d.checks); if d.reviewDecision is .Some(r) { said = r.clone() } }
+    rank_of(state, draft, clash, said, checks, how)
+}
+
+pub fn rank_of(state: str, draft: bool, clash: bool, said: str, checks: str, how: str) -> i64 {
+    if how == "blocked" { return if state != "open" { 6 } else if clash { 0 } else if said == "changes-requested" { 1 } else if checks == "failing" { 2 } else if draft { 3 } else if checks == "passing" && said == "approved" { 5 } else { 4 } }
+    if clash { 4 } else if state != "open" { 3 } else if draft { 2 } else if checks == "passing" && said == "approved" { 0 } else if checks == "passing" { 1 } else { 2 }
+}
+
+/// The link that stands for the thread: its only open one, or the top of the stack that was linked last.
+pub fn tie_front(list: Vec<PullTie>) -> Option<PullTie> {
+    if list.is_empty() { return .None }
+    let open: Vec<PullTie> = [t.clone() for t in list if t.is_open()]
+    if open.len() == 1 { return .Some(open[0].clone()) }
+    let chains = tie_chains(list)
+    if open.is_empty() && chains.len() > 1 { let best = list[0].clone(); for t in list { if t.when() > best.when() { best = t.clone() } }; return .Some(best) }
+    let found: Option<PullTie> = .None
+    let newest: i64 = -1
+    for c in chains {
+        let top: u64 = std.u64.MAX
+        let last: i64 = 0
+        for i in 0..c.layers.len() {
+            if !open.is_empty() && !c.layers[i].is_open() { continue }
+            if top == std.u64.MAX || c.depths[i] >= c.depths[top] { top = i }
+            let at = iso_ms(c.layers[i].linkedAt)
+            if at > last { last = at }
+        }
+        if top != std.u64.MAX && last > newest { newest = last; found = .Some(c.layers[top].clone()) }
+    }
+    found
+}
+
+// The stack a host keeps
+
+/// What is known of the stack of this pull request. Nothing when it was never asked for.
+pub fn App.stacked(s: App, key: str) -> Option<Stacked> { for k in s.pages.work.stacks { if k.key == key { return .Some(k.clone()) } }; .None }
+
+/// Asks the host for it. What was known stays on screen until it answers.
+pub fn App.stack_ask(mut s: App, key: str, at: str) {
+    let had = false
+    for i in 0..s.pages.work.stacks.len() { if s.pages.work.stacks[i].key == key { had = true; s.pages.work.stacks[i].fresh = false } }
+    if !had { s.pages.work.stacks.push(Stacked { key: key.clone(), stack: .None, known: false, fresh: false, error: "" }) }
+    let _ = s.ask("work:stack:look:$key", "pullRequests.stack", "{$at}")
+}
+
+/// The stack to show: the host's, or what a thread's links remember of it until then.
+pub fn App.stack_of(s: App, key: str) -> Option<Stack> {
+    if s.stacked(key) is .Some(k) { if k.known || k.stack is .Some(_) { return k.stack.clone() } }
+    let cut = key.rfind("#") ?? return .None
+    let number = key[cut + 1..key.len()].parse_i64() ?? 0
+    let near: Vec<PullTie> = []
+    for t in s.pages.work.ties.values() { for p in t.pulls { let k = p.key(); if k.starts_with(key[0..cut + 1]) { near.push(p.clone()) } } }
+    let best: Option<TieStack> = .None
+    let newest: i64 = -1
+    for p in near {
+        let .Some(k) = p.stack else { continue }
+        let has = false
+        for l in k.layers { if l.number == number { has = true } }
+        let at = p.read_at()
+        if has && at > newest { newest = at; best = .Some(k.clone()) }
+    }
+    let .Some(k) = best else { return .None }
+    let layers: Vec<Layer> = []
+    for l in k.layers {
+        let title: Option<str> = .None
+        let draft: Option<bool> = .None
+        let when: i64 = -1
+        for p in near { if p.number == l.number && p.read_at() > when { when = p.read_at(); if p.snapshot is .Some(q) { title = .Some(q.title.clone()); draft = q.isDraft } } }
+        layers.push(Layer { number: l.number, title: title, isDraft: draft, headSha: .None, headBranch: l.headBranch.clone(), state: l.state.clone() })
+    }
+    .Some(Stack { id: k.id.clone(), number: k.number, url: k.url.clone(), base: k.base.clone(), layers: layers })
+}
+
+priv fn PullTie.read_at(t: PullTie) -> i64 { iso_ms(if t.snapshot is .Some(l) { l.syncedAt.clone() ?? t.linkedAt } else { t.linkedAt.clone() }) }
+
+/// Why the stack on screen may be old.
+priv fn App.stack_note(s: App, key: str) -> str {
+    let .Some(k) = s.stacked(key) else { return "" }
+    if s.stack_of(key) is .None { "" } else if !k.error.is_empty() { "Stack data may be stale. We couldn’t refresh it." } else if !k.fresh { "Refreshing stack… Showing saved data." } else { "" }
+}
+
+pub fn Detail.stacks(d: Detail) -> bool { d.capabilities.stacks ?? false }
+
+pub fn Detail.stack_acts(d: Detail) -> bool { d.stacks() && (d.capabilities.stackActions ?? false) }
+
+/// The layers a merge through `number` lands, from the bottom up.
+pub fn Stack.through(k: Stack, number: i64) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    let at = k.spot(number)
+    for i in 0..k.layers.len() { if i.to_i64() < at && k.layers[i].state != "merged" { out.push(k.layers[i].clone()) } }
+    out
+}
+
+/// Counted from one; 0 when it is not in there.
+pub fn Stack.spot(k: Stack, number: i64) -> i64 { for i in 0..k.layers.len() { if k.layers[i].number == number { return i.to_i64() + 1 } }; 0 }
+
+priv fn Stack.unmerged(k: Stack) -> Vec<Layer> { [l.clone() for l in k.layers if l.state != "merged"] }
+
+/// Whether a merge through this layer can go out now.
+priv fn App.stack_ready(s: App, k: Stack, key: str, number: i64) -> bool {
+    let list = k.through(number)
+    if list.is_empty() || s.pages.work.stack_busy == key { return false }
+    if s.stacked(key) is .Some(w) { if !w.fresh { return false } } else { return false }
+    for l in list { if l.state != "open" || (l.isDraft ?? false) || l.headSha is .None { return false } }
+    let at = k.spot(number)
+    k.layers[(at - 1).to_u64()].state == "open"
+}
+
+priv fn App.stack_loose(s: App, k: Stack, key: str) -> bool {
+    let list = k.unmerged()
+    if list.is_empty() || s.pages.work.stack_busy == key { return false }
+    if s.stacked(key) is .Some(w) { if !w.fresh { return false } } else { return false }
+    for l in list { if l.state != "open" || l.headSha is .None { return false } }
+    true
+}
+
+/// Who merges this pull request: itself when empty, else its stack, or `wait` and `lost` while nobody can say whether it is in one.
+pub fn App.merge_by(s: App, d: Detail, key: str) -> str {
+    if !d.stack_acts() { return "" }
+    if s.stack_of(key) is .Some(_) { return "stack" }
+    let .Some(k) = s.stacked(key) else { return "wait" }
+    if !k.error.is_empty() { "lost" } else if k.known { "" } else { "wait" }
+}
+
+/// The number of its stack in the head of a pull request, and the button that merges the stack.
+pub fn App.v_stack(s: App, d: Detail) -> str {
+    if !d.stacks() { return "" }
+    let o: view One = s.pages.work.one
+    let failed = if s.stacked(o.key) is .Some(w) { !w.error.is_empty() } else { false }
+    let .Some(k) = s.stack_of(o.key) else { return if failed && d.stack_acts() { w_btn(p_work_c_ghost_xs(), "work-stack-again", "", "", "", "Retry stack lookup") } else { "" } }
+    let at = k.spot(o.number)
+    let note = s.stack_note(o.key)
+    let h = w_btn(p_work_c_ghost_xs().replace("text-muted-foreground", "text-foreground"), "menu-work-stack", o.key, "Stack ${k.number}, layer $at of ${k.layers.len()}", "${opened(s.kit.layer == "menu:work-stack")} data-work-tip=\"View stack #${k.number}, layer $at of ${k.layers.len()}${if note.is_empty() { "" } else { " · $note" }}\"", "${w_icon("layers", "size-3.5")} $at/${k.layers.len()}${if failed { w_icon("triangle-alert", "size-3 text-warning") } else { "" }}")
+    let queue = false
+    let armed = d.autoMergeEnabled ?? false
+    let auto = d.stack_acts() && (d.capabilities.stackAutoMerge ?? false) && d.can("enable-auto-merge") && !queue
+    let checks = checks_state(d.checks)
+    let lead = auto && !checks.is_empty() && checks != "passing"
+    if at < 1 { return h }
+    if (lead || (d.stack_acts() && d.can("merge"))) && !(armed && (d.capabilities.stackAutoMerge ?? false)) && k.layers[(at - 1).to_u64()].state == "open" {
+        let list = k.through(o.number)
+        let ok = s.stack_ready(k, o.key, o.number)
+        let stale = if s.stacked(o.key) is .Some(w) { !w.fresh } else { true }
+        let say = if stale { if note.is_empty() { "Checking the stack with the host…" } else { note } } else { "Merge stack through #${o.number} into ${esc(k.base)} (${list.len()} pull request${if list.len() == 1 { "" } else { "s" }})" }
+        h.push("<span class=\"inline-flex\">${w_btn(p_work_c_main(), if ok { "work-stack-sure" } else { "work-none" }, if lead { "enable-auto-merge" } else { "merge" }, "", "data-work-tip=\"$say\"${if ok { "" } else if stale { " aria-disabled=\"true\"" } else { " disabled" }}", "${w_icon(if lead { "clock" } else { "git-merge" }, "size-3.5")}${if lead { "Auto-merge stack" } else { "Merge stack" }}")}</span>")
+    }
+    h
+}
+
+/// The first line of a stack's menu.
+priv fn v_stack_head(number: i64, note: str, stale: bool) -> str {
+    w_menu_title("<div class=\"flex items-center justify-between gap-2\"><span>Stack #$number</span>${if note.is_empty() { "" } else { "<span role=\"status\" class=\"text-xs font-normal\" data-work-tip=\"$note\">${if stale { "May be stale" } else { "Refreshing…" }}</span>" }}</div>")
+}
+
+priv fn v_tier(l: Layer, short: bool) -> str {
+    let (mark, tone, word) = state_look(l.state, l.isDraft ?? false)
+    let title = l.title.clone() ?? ""
+    "${w_icon(mark, "size-4 shrink-0 $tone${if short { "" } else { " -mx-0.5" }}")}<span class=\"min-w-0 flex-1\"><span class=\"block truncate\" dir=\"ltr\">${esc(if title.is_empty() { l.headBranch } else { title })}</span><span dir=\"ltr\" class=\"block truncate text-xs font-normal text-muted-foreground\">#${l.number} · ${if short { "" } else { "${esc(l.headBranch)} · " }}$word</span></span>"
+}
+
+/// The layers from the top down, and the branch the lowest one goes into.
+priv fn v_tiers(k: Stack, key: str, number: i64, off: bool) -> str {
+    let h = "<div class=\"max-h-80 overflow-y-auto\">"
+    let n = k.layers.len()
+    for back in 0..n { let l: view Layer = k.layers[n - 1 - back]; h.push(w_item("work-stack-go", "${key[0..(key.rfind("#") ?? 0) + 1]}${l.number}", "${if l.number == number { "aria-current=\"true\"" } else { "" }}${if off { " data-disabled=\"\" aria-disabled=\"true\"" } else { "" }}", "${v_tier(l, false)}${if l.number == number { w_icon("check", "size-3.5") } else { "" }}")) }
+    "$h${w_menu_title("↳ ${esc(k.base)}")}</div>"
+}
+
+pub fn App.stack_layer(s: App) -> str {
+    let w: view Work = s.pages.work
+    let key = s.kit.about.clone()
+    match s.kit.layer {
+        "menu:work-stack" => {
+            let number = key[(key.rfind("#") ?? 0) + 1..key.len()].parse_i64() ?? 0
+            let failed = if s.stacked(key) is .Some(k) { k.error.clone() } else { "" }
+            let place = s.hang(w.spot, 320, w.spot[0] + 240 > s.kit.wide)
+            let .Some(k) = s.stack_of(key) else {
+                let told = if s.stacked(key) is .Some(x) { x.known } else { false }
+                return w_menu(place, "${v_stack_head(w.sub.parse_i64() ?? 0, "", false)}${w_menu_title(if !failed.is_empty() { esc(failed) } else if told { "This pull request is no longer in a stack." } else { "Loading stack…" })}")
+            }
+            let rows = v_stack_head(k.number, s.stack_note(key), !failed.is_empty())
+            if !failed.is_empty() { rows.push(w_item("work-stack-again", key, "", "Retry stack refresh")) }
+            rows.push(v_tiers(k, key, number, w.stack_busy == key))
+            // Only the pull request in front can be acted on.
+            if w.one.key == key && w.sub.is_empty() { if w.one.d is .Some(d) { if d.stack_acts() { rows.push(s.v_stack_acts(d, k)) } } }
+            w_menu(place, rows)
+        },
+        "menu:work-stack-sure" => {
+            let .Some(d) = w.one.d else { return "" }
+            let .Some(k) = s.stack_of(w.one.key) else { return "" }
+            let list = if key == "update-branch" { k.unmerged() } else { k.through(w.one.number) }
+            let n = list.len()
+            let many = "$n pull request${if n == 1 { "" } else { "s" }}?"
+            let host = forge_name(d.provider)
+            let base = esc(k.base)
+            let (title, about, yes_is) = match key {
+                "merge" => ("Merge $many", "Merge #${w.one.number} and its unmerged layers below into $base using ${w.one.way()}. $host checks their rules before merging or queueing them and rebases the remaining stack after merging.", "Merge stack"),
+                "enable-auto-merge" => ("Auto-merge $many", "Merge #${w.one.number} and its unmerged layers below into $base using ${w.one.way()} once every one of them meets the requirements on $host. This may happen immediately.", "Enable auto-merge"),
+                _ => ("Rebase $many", "Rebase the remote branches from bottom to top onto $base. This rewrites branch history and may restart checks. If a layer fails, earlier updates remain.", "Rebase stack"),
+            }
+            let rows = ""
+            for l in list { rows.push("<li class=\"flex items-center gap-2 rounded-md bg-muted/50 px-3 py-2\">${v_tier(l, true)}</li>") }
+            v_form(title, about, "<ul class=\"max-h-48 space-y-1 overflow-y-auto text-sm\">$rows</ul>", "${w_btn(p_work_c_outline_free(), "layer-close", "", "", "", "Cancel")}${w_btn(p_work_c_dialog_ok(), "work-stack-do", key, "", "", yes_is)}")
+        },
+        _ => "",
+    }
+}
+
+priv fn App.v_stack_acts(s: App, d: Detail, k: Stack) -> str {
+    let o: view One = s.pages.work.one
+    let auto = d.capabilities.stackAutoMerge ?? false
+    let armed = auto && (d.autoMergeEnabled ?? false)
+    let list = k.through(o.number)
+    let off = if s.stack_ready(k, o.key, o.number) { "" } else { "data-disabled=\"\" aria-disabled=\"true\"" }
+    let h = ""
+    if d.can("merge") && !armed { h.push(w_item("work-stack-sure", "merge", off, "${w_icon("git-merge", "")}Merge stack (${list.len()})")) }
+    if auto && d.can("enable-auto-merge") && !armed { h.push(w_item("work-stack-sure", "enable-auto-merge", off, "${w_icon("clock", "")}Auto-merge stack (${list.len()})")) }
+    if armed && d.can("disable-auto-merge") { h.push(w_item("work-stack-do", "disable-auto-merge", "", "${w_icon("x", "")}Cancel stack auto-merge")) }
+    if d.viewerPermissions.stackRebase ?? false { h.push(w_item("work-stack-sure", "update-branch", if s.stack_loose(k, o.key) { "" } else { "data-disabled=\"\" aria-disabled=\"true\"" }, "${w_icon("refresh-cw", "")}Rebase stack")) }
+    if h.is_empty() { return "" }
+    let odd = false
+    for l in list { if l.state != "open" || (l.isDraft ?? false) { odd = true } }
+    "${w_menu_line()}$h${if odd { "<p class=\"px-2 py-1 text-xs text-muted-foreground\">Every layer being merged must be open and ready for review.</p>" } else { "" }}"
+}
+
+pub fn App.stack_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        // From a row of the list the menu reads the stack afresh. `id` has the stack's number after a space there.
+        "menu-work-stack" => {
+            let cut = id.find(" ") ?? id.len()
+            let key: str = id[0..cut].clone()
+            s.work_open("menu:work-stack", key)
+            if cut < id.len() {
+                s.pages.work.sub = id[cut + 1..id.len()].clone()
+                if s.kit.layer == "menu:work-stack" { if s.pages.work.pulls.find(key) is .Some(e) { s.stack_ask(key, e.where()) } }
+            }
+        },
+        "work-stack-again" => { let key = if id.is_empty() { s.pages.work.one.key.clone() } else { id.clone() }; let at = if key == s.pages.work.one.key { s.pages.work.one.where() } else if s.pages.work.pulls.find(key) is .Some(e) { e.where() } else { "" }; if !at.is_empty() { s.stack_ask(key, at) } },
+        "work-stack-go" => { s.close_layer(); if is_work(s.place()) { if s.pages.work.one.key != id { s.stack_open(id) } } else { s.panel_show("item:$id") } },
+        "work-stack-sure" => { let spot = s.pages.work.spot; s.pages.work.sub = ""; s.show_layer("menu:work-stack-sure", id); s.pages.work.spot = spot },
+        "work-stack-do" => s.stack_do(id),
+        _ => { return false },
+    }
+    true
+}
+
+/// Opens another layer. The list may not have it, so its project comes from the one it was opened from.
+priv fn App.stack_open(mut s: App, key: str) {
+    let project = s.pages.work.one.project.clone()
+    let base = key[0..(key.rfind("#") ?? 0) + 1].clone()
+    if s.kit.about.starts_with(base) || project.is_empty() { for a in s.pages.work.pulls.asked { for e in a.page.entries { if e.key().starts_with(base) { project = e.projectId.clone() } } } }
+    s.case_park()
+    s.work_bring(key, project)
+}
+
+/// Sends one action on the stack. Each names the commits the reader was shown, so the host refuses when one moved.
+priv fn App.stack_do(mut s: App, what: str) {
+    let o: view One = s.pages.work.one
+    let key = o.key.clone()
+    let .Some(d) = o.d else { return }
+    let .Some(k) = s.stack_of(key) else { return }
+    s.close_layer()
+    if s.pages.work.stack_busy == key { return }
+    let head = "\"projectId\":${quote(o.project)},\"host\":${quote(o.host)},\"repository\":${quote(o.repository)}"
+    if what == "disable-auto-merge" {
+        s.pages.work.stack_busy = key.clone()
+        s.lane_send("work:stack:$what:$key", "pullRequests.runAction", "{$head,\"number\":${o.number},\"stackNumber\":${k.number},\"action\":\"disable-auto-merge\",\"replyWithSummary\":true}")
+        return
+    }
+    let merging = what != "update-branch"
+    let list = if merging { k.through(o.number) } else { k.unmerged() }
+    if merging && !s.stack_ready(k, key, o.number) || !merging && !s.stack_loose(k, key) { return }
+    let heads: Vec<str> = ["{\"number\":${l.number},\"headSha\":${quote(l.headSha.clone() ?? "")}}" for l in list]
+    let target = if merging { o.number } else { k.layers[k.layers.len() - 1].number }
+    let sha = d.headSha.clone() ?? ""
+    let pin = if merging && !sha.is_empty() { ",\"expectedHeadSha\":${quote(sha)}" } else { "" }
+    let how = if merging { "\"mergeMethod\":${quote(o.way())}" } else { "\"updateMethod\":\"rebase\"" }
+    s.pages.work.stack_busy = key.clone()
+    s.work_say(match what { "merge" => "Merging stack...", "enable-auto-merge" => "Enabling stack auto-merge...", _ => "Rebasing stack..." }, true)
+    s.lane_send("work:stack:$what:$key", "pullRequests.runAction", "{\"stackNumber\":${k.number},\"expectedStackHeads\":[${joined(heads, ",")}]$pin,$head,\"number\":$target,\"action\":${quote(what)},$how,\"replyWithSummary\":true}")
+}
+
+/// The answer to a request about a stack; `why` when it failed.
+pub fn App.stack_told(mut s: App, kind: str, raw: str, why: str) {
+    let rest = kind[11..kind.len()].clone()
+    let cut = rest.find(":") ?? 0
+    let what = rest[0..cut].clone()
+    let key = rest[cut + 1..rest.len()].clone()
+    if what == "look" {
+        for i in 0..s.pages.work.stacks.len() {
+            if s.pages.work.stacks[i].key != key { continue }
+            if !why.is_empty() { s.pages.work.stacks[i].error = why.clone(); return }
+            let k: Option<Stack> = if raw == "null" || raw.is_empty() { .None } else { try { .Some(std.json.decode<Stack>(raw)?) } catch { std.json.Bad { .. } => .None } }
+            s.pages.work.stacks[i].stack = k
+            s.pages.work.stacks[i].known = true
+            s.pages.work.stacks[i].fresh = true
+            s.pages.work.stacks[i].error = ""
+        }
+        return
+    }
+    s.pages.work.stack_busy = ""
+    if s.pages.work.one.key == key { s.one_again(); s.one_doings() }
+    s.pulls_reload()
+    let host = if s.pages.work.one.d is .Some(d) { forge_name(d.provider) } else { "The host" }
+    let number: str = key[(key.rfind("#") ?? 0) + 1..key.len()].clone()
+    if !why.is_empty() { s.work_say("${match what { "merge" => "Could not merge the stack", "enable-auto-merge" => "Could not enable stack auto-merge", "disable-auto-merge" => "Could not cancel stack auto-merge", _ => "Could not rebase the stack" }}\n${refused(why, match what { "update-branch" => "The host refused the rebase. A rebase stops at the first commit that does not apply cleanly.", "disable-auto-merge" => "The host refused to cancel auto-merge. Refresh and try again.", _ => action_hint("merge") })}", false); return }
+    match what {
+        "merge" => s.work_say("Stack merge request completed\n$host merged the stack or added it to its merge queue.", true),
+        "enable-auto-merge" => s.work_say("Stack auto-merge enabled\n$host merges the stack through #$number once its requirements are met.", true),
+        "update-branch" => s.work_say("Stack rebased", true),
+        _ => { s.pages.work.said = "" },
+    }
+}

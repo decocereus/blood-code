@@ -1,0 +1,258 @@
+/// The files that define this server's workflows: the list of them, and one of them open to edit.
+namespace hemo
+
+pub struct FlowFile { name: str, source: str, flows: Vec<str>, wrong: str }
+
+/// The open file is the fields from `open` on. `base` is the text the edits started from, `text` what is on screen, `held` what the field was filled with last, `turn` counting that.
+pub struct FlowFiles {
+    known: bool, bad: str, asked: str
+    dir: str, single: bool, list: Vec<FlowFile>, wrong: str, turn: i64
+    naming: bool, name: str
+    /// What the last delete said, about which file ("" for the list), and whether that file is gone.
+    no: str, no_at: str, no_gone: bool
+    open: str, made: bool, base: str, text: str, held: str, fill: i64, seen: str
+    /// The text on disk that changed under the edits, and what a save on its way writes.
+    stale: Option<str>, over: Option<str>, saving: Option<str>
+    wrongs: str, written: bool, failed: str, saved: bool, gone: bool
+    /// Where the reader wanted to go when unsaved text held them.
+    leave: str
+}
+
+pub fn FlowFiles.new() -> FlowFiles { FlowFiles { known: false, bad: "", asked: "", dir: "", single: false, list: [], wrong: "", turn: 0, naming: false, name: "", no: "", no_at: "", no_gone: false, open: "", made: false, base: "", text: "", held: "", fill: 0, seen: "", stale: .None, over: .None, saving: .None, wrongs: "", written: false, failed: "", saved: false, gone: false, leave: "" } }
+
+priv const NEW_FLOW: str = "const { workflow, step, agent, ask, stop } = T3;\n\nworkflow(\n  \"my-workflow\",\n  { version: 1, payload: Schema.Struct({}) },\n  Effect.fn(function* () {\n    // yield* agent(\"first\", { project: \"/path/to/project\", brief: \"What to do.\" });\n  }),\n);\n"
+
+priv fn one_ends(t: str) -> str { t.replace("\r\n", "\n") }
+
+/// Text that is not on disk yet.
+pub fn FlowFiles.dirty(f: FlowFiles) -> bool { !f.open.is_empty() && !f.gone && (f.made && f.base.is_empty() && !f.saved || one_ends(f.text) != one_ends(f.base)) }
+
+priv fn file_list(raw: str) -> str { if raw.starts_with("[") && raw != "[]" { raw.clone() } else { "" } }
+
+pub fn FlowFiles.take(mut f: FlowFiles, raw: str) {
+    f.known = true
+    f.bad = ""
+    f.dir = json_text(raw, "directory")
+    f.single = json_at(raw, "single") == "true"
+    f.wrong = file_list(json_at(raw, "problems"))
+    f.list = [FlowFile { name: json_text(x, "name"), source: json_text(x, "source"), flows: [unquoted(w) for w in flow_list_of(json_at(x, "workflows"))], wrong: file_list(json_at(x, "problems")) } for x in flow_list_of(json_at(raw, "files"))]
+    let turn = json_i64(raw, "revision")
+    if turn != f.turn { f.turn = turn; if f.written && f.on_disk().is_empty() { f.wrongs = "" } }
+    f.follow()
+}
+
+priv fn FlowFiles.at(f: FlowFiles, name: str) -> u64 { for i in 0..f.list.len() { if f.list[i].name == name { return i } }; std.u64.MAX }
+
+/// Why the open file on disk is not what runs, when it is not.
+priv fn FlowFiles.on_disk(f: FlowFiles) -> str { let i = f.at(f.open); if i == std.u64.MAX { "" } else { f.list[i].wrong.clone() } }
+
+/// Takes the file as it is on disk; what was typed is dropped.
+pub fn FlowFiles.adopt(mut f: FlowFiles) {
+    let i = f.at(f.open)
+    let t: str = if i == std.u64.MAX { "" } else { f.list[i].source.clone() }
+    f.base = t.clone(); f.text = t.clone(); f.held = t.clone(); f.seen = t
+    f.fill += 1
+    f.made = i == std.u64.MAX
+    f.wrongs = ""; f.failed = ""; f.saved = false; f.stale = .None
+}
+
+/// What a new version on disk means for the open file. Without edits it follows; with edits it says so. A save's own text is no change.
+pub fn FlowFiles.follow(mut f: FlowFiles) {
+    if f.open.is_empty() { return }
+    let i = f.at(f.open)
+    let now: str = if i == std.u64.MAX { "" } else { f.list[i].source.clone() }
+    if now == f.seen { return }
+    let dirty = f.dirty()
+    f.seen = now.clone()
+    if f.saving is .Some(t) { if now != t { f.stale = .Some(now) }; return }
+    if now == f.base { if dirty { f.stale = .None }; return }
+    if dirty { f.stale = .Some(now) } else { f.adopt() }
+}
+
+/// Opens a file, or a new one when the folder has none of that name. Unsaved text of the same file is kept.
+pub fn FlowFiles.show(mut f: FlowFiles, name: str) {
+    if f.open == name || !f.known { return }
+    f.open = name.clone()
+    f.gone = false
+    f.written = false
+    f.saving = .None
+    f.adopt()
+    if f.made { f.text = NEW_FLOW; f.held = NEW_FLOW }
+}
+
+pub fn file_named(typed: str) -> str { let t = typed.trim(); if t.ends_with(".ts") || t.ends_with(".mts") || t.ends_with(".js") || t.ends_with(".mjs") { t.clone() } else { "$t.ts" } }
+
+priv fn file_page(name: str) -> str { "workflows/file/${name.replace("%", "%25").replace("?", "%3F").replace("#", "%23").replace(" ", "%20")}" }
+
+pub fn App.files_want(mut s: App) {
+    let f: view FlowFiles = s.pages.flow.files
+    // Read again when the server loaded a file anew, and after a connection that was lost.
+    let now = "${s.shell} ${s.pages.flow.told_rev}"
+    if f.asked != now { s.pages.flow.files.asked = now; let _ = s.flow_send("file-list", "workflows.getDefinition", "{}") }
+    let (mode, name) = s.flow_at()
+    if mode == "file" { s.pages.flow.files.show(name) } else if !s.pages.flow.files.dirty() { s.pages.flow.files.open = "" }
+    s.dom.tell('J', "flowHold", if s.pages.flow.files.dirty() { "on" } else { "" })
+}
+
+/// Starts to save what is typed, unless nothing is new or a save is on its way.
+fn FlowFiles.saves(mut f: FlowFiles) -> bool {
+    if !f.dirty() || f.saving is .Some(_) { return false }
+    f.over = f.stale.clone()
+    f.saving = .Some(f.text.clone())
+    f.failed = ""
+    true
+}
+
+/// The answer to a save. Problems keep the text as it is, unsaved or saved with them.
+fn FlowFiles.saved_as(mut f: FlowFiles, name: str, wrong: str, done: bool) {
+    if f.open != name { return }
+    let text: str = if f.saving is .Some(t) { t.clone() } else { "" }
+    f.saving = .None
+    f.wrongs = wrong.clone()
+    f.written = done
+    if !done { return }
+    f.base = text
+    f.made = false
+    f.saved = true
+    if f.stale is .Some(a) { if f.over is .Some(b) { if a == b { f.stale = .None } } }
+    f.asked = ""
+}
+
+pub fn App.files_heard(mut s: App, what: str, raw: str) {
+    if what == "file-list" { s.pages.flow.files.take(raw); return }
+    let done = json_at(raw, "changed") == "true"
+    let wrong = file_list(json_at(raw, "problems"))
+    if what.starts_with("file-save:") { s.pages.flow.files.saved_as(what[10..what.len()], wrong, done); return }
+    if what.starts_with("file-delete:") {
+        let name: str = what[12..what.len()].clone()
+        s.pages.flow.files.no = wrong.clone()
+        s.pages.flow.files.no_at = if done { "" } else { name.clone() }
+        s.pages.flow.files.no_gone = done
+        s.pages.flow.files.asked = ""
+        s.pages.flow.busy = ""
+        if done && s.pages.flow.files.open == name { s.pages.flow.files.gone = true; if s.flow_at().0 == "file" { s.page_to("workflows/files") } }
+    }
+}
+
+pub fn App.files_not(mut s: App, what: str, why: str) {
+    if what == "file-list" { s.pages.flow.files.bad = why.clone(); return }
+    if what.starts_with("file-save:") { s.pages.flow.files.saving = .None; s.pages.flow.files.failed = why.clone(); return }
+    s.pages.flow.busy = ""
+    s.pages.flow.files.no = "[{\"message\":${quote(why)}}]"
+    s.pages.flow.files.no_at = what[12..what.len()].clone()
+    s.pages.flow.files.no_gone = false
+}
+
+pub fn App.flow_files_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "flow-file-open" => { s.pages.flow.files.no = ""; s.page_to(file_page(id)) },
+        "flow-file-new" => { s.pages.flow.files.naming = true; s.pages.flow.files.name = ""; s.dom.tell('J', "flowFocus", "[data-flow-name]") },
+        "flow-file-name" => { s.pages.flow.files.name = value.clone() },
+        "flow-file-unname" => { s.pages.flow.files.naming = false },
+        "flow-file-make" => { if s.pages.flow.files.name.trim().is_empty() { return true }; let to = file_named(s.pages.flow.files.name); s.pages.flow.files.naming = false; s.pages.flow.files.no = ""; s.page_to(file_page(to)) },
+        "flow-file-text" => {
+            s.pages.flow.files.text = value.clone()
+            // Undoing every edit over a change on disk leaves nothing of the reader's own.
+            if s.pages.flow.files.stale is .Some(_) { if s.pages.flow.files.saving is .None { if !s.pages.flow.files.dirty() { s.pages.flow.files.adopt() } } }
+        },
+        "flow-file-save" => {
+            if !s.pages.flow.busy.is_empty() || !s.pages.flow.files.saves() { return true }
+            let (n, x) = (s.pages.flow.files.open.clone(), s.pages.flow.files.text.clone())
+            let _ = s.flow_send("file-save:$n", "workflows.saveDefinition", "{\"name\":${quote(n)},\"source\":${quote(x)}}")
+        },
+        "flow-file-load" => s.pages.flow.files.adopt(),
+        "flow-file-drop" => { s.close_layer(); let n = s.pages.flow.files.open.clone(); s.pages.flow.busy = "file"; let _ = s.flow_send("file-delete:$n", "workflows.deleteDefinition", "{\"name\":${quote(n)}}") },
+        "flow-file-leave" => { let to = s.pages.flow.files.leave.clone(); s.pages.flow.files.gone = true; s.pages.flow.files.open = ""; s.close_layer(); if to == "off" { s.page_off() } else { s.page_to(to) } },
+        "flow-file-copy" => { s.close_layer(); s.dom.tell('Y', "${s.pages.flow.files.dir}/${s.pages.flow.files.open}", "") },
+        _ => return false,
+    }
+    true
+}
+
+/// True when the reader is about to leave unsaved text: then they are asked first. `to` is the page they want, "off" for the thread.
+pub fn App.files_hold(mut s: App, to: str) -> bool {
+    if s.flow_at().0 != "file" || !s.pages.flow.files.dirty() || is_window(to) || to == s.place() { return false }
+    s.pages.flow.files.leave = to.clone()
+    s.pages.told = ""
+    s.show_layer("menu:flow-leave", to)
+    true
+}
+
+pub fn App.files_layer(s: App) -> str {
+    let f: view FlowFiles = s.pages.flow.files
+    match s.kit.layer {
+        "menu:flow-leave" => v_ask("Leave without saving?", "Your changes to this file are lost.", "Leave", "flow-file-leave", "", true),
+        "menu:flow-file-drop" => v_ask("Delete ${f.open}?", "The workflows it defines can no longer be started.", "Delete", "flow-file-drop", "", true),
+        "menu:flow-file" => s.v_menu("<button type=\"button\" role=\"menuitem\" data-act=\"flow-file-copy\" class=\"${p_work_c_item()}\">Copy path</button>", 144, 36),
+        _ => "",
+    }
+}
+
+// What shows
+
+priv fn v_file_wrong(title: str, list: str) -> str {
+    let h = ""
+    for x in flow_list_of(list) { let n = json_at(x, "line"); h.push("<li class=\"whitespace-pre-wrap\">${if n.is_empty() || n == "null" { "" } else { "<span class=\"font-mono text-foreground\">Line $n: </span>" }}${esc(json_text(x, "message"))}</li>") }
+    "<div role=\"alert\" class=\"shrink-0 border-b bg-destructive/4 px-4 py-2 text-xs\"><p class=\"font-medium text-destructive-foreground\">$title</p><ul class=\"mt-1 max-h-32 space-y-1 overflow-auto text-muted-foreground\">$h</ul></div>"
+}
+
+/// The file's status and what can be done with it, in the page's head.
+pub fn App.v_file_acts(s: App) -> str {
+    let f: view FlowFiles = s.pages.flow.files
+    if !f.known { return "" }
+    let away = s.lost
+    let saving = f.saving is .Some(_)
+    let dirty = f.dirty()
+    let said = if away { "Not connected" } else if saving { "Checking…" } else if dirty { "Unsaved changes" } else if f.saved && f.wrongs.is_empty() && f.on_disk().is_empty() && f.failed.is_empty() { "Saved and running" } else { "" }
+    let off = saving || away || !s.pages.flow.busy.is_empty()
+    let drop = if f.single || f.at(f.open) == std.u64.MAX { "" } else { v_button("ghost:sm", "menu-flow-file-drop", "", if off { "disabled=\"\"" } else { "" }, "Delete") }
+    "<div class=\"flex shrink-0 items-center gap-2\"><span class=\"shrink-0 text-xs text-muted-foreground\" role=\"status\">$said</span>$drop${v_button("default:sm", "flow-file-save", "", if off || !dirty { "disabled=\"\"" } else { "" }, "Save")}</div>"
+}
+
+pub fn App.v_files(s: App) -> str {
+    let f: view FlowFiles = s.pages.flow.files
+    if !f.known {
+        if !f.bad.is_empty() { return v_flow_empty("Could not read the workflow files", esc(f.bad)) }
+        return "<p class=\"p-6 text-sm text-muted-foreground\" role=\"status\">Loading the workflow files…</p>"
+    }
+    let (mode, name) = s.flow_at()
+    let at = if mode == "file" { name } else { "" }
+    let top = ""
+    if s.lost { let who = s.machine_name(s.pages.flow.host); top.push("<div role=\"status\" class=\"shrink-0 border-b px-4 py-2 text-xs text-muted-foreground\">${esc(who)} is not connected. What you write here stays, and saves once it is back.</div>") }
+    if !f.bad.is_empty() && !s.lost { top.push(v_file_wrong("Could not read the workflow files", "[{\"message\":${quote(f.bad)}}]")) }
+    if !f.no.is_empty() && f.no_at == at { top.push(v_file_wrong(if f.no_gone { "Deleted, but what runs has not caught up yet." } else { "Not deleted. Nothing changed on the server." }, f.no)) }
+    else if !f.wrong.is_empty() { top.push(v_file_wrong("These files do not fit together. What ran before keeps running.", f.wrong)) }
+    if mode == "file" { return "<div class=\"flex min-h-0 flex-1 flex-col\">$top${s.v_file_open()}</div>" }
+    let make = if f.single { "" } else if !f.naming { v_button("outline:sm", "flow-file-new", "", "", "${icon("plus", "")}New file") } else {
+        "<form data-submit=\"flow-file-make\" class=\"flex shrink-0 items-center gap-1\"><span data-slot=\"input-control\" data-size=\"sm\" class=\"${esc(css("input_box"))}\"><input data-slot=\"input\" dir=\"ltr\" data-k=\"flow-name\" data-flow-name=\"\" data-input=\"flow-file-name\" aria-label=\"File name\" placeholder=\"release.ts\" autocomplete=\"off\" spellcheck=\"false\" value=\"${esc(f.name)}\" class=\"h-7.5 w-full min-w-0 rounded-[inherit] px-[calc(--spacing(2.5)-1px)] leading-7.5 outline-none placeholder:text-placeholder sm:h-6.5 sm:leading-6.5\"></span><button type=\"submit\" data-slot=\"button\" class=\"${esc(css("outline:sm"))}\">Create</button></form>"
+    }
+    let rows = ""
+    for x in f.list {
+        let names = [w[0..w.find("@") ?? w.len()].clone() for w in x.flows]
+        rows.push("<li><button type=\"button\" data-act=\"flow-file-open\" data-id=\"${esc(x.name)}\" class=\"flex w-full items-center gap-3 px-3 py-2.5 text-start hover:bg-accent/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\">${icon("file-code-corner", "size-4 shrink-0 text-muted-foreground")}<span class=\"min-w-0 flex-1\"><span class=\"block truncate font-mono text-sm\">${esc(x.name)}</span><span class=\"block truncate text-xs text-muted-foreground\">${if names.is_empty() { "Defines no workflows" } else { esc(joined(names, ", ")) }}</span></span>${if x.wrong.is_empty() { "" } else { "<span class=\"shrink-0 text-xs font-medium text-destructive-foreground\">Does not load</span>" }}</button></li>")
+    }
+    let list = if rows.is_empty() { "<p class=\"rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground\">No workflows yet. Make the first file here, or ask an agent to write one in that folder.</p>" } else { "<ul class=\"divide-y rounded-lg border\">$rows</ul>" }
+    "<div class=\"flex min-h-0 flex-1 flex-col\">$top<div class=\"scrollbar-gutter-both min-h-0 flex-1 overflow-auto\" data-k=\"files\"><div class=\"mx-auto w-full max-w-3xl space-y-3 p-4 sm:p-6\"><div class=\"flex items-start gap-3\"><p class=\"min-w-0 flex-1 text-xs text-muted-foreground\">Every file in <code class=\"font-mono text-foreground\">${esc(f.dir)}</code> defines workflows. A change to one is picked up without a restart.</p>$make</div>$list</div></div></div>"
+}
+
+priv const FILE_FONT: str = "font:13px/20px ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;tab-size:2;white-space:pre"
+
+/// The coloured lines, their numbers, and over them the field that is typed in. A line with a problem is underlined.
+priv fn App.v_file_open(s: App) -> str {
+    let f: view FlowFiles = s.pages.flow.files
+    if f.open.is_empty() { return "" }
+    let top = ""
+    if f.stale is .Some(_) { top.push("<div role=\"status\" class=\"flex shrink-0 items-center gap-3 border-b px-4 py-2 text-xs\"><span class=\"min-w-0 flex-1 text-muted-foreground\">The file changed on disk while you were editing. Saving replaces that change.</span>${v_button("outline:xs", "flow-file-load", "", if f.saving is .Some(_) { "disabled=\"\"" } else { "" }, "Load the file and drop my changes")}</div>") }
+    let disk = f.on_disk()
+    if !disk.is_empty() && f.wrongs.is_empty() { top.push(v_file_wrong("The file on disk does not load. The last version that did keeps running.", disk)) }
+    if !f.wrongs.is_empty() { top.push(v_file_wrong(if f.written { "Saved, but it does not run yet." } else { "Not saved. Nothing changed on the server." }, f.wrongs)) }
+    if !f.failed.is_empty() { top.push(v_file_wrong("Could not save", "[{\"message\":${quote(f.failed)}}]")) }
+    let count: i64 = 1
+    for i in 0..f.text.len() { if f.text.byte(i) == '\n' { count += 1 } }
+    let nums = ""
+    for n in 1..count + 1 { nums.push("$n\n") }
+    let marks = ""
+    for x in flow_list_of(f.wrongs) { let n = json_i64(x, "line"); if n > 0 && n <= count { marks.push("<span aria-hidden=\"true\" class=\"absolute left-0 right-0 border-b-2 border-dotted border-destructive\" style=\"top:${(n - 1) * 20}px;height:20px\"></span>") } }
+    let code = highlight(f.text, if f.open.ends_with("js") { "js" } else { "ts" })
+    "$top<div class=\"min-h-0 flex-1 overflow-auto bg-background\" data-k=\"code\" data-flow-code=\"\"><div class=\"flex min-h-full w-max min-w-full\" style=\"padding:8px 0 200px\"><div aria-hidden=\"true\" class=\"sticky left-0 z-10 shrink-0 select-none bg-background pr-3 pl-4 text-right text-muted-foreground/60\" style=\"$FILE_FONT\">$nums</div><div class=\"relative min-w-0 flex-1 pr-6\"><pre aria-hidden=\"true\" style=\"margin:0;$FILE_FONT;min-height:20px\">$code</pre>$marks<textarea data-k=\"pen-${esc(f.open)}-${f.fill}\" data-flow-pen=\"\" data-input=\"flow-file-text\" aria-label=\"${esc(f.open)}\" autocapitalize=\"off\" autocomplete=\"off\" autocorrect=\"off\" spellcheck=\"false\" translate=\"no\" class=\"absolute inset-0 w-full resize-none overflow-hidden border-0 bg-transparent p-0 outline-none\" style=\"$FILE_FONT;color:transparent;caret-color:var(--foreground)\">${esc(f.held)}</textarea></div></div></div>"
+}

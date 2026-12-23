@@ -1,0 +1,82 @@
+/// Files on their way up: what a machine takes, how one that failed stays, and what waits for it.
+namespace hemo
+
+const ONE_FILE: str = "[{\"key\":\"k1\",\"name\":\"a.csv\",\"mime\":\"text/csv\",\"size\":9,\"url\":\"\"}]"
+const ONE_SHOT: str = "[{\"key\":\"p1\",\"name\":\"a.png\",\"mime\":\"image/png\",\"size\":9,\"url\":\"blob:x\"}]"
+
+priv fn files_env(can: str) -> App {
+    let s = App.new()
+    s.start("test")
+    s.pages.settings.data.insert("config.environment", "{\"environmentId\":\"e\",\"capabilities\":{$can}}")
+    s
+}
+
+test "a failed upload keeps its tile with a way to try again" {
+    let s = files_env("")
+    s.event("menus-held", "direct", ONE_SHOT)
+    s.event("comp-up", "p1", "40")
+    assert s.v_held().contains("40%")
+    s.event("menus-held-bad", "p1", "Upload rejected (507)")
+    let html = s.v_held()
+    assert html.contains("Retry upload for a.png") && html.contains("title=\"Upload rejected (507)\"") && !html.contains("40%")
+    let _ = drain(mut s)
+    s.event("comp-again", "p1", "")
+    assert drain(mut s).contains("attachments.createUploadUrl") && !s.v_held().contains("Retry upload")
+}
+
+test "a failed file says so in its chip, and sending tries it again" {
+    let s = files_env("\"attachmentUploads\":true,\"fileAttachments\":{\"maxUploadBytes\":100}")
+    s.event("menus-held", "direct", ONE_FILE)
+    s.event("menus-held-bad", "k1", "Upload failed")
+    let told = drain(mut s)
+    assert told.contains("upload failed") && told.contains("Retry upload for a.csv") && told.contains("invalid")
+    s.event("draft", "", "see [a.csv](t3-context://v1/file/file_k1)")
+    s.submit()
+    assert s.menus.sending && drain(mut s).contains("attachments.createUploadUrl")
+    s.event("menus-held-bad", "k1", "Upload failed")
+    assert !s.menus.sending && s.notice == "Retry or remove failed uploads before sending."
+}
+
+test "what a machine takes depends on it and on the way there" {
+    let none = files_env("\"attachmentUploads\":true")
+    assert none.file_refused("a", 9, "direct") == "This server does not support file attachments."
+    let some = files_env("\"attachmentUploads\":true,\"fileAttachments\":{\"maxUploadBytes\":2147483648}")
+    assert some.file_refused("a", 60000000, "direct").is_empty()
+    assert some.file_refused("a", 60000000, "other").contains("over LAN or Tailscale")
+    assert some.file_refused("a", 3000000000, "direct") == "'a' exceeds the 2048 MB attachment limit."
+    let little = files_env("\"attachmentUploads\":true,\"fileAttachments\":{\"maxUploadBytes\":2048}")
+    assert little.file_refused("a", 4096, "other") == "'a' exceeds the 2 KB attachment limit."
+}
+
+test "a file this browser lost holds the message until it is attached again" {
+    let s = files_env("\"attachmentUploads\":true,\"fileAttachments\":{\"maxUploadBytes\":100}")
+    s.event("menus-held", "direct", ONE_FILE)
+    s.event("menus-keep-file", "k1", "")
+    assert s.held_lost() == "Attach the interrupted file again or remove it" && drain(mut s).contains("attach again")
+    s.event("menus-held", "direct", ONE_FILE.replace("\"k1\"", "\"k2\""))
+    assert s.held_lost().is_empty() && s.menus.held.len() == 1 && drain(mut s).contains("rekey")
+}
+
+test "a picture shows while it is made ready, and can be taken out" {
+    let s = files_env("")
+    s.event("comp-prep", "", "[{\"key\":\"p1\",\"name\":\"a.png\",\"url\":\"blob:x\"}]")
+    assert s.v_held().contains("Preparing")
+    s.event("comp-unprep", "p1", "")
+    assert !s.v_held().contains("Preparing") && drain(mut s).contains("unprep")
+}
+
+test "a file of the draft opens over the page, drawn or as text" {
+    let s = files_env("\"attachmentUploads\":true,\"fileAttachments\":{\"maxUploadBytes\":100}")
+    s.event("menus-held", "direct", ONE_FILE.replace("a.csv", "a.md").replace("text/csv", "text/markdown"))
+    s.event("menus-peek", "k1", "")
+    assert drain(mut s).contains("peek-url") && s.v_peek_file().contains("Loading file")
+    s.event("comp-peek-url", "k1", "blob:x")
+    assert drain(mut s).contains("look-open")
+    s.event("panel-look", "att:k1", "text\n# Title")
+    let html = s.v_peek_file()
+    assert html.contains("<h1") && html.contains("Show markdown source") && html.contains("Remove from draft") && html.contains("Save file")
+    s.event("comp-peek-turn", "", "")
+    assert s.v_peek_file().contains("# Title") && s.v_peek_file().contains("Disable word wrap")
+    s.event("comp-peek-off", "", "")
+    assert s.menus.held.is_empty() && s.kit.layer.is_empty()
+}

@@ -1,0 +1,358 @@
+/// Usage of every connected machine: which one is asked what, and which ones the page counts.
+/// A machine is asked for its settings once, for a stretch of time twice at most (what it knows, then what it reads anew),
+/// and for its limits no more often than every five minutes unless the reader asks.
+namespace hemo
+
+/// One machine. `raws` are its last answers by the stretch asked for. `stage` is what it was asked last:
+/// 0 nothing open, 1 what it knows, 2 a fresh reading, 3 new prices, which a fresh reading follows.
+pub struct UsePlace {
+    id: str, label: str, link: u64, up: bool, gone: bool
+    raws: Vec<(str, str)>, key: str, stage: i64, wrong: str
+    agents: str, hubs: str, sets: str, maps: bool, known: bool, asked: bool
+    limits_at: i64, limits_busy: bool
+}
+
+/// A stretch of time on the page: where it starts, how long a step is and how many there are.
+pub struct UseSpan { days: i64, from: i64, step: i64, count: i64, key: str }
+
+pub fn UseSpan.none() -> UseSpan { UseSpan { days: 0, from: 0, step: 86400000, count: 0, key: "" } }
+
+priv const LIMITS_REST: i64 = 300000
+
+/// Why it counts for nothing, or empty.
+pub fn UsePlace.bad(p: UsePlace) -> str { if !p.wrong.is_empty() { p.wrong.clone() } else if p.gone { "This environment is not connected." } else { "" } }
+
+pub fn UsePlace.answer(p: UsePlace, key: str) -> str { for (k, raw) in p.raws { if k == key { return raw.clone() } }; "" }
+
+priv fn UsePlace.keep(mut p: UsePlace, key: str, raw: str) {
+    p.raws.retain { r => r.0 != key }
+    p.raws.push((key.clone(), raw.clone()))
+    if p.raws.len() > 3 { let _ = try { p.raws.remove(0)?; true } catch { _ => false } }
+}
+
+/// The agents whose files a machine still reads.
+priv fn use_reading(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, src) in json_each(json_at(raw, "sources")) { if json_at(src, "refreshing") == "true" { let who = json_text(src, "fingerprint.provider"); if !out.contains(who) { out.push(who) } } }
+    out
+}
+
+/// Keeps the list of machines as they are now: the one in use first.
+priv fn App.use_places(mut s: App) {
+    let list: Vec<UsePlace> = []
+    let mine = s.machine_id()
+    let all: Vec<(str, str, u64, bool, bool)> = [(mine.clone(), s.machine.clone(), std.u64.MAX, !s.lost && s.shell > 0, false)]
+    for m in s.machines.list {
+        if m.id == mine { continue }
+        let k = s.link_of(m.id)
+        let tie = if k == std.u64.MAX { Tie.Off } else { s.fleet.links[k].tie }
+        all.push((m.id.clone(), m.label.clone(), k, tie == .Up, tie == .Off))
+    }
+    for (id, label, link, up, gone) in all {
+        let p = UsePlace { id: id.clone(), label: label.clone(), link, up, gone, raws: [], key: "", stage: 0, wrong: "", agents: "", hubs: "", sets: "", maps: false, known: false, asked: false, limits_at: 0, limits_busy: false }
+        for old in s.pages.settings.use.places { if old.id == id { p = old.clone(); p.label = label.clone(); p.link = link; p.up = up; p.gone = gone } }
+        // What was asked over a connection that broke is asked again.
+        if !up { if p.stage != 0 { p.stage = 0; p.key = "" }; p.limits_busy = false; if !p.known { p.asked = false } }
+        list.push(move p)
+    }
+    s.pages.settings.use.places = move list
+}
+
+priv fn App.use_at(s: App, id: str) -> u64 { let l: view Vec<UsePlace> = s.pages.settings.use.places; for i in 0..l.len() { if l[i].id == id { return i } }; std.u64.MAX }
+
+/// The machines the page counts.
+pub fn App.use_picked(s: App) -> Vec<u64> {
+    let u: view Use = s.pages.settings.use
+    let out: Vec<u64> = []
+    for i in 0..u.places.len() { if u.every || u.picked.contains(u.places[i].id) { out.push(i) } }
+    out
+}
+
+/// The stretch the reader chose, as it is at this moment.
+priv fn App.use_span(s: App) -> UseSpan {
+    let days = s.use_days()
+    if days == 1 { let from = s.now - s.now % 60000 - 86400000; return UseSpan { days, from, step: 3600000, count: 24, key: "1/$from" } }
+    let here = s.now + s.zone * 60000
+    let from = here - here % 86400000 - (days - 1) * 86400000
+    UseSpan { days, from, step: 86400000, count: days, key: "$days/$from" }
+}
+
+priv fn App.use_payload(s: App, w: UseSpan, sets: str, more: str) -> str {
+    let filter = json_at(sets, "usageModelFilter")
+    let out = "{\"timeZone\":${quote(s.set_text("d:@zone"))}"
+    if w.days == 1 { out.push(",\"resolution\":\"hour\",\"sinceDay\":\"${iso(w.from + s.zone * 60000)[0..10]}\",\"untilDay\":\"${iso(w.from + 86400000 + s.zone * 60000)[0..10]}\",\"sinceTime\":\"${iso(w.from)}\",\"untilTime\":\"${iso(w.from + 86400000)}\"") }
+    else { out.push(",\"resolution\":\"day\",\"sinceDay\":\"${iso(w.from)[0..10]}\",\"untilDay\":\"${iso(w.from + (w.count - 1) * 86400000)[0..10]}\"") }
+    "$out${if filter.starts_with("{") || filter.starts_with("[") { ",\"modelFilter\":$filter" } else { "" }}$more}"
+}
+
+/// Asks machine `i`. The machine in use answers through the settings, the others through their light connection.
+pub fn App.use_send(mut s: App, i: u64, what: str, method: str, payload: str) {
+    let link = s.pages.settings.use.places[i].link
+    if link == std.u64.MAX { s.set_do("use:$what", method, payload); return }
+    let id = s.pages.settings.use.places[i].id.clone()
+    s.fleet_ask(link, "set:$what\t$id", method, payload)
+}
+
+/// `stage` as in `UsePlace`. A reading the reader asked for may not come from an earlier one.
+priv fn App.use_call(mut s: App, i: u64, stage: i64) {
+    let w = s.pages.settings.use.next.clone()
+    s.pages.settings.use.places[i].key = w.key.clone()
+    s.pages.settings.use.places[i].stage = stage
+    s.pages.settings.use.places[i].wrong = ""
+    if stage == 3 { s.use_send(i, "rates/${w.key}", "server.refreshUsageRates", "{}"); return }
+    let sets = if s.pages.settings.use.places[i].link == std.u64.MAX { "{\"usageModelFilter\":${null_or(s.set_raw("s:usageModelFilter"))}}" } else { s.pages.settings.use.places[i].sets.clone() }
+    let more = if stage == 1 { ",\"provisional\":true" } else if s.pages.settings.use.fresh { ",\"awaitRefresh\":true" } else { ",\"awaitRefresh\":true,\"maxStaleMs\":60000" }
+    let payload = s.use_payload(w, sets, more)
+    s.use_send(i, "$stage/${w.key}", "server.getUsageSummary", payload)
+}
+
+/// What the page needs from all machines.
+pub fn App.usage_needs(mut s: App) {
+    if s.set_raw("d:@zone") == "null" || s.set_data("config").is_empty() { return }
+    s.use_places()
+    let days = s.use_days()
+    if !s.pages.settings.asked.contains("use:$days") {
+        s.pages.settings.asked.retain { a => !a.starts_with("use:") }
+        s.pages.settings.asked.push("use:$days")
+        s.pages.settings.use.next = s.use_span()
+        if s.pages.settings.use.now == 0 || s.use_metric() == "limits" { s.pages.settings.use.now = s.now }
+        // Looking again counts as a new question, also for the same days.
+        for i in 0..s.pages.settings.use.places.len() { if s.pages.settings.use.places[i].stage == 0 { s.pages.settings.use.places[i].key = "" } }
+        s.use_count()
+    }
+    let limits = s.use_metric() == "limits"
+    for i in 0..s.pages.settings.use.places.len() {
+        let p = s.pages.settings.use.places[i].clone()
+        if !p.up { continue }
+        if p.link != std.u64.MAX && !p.known {
+            if !p.asked { s.pages.settings.use.places[i].asked = true; s.fleet_ask(p.link, "set:config\t${p.id}", "server.getConfig", "{}") }
+            continue
+        }
+        if p.key != s.pages.settings.use.next.key { s.use_call(i, 1) }
+        if limits && !p.limits_busy && (p.limits_at == 0 || s.now - p.limits_at >= LIMITS_REST) { s.use_limits(i, false) }
+    }
+}
+
+priv fn App.use_limits(mut s: App, i: u64, fresh: bool) {
+    s.pages.settings.use.places[i].limits_busy = true
+    s.use_send(i, "limits", "server.refreshProviders", "{\"limitsOnly\":true,\"fresh\":${yes(fresh)}}")
+}
+
+/// The reader wants it read again, on the machines that are counted.
+pub fn App.use_again(mut s: App) {
+    if s.use_metric() == "limits" {
+        s.pages.settings.use.limits_fresh = true
+        for i in s.use_picked() { if s.pages.settings.use.places[i].up { s.use_limits(i, true) } }
+        return
+    }
+    if s.pages.settings.use.fresh { return }
+    s.pages.settings.use.next = s.use_span()
+    s.pages.settings.use.fresh = true
+    let some = false
+    for i in s.use_picked() { if s.pages.settings.use.places[i].up { s.use_call(i, 3); some = true } }
+    if !some { s.pages.settings.use.fresh = false }
+    s.use_count()
+}
+
+/// An answer of a machine. `what` is the stage and the stretch, "limits" or "config".
+pub fn App.use_heard(mut s: App, what: str, id: str, raw: str) {
+    let i = s.use_at(id)
+    if i == std.u64.MAX { return }
+    if what == "config" {
+        s.pages.settings.use.places[i].known = true
+        s.pages.settings.use.places[i].agents = json_at(raw, "providers")
+        s.pages.settings.use.places[i].hubs = json_at(raw, "usageLimitSources")
+        s.pages.settings.use.places[i].sets = json_at(raw, "settings")
+        s.pages.settings.use.places[i].maps = json_at(raw, "environment.capabilities.usageModelAliases") == "true"
+        return
+    }
+    if what == "price" { if s.pages.settings.use.places[i].link != std.u64.MAX { let v = json_at(raw, "settings"); s.pages.settings.use.places[i].sets = if v.starts_with("{") { v } else { raw.clone() } }; s.price_told(id, true); return }
+    if what == "saved" { let v = json_at(raw, "settings"); s.pages.settings.use.places[i].sets = if v.starts_with("{") { v } else { raw.clone() }; return }
+    if what.starts_with("credit:") { s.use_credited(what[7..what.len()].clone(), raw); return }
+    if what == "limits" {
+        // A machine answers this without its agents, and what it read comes with its configuration.
+        let agents = json_at(raw, "providers")
+        if agents == "[]" { agents = "" }
+        if s.pages.settings.use.places[i].link != std.u64.MAX { if agents.starts_with("[") { s.pages.settings.use.places[i].agents = agents } }
+        else if agents.starts_with("[") { s.pages.settings.data.insert("config.providers", agents) }
+        s.limits_over(i)
+        if s.blood { s.plans_read(id) }
+        return
+    }
+    let cut = what.find("/") ?? return
+    let key: str = what[cut + 1..what.len()].clone()
+    if key != s.pages.settings.use.places[i].key { return }
+    if what.starts_with("rates") { s.use_call(i, 2); return }
+    s.pages.settings.use.places[i].keep(key, raw)
+    if what.starts_with("1") && !use_reading(raw).is_empty() { s.use_call(i, 2) } else { s.pages.settings.use.places[i].stage = 0 }
+    s.use_settle()
+}
+
+pub fn App.use_not(mut s: App, what: str, id: str, why: str) {
+    let i = s.use_at(id)
+    if i == std.u64.MAX { return }
+    if what == "config" { s.pages.settings.use.places[i].wrong = "This environment could not report usage."; return }
+    if what == "price" { s.price_told(id, false); return }
+    if what == "saved" { s.say("Could not save usage access"); return }
+    if what == "limits" { s.limits_over(i); return }
+    if what.starts_with("credit:") { s.use_credit_not(what[7..what.len()].clone(), why); return }
+    let cut = what.find("/") ?? return
+    let key: str = what[cut + 1..what.len()].clone()
+    if key != s.pages.settings.use.places[i].key { return }
+    // Without what it knows, or new prices, it is still asked to read.
+    if what.starts_with("1") || what.starts_with("rates") { s.use_call(i, 2); return }
+    s.pages.settings.use.places[i].stage = 0
+    if s.pages.settings.use.places[i].answer(key).is_empty() { s.pages.settings.use.places[i].wrong = if why.contains("sign-in") { "This connection does not have access to diagnostics and usage." } else { "This environment could not report usage." } }
+    s.use_settle()
+}
+
+priv fn App.limits_over(mut s: App, i: u64) {
+    s.pages.settings.use.places[i].limits_busy = false
+    s.pages.settings.use.places[i].limits_at = s.now
+    for p in s.pages.settings.use.places { if p.limits_busy { return } }
+    s.pages.settings.use.now = s.now
+    s.pages.settings.use.limits_fresh = false
+}
+
+/// Ends the reader's own refresh once every machine is done, and counts again.
+priv fn App.use_settle(mut s: App) {
+    let busy = false
+    for i in s.use_picked() { if s.pages.settings.use.places[i].stage != 0 { busy = true } }
+    if !busy { s.pages.settings.use.fresh = false }
+    s.use_count()
+}
+
+/// Adds up the machines that answered. While none has, what was shown stays, unless something else was chosen.
+pub fn App.use_count(mut s: App) {
+    let hidden = s.use_hidden()
+    let key = s.pages.settings.use.next.key.clone()
+    let sign = "${if s.pages.settings.use.every { "*" } else { joined(s.pages.settings.use.picked, ",") }}|${joined(hidden, ",")}"
+    let list: Vec<UseAnswer> = []
+    let waits = false
+    for i in s.use_picked() {
+        let p: view UsePlace = s.pages.settings.use.places[i]
+        let raw = p.answer(key)
+        if !raw.is_empty() { list.push(UseAnswer { id: p.id.clone(), label: p.label.clone(), raw }) } else if p.bad().is_empty() { waits = true }
+    }
+    if list.is_empty() && waits { if s.pages.settings.use.sign != sign { s.pages.settings.use.have = false }; return }
+    let j = use_join(list, hidden)
+    let w = s.pages.settings.use.next.clone()
+    s.pages.settings.use.sum = use_sum(j.raw, hidden, "", w.from, w.step, w.count)
+    s.pages.settings.use.raw = j.raw.clone()
+    s.pages.settings.use.twice = j.twice.clone()
+    s.pages.settings.use.apart = j.apart.clone()
+    s.pages.settings.use.from = w.from
+    s.pages.settings.use.step = w.step
+    s.pages.settings.use.count = w.count
+    s.pages.settings.use.shown = w.key.clone()
+    s.pages.settings.use.sign = sign
+    s.pages.settings.use.have = true
+}
+
+/// How a machine stands: 0 out of reach or failed, 1 nothing yet, 2 all of it is old, 3 some agents are still read, 4 done.
+pub fn App.use_phase(s: App, i: u64) -> i64 {
+    let u: view Use = s.pages.settings.use
+    let p: view UsePlace = u.places[i]
+    if !p.bad().is_empty() { return 0 }
+    let raw = p.answer(u.next.key)
+    if raw.is_empty() { return 1 }
+    if u.fresh && s.use_metric() != "limits" { return 2 }
+    if p.stage == 0 { 4 } else if use_reading(raw).is_empty() { 2 } else { 3 }
+}
+
+/// Which figures are not final: all of them, or those of some agents.
+pub fn App.use_loading(s: App) -> (bool, Vec<u64>) {
+    let u: view Use = s.pages.settings.use
+    let some: Vec<u64> = []
+    if u.shown != u.next.key { return (true, some) }
+    let hidden = s.use_hidden()
+    let all = false
+    for i in s.use_picked() {
+        let phase = s.use_phase(i)
+        if phase == 1 || phase == 2 { all = true }
+        if phase == 3 { for who in use_reading(u.places[i].answer(u.next.key)) { let at = user_at(who); if at != std.u64.MAX && !hidden.contains(who) && !some.contains(at) { some.push(at) } } }
+    }
+    (all, some)
+}
+
+/// What a machine's row in the menu says.
+pub fn App.use_status(s: App, i: u64) -> str {
+    let u: view Use = s.pages.settings.use
+    let p: view UsePlace = u.places[i]
+    if !p.bad().is_empty() { return "Unavailable" }
+    let raw = p.answer(u.next.key)
+    if !raw.is_empty() { let v = json_i64(raw, "contractVersion"); if v < 4 || v > 6 { return "Update required" } }
+    if !p.up { return "Connecting…" }
+    match s.use_phase(i) {
+        1 => "Scanning…", 2 => "Refreshing…",
+        3 => { let who = use_reading(raw); if who.len() == 1 { "Updating ${user_field(user_at(who[0]), 1)}…" } else { "Updating ${who.len()} providers…" } },
+        _ => "Ready",
+    }
+}
+
+/// Whether no machine that is counted can be asked, so there is nothing to read anew.
+pub fn App.use_shut(s: App) -> bool { for i in s.use_picked() { let p: view UsePlace = s.pages.settings.use.places[i]; if p.up && !p.wrong.contains("access") { return false } }; true }
+
+/// The settings and agents of a machine, wherever it is.
+pub fn App.use_agents(s: App, i: u64) -> str { if s.pages.settings.use.places[i].link == std.u64.MAX { s.set_data("config.providers") } else { s.pages.settings.use.places[i].agents.clone() } }
+
+/// Agents that wait for a yes or no before they are read: machine, instance id and driver.
+pub fn App.use_asks(s: App) -> Vec<(u64, str, str)> {
+    let out: Vec<(u64, str, str)> = []
+    let key = s.pages.settings.use.next.key.clone()
+    for i in s.use_picked() {
+        let raw = s.pages.settings.use.places[i].answer(key)
+        let own = s.pages.settings.use.places[i].link == std.u64.MAX
+        for (_, r) in json_each(json_at(raw, "accessRequests")) {
+            let id = json_text(r, "instanceId")
+            // One answered since, taken away or turned off is not asked about.
+            let kept = if own { json_at(s.set_raw("s:providerInstances"), id) } else { json_field(json_at(s.pages.settings.use.places[i].sets, "providerInstances"), id) }
+            if !json_text(kept, "usageAccess").is_empty() { continue }
+            let there = false
+            for (_, a) in json_each(s.use_agents(i)) { if json_text(a, "instanceId") == id && json_at(a, "enabled") != "false" { there = true } }
+            if there { out.push((i, id, json_text(r, "driver"))) }
+        }
+    }
+    out
+}
+
+/// Saves the reader's answer for every agent on its machine.
+pub fn App.use_allow(mut s: App, ok: bool) {
+    for (i, who, driver) in s.use_asks() {
+        let own = s.pages.settings.use.places[i].link == std.u64.MAX
+        let place = s.pages.settings.use.places[i].id.clone()
+        let word = if ok && !s.pages.settings.use.off.contains("$place\t$who") { "allowed" } else { "denied" }
+        let base = if own { json_at(s.set_raw("s:providerInstances"), who) } else { json_field(json_at(s.pages.settings.use.places[i].sets, "providerInstances"), who) }
+        let next = json_put(if base.starts_with("{") { base } else { "{\"driver\":${quote(driver)}}" }, "usageAccess", quote(word))
+        let payload = "{\"patch\":{},\"providerInstanceMutation\":{\"operation\":\"upsert\",\"instanceId\":${quote(who)},\"instance\":$next}}"
+        if own { s.set_do("access", "server.updateSettings", payload) } else { let link = s.pages.settings.use.places[i].link; s.fleet_ask(link, "set:access\t$place", "server.updateSettings", payload) }
+    }
+}
+
+/// What the machines that are counted say about limits, without the agents the reader took out.
+pub fn App.use_lim_places(s: App) -> Vec<LimPlace> {
+    let hidden = s.use_hidden_drivers()
+    let out: Vec<LimPlace> = []
+    for i in s.use_picked() {
+        let p: view UsePlace = s.pages.settings.use.places[i]
+        let hubs = if p.link == std.u64.MAX { s.set_data("config.usageLimitSources") } else { p.hubs.clone() }
+        out.push(LimPlace { id: p.id.clone(), label: p.label.clone(), agents: s.use_agents(i), hubs }.without(hidden))
+    }
+    out
+}
+
+/// An answer of another machine to something asked here. `what` ends with its id.
+pub fn App.set_far(mut s: App, what: str, raw: str) {
+    let cut = what.find("\t") ?? return
+    let (name, id) = (what[0..cut].clone(), what[cut + 1..what.len()].clone())
+    if s.cron_far(name, id, raw) { return }
+    if name == "access" { s.pages.settings.use.off = []; s.use_heard("saved", id, raw); let i = s.use_at(id); if i != std.u64.MAX { s.pages.settings.use.places[i].key = "" }; return }
+    s.use_heard(name, id, raw)
+}
+
+pub fn App.set_far_not(mut s: App, what: str, why: str) {
+    let cut = what.find("\t") ?? return
+    let (name, id) = (what[0..cut].clone(), what[cut + 1..what.len()].clone())
+    if s.cron_far_not(name, id, why) { return }
+    s.use_not(if name == "access" { "saved" } else { name }, id, why)
+}

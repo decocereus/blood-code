@@ -1,0 +1,271 @@
+/// Looking through what was said: every machine is asked, answers come in their own time, and rows on show do not jump away from under the hand.
+namespace hemo
+
+/// A message that holds what is typed. `when` is its time as the server wrote it.
+pub struct Said { host: str, thread: str, project: str, message: str, reader: bool, text: str, at: i64, when: str, quality: f64, hits: i64, rated: bool }
+
+/// One box that searches messages: the sidebar's, or the palette's.
+pub struct SaidFind {
+    /// What is typed, what was asked, and what the messages on show were found for.
+    typed: str, asked: str, about: str, said: Vec<Said>
+    /// Machines that have not answered, how many were asked and how many could not.
+    waits: Vec<str>, count: u64, failed: u64
+    stream: u64, fresh: bool, locked: bool
+    /// The threads in the order they are shown, how many of them, and the one that goes above threads found only by where they are.
+    order: Vec<str>, shown: u64, lead: str
+    /// The moment threads are rated by, so nothing moves as time passes.
+    since: i64
+}
+
+pub fn SaidFind.new() -> SaidFind { SaidFind { typed: "", asked: "", about: "", said: [], waits: [], count: 0, failed: 0, stream: 0, fresh: false, locked: false, order: [], shown: 0, lead: "", since: 0 } }
+
+pub const SEEK_SIDE: u64 = 0
+pub const SEEK_PAL: u64 = 1
+
+/// Rows more than the most, for what a slow machine found.
+const SEEK_LATE: u64 = 3
+
+/// A long paste searches by how it starts.
+priv fn seek_cut(q: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let t: str = q.trim()
+    for c in t.chars() { let x: u32 = c + 0; n += if x > 0xFFFF { 2 } else { 1 }; if n > 200 { break }; std.text.push_scalar(mut out, x) }
+    out.trim()
+}
+
+pub fn SaidFind.pending(f: SaidFind) -> bool { !f.typed.is_empty() && (f.asked != f.typed || !f.waits.is_empty()) }
+
+pub fn SaidFind.broken(f: SaidFind) -> bool { !f.typed.is_empty() && f.asked == f.typed && f.waits.is_empty() && f.count > 0 && f.failed == f.count }
+
+/// Something else is typed. What was found stays while the new words begin like the old ones or the other way round.
+pub fn App.seek_words(mut s: App, w: u64, query: str) {
+    let q = seek_cut(query)
+    let long = seek_long(q)
+    let had = seek_ask(s.menus.seek.finds[w].about)
+    let now = seek_ask(q)
+    if !long || had.text.is_empty() || now.text.is_empty() || !(now.text.starts_with(had.text) || had.text.starts_with(now.text)) { s.menus.seek.finds[w].said = []; s.menus.seek.finds[w].about = ""; s.menus.seek.finds[w].order = []; s.menus.seek.finds[w].shown = 0; s.menus.seek.finds[w].lead = "" }
+    if !long {
+        s.hang_up(s.menus.seek.finds[w].stream)
+        s.menus.seek.finds[w].typed = ""
+        s.menus.seek.finds[w].asked = ""
+        s.menus.seek.finds[w].waits = []
+        return
+    }
+    if s.menus.seek.finds[w].typed == q { return }
+    s.menus.seek.finds[w].typed = q
+    let more = false
+    for l in s.fleet.links { if l.known { more = true } }
+    s.dom.tell('J', "seek-soon", "$w ${if more { "180" } else { "120" }}")
+}
+
+/// The typing paused: every machine that is there is asked, only for the projects on show.
+pub fn App.seek_go(mut s: App, w: u64) {
+    let q = s.menus.seek.finds[w].typed.clone()
+    if q.is_empty() || s.menus.seek.finds[w].asked == q { return }
+    s.hang_up(s.menus.seek.finds[w].stream)
+    let hosts: Vec<(u64, str, str)> = []
+    let some = w == SEEK_SIDE && !s.menus.scopes.is_empty()
+    for k in 0..s.fleet.links.len() + 1 {
+        if k > 0 && (s.fleet.links[k - 1].tie != .Up || !s.fleet.links[k - 1].known) { continue }
+        let host: str = if k == 0 { "" } else { s.fleet.links[k - 1].id.clone() }
+        let ids = ""
+        if some { for p in s.projects { if p.host == host && s.menus.scopes.contains(p.id) { if !ids.is_empty() { ids.push(",") }; ids.push(quote(p.id)) } }; if ids.is_empty() { continue } }
+        hosts.push((k, host, if some { ",\"projectIds\":[$ids]" } else { "" }))
+    }
+    let f = SaidFind { waits: [h.1.clone() for h in hosts], count: hosts.len(), failed: 0, fresh: true, locked: false, asked: q.clone(), ..s.menus.seek.finds[w].clone() }
+    s.menus.seek.finds[w] = move f
+    for (k, host, only) in hosts {
+        let ask = "{\"query\":${quote(q)}$only}"
+        if k == 0 { let id = s.ask("menus:seek:$w:$q", "orchestration.searchThreads", ask); s.menus.seek.finds[w].stream = id }
+        else { s.fleet_ask(k - 1, "said:$host\n$w:$q", "orchestration.searchThreads", ask) }
+    }
+}
+
+/// `about` is the box and what it asked for.
+priv fn App.seek_box(s: App, about: str, host: str) -> u64 {
+    let cut = about.find(":") ?? return std.u64.MAX
+    let w = about[0..cut].parse_u64() ?? std.u64.MAX
+    if w >= s.menus.seek.finds.len() || s.menus.seek.finds[w].asked != about[cut + 1..about.len()] || !s.menus.seek.finds[w].waits.contains(host) { std.u64.MAX } else { w }
+}
+
+pub fn App.seek_heard(mut s: App, about: str, host: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let w = s.seek_box(about, host)
+    if w == std.u64.MAX { return }
+    let found: Vec<Said> = []
+    let list = v.field("matches")?
+    while list.next_elem()? is .Some(m) {
+        let when: str = m.str_or("messageCreatedAt", "")?
+        let quality = m.f64_or("quality", -1.0)?
+        found.push(Said { host: host.clone(), thread: m.str_or("threadId", "")?, project: m.str_or("projectId", "")?, message: m.str_or("messageId", "")?, reader: m.str_or("source", "")? == "user", text: m.str_or("snippet", "")?, at: iso_ms(when), when, quality: if quality < 0.0 { 1.0 } else { quality }, hits: m.i64_or("hits", 1)?, rated: quality >= 0.0 })
+    }
+    s.seek_first(w)
+    for x in found { s.menus.seek.finds[w].said.push(x.clone()) }
+    s.seek_done(w, host)
+}
+
+/// The first answer takes the place of what was on show.
+priv fn App.seek_first(mut s: App, w: u64) {
+    if !s.menus.seek.finds[w].fresh { return }
+    s.menus.seek.finds[w].fresh = false
+    if s.menus.seek.finds[w].about != s.menus.seek.finds[w].asked { s.menus.seek.finds[w].order = []; s.menus.seek.finds[w].shown = 0; s.menus.seek.finds[w].lead = ""; s.menus.seek.finds[w].since = s.now }
+    s.menus.seek.finds[w].about = s.menus.seek.finds[w].asked.clone()
+    s.menus.seek.finds[w].said = []
+    if s.menus.seek.finds[w].waits.len() > 1 { s.dom.tell('J', "seek-lock", "$w 250") }
+}
+
+priv fn App.seek_done(mut s: App, w: u64, host: str) {
+    s.menus.seek.finds[w].waits = [h.clone() for h in s.menus.seek.finds[w].waits if h != host]
+    s.seek_order(w)
+    if s.menus.seek.finds[w].waits.is_empty() { s.menus.seek.finds[w].locked = true }
+    s.list_old = true
+}
+
+pub fn App.seek_missed(mut s: App, about: str, host: str) {
+    let w = s.seek_box(about, host)
+    if w == std.u64.MAX { return }
+    s.menus.seek.finds[w].failed += 1
+    if s.menus.seek.finds[w].waits.len() == 1 { s.seek_first(w) }
+    s.seek_done(w, host)
+}
+
+pub fn App.seek_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } { s.seek_heard(kind[11..kind.len()].clone(), "", v)? }
+
+pub fn App.seek_failed(mut s: App, kind: str) { s.seek_missed(kind[11..kind.len()].clone(), "") }
+
+// Threads as they are searched
+
+/// Top-level conversations: no side chats, helpers or what is archived.
+pub fn App.seek_listed(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.threads.len() { let t: view Thread = s.threads[i]; if !t.archived && !t.beside() { out.push(i) } }
+    out
+}
+
+/// One thread with everything it is found by.
+pub fn App.seek_of(s: App, i: u64) -> SeekItem {
+    let t: view Thread = s.threads[i]
+    let p = s.project(t.project)
+    let many = false
+    for l in s.fleet.links { if l.known { many = true } }
+    let x = SeekThread { id: t.id.clone(), title: t.title.clone(), branch: t.branch.clone(), project: if p == std.u64.MAX { "" } else { s.projects[p].title.clone() }, machine: if many { s.machine_name(t.host) } else { "" }, pulls: [], issues: [], active: t.ranked_at(), opens: t.opens, opened: t.looked, scored: if t.opened > 0 { t.opened } else { -1 }, picks: t.picks.clone(), automated: t.said > 0 && t.wrote < 0 && t.looked == 0, settled: t.settled, pinned: t.pinned }
+    let ties = s.ties_of(t.id)
+    // The title of only the three newest pull requests counts: one that watches dozens would fit almost any word.
+    let ages: Vec<(str, u64)> = []
+    for k in 0..ties.pulls.len() { let when = ""; if ties.pulls[k].snapshot is .Some(l) { if l.updatedAt is .Some(u) { when = u.clone() } }; ages.push((when, k)) }
+    ages.sort_by { a, b => match std.text.cmp(b.0, a.0) { .Equal => a.1.cmp(b.1), o => o } }
+    for n in 0..ages.len() {
+        let l: view PullTie = ties.pulls[ages[n].1]
+        x.pulls.push(SeekPull { number: l.number, title: if n < 3 { if l.snapshot is .Some(look) { look.title.clone() } else { "" } } else { "" }, links: ["${l.repository}#${l.number}", l.url.clone()] })
+    }
+    for l in ties.tickets { x.issues.push(SeekIssue { key: l.displayKey.clone(), title: l.title.clone(), scope: l.scope.clone(), url: l.url.clone() }) }
+    seek_item(x)
+}
+
+pub fn seek_key(host: str, thread: str) -> str { "$host\n$thread" }
+
+/// The message a thread was found by in a box, or the end.
+pub fn SaidFind.of(f: SaidFind, key: str) -> u64 { for i in 0..f.said.len() { if seek_key(f.said[i].host, f.said[i].thread) == key { return i } }; std.u64.MAX }
+
+/// Ranks what came in. Until it is locked everything finds its place; then rows on show stay where they are.
+priv fn App.seek_order(mut s: App, w: u64) {
+    let ranked: Vec<str> = []
+    let leads: Vec<str> = []
+    {
+        let f: view SaidFind = s.menus.seek.finds[w]
+        let a = seek_ask(f.about)
+        let q = seek_threads_ask(a)
+        let list: Vec<SeekSaid> = []
+        let from: Vec<u64> = []
+        for i in 0..f.said.len() {
+            let m: view Said = f.said[i]
+            let t = s.thread_at(m.thread)
+            // Machines with the same thread: only the one it is listed under counts.
+            if t == std.u64.MAX || s.threads[t].host != m.host || s.threads[t].archived || s.threads[t].beside() { continue }
+            if w == SEEK_SIDE && s.scoped([t]).is_empty() { continue }
+            list.push(SeekSaid { thread: s.seek_of(t), reader: m.reader, quality: m.quality, hits: m.hits, at: m.when.clone() })
+            from.push(i)
+        }
+        for k in seek_said(a, list, f.since, w == SEEK_PAL, w == SEEK_PAL) {
+            let m: view Said = f.said[from[k]]
+            let key = seek_key(m.host, m.thread)
+            if ranked.contains(key) { continue }
+            if m.quality >= 0.8 && m.thread != s.open && (w == SEEK_PAL || seek_thread(q, list[k].thread, f.since, false, false).is_none()) { leads.push(key.clone()) }
+            ranked.push(key)
+        }
+    }
+    let most: u64 = if w == SEEK_PAL { 10 } else { 1000000 }
+    let f = s.menus.seek.finds[w].clone()
+    let lead = ""
+    for k in ranked { if lead.is_empty() && (if f.locked { k == f.lead } else { leads.contains(k) }) { lead = k.clone() } }
+    s.menus.seek.finds[w].lead = lead
+    if !f.locked { s.menus.seek.finds[w].shown = if ranked.len() < most { ranked.len() } else { most }; s.menus.seek.finds[w].order = move ranked; return }
+    let (order, shown) = seek_kept(f.order, f.shown, ranked, most)
+    s.menus.seek.finds[w].order = move order
+    s.menus.seek.finds[w].shown = shown
+}
+
+/// Rows on show keep their places, the rest follow in their order, and what just arrived gets a little room.
+pub fn seek_kept(was: Vec<str>, shown: u64, ranked: Vec<str>, most: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    for i in 0..shown { if i < was.len() && ranked.contains(was[i]) { out.push(was[i].clone()) } }
+    let kept = out.len()
+    let news: u64 = 0
+    for k in ranked { if out.contains(k) { continue }; if !was.contains(k) { news += 1 }; out.push(k.clone()) }
+    let n = kept + if news < SEEK_LATE { news } else { SEEK_LATE }
+    if n < most { n = most }
+    if n > most + SEEK_LATE { n = most + SEEK_LATE }
+    if n > out.len() { n = out.len() }
+    (out, n)
+}
+
+/// `lead` goes right above the first other row found only by where it is, and never down.
+pub fn seek_led(rows: Vec<str>, lead: str, around: Vec<str>) -> Vec<str> {
+    let to = std.u64.MAX
+    let from = std.u64.MAX
+    for i in 0..rows.len() { if rows[i] == lead { from = i } else if to == std.u64.MAX && around.contains(rows[i]) { to = i } }
+    if to == std.u64.MAX || (from != std.u64.MAX && from < to) { return rows.clone() }
+    let out: Vec<str> = []
+    for i in 0..rows.len() { if i == to { out.push(lead.clone()) }; if i != from { out.push(rows[i].clone()) } }
+    out
+}
+
+// Opening a message that was found
+
+/// The words to find in the thread: all of them where the line holds them together, else the longest one, as the line writes it.
+pub fn seek_find_for(m: Said, query: str) -> (str, u64, u64) {
+    let a = seek_ask(query)
+    let f = seek_field(m.text)
+    let whole: Vec<(u64, u64)> = []
+    if a.exact { whole = seek_places(a, f) } else if !m.rated || m.quality >= 1.25 { let one = seek_asked_again(a.text, true); if one.tokens.len() > 0 { whole = seek_places(one, f) } }
+    if whole.len() > 0 { return (m.text[whole[0].0..whole[0].1].clone(), whole[0].0, whole[0].1) }
+    let words: Vec<(u64, u64)> = []
+    for i in 0..a.tokens.len() { words.push((a.tokens[i].t.len(), i)) }
+    words.sort_by { x, y => match y.0.cmp(x.0) { .Equal => x.1.cmp(y.1), o => o } }
+    let first = ""
+    for (_, i) in words {
+        let w = ""
+        for c in a.tokens[i].t { std.text.push_scalar(mut w, c) }
+        if !seek_long(w) { continue }
+        if first.is_empty() { first = w.clone() }
+        let one = seek_asked_again(w, false)
+        let at = seek_places(seek_asked_again(w, true), f)
+        if at.is_empty() { at = seek_places(one, f) }
+        if !at.is_empty() { return (m.text[at[0].0..at[0].1].clone(), at[0].0, at[0].1) }
+    }
+    (if first.is_empty() { query.clone() } else { first }, 0, 0)
+}
+
+/// Opens the thread with find on the words, at the message they were found in.
+pub fn App.seek_open_at(mut s: App, m: Said, query: str) {
+    let (words, from, to) = seek_find_for(m, query)
+    s.select(m.thread)
+    s.find_open()
+    let near = ""
+    if to > from {
+        let a = m.text.floor_char_boundary(if from > 120 { from - 120 } else { 0 })
+        let z = m.text.floor_char_boundary(if to + 120 < m.text.len() { to + 120 } else { m.text.len() })
+        near = ",\"near\":{\"before\":${quote(m.text[a..from].clone())},\"after\":${quote(m.text[to..z].clone())}}"
+    }
+    s.hunt_from(words, if m.message.is_empty() { "" } else { ",\"start\":{\"entryId\":${quote(m.message)},\"occurrence\":0$near}" })
+}

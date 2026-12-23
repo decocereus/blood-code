@@ -1,0 +1,448 @@
+/// The parts of a project's page that ask its machine: actions, icons, repositories, the commands of its worktrees, and its checkouts. After T3 Code (MIT, T3 Tools Inc.).
+namespace hemo
+
+/// Whether this device may do something on the open machine. Until it said, the server decides.
+pub fn App.may_here(s: App, scope: str) -> bool {
+    let here = s.machine_id()
+    for p in s.update.places { if p.id == here { return p.may.is_empty() || p.may.contains(",$scope,") } }
+    true
+}
+
+/// What the page needs from the machine, asked once and again when a window asks for something else.
+pub fn App.home_needs(mut s: App) {
+    let id = s.pages.settings.scope.clone()
+    if s.pages.settings.folds.contains("bring") { s.set_need("bring", "agentSessions.scan", "{}") }
+    let i = s.project(id)
+    if i == std.u64.MAX || !s.projects[i].host.is_empty() { return }
+    let root = s.projects[i].root.clone()
+    if json_at(s.projects[i].raw, "isScratch") != "true" {
+        for k in s.project_kin(id) {
+            if !s.projects[k].host.is_empty() { continue }
+            let (one, dir) = (s.projects[k].id.clone(), s.projects[k].root.clone())
+            s.set_need("repos:$one", "workspace.listFolders", "{\"projectId\":${quote(one)}}")
+            s.set_need("scan:$one", "workspace.scanFolders", "{\"workspaceRoot\":${quote(dir)}}")
+            s.set_need("layout:$one", "workspace.layoutCommands", "{\"projectId\":${quote(one)}}")
+        }
+        s.set_need("t3file:$id", "projects.readFile", "{\"cwd\":${quote(root)},\"relativePath\":\"t3.json\"}")
+    }
+    if s.kit.layer == "menu:set-project-file" { let q: str = s.typed("home:find", "").trim(); s.set_need("pics:$id:$q", "projects.searchEntries", "{\"cwd\":${quote(root)},\"query\":${quote(q)},\"limit\":200,\"kind\":\"file\",\"imageOnly\":true}") }
+    if s.kit.layer == "menu:set-folder" { let at = s.kit.about.clone(); let k = s.project(at); if k != std.u64.MAX { let base = s.projects[k].root.clone(); let dir = path_ends(s.typed("home:path", home_above(base))).0; if !dir.is_empty() { s.set_need("dir:$dir", "filesystem.browse", "{\"partialPath\":${quote(dir)},\"cwd\":${quote(base)}}") } } }
+}
+
+/// What failed without being asked for by hand: it is shown where it belongs, not as a notice.
+pub fn App.home_ended(mut s: App, kind: str, why: str) -> bool {
+    if kind.starts_with("home:pic:") || kind.starts_with("home:thumb:") { return true }
+    if kind.starts_with("home:bring:") { s.bring_refused(); return true }
+    if s.app_ended(kind, why) { return true }
+    if !kind.starts_with("settings:got:") { return false }
+    let name: str = kind[13..kind.len()].clone()
+    for lead in ["repos:", "scan:", "layout:", "t3file:", "pics:", "dir:", "bring"] { if name.starts_with(lead) { s.settings_refused(kind, why); return true } }
+    false
+}
+
+pub fn App.home_did(mut s: App, name: str) -> bool {
+    if name.starts_with("folder:") { s.set_again("repos:${name[7..name.len()]}"); if s.kit.layer == "menu:set-folder" { s.close_layer() }; return true }
+    if name.starts_with("approve:") { let id: str = name[8..name.len()].clone(); s.set_again("layout:$id"); return true }
+    if name == "project:icon" { s.pics_again(s.pages.settings.scope); return true }
+    name.starts_with("project:")
+}
+
+// Pictures of projects
+
+/// Asks for the picture a project's files hold, for every project without an icon of its own.
+pub fn App.pics_paint(mut s: App) {
+    if s.lost || s.shell == 0 { return }
+    s.app_paint()
+    for i in 0..s.projects.len() {
+        let p: view Project = s.projects[i]
+        if !p.icon.kind.is_empty() || p.root.is_empty() { continue }
+        let key = "pic:${p.host}:${p.id}"
+        let known = s.pages.settings.pics.get(key) ?? "?"
+        if known != "?" { if s.projects[i].pic != known { s.projects[i].pic = known; s.list_old = true }; continue }
+        let (there, link) = s.project_link(p)
+        if !there { continue }
+        let root = p.root.clone()
+        s.pages.settings.pics.insert(key.clone(), "")
+        let load = "{\"resource\":{\"_tag\":\"project-favicon\",\"cwd\":${quote(root)}}}"
+        if link == std.u64.MAX { let _ = s.ask("home:$key", "assets.createUrl", load) } else { s.fleet_ask(link, "home:$key", "assets.createUrl", load) }
+    }
+}
+
+priv fn App.pics_again(mut s: App, id: str) { for i in s.project_kin(id) { let key = "pic:${s.projects[i].host}:${s.projects[i].id}"; let _ = s.pages.settings.pics.remove(key); s.projects[i].pic = "" } }
+
+/// An address of a picture, a step of an import, or the change of a project on another machine.
+pub fn App.home_answer(mut s: App, what: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if what.starts_with("home:bring:") { let raw = std.text.from_utf8_lossy(v.raw()?); s.bring_answer(what[11..what.len()].clone(), raw); return }
+    if !what.starts_with("home:pic:") && !what.starts_with("home:thumb:") { return }
+    let key: str = what[5..what.len()].clone()
+    let path = v.str_or("relativeUrl", "")?
+    let from: str = key[4..key.rfind(":") ?? key.len()].clone()
+    let host: str = if key.starts_with("pic:") { from } else { "" }
+    if !path.is_empty() { s.dom.tell('J', "home-pic", "$key\n$host\n$path") }
+}
+
+// Actions
+
+/// The scripts a checkout's t3.json offers that its project has not. `.None` when the file does not parse.
+pub fn scripts_of(file: str, have: Vec<Act>) -> Option<Vec<Act>> {
+    let text: str = file.trim()
+    if text.is_empty() { return .Some([]) }
+    if !text.starts_with("{") || json_each(text).is_empty() && text.replace(" ", "").replace("\n", "") != "{}" { return .None }
+    let out: Vec<Act> = []
+    for (_, raw) in json_each(json_at(text, "scripts")) {
+        let a = read_act(raw)
+        if a.name.trim().is_empty() || a.command.trim().is_empty() { return .None }
+        if a.icon.is_empty() { a.icon = "play" }
+        if a.url.is_empty() { a.auto = false }
+        a.id = ""
+        let there = false
+        for h in have { if h.command == a.command || lower(h.name) == lower(a.name) { there = true } }
+        if !there { out.push(move a) }
+    }
+    .Some(out)
+}
+
+priv fn App.home_file(s: App, id: str) -> str { let raw = s.set_data("t3file:$id"); if raw.is_empty() || json_at(raw, "truncated") == "true" { "" } else { json_text(raw, "contents") } }
+
+pub fn App.v_actions(s: App, place: str) -> str {
+    let own = place != "*"
+    let key = "s:defaultProjectScripts"
+    let list = s.acts_of(place)
+    let can = s.may_here("settings:write") && !s.kit.asks.contains("${s.menus.acts.saving}")
+    let off = if can { "" } else { " disabled=\"\"" }
+    let rows = ""
+    for a in list {
+        let marks = ""
+        for (on, word, more) in [(a.setup, "setup", ""), (a.settle, "on settle", ""), (!a.url.is_empty(), "preview · desktop only", " max-sm:hidden")] { if on { marks.push("<span class=\"shrink-0 rounded-sm border border-border/60 px-1.5 py-px text-2xs font-normal text-muted-foreground$more\">$word</span>") } }
+        let title = "<span class=\"flex min-w-0 items-center gap-2\">${act_icon(a.icon, "size-4 shrink-0 text-muted-foreground")}<span dir=\"auto\" class=\"min-w-0 truncate\">${esc(a.name)}</span>$marks</span>"
+        let tools = "${if a.keys.is_empty() { "" } else { "<span class=\"text-xs text-muted-foreground\">${esc(keys_said(a.keys))}</span>" }}<span class=\"flex shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100\">${v_button("ghost-muted:icon-xs", "menu-home-act", "$place\t${a.id}", "aria-label=\"Edit ${esc(a.name)}\"$off", icon("settings", "size-3.5"))}</span>"
+        rows.push("<div class=\"group\">${v_line("action-${esc(a.id)}", title, "", "<code class=\"block max-w-full truncate font-mono\">${esc(a.command)}</code>", tools, "", false)}</div>")
+    }
+    if list.is_empty() { rows = "<p class=\"px-3 py-2 text-base text-muted-foreground sm:px-4 sm:text-sm\">No actions configured.</p>" }
+    let add = v_line("add-action", "<span class=\"inline-flex items-center gap-2\">${icon("plus", "size-3.5 text-muted-foreground")}Add action</span>", s.v_marks(key, "Add action"), if own { "Runs in this checkout or its worktree, with an optional shortcut." } else { "Runs in each project's checkout or worktree, with an optional shortcut." }, v_button("outline:sm", "menu-home-act", "$place\t", off, "${icon("plus", "size-3.5")}Add"), "", false)
+    let tools = if own { "" } else { "\tInherited by every project on this environment unless overridden." }
+    let bad = ""
+    if own {
+        match scripts_of(s.home_file(place), list) {
+            .Some(more) => if !more.is_empty() { tools = v_button("ghost:xs", "menu-set-scripts", "", "id=\"import-scripts\" aria-haspopup=\"menu\"$off", "Import scripts${icon("chevron-down", "size-3.5")}") },
+            .None => { bad = v_line("", "<span class=\"text-warning-foreground\">t3.json is invalid</span>", "", "A t3.json exists in this checkout but fails to parse, so every action and icon it declares is ignored. Check the JSON syntax.", "", "", false) },
+        }
+    }
+    v_part("project-actions", if own { "Actions" } else { "Default actions" }, tools, "$rows$add$bad", false)
+}
+
+pub fn App.v_import_menu(s: App) -> str {
+    let id = s.pages.settings.scope.clone()
+    let rows = "<div class=\"px-2 py-1.5 text-xs font-medium text-muted-foreground\">Import from t3.json</div><p class=\"px-2 pb-2 text-pretty text-sm text-muted-foreground\">Add actions declared by this checkout without editing them first.</p><div class=\"mx-2 my-1 h-px bg-border\"></div>"
+    let n: i64 = 0
+    if scripts_of(s.home_file(id), s.acts_of(id)) is .Some(more) {
+        for a in more { rows.push("<div role=\"menuitem\" tabindex=\"-1\" data-act=\"home-import\" data-id=\"$n\" class=\"flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none data-highlighted:bg-accent hover:bg-accent\">${act_icon(a.icon, "size-4 shrink-0")}<div class=\"min-w-0 flex-1\"><div dir=\"auto\" class=\"w-fit max-w-full truncate font-medium\">${esc(a.name)}</div><div class=\"truncate font-mono text-muted-foreground\">${esc(a.command)}</div></div></div>"); n += 1 }
+    }
+    s.v_menu_end("<div data-set-menu=\"\" style=\"width:300px\">$rows</div>", 110 + n * 48)
+}
+
+// The icon
+
+priv fn App.home_mark_open(mut s: App) {
+    let i = s.project(s.pages.settings.scope)
+    if i == std.u64.MAX { return }
+    let p = s.projects[i].clone()
+    let g = Grp.new()
+    g.name = p.title.clone(); g.was = p.title.clone(); g.bare = false; g.color = project_color(p.title); g.letters = monogram_of(p.title)
+    if !p.icon.kind.is_empty() {
+        g.kind = p.icon.kind.clone()
+        if !p.icon.color.is_empty() { g.color = p.icon.color.clone() }
+        match g.kind { "emoji" => { g.emoji = p.icon.name.clone() }, "monogram" => { g.letters = p.icon.name.clone(); g.was = p.icon.name.clone() }, _ => { g.icon = p.icon.name.clone(); g.saved = g.icon.clone() } }
+    }
+    if !EMOJI_SETS.contains(g.emoji) { g.own = g.emoji.clone() }
+    s.menus.grp = move g
+    s.show_layer("menu:set-project-icon", "")
+}
+
+pub fn App.v_home_mark(s: App) -> str {
+    let g: view Grp = s.menus.grp
+    let i = s.project(s.pages.settings.scope)
+    if i == std.u64.MAX { return "" }
+    let p = s.projects[i].clone()
+    let ok = g.ok()
+    p.icon = if ok { g.mark() } else { Icon { kind: "monogram", name: monogram_of(p.title), color: g.color.clone() } }
+    let words = match p.icon.kind { "emoji" => "Emoji", "monogram" => "Monogram", _ => { let out = ""; for w in p.icon.name.split("-") { if !w.is_empty() { out.push("${if out.is_empty() { "" } else { " " }}${upper(w[0..1].clone())}${w[1..w.len()]}") } }; out } }
+    let shown = project_mark(p, false).replace("size-4", if p.icon.kind == "monogram" { "size-8" } else { "size-6" })
+    let head = "<div class=\"flex items-center gap-3 rounded-xl border bg-muted/40 p-3\"><span class=\"flex size-11 shrink-0 items-center justify-center rounded-lg border bg-background\">$shown</span><div class=\"min-w-0\"><div class=\"truncate text-sm font-medium\" dir=\"auto\">${esc(p.title)}</div><div class=\"truncate text-xs text-muted-foreground\">${esc(words)}</div></div></div>"
+    v_form("Choose project icon", "Choose an icon, emoji, or monogram.", "<div data-home-mark=\"\" class=\"space-y-4\">$head${v_mark_picker(g)}</div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "home-mark-save", "", if ok { "" } else { "disabled=\"\"" }, "Save icon")}")
+}
+
+/// Images of the project, best match first, as far as the machine found them.
+pub fn App.home_pics(s: App) -> Vec<str> {
+    let id = s.pages.settings.scope.clone()
+    let q: str = s.typed("home:find", "").trim()
+    let raw = s.set_data("pics:$id:$q")
+    [json_text(e, "path") for (_, e) in json_each(json_at(raw, "entries"))]
+}
+
+pub fn App.v_home_file(s: App) -> str {
+    let id = s.pages.settings.scope.clone()
+    let q: str = s.typed("home:find", "").trim()
+    let raw = s.set_data("pics:$id:$q")
+    let wrong = s.pages.settings.wrong.get("pics:$id:$q") ?? ""
+    let list = s.home_pics()
+    let rows = ""
+    let hot = s.typed("home:hot", "")
+    if !list.contains(hot) && !list.is_empty() { hot = list[0].clone() }
+    for path in list { rows.push("<div role=\"option\" aria-selected=\"${yes(path == hot)}\" data-act=\"home-pic\" data-id=\"${esc(path)}\" class=\"flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none hover:bg-accent${if path == hot { " bg-accent" } else { "" }}\"><span class=\"relative flex size-8 shrink-0 items-center justify-center\">${icon("file-image", "size-4 text-muted-foreground")}${s.v_thumb(path)}</span><span class=\"min-w-0 flex-1\"><span class=\"block truncate\" dir=\"auto\">${esc(base_of(path))}</span><span class=\"block truncate text-xs text-muted-foreground\" dir=\"ltr\">${esc(path)}</span></span></div>") }
+    let empty = if !wrong.is_empty() { esc(wrong) } else if raw.is_empty() { if q.is_empty() { "Indexing project files…" } else { "Searching project files…" } } else if q.is_empty() { "No image files found." } else { "No matching image files." }
+    let body = "<div class=\"space-y-2\" data-home-pics=\"${esc(s.project_root(id))}\">${s.v_typed("home:find", "", "Search image files…", false)}<div class=\"h-80 overflow-y-auto\" role=\"listbox\" aria-label=\"${esc(s.project_named(id))}\" data-set-fade=\"\">${if rows.is_empty() { "<p class=\"py-10 text-center text-sm text-muted-foreground\">$empty</p>" } else { "<div class=\"px-2 py-1.5 text-xs font-medium text-muted-foreground\" dir=\"auto\">${esc(s.project_named(id))}</div>$rows" }}</div></div>"
+    v_form("Choose project icon", "", body, "${if s.pages.settings.desktop { v_button("ghost:default", "home-pic-desk", "", "", "Open in Finder") } else { "" }}${v_button("outline:default", "layer-close", "", "", "Close")}${v_button("default:default", "home-pic", hot, if hot.is_empty() || list.is_empty() { "disabled=\"\"" } else { "" }, "Select icon")}")
+}
+
+priv fn App.v_thumb(s: App, path: str) -> str {
+    let url = s.pages.settings.pics.get("thumb:${s.project_root(s.pages.settings.scope)}/$path") ?? ""
+    if url.is_empty() { "<span data-home-thumb=\"${esc(path)}\" class=\"absolute inset-0\"></span>" } else { "<img alt=\"\" decoding=\"async\" src=\"${esc(url)}\" class=\"absolute max-h-8 max-w-8 rounded-sm bg-popover object-contain\">" }
+}
+
+pub fn App.project_root(s: App, id: str) -> str { let i = s.project(id); if i == std.u64.MAX { "" } else { s.projects[i].root.clone() } }
+
+// Repositories
+
+/// Within the project's folder as a relative path, else as it is.
+pub fn folder_said(path: str, root: str) -> str { let lead = "$root/"; if path.starts_with(lead) && path.len() > lead.len() { path[lead.len()..path.len()].clone() } else { path.clone() } }
+
+/// The folders of a workspace file that the project has not.
+pub fn folders_offered(have: str, found: str) -> Vec<(str, str)> {
+    let seen = [json_text(f, "path") for (_, f) in json_each(have)]
+    let out: Vec<(str, str)> = []
+    for (_, f) in json_each(found) {
+        let path = json_text(f, "path")
+        if json_text(f, "source") != "code-workspace" || seen.contains(path) { continue }
+        seen.push(path.clone())
+        let name: str = json_text(f, "name").trim()
+        out.push((path.clone(), if name.is_empty() { path } else { name }))
+    }
+    out
+}
+
+/// Where folders are listed first: beside the project.
+pub fn home_above(root: str) -> str { let cut = root.rfind("/") ?? return "$root/"; root[0..cut + 1].clone() }
+
+/// The folder a typed path adds: one the list names, the listed one itself, or any absolute path.
+pub fn folder_typed(query: str, listed: str) -> Option<(str, str)> {
+    let q: str = query.trim()
+    if q.is_empty() { return .None }
+    let (dir, leaf) = path_ends(q)
+    let path = ""
+    if leaf.is_empty() { path = json_text(listed, "parentPath") } else { for (_, e) in json_each(json_at(listed, "entries")) { if json_text(e, "name") == leaf { path = json_text(e, "fullPath") } } }
+    if path.is_empty() && q.starts_with("/") { path = q.clone() }
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let name = base_of(path).trim()
+    if path.is_empty() || name.is_empty() || path == "/" { return .None }
+    .Some((path, name))
+}
+
+priv fn v_pill(kind: str, word: str) -> str { "<span class=\"${esc(css(match kind { "warning" => "badge_warning", _ => "badge_small" }))}${match kind { "good" => " bg-success/8 text-success-foreground dark:bg-success/16", "plain" => " border-input bg-background text-foreground dark:bg-input/32", _ => "" }}\">$word</span>" }
+
+pub fn App.v_repos(s: App, kin: Vec<u64>) -> str {
+    let body = ""
+    for k in kin {
+        let p: view Project = s.projects[k]
+        if json_at(p.raw, "isScratch") == "true" { continue }
+        let here = p.host.is_empty()
+        let raw = s.set_data("repos:${p.id}")
+        let list = json_at(if raw.is_empty() { p.raw.clone() } else { raw.clone() }, if raw.is_empty() { "trackedFolders" } else { "folders" })
+        let wrong = s.pages.settings.wrong.get("repos:${p.id}") ?? ""
+        let wait = here && raw.is_empty() && wrong.is_empty() || !s.pages.settings.asked.contains("repos:${p.id}")
+        let off = if !here || wait || s.set_busy("folder:${p.id}") || !s.may_here("orchestration:operate") { " disabled=\"\"" } else { "" }
+        let n: i64 = 0
+        let rows = ""
+        for (_, f) in json_each(list) {
+            n += 1
+            let (path, name, state) = (json_text(f, "path"), json_text(f, "name"), json_text(f, "state"))
+            let pill = match state { "git" => v_pill("plain", "Git repository"), "plain" => v_pill("plain", "Folder"), "missing" => v_pill("warning", "Missing"), _ => "" }
+            let drop = if json_at(f, "discovered") == "true" { "" } else { v_button("ghost:xs", "home-untrack", "${p.id}\t$path", "aria-label=\"Remove ${esc(name)} from the project\"$off", "Remove") }
+            rows.push(v_line("", "<span class=\"flex min-w-0 items-center gap-2\"><span class=\"min-w-0 truncate\" dir=\"auto\">${esc(name)}</span>$pill</span>", "", "<code class=\"block max-w-full truncate font-mono\">${esc(folder_said(path, p.root))}</code>", drop, "", false))
+        }
+        if n == 0 { rows = "<p class=\"px-3 py-2 text-base text-muted-foreground sm:px-4 sm:text-sm\">Repositories inside this folder are part of the project as soon as they are there. Add a folder to bring in one from somewhere else.</p>" }
+        for (path, name) in folders_offered(list, json_at(s.set_data("scan:${p.id}"), "folders")) { rows.push(v_line("", "<span class=\"flex min-w-0 items-center gap-2\"><span class=\"min-w-0 truncate text-muted-foreground\" dir=\"auto\">${esc(name)}</span>${v_pill("plain", "In workspace file")}</span>", "", "<code class=\"block max-w-full truncate font-mono\">${esc(folder_said(path, p.root))}</code>", v_button("ghost:xs", "home-track", "${p.id}\t$path\t$name", "aria-label=\"Add ${esc(name)} to the project\"$off", "Add"), "", false)) }
+        if !wrong.is_empty() { rows.push("<p role=\"alert\" class=\"px-3 py-2 text-xs text-warning-foreground sm:px-4\">${esc(wrong)}</p>") }
+        body.push("${v_line("", "<span dir=\"auto\">${esc(if here { s.machine.clone() } else { s.machine_name(p.host) })}</span>", "", "<span dir=\"ltr\">${esc(p.root)}</span>", v_button("outline:xs", "menu-set-folder", p.id, if n >= 128 { " disabled=\"\"" } else { off }, "${icon("plus", "size-3.5")}Add folder"), "", false)}$rows")
+    }
+    if body.is_empty() { "" } else { v_part("project-repositories", "Repositories", "", body, false) }
+}
+
+pub fn App.v_folder_form(s: App, id: str) -> str {
+    let root = s.project_root(id)
+    let q = s.typed("home:path", home_above(root))
+    let (dir, leaf) = path_ends(q)
+    let raw = s.set_data("dir:$dir")
+    let wrong = s.pages.settings.wrong.get("dir:$dir") ?? ""
+    let look = "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-start text-sm outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    let rows = ""
+    let up = pal_above(dir)
+    if !up.is_empty() { rows.push("<button type=\"button\" class=\"$look\" data-act=\"home-dir\" data-id=\"${esc(up)}\">${icon("folder", "size-4 shrink-0 text-muted-foreground")}..</button>") }
+    let n: i64 = 0
+    let low = lower(leaf)
+    for (_, e) in json_each(json_at(raw, "entries")) {
+        let name = json_text(e, "name")
+        if !lower(name).starts_with(low) || (name.starts_with(".") && !low.starts_with(".")) { continue }
+        n += 1
+        if n <= 100 { rows.push("<button type=\"button\" class=\"$look\" data-act=\"home-dir\" data-id=\"${esc("$dir$name/")}\">${icon("folder", "size-4 shrink-0 text-muted-foreground")}<span class=\"min-w-0 truncate\" dir=\"auto\">${esc(name)}</span></button>") }
+    }
+    let end = if !wrong.is_empty() { "<p role=\"alert\" class=\"px-2 py-1.5 text-sm text-muted-foreground\">${esc(wrong)}</p>" } else if raw.is_empty() && !dir.is_empty() { "<p role=\"status\" class=\"px-2 py-1.5 text-sm text-muted-foreground\">Loading folders…</p>" } else if n > 100 { "<p class=\"px-2 py-1.5 text-xs text-muted-foreground\">${n - 100} more. Keep typing to narrow the list.</p>" } else { "" }
+    let ok = folder_typed(q, raw) is .Some(_) && !s.set_busy("folder:$id")
+    let refused = s.pages.settings.wrong.get("folder:$id") ?? ""
+    v_form("Add folder", "Track a repository or folder anywhere on this project's machine.", "<div class=\"space-y-3\">${v_field("Folder path", "<span data-home-path=\"\" class=\"block font-mono\">${s.v_typed("home:path", q, "/path/to/repository", false)}</span>")}${if refused.is_empty() { "" } else { "<p role=\"alert\" class=\"text-sm text-destructive-foreground\">${esc(refused)}</p>" }}<div class=\"-mx-2 flex h-64 flex-col overflow-y-auto\">$rows$end</div></div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "home-folder", id, if ok { "" } else { "disabled=\"\"" }, "Add folder")}")
+}
+
+// Commands of worktrees
+
+pub fn App.v_layout(s: App, kin: Vec<u64>) -> str {
+    let out = ""
+    for k in kin {
+        let p: view Project = s.projects[k]
+        if !p.host.is_empty() { continue }
+        let raw = s.set_data("layout:${p.id}")
+        let wrong = s.pages.settings.wrong.get("layout:${p.id}") ?? ""
+        if raw.is_empty() { if !wrong.is_empty() { out.push(v_part("project-worktree-layout", "Worktree layout", "", v_line("", "Could not load the worktree layout commands", "", esc(wrong), v_button("outline:xs", "home-layout-again", p.id, "", "Retry"), "", false), false)) }; continue }
+        let list = json_each(json_at(raw, "commands"))
+        if list.is_empty() { continue }
+        let can = s.may_here("terminal:operate")
+        let busy = s.set_busy("approve:${p.id}") || !s.pages.settings.asked.contains("layout:${p.id}")
+        let denied = s.up_denied_layout()
+        let body = "<p class=\"px-3 py-2.5 text-xs text-muted-foreground sm:px-4\">${if denied.is_empty() { "This project's <code>t3.json</code> sets up worktree threads with its own commands. They run on this environment's machine with your permissions, and only as approved here: a command whose text changes needs approval again." } else { esc(denied) }}${if kin.len() > 1 { "<span dir=\"ltr\" class=\"mt-1 block truncate\">${esc(s.machine)} · ${esc(p.root)}</span>" } else { "" }}</p>"
+        for (_, c) in list {
+            let kind = json_text(c, "kind")
+            let ok = json_at(c, "approved") == "true"
+            let pill = if !denied.is_empty() { v_pill("plain", "Off") } else if ok { v_pill("good", "Approved") } else { v_pill("warning", "Needs approval") }
+            let off = if !can || busy || (!ok && !denied.is_empty()) { " disabled=\"\"" } else { "" }
+            body.push(v_line("", "<span class=\"flex min-w-0 items-center gap-2\"><span class=\"min-w-0 truncate\">${if kind == "create" { "Create command" } else { "Remove command" }}</span>$pill</span>", "", if kind == "create" { "Runs when a worktree thread starts, and when its folder is restored" } else { "Runs when a thread's worktree is removed" }, v_button(if ok { "ghost:xs" } else { "outline:xs" }, "home-approve", "${p.id}\t$kind\t${yes(!ok)}", "aria-label=\"${if ok { "Revoke approval of the $kind command" } else { "Approve the $kind command" }}\"$off", if ok { "Revoke" } else { "Approve" }), "<pre class=\"mb-2 max-h-48 overflow-auto whitespace-pre-wrap wrap-anywhere rounded-md border bg-muted/40 px-3 py-2 font-mono text-xs\">${esc(json_text(c, "command"))}</pre>", false))
+        }
+        if !can { body.push("<p class=\"px-3 py-2 text-xs text-muted-foreground sm:px-4\">This connection cannot approve commands. Use a client that can use the terminal.</p>") }
+        if !wrong.is_empty() { body.push("<p role=\"alert\" class=\"px-3 py-2 text-xs text-warning-foreground sm:px-4\">${esc(wrong)}</p>") }
+        out.push(v_part("project-worktree-layout", "Worktree layout", "", body, false))
+    }
+    out
+}
+
+/// Why this machine's organization keeps projects from running commands of their own, or nothing.
+priv fn App.up_denied_layout(s: App) -> str {
+    s.policy_no("worktreeLayoutCommands", "project worktree layout commands")
+}
+
+/// Why the organization of the open machine does not allow something, or nothing.
+pub fn App.policy_no(s: App, what: str, words: str) -> str {
+    let rule = s.set_data("config.managedPolicy")
+    if json_at(rule, "limits.$what") != "false" { return "" }
+    "${json_text(rule, "organization")}'s policy does not allow $words."
+}
+
+// Checkouts
+
+pub fn rule_said(rule: str) -> str { match rule { "repository_path" => "Group by repository path", "separate" => "Keep separate", _ => "Group by repository" } }
+
+/// The reader's own rule for one checkout, or nothing.
+pub fn App.group_own(s: App, id: str) -> str {
+    let i = s.project(id)
+    if i == std.u64.MAX { return "" }
+    let all = s.set_raw("d:sidebarProjectGroupingOverrides")
+    if !all.starts_with("{") || all == "{}" { return "" }
+    let want = s.group_key(i)
+    for (k, v) in json_each(all) { if k == want { return unquoted(v) } }
+    ""
+}
+
+priv fn App.group_key(s: App, i: u64) -> str { let p: view Project = s.projects[i]; "${if p.host.is_empty() { s.machine_id() } else { p.host.clone() }}:${p.root}" }
+
+/// Where in its repository a checkout is.
+pub fn App.path_in_repo(s: App, id: str) -> str {
+    let i = s.project(id)
+    if i == std.u64.MAX { return "" }
+    let top = json_text(s.projects[i].raw, "repositoryIdentity.rootPath")
+    let root = s.projects[i].root.clone()
+    if !top.is_empty() && root.starts_with("$top/") { root[top.len() + 1..root.len()].clone() } else { "" }
+}
+
+/// The rules with one checkout's changed; "inherit" takes its own away.
+pub fn rules_with(all: str, key: str, rule: str) -> str {
+    let out = "{"
+    for (k, v) in json_each(all) { if k != key { out.push("${if out.len() > 1 { "," } else { "" }}${quote(k)}:$v") } }
+    if rule != "inherit" { out.push("${if out.len() > 1 { "," } else { "" }}${quote(key)}:${quote(rule)}") }
+    "$out}"
+}
+
+pub fn App.v_checkouts(s: App, kin: Vec<u64>) -> str {
+    let body = "<p class=\"px-3 py-2.5 text-xs text-muted-foreground sm:px-4\">Grouping rule decides how each checkout joins project groups in the sidebar. Changing it can move a checkout to a different project.</p>"
+    let base = s.set_text("d:sidebarProjectGroupingMode")
+    for k in kin {
+        let p: view Project = s.projects[k]
+        let own = s.group_own(p.id)
+        let what = "@rule:${p.id}"
+        let pick = v_select("Grouping rule for ${esc(p.root)}", if own.is_empty() { "Default (${rule_said(base)})" } else { rule_said(own) }, "w-full sm:w-72", what, false, s.kit.layer == "menu:set-pick" && s.kit.about == what)
+        let drop = if kin.len() > 1 { v_button("outline:sm", "menu-set-ask", "project\tone:${p.id}", "aria-label=\"Remove checkout ${esc(p.root)}\"${if s.may_here("orchestration:operate") { "" } else { " disabled=\"\"" }}", "Remove") } else { "" }
+        body.push(v_line("", "<span dir=\"auto\">${esc(if p.host.is_empty() { s.machine.clone() } else { s.machine_name(p.host) })}</span>", "", "<span dir=\"ltr\" class=\"block truncate\" title=\"${esc(p.root)}\">${esc(p.root)}</span>", "<div class=\"flex w-full min-w-0 items-center gap-2\">$pick$drop</div>", "", false))
+    }
+    v_part("project-checkouts", "Checkouts", "", body, false)
+}
+
+pub fn App.v_rule_choices(s: App, what: str) -> str {
+    let id: str = what[6..what.len()].clone()
+    let now = s.group_own(id)
+    let rows = ""
+    for (rule, name) in [("inherit", "Use global default"), ("repository", "Group by repository"), ("repository_path", "Group by repository path"), ("separate", "Keep separate")] { rows.push(v_choice("home-rule", "$id\t$rule", rule == (if now.is_empty() { "inherit" } else { now.clone() }), name)) }
+    rows
+}
+
+// What the reader did
+
+priv fn tabs_of(id: str) -> Vec<str> { let out = [p.clone() for p in id.split("\t")]; while out.len() < 3 { out.push("") }; out }
+
+pub fn App.home_event(mut s: App, name: str, id: str, value: str) -> bool {
+    let at = s.pages.settings.scope.clone()
+    let w = tabs_of(id)
+    match name {
+        "menu-home-act" => s.act_open_at(w[0], w[1]),
+        "menu-set-scripts" => s.show_layer("menu:set-scripts", ""),
+        "home-import" => {
+            s.close_layer()
+            let n = id.parse_u64() ?? 0
+            if scripts_of(s.home_file(at), s.acts_of(at)) is .Some(more) { if n < more.len() { s.menus.acts.at = at.clone(); s.menus.acts.was = blank_act(); s.menus.acts.now = more[n].clone(); s.act_write(false) } }
+        },
+        "menu-set-project-icon" => s.home_mark_open(),
+        "home-mark-save" => {
+            let m = s.menus.grp.mark()
+            let json = match m.kind { "emoji" => "{\"kind\":\"emoji\",\"emoji\":${quote(m.name)}}", "monogram" => "{\"kind\":\"monogram\",\"text\":${quote(m.name)},\"color\":${quote(m.color)}}", _ => "{\"kind\":\"lucide\",\"name\":${quote(m.name)},\"color\":${quote(m.color)}}" }
+            s.close_layer()
+            s.project_put(at, "icon", ",\"faviconPath\":null,\"projectIcon\":$json")
+        },
+        "menu-set-project-file" => { s.type_off("home:"); s.show_layer("menu:set-project-file", ""); s.dom.tell('J', "set-focus", "home:find") },
+        "home-pic" => { s.close_layer(); s.project_put(at, "icon", ",\"faviconPath\":${quote(id)},\"projectIcon\":null") },
+        "home-pic-step" => { let list = s.home_pics(); if list.is_empty() { return true }; let hot = s.typed("home:hot", ""); let i = 0u64; for k in 0..list.len() { if list[k] == hot { i = k } }; let to = if id == "down" { if i + 1 < list.len() { i + 1 } else { i } } else if i > 0 { i - 1 } else { 0u64 }; let next = list[to].clone(); s.type_put("home:hot", next) },
+        "home-pic-at" => { s.pages.settings.pics.insert(id.clone(), value.clone()); s.list_old = true },
+        "home-thumb" => { let root = s.project_root(at); let _ = s.ask("home:thumb:$root/$id", "assets.createUrl", "{\"resource\":{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(root)},\"path\":${quote(id)}}}") },
+        "home-pic-desk" => { let root = s.project_root(at); s.dom.tell('J', "home-desk", root) },
+        "home-pic-no" => s.say("Could not open image picker. $value"),
+        "menu-set-folder" => { s.type_off("home:"); let _ = s.pages.settings.wrong.remove("folder:$id"); s.show_layer("menu:set-folder", id); s.dom.tell('J', "set-focus", "home:path") },
+        "home-dir" => { s.type_put("home:path", id); s.dom.tell('J', "home-path", id) },
+        "home-folder" => { let q = s.typed("home:path", home_above(s.project_root(id))); if folder_typed(q, s.set_data("dir:${path_ends(q).0}")) is .Some((path, called)) { s.folder_put(id, ",\"trackFolders\":[{\"path\":${quote(path)},\"name\":${quote(called)}}]") } },
+        "home-track" => s.folder_put(w[0], ",\"trackFolders\":[{\"path\":${quote(w[1])},\"name\":${quote(w[2])}}]"),
+        "home-untrack" => s.folder_put(w[0], ",\"untrackFolders\":[${quote(w[1])}]"),
+        "home-layout-again" => { let _ = s.pages.settings.wrong.remove("layout:$id"); s.set_again("layout:$id") },
+        "home-approve" => {
+            let text = "null"
+            // The text on the screen is sent, so one that changed since is not approved unseen.
+            for (_, c) in json_each(json_at(s.set_data("layout:${w[0]}"), "commands")) { if json_text(c, "kind") == w[1] && w[2] == "true" { text = json_at(c, "command") } }
+            s.set_do("approve:${w[0]}", "workspace.approveLayoutCommands", "{\"projectId\":${quote(w[0])},\"approvals\":[{\"kind\":${quote(w[1])},\"command\":$text}]}")
+        },
+        "home-rule" => {
+            s.close_layer()
+            let i = s.project(w[0])
+            if i == std.u64.MAX { return true }
+            let all = s.set_raw("d:sidebarProjectGroupingOverrides")
+            let key = s.group_key(i)
+            s.set_put("d:sidebarProjectGroupingOverrides", rules_with(if all.starts_with("{") { all } else { "{}" }, key, w[1]))
+            s.list_old = true
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.folder_put(mut s: App, id: str, more: str) { s.set_do("folder:$id", "projects.mutate", "{\"type\":\"project.update\",\"commandId\":${quote("blood-${s.now}-folder")},\"projectId\":${quote(id)}$more}") }

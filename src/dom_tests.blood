@@ -1,0 +1,120 @@
+namespace hemo
+
+/// Applies patches the way shell.js does, so a test can compare the page with the view.
+priv struct Shown { id: u32, tag: str, text: str, parent: u32, attrs: Vec<Attr>, order: Vec<u32> }
+
+priv fn word(b: [u8], mut at: u64) -> str {
+    let n = b[at].to_u64() + b[at + 1].to_u64() * 256 + b[at + 2].to_u64() * 65536
+    let s = std.text.from_utf8_lossy(b[at + 4..at + 4 + n])
+    at += 4 + n
+    s
+}
+priv fn num(b: [u8], mut at: u64) -> u32 {
+    let n = b[at].to_u32() + b[at + 1].to_u32() * 256u32 + b[at + 2].to_u32() * 65536u32
+    at += 4
+    n
+}
+
+priv fn find(page: Vec<Shown>, id: u32) -> u64 { for i in 0..page.len() { if page[i].id == id { return i } }; std.u64.MAX }
+
+priv fn place(mut page: Vec<Shown>, id: u32, parent: u32, prev: u32) {
+    let at = find(page, parent)
+    let order: Vec<u32> = []
+    if prev == 0u32 { order.push(id) }
+    for k in page[at].order { if k != id { order.push(k) }; if k == prev { order.push(id) } }
+    page[at].order = move order
+}
+
+priv fn apply(mut page: Vec<Shown>, mut d: Dom) -> u64 {
+    let buf: Vec<u8> = []
+    for _ in 0..d.pending() { buf.push(0) }
+    d.drain(mut buf)
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < buf.len() {
+        let tag = buf[at]
+        at += 1
+        count += 1
+        let id = num(buf, mut at)
+        if tag == 'n' || tag == 't' {
+            let parent = num(buf, mut at)
+            let prev = num(buf, mut at)
+            let w = word(buf, mut at)
+            page.push(Shown { id, tag: if tag == 'n' { w.clone() } else { "" }, text: if tag == 't' { w.clone() } else { "" }, parent, attrs: [], order: [] })
+            place(mut page, id, parent, prev)
+        } else if tag == 'm' { let parent = num(buf, mut at); let prev = num(buf, mut at); place(mut page, id, parent, prev) }
+        else if tag == 'x' { let i = find(page, id); page[i].text = word(buf, mut at) }
+        else if tag == 'a' { let i = find(page, id); let name = word(buf, mut at); let value = word(buf, mut at); let kept: Vec<Attr> = []; for a in page[i].attrs { if a.name != name { kept.push(Attr { name: a.name.clone(), value: a.value.clone() }) } }; kept.push(Attr { name, value }); page[i].attrs = move kept }
+        else if tag == 'd' { let i = find(page, id); let name = word(buf, mut at); let kept: Vec<Attr> = []; for a in page[i].attrs { if a.name != name { kept.push(Attr { name: a.name.clone(), value: a.value.clone() }) } }; page[i].attrs = move kept }
+        else if tag == 'r' { for i in 0..page.len() { let order: Vec<u32> = []; for k in page[i].order { if k != id { order.push(k) } }; page[i].order = move order } }
+    }
+    count
+}
+
+priv fn html(page: Vec<Shown>, id: u32) -> str {
+    let i = find(page, id)
+    if page[i].tag.is_empty() { return page[i].text.clone() }
+    let s = "<${page[i].tag}"
+    for a in page[i].attrs { s.push(" ${a.name}=${a.value}") }
+    s.push(">")
+    for k in page[i].order { s.push(html(page, k)) }
+    s
+}
+
+priv fn page() -> Vec<Shown> { [Shown { id: 1u32, tag: "root", text: "", parent: 0u32, attrs: [], order: [] }] }
+
+test "the page follows the view, and a keyed row that moves is moved" {
+    let d = Dom.new()
+    let p = page()
+    d.paint("root", "<ul><li data-k=\"a\">A</li><li data-k=\"b\">B</li><li data-k=\"c\">C &amp; D</li></ul>")
+    let _ = apply(mut p, mut d)
+    assert html(p, 1u32) == "<root><ul><li>A<li>B<li>C & D"
+    d.paint("root", "<ul><li data-k=\"c\">C &amp; D</li><li data-k=\"a\">A</li><li data-k=\"b\">B</li></ul>")
+    assert apply(mut p, mut d) <= 2
+    assert html(p, 1u32) == "<root><ul><li>C & D<li>A<li>B"
+    d.paint("root", "<ul><li data-k=\"x\">new</li><li data-k=\"b\" class=\"on\">B2</li></ul>")
+    let _ = apply(mut p, mut d)
+    assert html(p, 1u32) == "<root><ul><li>new<li class=on>B2"
+}
+
+test "the same view writes nothing" {
+    let d = Dom.new()
+    d.paint("root", "<p>hi</p>")
+    let p = page()
+    let _ = apply(mut p, mut d)
+    d.paint("root", "<p>hi</p>")
+    assert d.pending() == 0
+}
+
+test "a region is painted alone, survives its parent and settles" {
+    let d = Dom.new()
+    let p = page()
+    d.paint("root", "<main><div data-r=\"chat\"></div></main>")
+    assert d.is_blank("chat")
+    d.settle("chat", "<p>one</p>")
+    d.paint("chat", "<p>tw</p>")
+    let _ = apply(mut p, mut d)
+    d.paint("chat", "<p>two</p>")
+    assert apply(mut p, mut d) == 1
+    d.paint("root", "<main class=\"wide\"><div data-r=\"chat\"></div></main>")
+    let _ = apply(mut p, mut d)
+    assert html(p, 1u32) == "<root><main class=wide><div data-r=chat><p>one<p>two"
+    d.paint("root", "<main></main>")
+    assert !d.has("chat")
+}
+
+test "a region that leaves takes the ones drawn inside it along" {
+    let d = Dom.new()
+    d.paint("root", "<div data-r=\"row:a\"></div>")
+    d.paint("row:a", "<div data-r=\"text:a\"></div>")
+    d.paint("text:a", "<p><span data-r=\"media:x\"></span><span data-r=\"media:x\"></span></p>")
+    assert d.places.len() == 2 && d.places[0] != d.places[1]
+    d.paint(d.places[0].clone(), "<img src=\"/x.png\">")
+    d.paint("root", "")
+    assert d.places.is_empty() && !d.has("row:a") && !d.has("text:a")
+    // The same names come back empty, and are drawn again.
+    d.paint("root", "<div data-r=\"row:a\"></div>")
+    assert d.is_blank("row:a")
+    d.paint("row:a", "<div data-r=\"text:a\"></div>")
+    assert d.is_blank("text:a")
+}

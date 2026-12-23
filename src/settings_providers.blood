@@ -1,0 +1,864 @@
+/// Providers: the agents of this machine, how each is set up, its models, where usage comes from, and APIs that write short text.
+namespace hemo
+
+pub fn App.providers_needs(mut s: App) { s.set_follow("access", "subscribeAuthAccess", "{}"); s.agent_listen() }
+
+/// Follows the sign-in and the installation of the agent in view.
+priv fn App.agent_listen(mut s: App) {
+    let id = s.agent_here()
+    if id.is_empty() || json_at(s.agent_live(id), "setup").is_empty() { return }
+    s.set_follow("auth:$id", "provider.auth.subscribe", "{\"instanceId\":${quote(id)}}")
+    s.set_follow("install:$id", "provider.install.subscribe", "{\"instanceId\":${quote(id)}}")
+}
+
+/// Line of an agent in the table: kind, name, mark.
+pub fn driver_line(kind: str) -> str { for l in set_drivers().split("\n") { if l.starts_with("@\t") && field_of(l, 1) == kind { return l.clone() } }; "" }
+
+pub fn driver_name(kind: str) -> str { let n = field_of(driver_line(kind), 2); if n.is_empty() { kind.clone() } else { n } }
+
+pub fn driver_fields(kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = false
+    for l in set_drivers().split("\n") { if l.starts_with("@\t") { on = field_of(l, 1) == kind } else if on { out.push(l.clone()) } }
+    out
+}
+
+/// What the settings hold about an agent. One nobody changed has only its kind.
+pub fn App.agent_set(s: App, id: str) -> str { let v = json_at(s.set_raw("s:providerInstances"), id); if v.is_empty() { "{\"driver\":${quote(id)}}" } else { v } }
+
+pub fn App.agent_live(s: App, id: str) -> str { for (_, p) in json_each(s.set_data("config.providers")) { if json_text(p, "instanceId") == id { return p.clone() } }; "" }
+
+pub fn agent_is_on(set: str) -> bool {
+    let kind = json_text(set, "driver")
+    let own = json_at(set, "enabled")
+    let deep = json_at(set, "config.enabled")
+    if kind == "grok" || own == "false" || deep == "false" { return false }
+    own == "true" || deep == "true" || !one_of("cursor fx kiro muse pi opencode antigravity", kind)
+}
+
+/// The agents in T3's order: for each kind its own place first, then the ones added.
+priv fn App.agent_list(s: App) -> Vec<str> {
+    let all = json_each(s.set_raw("s:providerInstances"))
+    let out: Vec<str> = []
+    let kinds = ""
+    for l in set_drivers().split("\n") {
+        if !l.starts_with("@\t") { continue }
+        let kind = field_of(l, 1)
+        kinds.push(" $kind")
+        let own = json_at(s.set_raw("s:providerInstances"), kind)
+        if field_of(l, 4) != "no" && (kind == "codex" || kind == "claudeAgent" || !own.is_empty()) && (own.is_empty() || json_text(own, "driver") == kind) { out.push(kind.clone()) }
+        for (id, x) in all { if json_text(x, "driver") == kind && id != kind { out.push(id.clone()) } }
+    }
+    for (id, x) in all { if !one_of(kinds, json_text(x, "driver")) { out.push(id.clone()) } }
+    out
+}
+
+pub fn App.agent_here(s: App) -> str {
+    let list = s.agent_list()
+    let on = s.typed("agent-at", "")
+    if list.contains(on) { on } else if list.is_empty() { "" } else { list[0].clone() }
+}
+
+priv fn agent_name(set: str) -> str { let n = json_text(set, "displayName").trim(); if n.is_empty() { driver_name(json_text(set, "driver")) } else { n } }
+
+priv fn version_said(v: str) -> str { if v.is_empty() { "" } else if v.byte(0) >= '0' && v.byte(0) <= '9' { "v$v" } else { v.clone() } }
+
+/// How an agent is doing: a word for the dot, the line, and what is behind it.
+pub fn agent_state(live: str, on: bool) -> (str, str, str) {
+    if !on { return ("off", "Disabled", "") }
+    if live.is_empty() { return ("warning", "Checking provider status", "Waiting for the server to report installation and authentication details.") }
+    let told = json_text(live, "message")
+    let state = json_text(live, "status")
+    let auth = json_text(live, "auth.status")
+    let label = json_text(live, "auth.label")
+    if label.is_empty() { label = json_text(live, "auth.type") }
+    let tail = if label.is_empty() { "" } else { " · $label" }
+    if state == "disabled" { return ("off", "Disabled", if told.is_empty() { "This provider is installed but disabled for new sessions in T3 Code." } else { told }) }
+    if json_at(live, "installed") != "true" { return (state, "Not found", if told.is_empty() { "CLI not detected on PATH." } else { told }) }
+    if auth == "unauthenticated" { return (state, "Not authenticated$tail", told) }
+    if state == "warning" && json_text(live, "driver") == "antigravity" && auth == "unknown" { return ("neutral", "Installed · Sign-in not checked", told) }
+    if state == "warning" { return (state, "Needs attention", if told.is_empty() { "The provider is installed, but the server could not fully verify it." } else { told }) }
+    if state == "error" { return (state, "Unavailable", if told.is_empty() { "The provider failed its startup checks." } else { told }) }
+    if auth == "authenticated" { return (state, "Authenticated$tail", told) }
+    (state, "Available", told)
+}
+
+priv fn state_dot(state: str) -> str { if state == "warning" || state == "error" { "<span class=\"size-1.5 shrink-0 rounded-full ${if state == "error" { "bg-destructive" } else { "bg-warning" }}\" aria-hidden=\"true\"></span>" } else { "" } }
+
+priv fn set_agent_mark(set: str) -> str {
+    let hue = json_text(set, "accentColor")
+    "<span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible h-5 min-w-5\">${set_logo(json_text(set, "driver"), "${if json_text(set, "driver") == "claudeAgent" { "fill-[#d97757]" } else { "fill-current" }} shrink-0 size-4 text-foreground/80")}${if hue.is_empty() { "" } else { "<span class=\"absolute end-0 bottom-0 size-1.5 rounded-full\" style=\"background:${esc(hue)}\"></span>" }}</span>"
+}
+
+/// Whether a newer version is there to install from here.
+priv fn agent_update(live: str) -> str { if json_text(live, "versionAdvisory.status") == "behind_latest" || (!json_text(live, "versionAdvisory.message").is_empty() && json_at(live, "versionAdvisory.canUpdate") == "true") { json_text(live, "versionAdvisory.latestVersion") } else { "" } }
+
+priv fn App.v_agent_row(s: App, id: str, here: bool) -> str {
+    let set = s.agent_set(id)
+    let live = s.agent_live(id)
+    let over = json_at(s.set_raw("s:projectSettingsOverrides"), "${s.pages.settings.scope}.providerInstances.$id.enabled")
+    let on = if s.pages.settings.scope.is_empty() || over.is_empty() { agent_is_on(set) } else { over == "true" }
+    let name = agent_name(set)
+    let (state, line, why) = agent_state(live, on)
+    let version = version_said(json_text(live, "version"))
+    let tail = if (state == "warning" || state == "error") && !why.is_empty() { " · $why" } else { "" }
+    let dot = state_dot(state)
+    "<div data-k=\"agent:${esc(id)}\" data-slot=\"settings-row\" class=\"group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4 ${if here { "bg-foreground/[0.06] forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2" } else { "hover:bg-muted/25" }}\"><div class=\"pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity${if !on && !here { " opacity-60 group-hover:opacity-100" } else { "" }}\"><button type=\"button\" class=\"pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\" aria-label=\"Select ${esc(name)}\" aria-pressed=\"${yes(here)}\" data-act=\"set-agent\" data-id=\"${esc(id)}\"></button>${set_agent_mark(set)}<span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-2\"><span dir=\"auto\" class=\"truncate text-sm font-medium text-foreground\">${esc(name)}</span>${if version.is_empty() { "" } else { "<code class=\"max-w-24 shrink-0 truncate text-xs text-muted-foreground\">${esc(version)}</code>" }}</span><span class=\"mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80\">${if dot.is_empty() { "" } else { "<span class=\"flex h-[1.45em] shrink-0 items-center\">$dot</span>" }}<span class=\"pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]\">${esc(line)}${esc(tail)}</span></span></span></div><span class=\"pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto\">${if s.pages.settings.scope.is_empty() || over.is_empty() { "" } else { v_row_icon("set-agent-over", id, "Reset ${esc(name)} enablement to default", "undo-2", false) }}${v_switch(on, "Enable $name", "set-agent-flip", id, json_text(set, "driver") == "grok")}</span></div>"
+}
+
+/// An address hidden until it is clicked.
+pub fn App.v_mail(s: App, mail: str) -> str {
+    let open = s.pages.settings.folds.contains("mail")
+    "<button type=\"button\" aria-label=\"Toggle account email visibility\" title=\"${if open { "Click to hide email" } else { "Click to reveal email" }}\" data-act=\"set-fold\" data-id=\"mail\" class=\"min-w-0 cursor-pointer rounded-sm font-mono text-2xs leading-normal transition hover:text-foreground text-muted-foreground ${if open { "" } else { "select-none blur-xs " }}max-w-full truncate\">${esc(if open { mail.clone() } else { mail_hidden(mail) })}</button>"
+}
+
+/// Letters that stand for an address while it is blurred: as long as the real one, and the same each time.
+pub fn mail_hidden(mail: str) -> str {
+    let all = 4294967296u64
+    let n = 2166136261u64
+    for i in 0..mail.len() { n = ((n ^ mail.byte(i).to_u64()) * 16777619u64) % all }
+    let letters = "abcdefghjkmnpqrstuvwxyz23456789"
+    let out = ""
+    for i in 0..mail.len() {
+        let c = mail.byte(i)
+        if c >= 128u8 && c < 192u8 { continue }
+        if c == '@' || c == '.' || c == '-' || c == '_' { out.push(mail[i..i + 1]); continue }
+        n = ((n ^ (n / 8192u64)) * 2246822507u64) % all
+        n = ((n ^ (n / 65536u64)) * 3266489909u64) % all
+        let k = (if n >= 2147483648u64 { all - n } else { n }) % 31u64
+        out.push(letters[k..k + 1])
+    }
+    out
+}
+
+priv fn inner_part(title: str, tools: str, body: str) -> str { v_part("", title, tools, body, false).replace("data-k=\"part:$title\"", "data-k=\"sub:${title.len()}:${esc(title[(title.find("\t") ?? 0)..title.len()])}\"") }
+
+pub fn megas(n: i64) -> str { let t = (n + 50000) / 100000; "${t / 10}.${t % 10}" }
+
+pub fn App.v_agent_setup(s: App, id: str, set: str, live: str) -> str {
+    let name = agent_name(set)
+    let on = agent_is_on(set)
+    let where = v_line("", "Environment", "", "Device that runs this provider.", "<div class=\"flex min-w-0 flex-col gap-2 sm:items-end\"><span class=\"text-muted-foreground [overflow-wrap:anywhere]\">${esc(s.machine)}</span>${if on { "" } else { v_button("outline:sm", "set-agent-flip", id, "", "Enable ${esc(name)}") }}</div>", "", false)
+    if json_at(live, "setup").is_empty() { return "$where${v_line("", "Update required", "", "Update this environment to manage ${esc(name)}.", "", "", false)}" }
+    let own = !json_text(set, "config.binaryPath").trim().is_empty()
+    let load = s.set_data("install:$id")
+    let phase = json_text(load, "phase")
+    let busy = one_of("downloading extracting verifying", phase)
+    let have = json_at(live, "installed") == "true" || (!own && !json_text(load, "installedVersion").is_empty())
+    let size = json_i64(load, "totalBytes")
+    let got = json_i64(load, "downloadedBytes")
+    let told = if load.is_empty() { "Checking ${esc(name)}." } else if phase == "downloading" { "Downloading ${megas(got)} MB${if size > 0 { " of ${megas(size)} MB" } else { "" }}." } else if phase == "extracting" { "Extracting ${esc(name)}." } else if phase == "verifying" { "Checking ${esc(name)}." } else if have { "Installed." } else if own { if on { "The configured ${esc(name)} binary is unavailable." } else { "The configured ${esc(name)} binary has not been checked." } } else if size > 0 { "${(size + 999999) / 1000000} MB download." } else { "Not installed." }
+    let kind = json_text(set, "driver")
+    let can = json_at(live, "setup.canInstall") == "true" && !own && (kind == "antigravity" || !have || (!json_text(load, "installedVersion").is_empty() && kind != "claudeAgent" && kind != "codex"))
+    let act = if busy { v_button("outline:sm", "set-agent-install-stop", id, "", "Cancel installation") } else if can { v_button("outline:sm", "set-agent-install", id, if s.set_busy("install") { "disabled=\"\"" } else { "" }, if !json_text(load, "installedVersion").is_empty() { if !json_text(load, "version").is_empty() && json_text(load, "version") != json_text(load, "installedVersion") { "Update ${esc(name)}" } else { "Reinstall ${esc(name)}" } } else if phase == "failed" || phase == "cancelled" { "Retry installation" } else if have { "Install managed runtime" } else { "Install ${esc(name)}" }) } else { "" }
+    let note = if own { "Uses the custom binary path below. Installation keeps that path." } else if !have && json_at(live, "setup.canInstall") != "true" { "Automatic installation unavailable. Set a binary path or use another environment." } else { "" }
+    let word = if busy { "" } else { json_text(load, "message") }
+    let runtime = v_line("", "Runtime", "", "Install and manage ${esc(name)}.</p><p class=\"pt-0.5 text-xs text-muted-foreground\">${esc(note)}", "<div class=\"flex w-full min-w-0 flex-col gap-2 @min-[32rem]/settings-row:w-56 @min-[32rem]/settings-row:text-right\"><p role=\"status\" class=\"min-h-4 text-muted-foreground tabular-nums\">$told</p><div class=\"h-1\">${if phase == "downloading" && size > 0 { "<div class=\"h-1 w-full overflow-hidden rounded-full bg-muted\"><div class=\"h-1 rounded-full bg-primary\" style=\"width:${got * 100 / size}%\"></div></div>" } else { "" }}</div>${if word.is_empty() || word == told { "" } else { "<p class=\"text-muted-foreground [overflow-wrap:anywhere]\">${esc(word)}</p>" }}<div class=\"grid min-h-7 grid-cols-[1.75rem_minmax(0,1fr)] gap-2\"><div class=\"col-start-2 row-start-1 grid\">$act</div>${if json_at(load, "canRemove") == "true" && !busy { v_button("ghost:icon-sm", "menu-set-ask", "runtime\t$id", "aria-label=\"Remove downloaded runtime\"", icon("trash-2", "size-3.5")) } else { "" }}</div></div>", "", false)
+    "$where$runtime${s.v_agent_account(id, set, live)}"
+}
+
+/// Signing in and out, as the server says it goes.
+pub fn App.v_agent_account(s: App, id: str, set: str, live: str) -> str {
+    let auth = s.set_data("auth:$id")
+    let phase = json_text(auth, "phase")
+    let busy = one_of("starting waiting verifying", phase)
+    let state = json_text(live, "auth.status")
+    let inside = state == "authenticated" || (state == "unknown" && phase == "succeeded")
+    let mail = json_text(live, "auth.email").trim()
+    let ask = json_at(auth, "interaction")
+    let kind = json_text(ask, "type")
+    let key = one_of("gemini-api-key agent-platform", json_text(live, "auth.type"))
+    let out = !busy && !inside && (json_at(live, "setup.canAuthenticate") == "false" || (json_text(set, "driver") == "acpRegistry" && json_at(auth, "methods") == "[]"))
+    let seek = json_text(set, "driver") == "acpRegistry" && !busy && !inside && json_at(auth, "methods").is_empty()
+    let word = json_text(auth, "message")
+    let told = if phase == "starting" && !word.is_empty() { esc(word) } else if busy && phase != "starting" && kind.is_empty() && !word.is_empty() { esc(word) } else if phase == "starting" { if key { "Connecting…" } else { "Starting sign-in…" } } else if phase == "verifying" { if key { "Checking credentials and loading models…" } else { "Checking your account…" } } else if busy { match kind { "terminal" => "Complete sign-in in the terminal below.", "credentials" => "Enter your credentials below.", _ => "Finish signing in in your browser." } } else if inside { "Signed in." } else if seek { "Discovering sign-in methods…" } else if out { "No in-app sign-in advertised. Follow the provider's docs to finish setup." } else if key { "Connect on ${esc(s.machine)} to load models." } else { "Sign in on ${esc(s.machine)}." }
+    let about = if inside && !busy && !mail.is_empty() { "<span>Signed in as ${s.v_mail(mail)}</span>" } else { "<span role=\"status\">$told</span>${if phase == "failed" { "</p><p class=\"pt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]\">${esc(json_text(auth, "message"))}" } else { "" }}" }
+    let url = if kind == "browser" || kind == "deviceCode" { json_text(ask, "url") } else { json_text(auth, "authorizationUrl") }
+    let ways = json_each(json_at(auth, "methods"))
+    let tools = ""
+    let off = if s.set_busy("auth") || auth.is_empty() || seek { "disabled=\"\"" } else { "" }
+    if !busy && ways.len() > 1 {
+        let on = s.typed("agent:way", "")
+        let said = "<span class=\"text-placeholder\">Provider default</span>"
+        for (_, w) in ways { if json_text(w, "id") == on { said = esc(json_text(w, "name")) } }
+        tools.push(v_select("Sign-in method", said, "w-auto min-w-44!", "@agent-way", false, s.kit.layer == "menu:set-pick" && s.kit.about == "@agent-way"))
+    }
+    if !url.is_empty() { tools.push("${v_button("outline:sm", "set-agent-browse", id, off, "Open browser")}${v_button("ghost-muted:icon-sm", "set-agent-link", id, "aria-label=\"Copy sign-in link\"", icon("copy", ""))}") }
+    if busy { tools.push(v_button("ghost-muted:sm", "set-agent-stop", id, "aria-label=\"Cancel sign-in\"", "Cancel")) }
+    else if out && !json_text(live, "setup.documentationUrl").is_empty() { tools.push("<a href=\"${esc(json_text(live, "setup.documentationUrl"))}\" target=\"_blank\" rel=\"noreferrer\" class=\"${esc(css("outline:sm"))}\" data-slot=\"button\">Open docs</a>") }
+    else if !out && json_at(live, "setup.canAuthenticate") != "false" { tools.push(v_button("outline:sm", "set-agent-in", id, if !agent_is_on(set) || json_at(live, "installed") != "true" { "disabled=\"\"" } else { off }, if inside { "Change account" } else if phase == "failed" || phase == "cancelled" { if key { "Retry connection" } else { "Retry sign-in" } } else if key { "Connect" } else { "Sign in" })) }
+    let may = json_at(live, "auth.canLogout")
+    if !busy && inside && (may == "true" || (may.is_empty() && json_at(live, "setup.canAuthenticate") == "true")) { tools.push(v_button("ghost:sm", "menu-set-ask", "signout\t$id", off, "Sign out")) }
+    let below = ""
+    if kind == "deviceCode" { below.push("<p class=\"py-2 text-sm text-muted-foreground\">Enter code <code class=\"select-all font-mono text-foreground\">${esc(json_text(ask, "userCode"))}</code> in your browser.</p>") }
+    if kind == "terminal" { below.push(v_sign_term(auth)) }
+    if kind == "credentials" { let rows = ""; for (_, f) in json_each(json_at(ask, "fields")) { let slot = "agent:cred:${json_text(f, "name")}"; rows.push("<label class=\"grid gap-1\">${esc(json_text(f, "label"))}${v_text(slot, s.typed(slot, ""), "", "", "w-full", "data-live=\"\" autocomplete=\"off\" maxlength=\"16384\" data-enter=\"set-agent-creds\" type=\"${if json_at(f, "secret") == "true" { "password" } else { "text" }}\"")}</label>") }; below.push("<div class=\"grid gap-2 py-2 text-sm leading-normal\">$rows${v_button("outline:sm", "set-agent-creds", id, off, "Connect").replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-fit ")}</div>") }
+    if !url.is_empty() && (json_at(ask, "acceptsCallback") == "true" || kind.is_empty()) { below.push("<div class=\"grid gap-2 py-2 text-sm leading-normal\"><label class=\"grid gap-1\">${if json_text(set, "driver") == "claudeAgent" { "Paste the code" } else { "If the final localhost page does not load, paste its full URL here." }}${v_text("agent:back", s.typed("agent:back", ""), "", "", "w-full", "data-live=\"\" autocomplete=\"off\" maxlength=\"16384\" data-enter=\"set-agent-back\" type=\"${if json_text(set, "driver") == "claudeAgent" { "password" } else { "url" }}\"")}</label>${v_button("outline:sm", "set-agent-back", id, if s.typed("agent:back", "").trim().is_empty() { "disabled=\"\"" } else { off }, "Continue").replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-fit ")}</div>") }
+    let wrong = if kind == "terminal" && !let_wrong(s, "auth-term").is_empty() { "The provider sign-in terminal is no longer available." } else { let_wrong(s, "auth") }
+    if !wrong.is_empty() { below.push("<p role=\"alert\" class=\"py-2 text-xs text-destructive\">${esc(wrong)}</p>") }
+    v_line("", "Account", "", about, "<div class=\"flex min-w-0 flex-wrap items-center gap-1.5\">$tools</div>", below, false)
+}
+
+/// Terminal output without its colours and cursor moves.
+pub fn plain_term(t: str) -> str {
+    let out = ""
+    let i = 0u64
+    let from = 0u64
+    while i < t.len() {
+        if t.byte(i) != 27u8 { i += 1; continue }
+        out.push(t[from..i])
+        i += 1
+        if i < t.len() && t.byte(i) == '[' { i += 1; while i < t.len() && !(t.byte(i) >= '@' && t.byte(i) <= '~') { i += 1 }; if i < t.len() { i += 1 } } else if i < t.len() { i += 1 }
+        while i < t.len() && t.byte(i) >= 128u8 && t.byte(i) < 192u8 { i += 1 }
+        from = i
+    }
+    out.push(t[from..t.len()])
+    out
+}
+
+/// A setting of an agent: a line of the table.
+priv fn agent_field(set: str, line: str) -> str {
+    let key = field_of(line, 0)
+    let now = json_text(set, "config.$key")
+    let when = field_of(line, 8)
+    if !when.is_empty() && now.is_empty() {
+        let cut = when.find("=") ?? when.len()
+        let has = json_text(set, "config.${when[0..cut]}")
+        if has.is_empty() { has = "oauth-personal" }
+        let fit: str = when[cut + 1..when.len()].clone()
+        if !one_of(fit.replace(",", " "), has) { return "" }
+    }
+    let secret = field_of(line, 5) == "secret"
+    let choices = field_of(line, 7)
+    let box = if !choices.is_empty() {
+        let list: Vec<(str, str)> = []
+        for c in choices.split("¦") { let cut = c.find("=") ?? c.len(); list.push((c[0..cut].clone(), c[cut + 1..c.len()].clone())) }
+        let on = if now.is_empty() { list[0].0.clone() } else { now }
+        v_pick_plain(field_of(line, 1), "agent:cfg:$key", on, list)
+    } else { v_text("agent:cfg:$key", if secret { "" } else { now.clone() }, if secret && !now.is_empty() { "Saved. Type to replace" } else { field_of(line, 4) }, field_of(line, 1), "w-full max-w-full", if secret { "type=\"password\" data-1p-ignore=\"true\"" } else { "" }) }
+    v_line("", esc(field_of(line, 1)), if secret && !now.is_empty() { v_row_icon("set-agent-clear", key, "Clear ${esc(field_of(line, 1))}", "x", false) } else { "" }, esc(field_of(line, 2)), "<div class=\"flex w-full min-w-0 flex-col gap-1 @min-[32rem]/settings-row:w-56\">$box</div>", "", false)
+}
+
+priv fn v_agent_args(set: str) -> str {
+    let rows = ""
+    let i = 0i64
+    for (_, a) in json_each(json_at(set, "config.commandArgs")) {
+        rows.push("<div data-k=\"arg:$i\" class=\"flex min-w-0 items-center gap-1.5\">${v_text("agent:arg:$i", unquoted(a), "", "Argument ${i + 1}", "w-full", "").replace("<input ", "<input style=\"font-family:var(--font-mono)\" ")}${v_button("row_icon", "set-agent-arg-less", "$i", "aria-label=\"Remove argument ${i + 1}\"", icon("x", ""))}</div>")
+        i += 1
+    }
+    v_line("", "Arguments", "", "One literal argument per row, in launch order.", v_button("outline:sm", "set-agent-arg-more", "", "", "${icon("plus", "")}Add argument"), if rows.is_empty() { "" } else { "<div class=\"mt-3 min-w-0 space-y-2 pb-2\">$rows</div>" }, false)
+}
+
+/// The arguments with one changed, `at` past the end for a new one, or without it.
+pub fn args_with(raw: str, at: i64, value: str, less: bool) -> str {
+    let out: Vec<str> = []
+    let i = 0i64
+    for (_, a) in json_each(raw) { if i != at { out.push(unquoted(a)) } else if !less { out.push(value.clone()) }; i += 1 }
+    if !less && at >= i { out.push(value.clone()) }
+    list_json(out)
+}
+
+priv fn App.args_put(mut s: App, at: i64, value: str, less: bool) { let raw = json_at(s.agent_set(s.agent_here()), "config.commandArgs"); s.agent_cfg("commandArgs", args_with(raw, at, value, less)) }
+
+priv fn App.v_agent_vars(s: App, set: str) -> str {
+    let list = json_each(json_at(set, "environment"))
+    let own = field_of(env_own(json_text(set, "driver")), 0)
+    let rows = ""
+    let n: i64 = 0
+    let hidden = false
+    for (_, v) in list {
+        let name = json_text(v, "name")
+        if !own.is_empty() && name == own { n += 1; continue }
+        let shut = json_at(v, "valueRedacted") == "true"
+        let safe = json_at(v, "sensitive") == "true"
+        if shut { hidden = true }
+        rows.push(agent_var(n, name, if safe { "" } else { json_text(v, "value") }, shut, safe))
+        n += 1
+    }
+    if !s.typed("agent:more", "").is_empty() { rows.push(agent_var(n, "", "", false, true)) }
+    let below = if rows.is_empty() { "" } else { "<div class=\"mt-3 min-w-0 space-y-2 pb-2\">$rows<p class=\"text-xs text-muted-foreground\">${if hidden { "Sensitive values are stored separately and never returned to the app. Enter a new value to rename a saved one or make it plain text." } else { "Sensitive values are stored separately and never returned to the app." }}</p></div>" }
+    v_line("", "Variables", "", "API keys, base URLs, and other per-instance CLI settings.", v_button("outline:sm", "set-agent-more", "", "", "${icon("plus", "size-3")}Add variable"), below, false)
+}
+
+priv fn agent_var(n: i64, name: str, value: str, shut: bool, safe: bool) -> str {
+    "<div data-k=\"var:$n\" class=\"flex min-w-0 flex-col gap-1.5 rounded-lg border p-2\"><div class=\"flex min-w-0 items-center gap-1.5\">${v_text("agent:env:$n:name", name, "OPENAI_API_KEY", "Environment variable name ${n + 1}", "min-w-0 flex-1 font-mono", if shut { "disabled=\"\"" } else { "" })}${v_button("row_icon", "set-agent-less", "$n", "aria-label=\"Remove environment variable ${esc(if name.is_empty() { "${n + 1}" } else { name.clone() })}\"", icon("x", "size-3")).replace("[:hover,[data-pressed]]:text-foreground", "[:hover,[data-pressed]]:text-destructive")}</div><div class=\"flex min-w-0 items-start gap-1.5\">${v_text("agent:env:$n:value", value, if shut { "Saved. Type to replace" } else { "value" }, "Environment variable value ${n + 1}", "min-w-0 flex-1 font-mono", if safe { "type=\"password\" data-1p-ignore=\"true\"" } else { "" })}${v_button("row_icon", "set-agent-lock", "$n", "${if shut { "disabled=\"\" " } else { "" }}aria-pressed=\"${yes(safe)}\" title=\"${if safe { "Sensitive, stored separately" } else { "Plain text" }}\" aria-label=\"Mark environment variable ${esc(if name.is_empty() { "${n + 1}" } else { name.clone() })} as sensitive\"", icon(if safe { "lock" } else { "lock-open" }, "size-3"))}</div></div>"
+}
+
+// Models
+
+priv fn has_fast(m: str) -> bool {
+    for (_, d) in json_each(json_at(m, "capabilities.optionDescriptors")) {
+        if json_text(d, "id") == "fastMode" { return true }
+        if json_text(d, "id") == "serviceTier" && json_text(d, "type") == "select" { for (_, o) in json_each(json_at(d, "options")) { if json_text(o, "id") == "fast" || json_text(o, "label") == "Fast" { return true } } }
+    }
+    false
+}
+
+priv fn has_reasoning(m: str) -> bool { for (_, d) in json_each(json_at(m, "capabilities.optionDescriptors")) { if (json_text(d, "type") == "select" && json_text(d, "role") == "reasoning") || one_of("reasoningEffort effort reasoning variant reasoning_effort thinking_level thought_level thinking", json_text(d, "id")) { return true } }; false }
+
+priv struct ModelRow { slug: str, name: str, own: bool, note: str, group: i64, off: bool }
+
+priv fn App.agent_favs(s: App, id: str) -> Vec<str> { let out: Vec<str> = []; for (_, f) in json_each(s.set_raw("s:favorites")) { if json_text(f, "provider") == id { out.push(json_text(f, "model")) } }; out }
+
+priv fn App.agent_hidden(s: App, id: str) -> Vec<str> { [unquoted(m) for (_, m) in json_each(json_at(s.set_raw("s:providerModelPreferences"), "$id.hiddenModels"))] }
+
+/// The models of an agent as its page lists them: favourites, the rest, the hidden.
+priv fn App.agent_models(s: App, id: str) -> Vec<ModelRow> {
+    let live = s.agent_live(id)
+    let favs = s.agent_favs(id)
+    let hidden = s.agent_hidden(id)
+    let order: Vec<str> = [unquoted(m) for (_, m) in json_each(json_at(s.set_raw("s:providerModelPreferences"), "$id.modelOrder"))]
+    let all: Vec<ModelRow> = []
+    let reasons = false
+    for (_, m) in json_each(json_at(live, "models")) { if has_reasoning(m) { reasons = true } }
+    let lists: Vec<Vec<(str, str)>> = [json_each(json_at(live, "models")), json_each(json_at(s.agent_set(id), "config.customModels"))]
+    let first = true
+    for list in lists {
+        for (_, m) in list {
+            let plain = m.starts_with("\"")
+            let slug = if plain { unquoted(m) } else { json_text(m, "slug") }
+            let known = false
+            for a in all { if a.slug == slug { known = true } }
+            if known || slug.is_empty() { continue }
+            let own = !first || json_at(m, "isCustom") == "true"
+            let name = if plain { slug.clone() } else { json_text(m, "name") }
+            let quick = has_fast(m)
+            let bare = reasons && first && !own && json_at(m, "capabilities").starts_with("{") && slug != "default" && slug != "auto" && !has_reasoning(m)
+            all.push(ModelRow { slug: slug.clone(), name: if name.is_empty() { slug.clone() } else { name }, own, note: if quick && bare { "Fast mode · No reasoning" } else if quick { "Fast mode" } else if bare { "No reasoning" } else { "" }, group: if favs.contains(slug) { 0 } else if !own && (s.typed("agent:held:$slug", if hidden.contains(slug) { "yes" } else { "" }) == "yes") { 2 } else { 1 }, off: !own && hidden.contains(slug) })
+        }
+        first = false
+    }
+    // A favourite the agent no longer reports keeps a row, or its star could not go.
+    for f in favs { let known = false; for a in all { if a.slug == f { known = true } }; if !known { all.push(ModelRow { slug: f.clone(), name: f.clone(), own: false, note: "", group: 0, off: hidden.contains(f) }) } }
+    let out: Vec<ModelRow> = []
+    for g in 0i64..3i64 {
+        for o in order { for m in all { if m.group == g && m.slug == o { out.push(m.clone()) } } }
+        for m in all { if m.group == g && !order.contains(m.slug) { out.push(m.clone()) } }
+    }
+    out
+}
+
+priv fn model_step(act: str, slug: str, label: str, glyph: str, can: bool) -> str { "<button type=\"button\" ${if can { "" } else { "disabled=\"\" " }}class=\"${esc(css("row_icon"))}\" data-slot=\"button\" data-act=\"$act\" data-id=\"${esc(slug)}\" aria-label=\"$label\">${icon(glyph, "size-3")}</button>" }
+
+priv fn App.v_agent_models(s: App, id: str, set: str) -> str {
+    let all = s.agent_models(id)
+    let want = lower(s.typed("agent:filter", "").trim())
+    let rows = ""
+    let last: i64 = -1
+    let favs = 0u64
+    let hidden = 0u64
+    let own = 0u64
+    for m in all { if m.group == 0 { favs += 1 }; if m.off { hidden += 1 }; if m.own { own += 1 } }
+    for i in 0..all.len() {
+        let m: view ModelRow = all[i]
+        if !want.is_empty() && !lower(m.name).contains(want) && !lower(m.slug).contains(want) { continue }
+        if m.group != last && (favs > 0 || m.group == 2) { rows.push("<div class=\"px-2 pb-1.5 text-2xs text-muted-foreground ${if last < 0 { "pt-1" } else { "pt-5" }}\">${match m.group { 0 => "Favorites", 1 => "All", _ => "Hidden from picker" }}</div>") }
+        last = m.group
+        let off = m.off
+        let name = esc(m.name)
+        let up = want.is_empty() && i > 0 && all[i - 1].group == m.group
+        let down = want.is_empty() && i + 1 < all.len() && all[i + 1].group == m.group
+        rows.push("<div data-k=\"model:${esc(m.slug)}\"><div data-model-slug=\"${esc(m.slug)}\" class=\"grid h-7 grid-cols-[1.5rem_minmax(0,1fr)_auto_minmax(5.5rem,auto)_auto] items-center gap-2 rounded-md px-2 transition-colors hover:bg-muted/30${if off { " opacity-50" } else { "" }}\"><button type=\"button\" class=\"${esc(css("row_icon"))}\" data-slot=\"button\" data-act=\"set-model-fav\" data-id=\"${esc(m.slug)}\" aria-label=\"${if m.group == 0 { "Remove $name from favorites" } else { "Add $name to favorites" }}\">${icon("star", if m.group == 0 { "size-3 fill-current text-warning" } else { "size-3" })}</button><span class=\"flex min-w-0 items-baseline gap-2\"><span class=\"flex min-w-0 items-baseline gap-2 overflow-hidden\"><span dir=\"auto\" class=\"text-xs ${if off { "text-muted-foreground" } else { "text-foreground/90" }} max-w-full shrink-0 truncate\">$name</span>${if m.name == m.slug { "" } else { "<code class=\"truncate font-mono text-2xs text-muted-foreground/70\">${esc(m.slug)}</code>" }}</span>${if m.own { "<span class=\"shrink-0 text-2xs text-muted-foreground/70\">custom</span>" } else { "" }}</span><span class=\"text-2xs text-muted-foreground/70\">${if m.note.is_empty() { "" } else { "<span class=\"hidden sm:inline\">${m.note}</span>" }}</span><span class=\"flex shrink-0 items-center justify-end gap-0.5\">${if off || !want.is_empty() { "" } else { "${model_step("set-model-up", m.slug, "Move $name up", "arrow-up", up)}${model_step("set-model-down", m.slug, "Move $name down", "arrow-down", down)}" }}${if m.own { "${model_step("own-edit", m.slug, "Edit ${esc(m.slug)}", "pencil", true)}${model_step("set-model-drop", m.slug, "Remove ${esc(m.slug)}", "x", true)}" } else { "" }}</span><span class=\"flex shrink-0 items-center\" title=\"${if m.own { "Custom models are always shown in the picker" } else if off { "Hidden from picker" } else { "Shown in picker" }}\">${v_switch(!off, "Show ${m.name} in the model picker", "set-model-flip", m.slug, m.own).replace(esc(css("switch")), esc(css("switch_small"))).replace(esc(css("thumb")), esc(css("thumb_small")))}</span></div>${if m.own && s.typed("own:at", "") == m.slug { s.v_own(m.slug, json_text(set, "driver")) } else { "" }}</div>")
+    }
+    if rows.is_empty() { rows = "<p class=\"px-2 py-2 text-xs text-muted-foreground\">${if want.is_empty() { "No models reported for this provider yet." } else { "No models match." }}</p>" }
+    let n = all.len()
+    let adding = !s.typed("agent:adding", "").is_empty()
+    let wrong = let_wrong(s, "model")
+    let count = "$n ${if n == 1 { "model" } else { "models" }}${if favs > 0 { " · $favs ${if favs == 1 { "favorite" } else { "favorites" }}" } else { "" }}${if hidden > 0 { " · $hidden hidden" } else { "" }}"
+    "<div class=\"px-3 py-3 sm:px-4\"><p class=\"mb-3 text-xs text-muted-foreground\">Model preferences and custom models are saved on the selected environment and shared across connected devices.</p><div class=\"lg:flex lg:h-full lg:min-h-0 lg:flex-col\"><div class=\"flex flex-wrap items-center justify-between gap-2\">${if n > 8 { v_text("agent:filter", s.typed("agent:filter", ""), "Filter models", "Filter models", "w-56 max-w-full", "data-live=\"\" data-escape=\"set-model-all-words\"") } else { "" }}<div class=\"flex items-center gap-2\">${if n > own { v_button("ghost-muted:xs", "set-model-all", id, "", if hidden + own >= n { "Enable all" } else { "Disable all" }) } else { "" }}<span class=\"text-xs text-muted-foreground\">$count</span></div>${if json_text(set, "driver") == "antigravity" || adding { "" } else { "<button type=\"button\" class=\"${esc(css("add_model"))}\" data-slot=\"button\" data-act=\"set-model-add\">${icon("plus", "size-3")}Add custom model</button>" }}</div><div class=\"mt-2 -mx-2 max-h-64 overflow-y-auto lg:max-h-none lg:min-h-0 lg:flex-1\">$rows</div>${if adding { "<div class=\"mt-3 flex flex-col gap-2 sm:flex-row\">${v_text("agent:model", s.typed("agent:model", ""), match json_text(set, "driver") { "codex" => "gpt-6.7-codex-ultra-preview", "claudeAgent" => "claude-sonnet-5", "cursor" => "claude-sonnet-4-6", "opencode" => "openai/gpt-5", "pi" => "anthropic/claude-sonnet-5", _ => "model-slug" }, "Model ID", "w-full", "data-live=\"\" data-enter=\"set-model-save\" data-escape=\"set-model-stop\" aria-invalid=\"${yes(!wrong.is_empty())}\"")}<div class=\"flex shrink-0 gap-2\">${v_button("outline:sm", "set-model-save", id, "", "Add")}${v_button("ghost:sm", "set-model-stop", "", "", "Cancel")}</div></div>" } else { "" }}${if wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"mt-2 text-xs text-destructive\">${esc(wrong)}</p>" }}</div></div>"
+}
+
+/// The one variable an agent asks for by name: its name, title, what it is for.
+priv fn env_own(kind: str) -> str { match kind { "cursor" => "CURSOR_API_KEY\tGrok Build API key\tOptional. Overrides browser sign-in for this provider.", "kiro" => "KIRO_API_KEY\tKiro API key\tOptional. Signs in without `kiro-cli login` (Kiro Pro and above).", _ => "" } }
+
+priv fn v_env_own(set: str, line: str) -> str {
+    let name = field_of(line, 0)
+    let have = false
+    let shut = false
+    for (_, v) in json_each(json_at(set, "environment")) { if json_text(v, "name") == name { have = true; shut = json_at(v, "valueRedacted") == "true" } }
+    let title = field_of(line, 1)
+    v_line("", title, "", field_of(line, 2), "<div class=\"flex w-full min-w-0 items-center gap-2 @min-[32rem]/settings-row:w-56\">${v_text("agent:key:$name", "", if shut { "Saved. Type to replace" } else { "Paste API key" }, title, "min-w-0 flex-1", "type=\"password\" data-1p-ignore=\"true\" autocomplete=\"off\"")}${if have { v_button("ghost-muted:icon-sm", "set-agent-key-off", name, "aria-label=\"Clear ${esc(title)}\"", icon("x", "size-3.5")).replace("[:hover,[data-pressed]]:text-foreground", "[:hover,[data-pressed]]:text-destructive") } else { "" }}</div>", "", false)
+}
+
+/// A section folded behind its name.
+pub fn v_folded(id: str, title: str, open: bool, body: str) -> str {
+    let mark = icon("chevron-right", "size-4 shrink-0 transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")
+    let inner = if open { "<div data-slot=\"collapsible-panel\">${v_card(body)}</div>" } else { "" }
+    "<section data-k=\"fold:$id\" tabindex=\"-1\" class=\"outline-none\"><div class=\"space-y-2.5\"><div class=\"flex min-h-7 items-start justify-between gap-4 px-3 sm:px-4\"><h2><button type=\"button\" aria-expanded=\"${yes(open)}\" data-slot=\"collapsible-trigger\" data-act=\"set-fold\" data-id=\"$id\" class=\"flex min-h-7 items-center gap-2 rounded-md text-sm font-normal text-foreground/70 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\">$title$mark</button></h2></div>$inner</div></section>"
+}
+
+priv fn App.v_agent(s: App, id: str) -> str {
+    if id.is_empty() { return "<div class=\"p-6 text-sm text-muted-foreground\">No providers configured.</div>" }
+    let set = s.agent_set(id)
+    let live = s.agent_live(id)
+    let kind = json_text(set, "driver")
+    let on = agent_is_on(set)
+    let name = agent_name(set)
+    let (state, line, why) = agent_state(live, on)
+    let mail = json_text(live, "auth.email").trim()
+    let label = json_text(live, "auth.label")
+    let version = version_said(json_text(live, "version"))
+    let known = !driver_line(kind).is_empty()
+    let first = one_of("codex claudeAgent", id) || id == kind
+    let changed = !json_at(s.set_raw("s:providerInstances"), id).is_empty()
+    let mark = field_of(driver_line(kind), 3)
+    let tools = "<div class=\"flex shrink-0 items-center gap-1.5\">${if mark.is_empty() { "" } else { "<span class=\"${esc(css("badge"))}\">$mark</span>" }}${if version.is_empty() { "" } else { "<code class=\"text-xs text-muted-foreground\">${esc(version)}</code>" }}<span class=\"inline-flex items-center gap-1 empty:hidden\">${if !changed { "" } else if first { v_row_icon("menu-set-ask", "agent-reset\t$id", "Reset ${esc(name)} provider settings to default", "undo-2", false) } else { v_button("ghost:icon-xs", "menu-set-ask", "agent\t$id", "aria-label=\"Delete instance ${esc(id)}\"", icon("trash-2", "")) }}</span></div>"
+    let next = agent_update(live)
+    let status = "<div class=\"flex min-w-0 flex-wrap items-baseline gap-x-1.5\">${state_dot(state)}${if on && json_text(live, "auth.status") == "authenticated" && !mail.is_empty() { "<span class=\"min-w-0 max-w-full\">Authenticated as ${s.v_mail(mail)}</span>${if label.is_empty() { "" } else { "<span>· ${esc(label)}</span>" }}" } else { "<span>${esc(line)}</span>" }}${if why.is_empty() { "" } else { "<span class=\"min-w-0 [overflow-wrap:anywhere]\">· ${esc(why)}</span>" }}</div>${if next.is_empty() { "" } else { "<div class=\"flex flex-wrap items-center gap-2 pt-1\">${v_button("outline:xs", "set-agent-update", id, if s.set_busy("update:$id") { "disabled=\"\"" } else { "" }, if s.set_busy("update:$id") { "Updating…" } else { "Update to ${esc(version_said(next))}" })}</div>" }}${if json_text(live, "auth.action.url").is_empty() { "" } else { "<div class=\"grid max-w-xl gap-1.5 pt-1 text-xs\"><p>${esc(json_text(live, "auth.action.message"))}</p><code class=\"break-all text-2xs\">${esc(json_text(live, "auth.action.url"))}</code>${v_button("outline:xs", "acp-link", id, "", "${icon("external-link", "")}Continue authentication").replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-fit ")}</div>" }}"
+    let hue = json_text(set, "accentColor")
+    let dye = s.v_hue("agent:accent", hue, name)
+    let naming = v_line("", "Display name", "", "", "<div class=\"flex w-full min-w-0 items-center justify-end gap-2 @min-[32rem]/settings-row:w-auto\">$dye${v_text("agent:name", json_text(set, "displayName"), driver_name(kind), "Display name", "min-w-0 flex-1 @min-[32rem]/settings-row:w-56", "")}</div>", "", false)
+    let usage = if one_of("codex claudeAgent cursor opencode antigravity", kind) { v_line("", "Usage access", "", match kind { "claudeAgent" => "Reads its session history, and its sign-in to match limits to your account and ask Anthropic for your reset credits.", "opencode" => "Reads its usage database, and its Go key to ask OpenCode for your Go limits.", "antigravity" => "Reads its conversation history, and its sign-in to ask Google for your limits.", "cursor" => "Asks Grok Build for your account's usage, using the API key you gave T3 Code.", _ => "Reads its session history." }, v_switch(json_text(set, "usageAccess") == "allowed", "Usage access for $name", "set-agent-usage", id, false), "", false) } else { "" }
+    let head = v_part("", "${set_agent_mark(set)}\t${esc(name)}", tools, "${v_line("", "Status", "", "", "", "", false).replace("Status</h3></div>", "Status</h3></div><div class=\"pt-0.5 text-xs text-muted-foreground\">$status</div>")}$naming$usage", false)
+    let fields = ""
+    // A local agent is only its command and what the command is started with.
+    let local = kind == "acpRegistry" && json_text(set, "config.source") == "local"
+    for f in driver_fields(kind) {
+        if local && field_of(f, 0) == "commandPath" { fields.push(agent_field(set, "commandPath\tExecutable\tExecutable name or path on this environment.\ttext\te.g. dsh\t\tomit\t\t")) } else if !local || field_of(f, 0) == "source" { fields.push(agent_field(set, f)) }
+    }
+    if local { fields.push(v_agent_args(set)) }
+    let kept = codex_kept(set)
+    let ready = json_at(live, "setup")
+    let own_key = env_own(kind)
+    let steps = if kept { s.v_gpt(id, set, live, true) }
+        else if kind == "antigravity" || json_at(ready, "canInstall") == "true" { "<section aria-label=\"${esc(name)} setup\" class=\"@container/setup divide-y divide-border/50 text-xs [&amp;_[data-slot=settings-row]]:rounded-none\">${s.v_agent_setup(id, set, live)}</section>" }
+        else if !live.is_empty() && (json_at(ready, "canAuthenticate") == "true" || (kind == "acpRegistry" && json_at(live, "installed") == "true")) { s.v_agent_account(id, set, live) }
+        else if kind == "cursor" && json_at(ready, "canAuthenticate") == "false" { v_line("", "Grok Build account", "", "Using CURSOR_API_KEY. Remove it from this provider's environment to use browser sign-in.", "", "", false) }
+        else { "" }
+    if !own_key.is_empty() { steps.push(v_env_own(set, own_key)) }
+    let setup = if steps.is_empty() { "" } else { inner_part("Setup", "", steps) }
+    let runtime = if kept { v_folded("runtime", "Runtime", s.pages.settings.folds.contains("runtime"), s.v_gpt_places(id, live)) } else if !known { inner_part("Runtime", "", v_line("", "Driver", "", "This instance uses ${esc(kind)}, which is not available in this build. Its configuration is preserved.", "", "", false)) } else if fields.is_empty() { "" } else { inner_part("Runtime", "", fields) }
+    "$head$setup$runtime${inner_part("Environment", "", "<div>${s.v_agent_vars(set)}</div>")}${s.v_acp(id, live)}${if known { inner_part("Models", "", s.v_agent_models(id, set)) } else { "" }}"
+}
+
+pub fn App.v_providers(s: App) -> str {
+    let at = s.agent_here()
+    let rows = ""
+    let seen: i64 = 0
+    for id in s.agent_list() { rows.push(s.v_agent_row(id, id == at)) }
+    for (_, p) in json_each(s.set_data("config.providers")) { let t = iso_ms(json_text(p, "checkedAt")); if t > seen { seen = t } }
+    let busy = s.set_busy("agents")
+    let fade = "[--fade-size:1.5rem]"
+    let tools = "<div class=\"-me-2 flex min-w-0 items-center gap-2\">${s.v_up_agents()}${v_button("ghost-muted:xs", "set-agents-again", "", if busy { "disabled=\"\" aria-busy=\"true\"" } else { "aria-busy=\"false\"" }, "${icon("refresh-cw", if busy { "animate-spin" } else { "" })}<span class=\"sr-only\">Refresh provider status</span><span class=\"hidden min-w-0 truncate sm:inline\">${if busy { "Refreshing providers" } else if seen == 0 { "Not checked yet" } else { "Checked ${since(seen, s.now)}" }}</span>")}</div>"
+    let card = "<div data-slot=\"settings-group\" class=\"${esc(css("prov_card"))}\"><div class=\"border-b border-border/60 bg-muted/10 @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0\"><div class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit] $fade @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1\"><div data-slot=\"scroll-area-viewport\" tabindex=\"-1\" class=\"${esc(css("prov_list"))}\"><div class=\"divide-y divide-border/50\">$rows<button type=\"button\" data-act=\"menu-set-agent-new\" class=\"flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground focus-visible:bg-muted/25 focus-visible:text-foreground sm:px-4\">${icon("plus", "size-4 shrink-0")}Add provider</button></div></div></div></div><div data-provider-detail=\"true\" class=\"min-w-0 @min-[48rem]/providers:min-h-0\"><div class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit] $fade @min-[48rem]/providers:h-full\"><div data-slot=\"scroll-area-viewport\" tabindex=\"-1\" data-k=\"detail:${esc(at)}\" class=\"${esc(css("prov_list"))}\"><div class=\"space-y-6 py-4\">${s.v_agent(at)}</div></div></div></div></div>"
+    let list = v_part("providers", "\tProviders", tools, card, true).replace("Providers</span></h2>", "Providers</span></h2>${v_button("ghost-muted:icon-xs", "menu-set-agent-new", "", "aria-label=\"Add provider\"", icon("plus", ""))}")
+    "<div class=\"@container/providers flex flex-col gap-8\">$list${s.v_sources()}${s.v_writers()}${s.v_agents_deep()}</div>"
+}
+
+// Where usage comes from, and text generators
+
+priv fn App.v_sources(s: App) -> str {
+    let rows = ""
+    for (id, x) in json_each(s.set_raw("s:usageLimitSources")) {
+        let url = json_text(x, "url")
+        let label = json_text(x, "label").trim()
+        let kind = if json_text(x, "kind") == "http" { "HTTP quota source" } else { "CLIProxyAPI" }
+        rows.push(v_line("", esc(if label.is_empty() { url.clone() } else { label.clone() }), "", "<span class=\"break-all\">$kind${if json_at(x, "enabled") == "false" { " · Disabled" } else { "" }}${if label.is_empty() { "" } else { " · ${esc(url)}" }}</span>", v_button("destructive-outline:xs", "menu-set-ask", "source\t$id", "", "Remove"), "", false))
+    }
+    if rows.is_empty() { rows = v_line("", "No usage sources configured.", "", "", "", "", false) }
+    v_part("usage-providers", "Usage providers", "<div class=\"flex flex-wrap justify-end gap-2\">${v_button("outline:xs", "menu-set-hub", "cliproxy", "", "${icon("plus", "size-3")}Add hub")}${v_button("outline:xs", "menu-set-hub", "http", "", "${icon("plus", "size-3")}Add HTTP source")}</div>", rows, false)
+}
+
+priv const SERVICES: str = "openai\tOpenAI\topenaiCompatible\thttps://api.openai.com/v1\nopenrouter\tOpenRouter\topenaiCompatible\thttps://openrouter.ai/api/v1\nanthropic\tAnthropic\tanthropic\thttps://api.anthropic.com/v1\ncustom\tCustom (OpenAI-compatible)\topenaiCompatible\t"
+
+/// The service of an address: its line in SERVICES.
+priv fn service_of(url: str) -> str { let last = ""; for l in SERVICES.split("\n") { if !url.is_empty() && field_of(l, 3) == url { return l.clone() }; last = l.clone() }; last }
+
+priv fn writer_name(x: str) -> str { let n = json_text(x, "label"); let url = json_text(x, "baseUrl"); let l = service_of(url); if !n.is_empty() { n } else if field_of(l, 0) != "custom" { field_of(l, 1) } else { url.replace("https://", "").replace("http://", "") } }
+
+priv fn App.v_writers(s: App) -> str {
+    let rows = ""
+    for (id, x) in json_each(s.set_raw("s:textGenerators")) {
+        let name = writer_name(x)
+        let on = json_at(x, "enabled") != "false"
+        let brand = field_of(service_of(json_text(x, "baseUrl")), 0)
+        rows.push(v_line("", "<span class=\"inline-flex items-center gap-2.5\">${set_logo(if brand == "openai" { "codex" } else { brand }, "size-5 shrink-0 fill-current")}${esc(name)}</span>", "", "<span class=\"block truncate ps-7.5\">${if on { "" } else { "Off · " }}${esc(json_text(x, "baseUrl").replace("https://", "").replace("http://", ""))}</span>", "<div class=\"flex items-center gap-2\">${v_button("ghost-muted:icon-sm", "menu-set-writer-more", id, "aria-haspopup=\"menu\" aria-label=\"More actions for ${esc(name)}\"", icon("ellipsis-vertical", ""))}${v_switch(on, "Enable $name", "set-writer-flip", id, false)}</div>", "", false))
+    }
+    if rows.is_empty() { rows = v_line("", "No text generators yet", "", "Add a model API to write thread titles, commit messages, and other short text without starting a coding agent.", "", "", false) }
+    v_part("text-generators", "Text generators", v_button("outline:xs", "menu-set-writer", "", "", "${icon("plus", "size-3")}Add generator"), rows, false)
+}
+
+/// Seconds between checks of the agents: the profile's, or the reader's own.
+pub fn health_seconds(raw: str) -> i64 {
+    let own = json_text(raw, "profile") == "custom"
+    let at = json_at(raw, "overrides.providerHealthRefreshInterval")
+    if own && !at.is_empty() { return json_i64(raw, "overrides.providerHealthRefreshInterval") / 1000 }
+    match json_text(raw, if own { "baseProfile" } else { "profile" }) { "performance" => 60, "battery-saver" => 900, _ => 300 }
+}
+
+priv fn App.v_agents_deep(s: App) -> str {
+    let raw = s.set_raw("s:backgroundActivity")
+    let now = health_seconds(raw)
+    let own = json_text(raw, "profile") == "custom" && !json_at(raw, "overrides.providerHealthRefreshInterval").is_empty()
+    let idle = s.set_text("s:idleCompaction")
+    let said = match idle { "beforeCacheExpires" => "Before the cache expires (beta)", "off" => "Never", _ => "When you return" }
+    let why = v_button("ghost-muted:icon-xs", "menu-set-why", "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.", "", icon("info", "size-3.5")).replace(esc(css("ghost-muted:icon-xs")), esc(css("row_icon"))).replace("data-slot=\"button\"", "data-slot=\"tooltip-trigger\" aria-label=\"Background policy details\"")
+    let body = "${v_line("provider-auto-update", "Automatically update provider CLIs", if s.set_raw("s:autoUpdateProviders") == "true" { s.v_marks("s:autoUpdateProviders", "Automatically update provider CLIs") } else { "" }, "Install newer provider CLIs when no agent is working. Needs provider update checks; pinned or manually installed CLIs are left alone.", v_switch(s.set_raw("s:autoUpdateProviders") == "true", "Automatically update provider CLIs", "set-flip", "s:autoUpdateProviders", false), "", false)}${v_line("provider-health-check-interval", "<span class=\"inline-flex items-center gap-1.5\">Health check interval$why</span>", if own { v_row_icon("set-health-reset", "", "Reset provider health check interval to default", "undo-2", false) } else { "" }, "Refresh provider status, versions, and models in the background. Set to 0 to disable.", "<div class=\"flex shrink-0 items-center gap-2\">${v_number("agent:health", now, "0 86400 30", "Provider health check interval in seconds", "w-32")}<span class=\"text-xs text-muted-foreground\">${if now == 1 { "second" } else { "seconds" }}</span></div>", "", false)}${v_line("compact-idle-threads", "Compact idle threads", s.v_marks("s:idleCompaction", "Compact idle threads"), "When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.", v_select("Compact idle threads", said, "w-full sm:w-56", "@idle", false, s.kit.layer == "menu:set-pick" && s.kit.about == "@idle"), "", false)}"
+    v_part("", "Advanced", "", body, false)
+}
+
+pub fn App.v_agent_choices(s: App, what: str) -> str {
+    let rows = ""
+    if what == "@idle" { let on = s.set_text("s:idleCompaction"); if on.is_empty() { on = "onReturn" }; for (k, n) in [("onReturn", "When you return"), ("beforeCacheExpires", "Before the cache expires (beta)"), ("off", "Never")] { rows.push(v_choice("set-idle", k, k == on, n)) } }
+    if what == "@agent-way" {
+        let on = s.typed("agent:way", "")
+        rows.push(v_choice("set-agent-way", "", on.is_empty(), "Provider default"))
+        for (_, w) in json_each(json_at(s.set_data("auth:${s.agent_here()}"), "methods")) { let id = json_text(w, "id"); rows.push(v_choice("set-agent-way", id, id == on, esc(json_text(w, "name")))) }
+    }
+    rows
+}
+
+// Windows
+
+priv fn tile(act: str, id: str, on: bool, mark: str, name: str) -> str { "<button type=\"button\" role=\"radio\" aria-checked=\"${yes(on)}\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex flex-col items-center gap-2 rounded-lg border px-2 py-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset cursor-pointer ${if on { "border-primary bg-primary/5 font-medium text-foreground ring-1 ring-primary ring-inset" } else { "bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground" }}\">$mark${esc(name)}</button>" }
+
+/// A name nothing else has yet.
+pub fn App.agent_free(s: App, base: str) -> str {
+    let out = base.clone()
+    let n = 2u64
+    while one_of("codex claudeAgent", out) || !json_at(s.set_raw("s:providerInstances"), out).is_empty() || !json_at(s.set_raw("s:textGenerators"), out).is_empty() { out = "${base}_$n"; n += 1 }
+    out
+}
+
+/// Letters, digits, - and _ of a text, for a name.
+pub fn id_slug(t: str) -> str {
+    let out = ""
+    let low = lower(t)
+    for i in 0..low.len() { let c = low.byte(i); if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push(low[i..i + 1]) } else if !out.is_empty() && !out.ends_with("_") { out.push("_") } }
+    if out.ends_with("_") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn App.v_hub_form(s: App, kind: str) -> str {
+    let http = kind == "http"
+    let url = s.typed("hub:url", "").trim()
+    let ready = if http { url.starts_with("http://") || url.starts_with("https://") } else { !url.is_empty() && !s.typed("hub:key", "").trim().is_empty() }
+    v_form(if http { "Add an HTTP quota source" } else { "Add a CLIProxyAPI hub" }, if http { "Read quotas from an endpoint on ${esc(s.machine)}." } else { "Show the quota of every Codex, Claude, and Grok account the hub pools, next to the providers on ${esc(s.machine)}. The key stays on that server." }, "<div class=\"grid gap-4\">${v_field(if http { "Endpoint URL" } else { "Hub URL" }, s.v_typed("hub:url", "", "https://hub.example.ts.net:8318", false))}${v_field(if http { "Bearer token (optional)" } else { "Management key" }, s.v_typed("hub:key", "", "", true))}${v_field("Label (optional)", s.v_typed("hub:label", "", "Defaults to the hub's host name", false))}</div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "set-hub-save", kind, if ready { "" } else { "disabled=\"\"" }, if http { "Add source" } else { "Add hub" })}")
+}
+
+priv fn App.v_writer_form(s: App, id: str) -> str {
+    let old = json_at(s.set_raw("s:textGenerators"), id)
+    let which = s.typed("writer:kind", "openai")
+    let tiles = ""
+    for l in SERVICES.split("\n") { let k = field_of(l, 0); tiles.push(tile("set-writer-kind", k, k == which, set_logo(if k == "openai" { "codex" } else { k }, "size-5 shrink-0 fill-current"), if k == "custom" { "Custom" } else { field_of(l, 1) })) }
+    let open = if old.is_empty() { which == "custom" } else { field_of(service_of(json_text(old, "baseUrl")), 0) == "custom" }
+    let wrong = let_wrong(s, "writer")
+    let busy = s.set_busy("writer")
+    let key = s.typed("writer:key", "").trim()
+    let ready = (!old.is_empty() || which == "custom" || !key.is_empty()) && (!open || !s.typed("writer:url", json_text(old, "baseUrl")).trim().is_empty())
+    v_form(if old.is_empty() { "Add a text generator" } else { "Edit ${writer_name(old)}" }, "Writes thread titles, commit messages, and other short text without starting a coding agent. Your API key is stored on this environment.", "<div class=\"grid gap-4\">${if old.is_empty() { "<div class=\"grid gap-1.5\"><span class=\"text-sm font-medium\">Service</span><div role=\"radiogroup\" aria-label=\"Service\" class=\"grid grid-cols-2 gap-2 sm:grid-cols-4\">$tiles</div></div>" } else { "" }}${if open { v_field("Base URL", s.v_typed("writer:url", json_text(old, "baseUrl"), "http://127.0.0.1:11434/v1", false)) } else { "" }}${v_field(if old.is_empty() { "API key" } else { "API key (leave empty to keep the saved one)" }, s.v_typed("writer:key", "", "", true))}${v_field("Label (optional)", s.v_typed("writer:label", json_text(old, "label"), "", false))}${if wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"text-xs text-destructive\">${esc(wrong)}</p>" }}</div>", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "set-writer-save", id, if ready && !busy { "" } else { "disabled=\"\"" }, if busy { "Checking…" } else if old.is_empty() { "Connect" } else { "Save" })}")
+}
+
+pub fn menu_line(act: str, id: str, name: str, look: str) -> str { "<div role=\"menuitem\" tabindex=\"-1\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex min-h-7 cursor-pointer items-center rounded-md px-2 py-1 text-sm hover:bg-accent $look\">$name</div>" }
+
+pub fn App.agent_layer(s: App, layer: str, about: str) -> str {
+    match layer {
+        "menu:set-agent-new" => s.v_adding(),
+        "menu:gpt-new" => s.v_gpt_new(),
+        "menu:gpt-pick" => s.v_gpt_pick(about),
+        "menu:set-hub" => s.v_hub_form(about),
+        "menu:set-writer" => s.v_writer_form(about),
+        "menu:set-writer-more" => { s.v_menu("${menu_line("menu-set-writer", about, "Edit", "")}${menu_line("set-writer-models", about, "Show models", "")}${menu_line("menu-set-ask", "writer\t$about", "Remove", "text-destructive-foreground")}", 150, 110) },
+        "menu:set-writer-list" => { let raw = s.set_data("writer:models"); let rows = ""; for (_, m) in json_each(json_at(raw, "models")) { rows.push("<li class=\"flex items-baseline justify-between gap-4 py-1.5 text-sm\"><span class=\"truncate\">${esc(json_text(m, "name"))}</span><code class=\"truncate font-mono text-2xs text-muted-foreground\">${esc(json_text(m, "id"))}${esc(json_text(m, "slug"))}</code></li>") }; let why = let_wrong(s, "writer:models"); v_form("Models of ${writer_name(json_at(s.set_raw("s:textGenerators"), about))}", "", if !why.is_empty() { v_note(esc(why)) } else if raw.is_empty() { v_waiting("Asking for its models…") } else { "<ul class=\"divide-y divide-border/50\">$rows</ul>" }, v_button("default:default", "layer-close", "", "", "Done")) },
+        _ => "",
+    }
+}
+
+/// Questions asked before something of an agent goes.
+pub fn App.v_agent_ask(s: App, what: str, id: str) -> str {
+    let set = s.agent_set(id)
+    let name = esc(agent_name(set))
+    match what {
+        "agent" => v_ask("Remove the $name provider instance?", "Its settings are deleted from ${esc(s.machine)}. Threads that used it stay.", "Remove", "set-agent-drop", id, true),
+        "agent-reset" => v_ask("Reset the $name provider to its defaults?", if agent_is_on(set) && !agent_is_on("{\"driver\":${quote(json_text(set, "driver"))}}") { "Its settings on ${esc(s.machine)} are deleted. It will also be turned off." } else { "Its settings on ${esc(s.machine)} are deleted." }, "Reset", "set-agent-drop", id, true),
+        "signout" => v_ask("Sign out of $name on ${esc(s.machine)}? This stops running threads that share this sign-in. Thread history is kept.", "", "Sign out", "set-agent-out", id, true),
+        "runtime" => v_ask("Remove the downloaded $name runtime from ${esc(s.machine)}?", "The sign-in and thread history are kept.", "Remove", "set-agent-uninstall", id, true),
+        "source" => v_ask("Remove this usage source?", "Its quotas leave the usage page. The key saved for it is deleted.", "Remove", "set-source-drop", id, true),
+        "writer" => v_ask("Remove ${esc(writer_name(json_at(s.set_raw("s:textGenerators"), id)))}?", "This deletes the API key stored on ${esc(s.machine)}. Anything set to use this generator falls back to the text generation model.", "Remove", "set-writer-drop", id, true),
+        _ => "",
+    }
+}
+
+// Changing
+
+/// Saves what the settings hold about an agent. Empty: back to its defaults, or gone.
+pub fn App.agent_put(mut s: App, id: str, set: str, how: str) {
+    let slot = "s:providerInstances"
+    let all = s.set_raw(slot)
+    s.pages.settings.was.insert(slot.clone(), all.clone())
+    s.pages.settings.vals.insert(slot.clone(), json_put(all, id, set))
+    let what = "{\"patch\":{},\"providerInstanceMutation\":{\"operation\":${quote(how)},\"instanceId\":${quote(id)}${if set.is_empty() { "" } else { ",\"instance\":$set" }}}}"
+    if how == "create" { s.set_do("agent:new", "server.updateSettings", what) } else { let _ = s.ask("settings:saved:$slot", "server.updateSettings", what) }
+}
+
+priv fn App.agent_field_put(mut s: App, key: str, value: str) { let id = s.agent_here(); let set = json_put(s.agent_set(id), key, value); s.agent_put(id, set, "upsert") }
+
+pub fn App.agent_cfg(mut s: App, key: str, value: str) {
+    let set = s.agent_set(s.agent_here())
+    let cfg = json_at(set, "config")
+    let next = json_put(if cfg.is_empty() { "{}" } else { cfg }, key, value)
+    s.agent_field_put("config", if next == "{}" { "" } else { next })
+}
+
+/// The preferences of an agent's models: `key` is `hiddenModels` or `modelOrder`.
+priv fn App.model_put(mut s: App, key: str, list: Vec<str>) {
+    let id = s.agent_here()
+    let all = s.set_raw("s:providerModelPreferences")
+    if !all.starts_with("{") { all = "{}" }
+    let own = json_at(all, id)
+    if own.is_empty() { own = "{\"hiddenModels\":[],\"modelOrder\":[]}" }
+    let next = json_put(all, id, json_put(own, key, list_json(list)))
+    s.set_save("providerModelPreferences", next, "{\"providerModelPreferences\":$next}")
+}
+
+pub fn list_json(list: Vec<str>) -> str { let q: Vec<str> = [quote(x) for x in list]; "[${joined(q, ",")}]" }
+
+/// A field of this page was left with this text.
+pub fn App.agent_typed(mut s: App, key: str, value: str) {
+    let v = value.trim()
+    if key == "name" { if v != json_text(s.agent_set(s.agent_here()), "displayName") { s.agent_field_put("displayName", if v.is_empty() { "" } else { quote(v) }) }; return }
+    if key == "accent" { s.agent_field_put("accentColor", quote(v)); return }
+    if key == "health" {
+        let n = v.parse_i64() ?? -1
+        if n < 0 || n > 86400 { s.say("Enter seconds from 0 to 86400."); return }
+        let raw = s.set_raw("s:backgroundActivity")
+        if n == health_seconds(raw) { return }
+        let own = json_text(raw, "profile") == "custom"
+        let base = json_text(raw, if own { "baseProfile" } else { "profile" })
+        let over = if own { json_at(raw, "overrides") } else { "{}" }
+        s.set_put("s:backgroundActivity", "{\"schemaVersion\":1,\"profile\":\"custom\",\"baseProfile\":${quote(if base.is_empty() { "balanced" } else { base })},\"overrides\":${json_put(if over.is_empty() { "{}" } else { over }, "providerHealthRefreshInterval", "${n * 1000}")}}")
+        return
+    }
+    if key.starts_with("arg:") { s.args_put(number_at(key, 4), value, false); return }
+    if key.starts_with("cfg:") {
+        let name: str = key[4..key.len()].clone()
+        let secret = false
+        for f in driver_fields(json_text(s.agent_set(s.agent_here()), "driver")) { if field_of(f, 0) == name && field_of(f, 5) == "secret" { secret = true } }
+        if (secret && v.is_empty()) || (!secret && v == json_text(s.agent_set(s.agent_here()), "config.$name")) { return }
+        s.agent_cfg(name, if v.is_empty() || v == "default" { "" } else { quote(v) })
+        return
+    }
+    if key.starts_with("key:") {
+        if v.is_empty() { return }
+        let name: str = key[4..key.len()].clone()
+        let list: Vec<str> = [x.clone() for (_, x) in json_each(json_at(s.agent_set(s.agent_here()), "environment")) if json_text(x, "name") != name]
+        list.push("{\"name\":${quote(name)},\"value\":${quote(v)},\"sensitive\":true}")
+        s.agent_field_put("environment", "[${joined(list, ",")}]")
+        return
+    }
+    if key.starts_with("env:") { let part: Vec<str> = []; for p in key.split(":") { part.push(p.clone()) }; s.agent_env(part[1].parse_u64() ?? 0, part[2], v); return }
+    if key == "line" { s.agent_answer("{\"type\":\"terminal\",\"data\":${quote("$value\r")}}"); return }
+    s.type_put("agent:$key", value)
+}
+
+/// Changes, adds or drops one variable of the agent in view.
+priv fn App.agent_env(mut s: App, at: u64, what: str, value: str) {
+    let list: Vec<str> = [v.clone() for (_, v) in json_each(json_at(s.agent_set(s.agent_here()), "environment"))]
+    if at >= list.len() {
+        if what == "drop" { s.type_off("agent:more"); s.type_off("agent:env"); return }
+        s.type_put("agent:env:$what", value)
+        let name = s.typed("agent:env:name", "")
+        let text = s.typed("agent:env:value", "")
+        if name.is_empty() || (text.is_empty() && what != "lock") { return }
+        list.push("{\"name\":${quote(name)},\"value\":${quote(text)},\"sensitive\":true}")
+        s.type_off("agent:more"); s.type_off("agent:env")
+    } else {
+        let old = list[at].clone()
+        list[at] = match what {
+            "name" => json_put(old, "name", quote(value)),
+            "value" => if value.is_empty() && json_at(old, "valueRedacted") == "true" { return } else { json_put(json_put(old, "valueRedacted", ""), "value", quote(value)) },
+            "lock" => if json_at(old, "valueRedacted") == "true" { s.say("Type the value again to make it plain text."); return } else { json_put(old, "sensitive", yes(json_at(old, "sensitive") != "true")) },
+            _ => "",
+        }
+        list.retain { l => !l.is_empty() }
+    }
+    s.agent_field_put("environment", if list.is_empty() { "" } else { "[${joined(list, ",")}]" })
+}
+
+/// Answers what the sign-in asks for.
+priv fn App.agent_answer(mut s: App, answer: str) {
+    let id = s.agent_here()
+    let auth = s.set_data("auth:$id")
+    s.set_do("auth", "provider.auth.respond", "{\"instanceId\":${quote(id)},\"flowId\":${json_at(auth, "flowId")},\"interactionId\":${json_at(auth, "interaction.id")},\"response\":$answer}")
+}
+
+pub fn App.agent_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if s.gpt_event(name, id, value) || s.new_event(name, id) || s.own_event(name, id) { return true }
+    let one = "{\"instanceId\":${quote(id)}}"
+    match name {
+        "set-agent" => { s.type_off("agent"); s.type_off("own:"); s.pages.settings.folds.retain { f => f != "runtime" && f != "gpt-help" }; let _ = s.pages.settings.wrong.remove("auth"); s.type_put("agent-at", id); s.pages.settings.folds.retain { f => f != "mail" } },
+        "set-agent-flip" => {
+            let set = s.agent_set(id)
+            let scope = s.pages.settings.scope.clone()
+            if scope.is_empty() { s.agent_put(id, json_put(set, "enabled", yes(!agent_is_on(set))), "upsert") } else { let now = json_at(s.set_raw("s:projectSettingsOverrides"), "$scope.providerInstances.$id.enabled"); s.agent_over(id, yes(!(if now.is_empty() { agent_is_on(set) } else { now == "true" }))) }
+        },
+        "set-agent-over" => s.agent_over(id, ""),
+        "set-agent-usage" => { let set = s.agent_set(id); s.agent_put(id, json_put(set, "usageAccess", if json_text(set, "usageAccess") == "allowed" { "\"denied\"" } else { "\"allowed\"" }), "upsert") },
+        "set-agent-hue" => s.agent_field_put("accentColor", ""),
+        "set-agent-clear" => s.agent_cfg(id, ""),
+        "set-agent-more" => s.type_put("agent:more", "1"),
+        "set-agent-key-off" => { let list: Vec<str> = [x.clone() for (_, x) in json_each(json_at(s.agent_set(s.agent_here()), "environment")) if json_text(x, "name") != id]; s.agent_field_put("environment", if list.is_empty() { "" } else { "[${joined(list, ",")}]" }) },
+        "set-agent-less" => s.agent_env(id.parse_u64() ?? 0, "drop", ""),
+        "set-agent-lock" => s.agent_env(id.parse_u64() ?? 0, "lock", ""),
+        "set-agent-drop" => { s.close_layer(); s.type_off("agent"); s.agent_put(id, "", "remove") },
+        "set-agents-again" => s.set_do("agents", "server.refreshProviders", "{}"),
+        "set-agent-update" => { let kind = json_text(s.agent_set(id), "driver"); s.set_do("update:$id", "server.updateProvider", "{\"provider\":${quote(kind)},\"instanceId\":${quote(id)}}") },
+        "set-agent-install" => s.set_do("install", "provider.install.start", one),
+        "set-agent-install-stop" => { let op = json_at(s.set_data("install:$id"), "operationId"); s.set_do("install", "provider.install.cancel", "{\"instanceId\":${quote(id)},\"operationId\":$op}") },
+        "set-agent-uninstall" => { s.close_layer(); s.set_do("install", "provider.install.remove", one) },
+        "set-agent-way" => { s.close_layer(); s.type_put("agent:way", id) },
+        "set-agent-in" => s.dom.tell('J', "set-from", id),
+        "set-from" => { let way = s.typed("agent:way", ""); s.set_do("auth", "provider.auth.start", "{\"instanceId\":${quote(id)},\"callbackMode\":${quote(value)}${if way.is_empty() { "" } else { ",\"methodId\":${quote(way)}" }}}") },
+        "set-agent-arg-more" => s.args_put(99999, "", false),
+        "set-agent-arg-less" => s.args_put(number_at(id, 0), "", true),
+        "set-agent-stop" => { let flow = json_at(s.set_data("auth:$id"), "flowId"); s.set_do("auth", "provider.auth.cancel", "{\"instanceId\":${quote(id)},\"flowId\":$flow}") },
+        "set-agent-out" => { s.close_layer(); s.set_do("auth", "provider.auth.logout", one) },
+        "set-agent-browse" | "set-agent-link" => {
+            let auth = s.set_data("auth:$id")
+            let url = json_text(auth, "interaction.url")
+            if url.is_empty() { url = json_text(auth, "authorizationUrl") }
+            if json_at(auth, "interaction.requiresConsent") == "true" { s.agent_answer("{\"type\":\"browser\",\"action\":\"accept\"}") }
+            if url.starts_with("https://") || url.starts_with("http://") { s.dom.tell('J', if name == "set-agent-browse" { "set-open" } else { "set-copy" }, url) } else { s.say("This sign-in link is not a web address, so it was not opened.") }
+        },
+        "set-agent-back" => { if id.is_empty() { let me = s.agent_here(); return s.agent_event(name, me, value) }; let flow = json_at(s.set_data("auth:$id"), "flowId"); let back = s.typed("agent:back", "").trim(); s.type_off("agent:back"); s.set_do("auth", "provider.auth.complete", "{\"instanceId\":${quote(id)},\"flowId\":$flow,\"callbackUrl\":${quote(back)}}") },
+        "set-agent-creds" => { if id.is_empty() { let me = s.agent_here(); return s.agent_event(name, me, value) }; let all = "{"; for (_, f) in json_each(json_at(s.set_data("auth:$id"), "interaction.fields")) { let k = json_text(f, "name"); if all.len() > 1 { all.push(",") }; all.push("${quote(k)}:${quote(s.typed("agent:cred:$k", ""))}") }; s.type_off("agent:cred"); s.agent_answer("{\"type\":\"credentials\",\"values\":$all}}") },
+        "set-model-fav" => {
+            let me = s.agent_here()
+            let out: Vec<str> = []
+            let had = false
+            for (_, f) in json_each(s.set_raw("s:favorites")) { if json_text(f, "provider") == me && json_text(f, "model") == id { had = true } else { out.push(f.clone()) } }
+            if !had { out.push("{\"provider\":${quote(me)},\"model\":${quote(id)}}") }
+            let next = "[${joined(out, ",")}]"
+            s.set_save("favorites", next, "{\"favorites\":$next}")
+        },
+        "set-model-flip" => { let now = s.agent_hidden(s.agent_here()); if s.typed("agent:held:$id", "").is_empty() { s.type_put("agent:held:$id", if now.contains(id) { "yes" } else { "no" }) }; if now.contains(id) { now.retain { m => m != id } } else { now.push(id.clone()) }; s.model_put("hiddenModels", now) },
+        "set-model-all-words" => s.type_off("agent:filter"),
+        "set-model-all" => {
+            s.type_off("agent:held:")
+            let now = s.agent_hidden(id)
+            let all: Vec<str> = [m.slug.clone() for m in s.agent_models(id) if !m.own]
+            let every = true
+            for m in all { if !now.contains(m) { every = false } }
+            if every { now.retain { m => !all.contains(m) } } else { for m in all { if !now.contains(m) { now.push(m.clone()) } } }
+            s.model_put("hiddenModels", now)
+        },
+        "set-model-up" | "set-model-down" => {
+            let list: Vec<str> = [m.slug.clone() for m in s.agent_models(s.agent_here())]
+            let at = 0u64
+            for i in 0..list.len() { if list[i] == id { at = i } }
+            let to = if name == "set-model-up" { if at == 0 { return true } else { at - 1 } } else { at + 1 }
+            if to >= list.len() { return true }
+            let other = list[to].clone()
+            list[to] = id.clone()
+            list[at] = other
+            s.model_put("modelOrder", list)
+        },
+        "set-model-add" => { s.type_put("agent:adding", "1"); s.dom.tell('J', "set-focus", "agent:model") },
+        "set-model-stop" => { s.type_off("agent:adding"); s.type_off("agent:model"); let _ = s.pages.settings.wrong.remove("model") },
+        "set-model-save" => {
+            let slug = s.typed("agent:model", "").trim()
+            let wrong = if slug.is_empty() { "Enter a model slug." } else if slug.len() > 256 { "Model slugs must be 256 characters or less." } else { "" }
+            for m in s.agent_models(id) { if m.slug == slug { wrong = if m.own { "That custom model is already saved." } else { "That model is already built in." } } }
+            if !wrong.is_empty() { s.pages.settings.wrong.insert("model", wrong); return true }
+            let list: Vec<str> = [m.clone() for (_, m) in json_each(json_at(s.agent_set(id), "config.customModels"))]
+            list.push(quote(slug))
+            s.type_off("agent:adding"); s.type_off("agent:model")
+            let _ = s.pages.settings.wrong.remove("model")
+            s.agent_cfg("customModels", "[${joined(list, ",")}]")
+        },
+        "set-model-drop" => {
+            if s.typed("own:at", "") == id { s.type_off("own:") }
+            let order: Vec<str> = [unquoted(m) for (_, m) in json_each(json_at(s.set_raw("s:providerModelPreferences"), "${s.agent_here()}.modelOrder"))]
+            if order.contains(id) { order.retain { m => m != id }; s.model_put("modelOrder", order) }
+            if s.agent_favs(s.agent_here()).contains(id) { let _ = s.agent_event("set-model-fav", id, "") }
+            let list: Vec<str> = [m.clone() for (_, m) in json_each(json_at(s.agent_set(s.agent_here()), "config.customModels")) if unquoted(m) != id && json_text(m, "slug") != id]
+            s.agent_cfg("customModels", if list.is_empty() { "" } else { "[${joined(list, ",")}]" })
+        },
+        "menu-set-hub" => { s.type_off("hub:"); s.show_layer("menu:set-hub", id) },
+        "set-hub-save" => {
+            let url = s.typed("hub:url", "").trim()
+            let label = s.typed("hub:label", "").trim()
+            let base = "$id-${id_slug(url.replace("https://", "").replace("http://", "")).replace("_", "-")}"
+            let key = base.clone()
+            let n = 2u64
+            let all = s.set_raw("s:usageLimitSources")
+            while !json_at(all, key).is_empty() { key = "$base-$n"; n += 1 }
+            let one = "{\"kind\":${quote(id)}${if label.is_empty() { "" } else { ",\"label\":${quote(label)}" }},\"url\":${quote(url)},\"managementKey\":${quote(s.typed("hub:key", "").trim())},\"enabled\":true}"
+            s.set_save("usageLimitSources", json_put(all, key, json_put(one, "managementKey", "\"\"")), "{\"usageLimitSources\":{${quote(key)}:$one}}")
+            s.type_off("hub:")
+            s.close_layer()
+        },
+        "set-source-drop" => { s.close_layer(); let all = json_put(s.set_raw("s:usageLimitSources"), id, ""); s.set_save("usageLimitSources", all, "{\"usageLimitSources\":{${quote(id)}:null}}") },
+        "menu-set-writer" => { s.type_off("writer:"); let _ = s.pages.settings.wrong.remove("writer"); s.show_layer("menu:set-writer", id) },
+        "menu-set-writer-more" => s.show_layer("menu:set-writer-more", id),
+        "set-writer-kind" => s.type_put("writer:kind", id),
+        "set-writer-models" => { let _ = s.pages.settings.data.remove("writer:models"); s.set_again("writer:models"); s.set_need("writer:models", "server.listTextGeneratorModels", "{\"id\":${quote(id)}}"); s.show_layer("menu:set-writer-list", id) },
+        "set-writer-flip" => { let x = json_at(s.set_raw("s:textGenerators"), id); let next = json_put(x, "enabled", yes(json_at(x, "enabled") == "false")); s.set_save("textGenerators", json_put(s.set_raw("s:textGenerators"), id, next), "{\"textGenerators\":{${quote(id)}:{\"update\":$next}}}") },
+        "set-writer-drop" => { s.close_layer(); let all = json_put(s.set_raw("s:textGenerators"), id, ""); s.set_save("textGenerators", all, "{\"textGenerators\":{${quote(id)}:null}}") },
+        "set-writer-save" => {
+            let old = json_at(s.set_raw("s:textGenerators"), id)
+            let line = ""
+            for l in SERVICES.split("\n") { if field_of(l, 0) == s.typed("writer:kind", "openai") { line = l.clone() } }
+            let url = if old.is_empty() { let own = field_of(line, 3); if own.is_empty() { s.typed("writer:url", "").trim() } else { own } } else { s.typed("writer:url", json_text(old, "baseUrl")).trim() }
+            let label = s.typed("writer:label", json_text(old, "label")).trim()
+            let key = s.typed("writer:key", "").trim()
+            let me = if old.is_empty() { s.agent_free(field_of(line, 0)) } else { id.clone() }
+            let cfg = "{\"kind\":${quote(if old.is_empty() { field_of(line, 2) } else { json_text(old, "kind") })}${if label.is_empty() { "" } else { ",\"label\":${quote(label)}" }},\"baseUrl\":${quote(url)},\"apiKey\":${if key.is_empty() && !old.is_empty() { json_at(old, "apiKey") } else { quote(key) }},\"enabled\":${yes(json_at(old, "enabled") != "false")}}"
+            s.type_put("writer:id", me)
+            s.type_put("writer:cfg", cfg)
+            s.type_put("writer:old", id)
+            // Its models are listed first: that proves the address and the key.
+            s.set_do("writer", "server.listTextGeneratorModels", "{\"id\":${quote(me)},\"config\":$cfg}")
+        },
+        "set-idle" => { s.close_layer(); s.set_put("s:idleCompaction", quote(id)) },
+        "set-health-reset" => {
+            let raw = s.set_raw("s:backgroundActivity")
+            let over = json_put(json_at(raw, "overrides"), "providerHealthRefreshInterval", "")
+            let base = json_text(raw, "baseProfile")
+            s.set_put("s:backgroundActivity", if over == "{}" { "{\"schemaVersion\":1,\"profile\":${quote(if base.is_empty() { "balanced" } else { base })},\"overrides\":{}}" } else { json_put(raw, "overrides", over) })
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Turns an agent on or off for the project in view. Empty: as on the machine.
+priv fn App.agent_over(mut s: App, id: str, on: str) {
+    let scope = s.pages.settings.scope.clone()
+    let all = s.set_raw("s:projectSettingsOverrides")
+    let own = json_at(all, scope)
+    if own.is_empty() { own = "{}" }
+    let list = json_at(own, "providerInstances")
+    if list.is_empty() { list = "{}" }
+    let next = json_put(own, "providerInstances", json_put(list, id, if on.is_empty() { "" } else { "{\"enabled\":$on}" }))
+    s.set_save("projectSettingsOverrides", json_put(all, scope, next), "{\"projectSettingsOverrides\":{${quote(scope)}:$next}}")
+}
+
+/// Something asked for on this page was done.
+pub fn App.agent_did(mut s: App, name: str, raw: str) -> bool {
+    match name {
+        "agents" => { let p = json_at(raw, "providers"); if !p.is_empty() { s.pages.settings.data.insert("config.providers", p) } },
+        "agent:new" => s.new_done(),
+        "acp:get" => s.new_ready(raw),
+        "writer" => {
+            let id = s.typed("writer:id", "")
+            let cfg = s.typed("writer:cfg", "")
+            let fresh = s.typed("writer:old", "").is_empty()
+            s.type_off("writer:")
+            s.close_layer()
+            s.set_save("textGenerators", json_put(s.set_raw("s:textGenerators"), id, json_put(cfg, "apiKey", "\"\"")), "{\"textGenerators\":{${quote(id)}:${if fresh { cfg } else { "{\"update\":$cfg}" }}}}")
+            let n = json_each(json_at(raw, "models")).len()
+            s.say("Connected: $n models. Choose it in General for the text you want it to write.")
+        },
+        "auth" => {
+            // The sign-in that was just started: its page opens by itself once the server has an address, unless the reader is far away.
+            if !s.typed("gpt:first", "").is_empty() { s.type_off("gpt:first"); let flow = json_text(raw, "flowId"); if s.typed("gpt:far", "").is_empty() && !flow.is_empty() { s.type_put("gpt:flow", flow) } }
+            s.gpt_step()
+        },
+        "install" => s.gpt_step(),
+        "auth-term" => {},
+        _ if name.starts_with("acp:") && name != "acp:get" => return s.acp_did(name, raw),
+        _ => return name.starts_with("update:"),
+    }
+    true
+}

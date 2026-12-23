@@ -1,0 +1,418 @@
+/// What comes first of all that was found: threads by title, pull request, branch and use, everything else by its name and hidden words.
+namespace hemo
+
+@derive(Default)
+pub struct SeekPull { number: i64, title: str, links: Vec<str> }
+
+@derive(Default)
+pub struct SeekIssue { key: str, title: str, scope: str, url: str }
+
+/// Words this reader typed when they opened the thread, and when.
+@derive(Default)
+pub struct SeekPick { query: str, at: i64 }
+
+/// What a thread is found by. Times are -1 when there is none.
+@derive(Default)
+pub struct SeekThread {
+    id: str, title: str, branch: str, project: str, machine: str, pulls: Vec<SeekPull>, issues: Vec<SeekIssue>
+    active: i64, opens: f64, opened: i64, scored: i64, picks: Vec<SeekPick>, automated: bool, settled: bool, pinned: bool
+}
+
+/// A thing that can be found: a thread, or else the texts `parts` with the name first. `last`: listed under the rest, and its group does not rise for it.
+pub struct SeekItem { is_thread: bool, thread: SeekThread, parts: Vec<SeekPart>, last: bool }
+
+/// Why a thread was found when its title does not show it.
+pub struct SeekWhy { field: str, label: str, text: str, marks: Vec<(u64, u64)> }
+
+/// One thing that was found. `at` is its place among the things given.
+pub struct SeekRow { at: u64, score: f64, usage: f64, quality: f64, group: f64, whole: bool, strong: bool, marks: Vec<(u64, u64)>, picked: i64, exactly: bool, linked: bool, around: bool, settled: bool, typos: bool }
+
+const SEEK_DAY: i64 = 86400000
+
+// What was typed, as a thread is asked
+
+priv fn seek_hexes(t: str) -> bool { for i in 0..t.len() { let c = t.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }; true }
+
+/// A branch without what the app puts before every one, or nearly every thread would hold "t3".
+pub fn seek_branch(b: str) -> str {
+    for p in ["t3/", "t3code/"] { if b.starts_with(p) && b.len() > p.len() && !seek_gap_at(b, p.len()) { return b[p.len()..b.len()].clone() } }
+    if b.starts_with("t3-") && b.len() == 11 && seek_hexes(b[3..11].clone()) { return b[3..11].clone() }
+    b.clone()
+}
+
+priv fn seek_gap_at(b: str, i: u64) -> bool { let c = b.byte(i); c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn seek_all_digits(t: str) -> bool { if t.is_empty() { return false }; for i in 0..t.len() { let c = t.byte(i); if c < '0' || c > '9' { return false } }; true }
+
+/// The typed words as they fit the texts of a thread: "pr #12" is 12, "t3-ab12" is ab12.
+priv fn seek_for_threads(a: SeekAsk) -> SeekAsk {
+    let t: str = a.text.clone()
+    for p in ["pull request", "pull", "pr"] {
+        if !t.starts_with(p) { continue }
+        let i = p.len()
+        while i < t.len() && t.byte(i) == ' ' { i += 1 }
+        let d = if i < t.len() && t.byte(i) == '#' { i + 1 } else { i }
+        if d < t.len() && t.byte(d) >= '0' && t.byte(d) <= '9' { t = t[i..t.len()].clone(); break }
+    }
+    if t.starts_with("#") { let i: u64 = 1; while i < t.len() && t.byte(i) == ' ' { i += 1 }; t = t[i..t.len()].clone() }
+    t = seek_branch(t)
+    let out = ""
+    let first = true
+    for w in t.split(" ") {
+        if !first { out.push(" ") }
+        first = false
+        out.push(if w.starts_with("t3-") && w.len() > 3 && w.len() <= 11 && seek_hexes(w[3..w.len()].clone()) { w[3..w.len()].clone() } else { w.clone() })
+    }
+    if out == a.text { a.clone() } else { seek_asked_again(out, a.exact) }
+}
+
+priv struct SeekNamed { kind: str, key: str, scoped: str, link: str }
+
+/// A link without its scheme and what comes after the pull request or issue it is for.
+pub fn seek_link(link: str) -> str {
+    let t: str = lower(link)
+    for p in ["https://", "http://"] { if t.starts_with(p) { t = t[p.len()..t.len()].clone(); break } }
+    let end = t.len()
+    for i in 0..t.len() { if t.byte(i) == '?' || t.byte(i) == '#' { end = i; break } }
+    while end > 0 && t.byte(end - 1) == '/' { end -= 1 }
+    t = t[0..end].clone()
+    let bits = t.split("/")
+    let last: u64 = 0
+    for i in 1..bits.len() { if i + 1 < bits.len() && one_of("pull pulls pull-requests issue issues merge_requests", bits[i]) && seek_item_key(bits[i + 1]) { last = i + 1 } }
+    if last == 0 { return t }
+    let out = bits[0].clone()
+    for i in 1..last + 1 { out.push("/"); out.push(bits[i]) }
+    out
+}
+
+/// "12" or "eng-12".
+priv fn seek_item_key(t: str) -> bool { seek_all_digits(t) || seek_ticket(t) }
+
+priv fn seek_ticket(t: str) -> bool {
+    let cut = t.rfind("-") ?? return false
+    if cut == 0 || !seek_all_digits(t[cut + 1..t.len()].clone()) || t.byte(0) < 'a' || t.byte(0) > 'z' { return false }
+    for i in 0..cut { let c = t.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+priv fn seek_is_link(t: str) -> bool {
+    if t.contains(" ") { return false }
+    let bare: str = t.clone()
+    let web = false
+    for p in ["https://", "http://"] { if bare.starts_with(p) { bare = bare[p.len()..bare.len()].clone(); web = true; break } }
+    let cut = bare.find("/") ?? return false
+    if cut == 0 || cut + 1 >= bare.len() { return false }
+    if web { return true }
+    let dot = bare[0..cut].find_from(".", 1) ?? return false
+    dot + 1 < cut
+}
+
+/// The one pull request or issue that is typed: a number, "ENG-12", "owner/repo#12" or a link.
+priv fn seek_named(a: SeekAsk) -> Option<SeekNamed> {
+    let q: str = a.text.trim()
+    let kind = ""
+    let rest: str = q.clone()
+    for p in ["pull request", "pull", "issue", "pr"] { if q.starts_with(p) { let t: str = q[p.len()..q.len()].trim(); rest = t; kind = if p == "issue" { "issue" } else { "pr" }; break } }
+    if rest.starts_with("#") { let t: str = rest[1..rest.len()].trim(); rest = t }
+    if seek_all_digits(rest) { return .Some(SeekNamed { kind, key: rest, scoped: "", link: "" }) }
+    if seek_ticket(q) { return .Some(SeekNamed { kind: "issue", key: q, scoped: "", link: "" }) }
+    let cut = q.rfind("#") ?? 0
+    if cut > 0 && seek_all_digits(q[cut + 1..q.len()].clone()) {
+        let fits = true
+        let head: str = q[0..cut].clone()
+        for bit in head.split("/") { if bit.is_empty() { fits = false }; for i in 0..bit.len() { let c = bit.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') { fits = false } } }
+        if fits && head.contains("/") && !(seek_is_link(q) && seek_has_item(head)) { return .Some(SeekNamed { kind: "", key: "", scoped: q, link: "" }) }
+    }
+    if seek_is_link(q) { return .Some(SeekNamed { kind: "", key: "", scoped: "", link: seek_link(q) }) }
+    .None
+}
+
+priv fn seek_has_item(t: str) -> bool { let bits = t.split("/"); for i in 1..bits.len() { if i + 1 < bits.len() && one_of("pull pulls pull-requests issue issues merge_requests", bits[i]) && seek_item_key(bits[i + 1]) { return true } }; false }
+
+priv fn SeekNamed.names(n: SeekNamed, key: str, kind: str, links: Vec<str>) -> bool {
+    if !n.key.is_empty() { return n.key == key && (n.kind.is_empty() || n.kind == kind) }
+    for l in links { if if n.scoped.is_empty() { seek_link(l) == n.link } else { lower(l) == n.scoped } { return true } }
+    false
+}
+
+priv fn SeekNamed.of(n: SeekNamed, t: SeekThread) -> Option<SeekWhy> {
+    for p in t.pulls {
+        if !n.names("${p.number}", "pr", p.links) { continue }
+        let name = "#${p.number}"
+        return .Some(SeekWhy { field: "pull-request", label: "PR", text: if p.title.is_empty() { name.clone() } else { "$name ${p.title}" }, marks: [(0, name.len())] })
+    }
+    for i in t.issues {
+        let key = lower(i.key)
+        let links: Vec<str> = [i.url.clone()]
+        if key.starts_with("#") { key = key[1..key.len()].clone(); links.push("${i.scope}${i.key}") }
+        if n.names(key, "issue", links) { return .Some(SeekWhy { field: "issue", label: "Issue", text: if i.title.is_empty() { i.key.clone() } else { "${i.key} ${i.title}" }, marks: [(0, i.key.len())] }) }
+    }
+    .None
+}
+
+/// A number is never cut short: ".../pull/2288" is not pull request 22889.
+priv fn seek_uncut(t: str, end: u64) -> bool { end >= t.len() || t.byte(end) < '0' || t.byte(end) > '9' }
+
+/// The thread's own name, or a link of it, by a long beginning, or by any long part that has a digit.
+priv fn seek_refers(q: str, t: SeekThread) -> bool {
+    if q.len() < 8 { return false }
+    let any = false
+    for i in 0..q.len() { let c = q.byte(i); if c >= '0' && c <= '9' { any = true } }
+    let all: Vec<str> = [t.id.clone()]
+    for p in t.pulls { for l in p.links { all.push(l.clone()) } }
+    for r in all {
+        if r.is_empty() { continue }
+        let low = lower(r)
+        if !any { if low.starts_with(q) { return true }; continue }
+        let at = low.find(q) ?? std.u64.MAX
+        if (at != std.u64.MAX && seek_uncut(low, at + q.len())) || (q.starts_with(low) && seek_uncut(q, low.len())) { return true }
+    }
+    false
+}
+
+// Use
+
+/// Half after two weeks.
+pub fn seek_fades(age: i64) -> f64 { if age <= 0 { 1.0 } else { (-(age.to_f64() / (14 * SEEK_DAY).to_f64()) * 0.6931471805599453).exp() } }
+
+priv fn SeekThread.usage(t: SeekThread, now: i64) -> f64 {
+    if t.automated { return 0.65 }
+    let recent = if t.active < 0 { 0.0 } else { seek_fades(now - t.active) }
+    let opens = if t.opens > 0.0 { t.opens * seek_fades(now - if t.scored >= 0 { t.scored } else { t.opened }) } else { 0.0 }
+    1.0 + recent + (if opens > 0.0 { 0.5 * (1.0 + opens).log2() } else { 0.0 }) + (if t.pinned { 0.15 } else { 0.0 }) - (if t.settled { 0.15 } else { 0.0 })
+}
+
+/// Typed words as a pick keeps them: no more than 32 letters, without quotes.
+pub fn seek_picked(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { let x: u32 = c + 0; n += if x > 0xFFFF { 2 } else { 1 }; if n > 32 { break }; std.text.push_scalar(mut out, x) }
+    out.trim()
+}
+
+/// When the thread was last picked for these words, while that counts, and whether for exactly these.
+priv fn SeekThread.pick(t: SeekThread, query: str, now: i64) -> (i64, bool) {
+    let q = seek_picked(query)
+    let exact: i64 = 0
+    let latest: i64 = 0
+    let long: u64 = 0
+    for _ in q.chars() { long += 1 }
+    for p in t.picks {
+        if now - p.at > 21 * SEEK_DAY { continue }
+        if p.query == q { if p.at > exact { exact = p.at } } else if long >= 3 && p.query.starts_with(q) && p.at > latest { latest = p.at }
+    }
+    if exact > 0 { (exact, true) } else { (latest, false) }
+}
+
+// One thread
+
+/// The texts of a thread, the title first.
+pub fn SeekThread.parts(t: SeekThread) -> Vec<SeekPart> {
+    let name = seek_part(t.title, 1.0)
+    name.inside = true
+    let out: Vec<SeekPart> = [move name]
+    for p in t.pulls { out.push(seek_part("#${p.number}", 1.0)); if !p.title.is_empty() { out.push(seek_part(p.title, 0.5)) } }
+    if !t.branch.is_empty() { out.push(seek_part(seek_branch(t.branch), 0.6)) }
+    for x in [t.project.clone(), t.machine.clone()] { if !x.is_empty() { let p = seek_part(x, 0.25); p.around = true; out.push(move p) } }
+    out
+}
+
+pub fn seek_item(t: SeekThread) -> SeekItem { SeekItem { is_thread: true, parts: t.parts(), thread: t.clone(), last: false } }
+
+/// A command, project or setting: its name, and hidden words it is found by too.
+pub fn seek_named_item(name: str, more: Vec<str>, a: SeekAsk) -> SeekItem {
+    let parts: Vec<SeekPart> = [seek_part(name, 1.0)]
+    for x in more { let p = seek_part(x, if a.short { 0.8 } else { 0.6 }); p.whole = a.short; p.hidden = true; parts.push(move p) }
+    SeekItem { is_thread: false, thread: SeekThread.default(), parts: move parts, last: false }
+}
+
+priv fn seek_held(a: SeekAsk, text: str, typos: bool) -> Option<Vec<(u64, u64)>> { if text.is_empty() { return .None }; let m = seek_match(a, [seek_part(text, 1.0)], typos); if m is .Some(x) { .Some(x.marks.clone()) } else { .None } }
+
+/// Which text says why: the first that holds everything typed, else, without the words the project or machine holds, the first that holds the rest.
+priv fn seek_hint(a: SeekAsk, t: SeekThread, typos: bool) -> Option<SeekWhy> {
+    let list: Vec<(str, str, str)> = []
+    for p in t.pulls { list.push(("pull-request", "PR", if p.title.is_empty() { "#${p.number}" } else { "#${p.number} ${p.title}" })) }
+    list.push(("branch", "Branch", seek_branch(t.branch)))
+    list.push(("project", "Project", t.project.clone()))
+    list.push(("environment", "Environment", t.machine.clone()))
+    for (field, label, text) in list { if seek_held(a, text, typos) is .Some(m) { return .Some(SeekWhy { field: field.clone(), label: label.clone(), text: text.clone(), marks: m.clone() }) } }
+    let around: Vec<(u64, u64)> = []
+    let rest = ""
+    let left: u64 = 0
+    let words: u64 = 0
+    for w in a.text.split(" ") {
+        if w.is_empty() || (a.loose && one_of("a an and for in of on the to with", w)) { continue }
+        words += 1
+        let one = seek_asked_again(w.clone(), false)
+        if seek_held(one, t.project, typos) is .Some(m) { for x in m { around.push(x) } }
+        else if seek_held(one, t.machine, typos).is_none() { if !rest.is_empty() { rest.push(" ") }; rest.push(w); left += 1 }
+    }
+    if left == words { return .None }
+    if left > 0 {
+        let one = seek_asked_again(rest, false)
+        for (field, label, text) in list { if seek_held(one, text, typos) is .Some(m) { return .Some(SeekWhy { field: field.clone(), label: label.clone(), text: text.clone(), marks: m.clone() }) } }
+        return .None
+    }
+    if t.project.is_empty() || around.is_empty() { return .None }
+    .Some(SeekWhy { field: "project", label: "Project", text: t.project.clone(), marks: seek_merge(around) })
+}
+
+/// What is asked of threads, read once for all of them.
+pub struct SeekThreadsAsk { typed: SeekAsk, fields: SeekAsk, named: Option<SeekNamed> }
+
+pub fn seek_threads_ask(a: SeekAsk) -> SeekThreadsAsk { SeekThreadsAsk { typed: a.clone(), fields: seek_for_threads(a), named: seek_named(a) } }
+
+/// How well a thread fits, or nothing. `picks`: what the reader opened for these words before counts.
+pub fn seek_thread(q: SeekThreadsAsk, i: SeekItem, now: i64, typos: bool, picks: bool) -> Option<SeekRow> {
+    let t: view SeekThread = i.thread
+    let found = seek_match(q.fields, i.parts, typos)
+    let linked = if q.named is .Some(n) { n.of(t).is_some() } else { false }
+    let row = SeekRow { at: 0, score: 0.0, usage: t.usage(now), quality: 0.6, group: 0.0, whole: false, strong: true, marks: [], picked: 0, exactly: false, linked, around: false, settled: t.settled, typos }
+    let refers = false
+    if found is .Some(m) { row.quality = m.quality; row.whole = m.whole; row.strong = m.strong; row.marks = m.marks.clone(); row.around = m.around }
+    else if !linked { if !seek_refers(q.typed.text, t) { return .None }; refers = true }
+    if linked { row.quality = 1.5; row.whole = true; row.strong = true; row.around = false }
+    // With several words, a thread that cannot say where they are is a coincidence.
+    if row.marks.is_empty() && !refers && !linked && q.fields.text.contains(" ") && seek_hint(q.fields, t, typos).is_none() { return .None }
+    if picks && !t.picks.is_empty() { let (at, exactly) = t.pick(q.typed.text, now); row.picked = at; row.exactly = exactly }
+    if row.picked > 0 { row.around = false }
+    row.score = row.quality * (if row.usage > 2.5 { 2.5 } else { row.usage })
+    row.group = if row.quality > 1.49 { 1.49 } else { row.quality }
+    .Some(row)
+}
+
+/// Why this row is there, for one whose title does not show it.
+pub fn seek_why(q: SeekThreadsAsk, t: SeekThread, row: SeekRow) -> Option<SeekWhy> {
+    if !row.marks.is_empty() { return .None }
+    if q.named is .Some(n) { if n.of(t) is .Some(w) { return .Some(w) } }
+    if seek_match(q.fields, t.parts(), row.typos).is_none() { return .Some(SeekWhy { field: "reference", label: "ID or link", text: if q.typed.exact { "\"${q.typed.text}\"" } else { q.typed.text.clone() }, marks: [] }) }
+    seek_hint(q.fields, t, row.typos)
+}
+
+// The order
+
+priv fn seek_class(quality: f64) -> i64 { if quality >= 1.5 { 3 } else if quality >= 0.7 { 2 } else if quality >= 0.4 { 1 } else { 0 } }
+
+priv fn seek_most(a: i64, b: i64) -> Ordering { b.cmp(a) }
+
+priv fn seek_more(a: f64, b: f64) -> Ordering { if b < a { .Less } else if b > a { .Greater } else { .Equal } }
+
+priv fn seek_num(b: bool) -> i64 { let n: i64 = if b { 1 } else { 0 }; n }
+
+/// Less comes first.
+priv fn seek_before(a: SeekRow, b: SeekRow) -> Ordering {
+    let (x, y) = (seek_class(a.quality), seek_class(b.quality))
+    let (x2, y2): (i64, i64) = (if x > 2 { 2 } else { x }, if y > 2 { 2 } else { y })
+    let (ea, eb): (i64, i64) = (if a.exactly { a.picked } else { 0 }, if b.exactly { b.picked } else { 0 })
+    for o in [seek_most(seek_num(a.linked), seek_num(b.linked)), seek_most(x2, y2), seek_most(ea, eb), seek_most(x, y), seek_most(a.picked, b.picked), seek_most(seek_num(a.whole), seek_num(b.whole)), seek_more(a.score, b.score), seek_most(seek_num(b.settled), seek_num(a.settled)), seek_more(a.usage, b.usage)] { if o is .Equal { continue }; return o }
+    a.at.cmp(b.at)
+}
+
+pub struct SeekGroup { at: u64, rows: Vec<SeekRow> }
+
+/// Every group that has something, best first. Letters off count only when nothing starts with what is typed.
+pub fn seek_groups(a: SeekAsk, groups: Vec<Vec<SeekItem>>, now: i64, picks: bool) -> Vec<SeekGroup> {
+    let q = seek_threads_ask(a)
+    let out: Vec<SeekGroup> = []
+    for typos in [false, true] {
+        out = []
+        let strong = false
+        let best: Vec<(i64, u64)> = []
+        for g in 0..groups.len() {
+            let rows: Vec<SeekRow> = []
+            let top: i64 = -1
+            for i in 0..groups[g].len() {
+                let it: view SeekItem = groups[g][i]
+                let found: Option<SeekRow> = if it.is_thread { seek_thread(q, it, now, typos, picks) } else { seek_other(a, it, typos) }
+                if found is .Some(r) {
+                    let row = r.clone()
+                    row.at = i
+                    if row.strong { strong = true }
+                    let c = seek_class(if it.last { 0.0 } else { row.group })
+                    if c > top { top = c }
+                    rows.push(move row)
+                }
+            }
+            if top >= 0 { rows.sort_by { x, y => seek_before(x, y) }; best.push((top, out.len())); out.push(SeekGroup { at: g, rows: move rows }) }
+        }
+        if !strong && !typos { continue }
+        best.sort_by { x, y => match y.0.cmp(x.0) { .Equal => x.1.cmp(y.1), o => o } }
+        let sorted: Vec<SeekGroup> = []
+        for (_, k) in best { sorted.push(out[k].clone()) }
+        return sorted
+    }
+    out
+}
+
+/// A command, project or setting. One found only by its hidden words does not lift its group above one found by its name.
+priv fn seek_other(a: SeekAsk, i: SeekItem, typos: bool) -> Option<SeekRow> {
+    let found = seek_match(a, i.parts, typos)
+    if found is .Some(m) {
+        let group = if !m.marks.is_empty() || m.quality < 0.65 { m.quality } else { 0.65 }
+        return .Some(SeekRow { at: 0, score: m.quality, usage: 0.0, quality: m.quality, group, whole: m.quality >= 1.0, strong: m.strong, marks: m.marks.clone(), picked: 0, exactly: false, linked: false, around: false, settled: false, typos })
+    }
+    .None
+}
+
+// Messages
+
+/// What a server found in the messages of a thread. Older servers do not say how good it is.
+pub struct SeekSaid { thread: SeekItem, reader: bool, quality: f64, hits: i64, at: str }
+
+/// Whether servers have anything to look for in messages: a word of three letters, or two Chinese, Japanese or Korean signs.
+pub fn seek_long(query: str) -> bool {
+    let (bare, _) = seek_typed(query)
+    for w in seek_fold(bare).split(" ") { if seek_long_word(w) { return true } }
+    false
+}
+
+priv fn seek_long_word(w: str) -> bool {
+    let n: u64 = 0
+    let east = false
+    for c in w.chars() { let x: u32 = c + 0; n += 1; if seek_east(x) { east = true } }
+    n >= 3 || (n == 2 && east)
+}
+
+/// The places of `list`, best message first. `untitled`: without threads that are found by their title already, unless the message holds the words together.
+pub fn seek_said(a: SeekAsk, list: Vec<SeekSaid>, now: i64, picks: bool, untitled: bool) -> Vec<u64> {
+    let q = seek_threads_ask(a)
+    let rows: Vec<(i64, i64, f64, f64, u64)> = []
+    for i in 0..list.len() {
+        let m: view SeekSaid = list[i]
+        let tier: i64 = if m.quality >= 1.25 { 2 } else if m.quality >= 0.8 { 1 } else { 0 }
+        if untitled && seek_thread(q, m.thread, now, false, false) is .Some(r) { if tier < 2 || r.quality >= 1.5 { continue } }
+        let used = m.thread.thread.usage(now)
+        let picked: i64 = if picks { m.thread.thread.pick(a.text, now).0 } else { 0 }
+        rows.push((tier, picked, m.quality, (1.0 + (1.0 + m.hits.to_f64()).log2()) * (if used > 2.5 { 2.5 } else { used }) * (if m.reader { 1.35 } else { 1.0 }), i))
+    }
+    rows.sort_by { x, y => { for o in [seek_most(x.0, y.0), seek_most(x.1, y.1), seek_more(x.2, y.2), seek_more(x.3, y.3), std.text.cmp(list[y.4].at, list[x.4].at)] { if o is .Equal { continue }; return o }; x.4.cmp(y.4) } }
+    [r.4 for r in rows]
+}
+
+/// Where the typed words are in a line of a message.
+pub fn seek_lit(text: str, query: str) -> Vec<(u64, u64)> {
+    let a = seek_ask(query)
+    let f = seek_field(text)
+    seek_places(a, f)
+}
+
+/// The text of a project's folder that is worth searching, without whose computer it is on.
+pub fn seek_folder(root: str) -> str {
+    let bits: Vec<str> = []
+    let t: str = root.replace("\\", "/")
+    if t.len() > 1 && t.byte(1) == ':' { t = t[2..t.len()].clone() }
+    for b in t.split("/") { if !b.is_empty() { bits.push(b.clone()) } }
+    if bits.is_empty() { return "" }
+    let low = [lower(b) for b in bits]
+    let from: u64 = if low[0] == "users" || low[0] == "home" { 2 } else if low[0] == "root" { 1 } else if low.len() > 1 && low[0] == "var" && low[1] == "home" { 3 } else if low.len() > 2 && low[0] == "mnt" && low[1].len() == 1 && low[2] == "users" { 4 } else { 0 }
+    let out = ""
+    for i in from..bits.len() { if i > from { out.push("/") }; out.push(bits[i]) }
+    out
+}
+
+/// The number of the pull request that was typed, when this thread is linked to it.
+pub fn SeekThreadsAsk.pull_of(q: SeekThreadsAsk, t: SeekThread) -> Option<i64> {
+    let .Some(n) = q.named else { return .None }
+    for p in t.pulls { if n.names("${p.number}", "pr", p.links) { return .Some(p.number) } }
+    .None
+}

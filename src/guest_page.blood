@@ -1,0 +1,200 @@
+/// The guest's own page: a name first, then the owner's conversation to read, and messages that wait for the owner.
+/// shell/guest.js speaks to the guest routes and hands the conversation over as the stream the app already reads.
+namespace hemo
+
+pub struct Staged { key: str, name: str, mime: str, size: i64, url: str }
+
+/// `access` is checking, name, session or none. `kept` are messages that have no row in the conversation yet.
+pub struct GuestPage { access: str, share: str, view: str, heard: bool, ended: bool, refused: bool, kept: Vec<str>, name: str, busy: bool, wrong: str, text: str, files: Vec<Staged> }
+
+pub fn GuestPage.new() -> GuestPage { GuestPage { access: "checking", share: "", view: "", heard: false, ended: false, refused: false, kept: [], name: "", busy: false, wrong: "", text: "", files: [] } }
+
+priv const GUEST_LANE: str = "chat-content-lane px-4"
+/// A control in the message box, as T3 Code's ComposerControl looks.
+priv const GUEST_TOOL: str = "relative inline-flex shrink-0 select-none items-center justify-center whitespace-nowrap rounded-(--control-radius) border border-transparent text-base outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring h-7 gap-1.5 px-2 font-medium text-foreground/80 hover:text-foreground sm:text-sm [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='text-'])]:text-muted-foreground"
+
+pub fn App.guest_begin(mut s: App, raw: str) {
+    let g = GuestPage.new()
+    g.access = json_text(raw, "access")
+    g.share = json_text(raw, "share")
+    for (_, id) in json_each(json_at(raw, "kept")) { g.kept.push(unquoted(id)) }
+    s.connect.front.guest = move g
+    if json_text(raw, "access") == "session" { s.guest_enter() }
+}
+
+priv fn App.guest_enter(mut s: App) {
+    s.connect.front.guest.access = "session"
+    s.connect.front.guest.busy = false
+    s.connect.front.guest.wrong = ""
+    s.open = s.connect.front.guest.share.clone()
+    s.dom.tell('J', "guest-enter", "")
+}
+
+/// Why these files cannot go with one message, or nothing. The server checks the same; this only says so before the upload.
+pub fn guest_files_wrong(all: Vec<Staged>) -> str {
+    if all.len() > 4 { return "Attach up to 4 files to a message." }
+    let sum: i64 = 0
+    for f in all { sum += f.size }
+    if sum > 10485760 { return "Attached files can total up to 10 MB per message." }
+    for f in all { let m = lower(f.mime); if f.size == 0 || (m.starts_with("image/") && m != "image/png" && m != "image/jpeg" && m != "image/gif" && m != "image/webp") { return "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP." } }
+    ""
+}
+
+/// "23h left" or "5m left", rounded down but never below "1m left" before the end.
+pub fn guest_left(until: i64, now: i64) -> str {
+    if until <= now { return "Expired" }
+    let m = (until - now) / 60000
+    if m >= 60 { "${m / 60}h left" } else if m < 1 { "1m left" } else { "${m}m left" }
+}
+
+/// Which message of a guest a row of the conversation is.
+priv fn guest_of_item(raw: str) -> str { if raw.contains("\"guestMessageId\"") { field(inner(inner(raw, "context"), "guest"), "guestMessageId") } else { "" } }
+
+/// The guest's messages that stand after the conversation, oldest first: those that wait, and those sent or dismissed that have no row yet.
+pub fn App.guest_unplaced(s: App) -> Vec<str> {
+    let g: view GuestPage = s.connect.front.guest
+    let out: Vec<str> = []
+    if g.view.is_empty() { return out }
+    let placed: Vec<str> = []
+    for i in s.items { if i.kind == "user_message" { if s.talk.facts.get_view(i.id) is .Some(f) { let id = guest_of_item(f.raw); if !id.is_empty() { placed.push(id) } } } }
+    for m in members(inner(g.view, "messages")) { let id = field(m, "id"); if (field(m, "status") == "pending" || g.kept.contains(id)) && !placed.contains(id) { out.push(m.clone()) } }
+    out.sort_by { a, b => field(a, "submittedAt").cmp(field(b, "submittedAt")) }
+    out
+}
+
+/// A message is remembered from when it was seen waiting until its row comes. A reload keeps that.
+priv fn App.guest_keep(mut s: App) {
+    let had = s.connect.front.guest.kept.len()
+    for m in members(inner(s.connect.front.guest.view, "messages")) { let id = field(m, "id"); if field(m, "status") == "pending" && !s.connect.front.guest.kept.contains(id) { s.connect.front.guest.kept.push(id) } }
+    let placed: Vec<str> = []
+    for i in s.items { if i.kind == "user_message" { if s.talk.facts.get_view(i.id) is .Some(f) { let id = guest_of_item(f.raw); if !id.is_empty() { placed.push(id) } } } }
+    s.connect.front.guest.kept.retain { k => !placed.contains(k) }
+    if s.connect.front.guest.kept.len() != had || !placed.is_empty() { let all = ""; for k in s.connect.front.guest.kept { all.push("${if all.is_empty() { "" } else { "," }}${quote(k)}") }; s.dom.tell('J', "guest-keep", "[$all]") }
+}
+
+/// The row of the guest's own waiting messages.
+pub fn App.v_guest_mine(s: App) -> str {
+    let rows = ""
+    for m in s.guest_unplaced() {
+        let state = field(m, "status")
+        let said = field(m, "text")
+        let gone = state == "dismissed"
+        rows.push("<li data-k=\"${esc(field(m, "id"))}\"><div class=\"flex flex-col items-end gap-1\">${v_guest_name("You")}<div class=\"flex min-w-0 max-w-[80%] flex-col gap-2 rounded-2xl p-3 text-sm whitespace-pre-wrap [overflow-wrap:anywhere] ${guest_bubble(state != "sent")} ${if gone { "text-muted-foreground" } else { "text-message-foreground" }}\">${v_guest_files(members(inner(m, "attachments")), !gone)}${if said.is_empty() { "" } else { "<span>${esc(said)}</span>" }}</div><p class=\"me-1 text-2xs text-muted-foreground\">${match state { "sent" => "Sent", "dismissed" => "Not sent", _ => "Waiting for approval" }}</p></div></li>")
+    }
+    "<ol class=\"flex flex-col gap-4 pb-4\">$rows</ol>"
+}
+
+// Drawing
+
+priv fn v_guest_notice(title: str, about: str) -> str { "<div class=\"m-auto flex max-w-sm flex-col gap-1 p-6 text-center\"><p class=\"text-sm font-medium\">$title</p>${if about.is_empty() { "" } else { "<p class=\"text-xs text-muted-foreground\">$about</p>" }}</div>" }
+
+priv fn App.v_guest_join(s: App) -> str {
+    let g: view GuestPage = s.connect.front.guest
+    let off = g.busy || g.name.trim().is_empty()
+    let field = v_front_field("guest-name", "Your name", "", "autofocus=\"\" maxlength=\"40\"").replace("autocomplete=\"off\"", "autocomplete=\"name\"").replace("class=\"space-y-2\"", "class=\"flex flex-col gap-1.5 text-sm\"").replace("class=\"text-sm font-medium\" ", "").replace("autocapitalize=\"none\"", "")
+    "<form class=\"m-auto flex w-full max-w-xs flex-col gap-3 p-6\" data-submit=\"guest-join\"><h1 class=\"text-base font-medium\">Join a shared thread</h1>$field${if g.wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"text-sm text-destructive\">${esc(g.wrong)}</p>" }}${v_go("default:default", off, "", "Join")}<p class=\"text-xs text-muted-foreground\">The owner sees your name and approves each message before the agent gets it.</p></form>"
+}
+
+/// The thread's model as the owner's message box names it.
+priv fn v_guest_model(m: str) -> str {
+    let name = json_text(m, "name")
+    let short = json_text(m, "shortName")
+    let label = if !short.is_empty() { short } else { let t = name.clone(); for lead in ["Claude ", "GPT-"] { if t.starts_with(lead) { t = t[lead.len()..t.len()].clone() } }; t }
+    let driver = json_text(m, "driver")
+    "<span aria-label=\"Model: ${esc(name)}\" class=\"$GUEST_TOOL pointer-events-none min-w-0 shrink\">${if driver.is_empty() { "" } else { agent_mark(driver) }}<span class=\"min-w-0 truncate\">${esc(label)}</span></span>"
+}
+
+priv fn App.v_guest_staged(s: App) -> str {
+    let rows = ""
+    for f in s.connect.front.guest.files {
+        let inside = if f.url.is_empty() { "<span class=\"flex min-w-0 items-center gap-2 ps-2 text-sm\">${file_icon(f.name, "size-4")}<span class=\"max-w-40 truncate\">${esc(f.name)}</span><span class=\"shrink-0 text-xs text-muted-foreground\">${bytes_said(f.size)}</span></span>" } else { "<span class=\"size-14 shrink-0\"><img alt=\"${esc(f.name)}\" class=\"size-full object-cover\" src=\"${esc(f.url)}\"></span>" }
+        rows.push("<li data-k=\"${esc(f.key)}\" class=\"flex h-14 min-w-0 items-center gap-2 overflow-hidden rounded-lg border border-border/80 bg-background/70 pe-1\">$inside${v_button("ghost-muted:icon-xs", "guest-unfile", f.key, "aria-label=\"Remove ${esc(f.name)}\"", icon("x", ""))}</li>")
+    }
+    if rows.is_empty() { "" } else { "<ul class=\"flex flex-wrap gap-2\" aria-label=\"Attached files\">$rows</ul>" }
+}
+
+priv fn App.v_guest_foot(s: App) -> str {
+    let g: view GuestPage = s.connect.front.guest
+    let off = g.busy || (g.text.trim().is_empty() && g.files.is_empty())
+    let say = if g.wrong.is_empty() { "<p class=\"min-w-0 flex-1 truncate text-xs text-muted-foreground\">The owner approves each message</p>" } else { "<p role=\"alert\" class=\"min-w-0 flex-1 text-xs text-destructive\">${esc(g.wrong)}</p>" }
+    "<div class=\"flex items-center gap-3\"><button type=\"button\" aria-label=\"Attach files\" data-act=\"guest-pick\" class=\"$GUEST_TOOL cursor-pointer\">${icon("paperclip", "size-4 text-muted-foreground")}</button>${v_guest_model(json_at(g.view, "model"))}$say<button type=\"submit\" aria-label=\"Send\"${if off { " disabled=\"\"" } else { "" }} class=\"flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-message-action text-message-action-foreground shadow-xs hover:bg-message-action-hover focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64\">${icon("arrow-up", "size-4")}</button></div>"
+}
+
+pub fn App.guest_paint(mut s: App) {
+    let g: view GuestPage = s.connect.front.guest
+    let bad = "This link has ended or is not valid"
+    let again = "Ask the owner for a new link. Each link works in one browser."
+    let body = if g.access == "checking" { v_guest_notice("Connecting...", "") }
+        else if g.access == "name" { s.v_guest_join() }
+        else if g.access != "session" { v_guest_notice(bad, again) }
+        else if g.ended || (g.refused && !g.view.is_empty()) { v_guest_notice("This link has ended", "The owner stopped sharing this thread.") }
+        else if g.view.is_empty() && g.refused { v_guest_notice(bad, again) }
+        else if g.view.is_empty() || !g.heard { v_guest_notice("Connecting...", "") }
+        else {
+            let title = esc(field(g.view, "title"))
+            "<header class=\"flex shrink-0 items-center gap-3 border-b border-border px-4 py-2.5\"><h1 class=\"min-w-0 flex-1 truncate text-sm font-medium\" dir=\"auto\">$title</h1><span class=\"shrink-0 text-xs text-muted-foreground tabular-nums\">${guest_left(iso_ms(field(g.view, "expiresAt")), s.now)}</span></header><div class=\"relative min-h-0 flex-1\" data-chat-canvas=\"true\" style=\"--chat-tail:16px\"><div class=\"h-full overflow-x-hidden overflow-y-auto pt-4\"><div data-r=\"rows\"></div></div><div class=\"contents\" data-r=\"end\"></div></div><div class=\"$GUEST_LANE shrink-0 pb-4\"><form data-submit=\"guest-post\" data-guest-form=\"\" class=\"mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 rounded-3xl border border-border bg-card px-4 pt-3 pb-2.5 shadow-composer dark:shadow-composer-dark\"><div class=\"contents\" data-r=\"guest-files\"></div><textarea aria-label=\"Message\" placeholder=\"Message\" rows=\"2\" dir=\"auto\" maxlength=\"4000\" data-input=\"guest-text\" class=\"max-h-60 min-h-12 w-full resize-none bg-transparent text-sm outline-none field-sizing-content placeholder:text-placeholder\"></textarea><div class=\"contents\" data-r=\"guest-foot\"></div></form></div>"
+        }
+    s.dom.paint("root", "<div class=\"flex h-dvh flex-col bg-background text-foreground\">$body</div><div class=\"contents\" data-r=\"layer\"></div>")
+    if s.dom.has("rows") {
+        s.dom.paint("guest-files", s.v_guest_staged())
+        s.dom.paint("guest-foot", s.v_guest_foot())
+        s.scroll_paint()
+        s.paint_rows()
+    }
+    s.dom.paint("layer", if s.kit.layer.starts_with("media:") { s.media_layer() } else { "" })
+    s.media_paint()
+}
+
+// What happens
+
+pub fn App.guest_page_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "guest-access" => { if value == "session" { s.guest_enter() } else { s.connect.front.guest.access = value.clone() } },
+        "guest-name" => { s.connect.front.guest.name = value.clone() },
+        "guest-join" => {
+            let who: str = s.connect.front.guest.name.trim()
+            if who.is_empty() || s.connect.front.guest.busy { return true }
+            s.connect.front.guest.busy = true
+            s.dom.tell('J', "guest-join", who)
+        },
+        "guest-joined" => { if value.is_empty() { s.guest_enter() } else { s.connect.front.guest.busy = false; s.connect.front.guest.wrong = value.clone() } },
+        "guest-view" => {
+            // The page stays with the share it names; another one means the link changed.
+            if !s.connect.front.guest.view.is_empty() && field(s.connect.front.guest.view, "shareId") != field(value, "shareId") { s.connect.front.guest.ended = true; return true }
+            s.connect.front.guest.view = value.clone()
+            s.guest_keep()
+            s.stale.push("mine:")
+            s.dom.tell('J', "guest-title", field(value, "title"))
+        },
+        "guest-heard" => { s.connect.front.guest.heard = true; s.guest_keep(); s.stale.push("mine:") },
+        "guest-ended" => { s.connect.front.guest.ended = true },
+        "guest-refused" => { s.connect.front.guest.refused = true },
+        "guest-text" => { s.connect.front.guest.text = value.clone() },
+        "guest-pick" => s.dom.tell('J', "guest-pick", ""),
+        "guest-files" => {
+            let next = s.connect.front.guest.files.clone()
+            for (_, f) in json_each(value) { next.push(Staged { key: json_text(f, "key"), name: json_text(f, "name"), mime: json_text(f, "type"), size: json_i64(f, "size"), url: json_text(f, "url") }) }
+            let wrong = guest_files_wrong(next)
+            if wrong.is_empty() { s.connect.front.guest.files = next } else { for (_, f) in json_each(value) { s.dom.tell('J', "guest-drop", json_text(f, "key")) } }
+            s.connect.front.guest.wrong = wrong
+        },
+        "guest-unfile" => { s.connect.front.guest.wrong = ""; s.connect.front.guest.files.retain { f => f.key != id }; s.dom.tell('J', "guest-drop", id) },
+        "guest-post" => {
+            let g: view GuestPage = s.connect.front.guest
+            if g.busy || (g.text.trim().is_empty() && g.files.is_empty()) { return true }
+            let keys = ""
+            for f in g.files { keys.push("${if keys.is_empty() { "" } else { "," }}${quote(f.key)}") }
+            let body = "{\"text\":${quote(g.text.trim())},\"files\":[$keys]}"
+            s.connect.front.guest.busy = true
+            s.dom.tell('J', "guest-post", body)
+        },
+        // `id` names the files that went. What was attached meanwhile stays.
+        "guest-posted" => {
+            s.connect.front.guest.busy = false
+            s.connect.front.guest.wrong = value.clone()
+            if value.is_empty() { for k in id.split(",") { s.connect.front.guest.files.retain { f => f.key != k }; if !k.is_empty() { s.dom.tell('J', "guest-drop", k) } }; s.dom.tell('B', "", "") }
+        },
+        _ => { return false },
+    }
+    true
+}

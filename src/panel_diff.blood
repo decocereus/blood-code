@@ -1,0 +1,500 @@
+/// Changes: which files changed, and their lines. A patch is kept as text and line positions; only rows near the screen become HTML.
+namespace hemo
+
+/// One line of a patch. `kind` is ' ', '+', '-', or '@' for lines left out, whose number is in `old` (0: not known).
+/// `full` lines come from the whole file, not from the patch. `at..end` is where the text is.
+@derive(Copy)
+pub struct Line { kind: u8, full: bool, old: u32, new: u32, at: u32, end: u32 }
+
+/// A row of the split view: a line of the patch on each side, or NONE.
+@derive(Copy)
+pub struct Pair { left: u32, right: u32 }
+
+const NONE: u32 = 4294967295u32
+
+pub struct Changed {
+    path: str, was: str, change: str, added: i64, removed: i64
+    open: bool, asked: bool, here: bool, cut: bool
+    /// Its lines could not be read; `batch` is the question they were part of. `asked_for` was picked by name, so it is shown even when files like it are hidden.
+    bad: bool, batch: u64, asked_for: bool
+    patch: str, whole: str, more: Vec<u32>
+    lines: Vec<Line>, pairs: Vec<Pair>
+    /// Where each row starts below the header, and one more for the end.
+    tops: Vec<u32>
+    marks: Vec<(syntax.Lexer, syntax.Lexer)>
+    picture: str, picture_tall: u32, picture_look: str
+    /// Room for notes under lines, and the rows one is being written on.
+    hung: Vec<Hung>, picked: (i64, i64)
+}
+
+pub struct Diff {
+    /// What the list belongs to: the folder, the scope and the options it was asked with.
+    about: str, wait: u64
+    /// `branch`, `tree`, `commit:<sha>`, `turn:<n>` or `tool:<item>`.
+    scope: str, base: str, base_now: str, head: str, merge: str, error: str
+    files: Vec<Changed>
+    split: bool, nowrap: bool, blind: bool, tree: bool
+    find: str, more: Review
+    /// Where the reader is, and how much of the list is drawn, in pixels.
+    top: i64, high: i64, wide: i64, from: i64, to: i64
+    /// Counts up when what is drawn is out of date.
+    version: u64, drawn: u64
+
+    /// The tree of changed files: folders closed in it, how far it is scrolled and its width, 0 until dragged.
+    shut: Vec<str>, tree_top: i64, side: i64
+}
+
+pub fn Diff.new() -> Diff {
+    Diff { about: "", wait: 0, scope: "branch", base: "", base_now: "", head: "", merge: "", error: "", files: [], split: false, nowrap: false, blind: true, tree: false, find: "", more: Review.new(), top: 0, high: 900, wide: 539, from: 0, to: 0, version: 1, drawn: 0, shut: [], tree_top: 0, side: 0 }
+}
+
+priv const HEAD: u32 = 32u32
+priv const ROW: u32 = 20u32
+priv const GAP: u32 = 24u32
+
+// Reading a patch
+
+priv fn read_number(t: str, mut at: u64) -> u32 {
+    let n: u32 = 0u32
+    while at < t.len() && t.byte(at) >= '0' && t.byte(at) <= '9' { n = n * 10u32 + (t.byte(at) - '0').to_u32(); at += 1 }
+    n
+}
+
+/// Lines of one file's patch. The lines left out between hunks become '@' rows; `more` says how many of each the reader opened.
+pub fn read_patch(patch: str, whole: str, more: Vec<u32>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let starts: Vec<u32> = []
+    if !whole.is_empty() {
+        starts.push(0u32)
+        for i in 0..whole.len() { if whole.byte(i) == '\n' && i + 1 < whole.len() { starts.push((i + 1).to_u32()) } }
+    }
+    let at: u64 = 0
+    let old: u32 = 1u32
+    let new: u32 = 1u32
+    let inside = false
+    let gap: u64 = 0
+    let last_context: u32 = 0u32
+    let changed = false
+    while at < patch.len() {
+        let end = patch.find_from("\n", at) ?? patch.len()
+        if end > at {
+            let c = patch.byte(at)
+            if c == '@' && patch[at..end].starts_with("@@ -") {
+                let i = at + 4
+                let o = read_number(patch, mut i)
+                if i < end && patch.byte(i) == ',' { i += 1; if read_number(patch, mut i) == 0u32 { o += 1u32 } }
+                while i < end && patch.byte(i) != '+' { i += 1 }
+                i += 1
+                let n = read_number(patch, mut i)
+                if i < end && patch.byte(i) == ',' { i += 1; if read_number(patch, mut i) == 0u32 { n += 1u32 } }
+                if n > new { skip(mut out, new, old, n - new, starts, whole, more, mut gap) }
+                old = o
+                new = n
+                inside = true
+                last_context = 0u32
+            } else if inside && (c == ' ' || c == '+' || c == '-') {
+                out.push(Line { kind: c, full: false, old, new, at: (at + 1).to_u32(), end: end.to_u32() })
+                if c != '+' { old += 1u32 }
+                if c != '-' { new += 1u32 }
+                if c == ' ' { last_context += 1u32 } else { last_context = 0u32; changed = true }
+            } else if inside && c != '\\' { inside = false }
+        } else if inside && end < patch.len() {
+            out.push(Line { kind: ' ', full: false, old, new, at: end.to_u32(), end: end.to_u32() })
+            old += 1u32
+            new += 1u32
+        }
+        at = end + 1
+    }
+    if !whole.is_empty() {
+        let total = starts.len().to_u32()
+        if total >= new { skip(mut out, new, old, total + 1u32 - new, starts, whole, more, mut gap) }
+    } else if changed && last_context >= 3u32 && old > 1u32 { out.push(Line { kind: '@', full: false, old: 0u32, new: gap.to_u32(), at: 0u32, end: 0u32 }) }
+    out
+}
+
+/// Lines `new..new+count` were left out. What the reader opened of them is shown, the rest is one row.
+priv fn skip(mut out: Vec<Line>, new: u32, old: u32, count: u32, starts: Vec<u32>, whole: str, more: Vec<u32>, mut gap: u64) {
+    let show = if gap < more.len() && !starts.is_empty() { if more[gap] < count { more[gap] } else { count } } else { 0u32 }
+    for k in 0u32..show {
+        let i = (new + k).to_u64()
+        if i == 0 || i > starts.len() { break }
+        let at = starts[i - 1]
+        let end = if i < starts.len() { starts[i] - 1u32 } else if whole.ends_with("\n") { whole.len().to_u32() - 1u32 } else { whole.len().to_u32() }
+        out.push(Line { kind: ' ', full: true, old: old + k, new: new + k, at, end })
+    }
+    if show < count { out.push(Line { kind: '@', full: false, old: count - show, new: gap.to_u32(), at: 0u32, end: 0u32 }) }
+    gap += 1
+}
+
+pub fn pair_up(lines: Vec<Line>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].kind == ' ' || lines[i].kind == '@' { out.push(Pair { left: i.to_u32(), right: i.to_u32() }); i += 1; continue }
+        let from = i
+        while i < lines.len() && lines[i].kind == '-' { i += 1 }
+        let mid = i
+        while i < lines.len() && lines[i].kind == '+' { i += 1 }
+        let less = mid - from
+        let plus = i - mid
+        for k in 0..(if less > plus { less } else { plus }) { out.push(Pair { left: if k < less { (from + k).to_u32() } else { NONE }, right: if k < plus { (mid + k).to_u32() } else { NONE } }) }
+    }
+    out
+}
+
+/// How many rows of `cols` characters a line takes when it breaks at spaces.
+pub fn rows_of(t: view str, cols: u64) -> u32 {
+    if t.len() <= cols || cols < 4 {
+        let tabs: u64 = 0
+        for i in 0..t.len() { if t.byte(i) == '\t' { tabs += 1 } }
+        if t.len() + tabs <= cols || cols < 4 { return 1u32 }
+    }
+    let rows: u32 = 1u32
+    let used: u64 = 0
+    let word: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= 128 && c < 192 { continue }
+        let w: u64 = if c == '\t' { 2 } else { 1 }
+        if c == ' ' || c == '\t' { used += w; word = 0; continue }
+        used += w
+        word += w
+        if used > cols {
+            rows += 1u32
+            used = if word > cols { 1 } else { word }
+            if word > cols { word = 1 }
+        } else if c == '-' { word = 0 }
+    }
+    rows
+}
+
+priv fn Changed.words(f: Changed, l: Line) -> view str { if l.full { f.whole[l.at.to_u64()..l.end.to_u64()] } else { f.patch[l.at.to_u64()..l.end.to_u64()] } }
+
+pub fn Changed.said_line(f: Changed, i: u64) -> str { f.words(f.lines[i]).to_owned() }
+
+pub fn Changed.one_sided(f: Changed) -> bool { f.change == "new" || f.change == "deleted" || f.added == 0 || f.removed == 0 }
+
+priv fn width_of(n: u32) -> u64 { let d: u64 = 1; let k = n; while k >= 10u32 { k = k / 10u32; d += 1 }; d }
+
+priv fn Changed.gutter(f: Changed) -> u64 {
+    let most: u32 = 1u32
+    for l in f.lines { if l.kind != '@' { if l.old > most && l.kind != '+' { most = l.old }; if l.new > most && l.kind != '-' { most = l.new } } }
+    // With the whole file here its last line counts, shown or not.
+    if !f.whole.is_empty() { let n: i64 = 0; for i in 0..f.whole.len() { if f.whole.byte(i) == '\n' { n += 1 } }; if f.removed > f.added { n += f.removed - f.added }; if n > most.to_i64() { most = n.to_u32() } }
+    width_of(most)
+}
+
+/// Works out the rows again and where each one starts. `cols` is what fits beside the line numbers.
+pub fn Changed.lay(mut f: Changed, split: bool, wrap: bool, wide: i64, letter: i64) {
+    f.lines = read_patch(f.patch, f.whole, f.more)
+    let two = split && !f.one_sided()
+    f.pairs = if two { pair_up(f.lines) } else { [] }
+    f.marks = []
+    let tops: Vec<u32> = [0u32]
+    let at: u32 = 0u32
+    // Beside the text: numbers, their padding and the bar.
+    let half = if two { wide / 2 } else { wide }
+    let side = (f.gutter().to_i64() + 5) * letter / 100
+    let cols: u64 = if wrap && half > side { ((half - side) * 100 / letter).to_u64() } else { 1000000 }
+    let rows = if two { f.pairs.len() } else { f.lines.len() }
+    for i in 0..rows {
+        let tall = ROW
+        if two {
+            let p = f.pairs[i]
+            if p.left == p.right && f.lines[p.left.to_u64()].kind == '@' { tall = GAP } else {
+                let a: u32 = if p.left == NONE { 1u32 } else { rows_of(f.words(f.lines[p.left.to_u64()]), cols) }
+                let b: u32 = if p.right == NONE { 1u32 } else { rows_of(f.words(f.lines[p.right.to_u64()]), cols) }
+                tall = ROW * (if a > b { a } else { b })
+            }
+        } else if f.lines[i].kind == '@' { tall = GAP } else { tall = ROW * rows_of(f.words(f.lines[i]), cols) }
+        at += tall
+        tops.push(at)
+    }
+    f.tops = move tops
+    f.hung = []
+}
+
+/// How tall a file is on the page, with its header.
+pub fn Changed.tall(f: Changed) -> i64 {
+    if !f.open { return 32 }
+    let body = f.tops[f.tops.len() - 1].to_i64()
+    if !f.picture.is_empty() { return 40 + f.picture_tall.to_i64() }
+    if body == 0 { 32 } else { 40 + body }
+}
+
+// What changed inside a line
+
+/// 0 for space, 1 for the letters of a word, 2 for everything else, which stands alone.
+priv fn class_of(c: u8) -> u8 { if c == ' ' || c == '\t' { 0u8 } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 { 1u8 } else { 2u8 } }
+
+priv fn pieces(t: view str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let from = i
+        let k = class_of(t.byte(i))
+        i += 1
+        if k != 2u8 { while i < t.len() && class_of(t.byte(i)) == k { i += 1 } }
+        out.push((from, i))
+    }
+    out
+}
+
+/// The parts of an old and a new line that differ, as byte ranges. A single letter between two changes counts as changed.
+pub fn changed_words(a: view str, b: view str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let none: Vec<(u64, u64)> = []
+    let none2: Vec<(u64, u64)> = []
+    if a.len() > 1000 || b.len() > 1000 { return (move none, move none2) }
+    let x = pieces(a)
+    let y = pieces(b)
+    let n = x.len()
+    let m = y.len()
+    if n * m > 160000 { return (move none, move none2) }
+    // The longest run of pieces both have, from the end.
+    let best: Vec<u16> = []
+    for _ in 0..(n + 1) * (m + 1) { best.push(0u16) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let same = a[x[i].0..x[i].1] == b[y[j].0..y[j].1]
+            let down = best[(i + 1) * (m + 1) + j]
+            let right = best[i * (m + 1) + j + 1]
+            best[i * (m + 1) + j] = if same { best[(i + 1) * (m + 1) + j + 1] + 1u16 } else if down >= right { down } else { right }
+        }
+    }
+    let left: Vec<(bool, u64, u64)> = []
+    let right: Vec<(bool, u64, u64)> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if i < n && j < m && a[x[i].0..x[i].1] == b[y[j].0..y[j].1] {
+            // Everything the lines share here is one piece.
+            let (p, q) = (x[i].0, y[j].0)
+            while i < n && j < m && a[x[i].0..x[i].1] == b[y[j].0..y[j].1] { i += 1; j += 1 }
+            join(mut left, false, p, x[i - 1].1, i == n && j == m)
+            join(mut right, false, q, y[j - 1].1, i == n && j == m)
+        } else if i < n && (j == m || best[(i + 1) * (m + 1) + j] >= best[i * (m + 1) + j + 1]) { join(mut left, true, x[i].0, x[i].1, false); i += 1 }
+        else { join(mut right, true, y[j].0, y[j].1, false); j += 1 }
+    }
+    (only(left), only(right))
+}
+
+priv fn join(mut list: Vec<(bool, u64, u64)>, hit: bool, from: u64, to: u64, last: bool) {
+    let n = list.len()
+    if n > 0 && !last && (list[n - 1].0 == hit || (!hit && to - from == 1 && list[n - 1].0)) { list[n - 1].2 = to; return }
+    list.push((hit, from, to))
+}
+
+priv fn only(list: Vec<(bool, u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (hit, from, to) in list { if hit { out.push((from, to)) } }
+    out
+}
+
+// Drawing lines
+
+/// A line of code with its colours, and the changed parts marked.
+pub fn put_code(mut h: std.bytes.Bytes, line: view str, spans: Vec<syntax.Span>, hits: Vec<(u64, u64)>) {
+    if line.is_empty() { h.push_str("<br>"); return }
+    let k: u64 = 0
+    let open = false
+    for p in spans {
+        let color = paint_of(p.tone)
+        let at = p.start
+        while at < p.end {
+            while k < hits.len() && hits[k].1 <= at { if open { h.push_str("</span>"); open = false }; k += 1 }
+            let to = p.end
+            if k < hits.len() {
+                if hits[k].0 > at { if hits[k].0 < to { to = hits[k].0 } } else {
+                    if hits[k].1 < to { to = hits[k].1 }
+                    if !open { h.push_str("<span data-diff-span>"); open = true }
+                }
+            }
+            if color.is_empty() { h.push_str("<span>") } else { h.push_str("<span style=\"color:"); h.push_str(color); h.push_str("\">") }
+            esc_into(mut h, line[at..to])
+            h.push_str("</span>")
+            at = to
+        }
+    }
+    if open { h.push_str("</span>") }
+}
+
+priv fn kind_name(k: u8, full: bool) -> str { if full { "context-expanded" } else if k == '+' { "change-addition" } else if k == '-' { "change-deletion" } else { "context" } }
+
+pub fn put_number(mut h: std.bytes.Bytes, kind: str, n: u32, tall: str) {
+    h.push_str("<div data-line-type=\""); h.push_str(kind); h.push_str("\" data-column-number=\""); h.push_u64(n.to_u64()); h.push_str("\""); h.push_str(tall)
+    h.push_str("><span data-line-number-content>"); h.push_u64(n.to_u64()); h.push_str("</span></div>")
+}
+
+priv fn put_gap(mut h: std.bytes.Bytes, l: Line, at: u64, first: bool, last: bool) {
+    let arrow = if first { "down" } else if last { "up" } else { "both" }
+    h.push_str("<div data-k=\"gap${l.new}\" data-separator=\"line-info\" data-expand-index=\"${l.new}\"${if first { " data-separator-first" } else if last { " data-separator-last" } else { "" }}><div data-separator-wrapper><div role=\"button\" data-expand-button data-expand-$arrow data-act=\"panel-more\" data-id=\"$at ${l.new}\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" data-icon><use href=\"#diffs-icon-expand${if first || last { "" } else { "-all" }}\"></use></svg></div><div data-separator-content><span data-unmodified-lines>")
+    h.push_str(if l.old == 0u32 { "More unchanged context may be available" } else if l.old == 1u32 { "1 unmodified line" } else { "${l.old} unmodified lines" })
+    h.push_str("</span></div></div></div>")
+}
+
+priv const STEP: u64 = 64
+
+/// The colours of a line depend on the lines before it, so every so often the lexers are kept to start from.
+priv fn Changed.lexers(mut f: Changed, row: u64, two: bool) -> (syntax.Lexer, syntax.Lexer) {
+    let lang = lexer_for(lang_of(f.path))
+    if f.marks.is_empty() { f.marks.push((syntax.start(lang), syntax.start(lang))) }
+    let spans: Vec<syntax.Span> = []
+    while f.marks.len() <= row / STEP {
+        let from = (f.marks.len() - 1) * STEP
+        let (a, b) = f.marks[f.marks.len() - 1]
+        for i in from..from + STEP { f.pass(i, two, mut a, mut b, mut spans) }
+        f.marks.push((a, b))
+    }
+    let (a, b) = f.marks[row / STEP]
+    for i in row / STEP * STEP..row { f.pass(i, two, mut a, mut b, mut spans) }
+    (a, b)
+}
+
+priv fn Changed.pass(f: Changed, i: u64, two: bool, mut a: syntax.Lexer, mut b: syntax.Lexer, mut spans: Vec<syntax.Span>) {
+    if two {
+        if i >= f.pairs.len() { return }
+        let p = f.pairs[i]
+        if p.left != NONE { f.pass_line(f.lines[p.left.to_u64()], mut a, mut b, mut spans) }
+        if p.right != NONE && p.right != p.left { f.pass_line(f.lines[p.right.to_u64()], mut a, mut b, mut spans) }
+    } else if i < f.lines.len() { f.pass_line(f.lines[i], mut a, mut b, mut spans) }
+}
+
+priv fn Changed.pass_line(f: Changed, l: Line, mut a: syntax.Lexer, mut b: syntax.Lexer, mut spans: Vec<syntax.Span>) {
+    if l.kind == '@' { a.reset(); b.reset(); return }
+    if l.kind != '+' { syntax.lex_line(mut a, f.words(l), mut spans) }
+    if l.kind != '-' { syntax.lex_line(mut b, f.words(l), mut spans) }
+}
+
+pub fn lang_of(path: str) -> str {
+    let name = lower(base_of(path))
+    if name == "dockerfile" { return "dockerfile" }
+    let bits = name.split(".")
+    if bits.len() < 2 { "text" } else { bits[bits.len() - 1].clone() }
+}
+
+/// The line on the other side that this one replaced, if there is one.
+priv fn Changed.partner(f: Changed, i: u64) -> u64 {
+    let k = f.lines[i].kind
+    let from = i
+    while from > 0 && f.lines[from - 1].kind == k { from -= 1 }
+    let nth = i - from
+    if k == '-' {
+        let to = i
+        while to < f.lines.len() && f.lines[to].kind == '-' { to += 1 }
+        if to + nth < f.lines.len() && f.lines[to + nth].kind == '+' {
+            for j in to..to + nth { if f.lines[j].kind != '+' { return std.u64.MAX } }
+            return to + nth
+        }
+        return std.u64.MAX
+    }
+    let start = from
+    while start > 0 && f.lines[start - 1].kind == '-' { start -= 1 }
+    if start + nth < from { start + nth } else { std.u64.MAX }
+}
+
+/// Rows `from..to` of a file, as T3 Code's diff view has them inside its shadow root.
+pub fn Changed.v_rows(mut f: Changed, at: u64, from: u64, to: u64, split: bool, wrap: bool) -> str {
+    let two = split && !f.one_sided()
+    let rows = if two { f.pairs.len() } else { f.lines.len() }
+    let (a, b) = f.lexers(from, two)
+    let gl = std.bytes.Bytes.new()
+    let cl = std.bytes.Bytes.with_capacity(32768)
+    let gr = std.bytes.Bytes.new()
+    let cr = std.bytes.Bytes.with_capacity(32768)
+    let spans: Vec<syntax.Span> = []
+    let n = to - from
+    for i in from..to {
+        let hangs = f.hung_tall(i, two)
+        let tall = f.tops[i + 1] - f.tops[i] - hangs
+        let pick = picked_mark(i.to_i64(), f.picked.0, f.picked.1, false, false)
+        let mark = picked_mark(i.to_i64(), f.picked.0, f.picked.1, true, hangs > 0u32)
+        let under = if i.to_i64() == f.picked.1 { " data-selected-line=\"last\"" } else { "" }
+        if hangs > 0u32 { n += 1 }
+        let said = if tall == ROW { "" } else { " data-tall=\"$tall\"" }
+        if !two {
+            let l = f.lines[i]
+            if l.kind == '@' { put_gap(mut gl, l, at, i == 0, i + 1 == rows); put_gap(mut cl, l, at, i == 0, i + 1 == rows); a.reset(); b.reset(); continue }
+            put_number(mut gl, kind_name(l.kind, l.full), if l.kind == '-' { l.old } else { l.new }, " data-k=\"$i\"$pick")
+            f.put_line(mut cl, i, mut a, mut b, mut spans, said, "data-row=\"$i\" data-k=\"$i\"$mark")
+            if hangs > 0u32 {
+                if l.kind != '+' && hung_at(f.hung, true, l.old.to_i64()) > 0u32 { put_hung(mut gl, mut cl, "$i", note_slot("", true, l.old.to_i64()), under) }
+                if l.kind != '-' && hung_at(f.hung, false, l.new.to_i64()) > 0u32 { if l.kind == ' ' && hung_at(f.hung, true, l.old.to_i64()) > 0u32 { n += 1 }; put_hung(mut gl, mut cl, "$i.", note_slot("", false, l.new.to_i64()), under) }
+            }
+            continue
+        }
+        let p = f.pairs[i]
+        if p.left == p.right && f.lines[p.left.to_u64()].kind == '@' {
+            let l = f.lines[p.left.to_u64()]
+            put_gap(mut gl, l, at, i == 0, i + 1 == rows); put_gap(mut cl, l, at, i == 0, i + 1 == rows)
+            put_gap(mut gr, l, at, i == 0, i + 1 == rows); put_gap(mut cr, l, at, i == 0, i + 1 == rows)
+            a.reset(); b.reset()
+            continue
+        }
+        if p.left == NONE { put_blank(mut gl, i); put_blank(mut cl, i) } else {
+            let l = f.lines[p.left.to_u64()]
+            put_number(mut gl, kind_name(l.kind, l.full), l.old, " data-k=\"$i\"$pick")
+            f.put_line(mut cl, p.left.to_u64(), mut a, mut b, mut spans, said, "data-row=\"$i\" data-k=\"$i\"$mark")
+        }
+        if p.right == NONE { put_blank(mut gr, i); put_blank(mut cr, i) } else {
+            let l = f.lines[p.right.to_u64()]
+            put_number(mut gr, kind_name(l.kind, l.full), l.new, " data-k=\"$i\"$pick")
+            if l.kind == ' ' {
+                // Both sides show it; the lexers have read it already.
+                h_line(mut cr, l, said, "data-k=\"$i\"$mark")
+                put_code(mut cr, f.words(l), spans, [])
+                cr.push_str("</div>")
+            } else { f.put_line(mut cr, p.right.to_u64(), mut a, mut b, mut spans, said, if p.left == NONE { "data-row=\"$i\" data-k=\"$i\"$mark" } else { "data-k=\"$i\"$mark" }) }
+        }
+        if hangs > 0u32 {
+            let x: i64 = if p.left == NONE { -1 } else { f.lines[p.left.to_u64()].old.to_i64() }
+            let y: i64 = if p.right == NONE { -1 } else { f.lines[p.right.to_u64()].new.to_i64() }
+            put_hung(mut gl, mut cl, "$i", if hung_at(f.hung, true, x) > 0u32 { note_slot("", true, x) } else { "" }, under)
+            put_hung(mut gr, mut cr, "$i", if hung_at(f.hung, false, y) > 0u32 { note_slot("", false, y) } else { "" }, under)
+        }
+    }
+    let h = std.bytes.Bytes.with_capacity(cl.len() + cr.len() + gl.len() + gr.len() + 1024)
+    h.push_str("<pre data-diff data-indicators=\"bars\" data-background data-diff-type=\"${if two { "split" } else { "single" }}\" data-overflow=\"${if wrap { "wrap" } else { "scroll" }}\" data-file=\"$at\" style=\"--diffs-min-number-column-width-default: ${f.gutter()}ch;\">")
+    if two { put_side(mut h, "data-deletions", n, gl, cl); put_side(mut h, "data-additions", n, gr, cr) } else { put_side(mut h, "data-unified", n, gl, cl) }
+    h.push_str("</pre>")
+    h.to_str() ?? ""
+}
+
+pub fn put_side(mut h: std.bytes.Bytes, side: str, n: u64, g: std.bytes.Bytes, c: std.bytes.Bytes) {
+    h.push_str("<code data-code $side data-container-size style=\"grid-row: span $n;\"><div data-gutter style=\"grid-row: span $n;\">")
+    h.push_bytes(g.view_of())
+    h.push_str("</div><div data-content style=\"grid-row: span $n;\">")
+    h.push_bytes(c.view_of())
+    h.push_str("</div></code>")
+}
+
+priv fn put_blank(mut h: std.bytes.Bytes, i: u64) { h.push_str("<div data-k=\"$i\" data-gutter-buffer=\"buffer\" data-buffer-size=\"1\" style=\"grid-row: span 1;min-height:1lh;\"></div>") }
+
+priv fn h_line(mut h: std.bytes.Bytes, l: Line, tall: str, more: str) {
+    h.push_str("<div data-line=\""); h.push_u64(if l.kind == '-' { l.old.to_u64() } else { l.new.to_u64() })
+    h.push_str("\" data-line-type=\""); h.push_str(kind_name(l.kind, l.full)); h.push_str("\""); h.push_str(tall); h.push_str(" "); h.push_str(more); h.push_str(">")
+}
+
+priv fn Changed.put_line(f: Changed, mut h: std.bytes.Bytes, i: u64, mut a: syntax.Lexer, mut b: syntax.Lexer, mut spans: Vec<syntax.Span>, tall: str, more: str) {
+    let l = f.lines[i]
+    let t = f.words(l)
+    if l.kind == '-' { syntax.lex_line(mut a, t, mut spans) } else {
+        if l.kind == ' ' { syntax.lex_line(mut a, t, mut spans) }
+        syntax.lex_line(mut b, t, mut spans)
+    }
+    let hits: Vec<(u64, u64)> = []
+    if l.kind != ' ' {
+        let j = f.partner(i)
+        if j != std.u64.MAX {
+            let o = f.words(f.lines[j])
+            let (x, y) = if l.kind == '-' { changed_words(t, o) } else { changed_words(o, t) }
+            hits = if l.kind == '-' { move x } else { move y }
+        }
+    }
+    h_line(mut h, l, tall, more)
+    put_code(mut h, t, spans, hits)
+    h.push_str("</div>")
+}

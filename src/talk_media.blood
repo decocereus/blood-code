@@ -1,0 +1,271 @@
+/// Images and files in messages, chips, message actions, plan actions, and the layers they open.
+namespace hemo
+
+priv fn size_text(bytes: i64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit = if bytes < 1048576 { "KB" } else { "MB" }
+    let tenths = if bytes < 1048576 { (bytes * 10 + 512) / 1024 } else { (bytes * 10 + 524288) / 1048576 }
+    if tenths % 10 == 0 { "${tenths / 10} $unit" } else { "${tenths / 10}.${tenths % 10} $unit" }
+}
+
+priv fn kind_text(name: str, mime: str) -> str {
+    let dot = name.rfind(".") ?? name.len()
+    if dot + 1 < name.len() { upper(name[dot + 1..name.len()]) } else if mime.is_empty() { "File" } else { mime.clone() }
+}
+
+/// Where an attachment can be loaded from. Asks for it the first time.
+pub fn App.url_of(s: App, id: str) -> str { let to = s.talk.urls.lookup(id) ?? ""; if to.starts_with("/") { "${s.talk.base}$to" } else { to } }
+
+/// Asks for the addresses of the open thread's attachments.
+pub fn App.want_urls(mut s: App, raw: str) {
+    for a in members(inner(raw, "attachments")) {
+        let id = field(a, "id")
+        if id.is_empty() || s.talk.urls.contains(id) { continue }
+        s.talk.urls.insert(id.clone(), "")
+        let _ = s.ask("talk:url:$id", "assets.createUrl", "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":${quote(id)}}}")
+    }
+}
+
+const YOU: str = "<h3 class=\"sr-only select-none\">You</h3>"
+
+/// A user's message with everything that came with it. Plain ones are drawn by the base.
+pub fn App.v_spoken(s: App, i: u64) -> str {
+    let it: view Item = s.items[i]
+    let time = s.said_at(it.at)
+    let .Some(f) = s.talk.facts.get_view(it.id) else { return s.with_back(i, s.long_said(it.id, p_talk_user(it.id, if it.text.trim().is_empty() { "display:none" } else { "" }, render_said(it.text), time, "", ""))) }
+    let all = members(inner(f.raw, "attachments"))
+    // Words that only name the files sent along are not said twice: the cards stand alone.
+    let words = !it.text.trim().is_empty() && !(all.len() > 0 && !all.any { a => sent_kind(a) != "file" } && names_only(it.text))
+    let cards = ""
+    let (files, more) = s.sent_files(it.id, all)
+    for i in 0..files.len() {
+        let a: view str = files[i]
+        let name = field(a, "name")
+        cards.push(p_talk_file(if words && more.is_empty() && i + 1 == files.len() { "rounded-br-md" } else { "" }, "Preview $name", field(a, "id"), file_icon(name, "size-4"), name, "${kind_text(name, field(a, "mimeType"))} · ${size_text(number(a, "sizeBytes"))}"))
+    }
+    let who = sender_of(f.raw)
+    let own = who.kind.is_empty()
+    let above = own && i > 0 && s.is_steer(i) && s.is_steer(i - 1) && s.own_words(i - 1)
+    let below = own && i + 1 < s.items.len() && s.is_steer(i) && s.is_steer(i + 1) && s.own_words(i + 1)
+    let sounds = v_sent_sounds(all, words)
+    let lead = v_sent(all, words, above, below)
+    if !cards.is_empty() { lead.push("<div class=\"relative flex max-w-[80%] flex-col items-end gap-1\">${if lead.is_empty() { YOU } else { "" }}$cards$more</div>") }
+    let led = words && !lead.is_empty()
+    if !words && !sounds.is_empty() { lead.push("<div class=\"relative max-w-[80%]\">${if lead.is_empty() { YOU } else { "" }}$sounds</div>") }
+    // One heading for each message: over the pictures, else in the bubble.
+    let headed = lead.contains(YOU)
+    let note = v_switched(s, f.raw)
+    if who.kind == "agent" || who.kind == "automation" {
+        let whole = quotes_in(p_talk_user(it.id, "", s.with_chips(who.text, f.raw), time, steer_mark(field(f.raw, "inputIntent"), f.status, false), note))
+        return s.folded_said(it.id, who, s.with_back(i, whole), if words { "$lead$sounds" } else { lead }, note)
+    }
+    lead = "${steer_mark(field(f.raw, "inputIntent"), f.status, above)}$lead"
+    let html = p_talk_user(it.id, if !words { "display:none" } else { "" }, s.with_chips(who.text, f.raw), time, lead, note)
+    if words && !sounds.is_empty() { html = html.replace("<div dir=\"ltr\" class=\"\"><div><div>", "<div dir=\"ltr\" class=\"\">$sounds<div><div>") }
+    if headed {
+        let at = html.find("data-user-message-bubble") ?? 0
+        let to = html.find_from(YOU, at) ?? html.len()
+        if to < html.len() { html = "${html[0..to]}${html[to + YOU.len()..html.len()]}" }
+    }
+    if above || led { html = html.replace("text-message-foreground [&amp;_[data-slot=context-chip]]:", "text-message-foreground rounded-tr-md [&amp;_[data-slot=context-chip]]:") }
+    html = named_said(who, s.with_back(i, s.long_said(it.id, quotes_in(html))))
+    if !words { html = no_copy(html, it.id) }
+    if below { beside(html) } else { html }
+}
+
+/// True for text that is nothing but the names of files it came with.
+priv fn names_only(t: str) -> bool {
+    let at: u64 = 0
+    let some = false
+    while at < t.len() {
+        let c = t.byte(at)
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { at += 1; continue }
+        let hit = t.find_from("](t3-context://v1/file/", at) ?? return false
+        let end = t.find_from(")", hit) ?? return false
+        if c != '[' || (at + 1 < hit && t[at + 1..hit].contains("[")) { return false }
+        some = true
+        at = end + 1
+    }
+    some
+}
+
+/// What the label over a message says about its delivery.
+priv fn steer_mark(intent: str, status: str, above: bool) -> str {
+    let steer = intent.contains("steer")
+    let bad = if status == "failed" { "Not sent" } else if status == "cancelled" { "Cancelled" } else { "" }
+    if bad.is_empty() && above || !steer && status != "failed" { return "" }
+    let problem = if bad.is_empty() { "" } else { "<span class=\"text-destructive\">$bad</span>" }
+    let look = "<div class=\"me-1 flex items-center justify-end gap-1 text-xs leading-none text-muted-foreground\""
+    if !steer { return "$look>$problem</div>" }
+    let unread = status == "pending"
+    let about = if unread { "Waiting for the agent to read this. It reads steers between steps, after a running command finishes." } else if status == "cancelled" { "Stopped before the agent confirmed reading this. It may not have been delivered." } else if status == "failed" { "Not sent" } else if intent == "steer" { "Steered the active turn" } else { "Originally queued, then promoted to steer the active turn" }
+    "$look data-user-message-intent=\"$intent\" title=\"$about\">${icon("redo-2", "size-3")}${if unread { "Steer · waiting to be read" } else { "Steer" }}${if problem.is_empty() { "" } else { "<span aria-hidden=\"true\">·</span>$problem" }}</div>"
+}
+
+/// Another message of the reader stands right below: this one keeps its buttons beside it.
+priv fn beside(html: str) -> str {
+    let foot = html.find("</div><div class=\"flex w-full max-w-[80%] min-w-0 flex-wrap-reverse") ?? html.len()
+    let from = html.find("<div class=\"flex items-center justify-end gap-x-2 gap-y-0.5 shrink-0\">") ?? html.len()
+    let ends = "</div></div></div></div>"
+    if foot == html.len() || from < foot || from + ends.len() > html.len() { return html.clone() }
+    let buttons = html[from..html.len() - ends.len()].clone().replace("gap-y-0.5 shrink-0", "gap-y-0.5 flex-wrap")
+    let shown = "items-center text-xs tabular-nums opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover:opacity-100"
+    let head = html[0..foot].clone().replace("<div class=\"pb-4\"", "<div class=\"pb-1\"").replace("text-message-foreground [&amp;_[data-slot=context-chip]]:", "text-message-foreground rounded-br-md [&amp;_[data-slot=context-chip]]:").replace("rounded-tr-md [&amp;", "rounded-tr-md rounded-br-md [&amp;")
+    "$head<div class=\"absolute end-full top-1/2 me-2 hidden w-max max-w-[calc(20cqw-0.5rem)] -translate-y-1/2 @min-[37rem]:flex $shown\">$buttons</div></div><div class=\"flex justify-end w-full max-w-[80%] pe-1 @min-[37rem]:hidden $shown\">$buttons</div></div></div>"
+}
+
+/// The message's text with its references as chips. A reference is written `[name](t3-context://v1/kind/id)`.
+priv fn App.with_chips(s: App, whole: str, raw: str) -> str {
+    let (bare, cites) = cites_out(whole)
+    let (t, quotes) = quotes_out(bare, raw)
+    let mark = "](t3-context://v1/"
+    let out = ""
+    let chips: Vec<str> = []
+    let at: u64 = 0
+    while at < t.len() {
+        let hit = t.find_from(mark, at) ?? t.len()
+        if hit == t.len() { break }
+        let open = hit
+        while open > at && t.byte(open - 1) != '[' { open -= 1 }
+        let end = t.find_from(")", hit) ?? t.len()
+        if open == at && (at == 0 || t.byte(at) != '[') && t.byte(open) != '[' && open == hit || end == t.len() { break }
+        let label = t[open..hit]
+        let place = t[hit + mark.len()..end]
+        let cut = place.find("/") ?? place.len()
+        let kind = place[0..cut].clone()
+        let id = if cut < place.len() { place[cut + 1..place.len()].clone() } else { "" }
+        // A picture is written with a mark before its name.
+        let from = if open > at + 1 && t.byte(open - 2) == '!' { open - 2 } else { open - 1 }
+        out.push(t[at..from])
+        out.push("\u{E000}${chips.len()}\u{E001}")
+        chips.push(s.v_chip(kind, id, label, t[from..end + 1], raw, card_room(t, from, end + 1)))
+        at = end + 1
+    }
+    out.push(t[at..t.len()])
+    let html = render_said(out)
+    for i in 0..chips.len() { html = html.replace("\u{E000}$i\u{E001}", chips[i]) }
+    for i in 0..cites.len() { html = html.replace("\u{E004}$i\u{E005}", cites[i]) }
+    if quotes.is_empty() { html } else { "$html\u{E002}$quotes\u{E003}" }
+}
+
+priv fn App.v_chip(s: App, kind: str, id: str, label: str, source: str, raw: str, room: str) -> str {
+    let records = members(inner(inner(raw, "context"), "records"))
+    if kind == "response" { for r in records { if field(r, "contextId") == id { return v_reply_to(r, room, source) } } }
+    if kind == "image" || kind == "file" {
+        for r in records {
+            if field(r, "contextId") != id { continue }
+            let file = field(r, "attachmentId")
+            for a in members(inner(raw, "attachments")) {
+                if field(a, "id") != file { continue }
+                let (name, clip) = (if kind == "image" { field(r, "name") } else { field(a, "name") }, sent_kind(a) == "clip")
+                let chip = p_talk_chip("[--context-chip-accent:currentColor]", file, "${if kind == "image" { "Image" } else if clip { "Video" } else { "File" }} attachment, $name, ${size_text(number(r, "sizeBytes"))}", source, icon(if kind == "image" { "image" } else if clip { "film" } else { "paperclip" }, ""), attached_name(name))
+                return if kind == "image" || clip { chip.replace("data-act=\"talk-chip\" data-id=\"", "data-act=\"media-open\" data-name=\"${esc(name)}\" data-id=\"t3-file:") } else { chip.replace("data-act=\"talk-chip\"", "data-act=\"talk-file\"") }
+            }
+        }
+        return p_talk_chip("[--context-chip-accent:currentColor]", id, "Unavailable context, $label", source, icon("circle-dashed", ""), label)
+    }
+    let accent = match kind { "skill" => "skill", "terminal" => "terminal", "thread" => "thread", "review-comment" => "review-comment", "preview-annotation" => "preview-annotation", _ => "mention" }
+    let mark = match kind { "skill" => icon("box", ""), "terminal" => icon("terminal", ""), "thread" => icon("message-square", ""), "review-comment" => icon("message-circle", ""), "preview-annotation" => icon("mouse-pointer-click", ""), _ => if base_of(label).contains(".") { file_icon(base_of(label), "size-4") } else { icon("folder", "") } }
+    let shown = label.clone()
+    for r in members(inner(inner(raw, "context"), "records")) {
+        if field(r, "contextId") != id || kind != "thread" { continue }
+        let t = s.thread_at(field(r, "threadId"))
+        if t != std.u64.MAX { shown = s.threads[t].title.clone(); let p = s.project(s.threads[t].project); if p != std.u64.MAX { mark = project_mark(s.projects[p], true) } }
+    }
+    p_talk_chip("[--context-chip-accent:var(--context-chip-$accent)]", id, shown, source, mark, shown)
+}
+
+pub fn App.record(s: App, id: str) -> str {
+    for q in s.talk.queue { if s.talk.letters.get_view(q.run) is .Some(m) { for a in members(inner(m, "attachments")) { if field(a, "id") == id { return a.clone() } } } }
+    for i in s.items {
+        if i.kind != "user_message" { continue }
+        let .Some(f) = s.talk.facts.get_view(i.id) else { continue }
+        for r in members(inner(inner(f.raw, "context"), "records")) { if field(r, "contextId") == id { return r.clone() } }
+        for a in members(inner(f.raw, "attachments")) { if field(a, "id") == id { return a.clone() } }
+    }
+    ""
+}
+
+pub fn App.media_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        // Addresses of files are relative to the machine the thread is on.
+        "talk-base" => { s.talk.base = value.clone(); true },
+        "talk-image" => { s.show_layer("talk:image", id) ; true },
+        "talk-file" => { let r = s.record(id); if r.is_empty() { s.say("This file is not available.") } else { s.given_open(r) };s.peek_sent(id); true },
+        "talk-download" => { let to = s.url_of(id); if to.is_empty() { s.say("This file is not available.") } else { s.dom.tell('J', "talk-save", "$to\n${field(s.record(id), "name")}") }; true },
+        "talk-cite" => {
+            let cut = id.find("\t") ?? return true
+            let to = id[0..cut].clone()
+            if to != s.open { if s.thread_at(to) == std.u64.MAX { s.say("That thread is not on this machine."); return true }; s.select(to) }
+            s.show_message(id[cut + 1..id.len()].clone())
+            true
+        },
+        "talk-chip" => {
+            let r = s.record(id)
+            match field(r, "kind") {
+                "thread" => { let to = field(r, "threadId"); if s.thread_at(to) != std.u64.MAX { s.select(to) } else { s.say("That thread is not on this machine.") } },
+                "mention" => s.panel_show("file:${field(r, "path")}"),
+                "review-comment" | "terminal" | "preview-annotation" => s.menus_open("menus:note", id),
+                _ => s.say(field(r, "label")),
+            }
+            true
+        },
+        "talk-link" => { s.dom.tell('J', "talk-link", id); s.say("Link copied."); true },
+        "talk-alert-close" => { let run = s.last_run(); s.talk.away.push(run); true },
+        "talk-fork" => { s.fork_at(id); true },
+        "talk-reply" => { s.dom.tell('J', "comp-opening", id); true },
+        _ => false,
+    }
+}
+
+/// A new thread that starts where this answer ended.
+pub fn App.fork_at(mut s: App, id: str) {
+    let run = ""
+    for i in 0..s.items.len() { if s.items[i].id == id { run = s.own_turn(i) } }
+    if run.is_empty() || s.lost { return }
+    let to = "hemo-${s.nonce}-fork-${s.next}"
+    let cid = "hemo-${s.nonce}-${s.next}"
+    let _ = s.ask("talk:fork:$to", "orchestration.dispatchCommand", "{\"type\":\"thread.fork\",\"commandId\":\"$cid\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${quote(s.open)},\"targetThreadId\":\"$to\",\"sourcePoint\":{\"type\":\"run\",\"runId\":${quote(run)}}}")
+}
+
+/// What this area shows in the layer above the page.
+pub fn App.talk_layer(s: App) -> str {
+    match s.kit.layer {
+        "talk:image" => {
+            let r = s.record(s.kit.about)
+            let src = s.url_of(s.kit.about)
+            if src.is_empty() { return "" }
+            "<div><div class=\"fixed inset-0 z-50\" style=\"background:rgb(0 0 0/.75)\" data-act=\"layer-close\"></div><div class=\"pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-6 [&amp;_button]:pointer-events-auto\">${p_talk_big(field(r, "name"), src, "").replace("style=\"width: 640px; height: 400px;\"", "style=\"max-width:min(92vw,1600px);max-height:82vh\"")}</div></div>"
+        },
+        "talk:back" => s.v_back_layer(),
+        "talk:text" => {
+            let r = s.record(s.kit.about)
+            "<div class=\"z-50\" style=\"${s.beside(480, 320, true)}\"><div class=\"dropdown-glass overflow-auto rounded-xl p-3\" style=\"max-height:320px\"><p class=\"text-xs text-muted-foreground\">${esc(field(r, "label"))}</p><pre class=\"mt-2 font-mono text-xs whitespace-pre-wrap text-foreground\">${esc(field(r, "text"))}</pre></div></div>"
+        },
+        "talk:agents" => "<div class=\"z-50\" style=\"${s.beside(340, 420, true)}\"><div class=\"dropdown-glass overflow-hidden rounded-xl\" style=\"max-height:420px\">${s.v_agents()}</div></div>",
+        "talk:plan" => s.v_plan_menu(),
+        "talk:table" => s.v_table_menu(),
+        _ => "",
+    }
+}
+
+pub fn App.layer_key(mut s: App, key: str) -> bool { true }
+
+/// What went wrong with the turn the thread is on, on top of the thread until it is put away.
+/// The space over the first row is smaller while an alert stands there.
+pub fn App.talk_top(s: App, plain: str) -> str {
+    // A thread nothing was asked in yet.
+    if !s.has_status() && s.items.is_empty() && !s.open.is_empty() && s.talk.thread == s.open && s.list_ready() { return p_gaps_empty().replace(" ps-(--chat-lane-inset-start) pe-(--chat-lane-inset-end)", "").replace("padding-bottom: 140px", "height:100cqh;padding-bottom:140px") }
+    s.talk_head(plain)
+}
+
+priv fn App.list_ready(s: App) -> bool { s.runs.is_empty() && s.v_from().is_empty() }
+
+priv fn App.talk_head(s: App, plain: str) -> str {
+    let from = "${s.v_past()}${s.v_from()}"
+    let at = (plain.find("</div>") ?? 0) + 6
+    let over: str = if s.panel.alone && !s.v_from().is_empty() { "" } else { plain[0..at].clone() }
+    let frames = if from.is_empty() { plain.clone() } else { "$over$from${plain[at..plain.len()]}" }
+    if s.v_alert().is_empty() { frames.clone() } else { frames.replace("<div class=\"h-[var(--workspace-titlebar-scroll-fade-height)]\"></div>", "<div class=\"h-3 sm:h-4\"></div>") }
+}
+

@@ -1,0 +1,163 @@
+/// Putting a repository that has no remote on a host: which host, under what name, and what came of it.
+namespace hemo
+
+@derive(std.Json)
+pub struct GitHome { provider: str, nameWithOwner: str, url: str }
+
+@derive(std.Json)
+pub struct GitPublished { repository: GitHome, remoteName: str, branch: str, status: str }
+
+/// A host this server may know. `why` is empty when it can be used.
+pub struct GitPlace { kind: str, account: str, host: str, why: str }
+
+/// The steps, what was typed, and the answer. `turn` tells an answer to a closed window from one to this one.
+pub struct GitPublish { turn: u64, step: u64, asked: bool, places: Vec<GitPlace>, pick: str, repo: Option<str>, open: bool, remote: str, https: bool, more: bool, error: str, busy: bool, over: Option<GitPublished>, hosts: Map<str, str> }
+
+pub fn GitPublish.new() -> GitPublish { GitPublish { turn: 0, step: 0, asked: false, places: [], pick: "", repo: .None, open: false, remote: "origin", https: false, more: false, error: "", busy: false, over: .None, hosts: Map.new() } }
+
+const HOSTS_KNOWN: str = "github gitlab bitbucket azure-devops forgejo gitcafe cursor-origin tanstack-source"
+
+pub fn git_host_name(kind: str) -> str { match kind { "forgejo" => "Forgejo / Gitea", "gitcafe" => "GitCafe", "cursor-origin" => "Cursor Origin", "tanstack-source" => "TanStack Source", _ => forge_name(kind) } }
+
+/// What a repository's address looks like there.
+pub fn place_hint(kind: str) -> str { match kind { "azure-devops" => "project/repository", "bitbucket" => "workspace/repository", "gitlab" => "group/project", _ => "owner/repo" } }
+
+/// Where the host is. Empty when only the repository's own folder can tell.
+pub fn GitPlace.address(p: GitPlace) -> str {
+    match p.kind { "github" => "github.com", "bitbucket" => "bitbucket.org", "azure-devops" => "dev.azure.com", "gitcafe" => "git.cafe", "cursor-origin" => "origin.cursor.com", "tanstack-source" => "source.tanstack.com", "gitlab" => "", _ => if p.host.is_empty() { "your server" } else { p.host.clone() } }
+}
+
+/// The hosts that may be used, ready ones first, as the server found them.
+pub fn read_places(raw: str, offered: str) -> Vec<GitPlace> {
+    let found = json_each(json_at(raw, "sourceControlProviders"))
+    let out: Vec<GitPlace> = []
+    for kind in HOSTS_KNOWN.split(" ") {
+        let on = json_key(offered, kind)
+        if !(if on.is_empty() { kind == "github" } else { on == "true" }) { continue }
+        let p = GitPlace { kind: kind.clone(), account: "", host: "", why: "Provider status unavailable. Open Settings -> Source control & issues and rescan." }
+        for (_, x) in found {
+            if json_text(x, "kind") != kind { continue }
+            let auth = json_at(x, "auth")
+            p.account = held_text(auth, "account")
+            p.host = held_text(auth, "host")
+            let detail = held_text(auth, "detail")
+            p.why = if json_text(x, "status") != "available" { json_text(x, "installHint") } else if json_text(auth, "status") == "unauthenticated" { if detail.is_empty() { "${json_text(x, "label")} is not authenticated. Open Settings -> Source control & issues for setup guidance." } else { detail } } else { "" }
+        }
+        out.push(p)
+    }
+    out.sort_by { a, b =>
+        if a.why.is_empty() != b.why.is_empty() { return if a.why.is_empty() { .Less } else { .Greater } }
+        let x = lower(git_host_name(a.kind))
+        let y = lower(git_host_name(b.kind))
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// The host in use: the one that was picked while it can be used, else the first that can.
+pub fn GitPublish.place(h: GitPublish) -> Option<GitPlace> {
+    for p in h.places { if p.kind == h.pick && p.why.is_empty() { return .Some(p.clone()) } }
+    for p in h.places { if p.why.is_empty() { return .Some(p.clone()) } }
+    for p in h.places { if p.kind == h.pick { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn GitPublish.ready(h: GitPublish) -> bool { if h.place() is .Some(p) { p.why.is_empty() } else { false } }
+
+/// The name as typed, or the account it would most likely be under.
+pub fn GitPublish.name(h: GitPublish) -> str {
+    if h.repo is .Some(r) { return r.clone() }
+    if h.place() is .Some(p) { if !p.account.is_empty() { return "${p.account}/" } }
+    ""
+}
+
+pub fn GitPublish.host(h: GitPublish) -> str {
+    let .Some(p) = h.place() else { return "" }
+    let known = p.address()
+    if known.is_empty() { h.hosts.get(p.kind) ?? "" } else { known }
+}
+
+pub fn GitPublish.can(h: GitPublish) -> bool {
+    let .Some(p) = h.place() else { return false }
+    if !p.why.is_empty() || h.busy || (p.address().is_empty() && !h.hosts.contains(p.kind)) { return false }
+    let name = h.name().trim().clone()
+    let cut = name.find("/") ?? return false
+    !name[0..cut].trim().is_empty() && !name[cut + 1..name.len()].trim().is_empty()
+}
+
+/// What is sent, in the order T3 Code sends it.
+pub fn GitPublish.json(h: GitPublish, cwd: str) -> str {
+    let .Some(p) = h.place() else { return "" }
+    let at = if p.address().is_empty() && !h.host().is_empty() { ",\"expectedHost\":${quote(h.host())}" } else { "" }
+    let remote = h.remote.trim().clone()
+    "{\"cwd\":${quote(cwd)},\"provider\":\"${p.kind}\",\"repository\":${quote(h.name().trim().clone())},\"visibility\":\"${if h.open { "public" } else { "private" }}\"$at,\"remoteName\":${quote(if remote.is_empty() { "origin" } else { remote })},\"protocol\":\"${if h.https { "https" } else { "ssh" }}\"}"
+}
+
+pub fn App.publish_open(mut s: App) {
+    if s.pages.work.git.host.places.is_empty() { s.pages.work.git.host.places = read_places("", s.set_raw("s:offeredSourceControlProviders")) }
+    s.pages.work.git.host.step = 0
+    s.show_layer("menu:work-git-publish", "")
+    let _ = s.ask("work:git:host:found", "server.discoverSourceControl", "{}")
+    s.publish_where()
+}
+
+/// Some hosts only the folder can name.
+priv fn App.publish_where(mut s: App) {
+    let .Some(p) = s.pages.work.git.host.place() else { return }
+    if p.address().is_empty() && !s.pages.work.git.host.hosts.contains(p.kind) { let _ = s.ask("work:git:host:at:${p.kind}", "sourceControl.publishHost", "{\"cwd\":${quote(s.git_at())},\"provider\":\"${p.kind}\"}") }
+}
+
+pub fn App.publish_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if kind == "work:git:host:found" { let raw = std.text.from_utf8_lossy(v.raw()?); s.pages.work.git.host.places = read_places(raw, s.set_raw("s:offeredSourceControlProviders")); s.publish_where(); return }
+    if kind.starts_with("work:git:host:at:") { let host = ""; text(v, "host", mut host)?; s.pages.work.git.host.hosts.insert(kind[17..kind.len()].clone(), host); return }
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    s.publish_job_over()
+    if kind != "work:git:host:put:${s.pages.work.git.host.turn}" { return }
+    s.pages.work.git.host.busy = false
+    s.pages.work.git.host.over = try { Option.Some(std.json.decode<GitPublished>(raw)?) } catch { std.json.Bad { .. } => .None }
+    s.pages.work.git.host.step = 2
+}
+
+pub fn App.publish_ended(mut s: App, kind: str, why: str) {
+    if kind.starts_with("work:git:host:at:") { s.pages.work.git.host.hosts.insert(kind[17..kind.len()].clone(), ""); return }
+    if !kind.starts_with("work:git:host:put:") { return }
+    s.publish_job_over()
+    if kind != "work:git:host:put:${s.pages.work.git.host.turn}" { return }
+    s.pages.work.git.host.busy = false
+    s.pages.work.git.host.error = why.clone()
+}
+
+priv fn App.publish_job_over(mut s: App) { s.pages.work.git.jobs.retain { j => j.what != "publish" } }
+
+priv fn App.publish_go(mut s: App) {
+    let h: view GitPublish = s.pages.work.git.host
+    if !h.can() || h.step != 1 { return }
+    let at = s.git_at()
+    let body = h.json(at)
+    let turn = h.turn
+    s.pages.work.git.host.error = ""
+    s.pages.work.git.host.busy = true
+    s.pages.work.git.jobs.push(GitJob.new(at, "publish", "", s.now))
+    let _ = s.ask("work:git:host:put:$turn", "sourceControl.publishRepository", body)
+}
+
+pub fn App.publish_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if s.pages.work.git.host.busy && name != "work-git-host-end" { return name.starts_with("work-git-host") }
+    match name {
+        "work-git-host-pick" => { s.pages.work.git.host.pick = id.clone(); s.pages.work.git.host.repo = .None; s.publish_where() },
+        "work-git-host-step" => { let n = id.parse_i64() ?? 0; if n.to_u64() <= s.pages.work.git.host.step && s.pages.work.git.host.step < 2 { s.pages.work.git.host.step = n.to_u64() } },
+        "work-git-host-next" => { if s.pages.work.git.host.ready() { s.pages.work.git.host.step = 1; s.dom.tell('J', "gitFocus", "[data-input=work-git-host-name]") } },
+        "work-git-host-back" => { s.pages.work.git.host.step = 0 },
+        "work-git-host-name" => { s.pages.work.git.host.repo = .Some(value.clone()) },
+        "work-git-host-open" => { s.pages.work.git.host.open = id == "public" },
+        "work-git-host-more" => { s.pages.work.git.host.more = !s.pages.work.git.host.more },
+        "work-git-host-remote" => { s.pages.work.git.host.remote = value.clone() },
+        "work-git-host-way" => { s.pages.work.git.host.https = id == "https" },
+        "work-git-host-go" => s.publish_go(),
+        "work-git-host-setup" => { s.close_layer(); s.page_to("settings/source-control") },
+        "work-git-host-visit" => s.dom.tell('J', "workOpen", id),
+        "work-git-host-end" => s.close_layer(),
+        _ => { return false },
+    }
+    true
+}

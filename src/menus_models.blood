@@ -1,0 +1,523 @@
+/// The agents and models a thread can run on, which one the composer has, and the pickers for them.
+namespace hemo
+
+pub struct Choice { id: str, label: str, about: str, usual: bool }
+
+/// One option of a model. `value` is JSON: a choice's id in quotes, `true` or `false`. Empty when nothing was chosen.
+pub struct Trait { id: str, label: str, toggle: bool, value: str, reasoning: bool, choices: Vec<Choice> }
+
+pub struct Card { agent: str, slug: str, name: str, short: str, sub: str, fresh: bool, old: bool, usual: bool, traits: Vec<Trait> }
+
+pub struct Agent { limits: str, plan: str, id: str, driver: str, name: str, enabled: bool, ready: bool, modes: Vec<str>, cards: Vec<Card>, hears: Vec<str> }
+
+/// A model with the options chosen for it.
+pub struct Pick { agent: str, model: str, ids: Vec<str>, values: Vec<str> }
+
+pub fn Pick.key(p: Pick) -> str { "${p.agent}/${p.model}" }
+
+pub fn Pick.json(p: Pick) -> str {
+    let out = "{\"instanceId\":${quote(p.agent)},\"model\":${quote(p.model)}"
+    if !p.ids.is_empty() {
+        out.push(",\"options\":[")
+        for i in 0..p.ids.len() { out.push("${if i > 0 { "," } else { "" }}{\"id\":${quote(p.ids[i])},\"value\":${p.values[i]}}") }
+        out.push("]")
+    }
+    "$out}"
+}
+
+pub fn read_pick(c: std.json.Cursor) -> Pick fails { std.json.Bad } {
+    let p = Pick { agent: "", model: "", ids: [], values: [] }
+    if !(c.kind()? is .Object) { return p }
+    text(c, "instanceId", mut p.agent)?
+    text(c, "model", mut p.model)?
+    if c.opt_field("options")? is .Some(list) {
+        if list.kind()? is .Array {
+            while list.next_elem()? is .Some(o) {
+                p.ids.push(o.str_or("id", "")?)
+                p.values.push(std.text.from_utf8_lossy(o.field("value")?.raw()?))
+            }
+        }
+    }
+    p
+}
+
+pub fn pick_of(json: str) -> Option<Pick> {
+    if json.is_empty() { return .None }
+    try { let p = read_pick(std.json.Cursor.new(std.bytes.of_str(json)))?; if p.agent.is_empty() { Option.None } else { Option.Some(p) } } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn is_reasoning(id: str) -> bool {
+    for k in ["reasoningEffort", "effort", "reasoning", "variant", "reasoning_effort", "thinking_level", "thought_level", "thinking"] { if k == id { return true } }
+    false
+}
+
+pub fn read_card(agent: str, driver: str, m: std.json.Cursor) -> Card fails { std.json.Bad } {
+    let name = m.str_or("name", "")?
+    let short = m.str_or("shortName", "")?
+    if short.is_empty() {
+        short = name.clone()
+        let leads: Vec<str> = if driver == "codex" { ["GPT-", "GPT "] } else if driver == "claudeAgent" { ["Claude "] } else if driver == "antigravity" { ["Gemini "] } else { [] }
+        for lead in leads { if name.starts_with(lead) { let rest = name[lead.len()..name.len()].clone(); short = rest.replace("-", " "); break } }
+    }
+    let card = Card { agent: agent.clone(), slug: m.str_or("slug", "")?, name, short, sub: m.str_or("subProvider", "")?, fresh: m.str_or("badge", "")? == "new", old: m.bool_or("isLegacy", false)?, usual: m.bool_or("isDefault", false)? && !m.bool_or("isCustom", false)?, traits: [] }
+    let .Some(can) = m.opt_field("capabilities")? else { return card }
+    let .Some(list) = can.opt_field("optionDescriptors")? else { return card }
+    while list.next_elem()? is .Some(o) {
+        let id = o.str_or("id", "")?
+        let t = Trait { id: id.clone(), label: o.str_or("label", "")?, toggle: o.str_or("type", "")? == "boolean", value: "", reasoning: is_reasoning(id) || o.str_or("role", "")? == "reasoning", choices: [] }
+        if o.opt_field("currentValue")? is .Some(v) { t.value = std.text.from_utf8_lossy(v.raw()?) }
+        // Levels that only work when typed, such as Ultrathink, are not offered.
+        let typed: Vec<str> = []
+        if o.opt_field("promptInjectedValues")? is .Some(v) { while v.next_elem()? is .Some(x) { typed.push(x.as_str()?) } }
+        if o.opt_field("options")? is .Some(choices) {
+            while choices.next_elem()? is .Some(c) {
+                let choice = Choice { id: c.str_or("id", "")?, label: c.str_or("label", "")?, about: c.str_or("description", "")?, usual: c.bool_or("isDefault", false)? }
+                if choice.usual && t.value.is_empty() { t.value = quote(choice.id) }
+                if !typed.contains(choice.id) { t.choices.push(move choice) }
+            }
+        }
+        card.traits.push(move t)
+    }
+    card
+}
+
+/// Takes what the menus need from the server's configuration.
+pub fn App.menus_config(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    if v.opt_field("environment")? is .Some(e) { s.menus.place = e.str_or("environmentId", "")? }
+    text(v, "newProjectsRoot", mut s.menus.pal.root)?
+    text(v, "scratchWorkspaceRoot", mut s.menus.mv.loose)?
+    if v.opt_field("settings")? is .Some(set) {
+        if set.opt_field("favorites")? is .Some(list) { if list.kind()? is .Array { s.menus.favorites = read_favorites(mut list)? } }
+        s.place_config(set)?
+        let from = set.str_or("addProjectBaseDirectory", "")?
+        s.menus.pal.from = if from.is_empty() { "~/" } else if from.ends_with("/") { from } else { "$from/" }
+        s.menus.grouping = set.bool_or("threadGroupsEnabled", false)?
+        s.menus.aid.tips = set.bool_or("promptSuggestionsEnabled", false)?
+        if set.opt_field("snoozePresets")? is .Some(naps) { s.menus.naps = []; while naps.next_elem()? is .Some(n) { s.menus.naps.push(read_nap(n)?) } }
+        s.menus.usual = .None
+        if set.opt_field("defaultModelSelection")? is .Some(d) { if d.kind()? is .Object { s.menus.usual = .Some(read_pick(d)?) } }
+    }
+    let .Some(list) = v.opt_field("providers")? else { return }
+    s.menus.agents = []
+    while list.next_elem()? is .Some(p) {
+        let status = p.str_or("status", "")?
+        let a = Agent { id: p.str_or("instanceId", "")?, driver: p.str_or("driver", "")?, name: p.str_or("displayName", "")?, enabled: p.bool_or("enabled", false)?, ready: status == "ready" || status == "warning", modes: [], cards: [], limits: "", plan: "", hears: [] }
+        if p.opt_field("supportedRuntimeModes")? is .Some(m) { while m.next_elem()? is .Some(x) { a.modes.push(x.as_str()?) } }
+        if p.opt_field("models")? is .Some(m) { while m.next_elem()? is .Some(x) { if x.bool_or("supportsAudioInput", false)? { a.hears.push(x.str_or("slug", "")?) }; a.cards.push(read_card(a.id, a.driver, x)?) } }
+        if p.opt_field("auth")? is .Some(x) { if x.kind()? is .Object { a.plan = x.str_or("label", "")? } }
+        if p.opt_field("usageLimits")? is .Some(x) { if x.kind()? is .Object { a.limits = std.text.from_utf8_lossy(x.raw()?) } }
+        s.fill_config(a.id, p)?
+        s.stand_heard(a.id, p)?
+        if s.comp.stands.get_view(a.id) is .Some(x) { a.ready = x.ready(a.cards) }
+        s.menus.agents.push(move a)
+    }
+    s.menus.agents = agents_in_order(s.menus.agents)
+}
+
+priv fn read_favorites(mut list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    while list.next_elem()? is .Some(f) { out.push("${f.str_or("provider", "")?}/${f.str_or("model", "")?}") }
+    out
+}
+
+/// What was picked last on this device: {agent, picks: [...], known: [...]}.
+priv fn App.read_last(mut s: App, json: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(json))
+    s.menus.last_agent = c.str_or("agent", "")?
+    s.menus.last = []
+    if c.opt_field("picks")? is .Some(list) { while list.next_elem()? is .Some(p) { s.menus.last.push(read_pick(p)?) } }
+    if c.opt_field("known")? is .Some(list) { while list.next_elem()? is .Some(p) { let k = read_pick(p)?; s.menus.known.insert(k.key(), move k) } }
+}
+
+priv fn App.keep_last(mut s: App) {
+    let out = "{\"agent\":${quote(s.menus.last_agent)},\"picks\":["
+    for i in 0..s.menus.last.len() { out.push("${if i > 0 { "," } else { "" }}${s.menus.last[i].json()}") }
+    out.push("],\"known\":[")
+    let known: Vec<str> = [p.json() for p in s.menus.known.values_view()]
+    for i in 0..known.len() { out.push("${if i > 0 { "," } else { "" }}${known[i]}") }
+    s.dom.tell('J', "keep-model", "$out]}")
+}
+
+pub fn App.agent_at(s: App, id: str) -> u64 {
+    for i in 0..s.menus.agents.len() { if s.menus.agents[i].id == id { return i } }
+    std.u64.MAX
+}
+
+pub fn App.card(s: App, agent: str, slug: str) -> Option<Card> {
+    let a = s.agent_at(agent)
+    if a == std.u64.MAX { return .None }
+    for c in s.menus.agents[a].cards { if c.slug == slug { return .Some(c.clone()) } }
+    .None
+}
+
+/// The model a new thread starts on: the server's default, then the last one picked here, then the first ready agent's own default.
+priv fn App.usual_pick(s: App) -> Pick {
+    if s.usual_own() is .Some(p) { return p }
+    for p in s.menus.last { if p.agent == s.menus.last_agent { return p.clone() } }
+    for a in s.menus.agents {
+        if !a.enabled || !a.ready || a.cards.is_empty() { continue }
+        let best: u64 = 0
+        for i in 0..a.cards.len() { if a.cards[i].usual { best = i; break } }
+        return Pick { agent: a.id.clone(), model: a.cards[best].slug.clone(), ids: [], values: [] }
+    }
+    let t = s.thread_at(s.like)
+    if t != std.u64.MAX { if pick_of(s.threads[t].selection) is .Some(p) { return p } }
+    Pick { agent: "", model: "", ids: [], values: [] }
+}
+
+/// The model the composer shows and the next message runs on.
+pub fn App.pick_now(s: App) -> Pick {
+    if s.open.is_empty() { return if s.menus.draft is .Some(p) { p.clone() } else { s.usual_pick() } }
+    if s.menus.waiting.get_view(s.open) is .Some(p) { return p.to_owned() }
+    let t = s.thread_at(s.open)
+    if t != std.u64.MAX { if pick_of(s.threads[t].selection) is .Some(p) { return p } }
+    s.usual_pick()
+}
+
+/// The options of the picked model with their current values.
+pub fn App.traits_now(s: App) -> Vec<Trait> {
+    let p = s.pick_now()
+    let .Some(c) = s.card(p.agent, p.model) else { return [] }
+    let out = c.traits.clone()
+    for i in 0..out.len() { for j in 0..p.ids.len() { if p.ids[j] == out[i].id { out[i].value = p.values[j].clone() } } }
+    out
+}
+
+priv fn Trait.said(t: Trait) -> str {
+    if t.toggle { return if t.value == "true" { "${t.label} On" } else { "${t.label} Off" } }
+    for c in t.choices { if quote(c.id) == t.value { return c.label.clone() } }
+    ""
+}
+
+priv fn is_fast(id: str, value: str) -> bool { (id == "fastMode" && value == "true") || (id == "serviceTier" && (value == "\"priority\"" || value == "\"fast\"" || value == "\"ultrafast\"")) }
+
+/// What an open thread or the next one may do without asking.
+pub fn App.mode_now(s: App) -> str {
+    let t = s.thread_at(s.open)
+    if t == std.u64.MAX { s.access_new() } else { s.threads[t].access.clone() }
+}
+
+/// Keeps a pick: for a draft here, for a thread on the server. Another agent replaces the thread's session, so that waits for a message.
+priv fn App.take(mut s: App, p: Pick) {
+    s.menus.last_agent = p.agent.clone()
+    s.menus.last.retain { x => x.agent != p.agent }
+    s.menus.last.push(p.clone())
+    if !p.ids.is_empty() { s.menus.known.insert(p.key(), p.clone()) }
+    s.keep_last()
+    if s.open.is_empty() { s.menus.draft = .Some(p.clone()); return }
+    let t = s.thread_at(s.open)
+    if t == std.u64.MAX { return }
+    s.menus.waiting.insert(s.open.clone(), p.clone())
+    if s.threads[t].agent == p.agent { s.command("thread.model-selection.set", s.open.clone(), ",\"modelSelection\":${p.json()}") }
+}
+
+/// A new thread takes over the model of the thread it was opened from, unless the server has a default.
+pub fn App.menus_compose(mut s: App) {
+    s.place_reset()
+    s.menus.mode = ""
+    if s.menus.usual is .Some(_) { s.menus.draft = .None } else if !s.open.is_empty() { s.menus.draft = .Some(s.pick_now()) }
+}
+
+/// The server's word on a thread's model ends a pick it agrees with.
+pub fn App.menus_heard(mut s: App, id: str) {
+    let t = s.thread_at(id)
+    if t == std.u64.MAX { return }
+    let done = false
+    if s.menus.waiting.get_view(id) is .Some(w) { if pick_of(s.threads[t].selection) is .Some(p) { done = p.json() == w.json() } }
+    if done { let _ = s.menus.waiting.remove(id) }
+}
+
+/// Sets one option. Everything else keeps the value it shows.
+priv fn App.set_trait(mut s: App, id: str, value: str) {
+    let now = s.pick_now()
+    let p = Pick { agent: now.agent.clone(), model: now.model.clone(), ids: [], values: [] }
+    for t in s.traits_now() {
+        let v = if t.id == id { value.clone() } else { t.value.clone() }
+        if !v.is_empty() { p.ids.push(t.id.clone()); p.values.push(v) }
+    }
+    s.take(p)
+}
+
+pub fn App.models_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menus-last" => { let _ = try { s.read_last(value)?; true } catch { std.json.Bad { .. } => false } },
+        "menu-model" => {
+            s.menus_open("menus:model", "")
+            if s.kit.layer.is_empty() { return true }
+            let p = s.pick_now()
+            s.menus.tab = p.agent.clone()
+            for f in s.menus.favorites { let cut = f.find("/") ?? 0; if s.card(f[0..cut].clone(), f[cut + 1..f.len()].clone()) is .Some(_) { s.menus.tab = ""; break } }
+            s.menus.older = if s.card(p.agent, p.model) is .Some(c) { c.old && !s.menus.favorites.contains(p.key()) } else { false }
+            s.menus.focus = "menus-find"
+            if s.comp.stands.get_view(p.agent) is .Some(x) { let i = s.agent_at(p.agent); if i != std.u64.MAX && x.wants_setup(s.menus.agents[i].driver, s.menus.agents[i].ready, !s.menus.agents[i].cards.is_empty()) { s.menus.tab = p.agent.clone() } }
+            s.comp.subs = if s.card(p.agent, p.model) is .Some(c) { if c.sub.is_empty() { [] } else { ["${p.agent}/${c.sub}"] } } else { [] }
+            let rows = s.model_rows()
+            for i in 0..rows.len() { if rows[i].kind == "model" && rows[i].slug == p.model && rows[i].agent == p.agent { s.menus.hot = i } }
+        },
+        "menu-access" => { s.menus_open("menus:access", "") },
+        "menus-tab" => { s.menus.tab = id.clone(); s.menus.older = false; s.menus.sub = ""; s.menus.hot = 0; s.menus.focus = "menus-find" },
+        "menus-older" => { s.menus.older = !s.menus.older },
+        "menus-model" => { s.menus.sub = ""; s.pick_model(id) },
+        "menus-star" => {
+            flip(mut s.menus.favorites, id)
+            let list = ""
+            for f in s.menus.favorites { let cut = f.find("/") ?? 0; list.push("${if list.is_empty() { "" } else { "," }}{\"provider\":${quote(f[0..cut].clone())},\"model\":${quote(f[cut + 1..f.len()].clone())}}") }
+            let _ = s.ask("menus:settings", "server.updateSettings", "{\"patch\":{\"favorites\":[$list]}}")
+        },
+        "menus-level" => { let cut = id.find("=") ?? 0; s.menus.sub = ""; s.set_trait(id[0..cut].clone(), id[cut + 1..id.len()].clone()) },
+        "menus-option" => { let sub = "option:$id"; s.menus.sub = if s.menus.sub == sub { "" } else { sub } },
+        "menus-access" => { s.menus.hover = ""; s.menus.sub = if s.menus.sub == "access" { "" } else { "access" } },
+        "menus-mode" => {
+            s.menus.hover = ""
+            if s.kit.layer == "menus:access" { s.menus_close() } else { s.menus.sub = "" }
+            if s.open.is_empty() { s.menus.mode = id.clone() } else { s.command("thread.runtime-mode.set", s.open.clone(), ",\"runtimeMode\":\"$id\"") }
+        },
+        "menus-providers" => { s.menus_close(); let _ = s.kit_event("page", "settings/providers", "") },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.pick_model(mut s: App, key: str) {
+    let now = s.pick_now()
+    if now.key() == key { return }
+    let cut = key.find("/") ?? 0
+    let p = Pick { agent: key[0..cut].clone(), model: key[cut + 1..key.len()].clone(), ids: [], values: [] }
+    if s.menus.known.get_view(key) is .Some(k) { p = k.to_owned() }
+    s.take(p)
+}
+
+/// The arrow keys and Enter in the model picker.
+pub fn App.models_key(mut s: App, key: str) {
+    let rows = s.model_rows()
+    let n = rows.len()
+    if n == 0 { return }
+    if s.menus.hot >= n { s.menus.hot = 0 }
+    if key == "ArrowDown" { s.menus.hot = (s.menus.hot + 1) % n; s.dom.tell('J', "reveal", "") }
+    if key == "ArrowUp" { s.menus.hot = (s.menus.hot + n - 1) % n; s.dom.tell('J', "reveal", "") }
+    if key == "Enter" { s.row_take(s.menus.hot) }
+}
+
+/// The cost of finding a word's letters in order with others between them; -1 when they are not there. Place and length do not count.
+priv fn apart(value: str, find: str) -> i64 {
+    let first: i64 = -1
+    let last: i64 = -1
+    let gap: i64 = 0
+    let from: u64 = 0
+    for c in find.chars() {
+        let at = value.find_from(std.text.from_scalar(c), from) ?? std.u64.MAX
+        if at == std.u64.MAX { return -1 }
+        let i = at.to_i64()
+        if first < 0 { first = i } else { gap += i - last - 1 }
+        last = i
+        from = at + 1
+    }
+    gap * 3 + last - first + 1 - find.len().to_i64()
+}
+
+/// How well a model answers a search: every word must be in one of its names, or have its letters there in order. Less is better.
+priv fn score(c: Card, agent: Agent, words: Vec<str>) -> Option<i64> {
+    let whole = ""
+    for w in words { whole.push("${if whole.is_empty() { "" } else { " " }}$w") }
+    if whole == lower(c.name) || whole == lower(c.short) || whole == lower(c.slug) { return .Some(-1000) }
+    let kind = lower(agent.driver)
+    let seller = lower(agent.name)
+    let fields: Vec<str> = [lower(c.name), lower(c.short), "", kind.clone(), seller.clone(), "${lower(c.name)}${if c.short.is_empty() { "" } else { " ${lower(c.short)}" }} $kind $seller", lower(c.slug)]
+    let total: i64 = 0
+    for w in words {
+        let best: i64 = -1
+        for i in 0..fields.len() {
+            let f: view str = fields[i]
+            let at = f.find(w) ?? std.u64.MAX
+            if at == std.u64.MAX { continue }
+            let word = false
+            for mark in [" ", "-", "_", "/"] { if f.contains("$mark$w") { word = true } }
+            best = i.to_i64() * 10 + if f == w { 0 } else if at == 0 { 2 } else if word { 4 } else { 6 }
+            break
+        }
+        if best < 0 && w.len() >= 3 {
+            for i in 0..fields.len() { let n = apart(fields[i], w); let sum = i.to_i64() * 10 + 100 + n; if n >= 0 && (best < 0 || sum < best) { best = sum } }
+        }
+        if best < 0 { return .None }
+        total += best
+    }
+    .Some(total)
+}
+
+/// The models the list shows, in order.
+pub fn App.shown_cards(s: App) -> Vec<Card> {
+    let m: view Menus = s.menus
+    let out: Vec<Card> = []
+    let find = lower(m.find.trim())
+    if !find.is_empty() {
+        let words = [w.clone() for w in find.split(" ") if !w.is_empty()]
+        let ranks: Vec<Place> = []
+        let all: Vec<Card> = []
+        for a in m.agents { if !a.enabled || !a.ready { continue }; for c in a.cards { if score(c, a, words) is .Some(n) { ranks.push(Place { key: "", inner: if m.favorites.contains("${c.agent}/${c.slug}") { n - 24 } else { n }, at: all.len() }); all.push(c.clone()) } } }
+        ranks.sort_by { a, b => match a.inner.cmp(b.inner) { .Equal => a.at.cmp(b.at), x => x } }
+        for r in ranks { out.push(all[r.at].clone()) }
+        return out
+    }
+    for a in m.agents {
+        if !a.enabled || !a.ready || (!m.tab.is_empty() && a.id != m.tab) { continue }
+        for liked in [true, false] {
+            for c in a.cards {
+                if m.favorites.contains("${c.agent}/${c.slug}") != liked { continue }
+                if !liked && (m.tab.is_empty() || (c.old && !m.older && !s.has_subs())) { continue }
+                out.push(c.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn App.has_older(s: App) -> bool {
+    if !s.menus.find.trim().is_empty() { return false }
+    let a = s.agent_at(s.menus.tab)
+    if a == std.u64.MAX { return false }
+    for c in s.menus.agents[a].cards { if c.old && !s.menus.favorites.contains("${c.agent}/${c.slug}") { return true } }
+    false
+}
+
+/// An agent's logo, in the look its place needs.
+pub fn agent_logo(driver: str, size: str) -> str {
+    if driver.contains("claude") { p_menus_claude("fill-[#d97757] shrink-0 $size") } else if driver.contains("codex") { p_menus_openai("fill-current shrink-0 $size") } else { icon("bot", "shrink-0 $size") }
+}
+
+pub fn App.v_models(s: App) -> str {
+    let m: view Menus = s.menus
+    let p = s.pick_now()
+    let rail = ""
+    let top: i64 = 10
+    rail.push(p_menus_rail_star(yes(m.tab.is_empty())))
+    rail.push("<div class=\"border-b border-border/70\" aria-hidden=\"true\"></div>")
+    let (agents, mark) = s.v_rail()
+    rail.push(agents)
+    if !m.tab.is_empty() { top = mark }
+    let rows = s.v_model_rows()
+    if rows.is_empty() { let said = s.model_empty(); if !said.is_empty() { rows = "<div style=\"margin-top:-10px\" class=\"p-2 text-center text-sm text-muted-foreground\">$said</div>" } }
+    let traits = s.traits_now()
+    let heading = ""
+    let levels = ""
+    let others = ""
+    let footer = ""
+    for t in traits {
+        if t.id == "serviceTier" || t.id == "fastMode" { footer.push(s.v_speed(t)); continue }
+        if t.id == "ultracode" { footer.push("<div class=\"flex rounded-lg bg-input/40 p-0.5\">${segment("ultracode=${yes(t.value != "true")}", t.value == "true", "${icon("workflow", "size-3")}${esc(t.label)}")}</div>"); continue }
+        if t.reasoning && heading.is_empty() { heading = t.label.clone(); levels = v_levels(t); continue }
+        others.push(marked(p_menus_option(t.id, t.label, if t.toggle { if t.value == "true" { "On" } else { "Off" } } else { t.said() }, "${t.label}: ${t.said()}", "@"), if m.sub == "option:${t.id}" { "data-popup-open=\"\"" } else { "" }))
+    }
+    if heading.is_empty() { heading = if others.is_empty() { "Effort" } else { "Options" } }
+    if !others.is_empty() { levels = "$levels<div class=\"flex flex-col gap-0.5 ${if levels.is_empty() { "" } else { "mt-1 border-t border-border/70 pt-1" }}\">$others</div>" }
+    if levels.is_empty() { levels = "<div class=\"flex h-8 items-center px-2 text-muted-foreground text-sm\">No effort levels</div>" }
+    let mode = s.mode_now()
+    footer.push(marked(p_menus_access("@", "${icon(mode_icon(mode), "size-3.5")}${esc(access_name(mode))}${icon("chevron-up", "size-3")}", "Permissions: ${access_name(mode)}"), if m.sub == "access" { "data-popup-open=\"\"" } else { "" }))
+    let short = if s.card(p.agent, p.model) is .Some(c) { c.short.clone() } else { p.model.clone() }
+    let page = p_menus_model("${p_menus_rail_mark("top: ${top}px;")}$rail", rows, heading, short, levels, footer).replace("</div></div><div data-model-picker-effort", "${s.v_model_notes()}</div></div><div data-model-picker-effort")
+    // A search looks through every agent, so the choice of agent steps aside.
+    if m.find.trim().is_empty() { page } else { page.replace("data-model-picker-sidebar=", "hidden=\"\" style=\"display:none\" data-model-picker-sidebar=").replace("bg-muted/40 border-l border-border/70\"", "bg-muted/40\"") }
+}
+
+priv fn level(t: Trait, id: str, label: str, usual: bool) -> str {
+    let on = id == t.value
+    let tail = if on { "${if usual { "<span class=\"sr-only\">Default</span>" } else { "" }}${icon("check", "size-3.5")}" } else if usual { "<span class=\"text-muted-foreground/70 text-xs\">Default</span>" } else { "" }
+    p_menus_level("${t.id}=$id", yes(on), label, "").replace("</span></button>", "</span>$tail</button>")
+}
+
+/// The levels of the model's reasoning option.
+priv fn v_levels(t: Trait) -> str {
+    let out = "<div role=\"radiogroup\" class=\"flex flex-col gap-0.5\">"
+    if t.toggle { out.push(level(t, "true", "On", false)); out.push(level(t, "false", "Off", false)) }
+    for c in t.choices { out.push(level(t, quote(c.id), c.label, c.usual)) }
+    "$out</div>"
+}
+
+priv fn segment(id: str, on: bool, body: str) -> str { marked(p_menus_segment(id, yes(on), "@", body), if on { "data-checked=\"true\"" } else { "" }) }
+
+priv fn App.v_speed(s: App, t: Trait) -> str {
+    let out = "<div role=\"radiogroup\" class=\"flex rounded-lg bg-input/40 p-0.5\">"
+    if t.toggle {
+        out.push(segment("${t.id}=false", t.value != "true", "Standard"))
+        out.push(segment("${t.id}=true", t.value == "true", "${icon("zap", "size-3 fill-current")}Fast"))
+    }
+    for c in t.choices { out.push(segment("${t.id}=${quote(c.id)}", quote(c.id) == t.value, "${if is_fast(t.id, quote(c.id)) { icon("zap", "size-3 fill-current") } else { "" }}${esc(c.label)}")) }
+    "$out</div>"
+}
+
+pub fn mode_icon(mode: str) -> str { match mode { "approval-required" => "lock", "auto-accept-edits" => "pen-line", "auto" => "shield-check", _ => "shield-off" } }
+
+priv fn mode_about(mode: str) -> str {
+    match mode { "approval-required" => "Ask before commands and file changes.", "auto-accept-edits" => "Auto-approve edits, ask before other actions.", "auto" => "Supported providers approve routine actions; others still ask.", _ => "Allow commands and edits without prompts." }
+}
+
+/// The modes the composer's agent supports.
+priv fn App.modes(s: App) -> Vec<str> {
+    let a = s.agent_at(s.pick_now().agent)
+    let out: Vec<str> = []
+    for m in ["approval-required", "auto-accept-edits", "auto", "full-access"] { if a == std.u64.MAX || s.menus.agents[a].modes.is_empty() || s.menus.agents[a].modes.contains(m) { out.push(m.clone()) } }
+    out
+}
+
+pub fn App.v_modes(s: App) -> str {
+    let now = s.mode_now()
+    let shown = if s.menus.hover.is_empty() { now.clone() } else { s.menus.hover.clone() }
+    let out = ""
+    for m in s.modes() { out.push(marked(p_menus_mode(m, access_name(m), yes(m == now), "@", icon(mode_icon(m), "size-3.5")), "${if m == now { "data-checked=\"\" " } else { "" }}${if m == shown { "data-highlighted=\"\"" } else { "" }}")) }
+    let body = p_menus_permissions(out, access_name(shown), mode_about(shown))
+    if shown == now { body } else { body.replace("<span class=\"text-foreground text-sm\">", "<span class=\"text-muted-foreground text-sm\">") }
+}
+
+/// The model button of the composer and, in an open thread that asks before it acts, the access button.
+pub fn App.v_controls_menus(s: App) -> str {
+    let p = s.pick_now()
+    if p.agent.is_empty() { return "" }
+    let short = p.model.clone()
+    let name = p.model.clone()
+    if s.card(p.agent, p.model) is .Some(c) { short = c.short.clone(); name = c.name.clone() }
+    let said: Vec<str> = []
+    let word = ""
+    let fast = false
+    let ultra = false
+    let extra = ""
+    let tier = ""
+    let bars = ""
+    for t in s.traits_now() {
+        if is_fast(t.id, t.value) { fast = true }
+        if t.id == "ultracode" { if t.value == "true" { ultra = true; said.push(t.label.clone()) }; continue }
+        if t.id == "fastMode" { tier = if fast { "Fast" } else { "Normal" }; continue }
+        let v = t.said()
+        if t.id == "serviceTier" { if fast { tier = v.clone() }; continue }
+        if v.is_empty() { continue }
+        if t.reasoning && word.is_empty() { word = v.clone(); if !t.toggle { bars = s.v_effort([c.id.clone() for c in t.choices], unquoted(t.value)) } }
+        if t.id == "contextWindow" { extra = v.clone() }
+        said.push(v)
+    }
+    if fast && !said.is_empty() { said[0].push(" $tier") }
+    let traits = "${if !bars.is_empty() { bars } else if word.is_empty() { "" } else { "<span data-composer-control-label=\"true\" class=\"max-w-24 truncate\">${esc(word)}</span>" }}${if fast { icon("zap", "size-3 fill-current") } else { "" }}${if ultra { icon("workflow", "size-3") } else { "" }}${if extra.is_empty() { "" } else { "<span data-composer-control-label=\"true\" class=\"max-w-24 truncate text-xs\">${esc(extra)}</span>" }}"
+    let label = if said.is_empty() { name } else { "$name, ${std.text.join(said, " · ")}" }
+    let a = s.agent_at(p.agent)
+    let logo = bright_mark(if a == std.u64.MAX { p.agent.clone() } else { s.menus.agents[a].driver.clone() })
+    let model = marked(p_menus_trigger(label, "@", logo, short, traits), if s.kit.layer == "menus:model" { "data-popup-open=\"\" data-pressed=\"\"" } else { "" })
+    let mode = s.mode_now()
+    // The access chip shows only where a thread differs from the reader's default.
+    if s.open.is_empty() || mode == (if s.access.is_empty() { "full-access" } else { s.access.clone() }) { return model }
+    "$model${marked(p_menus_chip("Permissions: ${access_name(mode)}", "@", icon(mode_icon(mode), "shrink-0 size-4 text-current"), access_name(mode)), if s.kit.layer == "menus:access" { "data-popup-open=\"\" data-pressed=\"\"" } else { "" })}"
+}
+
+/// The choices of an option that is not the reasoning level, beside its row.
+pub fn App.v_option(s: App) -> str {
+    let id = s.menus.sub[7..s.menus.sub.len()].clone()
+    for t in s.traits_now() {
+        if t.id != id { continue }
+        let rows = ""
+        let list = t.choices.clone()
+        if t.toggle { list = [Choice { id: "true", label: "On", about: "", usual: false }, Choice { id: "false", label: "Off", about: "", usual: false }] }
+        for c in list {
+            let v = if t.toggle { c.id.clone() } else { quote(c.id) }
+            rows.push("<div role=\"menuitemradio\" aria-checked=\"${yes(v == t.value)}\" class=\"flex min-h-7 cursor-pointer items-center gap-3 rounded-sm px-2 py-1 text-sm outline-none hover:bg-accent hover:text-accent-foreground\" data-act=\"menus-level\" data-id=\"${esc("${t.id}=$v")}\"><span class=\"flex min-w-0 flex-1 flex-col\"><span class=\"truncate\">${esc(c.label)}</span></span>${if c.usual { "<span class=\"text-muted-foreground/70 text-xs\">Default</span>" } else { "" }}${if v == t.value { icon("check", "size-3.5") } else { "" }}</div>")
+        }
+        let m: view Menus = s.menus
+        return "<div class=\"z-[130]\" style=\"position:fixed;left:${(m.bx + m.bw) / 100 + 6}px;top:${m.by / 100 - 5}px;--available-height:400px\">${p_menus_popup(rows)}</div>"
+    }
+    ""
+}

@@ -1,0 +1,334 @@
+/// What the device settings do to the open thread, its panel and its composer.
+namespace hemo
+
+pub struct Effect {
+    wrap: bool, split: bool, blind: bool, folded: bool
+    strip: bool, last_ask: bool, one_width: bool, close_asks: bool, dialog: bool, beside: bool
+    level: str, search: str
+    /// The thread whose first look was already placed.
+    placed: str
+    told: Told
+}
+
+/// What was read out last, so only news is said.
+pub struct Told { thread: str, level: str, status: str, ask: str, run: str, turn: str, over: str, step: str, texts: Vec<str> }
+
+pub fn Told.new() -> Told { Told { thread: "", level: "", status: "", ask: "", run: "", turn: "", over: "", step: "", texts: [] } }
+
+pub fn Effect.new() -> Effect {
+    Effect { wrap: true, split: false, blind: true, folded: true, strip: false, last_ask: false, one_width: false, close_asks: true, dialog: true, beside: true, level: "status", search: "", placed: "", told: Told.new() }
+}
+
+/// Takes these settings apart, and puts what a panel starts with into the panels that are there.
+pub fn App.effect_read(mut s: App, old: Effect) {
+    let custom = s.set_text("d:browserCustomSearchUrl").trim().clone()
+    let next = Effect {
+        wrap: s.set_raw("d:wordWrap") != "false", split: s.set_text("d:diffLayout") == "split", blind: s.set_raw("d:diffIgnoreWhitespace") != "false", folded: s.set_raw("d:diffFilesCollapsed") != "false",
+        strip: s.set_raw("d:persistComposerContextStrip") == "true", last_ask: s.set_raw("d:openThreadsAtLastUserMessage") == "true", one_width: s.set_raw("d:sharedPanelWidth") == "true",
+        close_asks: s.set_raw("d:confirmTerminalClose") != "false", dialog: s.set_text("d:fileLinkOpenTarget") != "panel", beside: s.set_text("d:sideThreadOpenTarget") != "main",
+        level: s.set_text("d:screenReaderAnnouncements"), search: search_url(s.set_text("d:browserSearchEngine"), custom),
+        placed: old.placed.clone(), told: old.told.clone(),
+    }
+    let (wrap, split, blind) = (next.wrap, next.split, next.blind)
+    let moved = wrap != old.wrap || split != old.split || blind != old.blind
+    s.pages.settings.live.acts = move next
+    if !moved { return }
+    if wrap != old.wrap { s.wrap_again() }
+    s.panel.diff.split = split
+    s.panel.diff.blind = blind
+    s.panel.diff.nowrap = !wrap
+    s.panel.files.nowrap = !wrap
+    s.diff_lay()
+    for i in 0..s.panel.files.sheets.len() { s.sheet_lay(i) }
+    s.panel.files.version += 1
+    s.pages.work.one.code.split = split
+    s.pages.work.one.code.calm = blind
+    s.pages.work.one.code.nowrap = !wrap
+    s.code_lay()
+}
+
+/// Where words typed into the browser's address go. `%s` stands for them.
+pub fn search_url(engine: str, custom: str) -> str {
+    let usual = "https://duckduckgo.com/?q=%s"
+    match engine {
+        "google" => "https://www.google.com/search?q=%s", "bing" => "https://www.bing.com/search?q=%s", "brave" => "https://search.brave.com/search?q=%s",
+        "kagi" => "https://kagi.com/search?q=%s", "ecosia" => "https://www.ecosia.org/search?q=%s",
+        "custom" => {
+            // The place for the words has to come after the host.
+            let host = (custom.find("://") ?? return usual) + 3
+            let path = custom.find_from("/", host) ?? return usual
+            let at = custom.find("%s") ?? return usual
+            if at > path && (custom.starts_with("https://") || custom.starts_with("http://")) { custom.clone() } else { usual }
+        },
+        _ => usual,
+    }
+}
+
+/// The address for what was typed: a page, or a search for the words.
+pub fn App.web_typed(s: App, typed: str) -> str {
+    let url = web_url(typed)
+    let t = typed.trim().clone()
+    if !url.is_empty() || t.is_empty() || t.starts_with("javascript:") || t.starts_with("data:") || t.starts_with("file:") { return url }
+    s.pages.settings.live.acts.search.replace("%s", percent(t))
+}
+
+/// Letters an address cannot hold, written as their bytes.
+pub fn percent(t: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        if plain { out.push(t[i..i + 1]) } else { let (a, c) = ((b / 16).to_u64(), (b % 16).to_u64()); out.push("%${hex[a..a + 1]}${hex[c..c + 1]}") }
+    }
+    out
+}
+
+// Tool calls in the conversation
+
+/// True when the reader wants this step out of sight.
+pub fn App.step_hidden(s: App, i: u64) -> bool {
+    let how: view str = s.pages.settings.live.tools
+    if how == "showAll" || how.is_empty() { return false }
+    let it: view Item = s.items[i]
+    let .Some(f) = s.talk.facts.get_view(it.id) else { return false }
+    if how == "zen" { return match f.sort { .Asked => false, .Plan => false, .Event => false, .Hidden => false, .Agent => true, _ => it.kind != "compaction" && it.kind != "error" } }
+    if !one_of("command_execution file_change file_search web_search dynamic_tool", it.kind) { return false }
+    if how != "hideSuccessful" { return true }
+    let code = json_at(f.raw, "exitCode")
+    f.status == "completed" && (code.is_empty() || code == "0" || code == "null")
+}
+
+/// Only answers are shown, so no turn has anything to unfold.
+pub fn App.zen(s: App) -> bool { s.pages.settings.live.tools == "zen" }
+
+/// True unless only answers are wanted and this one is still on the way to it.
+pub fn App.reply_shown(s: App, last: bool, over: bool, i: u64) -> bool { !s.zen() || (last && over) || s.leads_answer(i) }
+
+// The model button
+
+/// How far up the scale a level stands: how many bars there are and how many are filled. Nothing for levels that keep their name.
+pub fn effort_bars(ids: Vec<str>, now: str) -> Option<(u64, u64)> {
+    let named = "ultracode max default auto ultra persistent __default__ ultrathink"
+    let list: Vec<str> = [i.clone() for i in ids if !one_of(named, i)]
+    if list.len() < 2 || list.len() > 7 { return .None }
+    let off = "off none"
+    if one_of(off, list[list.len() - 1]) { let back: Vec<str> = []; let k = list.len(); while k > 0 { k -= 1; back.push(list[k].clone()) }; list = move back }
+    let from_off = one_of(off, list[0])
+    let count = if from_off { list.len() - 1 } else { list.len() }
+    for i in 0..list.len() { if list[i] == now { return .Some((count, if from_off { i } else { i + 1 })) } }
+    .None
+}
+
+/// The bars in place of the level's name, for those who want them. Empty when the name stays.
+pub fn App.v_effort(s: App, ids: Vec<str>, now: str) -> str {
+    if s.pages.settings.live.effort != "bars" { return "" }
+    let .Some((count, filled)) = effort_bars(ids, now) else { return "" }
+    let wide = 4 * count - 2
+    let step = if count < 2 { 6 } else { let r = (12 + (count - 1)) / (2 * (count - 1)); if r < 1 { 1 } else { r } }
+    let bars = ""
+    for i in 0..count {
+        let tall = 12 - (count - 1 - i) * step
+        bars.push("<rect x=\"${i * 4}\" y=\"${12 - tall}\" width=\"2\" height=\"$tall\" fill=\"currentColor\" opacity=\"${if i < filled { "1" } else { "0.4" }}\"></rect>")
+    }
+    "<svg aria-hidden=\"true\" width=\"$wide\" height=\"14\" viewBox=\"0 0 $wide 14\" style=\"width:${wide}px;height:14px\" class=\"shrink-0 text-current\" data-composer-effort-glyph=\"true\" data-composer-control-icon=\"true\">$bars</svg>"
+}
+
+// The panel
+
+/// How wide the panel is here. Every thread has its own width unless they share one.
+pub fn App.panel_width(s: App) -> i64 {
+    let i = s.side_at()
+    if s.pages.settings.live.acts.one_width || i == std.u64.MAX || s.panel.sides[i].wide == 0 { return s.panel.wide }
+    s.panel.sides[i].wide
+}
+
+pub fn App.panel_widen(mut s: App, to: i64) {
+    if s.pages.settings.live.acts.one_width { s.panel.wide = to; return }
+    let i = s.side()
+    s.panel.sides[i].wide = to
+}
+
+/// The layout of changes is a setting of its own: choosing it in the panel chooses it everywhere.
+pub fn App.live_layout(mut s: App, split: bool) { s.set_put("d:diffLayout", if split { "\"split\"" } else { "\"stacked\"" }) }
+
+/// True when closing this has to be confirmed first. `what` is a tab of the panel or a terminal, as the event said it.
+pub fn App.live_close_asks(mut s: App, act: str, what: str) -> bool {
+    if !s.pages.settings.live.acts.close_asks || (act == "panel-close" && !what.starts_with("term:")) { return false }
+    if s.close_names(act, what).is_empty() { return false }
+    s.show_layer("menu:live-close", "$act\t$what")
+    true
+}
+
+/// The terminals that go with it.
+priv fn App.close_names(s: App, act: str, what: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if act == "panel-tabs-close" { for t in what.split("\n") { if t.starts_with("term:") { for n in s.close_names("panel-close", t) { out.push(n.clone()) } } }; return out }
+    if act != "panel-close" { return [s.term_name(what)] }
+    let i = s.side_at()
+    if i == std.u64.MAX { return out }
+    for g in s.panel.sides[i].groups { if g.name == what[5..what.len()] && !g.drawer { for t in g.ids { out.push(s.term_name(t)) } } }
+    out
+}
+
+pub fn App.v_close_ask(s: App) -> str {
+    let about: view str = s.kit.about
+    let cut = about.find("\t") ?? return ""
+    let names = s.close_names(about[0..cut].clone(), about[cut + 1..about.len()].clone())
+    if names.is_empty() { return "" }
+    if names.len() == 1 { return v_ask("Close terminal “${names[0]}”?".replace("“", "\"").replace("”", "\""), "This stops the running process and clears its history.", "Confirm", "live-close", about, true) }
+    let all = ""
+    for n in names { all.push("${if all.is_empty() { "" } else { ", " }}\"$n\"") }
+    v_ask("Close ${names.len()} terminals?", "This stops their running processes and clears their histories: $all.", "Confirm", "live-close", about, true)
+}
+
+/// Where a chat beside this one opens: in the panel, or in place of this thread. A tab that is there is only put in front.
+pub fn App.live_beside(mut s: App, tab: str) -> bool {
+    if s.pages.settings.live.acts.beside || !tab.starts_with("chat:") { return false }
+    let i = s.side_at()
+    if i != std.u64.MAX && s.panel.sides[i].tabs.contains(tab) { return false }
+    s.close_layer()
+    s.select(tab[5..tab.len()].clone())
+    true
+}
+
+/// A file link of the conversation opens over the page, unless the reader wants the panel.
+pub fn App.live_file(mut s: App, path: str, line: i64) -> bool {
+    if !s.pages.settings.live.acts.dialog || s.panel.alone || path == "." || path.ends_with("/") { return false }
+    s.show_layer("menu:live-file", path)
+    s.sheet_seek(path, line)
+    s.panel.files.showed = ""
+    true
+}
+
+/// The file in that window, or nothing.
+pub fn App.file_over(s: App) -> str { if s.kit.layer == "menu:live-file" || s.kit.layer == "menu:given-file" { s.kit.about.clone() } else { "" } }
+
+pub fn App.v_file_over(s: App) -> str {
+    let path: view str = s.kit.about
+    "<div>${p_menus_back()}<div class=\"fixed inset-0 z-50 grid grid-rows-[1fr_auto_3fr] justify-items-center p-4\" data-slot=\"dialog-viewport\" data-act=\"layer-close\"><div role=\"dialog\" tabindex=\"-1\" aria-label=\"${esc(path)}\" data-slot=\"dialog-popup\" data-act=\"live-stay\" class=\"dropdown-glass relative row-start-2 flex min-h-0 w-full min-w-0 flex-col rounded-2xl border text-popover-foreground shadow-lg/5 h-[min(85dvh,56rem)] max-w-5xl overflow-hidden\"><div class=\"flex shrink-0 justify-end py-2 pe-10\">${v_button("ghost:xs", "live-file-beside", path, "", "${icon("panel-right", "")}Open in panel")}</div><div class=\"absolute end-2 top-2\">${v_button("ghost:icon-xs", "layer-close", "", "aria-label=\"Close\"", icon("x", ""))}</div><div class=\"flex min-h-0 flex-1 flex-col\" data-r=\"over-body\"></div></div></div></div>"
+}
+
+// What a screen reader hears
+
+/// Compares the open thread with what was said of it last and says the rest.
+pub fn App.live_speak(mut s: App) {
+    let at = s.thread_at(s.open)
+    if at == std.u64.MAX || s.talk.thread != s.open || s.runs.is_empty() { if !s.pages.settings.live.acts.told.thread.is_empty() { s.pages.settings.live.acts.told = Told.new() }; return }
+    let t: view Thread = s.threads[at]
+    let level = s.pages.settings.live.acts.level.clone()
+    let status = match t.mood() { .Approval => "approval", .Question => "input", .Working => "working", .Connecting => "working", .Waiting => "working", _ => "idle" }
+    let run = s.last_run()
+    let k = s.run_at(run)
+    let end = if k == std.u64.MAX { "" } else { match s.runs[k].status { "completed" => "Done", "failed" => "Failed", "interrupted" => "Stopped", "cancelled" => "Stopped", _ => "" } }
+    let was = s.pages.settings.live.acts.told.clone()
+    let first = was.thread != s.open
+    let next = Told { thread: s.open.clone(), level: level.clone(), status: status.clone(), ask: t.word.ask.clone(), run: run.clone(), turn: was.turn.clone(), over: was.over.clone(), step: "", texts: was.texts.clone() }
+    let said = ""
+    if first { next.turn = if status == "idle" { "" } else { run.clone() }; next.over = if end.is_empty() { "" } else { run.clone() }; next.texts = [] }
+    else if status != "idle" {
+        let fresh = was.turn.is_empty() || (end.is_empty() && was.turn != run)
+        next.turn = if run.is_empty() { "?" } else { run.clone() }
+        if status == "approval" { if was.status != "approval" || was.ask != next.ask { said = "Needs approval" } }
+        else if status == "input" { if was.status != "input" || was.ask != next.ask { said = "Needs your input" } }
+        else if fresh { said = "Working" }
+    } else if !was.turn.is_empty() && !end.is_empty() {
+        next.turn = ""
+        if was.over != run { said = end.clone() }
+        next.over = run.clone()
+    } else if !end.is_empty() { next.over = run.clone() }
+    let words: Vec<str> = []
+    if level != "status" {
+        let known = !first && was.level == level && status != "idle"
+        for i in 0..s.items.len() {
+            let it: view Item = s.items[i]
+            if it.run != run || it.live || it.kind != "assistant_message" || it.text.is_empty() || s.last_reply(i) || next.texts.contains(it.id) { continue }
+            next.texts.push(it.id.clone())
+            if known { let short: str = if it.text.len() > 2000 { it.text[0..cut_at(it.text, 2000)].clone() } else { it.text.clone() }; words.push("Blood Code: ${speech_text(short)}${if it.text.len() > 2000 { " More in the thread." } else { "" }}") }
+        }
+        if status == "working" && level == "everything" { next.step = s.step_said(run) }
+    }
+    if !said.is_empty() && !words.is_empty() { words.push(said.clone()); said = "" }
+    let step = if next.step != was.step && !first && was.level == level { next.step.clone() } else { "" }
+    s.pages.settings.live.acts.told = move next
+    if !said.is_empty() { s.dom.tell('J', "say", said) }
+    if !words.is_empty() { s.dom.tell('J', "say-more", joined(words, " ")) }
+    if !step.is_empty() { s.dom.tell('J', "say-step", step) }
+}
+
+/// Written text as it is said: without the marks of Markdown.
+pub fn speech_text(t: str) -> str {
+    let out = ""
+    let code = false
+    for l in t.lines() {
+        let line = l.trim().clone()
+        if line.starts_with("```") { code = !code; continue }
+        if line.is_empty() || code { continue }
+        while line.starts_with("#") || line.starts_with(">") { line = line[1..line.len()].trim().clone() }
+        if line.starts_with("- ") || line.starts_with("* ") { line = line[2..line.len()].clone() }
+        out.push("${if out.is_empty() { "" } else { " " }}${line.replace("**", "").replace("`", "")}")
+    }
+    out
+}
+
+/// A place at or before `n` where a letter ends.
+pub fn cut_at(t: str, n: u64) -> u64 { let k = n; while k > 0 && k < t.len() && t.byte(k) >= 128 && t.byte(k) < 192 { k -= 1 }; k }
+
+/// The step the agent is on, or nothing when its newest output is not one.
+priv fn App.step_said(s: App, run: str) -> str {
+    let i = s.items.len()
+    while i > 0 {
+        i -= 1
+        let it: view Item = s.items[i]
+        if it.run != run { continue }
+        if it.kind == "assistant_message" || it.kind == "user_message" { return "" }
+        let .Some(f) = s.talk.facts.get_view(it.id) else { continue }
+        if f.action == "think" { return "Thinking" }
+        match f.sort { .Work => {}, _ => { continue } }
+        if one_of("failed declined interrupted cancelled", f.status) { return "" }
+        let label = f.label.replace("\n", " ").trim().clone()
+        return if label.len() > 120 { "${label[0..cut_at(label, 120)]}…" } else { label }
+    }
+    ""
+}
+
+/// Once a thread's rows are there, the first look goes to the reader's last message, for those who want it.
+pub fn App.live_place(mut s: App) {
+    if s.pages.settings.live.acts.placed == s.open || s.items.is_empty() || s.talk.thread != s.open { return }
+    s.pages.settings.live.acts.placed = s.open.clone()
+    if !s.pages.settings.live.acts.last_ask { return }
+    let i = s.items.len()
+    while i > 0 { i -= 1; if s.items[i].kind == "user_message" && !s.talk_folded(i) { let id = s.items[i].id.clone(); s.dom.tell('J', "live-place", id); return } }
+}
+
+/// Whether an open thread keeps the line under its message box.
+pub fn App.strip_kept(s: App) -> bool { s.pages.settings.live.acts.strip && !s.branch.is_empty() }
+
+/// The line under an open thread's message box: where it works, which no longer changes, and its branch.
+pub fn App.v_strip_open(s: App) -> str {
+    let t = s.thread_at(s.open)
+    let tree = if t == std.u64.MAX { "" } else { s.threads[t].worktree.clone() }
+    let place = esc(if tree.is_empty() { "Local checkout" } else { tree[(tree.rfind("/") ?? 0) + 1..tree.len()].clone() })
+    let glyph = if tree.is_empty() { "folder" } else { "folder-git" }
+    let branch = esc(s.branch_said())
+    let open = if s.kit.layer == "menus:refs" && s.kit.about == "strip" { " data-popup-open=\"\" data-pressed=\"\"" } else { "" }
+    "<div data-slot=\"composer-context-strip\" class=\"group/composer-context surface-glass relative flex w-full items-center overflow-x-clip px-2 pt-2 gap-1 text-xs font-normal text-foreground/70 dark:text-muted-foreground\"><div class=\"contents @xl/composer-surface:hidden\"><span class=\"inline-flex h-7 min-w-0 max-w-[48%] flex-initial items-center justify-start gap-1 rounded-md border border-transparent px-1.75 font-normal text-foreground/70 text-sm sm:h-6 sm:text-xs dark:text-muted-foreground\" data-composer-context-control=\"true\"><span class=\"inline-flex shrink-0\">${icon(glyph, "size-3 shrink-0")}</span><span data-composer-label=\"true\" class=\"min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0\"><span data-composer-label-motion=\"true\" class=\"block w-full min-w-0 truncate [text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible max-w-[240px] transition-opacity duration-180 ease-drawer group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none\">$place</span></span></span></div><div class=\"min-h-7 min-w-10 items-center gap-1 sm:min-h-6 hidden @xl/composer-surface:flex flex-1\"><span class=\"inline-flex h-7 min-w-0 items-center gap-1.5 border border-transparent px-1.75 font-normal text-muted-foreground/70 text-sm sm:h-6 sm:text-xs\" data-composer-context-control=\"true\">${icon(glyph, "size-3")}<span data-composer-label=\"true\" class=\"min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0\"><span data-composer-label-motion=\"true\" class=\"block w-full min-w-0 truncate [text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible max-w-[240px] transition-opacity duration-180 ease-drawer group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none\"><bdi dir=\"ltr\">$place</bdi></span></span></span></div><div class=\"flex items-center gap-1 min-w-0 flex-initial justify-end @xl/composer-surface:ml-auto\"><span class=\"flex min-w-0\"><button type=\"button\" class=\"relative inline-flex shrink-0 cursor-pointer select-none items-center justify-center whitespace-nowrap rounded-(--control-radius) border border-transparent outline-none hover:bg-accent data-pressed:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 data-disabled:pointer-events-none data-disabled:opacity-64 pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 [&amp;:active:not([aria-haspopup])]:scale-[0.97] [&amp;_svg]:pointer-events-none [&amp;_svg]:shrink-0 [&amp;_svg[data-composer-control-icon]]:mx-0 [&amp;_:is([data-composer-control-label],[data-chat-provider-model-picker-label])]:[text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:[&amp;_:is([data-composer-control-label],[data-chat-provider-model-picker-label])]:py-1.5 h-7 gap-1 has-[[data-composer-label]]:gap-1.5 px-1.75 font-normal text-foreground/70 text-sm hover:text-foreground dark:text-muted-foreground sm:h-6 sm:text-xs [&amp;_svg:not([class*='size-'])]:size-4 sm:[&amp;_svg:not([class*='size-'])]:size-3.5 [&amp;_svg]:mx-0 [&amp;_svg[data-composer-control-chevron]]:ms-0 [&amp;_svg[data-composer-control-chevron]]:-me-1 aria-pressed:bg-accent aria-pressed:text-accent-foreground aria-pressed:hover:bg-accent/80 min-w-0 max-w-full active:scale-100\" data-list-empty=\"\" tabindex=\"0\" role=\"combobox\" aria-expanded=\"false\" aria-haspopup=\"dialog\" data-slot=\"combobox-trigger\" aria-label=\"Branch: $branch\" data-act=\"menu-refs\" data-id=\"strip\"$open>${icon("git-branch", "size-3 shrink-0")}<span data-composer-label=\"true\" class=\"min-w-0 max-w-[240px] group-data-[compact]/composer-context:max-w-0\"><span data-composer-label-motion=\"true\" class=\"block w-full min-w-0 truncate [text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible max-w-[240px] transition-opacity duration-180 ease-drawer group-data-[compact]/composer-context:opacity-0 motion-reduce:transition-none\"><span title=\"$branch\" class=\"inline-flex min-w-0 max-w-full overflow-hidden whitespace-nowrap overflow-x-clip overflow-y-visible [&amp;&gt;span]:[text-box:trim-both_cap_alphabetic] [&amp;&gt;span]:-mb-1 [&amp;&gt;span]:pb-1 [&amp;&gt;span]:overflow-x-clip [&amp;&gt;span]:overflow-y-visible w-full\" aria-hidden=\"true\"><span class=\"min-w-0 truncate\" dir=\"ltr\">$branch</span></span></span></span></button></span></div></div>"
+}
+
+/// True when the event was one of these.
+pub fn App.effect_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "live-close" => {
+            let cut = id.find("\t") ?? return true
+            s.close_layer()
+            let asks = s.pages.settings.live.acts.close_asks
+            s.pages.settings.live.acts.close_asks = false
+            let _ = s.panel_event(id[0..cut].clone(), id[cut + 1..id.len()].clone(), "")
+            s.pages.settings.live.acts.close_asks = asks
+        },
+        "live-stay" => {},
+        "live-file-beside" => { let path = id.clone(); s.close_layer(); s.panel.files.showed = ""; s.open_file(path, 0) },
+        _ => { return false },
+    }
+    true
+}

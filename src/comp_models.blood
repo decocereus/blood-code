@@ -1,0 +1,263 @@
+/// The model picker's list as T3 Code draws it: providers that are not ready and why, their setup, updates a model needs, and backends that fold.
+namespace hemo
+
+/// One line of the list: a "model", a backend heading ("sub") or the line for older models ("older").
+pub struct MRow { kind: str, agent: str, slug: str, name: str, note: str, off: bool, open: bool }
+
+priv const LINK_BTN: str = "inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+priv const TINY_TAG: str = "relative inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[.25rem] border h-5 min-w-5 px-[calc(--spacing(1)-1px)] text-xs font-medium leading-none sm:h-4 sm:min-w-4 sm:text-[.625rem] border-input bg-background text-foreground dark:bg-input/32"
+
+/// Whether the picker offers this provider's models. An earlier check's models stay after a check that only failed or ran late.
+pub fn Stand.ready(x: Stand, cards: Vec<Card>) -> bool {
+    if json_text(x.more, "availability") == "unavailable" { return false }
+    if x.status == "ready" { return true }
+    let subs = json_each(json_at(x.more, "subProviders"))
+    if x.status == "warning" {
+        for (_, sub) in subs { let name = json_text(sub, "name"); if json_text(sub, "unavailableReason").is_empty() && cards.any({ c => c.sub == name }) { return true } }
+    }
+    if !json_at(x.more, "subProviders").is_empty() { return false }
+    json_at(x.more, "modelsRetained") == "true" || (x.status == "warning" && x.installed && x.signed() == "authenticated" && !cards.is_empty())
+}
+
+/// Whether its setup in Settings can bring this provider's models.
+pub fn Stand.wants_setup(x: Stand, driver: str, ready: bool, models: bool) -> bool {
+    x.status != "disabled" && (driver == "antigravity" || x.can("canAuthenticate") || x.can("canInstall")) && (!ready || !x.installed || x.signed() == "unauthenticated" || !models)
+}
+
+/// What the rail says about a provider that is not ready.
+pub fn Stand.off_said(x: Stand, name: str) -> str {
+    if x.status == "disabled" { return "$name: Disabled in settings." }
+    if x.status == "ready" && json_text(x.more, "availability") != "unavailable" { return name.clone() }
+    let kind = if x.status == "error" { "Unavailable" } else if x.status == "warning" { "Limited" } else { "Not ready" }
+    let more = x.message.trim()
+    if more.is_empty() { "$name: $kind." } else { "$name: $kind. $more" }
+}
+
+priv fn ver_nums(v: str) -> Vec<i64> {
+    let plain = if v.starts_with("v") { v[1..v.len()].clone() } else { v.clone() }
+    let out: Vec<i64> = []
+    let core = plain[0..plain.find("-") ?? plain.len()].clone()
+    for part in core.split(".") { out.push(part.parse_i64() ?? 0) }
+    while out.len() < 3 { out.push(0) }
+    out
+}
+
+/// Compares two versions by their numbers: below 0 when `a` is older.
+pub fn version_gap(a: str, b: str) -> i64 {
+    let x = ver_nums(a)
+    let y = ver_nums(b)
+    for i in 0..3 { if x[i] != y[i] { return x[i] - y[i] } }
+    if a.contains("-") == b.contains("-") { 0 } else if a.contains("-") { -1 } else { 1 }
+}
+
+priv fn v_num(t: str) -> str { if t.starts_with("v") { t.clone() } else { "v$t" } }
+
+/// What a provider must be updated for: (the text, whether Settings can update it). `find` is what the reader searches.
+pub fn needs_update(driver: str, more: str, find: str) -> Option<(str, bool)> {
+    let word = lower(find.trim())
+    let names: Vec<str> = []
+    let least = ""
+    for (_, m) in json_each(json_at(more, "updateRequiredModels")) {
+        let name = json_text(m, "name")
+        if !word.is_empty() && !lower(name).contains(word) && !lower(json_text(m, "slug")).contains(word) { continue }
+        let v = json_text(m, "minVersion")
+        if least.is_empty() || version_gap(v, least) > 0 { least = v }
+        names.push(name)
+    }
+    if names.is_empty() { return .None }
+    let list = and_list(names)
+    let who = if driver == "claudeAgent" { "Claude Code" } else if driver == "codex" { "the Codex CLI" } else { driver_name(driver) }
+    let latest = json_text(more, "versionAdvisory.latestVersion")
+    if !latest.is_empty() && latest.byte(0) >= 48 && latest.byte(0) <= 57 && version_gap(latest, least) < 0 {
+        if driver == "claudeAgent" && json_text(more, "versionAdvisory.updateCommand") == "brew upgrade --cask claude-code" {
+            return .Some(("Using $list requires Claude Code ${v_num(least)} or newer, but the claude-code Homebrew cask only has ${v_num(latest)}. Switch to the claude-code@latest cask: brew uninstall --cask claude-code && brew install --cask claude-code@latest", false))
+        }
+        return .Some(("Using $list requires $who ${v_num(least)} or newer, but the newest this install can update to is ${v_num(latest)}. Install $who another way or wait for a newer release.", false))
+    }
+    .Some(("Update $who to ${v_num(least)} or newer to use $list.", true))
+}
+
+/// A provider's own first, then the accounts added to it, in the order the kinds first come.
+pub fn agents_in_order(list: Vec<Agent>) -> Vec<Agent> {
+    let kinds: Vec<str> = []
+    for a in list { if !kinds.contains(a.driver) { kinds.push(a.driver.clone()) } }
+    let out: Vec<Agent> = []
+    for k in kinds { for own in [true, false] { for a in list { if a.driver == k && (a.id == a.driver) == own { out.push(a.clone()) } } } }
+    out
+}
+
+priv fn App.subs_of(s: App, agent: str) -> Vec<(str, str)> {
+    let .Some(x) = s.comp.stands.get_view(agent) else { return [] }
+    [(json_text(v, "name"), json_text(v, "unavailableReason")) for (_, v) in json_each(json_at(x.more, "subProviders"))]
+}
+
+/// Whether the models of the shown provider run on backends of its own.
+pub fn App.has_subs(s: App) -> bool { s.menus.find.trim().is_empty() && !s.menus.tab.is_empty() && !s.subs_of(s.menus.tab).is_empty() }
+
+priv fn card_row(c: Card) -> MRow { MRow { kind: "model", agent: c.agent.clone(), slug: c.slug.clone(), name: c.name.clone(), note: c.sub.clone(), off: false, open: false } }
+
+/// The list of the picker, line by line.
+pub fn App.model_rows(s: App) -> Vec<MRow> {
+    let list = s.shown_cards()
+    let out: Vec<MRow> = []
+    if s.has_subs() {
+        let subs = s.subs_of(s.menus.tab)
+        let named: Vec<str> = [n.clone() for (n, _) in subs]
+        for c in list { if !named.contains(c.sub) { out.push(card_row(c)) } }
+        for (name, why) in subs {
+            let n: i64 = 0
+            for c in list { if c.sub == name { n += 1 } }
+            let open = why.is_empty() && s.comp.subs.contains("${s.menus.tab}/$name")
+            out.push(MRow { kind: "sub", agent: s.menus.tab.clone(), slug: name.clone(), name: name.clone(), note: if why.is_empty() { "$n ${if n == 1 { "model" } else { "models" }}" } else { why.clone() }, off: !why.is_empty(), open })
+            if open { for c in list { if c.sub == name { out.push(card_row(c)) } } }
+        }
+        return out
+    }
+    for c in list { out.push(card_row(c)) }
+    if s.has_older() { out.push(MRow { kind: "older", agent: s.menus.tab.clone(), slug: "", name: if s.menus.older { "Show less" } else { "Show more" }, note: "", off: false, open: s.menus.older }) }
+    out
+}
+
+/// What Enter or a click on a line does.
+pub fn App.row_take(mut s: App, i: u64) {
+    let rows = s.model_rows()
+    if i >= rows.len() || rows[i].off { return }
+    let r: view MRow = rows[i]
+    match r.kind {
+        "older" => s.menus.older = !s.menus.older,
+        "sub" => { let key = "${r.agent}/${r.slug}"; if s.comp.subs.contains(key) { s.comp.subs.retain({ x => x != key }) } else { s.comp.subs.push(key) } },
+        _ => s.pick_model("${r.agent}/${r.slug}"),
+    }
+}
+
+/// The logo of an account with its letters where another one looks the same.
+pub fn App.agent_face(s: App, id: str, box: str, look: str, ground: str, beside: bool) -> str {
+    let i = s.agent_at(id)
+    if i == std.u64.MAX { return "" }
+    let a: view Agent = s.menus.agents[i]
+    let hue = if s.comp.stands.get_view(id) is .Some(x) { json_text(x.more, "accentColor").trim().clone() } else { "" }
+    let names: Vec<str> = []
+    let at = 0u64
+    for b in s.menus.agents { if b.driver != a.driver || (a.enabled && !b.enabled) { continue }; if b.id == a.id { at = names.len() }; names.push(if b.name.trim().is_empty() { driver_name(b.driver) } else { b.name.clone() }) }
+    let letters = if names.len() > 1 || is_hex(hue) { faces_apart(names, at) } else { "" }
+    let face = v_face(a.driver, hue, letters, box, look, ground)
+    // Beside a small logo the letters take room of their own; over it they would hide it.
+    if beside { face.replace("whitespace-nowrap absolute", "whitespace-nowrap relative self-end").replace("height:0.8125rem;padding:0 0.1875rem", "height:0.75rem;padding:0 0.15625rem").replace("font-size:0.625rem", "font-size:0.5625rem").replace("right:-0.125rem;bottom:-0.25rem", "margin-left:-0.25rem;margin-bottom:-0.1875rem") } else { face }
+}
+
+/// The providers beside the list, and where the mark of the open one stands.
+pub fn App.v_rail(s: App) -> (str, i64) {
+    let out = ""
+    let top: i64 = 10
+    let y: i64 = 57
+    for a in s.menus.agents {
+        if !a.enabled { continue }
+        if a.id == s.menus.tab { top = y }
+        y += 40
+        let name = if a.name.trim().is_empty() { driver_name(a.driver) } else { a.name.clone() }
+        let off = s.agent_off(a)
+        let said = if a.ready { name } else if s.comp.stands.get_view(a.id) is .Some(x) { x.off_said(name) } else { name }
+        let html = p_menus_rail(a.id, yes(a.id == s.menus.tab), said, s.agent_face(a.id, "size-6 z-30", "size-5", if a.id == s.menus.tab { "var(--background)" } else { "color-mix(in oklab, var(--muted) 30%, transparent)" }, false)).replace("data-model-picker-provider=\"codex\"", "data-model-picker-provider=\"${esc(a.id)}\" title=\"${esc(said)}\"")
+        out.push(if off { html.replace("aria-disabled=\"false\"", "aria-disabled=\"true\"").replace("cursor-pointer aspect-square", "aspect-square opacity-50 cursor-not-allowed").replace("hover:bg-foreground/10 ", "").replace("data-act=\"menus-tab\"", "data-off=\"menus-tab\"") } else { html })
+    }
+    (out, top)
+}
+
+/// Whether the rail refuses a provider: it is not ready and nothing in its setup could help.
+pub fn App.agent_off(s: App, a: Agent) -> bool {
+    if a.ready { return false }
+    let .Some(x) = s.comp.stands.get_view(a.id) else { return true }
+    !x.wants_setup(a.driver, a.ready, !a.cards.is_empty())
+}
+
+/// The lines of the list.
+pub fn App.v_model_rows(s: App) -> str {
+    let m: view Menus = s.menus
+    let now = s.pick_now().key()
+    let out = ""
+    let rows = s.model_rows()
+    let n: i64 = 0
+    for i in 0..rows.len() {
+        let r: view MRow = rows[i]
+        if i > 0 { out.push("<div class=\"h-0.5\"></div>") }
+        let hot = if m.hot == i { "data-highlighted=\"\"" } else { "" }
+        if r.kind == "older" { out.push(marked(p_menus_more("@", yes(r.open), r.name), hot)); continue }
+        if r.kind == "sub" {
+            let tag = if r.off { "<span data-slot=\"badge\" class=\"$TINY_TAG\">Unavailable</span>" } else { "" }
+            let turn = if r.off { "" } else { icon("chevron-right", "size-4 shrink-0 transition-transform${if r.open { " rotate-90" } else { "" }}") }
+            let inner = "<div class=\"min-w-0 flex-1 text-left\"><div class=\"flex min-w-0 items-center gap-2\"><div class=\"min-w-0 truncate text-sm font-normal leading-snug\">${esc(r.name)}</div>$tag</div><div class=\"mt-1 text-xs font-normal leading-snug text-muted-foreground\">${esc(r.note)}</div></div>$turn"
+            let html = marked(p_menus_more("@", yes(r.open), "@@"), "$hot${if r.off { " data-disabled=\"\" aria-disabled=\"true\"" } else { "" }}").replace("data-act=\"menus-older\"", if r.off { "" } else { "data-act=\"comp-sub\" data-id=\"${esc(r.agent)}/${esc(r.slug)}\"" })
+            let from = html.find("<span class=\"text-sm leading-snug") ?? 0
+            let to = html.find("@@</span>") ?? 0
+            out.push("${html[0..from].clone()}$inner${html[to + 9..html.len()].clone()}")
+            continue
+        }
+        let key = "${r.agent}/${r.slug}"
+        let a = s.agent_at(r.agent)
+        let liked = m.favorites.contains(key)
+        let name = bare_name(r.name, r.note)
+        let who = if a == std.u64.MAX { "" } else { m.agents[a].name.clone() }
+        let row = marked(p_menus_model_row(key, "@", yes(key == now), "@@", "${esc(name)}<span class=\"sr-only\">, ${esc(who)}</span>", if liked { "Remove from favorites" } else { "Add to favorites" }, "${if liked { "fill-current text-warning" } else { "" }}${if liked && !m.tab.is_empty() { "" } else { " opacity-0 group-hover:opacity-100 group-data-highlighted:opacity-100 in-focus-visible:opacity-100 pointer-coarse:opacity-100" }}"), hot)
+        row = row.replace("@@", s.agent_face(r.agent, "h-4", "size-4", "var(--popover)", true)).replace("aria-label=\"${if liked { "Remove from" } else { "Add to" }} favorites\"", "aria-label=\"${if liked { "Remove from" } else { "Add to" }} favorites\" title=\"${if liked { "Remove from" } else { "Add to" }} favorites\"")
+        let more = "${if key == now { icon("check", "size-3.5 shrink-0") } else { "" }}${if r.note.is_empty() { "" } else { "<span class=\"min-w-0 shrink truncate text-xs text-muted-foreground/70\">${esc(r.note)}</span>" }}"
+        if s.card(r.agent, r.slug) is .Some(c) {
+            if c.fresh { more.push("<span class=\"shrink-0 rounded border border-update/35 bg-update/15 px-0.5 py-px text-3xs font-bold uppercase leading-none tracking-wide text-update-foreground\" aria-label=\"New model\">New</span>") }
+        } else { more.push("<span data-slot=\"badge\" class=\"$TINY_TAG\">Unavailable</span>") }
+        if !more.is_empty() { row = row.replace("</div></div><div class=\"flex shrink-0 items-center gap-1.5\">", "</div>$more</div><div class=\"flex shrink-0 items-center gap-1.5\">") }
+        n += 1
+        let keys = s.jump_keys(n)
+        if !keys.is_empty() && row.ends_with("</div></div>") { row = "${row[0..row.len() - 12].clone()}${p_gaps_key(keys)}</div></div>" }
+        out.push(row)
+    }
+    out
+}
+
+/// A model's name without the backend it starts with.
+pub fn bare_name(name: str, sub: str) -> str {
+    let lead = sub.trim()
+    if lead.is_empty() || !lower(name).starts_with(lower(lead)) { return name.clone() }
+    let rest = name[lead.len()..name.len()].clone()
+    let cut = rest.trim()
+    if cut == rest && !(cut.starts_with(".") || cut.starts_with(":") || cut.starts_with("/") || cut.starts_with("-")) { return name.clone() }
+    let bare = (if cut.starts_with(".") || cut.starts_with(":") || cut.starts_with("/") || cut.starts_with("-") { cut[1..cut.len()].clone() } else { cut.clone() }).trim()
+    if bare.is_empty() { name.clone() } else { bare.clone() }
+}
+
+/// The keys that take the nth model of the list, as the reader's table has them.
+priv fn App.jump_keys(s: App, n: i64) -> str {
+    let out = ""
+    if n > 9 { return out }
+    for r in s.menus.keys.rules { if r.command == "modelPicker.jump.$n" && key_holds(r.when, " modelPickerOpen ${if s.pages.settings.desktop { "isDesktop" } else { "isWeb" }} ") { out = keys_said(r.key) } }
+    out
+}
+
+/// What stands under the list: how to set a provider up, and what an update would bring.
+pub fn App.v_model_notes(s: App) -> str {
+    let find = s.menus.find.trim()
+    let out = ""
+    let setups = ""
+    let n: i64 = 0
+    let none = find.is_empty() && s.menus.tab.is_empty() && s.shown_cards().is_empty()
+    for a in s.menus.agents {
+        let .Some(x) = s.comp.stands.get_view(a.id) else { continue }
+        if find.is_empty() && a.enabled && (a.id == s.menus.tab || none) && x.wants_setup(a.driver, a.ready, !a.cards.is_empty()) {
+            n += 1
+            let name = if a.name.trim().is_empty() { driver_name(a.driver) } else { a.name.clone() }
+            setups.push("<div class=\"px-1 py-1.5 text-xs leading-snug\"><p class=\"line-clamp-3 text-muted-foreground\">${esc(x.said(a.driver, name))}</p><button type=\"button\" data-slot=\"inline-button\" class=\"$LINK_BTN mt-1\" data-act=\"comp-setup\" data-id=\"${esc(a.id)}\">@${esc(name)}@</button></div>")
+        }
+        if if find.is_empty() { a.id == s.menus.tab } else { true } {
+            if needs_update(a.driver, x.more, find) is .Some((said, can)) {
+                out.push("<p class=\"shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground\">${esc(said)}${if can { " <button type=\"button\" data-slot=\"inline-button\" class=\"$LINK_BTN\" data-act=\"menus-providers\">Provider settings</button>" } else { "" }}</p>")
+            }
+        }
+    }
+    if n == 0 { return out }
+    for a in s.menus.agents { let name = esc(if a.name.trim().is_empty() { driver_name(a.driver) } else { a.name.clone() }); setups = setups.replace("@$name@", if n > 1 { "Set up $name" } else { "Open provider setup" }) }
+    "<div class=\"max-h-44 shrink-0 overflow-y-auto border-t border-border/70 p-2\">$setups</div>$out"
+}
+
+/// Whether the picker has a setup to offer instead of the words for an empty list.
+pub fn App.model_empty(s: App) -> str {
+    if s.v_model_notes().contains("data-act=\"comp-setup\"") { return "" }
+    if s.menus.tab.is_empty() && s.menus.find.trim().is_empty() { "No favorites yet" } else { "No models found" }
+}

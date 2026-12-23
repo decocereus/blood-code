@@ -1,0 +1,453 @@
+/// SnapShots: capturing a window for the message. Only T3 Code's desktop app can; shell/snapset.js speaks to it and does the steps this file lists, one after another.
+/// What the page knows is kept under "snap:" until the page is left. A shortcut is "pair:shift" for both Shift keys, or "mod+shift+2".
+namespace hemo
+
+const SNAP_PAGE: str = "settings/snap-shot"
+const SNAP_MARK_1: str = "<circle cx=\"16\" cy=\"16\" r=\"10\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2\"></circle><circle cx=\"16\" cy=\"16\" r=\"4.5\" fill=\"#fff\"></circle>"
+const SNAP_MARK_2: str = "<circle cx=\"16\" cy=\"16\" r=\"10\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.75\"></circle><circle cx=\"16\" cy=\"10\" r=\"1.6\" fill=\"#fff\"></circle><path d=\"m10 13 6 1 6-1M16 14v4m0 0-2.5 6m2.5-6 2.5 6\" fill=\"none\" stroke=\"#fff\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"></path>"
+
+/// The text at this place of a list.
+pub fn json_nth(list: str, n: i64) -> str { let i: i64 = 0; for (_, v) in json_each(list) { if i == n { return unquoted(v) }; i += 1 }; "" }
+
+// Shortcuts
+
+/// `{"kind":"both-shift-keys"}` is "pair:shift".
+pub fn snap_words(raw: str) -> str {
+    match json_text(raw, "kind") { "both-shift-keys" => "pair:shift", "modifier-pair" => "pair:${json_text(raw, "modifier")}", _ => key_words(raw) }
+}
+
+pub fn snap_json(words: str) -> str {
+    if words == "pair:shift" { return "{\"kind\":\"both-shift-keys\"}" }
+    if words.starts_with("pair:") { return "{\"kind\":\"modifier-pair\",\"modifier\":${quote(words[5..words.len()].clone())}}" }
+    let key = if words.ends_with("+") { "+" } else { "" }
+    let held = " "
+    if key.is_empty() { for p in words.split("+") { held.push("$key "); key = p.clone() } } else { for p in words.split("+") { held.push("$p ") } }
+    let out = "{\"key\":${quote(if key == "space" { " " } else if key == "esc" { "escape" } else { key })}"
+    for (word, field) in [("meta", "metaKey"), ("ctrl", "ctrlKey"), ("shift", "shiftKey"), ("alt", "altKey"), ("mod", "modKey")] { out.push(",\"$field\":${held.contains(" $word ")}") }
+    "$out}"
+}
+
+/// Whether both are pressed the same way: "mod" is ⌘ on a Mac.
+pub fn snap_same(a: str, b: str) -> bool { a.replace("mod+", "meta+") == b.replace("mod+", "meta+") }
+
+pub fn snap_caps(words: str) -> Vec<str> {
+    if !words.starts_with("pair:") { return key_caps(words) }
+    let cap = match words { "pair:shift" => "⇧", "pair:meta" => "⌘", "pair:control" => "⌃", _ => "⌥" }
+    let two: Vec<str> = [cap.clone(), cap.clone()]
+    two
+}
+
+pub fn snap_said(words: str) -> str {
+    match words { "pair:shift" => "Shift + Shift", "pair:meta" => "Command + Command", "pair:control" => "Control + Control", "pair:alt" => "Option + Option", _ => joined(key_caps(words), "") }
+}
+
+/// Whether a condition holds in the desktop app on a Mac: "yes", "no", or "" when it depends on what is in front.
+pub fn when_known(node: str) -> str {
+    match json_text(node, "type") {
+        "identifier" => match json_text(node, "name") { "true" | "isMac" | "isDesktop" => "yes", "false" | "isWeb" => "no", _ => "" },
+        "not" => match when_known(json_at(node, "node")) { "yes" => "no", "no" => "yes", _ => "" },
+        "and" => { let (a, b) = (when_known(json_at(node, "left")), when_known(json_at(node, "right"))); if a == "no" || b == "no" { "no" } else if a == "yes" && b == "yes" { "yes" } else { "" } },
+        "or" => { let (a, b) = (when_known(json_at(node, "left")), when_known(json_at(node, "right"))); if a == "yes" || b == "yes" { "yes" } else if a == "no" && b == "no" { "no" } else { "" } },
+        _ => "",
+    }
+}
+
+/// The command that already has this shortcut.
+pub fn snap_clash(words: str, keys: str) -> str {
+    if words.starts_with("pair:") { return "" }
+    for (_, b) in json_each(keys) { if snap_same(binding_key(b), words) && when_known(json_at(b, "whenAst")) != "no" { return json_text(b, "command") } }
+    ""
+}
+
+// What the desktop app says of itself
+
+pub fn snap_ready(state: str) -> bool { json_text(state, "mode") != "unavailable" && json_text(state, "message").is_empty() }
+
+pub fn snap_is_mac(state: str) -> bool { json_at(state, "macPermissions").starts_with("{") }
+
+pub fn snap_allowed(state: str, text: bool) -> bool { !snap_is_mac(state) || (json_at(state, "macPermissions.screenRecording") == "true" && (!text || json_at(state, "macPermissions.accessibility") == "true")) }
+
+pub fn snap_status(state: str, on: bool) -> str {
+    if state.is_empty() { return "Checking snapshots…" }
+    let said = json_text(state, "message")
+    if json_text(state, "mode") == "unavailable" { return if said.is_empty() { "Not supported on this platform." } else { said } }
+    if !on { return "Turn this on to set up snapshots." }
+    if !said.is_empty() { return "Capture needs attention" }
+    if json_at(state, "shortcutPending") == "true" { return "Waiting for shortcut permission" }
+    if json_at(state, "shortcutVerified") == "true" { return "Ready to capture" }
+    if json_at(state, "shortcutRegistered") == "true" { return if json_text(state, "shortcutLabel").is_empty() { "Shortcut saved" } else { "Ready to capture" } }
+    "Finish shortcut setup"
+}
+
+pub fn snap_key_status(state: str) -> str {
+    if state.is_empty() { return "" }
+    if json_at(state, "shortcutPending") == "true" { return "Approve the shortcut permission prompt to continue." }
+    if json_at(state, "shortcutRegistered") == "true" { return "Shortcut saved." }
+    json_text(state, "shortcutMessage")
+}
+
+/// The step the setup starts with.
+pub fn snap_first(state: str, asked: str) -> str {
+    if !snap_ready(state) { return "access" }
+    if asked != "resume" { return asked.clone() }
+    if json_text(state, "mode") == "direct" && json_at(state, "shortcutRegistered") != "true" { "access" } else { "shortcut" }
+}
+
+priv fn snap_error(kind: str, name: str) -> str {
+    match kind { "state" => return "Couldn't check capture setup", "save" => return "Couldn't save capture settings", _ => {} }
+    match name { "text" => "Couldn't allow app text capture", "enable" => "Couldn't verify capture access", "retry" => "Couldn't open shortcut permissions", _ => "Couldn't complete capture setup" }
+}
+
+// State
+
+priv fn App.snap_state(s: App) -> str { s.typed("snap:state", "") }
+
+priv fn App.snap_on(s: App) -> bool { s.set_raw("d:snapShotEnabled") == "true" }
+
+priv fn App.snap_text_on(s: App) -> bool { s.set_raw("d:snapShotIncludeAccessibility") == "true" }
+
+priv fn App.snap_busy(s: App) -> bool { !s.typed("snap:busy", "").is_empty() }
+
+priv fn App.snap_saved(s: App) -> str { snap_words(s.set_raw("d:snapShotShortcut")) }
+
+/// The shortcut chosen and not saved yet.
+priv fn App.snap_new(s: App) -> str { let k = s.typed("snap:new", ""); if snap_same(k, s.snap_saved()) { "" } else { k } }
+
+priv fn App.snap_shown(s: App) -> str {
+    let k = s.snap_new()
+    if !k.is_empty() { return k }
+    let own = json_at(s.snap_state(), "shortcut")
+    if own.starts_with("{") { snap_words(own) } else { s.snap_saved() }
+}
+
+priv fn App.snap_can_save(s: App) -> bool { let k = s.snap_new(); !k.is_empty() && s.typed("snap:check", "") == "yes" && snap_clash(k, s.set_data("config.keybindings")).is_empty() }
+
+priv fn App.snap_key_said(s: App) -> str {
+    if !s.typed("snap:hears", "").is_empty() { return s.typed("snap:hint", "Press your shortcut. Esc cancels.") }
+    let k = s.snap_new()
+    let clash = if k.is_empty() { "" } else { snap_clash(k, s.set_data("config.keybindings")) }
+    if !clash.is_empty() { return "T3 Code already uses this for \"${s.command_said(clash)}\"." }
+    let check = s.typed("snap:check", "")
+    if check == "checking" { return "Checking shortcut…" }
+    if check == "yes" { return "Ready to save." }
+    if check.starts_with("!") { return check[1..check.len()].clone() }
+    snap_key_status(s.snap_state())
+}
+
+pub fn App.snap_needs(mut s: App) {
+    if !s.pages.settings.desktop || !s.typed("snap:asked", "").is_empty() { return }
+    s.type_put("snap:asked", "yes")
+    s.dom.tell('J', "snap-open", "")
+}
+
+// Drawing
+
+priv fn App.v_snap_keys(s: App) -> str {
+    let hears = !s.typed("snap:hears", "").is_empty()
+    let shown = s.snap_shown()
+    let caps = ""
+    for c in snap_caps(shown) { caps.push("<kbd aria-hidden=\"true\" class=\"pointer-events-none inline-flex h-5 min-w-5 select-none items-center justify-center gap-1 rounded px-1 font-medium font-sans text-muted-foreground text-xs [&amp;_svg:not([class*='size-'])]:size-3 bg-foreground/[0.07]\" data-slot=\"kbd\">${esc(c)}</kbd>") }
+    v_button(if hears { "secondary:xs" } else { "outline:xs" }, "snap-hear", "", "data-snap-keys=\"\" ${if hears { "data-keys=\"\" data-keybinding-capture=\"\"" } else { "" }} aria-pressed=\"${yes(hears)}\" aria-label=\"Record snapshot shortcut, currently ${esc(snap_said(shown))}\" ${if s.snap_busy() { "disabled=\"\"" } else { "" }}", if hears { "Press shortcut…" } else { "<kbd class=\"inline-flex items-center gap-1\" data-slot=\"kbd-group\">$caps</kbd>" })
+}
+
+/// A row with how things stand under its text.
+priv fn snap_line(id: str, title: str, about: str, status: str, control: str) -> str {
+    if status.is_empty() { return v_line(id, title, "", about, control, "", false) }
+    v_line(id, title, "", "$about</p><div class=\"pt-0.5 text-xs text-muted-foreground\">$status</div>¦¦", control, "", false).replace("¦¦</p>", "")
+}
+
+pub fn App.v_snap(s: App) -> str {
+    let have = s.pages.settings.desktop
+    let state = s.snap_state()
+    let on = s.snap_on()
+    let busy = s.snap_busy()
+    let wiz = !s.typed("snap:wiz", "").is_empty()
+    let can = have && !state.is_empty() && json_text(state, "mode") != "unavailable"
+    let bad = s.typed("snap:blind", "")
+    let status = if !have { "" } else if busy && !wiz { "Updating capture settings…" } else if !bad.is_empty() { "Couldn't check capture setup. $bad" } else { snap_status(state, on) }
+    let done = json_at(state, "windows") == "true" || (snap_is_mac(state) && snap_ready(state) && snap_allowed(state, s.snap_text_on()) && json_at(state, "shortcutRegistered") == "true")
+    let more = if on && !done { v_button("outline:xs", "snap-setup", "", if busy { "disabled=\"\"" } else { "" }, if !state.is_empty() && snap_ready(state) { "Manage capture" } else { "Continue setup" }) } else { "" }
+    let rows = snap_line("snap-shot-enabled", "SnapShots", "Capture a window and attach it to your current draft.", esc(status), "$more${v_switch(on || wiz, "Enable snapshots", "snap-flip", "", !can || busy)}")
+    if on && can {
+        rows.push(v_line("snap-shot-accessibility", "Include app text", "", "Include text and controls when the app makes them available.", v_switch(s.snap_text_on(), "Include app text in snapshots", "snap-text", "", false), "", false))
+        let said = s.snap_key_said()
+        let new = !s.snap_new().is_empty()
+        let save = if new { "${v_button("default:xs", "snap-save", "", if busy || !s.snap_can_save() { "disabled=\"\"" } else { "" }, if busy { "Saving…" } else { "Save" })}${v_button("ghost:xs", "snap-undo", "", if busy { "disabled=\"\"" } else { "" }, "Cancel")}" } else { "" }
+        rows.push(snap_line("snap-shot-shortcut", "Capture shortcut", "Capture the window you're using without switching apps.", "<span role=\"status\" class=\"${if said.is_empty() { "sr-only" } else { "" }}\">${esc(said)}</span>", "${s.v_snap_keys()}$save"))
+        let sound = s.snap_sound()
+        let word = match sound { "off" => "Off", "soft-pop" => "Whoosh <span class=\"text-muted-foreground\">(Default)</span>", _ => "Click" }
+        let open = s.kit.layer == "menu:snap-sound"
+        rows.push(v_line("snap-shot-sound", "Capture sound", "", "Choose the sound played when capture starts.", "<button type=\"button\" aria-haspopup=\"menu\" aria-expanded=\"${yes(open)}\" ${if open { "data-pressed=\"\" data-popup-open=\"\" " } else { "" }}data-slot=\"menu-trigger\" aria-label=\"Snapshot sound: ${match sound { "off" => "Off", "soft-pop" => "Whoosh (Default)", _ => "Click" }}\" data-act=\"menu-snap-sound\" class=\"${esc(css("select").replace("min-w-36", "min-w-0").replace("w-full", "w-auto"))}\"><span class=\"min-w-0 flex-1 truncate text-left\">$word</span>${icon("chevron-down", "-me-1 size-3.5 shrink-0 opacity-70")}</button>", "", false))
+        rows.push(v_line("snap-shot-flash", "Capture flash", "", "Show a gentle cue on the captured window.", v_switch(s.set_raw("d:snapShotFlash") == "true", "Flash captured window", "snap-put", "snapShotFlash", false), "", false))
+        rows.push(v_line("snap-shot-animations", "Capture animations", "", "Animate captured windows into your draft.", v_switch(s.set_raw("d:snapShotAnimations") == "true", "Animate snapshots", "snap-put", "snapShotAnimations", false), "", false))
+    }
+    "<div class=\"contents\" data-snap-page=\"\">${v_part("snap-shot", "SnapShots", "", if have { rows } else { v_desk(rows) }, false)}</div>"
+}
+
+priv fn App.snap_sound(s: App) -> str { if s.set_raw("d:snapShotPlaySound") == "false" { "off" } else { s.set_text("d:snapShotSound") } }
+
+pub fn App.v_snap_layer(s: App, layer: str) -> str {
+    match layer { "menu:snap-sound" => s.v_snap_sounds(), "menu:snap-setup" => s.v_snap_setup(), _ => "" }
+}
+
+priv fn App.v_snap_sounds(s: App) -> str {
+    let now = s.snap_sound()
+    let row = ""
+    let rows = ""
+    for (id, name) in [("off", "Off"), ("soft-pop", "Whoosh <span class=\"text-muted-foreground\">(Default)</span>"), ("camera-shutter", "Click")] {
+        row = "<div role=\"menuitemradio\" tabindex=\"-1\" aria-checked=\"${yes(id == now)}\" ${if id == now { "data-checked" } else { "data-unchecked" }}=\"\" data-slot=\"menu-radio-item\" class=\"${p_work_c_radio()}\" data-act=\"snap-sound\" data-id=\"$id\"><span class=\"min-w-0 flex-1\">$name</span></div>"
+        rows.push(if id == "off" { row.clone() } else { "<div class=\"grid grid-cols-[1fr_auto]\">$row${w_item("snap-play", id, "aria-label=\"Play ${if id == "soft-pop" { "Whoosh" } else { "Click" }}\"", icon("play", ""))}</div>" })
+    }
+    s.v_menu_end("<div role=\"group\" data-set-menu=\"\">$rows</div>", 96)
+}
+
+priv fn snap_mark(from: str, to: str, id: str, shape: str) -> str { "<svg viewBox=\"0 0 32 32\" aria-hidden=\"true\" class=\"size-8 shrink-0 drop-shadow-sm\"><defs><linearGradient id=\"$id\" x2=\"0\" y2=\"1\"><stop stop-color=\"$from\"></stop><stop offset=\"1\" stop-color=\"$to\"></stop></linearGradient></defs><rect x=\"0.5\" y=\"0.5\" width=\"31\" height=\"31\" rx=\"7\" fill=\"url(#$id)\" stroke=\"#ffffff40\"></rect>$shape</svg>" }
+
+priv fn snap_permit(mark: str, title: str, about: str, has: bool, act: str, busy: bool) -> str {
+    let side = if has { "<span role=\"status\" class=\"flex items-center gap-1 text-xs text-success\">${icon("circle-check", "size-4")}Allowed</span>" } else { v_button("outline:xs", "snap-do", act, if busy { "disabled=\"\"" } else { "" }, "Allow") }
+    "<div data-k=\"$act\" class=\"flex items-center gap-3 rounded-lg border px-3 py-2\">$mark<div class=\"min-w-0 flex-1\"><p class=\"font-medium\">$title</p><p class=\"text-xs text-muted-foreground\">$about</p></div>$side</div>"
+}
+
+/// The setup: what macOS has to allow, then the shortcut.
+priv fn App.v_snap_setup(s: App) -> str {
+    let state = s.snap_state()
+    let step = s.typed("snap:wiz", "access")
+    let busy = s.snap_busy()
+    let mac = snap_is_mac(state)
+    let text = s.snap_text_on()
+    let blind = s.typed("snap:unsure", "")
+    let ready = snap_ready(state)
+    let allowed = snap_allowed(state, text) && (!mac || blind.is_empty())
+    let off = if busy { "disabled=\"\"" } else { "" }
+    let said = json_text(state, "message")
+    let (title, about) = if step == "shortcut" { ("Choose your shortcut", "Use both Shift keys, or record a different shortcut.") }
+        else if !said.is_empty() && !mac { ("Let's try that again", "Couldn't check snapshots. Try again to continue.") }
+        else { ("Allow snapshots", if !mac { "Allow access when prompted to start capturing windows." } else if allowed { "Test a snapshot of the current window. If macOS asks to bypass its window picker, choose Allow. The test image is discarded." } else { "Allow each permission, then continue." }) }
+    let at = if step == "access" { 0 } else { 1 }
+    let steps = "${wizard_step(0, at, "Access", "", busy)}${wizard_step(1, at, "Shortcut", "", busy || at < 1)}".replace("data-act=\"new-step\"", "data-act=\"snap-step\"")
+    let new = !s.snap_new().is_empty()
+    let body = "<div class=\"space-y-2\" aria-live=\"polite\"><h3 class=\"flex items-center gap-2 font-medium\">$title</h3><p data-slot=\"dialog-description\" class=\"text-muted-foreground text-sm\">$about</p></div>"
+    if step == "access" {
+        body.push("<p role=\"status\" aria-atomic=\"true\" class=\"sr-only\"></p>")
+        if mac {
+            let mark_1 = snap_mark("#ff6972", "#ff2938", "snap-red", SNAP_MARK_1)
+            let mark_2 = snap_mark("#48b6ff", "#0085ff", "snap-blue", SNAP_MARK_2)
+            body.push("<div class=\"space-y-2\" ${if busy { "" } else { "data-snap-poll=\"\"" }}>${snap_permit(mark_1, "Screen Recording", "Capture the window you're using.", json_at(state, "macPermissions.screenRecording") == "true", "allow-screen-recording", busy)}${snap_permit(mark_2, "Accessibility", if text { "Include text and controls from the captured app." } else { "Optional. Include text and controls from the captured app." }, json_at(state, "macPermissions.accessibility") == "true", "allow-accessibility", busy)}</div>")
+            if !blind.is_empty() { body.push("<p role=\"status\" class=\"text-xs text-muted-foreground\">$blind</p>") }
+        }
+    } else {
+        let word = s.snap_key_said()
+        let again = !new && json_at(state, "shortcutRegistered") != "true" && json_at(state, "shortcutPending") != "true" && json_at(state, "shortcutCanRetry") != "false" && !snap_words(json_at(state, "shortcut")).starts_with("pair:")
+        body.push("<div class=\"space-y-3\">${s.v_snap_keys()}${if word.is_empty() { "" } else { "<p class=\"text-xs text-muted-foreground\" role=\"status\">${esc(word)}</p>" }}${if again { v_button("ghost:sm", "snap-do", "retry-shortcut", off, "Try again") } else { "" }}</div>")
+        if !ready { body.push("<p role=\"alert\" class=\"text-destructive\">Capture needs attention. Go back to check access.</p>") }
+    }
+    let wrong = s.typed("snap:wrong", s.typed("snap:blind", ""))
+    if !wrong.is_empty() { body.push("<p role=\"alert\" class=\"text-destructive\">Couldn't finish this step. Try again or check Advanced for help.</p>") }
+    let deep = if wrong.is_empty() { "" } else { "<p class=\"break-words\">${esc(wrong)}</p>" }
+    if step == "access" && !said.is_empty() && said != wrong { deep.push("<p class=\"break-words\">${esc(said)}</p>") }
+    if !deep.is_empty() { let open = !s.typed("snap:deep", "").is_empty(); body.push("<details class=\"text-xs text-muted-foreground\" ${if open { "open=\"\"" } else { "" }}><summary class=\"cursor-pointer\" data-act=\"snap-deep\">Advanced</summary><div class=\"mt-3 space-y-3\">$deep</div></details>") }
+    let foot = if step == "access" { "" } else { v_button("ghost:default", "snap-step", "0", off, "Back") }
+    foot.push(v_button("ghost:default", "snap-close", "", off, if s.typed("snap:was", "") == "yes" { "Close" } else { "Finish later" }))
+    let settled = !new && ready && (json_at(state, "shortcutRegistered") == "true" || json_at(state, "shortcutPending") == "true")
+    foot.push(if step == "access" { v_button("default:default", "snap-enable", "", if busy || !allowed { "disabled=\"\"" } else { "" }, if busy { "Working…" } else if mac { "Test capture and continue" } else { "Allow capture" }) }
+        else { v_button("default:default", "snap-finish", "", if busy || !ready || !(settled || s.snap_can_save()) { "disabled=\"\"" } else { "" }, if busy { "Saving…" } else if new { "Save and finish" } else { "Done" }) })
+    let html = v_wizard("Set up snapshots", "", steps, "<div class=\"space-y-4 text-sm\">$body</div>", false, foot).replace("max-w-3xl", "max-w-xl")
+    if busy { html.replace("aria-label=\"Close\"", "aria-label=\"Close\" hidden=\"\"") } else { html }
+}
+
+// Doing
+
+/// Has the shell do these steps in order. What comes back is `snap-did`, or `snap-not` with the step that failed.
+priv fn App.snap_run(mut s: App, name: str, steps: Vec<str>, busy: bool) {
+    let _ = s.pages.settings.drafts.remove("snap:wrong")
+    if busy { s.type_put("snap:busy", "yes") }
+    s.dom.tell('J', "snap-run", "[${quote(name)},[${joined(steps, ",")}]]")
+}
+
+/// Saves settings of this device and asks how capture stands then.
+priv fn App.snap_save(mut s: App, name: str, change: str, before: Vec<str>, busy: bool) {
+    for (k, v) in json_each(change) { s.pages.settings.vals.insert("d:$k", v.clone()) }
+    let steps: Vec<str> = []
+    for b in before { steps.push(b.clone()) }
+    steps.push("[\"save\",$change]")
+    steps.push("[\"state\"]")
+    s.snap_run(name, steps, busy)
+}
+
+priv fn App.snap_quiet(mut s: App) {
+    for k in ["snap:hears", "snap:hint", "snap:asks"] { s.type_drop(k) }
+    s.dom.tell('J', "snap-hold", "")
+}
+
+priv fn App.type_drop(mut s: App, key: str) { if s.pages.settings.drafts.contains(key) { let _ = s.pages.settings.drafts.remove(key) } }
+
+priv fn App.snap_forget(mut s: App) { s.type_drop("snap:new"); s.type_drop("snap:check") }
+
+priv fn App.snap_wizard(mut s: App, step: str, was: bool) {
+    s.type_put("snap:wiz", step)
+    s.type_put("snap:was", if was { "yes" } else { "no" })
+    s.type_put("snap:chosen", "yes")
+    s.show_layer("menu:snap-setup", "")
+    if step == "access" { s.dom.tell('J', "snap-poll", "") }
+}
+
+priv fn App.snap_step(mut s: App, step: str) {
+    s.snap_quiet()
+    s.type_drop("snap:deep")
+    s.type_put("snap:wiz", step)
+    if step == "access" { s.dom.tell('J', "snap-poll", "") }
+}
+
+/// macOS can close the app from its own question. The next start then goes on where this one was.
+priv fn App.snap_resume(s: App) -> str { "[\"resume\",\"${if s.typed("snap:was", "") == "yes" { "enabled" } else { "disabled" }}\"]" }
+
+priv fn App.snap_shut(mut s: App) {
+    s.snap_quiet()
+    for k in ["snap:wrong", "snap:wiz", "snap:was", "snap:resume", "snap:deep", "snap:unsure"] { s.type_drop(k) }
+    s.type_put("snap:chosen", "yes")
+    s.dom.tell('J', "snap-resume", "")
+    if s.kit.layer == "menu:snap-setup" { s.close_layer() }
+}
+
+/// Closes the setup. Capture that was off before and is not finished goes off again.
+priv fn App.snap_leave(mut s: App, done: bool) {
+    if s.snap_busy() || s.typed("snap:wiz", "").is_empty() { return }
+    if s.snap_on() && s.typed("snap:was", "") != "yes" && !done { let none: Vec<str> = []; s.snap_save("leave", "{\"snapShotEnabled\":false}", none, true) } else { s.snap_shut() }
+}
+
+/// True when closing the layer is the setup's own affair.
+pub fn App.snap_close(mut s: App) -> bool { if s.row_close() { return true }; if s.kit.layer != "menu:snap-setup" { return false }; s.snap_leave(false); true }
+
+/// A saved resume opens the setup again until the reader opens or closes it themselves.
+priv fn App.snap_again(mut s: App) {
+    let r = s.typed("snap:resume", "")
+    if r.is_empty() || !s.typed("snap:chosen", "").is_empty() || !snap_is_mac(s.snap_state()) { return }
+    s.snap_wizard("access", r == "enabled")
+}
+
+priv fn App.snap_did(mut s: App, name: str, state: str) {
+    if !one_of("put text", name) { s.type_drop("snap:busy") }
+    match name {
+        "open" => {
+            let first = snap_first(state, if snap_is_mac(state) { "access" } else { "resume" })
+            if !s.snap_on() && first != "access" { let none: Vec<str> = []; s.snap_save("open:$first", "{\"snapShotEnabled\":true}", none, true); return }
+            s.snap_wizard(first, s.snap_on())
+        },
+        "open:shortcut" => s.snap_wizard("shortcut", false),
+        "enable" => { s.pages.settings.vals.insert("d:snapShotEnabled", "true"); if snap_ready(state) { s.snap_step("shortcut") } else { s.dom.tell('J', "snap-poll", "") } },
+        "leave" => s.snap_shut(),
+        "text" => s.pages.settings.vals.insert("d:snapShotIncludeAccessibility", "true"),
+        "keys" => s.snap_forget(),
+        "finish" => { s.snap_forget(); if json_at(state, "shortcutRegistered") == "true" || json_at(state, "shortcutPending") == "true" { s.snap_leave(true) } },
+        "do" | "retry" => if s.typed("snap:wiz", "") == "access" { s.dom.tell('J', "snap-poll", "") },
+        _ => {},
+    }
+}
+
+priv fn App.snap_not(mut s: App, name: str, value: str) {
+    if !one_of("put text poll", name) { s.type_drop("snap:busy") }
+    let kind = json_nth(value, 0)
+    let said = json_nth(value, 1)
+    if said.is_empty() { said = "Try again." }
+    if kind == "save" { s.dom.tell('J', "set-read", "") }
+    if name == "poll" { s.type_put("snap:unsure", "Could not check permissions. We'll try again automatically.") }
+    if name == "open:shortcut" && kind == "state" { s.snap_wizard("access", false) }
+    s.type_put("snap:wrong", said)
+    if s.typed("snap:wiz", "").is_empty() { s.say("${snap_error(kind, name)}. $said") }
+}
+
+/// A shortcut was pressed: T3 Code's own keys come first, then macOS is asked whether it is free.
+priv fn App.snap_try(mut s: App, words: str) {
+    s.snap_quiet()
+    s.type_put("snap:new", words)
+    s.type_drop("snap:check")
+    if !snap_clash(words, s.set_data("config.keybindings")).is_empty() { return }
+    s.type_put("snap:check", "checking")
+    s.dom.tell('J', "snap-check", "[${quote(words)},${snap_json(words)}]")
+}
+
+pub fn App.snap_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("snap-") && !name.starts_with("menu-snap") { return false }
+    if s.kit.page != SNAP_PAGE { return true }
+    let none: Vec<str> = []
+    match name {
+        "snap-state" => { s.type_put("snap:state", value); s.type_drop("snap:blind"); s.snap_again() },
+        "snap-blind" => s.type_put("snap:blind", if value.is_empty() { "Try again." } else { value.clone() }),
+        "snap-sure" => s.type_drop("snap:unsure"),
+        "snap-unsure" => s.type_put("snap:unsure", "Could not check permissions. We'll try again automatically."),
+        "snap-left" => { s.type_put("snap:resume", id); s.snap_again() },
+        "snap-did" => s.snap_did(id, value),
+        "snap-not" => s.snap_not(id, value),
+        "snap-flip" => if s.snap_on() || !s.typed("snap:wiz", "").is_empty() { s.snap_save("put", "{\"snapShotEnabled\":false}", none, false) } else if json_at(s.snap_state(), "windows") == "true" { s.snap_save("put", "{\"snapShotEnabled\":true}", none, false) } else { let _ = s.snap_event("snap-setup", "", "") },
+        "snap-setup" => {
+            if s.snap_state().is_empty() || s.snap_busy() { return true }
+            s.snap_quiet()
+            s.snap_forget()
+            let ask: Vec<str> = ["[\"state\"]"]
+            s.snap_run("open", ask, true)
+        },
+        "snap-text" => if s.snap_text_on() { s.snap_save("put", "{\"snapShotIncludeAccessibility\":false}", none, false) } else {
+            // The switch turns only once macOS has let it.
+            let steps: Vec<str> = ["[\"ask\",true]", "[\"save\",{\"snapShotIncludeAccessibility\":true}]", "[\"state\"]"]
+            s.snap_run("text", steps, false)
+        },
+        "snap-put" => { let on = s.set_raw("d:$id") == "true"; s.snap_save("put", "{${quote(id)}:${!on}}", none, false) },
+        "menu-snap-sound" => s.show_layer("menu:snap-sound", ""),
+        "snap-sound" => { s.close_layer(); s.snap_save("put", if id == "off" { "{\"snapShotPlaySound\":false}" } else { "{\"snapShotPlaySound\":true,\"snapShotSound\":${quote(id)}}" }, none, false) },
+        "snap-play" => s.dom.tell('J', "snap-play", id),
+        "snap-hear" => {
+            if s.snap_busy() { return true }
+            if !s.typed("snap:hears", "").is_empty() || !s.typed("snap:asks", "").is_empty() { s.snap_quiet(); return true }
+            s.type_put("snap:asks", "yes")
+            s.type_drop("snap:hint")
+            s.type_drop("snap:check")
+            s.dom.tell('J', "snap-hold", "yes")
+        },
+        "snap-held" => if !s.typed("snap:asks", "").is_empty() { s.type_drop("snap:asks"); s.type_put("snap:hears", "yes") },
+        "snap-held-not" => if !s.typed("snap:asks", "").is_empty() { s.type_drop("snap:asks"); s.type_put("snap:check", "!${if value.is_empty() { "Could not start shortcut recording." } else { value.clone() }}") },
+        "snap-stop" => s.snap_quiet(),
+        "snap-pair" => if !s.typed("snap:hears", "").is_empty() { s.snap_try("pair:$id") },
+        "snap-press" => {
+            if s.typed("snap:hears", "").is_empty() { return true }
+            let k = key_pressed(value)
+            if k == "esc" { s.snap_quiet(); return true }
+            // A shortcut without a modifier would take that key from every app.
+            if !k.contains("+") || k == "+" { s.type_put("snap:hint", "Try a shortcut such as Ctrl+Shift+2."); return true }
+            s.snap_try(k)
+        },
+        // An answer counts for the shortcut it was asked about.
+        "snap-free" => if s.typed("snap:new", "") == id && s.typed("snap:check", "") == "checking" { s.type_put("snap:check", if json_at(value, "available") == "true" { "yes" } else { "!${json_text(value, "message")}" }) },
+        "snap-undo" => { s.snap_quiet(); s.snap_forget() },
+        "snap-save" | "snap-finish" => {
+            if s.snap_busy() { return true }
+            if s.snap_new().is_empty() { if name == "snap-finish" { s.snap_leave(true) }; return true }
+            if !s.snap_can_save() { return true }
+            let k = snap_json(s.snap_new())
+            let steps: Vec<str> = ["[\"save\",{\"snapShotShortcut\":$k}]", "[\"state\"]"]
+            s.snap_run(if name == "snap-save" { "keys" } else { "finish" }, steps, true)
+        },
+        "snap-step" => { let to = if id == "0" { "access" } else { "shortcut" }; if !s.snap_busy() && s.typed("snap:wiz", "") != to && to == "access" { s.snap_step(to) } },
+        "snap-deep" => if s.typed("snap:deep", "").is_empty() { s.type_put("snap:deep", "yes") } else { s.type_drop("snap:deep") },
+        "snap-close" => s.snap_leave(false),
+        "snap-do" => {
+            if s.snap_busy() { return true }
+            let steps: Vec<str> = []
+            if snap_is_mac(s.snap_state()) && !s.typed("snap:wiz", "").is_empty() && id.starts_with("allow-") { steps.push(s.snap_resume()) }
+            steps.push("[\"setup\",${quote(id)}]")
+            steps.push("[\"state\"]")
+            s.snap_run(if id == "retry-shortcut" { "retry" } else { "do" }, steps, true)
+        },
+        "snap-enable" => {
+            if s.snap_busy() { return true }
+            let state = s.snap_state()
+            let steps: Vec<str> = []
+            if snap_is_mac(state) { steps.push(s.snap_resume()); steps.push("[\"setup\",\"test-mac-capture\"]") }
+            if json_text(state, "mode") == "direct" { steps.push("[\"ask\",${s.snap_text_on()}]") }
+            if s.snap_on() && json_text(state, "message").is_empty() { steps.push("[\"state\"]"); s.snap_run("enable", steps, true) } else { s.snap_run("enable", s.snap_with_save(steps), true) }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn App.snap_with_save(s: App, steps: Vec<str>) -> Vec<str> { let all: Vec<str> = []; for x in steps { all.push(x.clone()) }; all.push("[\"save\",{\"snapShotEnabled\":true}]"); all.push("[\"state\"]"); all }

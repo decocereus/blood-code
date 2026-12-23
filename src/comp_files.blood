@@ -1,0 +1,135 @@
+/// The files of a message on their way to the server: how far each is, what went wrong and how to try again, and what
+/// a machine takes. The bytes are in shell/comp_files.js.
+namespace hemo
+
+/// A picture that is made ready before it can go up.
+pub struct Prep { key: str, name: str, url: str }
+
+/// A file that was in the draft when the page closed and is in this browser no more.
+pub const HELD_LOST: str = "@lost"
+priv const FILE_CAP: i64 = 52428800
+priv const FILE_CAP_DIRECT: i64 = 2147483648
+
+priv fn cap_name(n: i64) -> str {
+    if n >= 1048576 && n % 1048576 == 0 { "${n / 1048576} MB" } else if n >= 1024 && n % 1024 == 0 { "${n / 1024} KB" } else { "$n byte${if n == 1 { "" } else { "s" }}" }
+}
+
+/// Why this machine does not take a file of this size, or nothing. `way` is "direct" when no relay stands between.
+pub fn App.file_refused(s: App, name: str, size: i64, way: str) -> str {
+    let env = s.set_data("config.environment")
+    if env.is_empty() || env == "null" { return if size > FILE_CAP { "'$name' exceeds the ${cap_name(FILE_CAP)} attachment limit." } else { "" } }
+    let most = json_at(env, "capabilities.fileAttachments.maxUploadBytes").parse_i64() ?? 0
+    if most == 0 || json_at(env, "capabilities.attachmentUploads") != "true" { return "This server does not support file attachments." }
+    let straight = way == "direct" || json_at(env, "capabilities.fileAttachments.tailscalePeer") == "true"
+    let cap = if straight { FILE_CAP_DIRECT } else { FILE_CAP }
+    let whole = most >= cap
+    if most < cap { cap = most }
+    if size <= cap { return "" }
+    if straight || !whole || size > FILE_CAP_DIRECT { return "'$name' exceeds the ${cap_name(cap)} attachment limit." }
+    "'$name' exceeds the ${cap_name(cap)} attachment limit on this connection. Connect over LAN or Tailscale to attach files up to 2 GB."
+}
+
+/// How a file shows in the text: its chip lives in the message box, so it is changed there.
+pub fn App.held_told(mut s: App, i: u64) {
+    let h = s.menus.held[i].clone()
+    if !h.chip { return }
+    let lost = h.bad == HELD_LOST
+    let failed = !h.bad.is_empty() && !lost
+    let more = if lost { "attach again" } else if failed { "upload failed" } else if h.up.is_empty() && h.pct >= 0 { "${h.pct}%" } else { "" }
+    let film = h.mime.starts_with("video/")
+    let what = if failed && !h.image { "Retry upload for ${h.name}" } else if film && !lost { "Preview video attachment, ${h.name}, ${size_name(h.size)}" } else { "${if h.image { "Image" } else { "File" }} attachment, ${h.name}, ${size_name(h.size)}" }
+    let label = if more.is_empty() { what } else { "$what, $more" }
+    let tip = if lost { "${h.name} was not saved with this draft. Attach it again to send it." } else { "${h.name}\n${size_name(h.size)}${if failed { "\n\n${h.bad}" } else { "" }}" }
+    let act = if lost { "menus-none" } else if failed && !h.image { "comp-again" } else { "menus-peek" }
+    let mark = if h.image { "image" } else if lost { "circle-dashed" } else if failed { "refresh-cw" } else if film { "film" } else { "paperclip" }
+    s.dom.tell('J', "chip-state", "{\"key\":${quote(h.key)},\"state\":\"${if h.image { "" } else if lost { "unresolved" } else if failed { "invalid" } else { "" }}\",\"suffix\":${quote(more)},\"label\":${quote(label)},\"tip\":${quote(tip)},\"act\":\"$act\",\"icon\":${quote(icon(mark, ""))}}")
+}
+
+/// An upload ended badly. The file stays, with a way to try again.
+pub fn App.held_failed(mut s: App, key: str, why: str) {
+    let what = if why.is_empty() { "Upload failed" } else { why.clone() }
+    let i = s.held_at(key)
+    if i == std.u64.MAX { s.box_bad(key, what); return }
+    s.menus.held[i].bad = what
+    s.menus.held[i].pct = -1
+    s.held_told(i)
+    if s.menus.sending { s.menus.sending = false; s.menus.alternate = false; s.say("Retry or remove failed uploads before sending.") }
+}
+
+/// Sends one up again.
+pub fn App.held_retry(mut s: App, key: str) {
+    let i = s.held_at(key)
+    if i == std.u64.MAX || s.menus.held[i].bad.is_empty() || s.menus.held[i].bad == HELD_LOST { return }
+    s.held_lift(i)
+}
+
+/// What failed goes up again when the message is sent.
+pub fn App.held_retry_all(mut s: App) {
+    let keys: Vec<str> = []
+    for h in s.menus.held { if !h.bad.is_empty() { keys.push(h.key.clone()) } }
+    for k in keys { s.held_retry(k) }
+}
+
+/// Files whose bytes this browser has no more hold the message back. Says so, or nothing.
+pub fn App.held_lost(s: App) -> str {
+    let n: i64 = 0
+    for h in s.menus.held { if h.bad == HELD_LOST { n += 1 } }
+    if n == 0 { "" } else if n == 1 { "Attach the interrupted file again or remove it" } else { "Attach the interrupted files again or remove them" }
+}
+
+/// A file that was picked again takes the place of the one that was lost. True when it did.
+pub fn App.held_found(mut s: App, h: Held) -> bool {
+    for i in 0..s.menus.held.len() {
+        if s.menus.held[i].bad != HELD_LOST || s.menus.held[i].name != h.name || s.menus.held[i].size != h.size || s.menus.held[i].mime != h.mime { continue }
+        let to = s.menus.held[i].key.clone()
+        s.dom.tell('J', "rekey", "${h.key} $to")
+        s.held_lift(i)
+        return true
+    }
+    false
+}
+
+priv fn App.prep_read(mut s: App, json: str) {
+    // A picture put among words is shown as a word, not above them.
+    if !s.draft.trim().is_empty() || s.asking() { return }
+    for (_, p) in json_each(json) { s.comp.prep.push(Prep { key: json_text(p, "key"), name: json_text(p, "name"), url: json_text(p, "url") }) }
+}
+
+pub fn App.comp_file_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "comp-prep" => s.prep_read(value),
+        "comp-prep-off" => { s.comp.prep.retain { p => p.key != id } },
+        "comp-unprep" => { s.comp.prep.retain { p => p.key != id }; s.dom.tell('J', "unprep", id) },
+        "comp-up" => { let i = s.held_at(id); if i != std.u64.MAX && s.menus.held[i].up.is_empty() && s.menus.held[i].bad.is_empty() { s.menus.held[i].pct = value.parse_i64() ?? -1; s.held_told(i) } },
+        "comp-again" => s.held_retry(id),
+        _ => { return false },
+    }
+    true
+}
+
+// Drawing
+
+const TILE_FOOT: str = "<span class=\"pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-3xs text-foreground\">"
+
+/// A tile with how its upload stands.
+pub fn App.v_tile(s: App, h: Held) -> str {
+    let tile = if h.source.is_empty() { p_menus_thumb("", h.url, h.name, "Preview ${h.name}", h.key, "Remove ${h.name}") } else { s.v_capture(h) }
+    let more = if !h.bad.is_empty() {
+        v_button("ghost:icon-xs", "comp-again", h.key, "title=\"${esc(h.bad)}\" aria-label=\"Retry upload for ${esc(h.name)}\"${if s.lost { " disabled=\"\"" } else { "" }}", icon("refresh-cw", ""))
+            .replace("class=\"", "class=\"absolute bottom-1 left-1 ")
+            .replace("[--control-icon-color:var(--contrast-muted-foreground)] border-transparent text-foreground data-pressed:bg-accent [:hover,[data-pressed]]:bg-accent", "border-transparent bg-black/70 text-white/65 [:hover,[data-pressed]]:bg-black/90 [--control-icon-color:currentColor]")
+            .replace(" relative inline-flex", " inline-flex")
+    } else if h.up.is_empty() && h.pct >= 0 { "$TILE_FOOT${h.pct}%</span>" } else { "" }
+    if more.is_empty() || !tile.ends_with("</div>") { tile } else { "${tile[0..tile.len() - 6]}$more</div>" }
+}
+
+/// Pictures that are still made ready.
+pub fn App.v_prep(s: App) -> str {
+    let out = ""
+    for p in s.comp.prep {
+        let tile = p_menus_thumb("wait", p.url, p.name, "Preview ${p.name}", p.key, "Remove ${p.name}").replace("data-act=\"menus-held-off\"", "data-act=\"comp-unprep\"").replace("cursor-zoom-in\"", "\" disabled=\"\"")
+        if p.url.is_empty() { tile = tile.replace("<img alt=\"${esc(p.name)}\" class=\"h-full w-full object-cover\" src=\"\">", "<span class=\"flex h-full w-full items-center justify-center text-muted-foreground\">${icon("image", "size-5")}</span>") }
+        out.push("${tile[0..tile.len() - 6]}${TILE_FOOT}Preparing</span></div>")
+    }
+    out
+}

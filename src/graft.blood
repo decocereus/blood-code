@@ -1,0 +1,334 @@
+/// The reader changes Blood Code from inside it: point at something, say what should be different, and an agent
+/// rewrites the source. tools/graft.sh checks, builds and publishes it, and the page starts again with the change in it.
+namespace hemo
+
+/// `step` is where a change is: "" nothing, "pick" pointing, "ask" wording it, "work" an agent is on it,
+/// "done" it is live, "undo" it is being put back, "undone" it was, "stuck" only the page was, not the source.
+pub struct Graft {
+    step: str, words: str, wrong: str, hunting: u64
+    /// What was pointed at: its name, how to find it on the page again, and everything an agent can search the source for.
+    label: str, spot: str, about: str
+    /// Where this page's source is, as its server says. Then where it was found: the machine, empty for the one in use, the folder and its project there.
+    known: str, link: str, root: str, home: str, looked: bool
+    /// This change's number, the thread that makes it and since when. `idle` is when that thread was first seen to rest.
+    id: str, thread: str, since: i64, idle: i64, title: str
+}
+
+pub fn Graft.new() -> Graft { Graft { step: "", words: "", wrong: "", hunting: 0, label: "", spot: "", about: "", known: "", link: "", root: "", home: "", looked: false, id: "", thread: "", since: 0, idle: 0, title: "" } }
+
+/// How the threads that change Blood Code are called. A new thread never starts from one of them.
+pub const GRAFT_TITLE: str = "Blood Code: "
+
+/// The first line of AGENTS.md says which folder this is.
+priv const GRAFT_MARK: str = "# Working on Blood Code"
+
+priv fn App.graft_id(s: App) -> str { "g${s.now}-${s.next}" }
+
+/// The number of the machine the source is on among the other ones. `MAX` for the one in use, or one that is not connected.
+priv fn App.graft_at(s: App) -> u64 { for k in 0..s.fleet.links.len() { if s.fleet.links[k].id == s.graft.link { return k } }; std.u64.MAX }
+
+/// Asks the machine the source is on.
+priv fn App.graft_ask(mut s: App, kind: str, tag: str, payload: str) {
+    if s.graft.link.is_empty() { let _ = s.ask(kind, tag, payload); return }
+    let k = s.graft_at()
+    if k != std.u64.MAX { s.fleet_ask(k, kind, tag, payload) }
+}
+
+priv fn App.graft_far(s: App) -> bool { if s.graft.link.is_empty() { return s.lost }; let k = s.graft_at(); k == std.u64.MAX || s.fleet.links[k].tie != .Up }
+
+/// The thread that makes the change.
+priv fn App.graft_seat(s: App) -> Option<Thread> {
+    if s.graft.thread.is_empty() { return .None }
+    if s.graft.link.is_empty() { let t = s.thread_at(s.graft.thread); return if t == std.u64.MAX { .None } else { .Some(s.threads[t].clone()) } }
+    let k = s.graft_at()
+    if k == std.u64.MAX { return .None }
+    let t = s.fleet.links[k].thread_at(s.graft.thread)
+    if t == std.u64.MAX { .None } else { .Some(s.fleet.links[k].threads[t].clone()) }
+}
+
+/// Starts over, but remembers where the page comes from.
+priv fn App.graft_clear(mut s: App) { let known = s.graft.known.clone(); s.graft = Graft.new(); s.graft.known = known }
+
+/// Looks for the source on every machine that answers: in the folder this page was built from, or among the projects when that is not known.
+priv fn App.graft_hunt(mut s: App) {
+    if !s.graft.root.is_empty() || s.graft.hunting > 0 { return }
+    s.graft.looked = false
+    let known = s.graft.known.clone()
+    let looks: Vec<(u64, str, str)> = []
+    if known.is_empty() { for p in s.own_projects() { if !p.root.is_empty() { looks.push((std.u64.MAX, "|${p.id}", p.root.clone())) } } } else { looks.push((std.u64.MAX, "|", known.clone())) }
+    for k in 0..s.fleet.links.len() {
+        let l: view Tether = s.fleet.links[k]
+        if l.tie != .Up { continue }
+        if known.is_empty() { for p in l.projects { if !p.root.is_empty() { looks.push((k, "${l.id}|${p.id}", p.root.clone())) } } } else { looks.push((k, "${l.id}|", known.clone())) }
+    }
+    for (k, id, cwd) in looks {
+        s.graft.hunting += 1
+        let ask = "{\"cwd\":${quote(cwd)},\"relativePath\":\"AGENTS.md\",\"allowMissing\":true}"
+        if k == std.u64.MAX { let _ = s.ask("graft:look:$id", "projects.readFile", ask) } else { s.fleet_ask(k, "graft:look:$id", "projects.readFile", ask) }
+    }
+    if s.graft.hunting == 0 { s.graft.looked = true }
+}
+
+/// The source is on machine `link`, in project `id`, or in the known folder when `id` is empty.
+priv fn App.graft_found(mut s: App, link: str, id: str) {
+    s.graft.link = link.clone()
+    let k = s.graft_at()
+    let root = s.graft.known.clone()
+    let home = ""
+    for p in if k == std.u64.MAX { s.projects } else { s.fleet.links[k].projects } { if if id.is_empty() { p.root == root } else { p.id == id } { home = p.id.clone(); root = p.root.clone() } }
+    s.graft.home = home
+    s.graft.root = root
+}
+
+/// Writes down what must outlive the page, which starts again when the change is live.
+priv fn App.graft_keep(mut s: App) {
+    let g: view Graft = s.graft
+    let text = if g.step.is_empty() { "" } else { "{\"step\":${quote(g.step)},\"label\":${quote(g.label)},\"spot\":${quote(g.spot)},\"id\":${quote(g.id)},\"thread\":${quote(g.thread)},\"since\":${g.since},\"title\":${quote(g.title)},\"about\":${quote(g.about)},\"link\":${quote(g.link)},\"root\":${quote(g.root)},\"home\":${quote(g.home)}}" }
+    s.dom.tell('J', "graft-keep", text)
+}
+
+/// What the agent is told. The reader's own words come first.
+pub fn App.graft_brief(s: App) -> str {
+    let g: view Graft = s.graft
+    let at = if g.about.is_empty() { "The reader pointed at nothing in particular: it is about the whole interface." } else { "The reader pointed at: ${g.label}\n${g.about}" }
+    "${g.words.trim()}\n\n---\nThis is a change to Blood Code, the interface I am using right now. Its source is this folder.\n\n$at\n\n1. Run `./tools/graft.sh begin`.\n2. Find what draws it: search src/ and shell/ for its data-act, aria-label or classes. AGENTS.md explains the layout, look.blood holds the colours, parts*.blood are generated by tools/parts.*.js. Change what I asked for and nothing else. It must work in dark and light, and be easy to see: check any colour you add against what is behind it, which is given above.\n3. Run `./tools/graft.sh apply ${g.id} \"what changed, in at most six words\"`. It checks, tests, starts and publishes the change, and my page reloads by itself. If it reports a problem, fix that and run it again. Never write into dist/ yourself.\n4. I am watching and can undo it, so be quick: publish as soon as it is right, without opening a browser or taking screenshots. Then answer in one or two sentences. If it cannot be done, say why and publish nothing."
+}
+
+/// Starts the agent, or goes on with the one that made the change before.
+priv fn App.graft_send(mut s: App) {
+    if s.graft.words.trim().is_empty() { s.graft.wrong = "Say what should be different."; return }
+    if s.graft.root.is_empty() { return }
+    if s.graft_far() { s.graft.wrong = "That machine does not answer right now."; return }
+    s.graft.id = s.graft_id()
+    s.graft.since = s.now
+    s.graft.idle = 0
+    s.graft.title = ""
+    s.graft.wrong = ""
+    s.graft.step = "work"
+    let id = s.graft.id.clone()
+    if s.graft_seat() is .Some(t) { if !t.archived {
+        let mode = if t.run.is_empty() { "start_immediately" } else { "queue_after_active" }
+        let text = quote(s.graft_brief())
+        s.graft_ask("graft:launch:$id", "orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":${quote(s.graft.thread)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$id\",\"text\":$text,\"attachments\":[],\"dispatchMode\":{\"type\":\"$mode\"}}")
+        s.graft_keep()
+        return
+    } }
+    s.graft.thread = ""
+    // An agent works in a project, so the folder becomes one first.
+    if s.graft.home.is_empty() { s.graft_ask("graft:made:project-$id", "projects.mutate", "{\"type\":\"project.create\",\"commandId\":\"c-$id\",\"projectId\":\"project-$id\",\"title\":\"Blood Code\",\"workspaceRoot\":${quote(s.graft.root)},\"createWorkspaceRootIfMissing\":false,\"defaultModelSelection\":null}") } else { s.graft_launch() }
+    s.graft_keep()
+}
+
+priv fn App.graft_launch(mut s: App) {
+    let id = s.graft.id.clone()
+    let text = quote(s.graft_brief())
+    let line = "$GRAFT_TITLE${s.graft.words.trim().replace("\n", " ")}"
+    let title: str = if line.len() > 60 { std.text.from_utf8_lossy(std.bytes.of_str(line)[0..60]) } else { line }
+    let (model, _) = s.graft_agent()
+    s.graft_ask("graft:launch:$id", "orchestration.launchThread", "{\"commandId\":\"$id\",\"creationSource\":\"web\",\"projectId\":${quote(s.graft.home)},\"title\":${quote(title)},\"generateTitle\":false,\"modelSelection\":$model,\"runtimeMode\":${quote(s.access_new())},\"interactionMode\":\"default\",\"workspaceStrategy\":{\"type\":\"root\"},\"initialMessage\":{\"messageId\":\"m-$id\",\"text\":$text,\"attachments\":[]}}")
+}
+
+/// The agent that will do it, as the machine takes it and as the reader reads it: the one a message here would go to, or the last one used on the other machine.
+priv fn App.graft_agent(s: App) -> (str, str) {
+    let k = s.graft_at()
+    if k != std.u64.MAX && !s.graft.link.is_empty() {
+        let (at, pick, name) = (-1i64, "", "")
+        for t in s.fleet.links[k].threads { if t.relation.is_empty() && !t.selection.is_empty() && t.active_at() > at { at = t.active_at(); pick = t.selection.clone(); name = model_said(t.model) } }
+        if !pick.is_empty() { return (pick, "$name on ${s.fleet_name(s.graft.link)}") }
+    }
+    let p = s.pick_now()
+    let name = if s.models.get_view("${p.agent}/${p.model}") is .Some(m) { m.name.clone() } else { p.model.clone() }
+    (p.json(), name)
+}
+
+/// Puts back what was there before the change, in the page and in the source.
+priv fn App.graft_undo(mut s: App) {
+    let .Some(t) = s.graft_seat() else { s.say("The thread that made this change is not here, so it cannot be put back from here."); return }
+    let root = s.graft.root.clone()
+    if s.graft.link.is_empty() { let p = s.project(t.project); if p != std.u64.MAX { root = s.projects[p].root.clone() } }
+    if root.is_empty() || s.graft_far() { s.say("The machine that made this change does not answer right now."); return }
+    let from = s.graft.id.clone()
+    s.graft.id = "u${from}"
+    s.graft.step = "undo"
+    s.graft.since = s.now
+    let thread = quote(s.graft.thread)
+    if !s.graft.link.is_empty() {
+        // Another machine's shell cannot be watched from here, so its agent does it.
+        let id = s.graft.id.clone()
+        s.graft_ask("graft:back:$from", "orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":$thread,\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$id\",\"text\":\"Put the last change back: run `./tools/graft.sh undo $id` and nothing else.\",\"attachments\":[],\"dispatchMode\":{\"type\":\"start_immediately\"}}")
+        s.graft_keep()
+        return
+    }
+    let _ = s.ask("graft:shell:$from", "terminal.attach", "{\"threadId\":$thread,\"terminalId\":\"graft-$from\",\"cwd\":${quote(root)},\"cols\":100,\"rows\":30,\"restartIfNotRunning\":true}")
+    s.graft_keep()
+}
+
+/// Reads what the page wrote down before it started again, and which change it was built with.
+priv fn App.graft_was(mut s: App, raw: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let g = Graft.new()
+    text(c, "step", mut g.step)?
+    text(c, "label", mut g.label)?
+    text(c, "spot", mut g.spot)?
+    text(c, "about", mut g.about)?
+    text(c, "id", mut g.id)?
+    text(c, "thread", mut g.thread)?
+    text(c, "title", mut g.title)?
+    text(c, "link", mut g.link)?
+    text(c, "root", mut g.root)?
+    text(c, "home", mut g.home)?
+    g.since = c.i64_or("since", 0)?
+    g.known = s.graft.known.clone()
+    s.graft = move g
+    s.graft_live(c.str_or("live", "")?, c.str_or("liveTitle", "")?, c.str_or("liveState", "")?)
+}
+
+/// The page now is, or on disk now is, the build with this change in it.
+priv fn App.graft_live(mut s: App, id: str, title: str, how: str) {
+    if s.graft.step == "work" && id == s.graft.id && !id.is_empty() {
+        s.graft.step = "done"
+        s.graft.title = title.clone()
+        s.graft_keep()
+        s.dom.tell('J', "graft-show", s.graft.spot)
+    } else if s.graft.step == "undo" && id == s.graft.id {
+        s.graft.step = if how == "stuck" { "stuck" } else { "undone" }
+        s.graft_keep()
+        s.dom.tell('J', "graft-show", s.graft.spot)
+    }
+}
+
+/// True when the event was one of these.
+pub fn App.graft_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("graft") { return false }
+    match name {
+        "graft-pick" => {
+            s.close_layer()
+            if s.graft.step == "work" || s.graft.step == "undo" { s.say("One change at a time. The last one is still being made."); return true }
+            s.graft_clear()
+            s.graft.step = "pick"
+            s.graft_hunt()
+            s.dom.tell('J', "graft-pick", "on")
+        },
+        "graft-spot" => {
+            let cut = value.find("\n") ?? value.len()
+            s.graft.label = value[0..cut].clone()
+            s.graft.about = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+            s.graft.spot = id.clone()
+            s.graft.step = "ask"
+            s.dom.tell('J', "graft-focus", "")
+        },
+        "graft-again" => {
+            s.graft.step = "ask"
+            if s.graft.root.is_empty() { if s.graft_seat() is .Some(t) { let to = t.project.clone(); s.graft_found("", to) }; s.graft_hunt() }
+            s.dom.tell('J', "graft-focus", "")
+        },
+        "graft-words" => { s.graft.words = value.clone(); s.graft.wrong = "" },
+        "graft-root" => { s.graft.known = value.clone() },
+        "graft-send" => s.graft_send(),
+        "graft-undo" => s.graft_undo(),
+        "graft-open" => { let to = s.graft.thread.clone(); if !to.is_empty() { if s.graft.link.is_empty() { s.select(to) } else { let _ = s.fleet_event("fleet-open", "${s.graft.link}/$to", "") } } },
+        "graft-close" => { s.graft_clear(); s.dom.tell('J', "graft-pick", ""); s.graft_keep() },
+        "graft-was" => { let _ = try { s.graft_was(value)?; true } catch { std.json.Bad { .. } => false } },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.graft_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let at = kind.find_from(":", 6) ?? return
+    let id = kind[at + 1..kind.len()].clone()
+    match kind[6..at] {
+        "look" => {
+            if s.graft.hunting > 0 { s.graft.hunting -= 1 }
+            let cut = id.find("|") ?? return
+            if s.graft.root.is_empty() && v.str_or("contents", "")?.starts_with(GRAFT_MARK) { s.graft_found(id[0..cut].clone(), id[cut + 1..id.len()].clone()) }
+            if s.graft.hunting == 0 { s.graft.looked = true }
+        },
+        "made" => { if id == "project-${s.graft.id}" { s.graft.home = id; s.graft_launch(); s.graft_keep() } },
+        "launch" => { if id == s.graft.id { s.graft.words = ""; let made = v.str_or("threadId", "")?; if !made.is_empty() { s.graft.thread = made }; s.graft_keep() } },
+        // A shell nobody watches does not start, so this stays attached. The space keeps the line out of its history.
+        "shell" => {
+            let what = v.str_or("type", "")?
+            if what == "exited" && v.i64_or("exitCode", 0)? != 0 && s.graft.step == "undo" { s.graft.step = "done"; s.graft.id = id.clone(); s.graft_keep(); s.say("It could not be put back. “./tools/graft.sh undo” in Blood Code's folder says why.") }
+            if what != "snapshot" { return }
+            let _ = s.ask("graft:typed:$id", "terminal.write", "{\"threadId\":${quote(s.graft.thread)},\"terminalId\":\"graft-$id\",\"data\":\" ./tools/graft.sh undo u$id; exit\\r\"}")
+        },
+        _ => {},
+    }
+}
+
+/// A request of ours ended. True when nothing more has to be said about it.
+pub fn App.graft_ended(mut s: App, kind: str, failed: bool, why: str) -> bool {
+    if !kind.starts_with("graft:") || !failed { return false }
+    if kind.starts_with("graft:look") {
+        if s.graft.hunting > 0 { s.graft.hunting -= 1 }
+        if s.graft.hunting == 0 { s.graft.looked = true }
+        return true
+    }
+    if kind.starts_with("graft:launch") || kind.starts_with("graft:made") { s.graft.step = "ask"; s.graft.wrong = if why.is_empty() { "The agent could not be started." } else { why.clone() }; s.graft_keep(); return true }
+    if s.graft.step == "undo" { s.graft.step = "done"; s.graft_keep() }
+    false
+}
+
+// The page
+
+/// The entry in the sidebar, after Usage and made like it.
+pub fn graft_frame(frame: str) -> str {
+    let at = frame.find("aria-label=\"Usage\"") ?? return frame.clone()
+    let from = frame[0..at].rfind("<li") ?? return frame.clone()
+    let end = (frame.find_from("</li>", at) ?? return frame.clone()) + 5
+    let art = frame.find_from("<svg", at) ?? return frame.clone()
+    let shut = (frame.find_from("</svg>", art) ?? return frame.clone()) + 6
+    "${frame[0..end]}${frame[from..at]}aria-label=\"Change Blood Code\" title=\"Change Blood Code (⌥⌘G)\" data-act=\"graft-pick\">${icon("brush", "")}${frame[shut..end]}${frame[end..frame.len()]}"
+}
+
+priv fn graft_button(act: str, name: str, strong: bool) -> str { "<button type=\"button\" class=\"shrink-0 cursor-pointer rounded-md px-2 py-1 font-medium hover:bg-accent ${if strong { "text-foreground" } else { "text-muted-foreground" }}\" data-act=\"$act\">$name</button>" }
+
+priv fn App.graft_pill(s: App, tone: str, text: str, buttons: str) -> str {
+    "<div data-graft=\"$tone\" role=\"status\" class=\"dropdown-glass flex items-center gap-2 rounded-xl py-2 ps-3 pe-2 text-sm text-foreground\"><i aria-hidden=\"true\"></i><span class=\"min-w-0 truncate pe-1\">$text</span>$buttons</div>"
+}
+
+pub fn App.v_graft(s: App) -> str {
+    let g: view Graft = s.graft
+    let what = esc(if g.label.is_empty() { "the interface" } else { g.label })
+    match g.step {
+        "pick" => s.graft_pill("pick", "Point at what should be different", "${graft_button("graft-spot", "The whole interface", true)}${graft_button("graft-close", "Cancel", false)}"),
+        "ask" => s.v_graft_box(what),
+        "work" => {
+            if s.graft_seat() is .Some(t) { if t.mood() is .Approval || t.mood() is .Question { return s.graft_pill("wait", "The agent changing $what needs your answer", graft_button("graft-open", "Answer", true)) } }
+            if g.idle > 0 && s.now - g.idle > 4000 { return s.graft_pill("off", "The agent stopped without changing $what", "${graft_button("graft-open", "See why", true)}${graft_button("graft-close", "Dismiss", false)}") }
+            // While it goes well nothing is said: the thread is in the sidebar, and the page tells when the change is live.
+            ""
+        },
+        "done" => s.graft_pill("done", esc(if g.title.is_empty() { "Your change is live" } else { g.title }), "${graft_button("graft-undo", "Undo", true)}${graft_button("graft-again", "Change more", true)}${graft_button("graft-close", "Keep", false)}"),
+        "undo" => s.graft_pill("work", "Putting it back", if s.now - g.since > 20000 { graft_button("graft-close", "Dismiss", false) } else { "" }),
+        "undone" => s.graft_pill("done", "It is as it was before", graft_button("graft-close", "Done", false)),
+        "stuck" => s.graft_pill("off", "This page is as it was. Its source changed again since, so the change is still in there.", "${graft_button("graft-open", "Open thread", true)}${graft_button("graft-close", "Dismiss", false)}"),
+        _ => "",
+    }
+}
+
+/// Where the reader says it. Next to what was pointed at, or in the middle for the whole interface.
+priv fn App.v_graft_box(s: App, what: str) -> str {
+    let g: view Graft = s.graft
+    let lost = g.root.is_empty() && g.looked
+    let place = if g.spot.is_empty() { "position:fixed;left:50%;top:30%;width:380px;translate:-50% 0" } else { s.beside(380, 190, true) }
+    let h = std.bytes.Bytes.new()
+    h.push_str("<form data-graft-box data-submit=\"graft-send\" role=\"dialog\" aria-label=\"Change $what\" class=\"dropdown-glass rounded-xl p-3 text-sm text-foreground\" style=\"$place\"><p class=\"truncate font-medium\">Change $what</p>")
+    h.push_str("<textarea data-input=\"graft-words\" rows=\"3\" aria-label=\"What should be different\" placeholder=\"What should be different?\">${esc(g.words)}</textarea>")
+    if lost { h.push_str("<p role=\"alert\" class=\"pb-2 text-muted-foreground\">Blood Code's source is on a machine this page is not connected to. Connect that machine, then point again.</p>") }
+    let (_, agent) = s.graft_agent()
+    let note = if !g.wrong.is_empty() { "<span role=\"alert\" class=\"text-error-foreground\">${esc(g.wrong)}</span>" } else if lost { "" } else if g.root.is_empty() { "<span class=\"truncate text-xs text-muted-foreground\">Looking for the source</span>" } else { "<span class=\"truncate text-xs text-muted-foreground\">${esc(agent)}</span>" }
+    let go = if lost { "<button type=\"button\" data-act=\"machine\" class=\"rounded-md px-2 py-1 font-medium hover:bg-accent\">Connect a machine</button>" } else { "<button type=\"submit\" ${if g.root.is_empty() { "disabled" } else { "" }}>Change it</button>" }
+    h.push_str("<div class=\"g-row\">$note<button type=\"button\" data-act=\"graft-close\" class=\"rounded-md px-2 py-1 font-medium text-muted-foreground hover:bg-accent\">Cancel</button>$go</div></form>")
+    h.to_str() ?? ""
+}
+
+/// Notices when the agent rests, and tells the page to look for the new build while one is due.
+pub fn App.graft_paint(mut s: App) {
+    if s.graft.step == "work" {
+        let rests = if s.graft_seat() is .Some(t) { !(t.mood() is .Working) && !(t.mood() is .Connecting) && !(t.mood() is .Waiting) && t.finished > s.graft.since } else { false }
+        if !rests { s.graft.idle = 0 } else if s.graft.idle == 0 { s.graft.idle = s.now }
+    }
+    s.dom.paint("graft", s.v_graft())
+}

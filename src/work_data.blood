@@ -1,0 +1,242 @@
+/// Pull requests and issues as the server tells them, and the rules their lists follow. No views here.
+namespace hemo
+
+@derive(std.Json)
+pub struct Actor { login: str, name: Option<str>, avatarUrl: Option<str>, isBot: Option<bool> }
+
+@derive(std.Json)
+pub struct Tag { name: str, color: Option<str>, description: Option<str> }
+
+@derive(std.Json)
+pub struct Pull {
+    provider: str, host: str, projectId: str, projectTitle: str, repository: str, number: i64, title: str, url: str, author: Option<Actor>
+    headBranch: str, baseBranch: str, state: str, isDraft: bool, mergeability: str, additions: i64, deletions: i64, createdAt: str, updatedAt: str
+    viewerReviewRequested: bool, labels: Vec<Tag>, reviewDecision: Option<str>, checksState: Option<str>, visibility: Option<str>, stack: Option<StackSpot>
+}
+
+/// A place pull requests are read from, and what it lets this reader do.
+@derive(std.Json)
+pub struct Forge { host: str, kind: str, searchesOnHost: Option<bool>, actions: Option<Vec<str>>, configured: Option<bool>, detail: Option<str> }
+
+@derive(std.Json)
+pub struct Unread { projectId: str, projectTitle: str, message: str }
+
+@derive(std.Json)
+pub struct PullPage { providers: Vec<Forge>, entries: Vec<Pull>, errors: Vec<Unread>, truncated: bool }
+
+/// What the list is narrowed to besides its text. Empty means anything.
+@derive(std.Json)
+pub struct Narrow { labels: Vec<Vec<str>>, excluded: Vec<str>, author: str, draft: str, review: str, checks: str }
+
+pub fn Narrow.none() -> Narrow { Narrow { labels: [], excluded: [], author: "", draft: "", review: "", checks: "" } }
+
+pub fn Narrow.any(n: Narrow) -> bool { !n.labels.is_empty() || !n.excluded.is_empty() || !n.author.is_empty() || !n.draft.is_empty() || !n.review.is_empty() || !n.checks.is_empty() }
+
+/// The fields in the order T3 Code sends them.
+pub fn Narrow.json(n: Narrow) -> str {
+    let out: Vec<str> = []
+    if !n.draft.is_empty() { out.push("\"draft\":${quote(n.draft)}") }
+    if !n.review.is_empty() { out.push("\"review\":${quote(n.review)}") }
+    if !n.labels.is_empty() { out.push("\"labels\":${std.json.encode<Vec<Vec<str>>>(n.labels)}") }
+    if !n.excluded.is_empty() { out.push("\"excludedLabels\":${std.json.encode<Vec<str>>(n.excluded)}") }
+    if !n.author.is_empty() { out.push("\"author\":${quote(n.author)}") }
+    if !n.checks.is_empty() { out.push("\"checks\":${quote(n.checks)}") }
+    "{${joined(out, ",")}}"
+}
+
+pub fn joined(list: Vec<str>, by: str) -> str {
+    let out = ""
+    for i in 0..list.len() { if i > 0 { out.push(by) }; out.push(list[i]) }
+    out
+}
+
+/// What the reader typed, split at spaces outside quotes.
+priv fn query_words(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let quoted = false
+    for c in raw.chars() {
+        if c == '"' { quoted = !quoted; now.push_char(c) } else if (c == ' ' || c == '\t' || c == '\n') && !quoted { if !now.is_empty() { out.push(now.clone()) }; now = "" } else { now.push_char(c) }
+    }
+    if !now.is_empty() { out.push(now) }
+    out
+}
+
+priv fn work_unquoted(t: str) -> str { let plain = t.replace("\"", ""); plain.trim().clone() }
+
+priv fn name_list(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in t.split(",") { let n = work_unquoted(p); if !n.is_empty() && !out.contains(n) { out.push(n) } }
+    out
+}
+
+const IGNORED: str = " archived assignee base closed commenter comments created head in interactions involves language linked mentions merged milestone no org project reactions repo review-involves review-requested reviewed-by sort state team team-review-requested team-review-requested-user updated user user-review-requested "
+
+/// Reads `label:bug -label:docs author:me is:draft review:approved checks:failing words` the way T3 Code does.
+pub fn read_query(raw: str) -> (str, Narrow) {
+    let n = Narrow.none()
+    let words: Vec<str> = []
+    let author_set = false
+    for t in query_words(raw) {
+        let not = t.starts_with("-")
+        let from: u64 = if not { 1 } else { 0 }
+        let colon = t.find(":") ?? 0
+        let key = if colon > from { lower(t[from..colon].clone()) } else { "" }
+        let value = if colon > from { work_unquoted(t[colon + 1..t.len()]) } else { "" }
+        let low = lower(value)
+        let known = !value.is_empty() && !key.is_empty() && key.byte(0) >= 'a' && key.byte(0) <= 'z'
+        if !known { words.push(if t.starts_with("\"") && t.ends_with("\"") && t.len() > 1 { work_unquoted(t) } else { t.clone() }); continue }
+        if key == "label" {
+            let list = name_list(t[colon + 1..t.len()])
+            if not { for l in list { n.excluded.push(l.clone()) } } else { n.labels.push(list) }
+        } else if key == "author" {
+            if not { continue }
+            let login: str = if value.starts_with("@") && low != "@me" { value[1..value.len()].clone() } else { value.clone() }
+            if !author_set { n.author = login; author_set = true } else if lower(n.author) != lower(login) { n.author = "" }
+        } else if key == "draft" && (low == "true" || low == "false") { n.draft = if (low == "true") != not { "only" } else { "hide" } }
+        else if key == "is" { if low == "draft" { n.draft = if not { "hide" } else { "only" } } }
+        else if key == "review" && review_of(low).len() > 0 { if !not { n.review = review_of(low) } }
+        else if (key == "checks" || key == "status") && (low == "pending" || checks_of(low).len() > 0) { if !not && low != "pending" { n.checks = checks_of(low) } }
+        else if key == "review" || key == "checks" || key == "status" || key == "draft" || value.starts_with("/") { words.push(t.clone()) }
+        else if IGNORED.contains(" $key ") || (key == "type" && low == "pr") { continue }
+        else if not { n.excluded.push(work_unquoted(t[1..t.len()])) } else { n.labels.push([work_unquoted(t)]) }
+    }
+    (joined(words, " "), n)
+}
+
+priv fn review_of(v: str) -> str { match v { "approved" => "approved", "changes_requested" => "changes-requested", "changes-requested" => "changes-requested", "required" => "review-required", "review-required" => "review-required", "none" => "none", _ => "" } }
+
+priv fn checks_of(v: str) -> str { match v { "success" => "passing", "passing" => "passing", "failure" => "failing", "failing" => "failing", _ => "" } }
+
+/// What was typed wins over the menu; labels from both apply.
+pub fn both(menu: Narrow, typed: Narrow) -> Narrow {
+    let n = menu.clone()
+    for g in typed.labels { if !n.labels.contains(g) { n.labels.push(g.clone()) } }
+    for l in typed.excluded { if !n.excluded.contains(l) { n.excluded.push(l.clone()) } }
+    if !typed.author.is_empty() { n.author = typed.author.clone() }
+    if !typed.draft.is_empty() { n.draft = typed.draft.clone() }
+    if !typed.review.is_empty() { n.review = typed.review.clone() }
+    if !typed.checks.is_empty() { n.checks = typed.checks.clone() }
+    n
+}
+
+pub fn Pull.login(p: Pull) -> str { if p.author is .Some(a) { a.login.clone() } else { "" } }
+
+pub fn Pull.checks(p: Pull) -> str { p.checksState.clone() ?? "" }
+
+pub fn Pull.review(p: Pull) -> str { p.reviewDecision.clone() ?? "" }
+
+pub fn Pull.size(p: Pull) -> i64 { p.additions + p.deletions }
+
+pub fn Pull.key(p: Pull) -> str { "${p.host}:${p.repository}#${p.number}" }
+
+/// True when the row has every word that was typed.
+pub fn Pull.has(p: Pull, words: str) -> bool {
+    let hay = lower("#${p.number} ${p.title} ${p.repository} ${p.headBranch} ${p.login()}")
+    for w in lower(words).split(" ") { if !w.is_empty() && !hay.contains(w) { return false } }
+    true
+}
+
+priv fn holds(tags: Vec<Tag>, name: str) -> bool { for t in tags { if lower(t.name.trim().clone()) == lower(name.trim().clone()) { return true } }; false }
+
+pub fn Pull.fits(p: Pull, n: Narrow, viewer: str) -> bool {
+    if !n.draft.is_empty() && p.isDraft != (n.draft == "only") { return false }
+    if !n.review.is_empty() && p.review() != (if n.review == "none" { "" } else { n.review.clone() }) { return false }
+    if !n.checks.is_empty() && !p.checks().is_empty() && p.checks() != n.checks { return false }
+    for g in n.labels { let hit = false; for l in g { if holds(p.labels, l) { hit = true } }; if !hit { return false } }
+    for l in n.excluded { if holds(p.labels, l) { return false } }
+    if n.author.is_empty() { return true }
+    let who = lower(n.author)
+    lower(p.login()) == (if who == "me" || who == "@me" { lower(viewer) } else { who })
+}
+
+/// How well a row answers the words, 10 when only the host saw a match.
+pub fn Pull.score(p: Pull, words: str) -> i64 {
+    let need = lower(words.trim().clone())
+    if need.is_empty() { return 0 }
+    let title = lower(p.title)
+    let digits: str = if need.starts_with("#") { need[1..need.len()].clone() } else { need.clone() }
+    if "${p.number}" == digits { return 100 }
+    if title == need { return 90 }
+    if title.contains(need) { return 80 }
+    let some = false
+    let every = true
+    let count: u64 = 0
+    for w in need.split(" ") { if w.is_empty() { continue }; count += 1; if title.contains(w) { some = true } else { every = false } }
+    if count > 1 && every { 70 } else if lower(p.headBranch).contains(need) { 60 } else if lower(p.login()).contains(need) { 50 } else if lower(p.repository).contains(need) { 40 } else if some { 30 } else { 10 }
+}
+
+/// How close to a merge: 0 is ready.
+pub fn Pull.tier(p: Pull) -> i64 {
+    if p.mergeability == "conflicting" { 4 } else if p.state != "open" { 3 } else if p.isDraft { 2 } else if p.checks() == "passing" { if p.review() == "approved" { 0 } else { 1 } } else { 2 }
+}
+
+/// What its author has to do first.
+priv fn Pull.duty(p: Pull) -> i64 {
+    if p.state != "open" { 6 } else if p.mergeability == "conflicting" { 0 } else if p.review() == "changes-requested" { 1 } else if p.checks() == "failing" { 2 } else if p.isDraft { 3 } else if p.checks() == "passing" && p.review() == "approved" { 5 } else { 4 }
+}
+
+priv fn less(a: i64, b: i64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Sorts by the first number, then the second, and so on; the smallest comes first.
+priv fn ranked(list: Vec<Pull>, rank: fn(Pull) -> [i64; 4]) -> Vec<Pull> {
+    let keyed: Vec<(u64, [i64; 4])> = []
+    for i in 0..list.len() { keyed.push((i, rank(list[i]))) }
+    keyed.sort_by { a, b =>
+        for k in 0..4 { let o = less(a.1[k], b.1[k]); if !(o is .Equal) { return o } }
+        less(a.0.to_i64(), b.0.to_i64())
+    }
+    let out: Vec<Pull> = []
+    for (i, _) in keyed { out.push(list[i].clone()) }
+    out
+}
+
+pub fn by_score(list: Vec<Pull>, words: str) -> Vec<Pull> {
+    let keyed: Vec<(i64, i64, u64)> = []
+    for i in 0..list.len() { keyed.push((-list[i].score(words), -iso_ms(list[i].updatedAt), i)) }
+    keyed.sort_by { a, b => if a.0 != b.0 { less(a.0, b.0) } else { less(a.1, b.1) } }
+    [list[k.2].clone() for k in keyed]
+}
+
+pub fn newest(list: Vec<Pull>) -> Vec<Pull> { ranked(list, { p => [-iso_ms(p.updatedAt), 0, 0, 0] }) }
+
+priv fn yes_no(b: bool) -> i64 { if b { 0 } else { 1 } }
+
+/// One group in the order the reader chose. `role` is `authored`, `reviewing` or `all`.
+pub fn arrange(list: Vec<Pull>, sort: str, role: str) -> Vec<Pull> {
+    match sort {
+        "ready" => ranked(list, { p => [p.tier(), yes_no(p.size() > 0), p.size(), -iso_ms(p.updatedAt)] }),
+        "blocked" => if role == "authored" { ranked(list, { p => [p.duty(), -iso_ms(p.updatedAt), 0, 0] }) } else if role == "reviewing" { ranked(list, { p => [yes_no(p.state == "open"), -iso_ms(p.updatedAt), 0, 0] }) } else { list.clone() },
+        "newest" => ranked(list, { p => [-iso_ms(p.createdAt), -iso_ms(p.updatedAt), 0, 0] }),
+        "oldest" => ranked(list, { p => [iso_ms(p.createdAt), -iso_ms(p.updatedAt), 0, 0] }),
+        "largest" => ranked(list, { p => [yes_no(p.size() > 0), -p.size(), -iso_ms(p.updatedAt), 0] }),
+        "smallest" => ranked(list, { p => [yes_no(p.size() > 0), p.size(), -iso_ms(p.updatedAt), 0] }),
+        _ => list.clone(),
+    }
+}
+
+/// What an open pull request waits on: its icon, the icon's tone and the words. Checks say theirs behind a click.
+pub struct Wait { icon: str, tone: str, words: str, checks: bool }
+
+pub const GREEN: str = "text-emerald-600 dark:text-emerald-300/90"
+pub const GREY: str = "text-zinc-500 dark:text-zinc-400/80"
+
+pub fn Pull.waits(p: Pull) -> Option<Wait> {
+    if p.state != "open" { return .None }
+    let checks = p.checks()
+    let review = p.review()
+    if checks == "failing" { return .Some(Wait { icon: "circle-x", tone: "text-destructive", words: "Checks failing", checks: true }) }
+    if p.mergeability == "conflicting" { return .Some(Wait { icon: "triangle-alert", tone: "text-destructive", words: "Conflicts with ${p.baseBranch}", checks: false }) }
+    if review == "changes-requested" { return .Some(Wait { icon: "user-round-x", tone: "text-amber-600/90 dark:text-amber-400/80", words: "Changes requested", checks: false }) }
+    if p.isDraft { return .Some(Wait { icon: "git-pull-request-draft", tone: GREY, words: "Draft", checks: false }) }
+    if p.viewerReviewRequested { return .Some(Wait { icon: "eye", tone: "", words: "Your review", checks: false }) }
+    if checks == "pending" { return .Some(Wait { icon: "circle-dot", tone: "text-amber-600 dark:text-amber-400/90", words: "Checks running", checks: true }) }
+    if review == "review-required" { return .Some(Wait { icon: "user-round", tone: "text-muted-foreground/60", words: "Review required", checks: false }) }
+    if review == "approved" { return .Some(if checks.is_empty() { Wait { icon: "user-check", tone: GREEN, words: "Approved", checks: false } } else { Wait { icon: "circle-check", tone: GREEN, words: "Ready to merge", checks: true } }) }
+    if checks.is_empty() { .None } else { .Some(Wait { icon: "circle-check", tone: GREEN, words: "Checks passing", checks: true }) }
+}
+
+/// The icon and tone of a pull request's state, and its name.
+pub fn state_look(state: str, draft: bool) -> (str, str, str) {
+    if state == "merged" { ("git-merge", "text-violet-600 dark:text-violet-300/90", "Merged") } else if state == "closed" { ("git-pull-request-closed", "text-red-600 dark:text-red-300/90", "Closed") } else if draft { ("git-pull-request-draft", GREY, "Draft") } else { ("git-pull-request-arrow", GREEN, "Open") }
+}

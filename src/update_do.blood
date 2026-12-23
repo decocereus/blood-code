@@ -1,0 +1,496 @@
+/// Updates: what each machine is asked, what it answers, and "update everything" from the first agent to the restart of the app.
+namespace hemo
+
+/// What is read here of a machine's configuration; without the rest it is some kilobytes instead of megabytes.
+priv const UP_SLIM: str = "{\"omitKeybindings\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true,\"providerCatalogDigests\":true,\"modelCapabilityProfiles\":true,\"hostPressure\":true}"
+/// How long a server may take to come back: T3 Code waits as long.
+priv const UP_LATE: i64 = 1920000
+priv const UP_COUNT: i64 = 5000
+
+priv fn up_agents(mut list: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = "["
+    while list.next_elem()? is .Some(a) {
+        out.push(if out.len() > 1 { ",{" } else { "{" })
+        let first = true
+        while a.next_field()? is .Some(f) {
+            let name = std.text.from_utf8_lossy(f.key_raw)
+            if !one_of("instanceId driver enabled version installedVersion displayName checkedAt versionAdvisory compatibilityAdvisory updateState", name) { continue }
+            out.push("${if first { "" } else { "," }}\"$name\":${std.text.from_utf8_lossy(f.value.raw()?)}")
+            first = false
+        }
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+/// The place of a machine in the list, made when it is new.
+priv fn App.up_at(mut s: App, id: str) -> u64 {
+    for i in 0..s.update.places.len() { if s.update.places[i].id == id { return i } }
+    s.update.places.push(UpPlace { id: id.clone(), label: "", agents: "[]", env: "", goes_on: false, denied: "", nightly: true, may: "", stage: "", aim: "", since: 0, why: "", back: 0, wire: "" })
+    s.update.places.len() - 1
+}
+
+/// What a machine says about itself on the stream of its configuration.
+pub fn App.up_heard(mut s: App, id: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let i = s.up_at(id)
+    s.load_heard(id, std.text.from_utf8_lossy(v.raw()?))
+    let fresh = false
+    for name in ["config", "payload"] {
+        let .Some(load) = v.opt_field(name)? else { continue }
+        if !(load.kind()? is .Object) { continue }
+        if load.opt_field("providers")? is .Some(list) { if list.kind()? is .Array { s.update.places[i].agents = up_agents(mut list)? } }
+        if load.opt_field("environment")? is .Some(e) { s.update.places[i].env = std.text.from_utf8_lossy(e.raw()?); fresh = true }
+        for part in ["settings", "set"] {
+            if load.opt_field(part)? is .Some(set) { if set.kind()? is .Object { if set.opt_field("continueThreadsAfterServerUpdate")? is .Some(_) { s.update.places[i].goes_on = set.bool_or("continueThreadsAfterServerUpdate", false)? } } }
+        }
+        if name == "config" {
+            let policy = ""
+            if load.opt_field("managedPolicy")? is .Some(p) { policy = std.text.from_utf8_lossy(p.raw()?) }
+            let who = json_text(policy, "organization")
+            s.update.places[i].denied = if json_text(policy, "limits.updates.mode") == "off" { "${if who.is_empty() { "Your organization" } else { who }} manages T3 Code updates." } else { "" }
+            s.update.places[i].nightly = json_at(policy, "limits.updates.allowNightly") != "false"
+        }
+    }
+    if s.update.seen.is_empty() && id == s.machine_id() {
+        for (_, a) in json_each(s.update.places[i].agents) { let at = json_text(a, "checkedAt"); if at > s.update.seen { s.update.seen = at } }
+    }
+    if fresh { s.dom.tell('J', "up-may", id); s.up_back(i) }
+}
+
+/// A server that was restarting answers again: with the new version it is done.
+priv fn App.up_back(mut s: App, i: u64) {
+    let p: view UpPlace = s.update.places[i]
+    if p.stage != "restarting" { return }
+    let (id, to, now, desk) = (p.id.clone(), p.aim.clone(), p.version(), p.self_update() == "desktop-managed")
+    if now != to && !(desk && version_order(now, to) > 0) {
+        // It may answer once more before it goes, so it is given a moment.
+        s.update.places[i].back = s.now
+        return
+    }
+    s.update.places[i].aim = now
+    s.up_server_end(id, "")
+}
+
+/// The machines to say something about, in the order of the list, with their link. Without a list there is only the one in use.
+pub fn App.up_places(s: App) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..s.update.places.len() {
+        let id: view str = s.update.places[i].id
+        out.push((i, if id == s.machine_id() { std.u64.MAX } else { s.link_of(id) }))
+    }
+    out
+}
+
+pub fn App.up_name(s: App, id: str) -> str { if id == s.machine_id() { s.machine.clone() } else { let n = s.machine_name(id); if n.is_empty() { id.clone() } else { n } } }
+
+/// Whether it can be asked right now.
+pub fn App.up_on(s: App, id: str) -> bool {
+    if id == s.machine_id() { return s.shell > 0 && !s.lost }
+    let k = s.link_of(id)
+    k != std.u64.MAX && s.fleet.links[k].tie == .Up
+}
+
+pub fn App.up_place(s: App, id: str) -> Option<UpPlace> { for p in s.update.places { if p.id == id { return .Some(p.clone()) } }; .None }
+
+/// The version servers should have: the one the app moves to, the app's own, or without the app the one of the machine in use.
+pub fn App.up_target(s: App) -> str {
+    let app: view str = s.update.app
+    if app_step(app) != "none" && json_text(app, "status") != "downloading" { return app_version_to(app) }
+    let own = json_text(app, "currentVersion")
+    if !own.is_empty() { return own }
+    if s.up_place(s.machine_id()) is .Some(p) { p.version() } else { "" }
+}
+
+/// Whether this server is a part of the desktop app around this page and is updated with it.
+pub fn App.up_hosted(s: App, p: UpPlace) -> bool { !s.update.app.is_empty() && !s.desk.near.is_empty() && p.id == s.desk.near && p.self_update() == "desktop-managed" }
+
+pub fn App.up_skipped(s: App, p: UpPlace) -> str { server_skipped(p, s.up_on(p.id), false, s.up_hosted(p), s.up_target()) }
+
+/// What there is to update: agents by machine, and servers.
+pub struct UpPlan { agents: Vec<(str, Vec<str>)>, servers: Vec<str>, rows: Vec<UpLine>, count: u64 }
+/// One line of the question. `app` is "This app", "Server", "Desktop app" or nothing.
+pub struct UpLine { id: str, label: str, app: str, skipped: str, agents: Vec<str> }
+
+pub fn App.up_plan(s: App) -> UpPlan {
+    let plan = UpPlan { agents: [], servers: [], rows: [], count: 0 }
+    let step = app_step(s.update.app)
+    let app = step != "none"
+    let kinds: Vec<str> = []
+    let placed = false
+    for p in s.update.places {
+        let names: Vec<str> = []
+        if s.up_on(p.id) && p.can("providers:manage") {
+            let list = agents_to_update(p.agents)
+            for a in list { let d = json_text(a, "driver"); names.push(driver_name(d)); if !kinds.contains(d) { kinds.push(d) } }
+            if !list.is_empty() { plan.agents.push((p.id.clone(), move list)) }
+        }
+        let why = s.up_skipped(p)
+        let label = s.up_name(p.id)
+        if s.up_hosted(p) {
+            if app { placed = true }
+            if app || !names.is_empty() { plan.rows.push(UpLine { id: p.id.clone(), label, app: if app { "This app" } else { "" }, skipped: "", agents: move names }) }
+            continue
+        }
+        if why.is_empty() { plan.servers.push(p.id.clone()) }
+        if why == "=" && names.is_empty() { continue }
+        plan.rows.push(UpLine { id: p.id.clone(), label, app: if !why.is_empty() { "" } else if p.self_update() == "desktop-managed" { "Desktop app" } else { "Server" }, skipped: if why == "=" { "" } else { why }, agents: move names })
+    }
+    if app && !placed { plan.rows.push(UpLine { id: "", label: "This app", app: "This app", skipped: "", agents: [] }) }
+    plan.count = kinds.len()
+    plan
+}
+
+/// The same agents on several machines count once.
+pub fn App.up_says(s: App) -> str {
+    let plan = s.up_plan()
+    up_sentence("Update", app_step(s.update.app) != "none", plan.servers.len(), plan.count)
+}
+
+pub fn UpPlan.any(p: UpPlan) -> bool { !p.agents.is_empty() || !p.servers.is_empty() }
+
+// Asking
+
+pub fn App.up_ask(mut s: App, id: str, what: str, tag: str, load: str) -> bool {
+    if !s.up_on(id) { return false }
+    let k = if id == s.machine_id() { std.u64.MAX } else { s.link_of(id) }
+    s.fleet_ask(k, "up:$what", tag, load)
+    true
+}
+
+/// Starts the agents of these machines. With `everything` the run tells how it went, otherwise a note does.
+pub fn App.up_agents_go(mut s: App, list: Vec<(str, Vec<str>)>, everything: bool) {
+    if s.up_agents_busy() { return }
+    s.update.runs = []
+    s.update.everything = everything
+    for (id, agents) in list {
+        for a in agents {
+            let (driver, agent) = (json_text(a, "driver"), json_text(a, "instanceId"))
+            let went = s.up_ask(id, "agent:$id\t$driver\t$agent", "server.updateProvider", "{\"provider\":${quote(driver)},\"instanceId\":${quote(agent)}}")
+            s.update.runs.push(UpAgent { place: id.clone(), driver, agent, end: if went { "" } else { "cut" }, line: "" })
+        }
+    }
+    s.up_step()
+}
+
+pub fn App.up_agents_busy(s: App) -> bool { for r in s.update.runs { if r.end.is_empty() { return true } }; false }
+
+/// Looks for newer agents on every machine that may. `from` is "button" or "dialog".
+pub fn App.up_look(mut s: App, from: str) {
+    if s.update.looking > 0 { return }
+    s.update.bad = []
+    s.update.from = from.clone()
+    let ids = [p.id.clone() for p in s.update.places if p.can("providers:manage")]
+    for id in ids { if s.up_ask(id, "look:$id", "server.refreshProviders", "{\"refreshModels\":true}") { s.update.looking += 1 } }
+    if s.update.looking == 0 { s.update.from = "" }
+}
+
+/// Moves one server to the version of the app.
+pub fn App.up_server_go(mut s: App, id: str) {
+    let i = s.up_at(id)
+    if one_of("downloading restarting", s.update.places[i].stage) && !s.update.places[i].stage.is_empty() { return }
+    let to = s.up_target()
+    let p: view UpPlace = s.update.places[i]
+    let live = json_at(p.env, "capabilities.serverSelfUpdateProgress") == "true"
+    s.update.places[i].stage = "downloading"
+    s.update.places[i].aim = to.clone()
+    s.update.places[i].since = s.now
+    s.update.places[i].why = ""
+    if !s.up_ask(id, "server:$id", if live { "server.updateServerWithProgress" } else { "server.updateServer" }, "{\"targetVersion\":${quote(to)}}") { s.up_server_end(id, "This machine is not connected.") }
+}
+
+/// The server's update is over; `why` is empty when it worked.
+priv fn App.up_server_end(mut s: App, id: str, why: str) {
+    let i = s.up_at(id)
+    let to = s.update.places[i].aim.clone()
+    let desk = s.update.places[i].self_update() == "desktop-managed"
+    s.update.places[i].stage = if why.is_empty() { "" } else { "failed" }
+    s.update.places[i].why = why.clone()
+    let label = s.up_name(id)
+    for k in 0..s.update.rows.len() {
+        let r: view UpRow = s.update.rows[k]
+        if r.id != id || !r.server || !r.end.is_empty() { continue }
+        let agent = r.agent_why.clone()
+        s.update.rows[k].end = if why.is_empty() && agent.is_empty() { "done" } else { "failed" }
+        s.update.rows[k].why = if why.is_empty() { agent } else { why.clone() }
+        s.update.rows[k].app = if why.is_empty() { "updated" } else { "failed" }
+        s.up_step()
+        return
+    }
+    s.say(if !why.is_empty() { "$label update failed. $why" } else if desk { "$label updated. Desktop app relaunched on $to." } else { "$label updated. Reconnected on t3@$to." })
+}
+
+priv fn App.up_agent_end(mut s: App, what: str, end: str, line: str) {
+    for k in 0..s.update.runs.len() {
+        let r: view UpAgent = s.update.runs[k]
+        if "${r.place}\t${r.driver}\t${r.agent}" == what { s.update.runs[k].end = end.clone(); s.update.runs[k].line = line.clone() }
+    }
+    if !s.update.everything && !s.up_agents_busy() { let said = agents_said(s.update.runs); if !said.is_empty() { s.say(said) }; s.update.runs = [] }
+    s.up_step()
+}
+
+/// An answer. `what` begins after "up:".
+pub fn App.up_told(mut s: App, what: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let cut = what.find(":") ?? what.len()
+    let rest: str = what[if cut < what.len() { cut + 1 } else { cut }..what.len()].clone()
+    match what[0..cut] {
+        "live" => { s.fleet.hush = true; s.up_heard(rest, v)? },
+        "load" => s.load_told(rest, std.text.from_utf8_lossy(v.raw()?)),
+        "look" => s.up_looked(rest, ""),
+        "agent" => {
+            let parts = [p.clone() for p in rest.split("\t")]
+            if parts.len() < 3 { return }
+            let raw = std.text.from_utf8_lossy(v.raw()?)
+            let (end, line) = agent_end(s.up_name(parts[0]), parts[1], parts[2], raw)
+            s.up_agent_end(rest, end, line)
+        },
+        "server" => {
+            let raw = std.text.from_utf8_lossy(v.raw()?)
+            let i = s.up_at(rest)
+            if json_text(raw, "type") == "progress" { return }
+            let got = if json_text(raw, "type") == "complete" { json_at(raw, "result") } else { raw.clone() }
+            if json_text(got, "targetVersion").is_empty() || s.update.places[i].stage != "downloading" { return }
+            let token = json_text(got, "desktopUpdateToken")
+            s.update.places[i].aim = json_text(got, "targetVersion")
+            if json_text(got, "method") == "desktop-app" && !token.is_empty() { let _ = s.up_ask(rest, "commit:$rest", "server.commitDesktopUpdate", "{\"requestId\":${quote(token)}}") }
+            s.up_leaves(i)
+        },
+        _ => {},
+    }
+}
+
+/// From here on the server is on its own until it answers again.
+priv fn App.up_leaves(mut s: App, i: u64) { s.update.places[i].stage = "restarting"; s.update.places[i].back = 0; s.update.places[i].since = s.now; s.up_step() }
+
+/// True when a refusal was about one of these.
+pub fn App.up_ended(mut s: App, kind: str, why: str) -> bool {
+    let what: str = if kind.starts_with("fleet:") { kind[6..kind.len()].clone() } else { kind.clone() }
+    if !what.starts_with("up:") { return false }
+    let cut = what.find_from(":", 3) ?? what.len()
+    if cut == what.len() { return true }
+    let rest: str = what[cut + 1..what.len()].clone()
+    match what[3..cut] {
+        "load" => s.load_not(rest, why),
+        "look" => s.up_looked(rest, if why.is_empty() { "Refresh failed." } else { why.clone() }),
+        "agent" => {
+            let parts = [p.clone() for p in rest.split("\t")]
+            if parts.len() < 3 { return true }
+            let label = s.up_name(parts[0])
+            s.up_agent_end(rest, "failed", "$label · ${driver_name(parts[1])}: ${if why.is_empty() { "Provider update failed." } else { why.clone() }}")
+        },
+        "server" => { if s.update.places[s.up_at(rest)].stage == "downloading" { s.up_server_end(rest, if why.is_empty() { "Server update failed." } else { why.clone() }) } },
+        "commit" => s.up_server_end(rest, if why.is_empty() { "Server update failed." } else { why.clone() }),
+        _ => {},
+    }
+    true
+}
+
+priv fn App.up_looked(mut s: App, id: str, why: str) {
+    if s.update.looking == 0 { return }
+    if !why.is_empty() { let n = s.up_name(id); s.update.bad.push("$n: $why") }
+    s.update.looking -= 1
+    if s.update.looking > 0 { return }
+    s.update.blind = !s.update.bad.is_empty()
+    if s.update.blind && s.update.from == "button" { let list = up_join(s.update.bad, " "); s.say("Could not check provider updates. $list") }
+    s.update.from = ""
+}
+
+// Everything
+
+pub fn App.up_everything(mut s: App) {
+    let plan = s.up_plan()
+    let step = app_step(s.update.app)
+    if s.up_running() || (!plan.any() && step == "none") { return }
+    let to = s.up_target()
+    s.update.rows = []
+    for (id, _) in plan.agents { s.update.rows.push(UpRow { id: id.clone(), label: s.up_name(id), agents: true, server: false, aim: "", since: s.now, end: "", why: "", agent_why: "", app: "" }) }
+    for id in plan.servers {
+        let at = std.u64.MAX
+        for k in 0..s.update.rows.len() { if s.update.rows[k].id == id { at = k } }
+        if at == std.u64.MAX { s.update.rows.push(UpRow { id: id.clone(), label: s.up_name(id), agents: false, server: true, aim: to.clone(), since: s.now, end: "", why: "", agent_why: "", app: "" }) } else { s.update.rows[at].server = true; s.update.rows[at].aim = to.clone() }
+    }
+    s.update.app_wrong = []
+    s.update.app_to = if step == "none" { "" } else { app_version_to(s.update.app) }
+    s.update.phase = "updating"
+    if step == "download" { s.dom.tell('J', "up-app", "download") }
+    s.up_agents_go(plan.agents, true)
+    s.up_step()
+}
+
+pub fn App.up_running(s: App) -> bool { !s.update.phase.is_empty() }
+
+/// Goes as far as it can: agents, then the server of the same machine, and the app when all servers have let go.
+pub fn App.up_step(mut s: App) {
+    if s.update.phase.is_empty() { return }
+    let start: Vec<str> = []
+    for k in 0..s.update.rows.len() {
+        let id = s.update.rows[k].id.clone()
+        if s.update.rows[k].agents {
+            let (busy, bad) = (false, "")
+            for r in s.update.runs { if r.place == id { if r.end.is_empty() { busy = true } else if r.end == "failed" && bad.is_empty() { bad = r.line.clone() } else if r.end == "cut" && bad.is_empty() { bad = "Provider update interrupted" } } }
+            if busy { continue }
+            s.update.rows[k].agents = false
+            s.update.rows[k].agent_why = bad.clone()
+            if !s.update.rows[k].server { s.update.rows[k].end = if bad.is_empty() { "done" } else { "failed" }; s.update.rows[k].why = bad }
+        }
+        if s.update.rows[k].server && s.update.rows[k].end.is_empty() && s.update.rows[k].app.is_empty() { s.update.rows[k].app = "asked"; s.update.rows[k].since = s.now; start.push(id) }
+    }
+    for id in start { s.up_server_go(id) }
+    if s.update.phase != "updating" { return }
+    let (left, open) = (false, false)
+    for r in s.update.rows { if r.end.is_empty() { open = true; if s.up_row_state(r) != "restarting" { left = true } } }
+    if !s.update.app_to.is_empty() {
+        if !left && app_step(s.update.app) == "install" { s.update.phase = "countdown"; s.update.restart = s.now + UP_COUNT }
+        return
+    }
+    if open { return }
+    let said = s.up_result()
+    let bad = false
+    for r in s.update.rows { if r.end == "failed" { bad = true } }
+    if !bad { s.update.rows = []; s.update.phase = "" } else { s.update.phase = "ended" }
+    s.update.runs = []
+    if !said.is_empty() { s.say(said) }
+}
+
+/// "providers", "waiting", "downloading", "restarting", "done" or "failed".
+pub fn App.up_row_state(s: App, r: UpRow) -> str {
+    if !r.end.is_empty() { return r.end.clone() }
+    if r.agents { return "providers" }
+    if s.up_place(r.id) is .Some(p) { if p.stage == "downloading" || p.stage == "restarting" { return p.stage.clone() } }
+    "waiting"
+}
+
+/// How everything went, in one note.
+pub fn App.up_result(s: App) -> str {
+    let servers: u64 = 0
+    let kinds: Vec<str> = []
+    let bad: Vec<str> = []
+    for w in s.update.app_wrong { bad.push("This app: $w") }
+    for r in s.update.rows { if r.app == "updated" { servers += 1 } else if r.app == "failed" { bad.push("${r.label}: ${r.why}") } }
+    for r in s.update.runs { if r.end == "updated" { if !kinds.contains(r.driver) { kinds.push(r.driver.clone()) } } else if r.end == "failed" { bad.push(r.line.clone()) } }
+    let did = up_sentence("Updated", false, servers, kinds.len())
+    if bad.is_empty() { return if did.is_empty() { did } else { "$did." } }
+    "${if did.is_empty() { "Update failed" } else { did }}. ${up_join(bad, " ")}"
+}
+
+/// Once a second: follows machines that were reached again, sees servers go, and counts down.
+pub fn App.up_tick(mut s: App) {
+    let here = s.machine_id()
+    // The list of machines may come after the first of them said what it is.
+    if !here.is_empty() && s.up_place(here) is .None { for i in 0..s.update.places.len() { if s.update.places[i].id.is_empty() { s.update.places[i].id = here.clone(); s.dom.tell('J', "up-may", here) } } }
+    for k in 0..s.fleet.links.len() {
+        if s.fleet.links[k].tie != .Up { continue }
+        let id = s.fleet.links[k].id.clone()
+        let i = s.up_at(id)
+        let what = "up:live:$id"
+        if (s.fleet.links[k].asks.get(s.update.places[i].wire) ?? "") == what { continue }
+        s.fleet_ask(k, what, "subscribeServerConfig", UP_SLIM)
+        s.update.places[i].wire = "${s.fleet.links[k].next}"
+    }
+    let known = [l.id.clone() for l in s.fleet.links]
+    s.update.places.retain { p => p.id == here || known.contains(p.id) || !p.stage.is_empty() }
+    for i in 0..s.update.places.len() {
+        let (id, stage, since) = (s.update.places[i].id.clone(), s.update.places[i].stage.clone(), s.update.places[i].since)
+        // A socket that closes in the middle is the server going down for its update.
+        if stage == "downloading" && !s.up_on(id) { s.up_leaves(i) }
+        let back = s.update.places[i].back
+        if stage == "restarting" && back > 0 && s.now - back > 60000 && s.up_on(id) { let (to, now) = (s.update.places[i].aim.clone(), s.update.places[i].version()); s.up_server_end(id, "The server came back on t3@$now without the update to t3@$to."); continue }
+        if stage == "restarting" && s.now - since > UP_LATE { let to = s.update.places[i].aim.clone(); s.up_server_end(id, "Could not confirm that the server resumed on t3@$to. Reconnect to check the update outcome.") }
+    }
+    for k in 0..s.update.runs.len() {
+        if s.update.runs[k].end.is_empty() && !s.up_on(s.update.runs[k].place) { let r: view UpAgent = s.update.runs[k]; let what = "${r.place}\t${r.driver}\t${r.agent}"; s.up_agent_end(what, "cut", ""); break }
+    }
+    if s.update.looking > 0 && !s.up_any_on() { s.update.looking = 0; s.update.from = "" }
+    if s.update.phase == "countdown" && s.now >= s.update.restart {
+        s.update.phase = "installing"
+        let (to, said) = (s.update.app_to.clone(), s.up_result())
+        s.dom.tell('J', "up-app", "install\t$to\t$said")
+    }
+}
+
+priv fn App.up_any_on(s: App) -> bool { for p in s.update.places { if s.up_on(p.id) { return true } }; false }
+
+// The desktop app
+
+/// What the app says about its own update.
+pub fn App.up_app(mut s: App, raw: str) {
+    let was = json_text(s.update.app, "status")
+    s.update.app = raw.clone()
+    let now = json_text(raw, "status")
+    // A download that failed leaves the servers to go on without the app.
+    if !s.update.app_to.is_empty() && was == "downloading" && now != "downloading" && app_step(raw) != "install" {
+        let why = json_text(raw, "message")
+        s.up_app_not("Could not download update: ${if why.is_empty() { "An unexpected error occurred." } else { why }}")
+    }
+    s.up_step()
+}
+
+priv fn App.up_app_not(mut s: App, why: str) {
+    if s.update.phase.is_empty() { s.say(why); return }
+    s.update.app_wrong.push(why.clone())
+    s.update.app_to = ""
+    s.update.phase = "updating"
+    s.up_step()
+}
+
+pub fn App.up_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "up-may" => { let i = s.up_at(id); s.update.places[i].may = ",$value,"; s.may_changed() },
+        "up-app" => s.up_app(value),
+        "up-app-not" => s.up_app_not(value),
+        "up-kept" => { if !value.is_empty() { s.say(value) } },
+        "up-agents" => { let plan = s.up_plan(); s.up_agents_go(plan.agents, false) },
+        "menu-up" => s.up_press(),
+        "menu-up-notes" => s.show_layer("up:notes", ""),
+        "up-notes-off" => { if s.kit.layer == "up:notes" { s.close_layer() } },
+        "menu-up-manual" => s.show_layer("up:manual", ""),
+        "up-manual-off" => { let v = json_text(s.update.app, "availableVersion"); s.set_put("d:@manual", quote(v)); s.close_layer() },
+        "menu-up-run" => s.show_layer("up:run", ""),
+        "menu-up-server" => {
+            let .Some(p) = s.up_place(id) else { return true }
+            if p.self_update() == "desktop-managed" { s.show_layer("up:server", id) } else { s.close_layer(); s.up_server_go(id) }
+        },
+        "up-server" => { s.close_layer(); s.up_server_go(id) },
+        "up-command" => {
+            let .Some(p) = s.up_place(id) else { return true }
+            let how = json_at(p.env, "capabilities.serverInstallation")
+            let (code, label) = (server_command(s.up_target(), how), s.up_name(id))
+            s.dom.tell('Y', code, "")
+            s.say(if one_of("npm-global t3-launcher", json_text(how, "kind")) && !how.is_empty() { "Update command copied. Run `$code` on $label, then restart t3 with your usual options." } else { "Relaunch command copied. Stop t3 on $label, then relaunch with `$code` using the same subcommand and options. This does not update an installed t3 command." })
+        },
+        "up-go" => { s.close_layer(); s.up_everything() },
+        "up-install" => { s.close_layer(); let to = app_version_to(s.update.app); s.dom.tell('J', "up-app", "install\t$to\t") },
+        "up-later" => { s.update.phase = "updating"; s.update.app_to = ""; s.close_layer(); s.up_step() },
+        "up-retry" => {
+            let list: Vec<str> = []
+            for k in 0..s.update.rows.len() { if s.update.rows[k].end == "failed" && s.update.rows[k].server { s.update.rows[k].end = ""; s.update.rows[k].why = ""; s.update.rows[k].app = ""; list.push(s.update.rows[k].id.clone()) } }
+            s.close_layer()
+            if !list.is_empty() { s.update.phase = "updating"; s.up_step() }
+        },
+        "up-dismiss" => { s.update.rows = []; s.update.phase = ""; s.close_layer() },
+        "up-news" => { s.close_layer(); s.page_to("settings/providers") },
+        "up-news-off" => { let i = s.up_at(s.machine_id()); if agent_news(s.update.places[i].agents, s.update.seen, s.update.gone) is .Some(n) { for k in n.keys { s.update.gone.push(k.clone()) } } },
+        _ => return s.load_event(name, id),
+    }
+    true
+}
+
+/// The button in the sidebar: asks before several things are done, does the one thing, or looks for news.
+priv fn App.up_press(mut s: App) {
+    if s.up_running() || json_text(s.update.app, "status") == "downloading" { return }
+    let (plan, step) = (s.up_plan(), app_step(s.update.app))
+    let left = false
+    for r in plan.rows { if !r.skipped.is_empty() { left = true } }
+    if plan.any() || (step != "none" && left) {
+        s.show_layer("up:all", "")
+        s.up_look("dialog")
+        if step == "none" && app_can_look(s.update.app) { s.dom.tell('J', "up-app", "look-quiet") }
+        return
+    }
+    if step == "download" { s.dom.tell('J', "up-app", "download-say"); return }
+    if step == "install" { s.show_layer("up:install", ""); return }
+    if app_can_look(s.update.app) { s.dom.tell('J', "up-app", "look") }
+    s.up_look("button")
+}
+
+pub fn app_can_look(app: str) -> bool { !app.is_empty() && !one_of("checking downloading disabled", json_text(app, "status")) }

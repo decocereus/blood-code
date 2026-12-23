@@ -1,0 +1,257 @@
+/// T3 Connect for the machine in use: whether it is linked, what turning a switch changes, and the account's machines this device could open.
+/// The steps between the machine and T3 Connect are in shell/account_link.js.
+namespace hemo
+
+pub struct CloudLink {
+    /// The machine this is about, its link as it says, what this sign-in may do there, and why that could not be read.
+    env: str, id: str, raw: str, can: str, wrong: str, at: i64, busy: bool
+    /// The switch being changed (tunnel, publish, hold, setup), what is wanted, and where it stands: client, confirm, install or link.
+    doing: str, step: str, managed: bool, publish: bool, hold: str
+    /// Why the last change failed, and the most tunnels the account may have when that was the reason.
+    failed: str, limit: i64, used: i64
+    version: str, stage: str, install: u64
+    /// What T3 Connect says of each machine of the account, by id, or "!" and why it could not say.
+    seen: Map<str, str>, seen_at: i64
+    adding: str, beside: bool
+    /// The dialog after a new sign-in: publish, devices or nothing. `fresh` waits until it is known which comes first.
+    setup: str, fresh: bool, expose: bool, tell: bool, approve: bool, never: bool, filled: bool
+    /// The device whose access is to be taken back, once it is asked about, and whether new ones need approval from then on.
+    revoke: str, stricter: bool, deciding: str
+}
+
+pub fn CloudLink.new() -> CloudLink { CloudLink { env: "", id: "", raw: "", can: "", wrong: "", at: 0, busy: false, doing: "", step: "", managed: false, publish: false, hold: "", failed: "", limit: 0, used: -1, version: "", stage: "", install: 0, seen: Map.new(), seen_at: 0, adding: "", beside: false, setup: "", fresh: false, expose: true, tell: true, approve: false, never: false, filled: false, revoke: "", stricter: true, deciding: "" } }
+
+/// Whether other devices reach the machine through T3 Connect. `kind` is what T3 Connect lists for it: a machine linked only to publish keeps an old tunnel in its own notes.
+pub fn tunnel_on(link: str, kind: str) -> bool {
+    let own = json_at(link, "managedTunnelActive")
+    if own.is_empty() || own == "null" { own = json_at(link, "linked") }
+    json_at(link, "linkRevoked") != "true" && own == "true" && (kind.is_empty() || kind == "cloudflare_tunnel")
+}
+
+/// Whether what is wanted needs a new link, which takes more than changing how the present one is used.
+pub fn link_anew(link: str, kind: str, managed: bool, publish: bool) -> bool {
+    (managed || publish) && (json_at(link, "linked") != "true" || json_at(link, "linkRevoked") == "true" || tunnel_on(link, kind) != managed)
+}
+
+/// "Tunnel connected · 4 connections · QUIC"
+pub fn reach_said(r: str) -> str {
+    let out = "Tunnel connected"
+    let n = json_at(r, "readyConnections")
+    if !n.is_empty() && n != "null" { out.push(" · $n connection${if n == "1" { "" } else { "s" }}") }
+    let how = json_text(r, "protocol")
+    if !how.is_empty() { out.push(" · ${match how { "quic" => "QUIC", "http2" => "HTTP2", _ => how }}") }
+    out
+}
+
+/// The part of T3's help that explains why a machine is not reachable.
+pub fn reach_help(cause: str) -> str {
+    let part = match cause {
+        "not_linked" => "sign-in-account-or-link-problems",
+        "edge_unreachable" => "port-7844-is-blocked-on-the-host",
+        "origin_unreachable" | "unexpected_response" => "the-tunnel-works-but-t3-code-does-not-answer",
+        "dns_failed" | "timeout" => "the-t3-connect-address-does-not-resolve-or-answer",
+        _ => "the-hosts-tunnel-is-offline",
+    }
+    "https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#$part"
+}
+
+/// How T3 Connect lists the machine in use: cloudflare_tunnel, manual or nothing.
+pub fn App.link_kind(s: App) -> str {
+    for (_, e) in json_each(json_at(s.connect.acct.pull("envs").raw, "environments")) { if json_text(e, "environmentId") == s.env_id() { return json_text(e, "endpoint.providerKind") } }
+    ""
+}
+
+/// The id the machine in use gives itself; the desktop app calls its own machine something else.
+pub fn App.env_id(s: App) -> str { let l: view CloudLink = s.connect.link; if l.env == s.machine_id() && !l.id.is_empty() { l.id.clone() } else { s.machine_id() } }
+
+pub fn App.link_can(s: App, scope: str) -> bool { let l: view CloudLink = s.connect.link; if l.env == s.machine_id() && !l.can.is_empty() { l.can.contains("\"$scope\"") } else { s.set_can(scope) } }
+
+/// The link of the machine in use, empty while it is not known.
+pub fn App.link_now(s: App) -> str { if s.connect.link.env == s.machine_id() { s.connect.link.raw.clone() } else { "" } }
+
+pub fn App.link_read(mut s: App) {
+    if s.connect.acct.state == "none" { return }
+    let id = s.machine_id()
+    if s.connect.link.env != id && s.connect.link.doing.is_empty() { s.connect.link = CloudLink { env: id.clone(), seen: s.connect.link.seen.clone(), seen_at: s.connect.link.seen_at, setup: s.connect.link.setup.clone(), fresh: s.connect.link.fresh, never: s.connect.link.never, ..CloudLink.new() } }
+    s.connect.link.busy = true
+    s.connect.link.at = s.now
+    s.dom.tell('J', "linkRead", id)
+}
+
+/// After every change, also a failed one: it may have been half done.
+priv fn App.link_again(mut s: App) { s.link_read(); s.acct_pull("envs"); s.acct_pull("chat") }
+
+// Turning a switch
+
+priv fn App.link_fail(mut s: App, why: str, said: str, trace: str) {
+    s.connect.link.doing = ""
+    s.connect.link.step = ""
+    s.connect.link.failed = "$why${if trace.is_empty() { "" } else { " Trace ID: $trace" }}"
+    s.say("Could not update T3 Connect. ${if said.is_empty() { s.connect.link.failed.clone() } else { "$said${if trace.is_empty() { "" } else { " Trace ID: $trace" }}" }}")
+}
+
+/// Makes the link what is wanted. `doing` names the switch, `hold` is empty when it stays as it is.
+pub fn App.link_want(mut s: App, doing: str, managed: bool, publish: bool, hold: str) {
+    if !s.connect.link.doing.is_empty() { return }
+    s.connect.link.failed = ""
+    s.connect.link.limit = 0
+    s.connect.link.used = -1
+    if !s.link_can("relay:read") || !s.link_can("relay:write") { s.link_fail("This connection needs permission to view and manage T3 Connect settings.", "", ""); return }
+    let now = s.link_now()
+    let on = managed || publish
+    if on && now.is_empty() { s.link_fail("Wait until the current T3 Connect settings can be read.", "", ""); return }
+    if on && !s.connect.acct.signed() { s.link_fail("Sign in to T3 Connect before enabling this.", "", ""); return }
+    let anew = link_anew(now, s.link_kind(), managed, publish)
+    if anew && !s.link_can("relay:configure") { s.link_fail("This connection needs the relay configuration permission to configure T3 Connect.", "", ""); return }
+    s.connect.link.doing = doing.clone()
+    s.connect.link.managed = managed
+    s.connect.link.publish = publish
+    s.connect.link.hold = hold.clone()
+    s.dom.tell('J', "linkHold", "")
+    if !on { s.link_pass("unlink") }
+    else if !anew { s.link_pass("prefs") }
+    else if !managed { s.link_pass("link") }
+    // A tunnel needs a program on the machine.
+    else { s.connect.link.step = "client"; let _ = s.ask("conn:relay-client", "cloud.getRelayClientStatus", "{}") }
+}
+
+priv fn App.link_pass(mut s: App, how: str) {
+    let l: view CloudLink = s.connect.link
+    let body = "{\"id\":${quote(l.id)},\"env\":${quote(l.env)},\"how\":\"$how\",\"managed\":${yes(l.managed)},\"publish\":${yes(l.publish)}${if l.hold.is_empty() { "" } else { ",\"hold\":${l.hold}" }}}"
+    s.connect.link.step = "link"
+    s.dom.tell('J', "linkDo", body)
+}
+
+/// What the machine says of the program tunnels need, before and after an install.
+priv fn App.link_client(mut s: App, raw: str, after: bool) {
+    match json_text(raw, "status") {
+        "available" => s.link_pass("link"),
+        "unsupported" => s.link_fail("T3 Code cannot install the relay client automatically on ${json_text(raw, "platform")}-${json_text(raw, "arch")}.", "", ""),
+        _ => if after { s.link_fail("The relay client is still unavailable after installation.", "", "") } else { s.connect.link.step = "confirm"; s.connect.link.version = json_text(raw, "version"); s.show_layer("conn:relay-client", "") },
+    }
+}
+
+/// True while the dialog on screen may not be closed. Closing the question is a no.
+pub fn App.link_holds(mut s: App) -> bool {
+    if s.kit.layer == "conn:setup" { if s.connect.link.doing.is_empty() { s.setup_end() }; return !s.connect.link.doing.is_empty() }
+    if s.kit.layer == "conn:revoke" { return !s.connect.link.deciding.is_empty() }
+    if s.kit.layer != "conn:relay-client" { return false }
+    if s.connect.link.step == "confirm" { s.link_shut(); s.link_fail("Relay client installation was cancelled.", "", "") }
+    s.connect.link.step == "install"
+}
+
+/// The install dialog goes; the one it came from is back.
+priv fn App.link_shut(mut s: App) { if s.kit.layer == "conn:relay-client" { if s.connect.link.setup.is_empty() { s.close_layer() } else { s.show_layer("conn:setup", "") } } }
+
+pub fn App.link_answer(mut s: App, kind: str, raw: str) {
+    if kind == "conn:approval" { s.approve_saved(true); return }
+    if s.connect.link.doing.is_empty() { return }
+    if kind == "conn:relay-client" { s.link_client(raw, false); return }
+    match json_text(raw, "type") {
+        "progress" => { s.connect.link.stage = json_text(raw, "stage") },
+        "complete" => { s.connect.link.install = 0; s.link_shut(); s.connect.link.step = "client"; s.link_client(json_at(raw, "status"), true) },
+        _ => {},
+    }
+}
+
+/// The question about the program, or its install, ended without an answer.
+pub fn App.link_ended(mut s: App, kind: str, why: str) -> bool {
+    if kind == "conn:approval" { s.approve_saved(false); return true }
+    if kind == "conn:relay-client" { if s.connect.link.step == "client" { s.link_fail("Could not check relay client availability.", "", "") }; return true }
+    if kind != "conn:relay-install" { return false }
+    if s.connect.link.step == "install" { s.link_shut(); s.link_fail(if why.is_empty() { "The relay client install completed without a final status." } else { "Could not install the relay client." }, "", "") }
+    true
+}
+
+/// "T3 Connect linked" and what that means.
+pub fn link_said(doing: str, managed: bool, publish: bool, hold: str) -> str {
+    match doing {
+        "tunnel" => if managed { "T3 Connect linked. This environment is available through T3 Connect." } else if publish { "T3 Connect tunnel disabled. The managed tunnel was removed. Agent activity publishing stays on." } else { "T3 Connect unlinked. This environment is no longer available through T3 Connect." },
+        "publish" => if publish { "Agent activity enabled. This environment publishes agent activity to your mobile clients." } else { "Agent activity disabled. This environment will stop publishing agent activity." },
+        "hold" => if hold == "true" { "Webhooks held while offline. T3 Connect keeps webhook requests for up to 24 hours while this environment is offline." } else { "Webhooks no longer held. Requests to an offline environment now fail. Anything already held is still delivered." },
+        _ => "T3 Connect enabled. ${if managed { "This environment is available to your other devices through T3 Connect." } else { "This environment publishes agent activity to your mobile clients." }}",
+    }
+}
+
+pub fn App.link_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("link-") { return false }
+    match name {
+        "link-state" => if id == s.machine_id() {
+            s.connect.link.busy = false
+            s.connect.link.wrong = ""
+            s.connect.link.raw = json_at(value, "state")
+            s.connect.link.can = json_at(value, "can")
+            s.connect.link.id = json_text(value, "id")
+            s.setup_fill()
+            s.setup_begin()
+        },
+        "link-state-no" => if id == s.machine_id() { s.connect.link.busy = false; s.connect.link.wrong = value.clone(); s.setup_begin() },
+        "link-done" => {
+            let l: view CloudLink = s.connect.link
+            let said = link_said(l.doing, l.managed, l.publish, l.hold)
+            let setup = l.doing == "setup"
+            s.connect.link.doing = ""
+            s.connect.link.step = ""
+            if setup { s.connect.link.setup = "devices" }
+            s.say(said)
+            s.link_again()
+        },
+        "link-no" => {
+            let why = json_at(value, "why")
+            let most = json_i64(why, "body.maxTunnels")
+            if json_text(why, "body._tag") == "RelayEnvironmentLinkLimitExceededError" {
+                s.connect.link.doing = ""
+                s.connect.link.step = ""
+                s.connect.link.limit = most
+                s.connect.link.used = if s.connect.acct.tunnels() is .Some(t) { t.0 } else { -1 }
+            } else if why.is_empty() { s.link_fail(json_text(value, "said"), "", json_text(value, "trace")) }
+            else { let r = relay_reason(why); s.link_fail("${json_text(value, "what")}: $r", if json_text(value, "kept").is_empty() && json_at(value, "kept") != "true" { r.clone() } else { "Disconnected here, but T3 Connect still lists it. Remove it in Account." }, json_text(value, "trace")) }
+            s.link_again()
+        },
+        "link-tunnel" => { let now = s.link_now(); s.link_want("tunnel", !tunnel_on(now, s.link_kind()), json_at(now, "publishAgentActivity") == "true", "") },
+        "link-publish" => { let now = s.link_now(); s.link_want("publish", tunnel_on(now, s.link_kind()), json_at(now, "publishAgentActivity") != "true", "") },
+        "link-hold" => { let now = s.link_now(); s.link_want("hold", tunnel_on(now, s.link_kind()), json_at(now, "publishAgentActivity") == "true", yes(json_at(now, "holdWebhooksWhileOffline") != "true")) },
+        "link-install" => if s.connect.link.step == "confirm" { s.connect.link.step = "install"; s.connect.link.stage = "checking"; s.connect.link.install = s.ask("conn:relay-install", "cloud.installRelayClient", "{}") },
+        "link-approval" => s.set_put("s:requireConnectDeviceApproval", yes(s.set_raw("s:requireConnectDeviceApproval") != "true")),
+        "link-allow" => s.link_decide("approve", id, "/api/auth/connect-devices/approve", "{\"pairingLinkId\":${quote(id)}}"),
+        "link-deny" => s.link_decide("deny", id, "/api/auth/pairing-links/revoke", "{\"id\":${quote(id)}}"),
+        "link-revoke" => s.link_part(id),
+        "link-client-off" => if through_connect(s.set_data("access"), id) { s.link_part("session:$id") } else { s.link_revoke("session:$id") },
+        "link-others-off" => if through_connect(s.set_data("access"), "") { s.link_part("others") } else { s.link_revoke("others") },
+        "link-stricter" => { s.connect.link.stricter = !s.connect.link.stricter },
+        "link-revoke-go" => { let of = s.connect.link.revoke.clone(); if !s.connect.link.doing.is_empty() { return true }; if s.connect.link.stricter { s.approve_first(of) } else { s.close_layer(); s.link_revoke(of) } },
+        "link-account" => { s.setup_end(); s.dom.tell('J', "acctOpen", id) },
+        "link-add" => { if s.connect.link.adding.is_empty() { for e in s.connect.acct.environments() { if json_text(e, "environmentId") == id { s.connect.link.adding = id.clone(); for m in s.machines.list { if m.id == id { s.connect.link.beside = true } }; s.dom.tell('J', "linkAdd", "{\"id\":${quote(id)},\"label\":${quote(json_text(e, "label"))}}") } } } },
+        "link-added" => {
+            s.connect.link.adding = ""
+            s.say(if s.connect.link.beside { "T3 Connect route added. $value falls back to T3 Connect when its other routes are unreachable." } else { "Environment added. Connecting to $value through T3 Connect." })
+            s.connect.link.beside = false
+        },
+        "link-added-no" => { s.connect.link.adding = ""; s.connect.link.beside = false; s.say("Could not connect environment. $value") },
+        _ => { return s.link_setup_event(name, id) },
+    }
+    true
+}
+
+priv fn App.link_decide(mut s: App, what: str, id: str, path: str, body: str) { s.set_http("$what:$id", path, body) }
+
+/// Whether a client came through T3 Connect; without an id, whether any other than this one did.
+pub fn through_connect(access: str, id: str) -> bool {
+    for (_, c) in json_each(json_at(access, "clientSessions")) { if json_text(c, "subject") == "cloud-connect" && (if id.is_empty() { json_at(c, "current") != "true" } else { json_text(c, "sessionId") == id }) { return true } }
+    id.is_empty() && !json_each(json_at(access, "connectDevices")).is_empty()
+}
+
+/// While new devices need no approval, one that is sent away signs straight back in, so that is offered first.
+priv fn App.link_part(mut s: App, id: str) {
+    if s.set_raw("s:requireConnectDeviceApproval") != "false" || !s.link_can("access:write") { s.link_revoke(id); return }
+    s.connect.link.revoke = id.clone()
+    s.connect.link.stricter = true
+    s.show_layer("conn:revoke", "")
+}
+
+pub fn App.link_revoke(mut s: App, id: str) {
+    // A signed-in session of a device goes like any other client, the device itself by its key.
+    if id.starts_with("session:") { s.set_http("revoke:${id[8..id.len()]}", "/api/auth/clients/revoke", "{\"sessionId\":${quote(id[8..id.len()].clone())}}") }
+    else if id == "others" { s.set_http("others", "/api/auth/clients/revoke-others", "") }
+    else { s.link_decide("device", id, "/api/auth/connect-devices/revoke", "{\"proofKeyThumbprint\":${quote(id)}}") }
+}

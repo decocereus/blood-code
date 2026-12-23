@@ -1,0 +1,156 @@
+/// Tests of the lines that say what happened to a thread, of what find opens, and of commands that wait for their shell.
+namespace hemo
+
+/// A client that has the thread "a" open with these items. `more` are more fields of the thread in the list.
+priv fn opened_with(more: str, items: str) -> App fails { std.json.Bad } {
+    let s = client("{\"id\":\"a\",\"projectId\":\"p\",\"title\":\"A\",\"status\":\"idle\",\"createdAt\":\"2026-12-23T07:10:00.000Z\"$more}")?
+    s.machine = "Astra"
+    s.menus.place = "here"
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[$items]}}")))?
+    s.render()
+    s
+}
+
+test "a message that carried a thread over reads as one line" {
+    let far = ",\"linkedSender\":{\"threadId\":\"x\",\"environmentId\":\"there\"}"
+    let s = opened_with("", "{\"id\":\"u\",\"type\":\"user_message\",\"ordinal\":1,\"createdBy\":\"agent\",\"messageId\":\"thread:import:0a1b:continue\",\"text\":\"Go on\"$far}")?
+    let html = s.v_user(0)
+    assert html.contains(">Thread moved<") && html.contains("from another machine") && html.contains(">Astra<") && !html.contains("Go on")
+    // The thread it came from is not here, so nothing leads to it.
+    assert !html.contains("Open original thread")
+    let near = opened_with("", "{\"id\":\"u\",\"type\":\"user_message\",\"ordinal\":1,\"createdBy\":\"agent\",\"messageId\":\"thread:import:0a1b:continue\",\"text\":\"Go on\",\"linkedSender\":{\"threadId\":\"a\",\"environmentId\":\"here\"}}")?
+    assert near.v_user(0).contains(">Thread moved from<") && near.v_user(0).contains("aria-label=\"Open original thread\"")
+    assert !is_move("{\"messageId\":\"thread:import:0a1b:continue\"}") && !is_move("{\"messageId\":\"thread:import:zz:continue\"$far}") && !is_move("{\"messageId\":\"m\"$far}")
+}
+
+test "a new session stands over its message" {
+    let s = opened_with("", "{\"id\":\"u\",\"type\":\"user_message\",\"ordinal\":1,\"messageId\":\"m\",\"text\":\"Again\",\"freshContext\":true}")?
+    let html = s.v_user(0)
+    assert (html.find(">New session<") ?? 99999) < (html.find("Again") ?? 0)
+    let plain = opened_with("", "{\"id\":\"u\",\"type\":\"user_message\",\"ordinal\":1,\"messageId\":\"m\",\"text\":\"Again\",\"freshContext\":false}")?
+    assert !plain.v_user(0).contains("New session")
+}
+
+test "a settled or sleeping thread says so once" {
+    let s = opened_with(",\"settledOverride\":\"settled\",\"settledAt\":\"2026-12-23T07:00:00.000Z\"", "")?
+    assert s.has_status() && s.v_status().contains(">Settled 1h ago<") && s.v_status().contains("data-act=\"unsettle\"") && s.v_status().contains(">Un-settle<")
+    assert s.rows().any { r => r.id == "status:" } && !s.talk_top(v_row_frames(s.rows())).contains("status-line")
+    let z = opened_with(",\"snoozedUntil\":\"2026-12-23T09:30:00.000Z\",\"snoozedAt\":\"2026-12-23T07:50:00.000Z\"", "")?
+    assert z.v_status().contains(">Snoozed, 2h left<") && z.v_status().contains(">Wake now<")
+    assert !opened_with("", "")?.has_status()
+    assert wakes_in(30000, 0) == "1m" && wakes_in(3600000, 0) == "1h" && wakes_in(5400000, 0) == "2h" && wakes_in(90000000, 0) == "2d"
+}
+
+test "a workflow opens with its agents and its script" {
+    assert is_script("// one\n/* two */\nexport const meta = {}") && is_script("export const meta={}") && !is_script("Look: export const meta = {}") && !is_script("export const other = 1") && !is_script("// é") && !is_script("")
+    let s = opened_with(",\"lineage\":{\"parentThreadId\":\"top\",\"relationshipToParent\":\"subagent\"}", "{\"id\":\"u\",\"type\":\"user_message\",\"ordinal\":1,\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"messageId\":\"m\",\"text\":\"export const meta = { name: 'x' }\"}")?
+    assert s.opens_flow(0) && told(mut s).contains("orchestration.getThreadProjection")
+    assert s.v_user(0).contains(">Workflow started<")
+    s.flow_answer("${FLOW_ASK}a", "{\"subagents\":[{\"childThreadId\":\"a\",\"status\":\"completed\",\"workflow\":{\"name\":\"review\",\"agents\":[{\"index\":0,\"label\":\"<b>bugs\",\"state\":\"completed\",\"phaseIndex\":0,\"phaseTitle\":\"Find\",\"startedAt\":1000,\"completedAt\":66000,\"prompt\":\"p\",\"result\":\"r\"}]}}]}")
+    let html = s.v_user(0)
+    assert html.contains(">review<") && html.contains("1 agent · 1 done") && html.contains(">1/1<") && html.contains(">1m 05s<") && !html.contains("<b>bugs")
+    assert flow_span(5000) == "5s" && flow_span(3900000) == "1h 05m" && flow_span(-1) == "0s"
+    // Asking is told apart from fetching a file.
+    assert !FLOW_ASK.starts_with(FILE_ASK) && !FILE_ASK.starts_with(FLOW_ASK)
+}
+
+test "code keeps its lines whole when word wrap is off" {
+    let s = App.new()
+    let html = render_reply("```sh\nls\n```\n\nText", "")
+    s.pages.settings.live.acts.wrap = true
+    assert s.code_wrap(html) == html
+    s.pages.settings.live.acts.wrap = false
+    let off = s.code_wrap(html)
+    assert off.contains("data-wrap=\"false\"") && off.contains("Wrap lines") && off.contains("aria-pressed=\"false\"") && !off.contains("Disable line wrap")
+}
+
+test "earlier lines break again when an insight arrives" {
+    let s = opened_with("", "{\"id\":\"m\",\"type\":\"assistant_message\",\"ordinal\":1,\"text\":\"One\\ntwo\\n\\nThree\\n\\nFour\",\"streaming\":true}")?
+    let drawn = s.items[0].drawn
+    s.reply_again(0)
+    assert s.items[0].drawn == drawn
+    s.items[0].text = "One\ntwo\n\nThree\n\n`★ Insight ─────────────────────────────────────`\n- Point"
+    s.items[0].drawn = 3
+    s.reply_again(0)
+    assert s.items[0].drawn == 0
+    s.items[0].drawn = 3
+    s.reply_again(0)
+    assert s.items[0].drawn == 3
+}
+
+test "find opens a folded message and knows a plan by its row" {
+    let s = opened_with("", "{\"id\":\"turn-item:u\",\"type\":\"user_message\",\"ordinal\":1,\"createdBy\":\"agent\",\"creationSource\":\"server\",\"scheduledTaskId\":\"t\",\"messageId\":\"message:u\",\"text\":\"Check it\"}")?
+    assert !s.unfolded.contains("row:turn-item:u")
+    s.find_shows("turn-item:u")
+    assert s.unfolded.contains("row:turn-item:u")
+    let n = s.unfolded.len()
+    s.find_shows("turn-item:u")
+    s.find_shows("other")
+    assert s.unfolded.len() == n
+    assert row_of("message:x") == "turn-item:x" && row_of("x") == "turn-item:message:x" && row_of("turn-item:x") == "turn-item:x"
+}
+
+/// A thread with a new terminal that was asked to run `ls`.
+priv fn asked_to_run() -> App fails { std.json.Bad } {
+    let s = opened_with("", "")?
+    s.term_run("ls\r", false)
+    let key = s.panel.terms.list[0].key()
+    s.term_answer("term-on:$key", std.json.Cursor.new(std.bytes.of_str("{\"type\":\"snapshot\",\"snapshot\":{\"history\":\"\",\"status\":\"running\"}}")))?
+    s.render()
+    let _ = told(mut s)
+    s
+}
+priv fn says(mut s: App, what: str) -> str fails { std.json.Bad } {
+    let key = s.panel.terms.list[0].key()
+    s.term_answer("term-on:$key", std.json.Cursor.new(std.bytes.of_str(what)))?
+    s.render()
+    told(mut s)
+}
+
+test "a command waits until its new shell reads keys" {
+    let s = asked_to_run()?
+    assert s.panel.terms.list[0].hold
+    assert !says(mut s, "{\"type\":\"output\",\"data\":\"Welcome\\r\\n\"}")?.contains("terminal.write")
+    assert says(mut s, "{\"type\":\"output\",\"data\":\"\\u001b[?2004h\"}")?.contains("terminal.write") && !s.panel.terms.list[0].hold
+}
+
+test "a shell without a line editor runs a command once it is quiet" {
+    let s = asked_to_run()?
+    let key = s.panel.terms.list[0].key()
+    let _ = says(mut s, "{\"type\":\"output\",\"data\":\"$$ \"}")?
+    let _ = says(mut s, "{\"type\":\"output\",\"data\":\"more\"}")?
+    // The first quiet was broken by more words.
+    s.event("panel-term-waited", key, "1")
+    assert s.panel.terms.list[0].hold
+    s.event("panel-term-waited", key, "2")
+    assert !s.panel.terms.list[0].hold && told(mut s).contains("terminal.write")
+    let late = asked_to_run()?
+    late.event("panel-term-waited", key, "end")
+    assert told(mut late).contains("terminal.write")
+}
+
+test "Ctrl+C takes a waiting command back, and so does a shell that ends" {
+    let s = asked_to_run()?
+    let key = s.panel.terms.list[0].key()
+    s.event("panel-term-paste", key, "\u{3}")
+    s.render()
+    assert !s.panel.terms.list[0].hold && !told(mut s).contains("ls")
+    let gone = asked_to_run()?
+    let _ = says(mut gone, "{\"type\":\"exited\"}")?
+    // Its terminal may be gone with it.
+    for t in gone.panel.terms.list { assert !t.hold && t.typed.is_empty() }
+    gone.render()
+    assert !told(mut gone).contains("terminal.write")
+}
+
+test "Open diff unfolds the file it leads to, and a turn leaves out a zero" {
+    let f = blank_file("a.txt")
+    f.change = "new"; f.added = 80
+    assert v_file_head(f, true).contains(">+80<") && !v_file_head(f, true).contains(">-0<") && !v_file_head(f).contains("+80")
+    let s = App.new()
+    s.panel.diff.files = [blank_file("a.txt"), blank_file("b.txt")]
+    s.media.seek = "b.txt"
+    s.seek_change()
+    assert s.media.seek.is_empty() && !s.panel.diff.files[0].open && s.panel.diff.files[1].open
+}

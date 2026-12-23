@@ -1,0 +1,155 @@
+// What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
+// What is shown and what may load is decided in src/media*.blood.
+import { extra, hello } from './main.js'
+const app = window.hemo, find = s => document.querySelector(s), bridge = window.desktopBridge
+const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
+const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
+const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0
+// A medium above the reader grows without moving what they read; at the end they stay at the end.
+let scroller, tail = true
+const pane = () => scroller?.isConnected ? scroller : scroller = (() => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e })()
+document.addEventListener('scroll', e => { const s = e.target; if (s === pane()) tail = s.scrollHeight - s.scrollTop - s.clientHeight < 80 }, true)
+const held = f => { const s = pane(), end = tail; f(); if (s && end) s.scrollTop = s.scrollHeight }
+const seen = new WeakMap()
+const on = (kinds, f) => { for (const k of kinds) document.addEventListener(k, e => { if (key(e.target)) f(e.target) }, true) }
+on(['load', 'loadedmetadata', 'durationchange'], e => {
+  if (e.localName === 'video' && e.paused && !e.currentTime && e.readyState < 2 && e.duration > 0 && Number.isFinite(e.duration)) e.currentTime = 0
+  if (e.localName === 'img') fit(e)
+  // A picture that changes its address keeps its place, so this is said once for each address.
+  if (e.localName === 'img' && seen.get(e) === e.src) return
+  seen.set(e, e.src); held(() => tell('media-loaded', e, tenths(e.duration)))
+})
+on(['error'], e => { if (e.getAttribute('src')) held(() => tell('media-failed', e)) })
+on(['play', 'pause', 'ended', 'timeupdate'], e => { if (e.localName === 'audio') tell('media-sound', e, `${e.paused ? 0 : 1} ${tenths(e.currentTime)}`) })
+// A video asks for its first picture when it comes near.
+const near = new IntersectionObserver(all => { for (const x of all) if (x.isIntersecting) { x.target.preload = 'metadata'; near.unobserve(x.target) } }, { rootMargin: '200px' })
+const gone = new Set()
+new MutationObserver(all => { for (const m of all) { for (const n of m.addedNodes) if (n.nodeType === 1) for (const v of n.matches('video[data-media]') ? [n] : n.querySelectorAll('video[data-media]')) near.observe(v); for (const n of m.removedNodes) if (n.nodeType === 1) for (const v of n.matches('video,audio') ? [n] : n.querySelectorAll('video,audio')) gone.add(v) } for (const v of gone) if (!v.isConnected) { v.pause(); near.unobserve(v); v.removeAttribute('src'); v.load() } gone.clear() }).observe(document.body, { childList: true, subtree: true })
+document.addEventListener('visibilitychange', () => { if (document.hidden) for (const v of document.querySelectorAll('video[data-media]')) if (!document.fullscreenElement?.contains(v)) v.pause() })
+const dark = () => app.event('media-dark', '', document.documentElement.classList.contains('dark') ? '1' : '')
+new MutationObserver(dark).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] }); dark(); hello.push(dark)
+// The pictures that stand around one that is pressed, in the order of the page.
+let opener
+document.addEventListener('click', e => {
+  const b = e.target.closest?.('[data-act="media-open"]'); if (!b) return
+  opener = { e: b, lit: b.matches(':focus-visible') }
+  const box = b.closest('[data-image-gallery],.chat-markdown') ?? b.parentElement
+  const all = b.matches('[data-media-solo]') ? [b] : [...box.querySelectorAll('[data-act="media-open"]:not([data-media-solo])')]
+  app.event('media-near', '', all.map(x => `${x === b ? '*' : ''}${x.dataset.id}\t${(x.getAttribute('alt') ?? x.dataset.name ?? '').replace(/\s+/g, ' ')}`).join('\n'))
+}, true)
+// A link around a picture wins. One to a medium shows it here.
+document.addEventListener('keydown', e => { if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && e.target.closest?.('[data-menu="menu-media"]')) { e.preventDefault(); const b = e.target.closest('[data-menu="menu-media"]'), r = b.getBoundingClientRect(); app.event('at', '', [r.left, r.bottom, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-media', b.dataset.id) } })
+
+// A message at least twice as tall as its folded form folds. This is told between layout and paint.
+const tallness = new ResizeObserver(all => { for (const x of all) { const e = x.target, b = e.parentElement, id = b?.dataset.tall, tall = (x.borderBoxSize?.[0]?.blockSize ?? e.offsetHeight) >= 22 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) ? '1' : ''; if (!id || !e.isConnected || (e._tall ?? '') === tall) continue; e._tall = tall; held(() => app.event('media-tall', id, tall)) } })
+const measure = n => { for (const b of n.matches('[data-tall]') ? [n] : n.querySelectorAll('[data-tall]')) if (b.firstElementChild) tallness.observe(b.firstElementChild) }
+new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes) if (n.nodeType === 1) measure(n) }).observe(document.body, { childList: true, subtree: true }); measure(document.body)
+
+// The buttons of a code block. Wrapped lines light the button up; a copy shows a check mark for a moment.
+const CHECK = '<path d="M20 6 9 17l-5-5"/>', ticks = new WeakMap()
+const ticked = b => {
+  const svg = b.querySelector('svg'), was = ticks.get(b) ?? { mark: svg.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); svg.innerHTML = CHECK; b.setAttribute('aria-label', 'Copied')
+  was.off = setTimeout(() => { ticks.delete(b); svg.innerHTML = was.mark; b.setAttribute('aria-label', was.name) }, 1200); ticks.set(b, was)
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest?.('[data-act=wrap-code],[data-act=copy-code],[data-act=media-draw-copy]'), box = b?.closest('.chat-markdown-codeblock'); if (!b) return
+  if (b.dataset.act === 'media-draw-copy') return ticked(b)
+  if (!box) return
+  e.preventDefault(); e.stopPropagation()
+  if (b.dataset.act === 'copy-code') { navigator.clipboard.writeText(box.querySelector('pre').textContent.replace(/\n$/, '')).then(() => ticked(b), () => {}); return }
+  const on = box.dataset.wrap !== 'true', plain = box.querySelector('[data-act=copy-code]'); b.dataset.lit ??= b.className
+  box.dataset.wrap = on; b.className = on ? b.dataset.lit : plain.className; b.setAttribute('aria-pressed', on); b.setAttribute('aria-label', on ? 'Disable line wrap' : 'Wrap lines')
+}, true)
+
+// Diagrams. The file that draws them is large, so it comes when the first one is on the page.
+let pen
+const drawn = new WeakMap(), hung = new Set()
+const hang = () => {
+  for (const e of hung) if (!e.isConnected) { drawn.get(e)?.destroy(); hung.delete(e) }
+  if (!pen) return
+  const fresh = [...document.querySelectorAll('[data-diagram]')].filter(e => !drawn.has(e)); if (!fresh.length) return
+  held(() => { for (const e of fresh) { drawn.set(e, undefined); hung.add(e); drawn.set(e, pen.draw(e, e.dataset.diagram, why => { if ((e.dataset.wrong ?? '') !== why) { e.dataset.wrong = why; queueMicrotask(() => app.event('media-draw-wrong', e.dataset.id, why)) } })) } })
+}
+new MutationObserver(hang).observe(document.body, { childList: true, subtree: true })
+document.addEventListener('click', e => { const b = e.target.closest?.('[data-diagram-open]'), svg = b?.querySelector('svg'); if (!svg) return; e.stopPropagation(); opener = { e: b, lit: b.matches(':focus-visible') }; app.event('media-draw-open', '', pen.picture(svg)) }, true)
+let formulas
+extra['media-draw'] = v => {
+  const [what, again] = cut(v), file = what === 'math' ? './diagram_math.js' : './diagram.js'
+  import(file + (again === '0' ? '' : '?' + again)).then(async m => { if (what === 'math') formulas = m.default; else { await m.ready(); pen = m } pen?.ready(formulas); app.event('media-draw-here', what, '1') }).catch(() => app.event('media-draw-here', what))
+}
+
+// Cmd (Ctrl elsewhere) on a file goes to the editor. A middle click must not follow the path as an address.
+const filed = e => e.target.closest?.('[data-act="media-link"]'), mac = /Mac|iP/.test(navigator.platform)
+document.addEventListener('click', e => { const f = filed(e); if (f && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) { e.preventDefault(); e.stopPropagation(); app.event('media-link-press', f.dataset.id) } }, true)
+document.addEventListener('auxclick', e => { if (e.button === 1 && filed(e)) e.preventDefault() })
+
+// The large preview: fits the window, grows to eight times around a point.
+const box = () => find('[data-media-zoom]')
+let zoom = 1, drag, moved = false, pressed = false
+const room = () => ({ w: innerWidth * .92 - (innerWidth >= 640 ? 96 : 0), h: Math.max(1, Math.min(innerHeight * .86, innerHeight - 160)) })
+function fit(img) {
+  const b = img.closest('[data-media-zoom]'); if (!b) return
+  const w = img.naturalWidth || 1, h = img.naturalHeight || 1, r = room(), f = Math.min(b.dataset.mediaZoom === 'vector' ? Infinity : 1, r.w / w, r.h / h) * zoom
+  for (const e of [b, img]) { e.style.width = w * f + 'px'; e.style.height = h * f + 'px' }
+  b.style.maxHeight = r.h + 'px'; b.style.cursor = zoom > 1 ? drag ? 'grabbing' : 'grab' : 'zoom-in'
+  const said = b.parentElement.querySelector('[data-media-said]'); if (said) said.dataset.mediaSaid = `${Math.round(zoom * 100)}% zoom`
+}
+function grow(to, x, y) {
+  const b = box(), img = b?.firstElementChild, next = Math.min(8, Math.max(1, to)); if (!img || next === zoom) return
+  const r = b.getBoundingClientRect(), dx = x === undefined ? b.clientWidth / 2 : x - r.left, dy = y === undefined ? b.clientHeight / 2 : y - r.top, ax = (b.scrollLeft + dx) / zoom, ay = (b.scrollTop + dy) / zoom
+  zoom = next; fit(img); const n = b.getBoundingClientRect(); b.scrollLeft = ax * zoom - (r.left + dx - n.left); b.scrollTop = ay * zoom - (r.top + dy - n.top)
+}
+const pan = k => { const b = box(); if (!b || zoom <= 1 || (/Left|Right/.test(k) && b.scrollWidth <= b.offsetWidth)) return false; if (k === 'ArrowLeft') b.scrollLeft -= 40; else if (k === 'ArrowRight') b.scrollLeft += 40; else if (k === 'ArrowUp') b.scrollTop -= 40; else if (k === 'ArrowDown') b.scrollTop += 40; else return false; return true }
+const refit = () => { zoom = 1; const i = box()?.firstElementChild; if (i) fit(i) }
+addEventListener('resize', refit)
+document.addEventListener('wheel', e => { const b = e.target.closest?.('[data-media-zoom]'); if (!b || !e.ctrlKey || !e.deltaY) return; e.preventDefault(); grow(zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? b.clientHeight : 1) * .01), e.clientX, e.clientY) }, { passive: false })
+document.addEventListener('pointerdown', e => {
+  pressed = e.target.matches?.('[data-media-empty]'); const b = e.target.closest?.('[data-media-zoom]'); if (!b) return; moved = false
+  if (e.pointerType !== 'mouse' || e.button || zoom <= 1) return
+  drag = { b, id: e.pointerId, x: e.clientX, y: e.clientY, l: b.scrollLeft, t: b.scrollTop }; b.setPointerCapture(e.pointerId); b.style.cursor = 'grabbing'
+})
+document.addEventListener('pointermove', e => { if (!drag || drag.id !== e.pointerId) return; if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 4) moved = true; drag.b.scrollLeft = drag.l - e.clientX + drag.x; drag.b.scrollTop = drag.t - e.clientY + drag.y })
+for (const k of ['pointerup', 'pointercancel']) document.addEventListener(k, () => { if (drag) { drag.b.style.cursor = zoom > 1 ? 'grab' : 'zoom-in'; drag = undefined } })
+document.addEventListener('click', e => { if (e.target.closest?.('[data-media-zoom]')) { if (!moved && e.detail < 2) grow(zoom > 1 ? 1 : 2, e.clientX, e.clientY) } else if (pressed && e.target.matches?.('[data-media-empty]')) app.event('media-close') })
+addEventListener('keydown', e => {
+  const view = find('[data-media-view]'); if (!view || e.isComposing) return
+  const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }, plain = !e.ctrlKey && !e.metaKey && !e.altKey
+  if (e.key === 'Escape') { stop(); return app.event('layer-close') }
+  if (e.key === 'Tab') { stop(); const all = [...view.querySelectorAll('button:not(:disabled),a,[data-media-zoom]')], i = all.indexOf(document.activeElement); return all.at((i + (e.shiftKey ? i < 0 ? 0 : -1 : 1)) % all.length)?.focus() }
+  if (!plain || e.target.localName === 'video') return
+  if (pan(e.key)) return stop()
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { stop(); return app.event(e.key === 'ArrowLeft' ? 'media-before' : 'media-after') }
+  if (!e.target.closest?.('[data-media-zoom]')) return e.stopImmediatePropagation()
+  const by = { Enter: zoom > 1 ? 1 : 2, ' ': zoom > 1 ? 1 : 2, '+': zoom * 1.5, '=': zoom * 1.5, '-': zoom / 1.5, 0: 1 }[e.key]
+  stop(); if (by) grow(by)
+}, true)
+
+const png = async blob => {
+  if (blob.type.split(';')[0] === 'image/png') return blob
+  const u = URL.createObjectURL(blob), i = new Image(); i.src = u
+  try { await i.decode(); const c = document.createElement('canvas'); c.width = i.naturalWidth; c.height = i.naturalHeight; if (!c.width || c.width * c.height > 64e6) throw Error('This image is too large or has no usable dimensions. Try saving it instead.'); c.getContext('2d').drawImage(i, 0, 0); return await new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(Error('The image could not be converted to PNG.')), 'image/png')) } finally { URL.revokeObjectURL(u) }
+}
+// Another site may not let a page read its picture. The desktop app can.
+const read = async u => {
+  let b; try { const r = await fetch(u); if (!r.ok) throw Error(`The media could not be read (${r.status}).`); b = await r.blob() } catch (e) { if (!bridge?.readMedia || !/^https?:/.test(u)) throw e; const m = await bridge.readMedia(u); b = m instanceof Blob ? m : new Blob([m.data ?? m.bytes ?? m], { type: m.contentType ?? m.mimeType ?? '' }) }
+  if (/^text\/html/.test(b.type)) throw Error('This link returned a web page instead of media. Open the original URL.'); return b
+}
+const doing = async (words, wrong, f) => { app.event('say', '', words); try { await f(); app.event('dismiss') } catch (e) { app.event('say', '', `${wrong}. ${e?.message ?? e}`) } }
+const kind = n => /\.(mp4|m4v|mov|webm|ogv|avi|mkv)$/i.test(n) ? 'video' : 'image'
+Object.assign(extra, {
+  'media-play': id => { const a = [...document.querySelectorAll('audio[data-media]')].find(e => key(e) === id); if (!a) return; if (a.paused) a.play().catch(e => { if (e.name !== 'AbortError') setTimeout(() => tell('media-failed', a)) }); else a.pause() },
+  'media-view': v => {
+    zoom = 1
+    if (v) requestAnimationFrame(() => find('[data-media-view] [data-act="media-close"]')?.focus({ focusVisible: false }))
+    else if (opener?.e.isConnected) { const { e, lit } = opener; opener = undefined; setTimeout(() => e.focus({ preventScroll: true, focusVisible: lit })) }
+  },
+  'media-save': v => { const [u, name] = cut(v); setTimeout(() => doing(`Preparing ${kind(name)} download…`, `Could not save ${kind(name)}`, async () => { const o = URL.createObjectURL(await read(u)), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000) })) },
+  'media-page': u => new URL(u, location.href).origin === location.origin ? extra['panel-url']?.(u) : app.event('media-link-beside', u),
+  'media-keep': v => { const [u, name] = cut(v); let slow = setTimeout(() => app.event('say', '', 'Preparing file download…'), 300); fetch(u).then(r => { if (!r.ok) throw Error(`The file could not be loaded (${r.status}).`); return r.blob() }).then(b => { const o = URL.createObjectURL(b), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000); app.event('dismiss') }).catch(e => app.event('say', '', `Could not download file. ${e.message}`)).finally(() => clearTimeout(slow)) },
+  'media-copy': u => {
+    // The clipboard is asked for while the press still counts; the picture may come later.
+    const blob = read(u).then(png), put = bridge?.writeClipboardPng ? blob.then(async b => bridge.writeClipboardPng(new Uint8Array(await b.arrayBuffer()))) : navigator.clipboard?.write ? navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]) : Promise.reject(Error('Image copying is unavailable. Use a secure browser connection or save the image.'))
+    blob.catch(() => { }); setTimeout(() => doing('Copying image…', 'Could not copy image', () => put))
+  },
+  'media-attach': v => { const [u, name] = cut(v); setTimeout(() => doing('Adding image…', 'Could not add image', async () => { const b = await read(u), d = new DataTransfer(); d.items.add(new File([b], name, { type: b.type })); find('[data-input=draft]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); opener = undefined; const box = find('[data-input=draft]'); box.focus(); getSelection().selectAllChildren(box); getSelection().collapseToEnd() })) },
+})

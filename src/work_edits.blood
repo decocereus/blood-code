@@ -1,0 +1,321 @@
+/// Changes on their way to a host. They show at once, go out one after another, and are taken back when the host refuses.
+namespace hemo
+
+/// A change of a pull request that shows before the host took it. `was` and what follows bring back what stood there.
+pub struct Edit { key: str, what: str, value: str, was: str, tags: Vec<Tag>, method: Option<str>, queue: Option<Queue> }
+
+/// A request that waits for the one before it.
+pub struct Write { kind: str, method: str, payload: str }
+
+/// People or labels searched for on the host, past those it listed first.
+pub struct Seek { q: str, busy: bool, error: str, more: bool, askers: Vec<Asker>, people: Vec<Assignable> }
+
+pub fn App.lane_send(mut s: App, kind: str, method: str, payload: str) {
+    if !s.pages.work.lane_at.is_empty() { s.pages.work.lane.push(Write { kind: kind.clone(), method: method.clone(), payload: payload.clone() }); return }
+    s.pages.work.lane_at = kind.clone()
+    let _ = s.ask(kind, method, payload)
+}
+
+/// The change that was out came back, so the next one goes.
+pub fn App.lane_over(mut s: App, kind: str) {
+    if s.pages.work.lane_at != kind { return }
+    s.pages.work.lane_at = ""
+    if s.pages.work.lane.is_empty() { return }
+    let next = s.pages.work.lane.remove(0) ?? return
+    s.lane_send(next.kind, next.method, next.payload)
+}
+
+/// What an action changes where that is known before the host answers.
+pub fn action_edit(action: str) -> Option<(str, str)> {
+    match action { "close" => .Some(("state", "closed")), "reopen" => .Some(("state", "open")), "ready" => .Some(("draft", "")), "draft" => .Some(("draft", "1")), "enable-auto-merge" => .Some(("auto", "1")), "disable-auto-merge" => .Some(("auto", "0")), _ => .None }
+}
+
+priv fn Detail.value_of(d: Detail, what: str) -> str {
+    match what { "title" => d.title.clone(), "body" => d.body.clone(), "state" => d.state.clone(), "draft" => if d.isDraft { "1" } else { "" }, "auto" => if d.autoMergeEnabled is .Some(b) { if b { "1" } else { "0" } } else { "" }, _ => "" }
+}
+
+pub fn tags_with(list: Vec<Tag>, e: Edit) -> Vec<Tag> {
+    let names: Vec<str> = [t.name.clone() for t in e.tags]
+    if e.what == "label-" { return [t.clone() for t in list if !names.contains(t.name)] }
+    let had: Vec<str> = [t.name.clone() for t in list]
+    let out = list.clone()
+    for t in e.tags { if !had.contains(t.name) { out.push(t.clone()) } }
+    out
+}
+
+pub fn Detail.with(d: Detail, e: Edit) -> Detail {
+    let n = d.clone()
+    match e.what {
+        "title" => { n.title = e.value.clone() },
+        "body" => { n.body = e.value.clone() },
+        "state" => { n.state = e.value.clone() },
+        "draft" => { n.isDraft = e.value == "1" },
+        "auto" => {
+            n.autoMergeEnabled = if e.value.is_empty() { .None } else { .Some(e.value == "1") }
+            if e.value != "1" { n.autoMergeMethod = .None; n.mergeQueue = .None }
+        },
+        "label+" => { n.labels = tags_with(d.labels, e) },
+        "label-" => { n.labels = tags_with(d.labels, e) },
+        _ => {},
+    }
+    n
+}
+
+/// Takes a refused change back.
+pub fn Detail.without(d: Detail, e: Edit) -> Detail {
+    let back = e.clone()
+    back.value = e.was.clone()
+    back.what = match e.what { "label+" => "label-", "label-" => "label+", _ => e.what.clone() }
+    let n = d.with(back)
+    if e.what == "auto" { n.autoMergeMethod = e.method.clone(); n.mergeQueue = e.queue.clone() }
+    n
+}
+
+/// The change with what stands there now, so that it can be taken back.
+priv fn Edit.over(e: Edit, d: Detail) -> Edit {
+    let n = e.clone()
+    n.was = d.value_of(e.what)
+    if e.what == "auto" { n.method = d.autoMergeMethod.clone(); n.queue = d.mergeQueue.clone() }
+    let had: Vec<str> = [t.name.clone() for t in d.labels]
+    if e.what == "label+" { n.tags = [t.clone() for t in e.tags if !had.contains(t.name)] }
+    if e.what == "label-" { n.tags = [t.clone() for t in d.labels if [x.name.clone() for x in e.tags].contains(t.name)] }
+    n
+}
+
+pub fn Pull.with(mut r: Pull, e: Edit) {
+    match e.what { "title" => { r.title = e.value.clone() }, "state" => { r.state = e.value.clone() }, "draft" => { r.isDraft = e.value == "1" }, "label+" => { r.labels = tags_with(r.labels, e) }, "label-" => { r.labels = tags_with(r.labels, e) }, _ => {} }
+}
+
+/// Shows a change before it is sent.
+pub fn App.edit_show(mut s: App, key: str, what: str, value: str, tags: Vec<Tag>) {
+    let e = Edit { key: key.clone(), what: what.clone(), value: value.clone(), was: "", tags: tags.clone(), method: .None, queue: .None }
+    if s.pages.work.one.key == key { if s.pages.work.one.d is .Some(d) { e = e.over(d); s.pages.work.one.d = .Some(d.with(e)) } }
+    else { for i in 0..s.pages.work.seen.len() { if s.pages.work.seen[i].key == key { if s.pages.work.seen[i].d is .Some(d) { e = e.over(d); s.pages.work.seen[i].d = .Some(d.with(e)) } } } }
+    s.pages.work.pulls.edits.push(e)
+}
+
+/// The host took a change, or refused it.
+pub fn App.edit_over(mut s: App, key: str, what: str, good: bool) {
+    let at = std.u64.MAX
+    for i in 0..s.pages.work.pulls.edits.len() { if at == std.u64.MAX && s.pages.work.pulls.edits[i].key == key && s.pages.work.pulls.edits[i].what == what { at = i } }
+    if at == std.u64.MAX { return }
+    let e = s.pages.work.pulls.edits.remove(at) ?? return
+    if good {
+        for i in 0..s.pages.work.pulls.asked.len() { for k in 0..s.pages.work.pulls.asked[i].page.entries.len() { if s.pages.work.pulls.asked[i].page.entries[k].key() == key { s.pages.work.pulls.asked[i].page.entries[k].with(e) } } }
+        for k in 0..s.pages.work.pulls.more.len() { if s.pages.work.pulls.more[k].key() == key { s.pages.work.pulls.more[k].with(e) } }
+        if s.pages.work.one.key == key { if s.pages.work.one.row is .Some(r) { let n = r.clone(); n.with(e); s.pages.work.one.row = .Some(n) } }
+        return
+    }
+    // A later change of the same thing stands on this one: what it brings back is what this one would have.
+    for i in 0..s.pages.work.pulls.edits.len() { if s.pages.work.pulls.edits[i].key == key && s.pages.work.pulls.edits[i].what == what && !what.starts_with("label") { s.pages.work.pulls.edits[i].was = e.was.clone(); return } }
+    if s.pages.work.one.key == key { if s.pages.work.one.d is .Some(d) { s.pages.work.one.d = .Some(d.without(e)) } }
+    else { for i in 0..s.pages.work.seen.len() { if s.pages.work.seen[i].key == key { if s.pages.work.seen[i].d is .Some(d) { s.pages.work.seen[i].d = .Some(d.without(e)) } } } }
+}
+
+/// What the host just said, with the changes still on their way.
+pub fn App.edits_on(mut s: App, key: str, d: Detail) -> Detail {
+    let n = d.clone()
+    for i in 0..s.pages.work.pulls.edits.len() {
+        if s.pages.work.pulls.edits[i].key != key { continue }
+        let e = s.pages.work.pulls.edits[i].over(n)
+        n = n.with(e)
+        s.pages.work.pulls.edits[i] = e
+    }
+    n
+}
+
+// Searching
+
+/// Lowercase, with the marks taken off Latin letters, so "Jose" finds "José".
+pub fn w_plain(t: str) -> str {
+    let out = ""
+    for l in lower(t).chars() {
+        let one = ""
+        one.push_char(l)
+        if one.len() == 1 { out.push(one); continue }
+        let to = ""
+        for (set, plain) in [("àáâãäåāăąǎ", "a"), ("çćĉċč", "c"), ("ďđð", "d"), ("èéêëēĕėęě", "e"), ("ĝğġģ", "g"), ("ĥħ", "h"), ("ìíîïĩīĭįı", "i"), ("ĵ", "j"), ("ķ", "k"), ("ĺļľŀł", "l"), ("ñńņňŉ", "n"), ("òóôõöøōŏőơ", "o"), ("ŕŗř", "r"), ("śŝşšș", "s"), ("ţťŧț", "t"), ("ùúûüũūŭůűųư", "u"), ("ŵ", "w"), ("ýÿŷ", "y"), ("źżž", "z"), ("æ", "ae"), ("œ", "oe"), ("ß", "ss"), ("þ", "th"), ("ς", "σ")] { if to.is_empty() && set.contains(one) { to = plain.clone() } }
+        if to.is_empty() { out.push(one) } else { out.push(to) }
+    }
+    out
+}
+
+priv fn seek_at(list: Vec<Seek>, q: str) -> u64 { for i in 0..list.len() { if list[i].q == q { return i } }; std.u64.MAX }
+
+/// A quarter of a second after the last letter: the host is asked when it did not list everybody.
+pub fn App.seek_soon(mut s: App) {
+    let q = s.pages.work.find.trim().clone()
+    if q.is_empty() { return }
+    if s.kit.layer == "menu:work-askers" {
+        let .Some(d) = s.pages.work.one.d else { return }
+        if !(d.capabilities.reviewers.searchCandidates ?? false) || !s.pages.work.one.askers_more || seek_at(s.pages.work.one.seeks, q) != std.u64.MAX { return }
+        s.pages.work.one.seeks.push(Seek { q: q.clone(), busy: true, error: "", more: false, askers: [], people: [] })
+        s.seek_ask(q)
+    } else if s.kit.layer == "menu:work-i-people" {
+        if !s.pages.work.case.seeks_on || seek_at(s.pages.work.case.seeks, q) != std.u64.MAX { return }
+        s.pages.work.case.seeks.push(Seek { q: q.clone(), busy: true, error: "", more: false, askers: [], people: [] })
+        let key = s.pages.work.case.id.clone()
+        let at = s.pages.work.case.where()
+        let _ = s.ask("work:case:seek $q:$key", "issues.candidates", "{${at[0..at.find(",\"key\"") ?? at.len()]},\"query\":${quote(q)}}")
+    }
+}
+
+pub fn App.seek_ask(mut s: App, q: str) { let key = s.pages.work.one.key.clone(); let at = s.pages.work.one.where(); let _ = s.ask("work:one:seek $q:$key", "pullRequests.reviewerCandidates", "{$at,\"query\":${quote(q)}}") }
+
+/// Who a search found, or why it failed.
+pub fn App.seek_told(mut s: App, q: str, raw: str, why: str) {
+    let i = seek_at(s.pages.work.one.seeks, q)
+    if i == std.u64.MAX { return }
+    s.pages.work.one.seeks[i].busy = false
+    s.pages.work.one.seeks[i].error = why.clone()
+    if raw.is_empty() { return }
+    let l = try { std.json.decode<AskerList>(raw)? } catch { std.json.Bad { .. } => return }
+    s.pages.work.one.seeks[i].askers = l.candidates.clone()
+    s.pages.work.one.seeks[i].more = l.truncated
+}
+
+pub fn App.case_seek_told(mut s: App, q: str, raw: str, why: str) {
+    let i = seek_at(s.pages.work.case.seeks, q)
+    if i == std.u64.MAX { return }
+    s.pages.work.case.seeks[i].busy = false
+    s.pages.work.case.seeks[i].error = why.clone()
+    if raw.is_empty() { return }
+    let l = try { std.json.decode<PeopleList>(raw)? } catch { std.json.Bad { .. } => return }
+    s.pages.work.case.seeks[i].people = l.assignees.clone()
+}
+
+@derive(std.Json)
+pub struct AskerList { candidates: Vec<Asker>, truncated: bool }
+
+@derive(std.Json)
+pub struct LabelList { candidates: Vec<LabelPick>, truncated: bool }
+
+@derive(std.Json)
+pub struct PeopleList { assignees: Vec<Assignable> }
+
+pub fn Asker.key(a: Asker) -> str { "${a.kind}:${a.id}" }
+
+/// Ticks someone or something in an open picker, or takes the tick away. Nothing is sent before it closes.
+pub fn picked_flip(mut list: Vec<str>, key: str) { if list.contains(key) { list.retain { k => k != key } } else { list.push(key.clone()) } }
+
+/// The people a search shows: who matches of those listed first, then who only the host found.
+pub fn One.found(o: One, typed: str, searchable: bool) -> (Vec<Asker>, bool, str, str) {
+    let q = typed.trim().clone()
+    let find = w_plain(q)
+    let seek: Option<Seek> = .None
+    let at = seek_at(o.seeks, q)
+    if searchable && o.askers_more && !q.is_empty() && at != std.u64.MAX { seek = .Some(o.seeks[at].clone()) }
+    let also: Vec<Asker> = if seek is .Some(x) { x.askers.clone() } else { [] }
+    let hit: Vec<str> = [a.key() for a in also]
+    let known: Vec<str> = [a.key() for a in o.askers]
+    let out: Vec<Asker> = [a.clone() for a in o.askers if hit.contains(a.key()) || find.is_empty() || w_plain(a.login).contains(find) || w_plain(a.name.clone() ?? "").contains(find)]
+    for a in also { if !known.contains(a.key()) { out.push(a.clone()) } }
+    let searching = searchable && o.askers_more && !q.is_empty()
+    let bad = if seek is .Some(x) { x.error.clone() } else { "" }
+    let waits = out.is_empty() && searching && (if seek is .Some(x) { x.busy } else { true })
+    let note = if !o.askers_more { "" }
+        else if !searchable { "This repository has more people with access than are listed here. Ask for the rest on the host." }
+        else if q.is_empty() { "This repository has more people with access than are listed here. Search to find them." }
+        else if seek is .Some(x) { if !x.error.is_empty() { "Only the people already listed are matched: the host search failed. ${x.error}" } else if x.more { "More people match than the host returned. Keep typing to narrow it down." } else { "" } }
+        else { "" }
+    (out, waits, bad, note)
+}
+
+/// The people an issue can be given to that match, whether more may come, and why a search failed.
+pub fn Case.found(c: Case, typed: str) -> (Vec<Assignable>, bool, str) {
+    let q = typed.trim().clone()
+    let find = w_plain(q)
+    let at = seek_at(c.seeks, q)
+    let on = c.seeks_on && !q.is_empty()
+    let also: Vec<Assignable> = if on && at != std.u64.MAX { c.seeks[at].people.clone() } else { [] }
+    let hit: Vec<str> = [a.id.clone() for a in also]
+    let known: Vec<str> = [a.id.clone() for a in c.people]
+    let out: Vec<Assignable> = [a.clone() for a in c.people if hit.contains(a.id) || w_plain("${a.login} ${a.name.clone() ?? ""}").contains(find)]
+    for a in also { if !known.contains(a.id) { out.push(a.clone()) } }
+    let bad = if on && at != std.u64.MAX && out.is_empty() { c.seeks[at].error.clone() } else { "" }
+    (out, on && out.is_empty() && (at == std.u64.MAX || c.seeks[at].busy), bad)
+}
+
+// Pickers
+
+pub const READ_ONLY: str = "This issue is outside every project's own scope, so it is read-only here."
+
+/// A button that may not be used and says why under the pointer.
+pub fn w_barred(why: str) -> str { "aria-disabled=\"true\" data-work-tip=\"${esc(why)}\" data-work-side=\"bottom\"" }
+
+/// The rows of a picker, or what stands there without any.
+pub fn w_picks(rows: str, waits: bool, bad: str, none: str, note: str) -> str {
+    let ghosts = ""
+    for look in ["w-2/5", "w-1/3", "w-2/5", "w-1/4"] { ghosts.push("<div class=\"flex h-7 items-center gap-2 rounded-md px-2\"><span aria-hidden=\"true\" class=\"block h-3 bg-muted-foreground/15 size-4 rounded-full\"></span><span aria-hidden=\"true\" class=\"block h-3 rounded bg-muted-foreground/15 $look\"></span></div>") }
+    let body = if waits { "<div role=\"status\" aria-label=\"Loading people\" class=\"motion-safe:animate-skeleton space-y-1 p-1\">$ghosts</div>" } else if !bad.is_empty() { "<p class=\"p-2 text-xs text-muted-foreground\">${esc(bad)}</p>" } else if rows.is_empty() { "<p class=\"p-2 text-xs text-muted-foreground\">$none</p>" } else { rows.clone() }
+    if note.is_empty() { body } else { "$body<p class=\"px-2 py-1.5 text-xs text-muted-foreground\">${esc(note)}</p>" }
+}
+
+/// The picker of reviewers or labels closed: what changed goes out, at most twenty-five at a time.
+pub fn App.one_shut(mut s: App, layer: str) {
+    let picked = std.mem.replace(mut s.pages.work.one.picked, [])
+    if picked.is_empty() || s.pages.work.one.key.is_empty() { return }
+    let at = s.pages.work.one.where()
+    let key = s.pages.work.one.key.clone()
+    if layer == "menu:work-askers" {
+        let all = s.pages.work.one.askers.clone()
+        for x in s.pages.work.one.seeks { for a in x.askers { all.push(a.clone()) } }
+        let on: Vec<Asker> = []
+        let off: Vec<Asker> = []
+        for k in picked { let had = false; for a in all { if !had && a.key() == k { had = true; if a.isRequested { off.push(a.clone()) } else { on.push(a.clone()) } } } }
+        // Asking comes last: a host that keeps one reviewer then takes the new one.
+        for (list, want) in [(off, false), (on, true)] {
+            for part in in_batches(list.len()) {
+                let few: Vec<Asker> = []
+                for i in part.0..part.1 { few.push(list[i].clone()) }
+                let names = joined([a.login.clone() for a in few], ", ")
+                let who = joined(["{\"id\":${quote(a.id)},\"kind\":${quote(a.kind)}}" for a in few], ",")
+                s.one_send("askers\t${if want { "Could not ask $names for a review" } else { "Could not take back the review request to $names" }}\t$want\t${joined([a.key() for a in few], "\t")}", "pullRequests.requestReviewers", "{$at,\"reviewers\":[$who],\"requested\":$want}")
+            }
+        }
+        return
+    }
+    let on: Vec<Tag> = []
+    let off: Vec<Tag> = []
+    for k in picked { for t in s.pages.work.one.picks { if t.name == k { let one = Tag { name: t.name.clone(), color: t.color.clone(), description: t.description.clone() }; if t.isApplied { off.push(one) } else { on.push(one) } } } }
+    // Adding comes first, so the labels never show empty between the two.
+    for (list, want) in [(on, true), (off, false)] {
+        for part in in_batches(list.len()) {
+            let few: Vec<Tag> = []
+            for i in part.0..part.1 { few.push(list[i].clone()) }
+            let names: Vec<str> = [t.name.clone() for t in few]
+            let what = if want { "label+" } else { "label-" }
+            s.edit_show(key, what, "", few)
+            for i in 0..s.pages.work.one.picks.len() { if names.contains(s.pages.work.one.picks[i].name) { s.pages.work.one.picks[i].isApplied = want } }
+            s.one_send("labels\tCould not ${if want { "put ${joined(names, ", ")} on" } else { "take ${joined(names, ", ")} off" }}\t$what\t${joined(names, "\t")}", "pullRequests.setLabels", "{$at,\"labels\":[${joined([quote(n) for n in names], ",")}],\"applied\":$want}")
+        }
+    }
+}
+
+priv fn in_batches(n: u64) -> Vec<(u64, u64)> { let out: Vec<(u64, u64)> = []; let i: u64 = 0; while i < n { out.push((i, if i + 25 < n { i + 25 } else { n })); i += 25 }; out }
+
+/// A request for reviews went through: they show without being read again, unless somebody is not known here yet.
+pub fn App.asked_now(mut s: App, want: bool, keys: Vec<str>) {
+    let names: Vec<Actor> = []
+    for i in 0..s.pages.work.one.askers.len() { if keys.contains(s.pages.work.one.askers[i].key()) { s.pages.work.one.askers[i].isRequested = want; let a = s.pages.work.one.askers[i].clone(); names.push(Actor { login: a.login.clone(), name: a.name.clone(), avatarUrl: a.avatarUrl.clone(), isBot: .None }) } }
+    let logins: Vec<str> = [lower(a.login) for a in names]
+    let spoke: Vec<str> = []
+    if s.pages.work.one.a is .Some(a) { for c in a.comments { let kind = c.kind.clone() ?? ""; if kind == "review" || kind == "review-comment" { spoke.push(lower(c.login())) } } }
+    if s.pages.work.one.d is .Some(d) { let n = d.clone(); n.reviewers = asked_of(d.reviewers, names, logins, want, []); s.pages.work.one.d = .Some(n) }
+    if s.pages.work.one.a is .Some(a) { if a.reviewers is .Some(r) { let n = a.clone(); n.reviewers = .Some(asked_of(r, names, logins, want, spoke)); s.pages.work.one.a = .Some(n) } }
+    if names.len() < keys.len() { s.askers_ask(); s.one_again() }
+}
+
+priv fn asked_of(had: Vec<Actor>, names: Vec<Actor>, logins: Vec<str>, want: bool, keep: Vec<str>) -> Vec<Actor> {
+    if !want { return [a.clone() for a in had if !logins.contains(lower(a.login)) || keep.contains(lower(a.login))] }
+    let out = had.clone()
+    let here: Vec<str> = [lower(a.login) for a in had]
+    for a in names { if !here.contains(lower(a.login)) { out.push(a.clone()) } }
+    out
+}
+
+pub fn App.askers_ask(mut s: App) { let at = s.pages.work.one.where(); let key = s.pages.work.one.key.clone(); s.pages.work.one.askers_at = s.now; s.pages.work.one.askers_busy = true; let _ = s.ask("work:one:askers:$key", "pullRequests.reviewerCandidates", "{$at}") }
+pub fn App.picks_ask(mut s: App) { let at = s.pages.work.one.where(); let key = s.pages.work.one.key.clone(); s.pages.work.one.picks_at = s.now; s.pages.work.one.picks_busy = true; let _ = s.ask("work:one:picks:$key", "pullRequests.labelCandidates", "{$at}") }
+
+/// What is being saved right now, by the start of its name.
+pub fn One.sends(o: One, what: str) -> bool { for w in o.saving { if w.starts_with(what) { return true } }; false }

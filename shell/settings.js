@@ -1,0 +1,139 @@
+// What the settings window needs from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
+import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './mictest.js'; import './tasks.js'
+const app = window.hemo, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
+// Settings T3 keeps beside its client settings.
+const OWN = { '@pins': 'blood:pins', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1' }
+const parse = v => { try { return JSON.parse(v) } catch { return v } }, own = k => { const v = localStorage.getItem(OWN[k]); return v === null ? undefined : parse(v) }
+// What this browser took over from each machine, kept as T3 keeps it.
+const ADOPT = { theme: 't3code:default-theme-applied:v2:', mode: 't3code:default-appearance-applied:v1:' }
+const adopted = () => { const all = { theme: {}, mode: {} }; for (const [what, lead] of Object.entries(ADOPT)) for (const k of Object.keys(localStorage)) if (k.startsWith(lead)) all[what][k.slice(lead.length)] = localStorage.getItem(k); return all }
+const stored = async () => await bridge?.getClientSettings?.().catch(() => null) ?? parse(localStorage.getItem(KEY)) ?? {}
+const read = async () => { const all = { ...await stored() }; if (bridge && localStorage.getItem(OWN['@pins']) === null) try { all['@pins'] = JSON.parse(await bridge.getConnectionCatalog()).pinnedEnvironmentIds ?? [] } catch { } for (const k in OWN) { const v = own(k); if (v !== undefined) all[k] = v } all['@adopted'] = adopted(); app.event('settings-device', bridge ? 'desktop' : '', JSON.stringify({ '@resize': true, '@zone': Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', ...times, ...all })) }
+// One change after another, so none is lost.
+let last = Promise.resolve()
+// An answer waits until the paint that asked is over: the painter cannot be entered twice.
+const answer = (...all) => setTimeout(() => app.event(...all))
+export const write = change => { const now = last.then(async () => { const all = { ...await stored(), ...change }; if (bridge?.setClientSettings) await bridge.setClientSettings(all); localStorage.setItem(KEY, JSON.stringify(all)); app.event('menus-settings', '', JSON.stringify(all)); await dress() }); last = now.catch(() => { }); return now }
+const unsaved = e => app.event('say', '', `That could not be saved on this device: ${e.message ?? e}`)
+// A new look starts from a bare page, so nothing of the old one stays.
+const bare = () => { const d = document.documentElement; for (const k of [...d.style]) if (k.startsWith('--app-theme-')) d.style.removeProperty(k); d.style.removeProperty('background-color'); document.body.style.backgroundColor = ''; d.removeAttribute('data-theme-id'); d.removeAttribute('data-theme-selected'); document.adoptedStyleSheets[0]?.replaceSync('') }
+// Fonts, as T3's appearanceFonts.ts sets them.
+const names = v => String(v ?? '').split(',').map(n => n.trim()).filter(Boolean).map(n => /^(['"]).*\1$/.test(n) || /^[a-zA-Z][a-zA-Z0-9-]*$/.test(n) ? n : `"${n.replaceAll('"', '')}"`).join(', ')
+const fonts = async () => {
+  const s = document.documentElement.style, all = await stored(), many = own('@separate') === true
+  for (const [k, v, base] of [['--font-sans', all.fontFamilySans, '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif'], ['--font-mono', all.fontFamilyCode, '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace'], ['--font-composer', many ? all.fontFamilyComposer : '', 'var(--font-sans)']]) { const n = names(v); if (n) s.setProperty(k, `${n}, ${base}`); else s.removeProperty(k) }
+  s.setProperty('--font-size-prompt', many ? `${all.fontSizePrompt ?? 14}px` : 'var(--text-sm)')
+  if (all.fontSizeCode) s.setProperty('--diffs-font-size', all.fontSizeCode + 'px')
+  wear(all)
+  if (all.fontSmoothing === false) s.removeProperty('-webkit-font-smoothing'); else s.setProperty('-webkit-font-smoothing', 'antialiased')
+}
+const dress = async () => { await extra.look?.(); await fonts() }
+let notices = [], lost = false
+const page = () => find('[data-app-modal]'), input = () => find('[data-input=settings-find]'), layer = () => find('[data-r=layer]')?.firstElementChild
+Object.assign(extra, {
+  'set-read': read,
+  'look-adopted': v => { const { what, id, mark } = JSON.parse(v); try { localStorage.setItem(ADOPT[what] + id, mark) } catch { } },
+  'set-device': v => {
+    if (lost) return
+    const all = JSON.parse(v), rest = {}, was = {}
+    // Storage that is full or closed keeps none of a change, and the page takes back what it showed.
+    try { for (const k in all) if (OWN[k]) { was[k] = localStorage.getItem(OWN[k]); if (all[k] === null) localStorage.removeItem(OWN[k]); else localStorage.setItem(OWN[k], typeof all[k] === 'string' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(OWN[k]) ? all[k] : JSON.stringify(all[k])) } else rest[k] = all[k] }
+    catch (e) { lost = true; for (const k in was) try { was[k] === null ? localStorage.removeItem(OWN[k]) : localStorage.setItem(OWN[k], was[k]) } catch { } return void setTimeout(async () => { lost = false; await read(); if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) app.event('set-theme-lost'); else unsaved(e); dress() }) }
+    if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) bare()
+    if (Object.keys(rest).length) write(rest).catch(unsaved); else dress()
+  },
+  'set-restore': v => { const all = JSON.parse(v); for (const k of ['onboardingCompletedAt', 'favorites', 'providerModelPreferences', 'githubStarPromptDismissed', 'telemetryTier', 'browserProfiles', 'sidebarProjectGroupingOverrides']) delete all[k]; localStorage.removeItem(OWN['@resize']); write(all).then(read) },
+  'set-clear': () => { const e = input(); if (e) { e.value = ''; e.focus() } },
+  'set-near': () => requestAnimationFrame(() => find('[data-set-hot]')?.scrollIntoView({ block: 'nearest' })),
+  // Brings a found setting into view and marks it for a moment.
+  'set-show': id => setTimeout(() => { const e = document.getElementById(id); if (!e) return; e.scrollIntoView({ block: 'center' }); e.focus({ preventScroll: true }); e.animate([{ backgroundColor: 'color-mix(in srgb, currentColor 12%, transparent)' }, { backgroundColor: 'transparent' }], 1600) }, 60),
+  'set-focus': k => setTimeout(() => find(`[data-set="${CSS.escape(k)}"]`)?.focus(), 40),
+  // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
+  'set-http': async v => { const [name, path, body] = JSON.parse(v); try { answer('set-http', name, await request(path, body)) } catch (e) { answer('set-http-no', name, e.message) } },
+  'set-get': async v => { const [name, path] = JSON.parse(v); try { answer('set-http', name, await request(path, '', 'GET')) } catch (e) { answer('set-http-no', name, e.message) } },
+  'set-later': v => { const [ms, name] = JSON.parse(v); setTimeout(() => answer('set-later', name), ms) },
+  // T3 keeps a consent to send audio with an id of its own, so another choice is another consent.
+  'set-grant': v => { const [k, to] = JSON.parse(v); localStorage.setItem(OWN[k], JSON.stringify(to === null || to === 'off' ? to : k === '@voiceclean' ? crypto.randomUUID() : { id: crypto.randomUUID(), destination: to })); read() },
+  // Names of microphones are only told once the reader allowed one.
+  'set-mics': async ask => { try { if (ask) (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop()); const all = await navigator.mediaDevices.enumerateDevices(); answer('set-mics', '', JSON.stringify(all.filter(d => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default').map(d => ({ id: d.deviceId, name: d.label || 'Microphone' })))) } catch (e) { if (ask) answer('say', '', `The microphones cannot be read: ${e.message}`) } },
+  // Two megabytes of notices stay here; the list goes without their texts.
+  'set-notices': async () => { try { const r = await fetch(new URL('/third-party-licenses.json', base() || location.href), { signal: AbortSignal.timeout(30000) }); if (!r.ok) throw Error(`The machine answered ${r.status}.`); notices = (await r.json()).entries; answer('set-http', 'notices', JSON.stringify(notices.map(({ noticeText, ...e }) => e))) } catch (e) { answer('set-http-no', 'notices', e.message) } },
+  'set-notice': i => answer('set-http', 'notice:' + i, JSON.stringify(notices[i]?.noticeText ?? '')),
+  'set-base': () => answer('set-base', '', base()),
+  'set-copy': v => navigator.clipboard.writeText(v),
+  // Whether the machine is this computer: then its sign-in can end on its own localhost, unless T3's desktop app catches it here.
+  'set-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('set-from', id, here ? 'server' : 'client') },
+  'gpt-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('gpt-from', id, here && !bridge ? 'server' : bridge ? 'desktop' : 'client') },
+  'gpt-id': name => answer('gpt-id', 'codex_' + crypto.randomUUID(), name),
+  'gpt-open': async v => { const [id, flow, url] = v.split('\t'); try { if (!bridge?.receiveProviderAuthCallback) return void window.open(url, '_blank', 'noreferrer'); const back = await bridge.receiveProviderAuthCallback(url); app.event('gpt-back', id + '\t' + flow, back) } catch { app.event('gpt-failed') } },
+  'set-open': v => window.open(v, '_blank', 'noreferrer'),
+  'set-file': v => { const { name, text } = JSON.parse(v), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text])); a.download = name; a.click() },
+  'set-allow': async mode => { const ok = typeof Notification !== 'undefined' && isSecureContext && await Notification.requestPermission().catch(() => '') === 'granted'; answer('set-allowed', mode, ok ? 'yes' : typeof Notification === 'undefined' || !isSecureContext ? 'none' : 'no') },
+})
+document.addEventListener('pointerdown', e => { if (e.target.hasAttribute?.('data-set-back') && !layer()) app.event('page-close') })
+document.addEventListener('keydown', e => {
+  if (!page() || e.defaultPrevented || (layer() && !find('[data-set-record]'))) return
+  const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) || e.target.isContentEditable, box = input()
+  if (find('[data-set-record]')) { e.preventDefault(); e.stopPropagation(); return app.event('set-keys-press', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey])) }
+  if (e.target === box && box) { if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); app.event('set-find-key', e.key) } return }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return typing ? e.target.blur() : app.event('page-close') }
+  if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); box.focus(); box.select() }
+  if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey]))
+  if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }
+  if ((e.key === ' ' || e.key === 'Enter') && e.target.getAttribute?.('role') === 'switch') { e.preventDefault(); e.target.click() }
+}, true)
+// Arrow keys, Home, End, Enter and letters work in an open list, as they do in T3's own.
+let letters = '', lettersAt = 0
+addEventListener('keydown', e => {
+  const list = find('[data-r=layer] [data-set-list],[data-r=layer] [data-set-menu]'); if (!list || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+  const rows = [...list.querySelectorAll('[role=option],[role^=menuitem]')], i = rows.findIndex(r => r.hasAttribute('data-highlighted')), typing = e.target.closest?.('input'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
+  const go = r => { if (!r) return; for (const o of rows) o.removeAttribute('data-highlighted'); r.setAttribute('data-highlighted', ''); r.scrollIntoView({ block: 'nearest' }) }
+  if (e.key === 'ArrowDown') { stop(); go(rows[Math.min(i + 1, rows.length - 1)]) } else if (e.key === 'ArrowUp') { stop(); go(rows[i < 0 ? rows.length - 1 : Math.max(i - 1, 0)]) }
+  else if (!typing && e.key === 'Home') { stop(); go(rows[0]) } else if (!typing && e.key === 'End') { stop(); go(rows.at(-1)) }
+  else if (e.key === 'Enter' || (e.key === ' ' && !typing && !letters)) { stop(); rows[i]?.click() }
+  else if (!typing && e.key.length === 1) { stop(); const now = Date.now(); letters = (now - lettersAt < 700 ? letters : '') + e.key.toLowerCase(); lettersAt = now; const from = letters.length > 1 ? Math.max(i, 0) : i + 1; go([...rows.slice(from), ...rows.slice(0, from)].find(r => r.textContent.trim().toLowerCase().startsWith(letters))) }
+}, true)
+document.addEventListener('mouseover', e => { const r = e.target.closest?.('[data-r=layer] [data-set-menu] [role^=menuitem],[data-r=layer] [data-set-list] [role=option]'); if (!r) return; for (const o of r.closest('[data-set-menu],[data-set-list]').querySelectorAll('[data-highlighted]')) if (o !== r) o.removeAttribute('data-highlighted'); r.setAttribute('data-highlighted', '') }, true)
+document.addEventListener('change', e => { const k = e.target.dataset?.set; if (k) app.event('set-text', k, e.target.value) })
+// A slider shows its value as it moves and is saved once it rests.
+let rest
+document.addEventListener('input', e => { const k = e.target.dataset?.slide, now = e.target.dataset?.set; if (now && e.target.closest('[data-set-now]') || e.target.hasAttribute?.('data-live')) app.event('set-text', now, e.target.value); if (k) { clearTimeout(rest); rest = setTimeout(() => app.event('set-slide', k, e.target.value), 30) } })
+// The small picture of panels opens and closes at the chosen speed.
+document.addEventListener('click', e => { const b = e.target.closest?.('[data-replay]'); if (!b) return; const [left, middle, right] = b.children, foot = middle.lastElementChild; for (const [n, ...cs] of [[left, 'w-4', 'w-0'], [right, 'w-5', 'w-0'], [foot, 'h-2', 'h-0', 'border-t', 'border-t-0']]) for (const c of cs) n.classList.toggle(c) })
+// A chart tells which day the pointer is over; what it says about that day follows the pointer.
+let plot = null, day = -1
+const aim = e => { const p = e.target.closest?.('[data-use-plot]') ?? null, box = p?.getBoundingClientRect(), n = +(p?.dataset.n ?? 0), at = p && n && box.width ? Math.min(n - 1, Math.max(0, Math.round((e.clientX - box.left) / box.width * (n - 1)))) : -1
+  if (at !== day || (p && p !== plot)) { const was = plot; plot = p; day = at; if (p || was) app.event('set-use-at', (p ?? was).dataset.usePlot, String(at)) }
+  if (at < 0) return
+  const tip = p.querySelector('[data-use-tip]'); if (!tip) return
+  const x = e.clientX - box.left, y = e.clientY - box.top, w = tip.offsetWidth, h = tip.offsetHeight, keep = (v, size, most) => Math.min(Math.max(0, v + 12 + size <= most ? v + 12 : v - 12 - size), Math.max(0, most - size))
+  tip.style.left = keep(x, w, box.width) + 'px'; tip.style.top = keep(y, h, box.height) + 'px' }
+document.addEventListener('mousemove', e => { if (find('[data-use-plot]')) aim(e) })
+// A price takes only what can become an amount; a row with a missing price is told once the focus has left it.
+const rateLike = /^\s*(?:\d*[.,]?\d*|(?:\d+[.,]?\d*|[.,]\d+)e[+-]?\d*)\s*$/i
+document.addEventListener('beforeinput', e => { if (e.target.hasAttribute?.('data-rate')) e.target.before = e.target.value }, true)
+document.addEventListener('input', e => { const t = e.target; if (!t.hasAttribute?.('data-rate')) return; const was = t.before ?? '', next = t.value; if (rateLike.test(next)) return; if (next.length < was.length) { let n = 0; while (n < next.length && next[n] === was[n]) n++; if (next.slice(n) === was.slice(was.length - (next.length - n))) return } t.value = was; e.stopImmediatePropagation() }, true)
+for (const [on, to] of [['focusin', e => e.target], ['focusout', e => e.relatedTarget]]) document.addEventListener(on, e => { const r = e.target.closest?.('[data-price-row]'), n = to(e)?.closest?.('[data-price-row]'); if (r && (on === 'focusin' || n !== r)) app.event('set-use-price-row', n?.dataset.priceRow ?? '') })
+// Some boxes open while the pointer rests on their button and close when it leaves both. A press keeps them open.
+let peek, wait
+document.addEventListener('mouseover', e => {
+  const b = e.target.closest?.('[data-peek]'); clearTimeout(wait)
+  if (b) { if (peek === b && layer() || layer() && !peek) return; wait = setTimeout(() => { if (!b.isConnected) return; peek = b; const r = b.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.act, b.dataset.id ?? '') }, peek && layer() ? 0 : 300) }
+  else if (peek && !e.target.closest?.('[data-r=layer]')) wait = setTimeout(() => { peek = null; if (layer()) app.event('layer-close') }, 120)
+})
+document.addEventListener('click', () => { clearTimeout(wait); peek = null }, true)
+// Lists fade where they go on.
+const fade = e => { const n = e.scrollHeight - e.clientHeight; e.style.setProperty('--scroll-area-overflow-y-start', e.scrollTop + 'px'); e.style.setProperty('--scroll-area-overflow-y-end', n - e.scrollTop + 'px') }
+document.addEventListener('scroll', e => { if (e.target.hasAttribute?.('data-set-fade')) fade(e.target) }, true)
+new MutationObserver(() => { const e = find('[data-set-fade]'); if (e) fade(e) }).observe(find('[data-r=window]') ?? document.body, { childList: true, subtree: true })
+// T3 Code's window on a Mac has no bar of its own: ours stays below its buttons.
+if (document.documentElement.matches('.electron.mac')) document.documentElement.style.setProperty('--titlebar', '52px')
+// A window of the settings takes the focus when it opens, its first control first, as T3's do.
+let shown = null, opener = null
+new MutationObserver(() => { const d = page() ? find('[data-r=layer] [role=dialog],[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d
+  // Closed, the focus goes back to what opened it.
+  if (!d) { const from = opener; if (page() && from && from !== document.body) setTimeout(() => { if (from.isConnected && page() && !layer()) from.focus({ preventScroll: true }) }) }
+  if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(find('[data-r=layer]') ?? document.body, { childList: true, subtree: true })
+read(); fonts(); hello.push(read)
+// Another tab, or T3 Code itself at this address, changed something.
+addEventListener('storage', e => { if (e.key === KEY || Object.values(OWN).includes(e.key)) { read(); dress() } })

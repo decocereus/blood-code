@@ -1,0 +1,296 @@
+/// The panel's Subagents tab: every agent the open thread started, running ones first, with the phases and members of a workflow.
+/// It goes by the server's own list of subagents, which knows more than the rows of the conversation do.
+namespace hemo
+
+pub struct Helper { id: str, run: str, parent: str, child: str, title: str, status: str, agent: str, model: str, said: str, native: bool, stops: bool, started: i64, ended: i64, changed: i64, flow: str, remote: str }
+
+/// What stays open and shut in the tab: `workflow id` or `workflow id#phase`, with a leading "-" for shut.
+pub struct Helpers { all: Vec<Helper>, turned: Vec<str>, stopping: str }
+
+pub fn Helpers.new() -> Helpers { Helpers { all: [], turned: [], stopping: "" } }
+
+priv fn help_ms(raw: str, key: str) -> i64 { let t = field(raw, key); if t.is_empty() { 0 } else { iso_ms(t) } }
+
+/// One line of plain words out of what an agent wrote.
+pub fn help_line(t: str) -> str {
+    let x: str = t.clone()
+    if x.starts_with("Requested model ") && x.contains("the provider reported running ") { let i = x.find(". ") ?? x.len(); if i < x.len() { x = x[i + 2..x.len()].clone() } }
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..x.len() {
+        let c = x.byte(i)
+        if c == '*' || c == '`' || c == '#' { continue }
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { gap = true; continue }
+        if gap && out.len() > 0 { out.push_str(" ") }
+        gap = false
+        out.push_byte(c)
+        if out.len() > 280 { break }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn read_helper(raw: str) -> Helper {
+    let status = field(raw, "status")
+    let on = agent_busy(status)
+    let progress = field(raw, "progress")
+    let result = field(raw, "result")
+    let task = inner(raw, "nativeTaskRef")
+    let title = field(raw, "title")
+    if title.is_empty() { title = field(raw, "prompt"); if title.len() > 80 { title = "${first_part(title, 77)}..." } }
+    if title.starts_with("Subagent: ") { title = title[10..title.len()].clone() }
+    let native = field(raw, "origin") == "provider_native"
+    let known = !field(task, "nativeId").is_empty()
+    let child = field(raw, "childThreadId")
+    let flow = inner(raw, "workflow")
+    if !flow.is_empty() && !field(flow, "name").is_empty() { title = field(flow, "name") }
+    let claude = field(raw, "driver") == "claudeAgent"
+    let stops = if !flow.is_empty() { status == "running" && native && claude && known } else if native { claude && known && field(task, "strength") == "strong" && !field(raw, "runId").is_empty() } else { !child.is_empty() }
+    let model = field(raw, "executedModel")
+    if model.is_empty() { model = field(raw, "model") }
+    let first = if on { progress.clone() } else { result.clone() }
+    let next = if on { result } else { progress }
+    if status == "idle" && field(raw, "parked") == "true" { status = "waiting" }
+    Helper { id: field(raw, "id"), run: field(raw, "runId"), parent: field(raw, "parentNodeId"), child, title, status, agent: field(raw, "providerInstanceId"), model, said: help_line(if first.trim().is_empty() { next } else { first }), native, stops, started: help_ms(raw, "startedAt"), ended: help_ms(raw, "completedAt"), changed: help_ms(raw, "updatedAt"), flow, remote: inner(raw, "remoteChild") }
+}
+
+pub fn App.hear_helper(mut s: App, raw: str) {
+    let h = read_helper(raw)
+    for i in 0..s.panel.helpers.all.len() { if s.panel.helpers.all[i].id == h.id { s.panel.helpers.all[i] = h; return } }
+    s.panel.helpers.all.push(h)
+}
+
+/// The agents worth a row, in the order they are shown, each with how deep it hangs under another.
+pub fn App.helpers_shown(s: App) -> Vec<(u64, i64)> {
+    let all: view Vec<Helper> = s.panel.helpers.all
+    let keep: Vec<u64> = []
+    for i in 0..all.len() {
+        if !all[i].run.is_empty() && s.undone(all[i].run) { continue }
+        // A thread that was sent more than one task has one row, about the last.
+        let key: str = if all[i].child.is_empty() { all[i].remote.clone() } else { all[i].child.clone() }
+        let old = std.u64.MAX
+        if !key.is_empty() { for k in 0..keep.len() { let h: view Helper = all[keep[k]]; if (if h.child.is_empty() { field(h.remote, "threadId") == field(key, "threadId") && !h.remote.is_empty() && key.starts_with("{") } else { h.child == key }) { old = k } } }
+        if old == std.u64.MAX { keep.push(i); continue }
+        let was: view Helper = all[keep[old]]
+        if (agent_busy(all[i].status) && !agent_busy(was.status)) || (agent_busy(all[i].status) == agent_busy(was.status) && all[i].started >= was.started) { keep[old] = i }
+    }
+    let out: Vec<(u64, i64)> = []
+    s.helpers_under(keep, "", 0, mut out)
+    out
+}
+
+priv fn App.helper_live(s: App, keep: Vec<u64>, i: u64, deep: i64) -> bool {
+    let h: view Helper = s.panel.helpers.all[i]
+    if agent_busy(h.status) { return true }
+    if deep > 6 { return false }
+    for k in keep { if s.panel.helpers.all[k].native && s.panel.helpers.all[k].parent == h.id && k != i && s.helper_live(keep, k, deep + 1) { return true } }
+    false
+}
+
+priv fn App.helpers_under(s: App, keep: Vec<u64>, parent: str, deep: i64, mut out: Vec<(u64, i64)>) {
+    if deep > 6 { return }
+    let mine: Vec<(bool, i64, u64)> = []
+    for i in keep {
+        let h: view Helper = s.panel.helpers.all[i]
+        let over = ""
+        if h.native { for k in keep { if k != i && s.panel.helpers.all[k].id == h.parent { over = h.parent.clone() } } }
+        if over != parent { continue }
+        let at = h.changed
+        if h.started > at { at = h.started }
+        if h.ended > at { at = h.ended }
+        let live = s.helper_live(keep, i, 0)
+        let k: u64 = 0
+        while k < mine.len() && ((mine[k].0 && !live) || (mine[k].0 == live && (mine[k].1 > at || (mine[k].1 == at && s.panel.helpers.all[mine[k].2].id < h.id)))) { k += 1 }
+        mine.insert(k, (live, at, i)) ?? {}
+    }
+    for m in mine { out.push((m.2, deep)); s.helpers_under(keep, s.panel.helpers.all[m.2].id, deep + 1, mut out) }
+}
+
+/// "19s", "2m", "1h 04m", "12h".
+pub fn help_span(ms: i64) -> str {
+    let n = if ms < 0 { 0 } else { ms / 1000 }
+    if n < 60 { return "${n}s" }
+    if n < 3600 { return "${n / 60}m" }
+    if n >= 36000 { return "${n / 3600}h" }
+    let m = n / 60 % 60
+    "${n / 3600}h ${if m < 10 { "0" } else { "" }}${m}m"
+}
+
+priv fn help_dot(status: str) -> str { if agent_busy(status) { "bg-info" } else if status == "completed" { "bg-success" } else if status == "failed" { "bg-destructive" } else if status == "idle" { "bg-muted-foreground/50" } else { "bg-muted-foreground/60" } }
+
+pub fn help_face(agent: str, status: str) -> str {
+    "<span aria-hidden=\"true\" class=\"relative inline-flex shrink-0 items-center justify-center size-6 rounded-full border border-border/70 bg-muted ring-2 ring-background\"><span class=\"relative isolate inline-flex shrink-0 items-center justify-center overflow-visible z-auto\">${if agent.is_empty() { icon("bot", "size-3.5") } else { agent_mark(agent).replace("size-3.5 opacity-60", "size-3.5") }}</span><span class=\"absolute -right-px size-2 rounded-full ring-2 ring-background -bottom-px ${help_dot(status)}\"></span></span>"
+}
+
+/// One row, whoever it is about. `press` makes it open something, `more` stands at its end and `acts` shows under the pointer.
+priv fn help_row(key: str, deep: i64, rail: bool, face: str, title: str, badge: str, tail: str, meta: str, press: str, more: str, acts: str) -> str {
+    let d = if deep > 3 { 3 } else { deep }
+    let hide = if acts.is_empty() { "" } else { " transition-opacity group-hover/subagent-row:opacity-0 group-has-[[data-subagent-action]:focus-visible]/subagent-row:opacity-0 pointer-coarse:opacity-0" }
+    let end = if tail.is_empty() { "" } else { "<span class=\"ml-auto flex shrink-0 items-center gap-1 text-2xs tabular-nums$hide\">$tail</span>" }
+    let low = if meta.is_empty() { "" } else { "<span class=\"flex min-w-0 items-center gap-1.5 overflow-hidden text-2xs text-muted-foreground\">${meta.replace("@hide", hide)}</span>" }
+    let body = "$face<span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-1.5\"><span class=\"min-w-0 truncate text-sm font-medium text-foreground\" dir=\"ltr\">${esc(title)}</span>$badge$end</span>$low</span>"
+    let line = if rail { "<span aria-hidden=\"true\" class=\"-ml-2 h-7 w-px shrink-0 bg-border/70\"></span>" } else if d > 0 { "<span aria-hidden=\"true\" class=\"pointer-events-none absolute top-0 h-1/2 w-2 rounded-bl-sm border-b border-l border-border/70\" style=\"left:${(d - 1) * 20 + 20}px\"></span>" } else { "" }
+    let trigger = if press.is_empty() { "<div class=\"flex min-w-0 flex-1 items-center gap-2.5 text-left\">$body</div>" } else { "<button type=\"button\" $press class=\"flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70\">$body</button>" }
+    let over = if acts.is_empty() { "" } else { "<span class=\"absolute top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-r-md bg-background py-0.5 pr-0.5 pl-4 ${if more.is_empty() { "right-1" } else { "right-9" }} [mask-image:linear-gradient(to_right,transparent,black_1rem)] pointer-events-none opacity-0 group-hover/subagent-row:pointer-events-auto group-hover/subagent-row:opacity-100 has-[[data-subagent-action]:focus-visible]:pointer-events-auto has-[[data-subagent-action]:focus-visible]:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100\"><span aria-hidden=\"true\" class=\"absolute inset-0 bg-accent/60\"></span>$acts</span>" }
+    "<div role=\"listitem\" data-k=\"${esc(key)}\"><div data-subagent-panel-row=\"${esc(key)}\" class=\"group/subagent-row relative flex w-full items-center gap-2.5 rounded-md py-1.5 pr-1.5 text-left transition-colors hover:bg-accent/60\" style=\"padding-left:${8 + d * 20}px\">$line$trigger$more$over</div></div>"
+}
+
+priv fn help_act(act: str, id: str, label: str, inside: str) -> str { p_gaps_micro(label, act, id, inside).replace("<button ", "<button data-subagent-action=\"\" ") }
+
+priv fn help_open(child: str) -> str { if child.is_empty() { "" } else { "data-act=\"panel-tab\" data-id=\"chat:${esc(child)}\"" } }
+
+pub fn App.v_helpers(s: App) -> str {
+    let shown = s.helpers_shown()
+    if shown.is_empty() { return s.v_agents() }
+    let rows = std.bytes.Bytes.new()
+    let working: u64 = 0
+    let done: u64 = 0
+    let failed: u64 = 0
+    let stopped: u64 = 0
+    let idle: u64 = 0
+    for r in shown {
+        let h: view Helper = s.panel.helpers.all[r.0]
+        if agent_busy(h.status) { working += 1 } else if h.status == "completed" { done += 1 } else if h.status == "failed" { failed += 1 } else if h.status == "idle" { idle += 1 } else { stopped += 1 }
+        let kids: u64 = 0
+        for k in shown { if s.panel.helpers.all[k.0].native && s.panel.helpers.all[k.0].parent == h.id { kids += 1 } }
+        rows.push_str(s.helper_row(h, r.1, kids))
+        if !h.flow.is_empty() && s.flow_open(h) { rows.push_str(s.v_flow(h, r.1)) }
+    }
+    let parts = ""
+    for p in [(working, "working"), (done, "done"), (failed, "failed"), (stopped, "stopped"), (idle, "idle")] { if p.0 > 0 { parts.push("${p.0} ${p.1} · ") } }
+    let n = shown.len()
+    "<div data-testid=\"thread-subagents-panel\" class=\"flex h-full min-h-0 flex-col\"><div class=\"min-h-0 flex-1 overflow-auto\"><div class=\"flex flex-col p-1.5\"><div role=\"list\" aria-label=\"Subagents\">${rows.to_str() ?? ""}</div></div></div><footer class=\"flex items-center justify-between border-t border-border/60 px-2.5 py-1.5 text-2xs text-muted-foreground\"><span class=\"min-w-0 truncate tabular-nums\">$parts$n subagent${if n == 1 { "" } else { "s" }}</span></footer></div>"
+}
+
+priv fn App.helper_row(s: App, h: Helper, deep: i64, kids: u64) -> str {
+    let on = agent_busy(h.status)
+    let bad = h.status == "failed"
+    let need = ""
+    let at = if h.child.is_empty() { std.u64.MAX } else { s.thread_at(h.child) }
+    if at != std.u64.MAX && s.threads[at].waits { need = if s.threads[at].request == "user_input" { "Needs input" } else { "Needs approval" } }
+    let took = if h.started == 0 || (!on && h.ended == 0) { "" } else { "<span class=\"text-muted-foreground\"><span class=\"tabular-nums\">${help_span((if on { s.now } else { h.ended }) - h.started)}</span></span>" }
+    let word = if !need.is_empty() { "<span class=\"font-medium\">$need</span>" } else if on || bad || took.is_empty() { "<span>${agent_word(h.status)}</span>" } else { "" }
+    let dot = if !word.is_empty() && !took.is_empty() { "<span aria-hidden=\"true\">·</span>" } else { "" }
+    let tone = if !need.is_empty() || on { "text-info" } else if bad { "text-destructive" } else { "text-muted-foreground" }
+    let tail = "<span class=\"flex items-center gap-1 $tone\">$word$dot$took</span>"
+    let away = !h.remote.is_empty()
+    let badge = ""
+    if away { badge = "<span class=\"shrink-0 text-2xs text-muted-foreground\">on ${esc(field(h.remote, "label"))}</span>" }
+    if !h.child.is_empty() && s.panel_has("chat:${h.child}") { badge.push("<span class=\"size-1.5 shrink-0 rounded-full bg-primary/70\"></span>") }
+    if kids > 0 { badge.push("<span class=\"inline-flex shrink-0 items-center gap-0.5 text-2xs text-muted-foreground\">${icon("git-fork", "size-3")}<span class=\"tabular-nums\">$kids</span></span>") }
+    let meta = ""
+    let model = if away || h.model.is_empty() { "" } else { s.model_name(h.agent, h.model) }
+    if !model.is_empty() { meta.push("<span class=\"shrink-0\">${esc(model)}</span>") }
+    if !h.said.is_empty() { meta.push("<span class=\"min-w-0 flex-1 truncate ${if bad { "text-destructive/90" } else { "text-muted-foreground/85" }}\">${if model.is_empty() { "" } else { "· " }}${esc(h.said)}</span>") }
+    let last = if h.ended > 0 { h.ended } else { h.changed }
+    if !on && last > 0 { let w = ago(last, s.now); meta.push("<span class=\"ml-auto shrink-0 whitespace-nowrap tabular-nums@hide\">${if w == "now" { "just now" } else { "$w ago" }}</span>") }
+    let acts = ""
+    if h.stops && on { acts.push(help_act("panel-agent-stop", h.id, if h.flow.is_empty() { "Stop subagent" } else { "Stop entire workflow" }, if s.panel.helpers.stopping == h.id { icon("loader-circle", "size-3 animate-spin") } else { icon("square", "size-3 fill-current text-destructive") })) }
+    if !h.child.is_empty() { acts.push(help_act("panel-agent-main", h.child, "Open in main view", icon("arrow-up-right", "size-3.5"))) }
+    let more = ""
+    if !h.flow.is_empty() { let open = s.flow_open(h); more = p_gaps_micro("${if open { "Collapse" } else { "Expand" }} ${h.title}", "panel-agent-turn", h.id, icon("chevron-down", "size-3.5 transition-transform${if open { " rotate-180" } else { "" }}")).replace("<button ", "<button aria-expanded=\"$open\" ") }
+    help_row(h.id, deep, false, help_face(if away { "" } else { h.agent }, h.status), h.title, badge, tail, meta, if away { "data-act=\"panel-agent-away\" data-id=\"${esc(h.id)}\"" } else { help_open(h.child) }, more, acts)
+}
+
+priv fn App.flow_turned(s: App, key: str, plain: bool) -> bool { if s.panel.helpers.turned.contains(key) { true } else if s.panel.helpers.turned.contains("-$key") { false } else { plain } }
+priv fn App.flow_open(s: App, h: Helper) -> bool { s.flow_turned(h.id, agent_busy(h.status)) }
+
+/// A workflow's member as the row draws it: where it stands, from when to when.
+pub struct Hand { status: str, title: str, child: str, cached: bool, said: str, from: i64, to: i64, phase: i64, stage: str, place: i64 }
+
+pub fn read_hand(raw: str, h: Helper) -> Hand {
+    let state = field(raw, "state")
+    let over = !agent_busy(h.status) && h.status != "idle"
+    let flags = std.json.Cursor.new(std.bytes.of_str(raw))
+    let cut = try { flags.bool_or("stopped", false)? } catch { std.json.Bad { .. } => false }
+    let cached = try { std.json.Cursor.new(std.bytes.of_str(raw)).bool_or("cached", false)? } catch { std.json.Bad { .. } => false }
+    let status: str = if (state == "queued" || state == "running") && over { h.status.clone() } else if state == "queued" { "pending" } else if cut { "cancelled" } else { state }
+    let from = number(raw, "startedAt")
+    let to = if agent_busy(status) { 0 } else if number(raw, "completedAt") > 0 { number(raw, "completedAt") } else if from > 0 && number(raw, "durationMs") > 0 { from + number(raw, "durationMs") } else { h.ended }
+    let result = field(raw, "result")
+    let said = if agent_busy(status) || result.is_empty() { field(raw, "prompt") } else { result }
+    let has = !inner(raw, "phaseIndex").is_empty()
+    Hand { status, title: field(raw, "label"), child: field(raw, "childThreadId"), cached, said: help_line(said), from, to, phase: if has { number(raw, "phaseIndex") } else { -1 }, stage: field(raw, "phaseTitle"), place: number(raw, "index") }
+}
+
+priv fn App.v_flow(s: App, h: Helper, deep: i64) -> str {
+    let hands: Vec<Hand> = []
+    for a in members(inner(h.flow, "agents")) { let x = read_hand(a, h); let k: u64 = 0; while k < hands.len() && hands[k].place <= x.place { k += 1 }; hands.insert(k, x) ?? {} }
+    let stages: Vec<(i64, str)> = []
+    for x in hands { if x.phase >= 0 { flow_stage(mut stages, x.phase, if x.stage.is_empty() { "Phase ${x.phase + 1}" } else { x.stage.clone() }, !x.stage.is_empty()) } }
+    for p in members(inner(h.flow, "phases")) { flow_stage(mut stages, number(p, "index"), field(p, "title"), true) }
+    let out = "<div class=\"flex flex-col\" data-k=\"flow:${esc(h.id)}\">"
+    for g in stages {
+        let all: u64 = 0
+        let over: u64 = 0
+        let live = false
+        let from: i64 = 0
+        let to: i64 = 0
+        let rows = ""
+        for x in hands {
+            if x.phase != g.0 { continue }
+            all += 1
+            if agent_busy(x.status) { live = true } else { over += 1 }
+            if x.from > 0 && (from == 0 || x.from < from) { from = x.from }
+            if x.to > to { to = x.to }
+            rows.push(s.v_hand(h, x, deep + 1))
+        }
+        if all == 0 { continue }
+        let key = "${h.id}#${g.0}"
+        let open = s.flow_turned(key, live)
+        let took = if from == 0 || (!live && to == 0) { "" } else { help_span((if live { s.now } else { to }) - from) }
+        let d = if deep + 1 > 3 { 3 } else { deep + 1 }
+        out.push("<div class=\"flex flex-col\" data-k=\"${esc(key)}\"><button type=\"button\" aria-expanded=\"$open\" data-act=\"panel-agent-turn\" data-id=\"${esc(key)}\" style=\"padding-left:${8 + d * 20}px\" class=\"flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md pr-2 text-left text-2xs font-medium text-muted-foreground hover:bg-accent/50 hover:text-foreground\"><span aria-hidden=\"true\" class=\"-ml-2 h-5 w-px shrink-0 bg-border/70\"></span>${icon("chevron-down", "size-3 shrink-0 transition-transform${if open { "" } else { " -rotate-90" }}")}<span dir=\"auto\" class=\"min-w-0 flex-1 truncate\">${esc(g.1)}</span><span class=\"shrink-0 tabular-nums\">$over/$all</span><span class=\"shrink-0 tabular-nums empty:hidden\">$took</span></button>${if open { "<div role=\"list\">$rows</div>" } else { "" }}</div>")
+    }
+    let rest = ""
+    for x in hands { if x.phase < 0 { rest.push(s.v_hand(h, x, deep + 1)) } }
+    if !rest.is_empty() { out.push("<div role=\"list\">$rest</div>") }
+    out.push("</div>")
+    out
+}
+
+pub fn flow_stage(mut stages: Vec<(i64, str)>, at: i64, title: str, sure: bool) {
+    for i in 0..stages.len() { if stages[i].0 == at { if sure { stages[i] = (at, title.clone()) }; return } }
+    let k: u64 = 0
+    while k < stages.len() && stages[k].0 < at { k += 1 }
+    stages.insert(k, (at, title.clone())) ?? {}
+}
+
+priv fn App.v_hand(s: App, h: Helper, x: Hand, deep: i64) -> str {
+    let bad = x.status == "failed"
+    let on = agent_busy(x.status)
+    let took = if x.cached { "Cached" } else if x.from > 0 && (on || x.to > 0) { help_span((if on { s.now } else { x.to }) - x.from) } else { agent_word(x.status) }
+    let meta = if x.said.is_empty() { "" } else { "<span dir=\"auto\" class=\"min-w-0 flex-1 truncate ${if bad { "text-destructive/90" } else { "text-muted-foreground/85" }}\">${esc(x.said)}</span>" }
+    let badge = if !x.child.is_empty() && s.panel_has("chat:${x.child}") { "<span class=\"size-1.5 shrink-0 rounded-full bg-primary/70\"></span>" } else { "" }
+    help_row("${h.id}:agent:${x.place}", deep, true, help_face(h.agent, x.status), x.title, badge, "<span class=\"${if bad { "text-destructive" } else { "text-muted-foreground" }}\">$took</span>", meta, help_open(x.child), "", "")
+}
+
+pub fn App.panel_has(s: App, tab: str) -> bool { let i = s.side_at(); i != std.u64.MAX && s.panel.sides[i].tabs.contains(tab) }
+
+/// Whether an agent of this thread runs: the tab carries a mark then.
+pub fn App.helpers_run(s: App) -> bool { for r in s.helpers_shown() { if agent_busy(s.panel.helpers.all[r.0].status) { return true } }; false }
+
+pub fn App.helper_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "panel-agent-stop" => {
+            if !s.panel.helpers.stopping.is_empty() { return true }
+            for h in s.panel.helpers.all {
+                if h.id != id { continue }
+                if h.flow.is_empty() { let run = h.run.clone(); s.command("subagent.stop", s.open.clone(), ",\"runId\":${quote(run)},\"subagentId\":${quote(id)}"); return true }
+                s.panel.helpers.stopping = id.clone()
+                let _ = s.ask("panel:flow-stop", "orchestration.stopWorkflow", "{\"threadId\":${quote(s.open)},\"subagentId\":${quote(id)}}")
+                return true
+            }
+        },
+        "panel-agent-main" => { s.panel_drop("chat:$id"); s.select(id) },
+        "panel-agent-turn" => {
+            let open = true
+            let at = id.find("#") ?? id.len()
+            for h in s.panel.helpers.all { if h.id == id[0..at] { if at == id.len() { open = s.flow_open(h) } else { let live = false; for a in members(inner(h.flow, "agents")) { let x = read_hand(a, h); if "${x.phase}" == id[at + 1..id.len()] && agent_busy(x.status) { live = true } }; open = s.flow_turned(id, live) } } }
+            s.panel.helpers.turned.retain { k => k != id && k != "-$id" }
+            s.panel.helpers.turned.push(if open { "-$id" } else { id.clone() })
+        },
+        "panel-agent-away" => { for h in s.panel.helpers.all { if h.id == id { let place = field(h.remote, "label"); s.notice = "This agent works on $place. Open its thread in Blood Code there."; return true } } },
+        _ => { return false },
+    }
+    true
+}

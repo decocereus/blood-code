@@ -1,0 +1,311 @@
+/// The table where the reader sets prices of models, or counts one model as another, on several machines at once.
+/// After T3's `UsagePriceOverrides.tsx`; what the edits mean is in `settings_prices_rules.blood`.
+namespace hemo
+
+/// How saving on one machine went: 0 still saving, 1 saved, 2 not saved.
+pub struct PriceTry { id: str, label: str, state: i64, why: str }
+
+pub struct PriceTable {
+    every: bool, picked: Vec<str>, drafts: Vec<PriceDraft>
+    /// The last try to save: what was sent and how each machine took it.
+    tried: bool, sent: Vec<PriceDraft>, tries: Vec<PriceTry>
+    /// The row that has the focus, the number of the next new row, and whether "Apply to" is open.
+    row: str, next: i64, open: bool
+    /// Models the selected machines used, for the suggestions.
+    known: Vec<str>
+}
+
+pub fn PriceTable.new() -> PriceTable { PriceTable { every: true, picked: [], drafts: [], tried: false, sent: [], tries: [], row: "", next: 0, open: false, known: [] } }
+
+pub fn PriceTable.pending(t: PriceTable) -> bool { for x in t.tries { if x.state == 0 { return true } }; false }
+priv fn PriceTable.failed(t: PriceTable) -> bool { for x in t.tries { if x.state == 2 { return true } }; false }
+priv fn PriceTable.staged(t: PriceTable) -> Vec<PriceDraft> { [d.clone() for d in t.drafts if !d.empty()] }
+
+priv fn table_in(sets: str, key: str) -> str { let v = json_at(sets, key); if v.starts_with("{") { v } else { "{}" } }
+
+/// Every machine as the table sees it.
+priv fn App.price_spots(s: App) -> Vec<PriceSpot> {
+    let out: Vec<PriceSpot> = []
+    for p in s.pages.settings.use.places {
+        let own = p.link == std.u64.MAX
+        let sets = if own { "{\"usagePriceOverrides\":${s.set_raw("s:usagePriceOverrides")},\"usageModelAliases\":${s.set_raw("s:usageModelAliases")}}" } else { p.sets.clone() }
+        let there = if own { !s.set_data("config").is_empty() } else { sets.starts_with("{") }
+        let maps = if own { json_at(s.set_data("config.environment"), "capabilities.usageModelAliases") == "true" } else { p.maps }
+        let off = if !p.up { "Offline" } else if !there { "Prices not loaded" } else if own && !s.set_data("access").is_empty() && !s.set_can("settings:write") { "Read-only access" } else { "" }
+        out.push(PriceSpot { id: p.id.clone(), label: p.label.clone(), prices: if there { table_in(sets, "usagePriceOverrides") } else { "" }, aliases: if there && maps { table_in(sets, "usageModelAliases") } else { "" }, off })
+    }
+    out
+}
+
+priv fn App.price_picked(s: App) -> Vec<PriceSpot> { let t: view PriceTable = s.pages.settings.use.prices; [p.clone() for p in s.price_spots() if t.every || t.picked.contains(p.id)] }
+
+/// The models that have a price or a mapping on one of these machines.
+priv fn price_customs(spots: Vec<PriceSpot>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in spots { for raw in [p.prices.clone(), p.aliases.clone()] { for (k, _) in json_each(raw) { if !out.contains(k) { out.push(k.clone()) } } } }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// The rows as they are shown: models that are set, then new ones.
+priv fn App.price_rows(s: App, customs: Vec<str>) -> Vec<PriceDraft> {
+    let t: view PriceTable = s.pages.settings.use.prices
+    let out: Vec<PriceDraft> = []
+    for m in customs {
+        if t.tried && t.drafts.any({ d => d.fresh && d.model.trim() == m }) { continue }
+        let row = PriceDraft.new("model:$m", m, false)
+        for d in t.drafts { if d.id == row.id { row = d.clone() } }
+        out.push(row)
+    }
+    for d in t.drafts { if d.fresh { out.push(d.clone()) } }
+    out
+}
+
+/// What is wrong with the rows, as `price_faults` has it, with what only new rows can get wrong. The second list waits for a price.
+priv fn App.price_wrongs(s: App, spots: Vec<PriceSpot>, customs: Vec<str>) -> (Vec<(str, str, bool)>, Vec<str>) {
+    let t: view PriceTable = s.pages.settings.use.prices
+    let staged = t.staged()
+    let out = price_faults(spots, staged)
+    let waits: Vec<str> = []
+    for d in staged {
+        if !d.fresh { continue }
+        let model = d.model.trim()
+        let twice = customs.contains(model) || t.drafts.any({ o => o.id != d.id && o.model.trim() == model })
+        let why = if model.is_empty() { "Enter a model ID." } else if !t.tried && twice { "This model already has a row. Edit its prices there." } else { "" }
+        if !why.is_empty() { let id = d.id.clone(); out.retain { o => o.0 != id }; out.push((id, why, false)) } else if d.names_only() { waits.push(d.id.clone()) }
+    }
+    (out, waits)
+}
+
+/// The machines in words.
+priv fn price_spots_said(spots: Vec<PriceSpot>) -> str { if spots.len() == 1 { spots[0].label.clone() } else { "${spots.len()} environments" } }
+
+// The table
+
+priv fn price_input(key: str, value: str, hint: str, name: str, mono: bool, more: str) -> str {
+    "<span class=\"${esc(css("input_box").replace("rounded-lg", "rounded-md").replace("--radius-lg", "--radius-md"))} w-full${if mono { " font-mono tabular-nums" } else { "" }}\" data-size=\"compact\" data-slot=\"input-control\"><input data-slot=\"input\" dir=\"${if mono { "ltr" } else { "auto" }}\" data-set=\"${esc(key)}\" data-live=\"\" ${if mono { "data-rate=\"\" inputmode=\"decimal\" " } else { "spellcheck=\"false\" " }}autocomplete=\"off\" placeholder=\"${esc(hint)}\" aria-label=\"${esc(name)}\" class=\"w-full min-w-0 rounded-[inherit] outline-none placeholder:text-placeholder [transition:background-color_5000000s_ease-in-out_0s] h-7 px-[calc(--spacing(2.5)-1px)] text-xs leading-7 sm:h-7 sm:leading-7\" value=\"${esc(value)}\" $more></span>"
+}
+
+priv const PRICE_TR: str = "border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted"
+priv fn price_td(more: str, look: str, body: str) -> str { "<td data-slot=\"table-cell\" $more class=\"p-2 align-middle [&amp;:has([role=checkbox])]:pr-0 $look\">$body</td>" }
+priv fn price_th(body: str) -> str { "<th data-slot=\"table-head\" class=\"h-10 px-2 text-left align-middle font-medium whitespace-nowrap text-foreground [&amp;:has([role=checkbox])]:pr-0\">$body</th>" }
+
+priv fn v_price_row(d: PriceDraft, spots: Vec<PriceSpot>, wrong: str, dead: str) -> str {
+    let called = if d.model.is_empty() { "new model" } else { d.model.clone() }
+    let error = if wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"mt-1 text-xs text-destructive\">${esc(wrong)}</p>" }
+    let first = if d.fresh { price_input("price:m:${d.id}", d.model, "Model ID", "New model ID", false, "list=\"usage-price-models\" ${if wrong.is_empty() { "" } else { "aria-invalid=\"true\" " }}$dead") } else { "<span class=\"block break-all${if d.gone { " text-muted-foreground line-through" } else { "" }}\">${esc(d.model)}</span>" }
+    let cells = price_td("", "whitespace-normal", "$first$error")
+    if d.gone { cells.push(price_td("colspan=\"5\"", "whitespace-nowrap", "<span class=\"text-muted-foreground\">Automatic pricing after saving</span>")) }
+    else {
+        let (alias, hint) = alias_cell(spots, d.model)
+        let to = if d.mapped { d.alias.clone() } else { alias }
+        cells.push(price_td("", "whitespace-nowrap", price_input("price:a:${d.id}", to, if d.fresh { "Optional" } else { hint }, "Map $called to model", false, "list=\"usage-alias-models\" $dead")))
+        if !to.trim().is_empty() { cells.push(price_td("colspan=\"4\"", "whitespace-normal", "<span class=\"break-all text-muted-foreground\">Counted as ${esc(to.trim())}</span>")) }
+        else {
+            for i in 0u64..4u64 {
+                let (value, empty) = price_cell(spots, d.model, i)
+                let shown = if d.typed[i] { d.values[i].clone() } else if d.fresh { "" } else { value }
+                cells.push(price_td("", "whitespace-nowrap", price_input("price:$i:${d.id}", shown, if d.fresh { if i > 1u64 { "Input rate" } else { "0.00" } } else { empty }, "${rate_name(i)} price for $called", true, dead)))
+            }
+        }
+    }
+    let (name, title) = if d.gone { ("Undo reset for ${d.model}", "Undo reset") } else if d.fresh { ("Remove new model", "Remove row") } else { ("Reset price for ${d.model} to automatic", "Reset to automatic") }
+    cells.push(price_td("", "whitespace-nowrap", v_button("ghost:icon-xs", "set-use-price-drop", d.id, "aria-label=\"${esc(name)}\" title=\"$title\" $dead", icon(if d.fresh { "x" } else { "rotate-ccw" }, ""))))
+    "<tr data-slot=\"table-row\" data-price-row=\"${esc(d.id)}\" data-k=\"${esc(d.id)}\" class=\"$PRICE_TR\">$cells</tr>"
+}
+
+pub fn App.v_use_prices(s: App) -> str {
+    let t: view PriceTable = s.pages.settings.use.prices
+    let all = s.price_spots()
+    let spots = s.price_picked()
+    let customs = price_customs(spots)
+    let (wrongs, waits) = s.price_wrongs(spots, customs)
+    let failed = t.failed()
+    let pending = t.pending()
+    let staged = t.staged()
+    let dead = if pending || failed { "disabled=\"\"" } else { "" }
+    let held = pending || staged.any({ d => !d.names_only() })
+    let where = price_spots_said(spots)
+    let head = "<div class=\"flex flex-wrap items-center justify-between gap-2\"><div class=\"flex min-w-0 items-center gap-2\"><label data-slot=\"label\" id=\"usage-prices-apply-label\" class=\"inline-flex items-center gap-2 text-base/4.5 sm:text-sm/4 font-medium text-foreground shrink-0\">Apply to</label>${v_button("outline:sm", "menu-set-use-price-spots", "", "aria-haspopup=\"menu\" aria-expanded=\"${yes(t.open)}\" aria-labelledby=\"usage-prices-apply-label usage-prices-selection\" style=\"min-width:0\" ${if held { "disabled=\"\"" } else { "" }}", "<span id=\"usage-prices-selection\" class=\"truncate\">${if t.every { "All environments" } else { esc(where) }}</span>${icon("chevron-down", "size-3.5 shrink-0")}")}</div><span class=\"text-xs text-muted-foreground\">USD / million tokens</span></div>"
+    let body = if spots.is_empty() { "<p class=\"text-sm text-muted-foreground\">${if all.is_empty() { "Connect an environment to set model prices." } else { "Select an environment to see and change its model prices." }}</p>" } else {
+        let rows = ""
+        for d in s.price_rows(customs) {
+            let wrong = ""
+            for (id, why, soon) in wrongs { if id == d.id && !waits.contains(id) && !(soon && t.row == id) { wrong = why.clone() } }
+            rows.push(v_price_row(d, spots, wrong, dead))
+        }
+        if rows.is_empty() { rows = "<tr data-slot=\"table-row\" data-k=\"none\" class=\"$PRICE_TR\">${price_td("colspan=\"7\"", "text-center whitespace-normal", "<p class=\"py-6 text-muted-foreground\">${if spots.any({ p => p.prices.is_empty() }) { "Some environment prices are unavailable." } else { "No custom prices or mappings. Add a row to set one." }}</p>")}</tr>" }
+        let names = ""
+        for i in 0u64..4u64 { names.push(price_th(rate_name(i))) }
+        let (free, open) = ("", "")
+        let models = customs.clone()
+        for m in t.known { if !models.contains(m) { models.push(m.clone()) } }
+        models.sort_by { a, b => a.cmp(b) }
+        for m in models {
+            if !customs.contains(m) { free.push("<option value=\"${esc(m)}\"></option>") }
+            if !spots.any({ p => p.maps(m) }) { open.push("<option value=\"${esc(m)}\"></option>") }
+        }
+        "<div class=\"min-w-0 overflow-hidden rounded-lg border border-border\"><div data-slot=\"table-container\" class=\"relative w-full overflow-x-auto\"><table data-slot=\"table\" class=\"w-full caption-bottom text-xs min-w-180 table-fixed\" aria-label=\"Custom model prices\"><colgroup><col class=\"w-[22%]\"><col class=\"w-[18%]\"><col><col><col><col><col class=\"w-10\"></colgroup><thead data-slot=\"table-header\" class=\"[&amp;_tr]:border-b\"><tr data-slot=\"table-row\" class=\"$PRICE_TR\">${price_th("Model ID")}${price_th("Map to")}$names${price_th(v_button("ghost:icon-xs", "set-use-price-add", "", "aria-label=\"Add model price\" $dead", icon("plus", "")))}</tr></thead><tbody data-slot=\"table-body\" class=\"[&amp;_tr:last-child]:border-0\">$rows</tbody></table></div></div><datalist id=\"usage-price-models\">$free</datalist><datalist id=\"usage-alias-models\">$open</datalist><p class=\"text-xs text-muted-foreground\">Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.${if spots.len() > 1 { " Mixed cells keep each environment’s rate until you edit them." } else { "" }}</p>"
+    }
+    let told = ""
+    for x in t.tries { told.push("<div class=\"flex justify-between gap-3\"><span dir=\"auto\" class=\"truncate text-muted-foreground\">${esc(x.label)}</span><span class=\"${if x.state == 2 { "text-right text-destructive" } else { "text-muted-foreground" }}\">${if x.state == 2 { "Not saved · ${esc(x.why)}" } else if x.state == 1 { "Saved" } else { "Saving…" }}</span></div>") }
+    if t.tried { told = "<div role=\"status\" class=\"grid gap-1 text-xs\">$told</div>" }
+    let some = !staged.is_empty()
+    let shut = pending || !some && !failed || !failed && (!wrongs.is_empty() || spots.is_empty())
+    let foot = "<span class=\"text-xs text-muted-foreground sm:flex-1\">${if some { "Changes apply to ${esc(where)}" } else { "" }}</span><div class=\"flex w-full flex-wrap justify-end gap-2 sm:w-auto\">${if some { v_button("ghost:default", "set-use-price-undo", "", if pending { "disabled=\"\"" } else { "" }, if failed { "Discard pending changes" } else { "Discard changes" }) } else { "" }}${v_button("default:default", "set-use-price", "", if shut { "disabled=\"\"" } else { "" }, if pending { "Saving…" } else if failed { "Retry failed saves" } else { "Save changes" })}</div>"
+    let form = v_form("Custom model prices", "Prices and mappings apply to all past and future usage on the environments you select.", "$head$body$told", foot)
+    let wide = form.replace("sm:max-w-md", "").replace("max-w-lg", "max-w-4xl").replace("sm:justify-end sm:rounded-b-[calc(var(--radius-2xl)-1px)] border-t bg-muted/72 py-4", "sm:rounded-b-[calc(var(--radius-2xl)-1px)] py-4 items-center sm:justify-between")
+    "<div>$wide${if t.open && !held { s.v_price_spots(all) } else { "" }}</div>"
+}
+
+priv fn App.v_price_spots(s: App, all: Vec<PriceSpot>) -> str {
+    let t: view PriceTable = s.pages.settings.use.prices
+    let k: view Kit = s.kit
+    let rows = "${w_check("set-use-price-spot", "", t.every, "All environments")}<div role=\"separator\" aria-orientation=\"horizontal\" data-slot=\"menu-separator\" class=\"mx-2 my-1 h-px bg-border\"></div>"
+    for p in all { rows.push(w_check("set-use-price-spot", p.id, t.every || t.picked.contains(p.id), "<span class=\"flex min-w-0 items-center gap-3\"><span dir=\"auto\" class=\"min-w-0 flex-1 truncate\">${esc(p.label)}</span>${if p.off.is_empty() { "" } else { "<span class=\"text-xs text-muted-foreground\">${esc(p.off)}</span>" }}</span>")) }
+    "<div class=\"fixed inset-0 z-[129]\" data-act=\"set-use-price-shut\"></div><div class=\"z-[130]\" data-set-menu=\"\" style=\"position:fixed;left:${k.x}px;top:${k.y + k.h + 4}px;--anchor-width:${k.w}px;--available-height:${k.tall - k.y - k.h - 12}px\"><div role=\"menu\" tabindex=\"-1\" data-slot=\"menu-popup\" class=\"$GLASS\"><div class=\"max-h-(--available-height) w-full overflow-y-auto p-1\">$rows</div></div></div>"
+}
+
+// What the reader does
+
+/// Opens the table for the machines the page counts, with a new row for `model` when it has none yet.
+pub fn App.price_open(mut s: App, model: str) {
+    let t = PriceTable.new()
+    t.every = s.pages.settings.use.every
+    t.picked = s.pages.settings.use.picked.clone()
+    s.pages.settings.use.prices = move t
+    if !model.is_empty() && !price_customs(s.price_picked()).contains(model) { s.pages.settings.use.prices.drafts.push(PriceDraft.new("new:initial", model, true)) }
+    s.price_models()
+    s.show_layer("menu:set-use-prices", "")
+}
+
+priv fn App.price_models(mut s: App) {
+    let known: Vec<str> = []
+    let key = s.pages.settings.use.next.key.clone()
+    let t: view PriceTable = s.pages.settings.use.prices
+    for p in s.pages.settings.use.places {
+        if !t.every && !t.picked.contains(p.id) { continue }
+        for (_, b) in json_each(json_at(p.answer(key), "buckets")) { let m = json_text(b, "model"); if !m.is_empty() && !known.contains(m) { known.push(m) } }
+    }
+    s.pages.settings.use.prices.known = known
+}
+
+/// Keeps an edited row, or forgets it when nothing about it differs any more.
+priv fn App.price_keep(mut s: App, d: PriceDraft) {
+    let id = d.id.clone()
+    let drop = !d.fresh && !d.touched() && !d.gone
+    let at = std.u64.MAX
+    for i in 0..s.pages.settings.use.prices.drafts.len() { if s.pages.settings.use.prices.drafts[i].id == id { at = i } }
+    if drop { s.pages.settings.use.prices.drafts.retain { o => o.id != id }; return }
+    if at == std.u64.MAX { s.pages.settings.use.prices.drafts.push(d.clone()) } else { s.pages.settings.use.prices.drafts[at] = d.clone() }
+    s.price_untry()
+}
+
+priv fn App.price_untry(mut s: App) { s.pages.settings.use.prices.tried = false; s.pages.settings.use.prices.tries = []; s.pages.settings.use.prices.sent = [] }
+
+priv fn App.price_row_of(s: App, id: str) -> PriceDraft {
+    for d in s.pages.settings.use.prices.drafts { if d.id == id { return d.clone() } }
+    PriceDraft.new(id, if id.starts_with("model:") { id[6..id.len()].clone() } else { "" }, !id.starts_with("model:"))
+}
+
+/// Whether a cell holds again what every machine has.
+priv fn as_saved(d: PriceDraft, was: (str, str), value: str) -> bool { !d.fresh && was.1 != "Mixed" && was.1 != "Unavailable" && was.0 == value }
+
+/// A cell was typed in: `key` is the cell, "m", "a" or the number of a rate, and the row.
+pub fn App.price_typed(mut s: App, key: str, value: str) {
+    let cut = key.find(":") ?? return
+    let cell: str = key[0..cut].clone()
+    let d = s.price_row_of(key[cut + 1..key.len()].clone())
+    let spots = s.price_picked()
+    if cell == "m" { d.model = value.clone() }
+    else if cell == "a" {
+        let back = as_saved(d, alias_cell(spots, d.model), value)
+        d.mapped = !back
+        d.alias = if back { "" } else { value.clone() }
+        // A mapping that is there again hides the prices, so what was typed in them goes too.
+        if back && !value.is_empty() { d.values = ["", "", "", ""]; d.typed = [false, false, false, false] }
+    } else {
+        let i = (cell.parse_i64() ?? 0).to_u64()
+        let back = as_saved(d, price_cell(spots, d.model, i), value)
+        d.typed[i] = !back
+        d.values[i] = if back { "" } else { value.clone() }
+    }
+    s.price_keep(d)
+}
+
+pub fn App.price_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-set-use-price-spots" => { s.pages.settings.use.prices.open = !s.pages.settings.use.prices.open },
+        "set-use-price-shut" => { s.pages.settings.use.prices.open = false },
+        "set-use-price-spot" => {
+            let all: Vec<str> = [p.id.clone() for p in s.pages.settings.use.places]
+            let on: Vec<str> = if s.pages.settings.use.prices.every { all.clone() } else { s.pages.settings.use.prices.picked.clone() }
+            if id.is_empty() { on = if s.pages.settings.use.prices.every { [] } else { all.clone() } } else if on.contains(id) { on.retain { o => o != id } } else { on.push(id.clone()) }
+            s.pages.settings.use.prices.every = on.len() == all.len()
+            s.pages.settings.use.prices.picked = on
+            let customs = price_customs(s.price_picked())
+            s.pages.settings.use.prices.drafts.retain { d => !d.names_only() || !customs.contains(d.model.trim()) }
+            s.price_untry()
+            s.price_models()
+        },
+        "set-use-price-add" => {
+            let n = s.pages.settings.use.prices.next
+            s.pages.settings.use.prices.next = n + 1
+            s.price_keep(PriceDraft.new("new:$n", "", true))
+            s.dom.tell('J', "set-focus", "price:m:new:$n")
+        },
+        "set-use-price-drop" => {
+            let d = s.price_row_of(id)
+            if d.fresh { s.pages.settings.use.prices.drafts.retain { o => o.id != id } } else { d.gone = !d.gone; s.price_keep(d) }
+        },
+        "set-use-price-undo" => { s.pages.settings.use.prices.drafts = []; s.price_untry() },
+        "set-use-price-row" => { s.pages.settings.use.prices.row = id.clone() },
+        "set-use-price" => s.price_save(),
+        _ => return false,
+    }
+    true
+}
+
+/// Saves on every selected machine, or once more on those that failed.
+priv fn App.price_save(mut s: App) {
+    let t = s.pages.settings.use.prices.clone()
+    if t.pending() { return }
+    let again = t.failed()
+    let sent = if again { t.sent.clone() } else { t.staged() }
+    if sent.is_empty() { return }
+    let all = s.price_spots()
+    let list: Vec<PriceTry> = if again { t.tries.clone() } else { [PriceTry { id: p.id.clone(), label: p.label.clone(), state: 0, why: "" } for p in s.price_picked()] }
+    let calls: Vec<(u64, str)> = []
+    for i in 0..list.len() {
+        if again && list[i].state != 2 { continue }
+        list[i].state = 2
+        list[i].why = "Environment removed"
+        for k in 0..all.len() {
+            if all[k].id != list[i].id { continue }
+            let plan = price_plan(all[k], sent)
+            let maps = false
+            for c in plan.changes { if c.alias { maps = true } }
+            list[i].why = if !all[k].off.is_empty() { all[k].off.clone() } else if !plan.issues.is_empty() { price_issue_said(plan.issues[0], [all[k].label.clone()]) } else if maps && all[k].aliases.is_empty() { "Update server to map models" } else { "" }
+            if list[i].why.is_empty() { let patch = plan.patch(); list[i].state = if patch.is_empty() { 1 } else { 0 }; if !patch.is_empty() { calls.push((k, patch)) } }
+        }
+    }
+    s.pages.settings.use.prices.sent = sent
+    s.pages.settings.use.prices.tried = true
+    s.pages.settings.use.prices.tries = list
+    for (k, patch) in calls { s.use_send(k, "price", "server.updateSettings", patch) }
+    s.price_settle(!calls.is_empty())
+}
+
+/// A machine answered. Once all have, the edits go and the usage is read with the new prices.
+pub fn App.price_told(mut s: App, id: str, good: bool) {
+    for i in 0..s.pages.settings.use.prices.tries.len() { if s.pages.settings.use.prices.tries[i].id == id { s.pages.settings.use.prices.tries[i].state = if good { 1 } else { 2 }; s.pages.settings.use.prices.tries[i].why = if good { "" } else { "Could not save. Try again." } } }
+    s.price_settle(true)
+}
+
+priv fn App.price_settle(mut s: App, asked: bool) {
+    let t: view PriceTable = s.pages.settings.use.prices
+    if t.pending() { return }
+    let clean = !t.failed()
+    if clean { s.pages.settings.use.prices.drafts = [] }
+    if asked { s.use_again() }
+}

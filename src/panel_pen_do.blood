@@ -1,0 +1,528 @@
+/// What the keys of the file editor do: comments, moving and copying lines, several carets at once. The browser says what is selected and puts the result in, so its own undo stays right.
+namespace hemo
+
+/// A caret or a selection, in bytes of the text. The last one of a list is the one the browser shows itself.
+pub struct PenSel { from: u64, to: u64, back: bool }
+
+pub struct PenEdit { from: u64, to: u64, text: str }
+
+pub struct PenDone { edits: Vec<PenEdit>, sels: Vec<PenSel> }
+
+priv struct PenLines { from: u64, to: u64 }
+
+/// Endings, what starts a comment line, and what goes around a comment. Empty means there is no line comment. From Pierre's editor (Apache-2.0).
+priv const PEN_COMMENTS: str = "
+cls tex ltx sty	%	/*	*/
+sh bash zsh dockerfile env makefile mk pm t r yaml yml	#	/*	*/
+bat cmd	@REM	/*	*/
+clj cljs cljc	;;	/*	*/
+coffee	#	###	###
+css		/*	*/
+diff patch	#	#	 
+fs fsi fsx	//	(*	*)
+hbs handlebars		{{!--	--}}
+html htm md markdown razor cshtml xml		<!--	-->
+ini cfg	;	;	 
+jade pug	//-	/*	*/
+jl	#	#=	=#
+lua	--	--[[	]]
+sql	--	/*	*/
+ps1 psm1 psd1	#	<#	#>
+py pyw pyi buck build package workspace tiltfile bazel bxl bzl bzlmod star sky	#	\"\"\"	\"\"\"
+rb rbw rake gemspec jbuilder builder rabl arb ru podspec gemfile rakefile guardfile capfile berksfile brewfile vagrantfile thorfile appraisals dangerfile	#	=begin	=end
+rst	..	/*	*/
+vb vbs bas	'	/*	*/
+"
+
+/// Line comment, and the two halves of a comment around text.
+pub fn comment_marks(path: str) -> (str, str, str) {
+    let name = lower(base_of(path))
+    let end = name.clone()
+    let cut = name.rfind(".") ?? std.u64.MAX
+    if cut != std.u64.MAX { end = name[cut + 1..name.len()].clone() }
+    for row in PEN_COMMENTS.split("\n") {
+        let bits = row.split("\t")
+        if bits.len() == 4 && bits[0].split(" ").contains(end) { return (bits[1].clone(), bits[2].clone(), bits[3].clone()) }
+    }
+    ("//", "/*", "*/")
+}
+
+priv fn pen_line_from(t: str, at: u64) -> u64 { let i = at; while i > 0 && t.byte(i - 1) != '\n' { i -= 1 }; i }
+priv fn pen_line_to(t: str, at: u64) -> u64 { let i = at; while i < t.len() && t.byte(i) != '\n' { i += 1 }; i }
+priv fn pen_white(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn pen_flat(s: PenSel) -> bool { s.from == s.to }
+priv fn pen_caret(s: PenSel) -> u64 { if s.back { s.from } else { s.to } }
+priv fn pen_here(at: u64) -> PenSel { PenSel { from: at, to: at, back: false } }
+/// Where the text of a line begins.
+priv fn pen_text_from(t: str, at: u64) -> u64 { let i = at; while i < t.len() && pen_white(t.byte(i)) { i += 1 }; i }
+priv fn pen_letter_before(t: str, at: u64) -> u64 { if at == 0 { return 0 }; let i = at - 1; while i > 0 && !t.is_char_boundary(i) { i -= 1 }; i }
+priv fn pen_letter_after(t: str, at: u64) -> u64 { if at >= t.len() { return at }; let i = at + 1; while i < t.len() && !t.is_char_boundary(i) { i += 1 }; i }
+
+/// The end of the last line a selection covers. One that ends right at the start of a line does not cover that line.
+priv fn pen_last_end(t: str, s: PenSel) -> u64 { if s.to > s.from && s.to == pen_line_from(t, s.to) { s.to - 1 } else { pen_line_to(t, s.to) } }
+
+priv fn pen_in_order(sels: Vec<PenSel>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..sels.len() { order.push(i) }
+    order.sort_by { a, b => if sels[a].from != sels[b].from { if sels[a].from < sels[b].from { .Less } else { .Greater } } else if sels[a].to < sels[b].to { .Less } else if sels[a].to > sels[b].to { .Greater } else { .Equal } }
+    order
+}
+
+/// The lines under all selections, neighbours joined.
+priv fn pen_blocks(t: str, sels: Vec<PenSel>) -> Vec<PenLines> {
+    let out: Vec<PenLines> = []
+    for i in pen_in_order(sels) {
+        let from = pen_line_from(t, sels[i].from)
+        let to = pen_last_end(t, sels[i])
+        let n = out.len()
+        if n > 0 && from <= out[n - 1].to + 1 { if to > out[n - 1].to { out[n - 1].to = to } } else { out.push(PenLines { from, to }) }
+    }
+    out
+}
+
+priv fn pen_block_of(all: Vec<PenLines>, at: u64) -> u64 { let k: u64 = 0; for i in 0..all.len() { if all[i].from <= at { k = i } }; k }
+
+/// Selections that touch become one.
+pub fn pen_joined(move sels: Vec<PenSel>) -> Vec<PenSel> {
+    if sels.len() < 2 { return sels }
+    let order = pen_in_order(sels)
+    let out: Vec<PenSel> = []
+    let who: Vec<u64> = []
+    for i in order {
+        let n = out.len()
+        let (a, b, back) = (sels[i].from, sels[i].to, sels[i].back)
+        if n > 0 && (a < out[n - 1].to || a == out[n - 1].from || (a == out[n - 1].to && (a == b || out[n - 1].from == out[n - 1].to))) {
+            if b > out[n - 1].to { out[n - 1].to = b }
+            if i > who[n - 1] { who[n - 1] = i; if a != b { out[n - 1].back = back } }
+        } else { out.push(PenSel { from: a, to: b, back }); who.push(i) }
+    }
+    let kept: Vec<PenSel> = []
+    for i in 0..sels.len() { for k in 0..who.len() { if who[k] == i { let (a, b, back) = (out[k].from, out[k].to, out[k].back); kept.push(PenSel { from: a, to: b, back }) } } }
+    kept
+}
+
+/// Where a place of the old text is after the edits.
+priv fn pen_moved(at: u64, edits: Vec<PenEdit>) -> u64 {
+    let now = at.to_i64()
+    for e in edits {
+        if at < e.from { break }
+        if at >= e.to { now += e.text.len().to_i64() - (e.to - e.from).to_i64() } else { return (now - (at - e.from).to_i64()).to_u64() + e.text.len() }
+    }
+    now.to_u64()
+}
+
+priv fn pen_carried(sels: Vec<PenSel>, edits: Vec<PenEdit>) -> Vec<PenSel> { let out: Vec<PenSel> = []; for s in sels { out.push(PenSel { from: pen_moved(s.from, edits), to: pen_moved(s.to, edits), back: s.back }) }; out }
+
+/// Puts a text in the place of every selection. Overlapping ones are taken together.
+priv fn pen_put_each(sels: Vec<PenSel>, texts: Vec<str>) -> PenDone {
+    let edits: Vec<PenEdit> = []
+    let after: Vec<PenSel> = []
+    for s in sels { after.push(pen_here(s.to)) }
+    let delta: i64 = 0
+    let from: i64 = 0
+    for i in pen_in_order(sels) {
+        let n = edits.len()
+        if n > 0 && sels[i].from < edits[n - 1].to {
+            if sels[i].to > edits[n - 1].to { delta -= (sels[i].to - edits[n - 1].to).to_i64(); edits[n - 1].to = sels[i].to }
+        } else {
+            let text: str = texts[if texts.len() == sels.len() { i } else { 0 }].clone()
+            from = sels[i].from.to_i64() + delta + text.len().to_i64()
+            delta += text.len().to_i64() - (sels[i].to - sels[i].from).to_i64()
+            edits.push(PenEdit { from: sels[i].from, to: sels[i].to, text })
+        }
+        after[i] = pen_here(from.to_u64())
+    }
+    PenDone { edits, sels: pen_joined(move after) }
+}
+
+priv fn pen_closing(t: str) -> str { match t { "'" => "'", "\"" => "\"", "`" => "`", "{" => "}", "[" => "]", "<" => ">", "(" => ")", _ => "" } }
+
+priv fn pen_typed(t: str, sels: Vec<PenSel>, text: str) -> PenDone {
+    let end = pen_closing(text)
+    if !end.is_empty() && sels.all({ s => s.from != s.to }) {
+        let texts: Vec<str> = []
+        for s in sels { texts.push("$text${t[s.from..s.to]}$end") }
+        let d = pen_put_each(sels, texts)
+        // What was selected stays selected inside the new pair.
+        for i in 0..sels.len() { let n = sels[i].to - sels[i].from; let at = d.sels[i].to - 1; d.sels[i] = PenSel { from: at - n, to: at, back: sels[i].back } }
+        return d
+    }
+    let texts: Vec<str> = []
+    for s in sels { let a = pen_line_from(t, s.from); texts.push(if text == "\n" { "\n${t[a..pen_text_from(t, a)]}" } else { text.clone() }) }
+    pen_put_each(sels, texts)
+}
+
+priv fn pen_kind_of(t: str, at: u64) -> i64 {
+    let c = t.byte(at)
+    if c == ' ' || (c >= 9u8 && c <= 13u8) { return 0 }
+    if c >= 128u8 || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { 1 } else { 2 }
+}
+
+/// The far end of the word beside a place, over blanks before it. It stays on the line unless there is nothing left of it.
+priv fn pen_word_end(t: str, at: u64, on: bool) -> u64 {
+    if on && at < t.len() && t.byte(at) == '\n' { return at + 1 }
+    if !on && at > 0 && t.byte(at - 1) == '\n' { return at - 1 }
+    let i = at
+    let kind: i64 = 0
+    loop {
+        if on { if i >= t.len() || t.byte(i) == '\n' { break } } else if i == 0 || t.byte(i - 1) == '\n' { break }
+        let next = if on { pen_letter_after(t, i) } else { pen_letter_before(t, i) }
+        let k = pen_kind_of(t, if on { i } else { next })
+        if kind != 0 && k != kind { break }
+        kind = k
+        i = next
+    }
+    i
+}
+
+/// What a delete key takes when nothing is selected.
+priv fn pen_eaten(t: str, s: PenSel, what: str) -> PenSel {
+    if !pen_flat(s) { return PenSel { from: s.from, to: s.to, back: false } }
+    let at = s.from
+    let line = pen_line_from(t, at)
+    let from = at
+    let to = at
+    match what {
+        "back" => {
+            from = pen_letter_before(t, at)
+            // Two blanks at the start of a line are one step in.
+            if at >= line + 2 && pen_text_from(t, line) >= at && t.byte(at - 1) == ' ' && t.byte(at - 2) == ' ' { from = at - 2 }
+        },
+        "fore" => { to = pen_letter_after(t, at) },
+        "word" => { from = pen_word_end(t, at, false) },
+        "line" => { from = if at == line && at > 0 { at - 1 } else { line } },
+        "kill" => { let end = pen_line_to(t, at); to = if end > at { end } else if at < t.len() { at + 1 } else { at } },
+        _ => {},
+    }
+    PenSel { from, to, back: false }
+}
+
+/// A step of a caret: over a letter, a word, to an end of its line, or to the line above or below.
+priv fn pen_stepped(t: str, s: PenSel, what: str, wide: bool) -> PenSel {
+    let at = if wide || what == "home" || what == "end" { pen_caret(s) } else if what == "left" || what == "up" || what == "word-left" { s.from } else { s.to }
+    let line = pen_line_from(t, at)
+    let to = at
+    match what {
+        "left" => { if wide || pen_flat(s) { to = pen_letter_before(t, at) } },
+        "right" => { if wide || pen_flat(s) { to = pen_letter_after(t, at) } },
+        "word-left" => { if wide || pen_flat(s) { to = pen_word_end(t, at, false) } },
+        "word-right" => { if wide || pen_flat(s) { to = pen_word_end(t, at, true) } },
+        "home" => { let first = pen_text_from(t, line); to = if at == first { line } else { first } },
+        "end" => { to = pen_line_to(t, at) },
+        "up" => { to = if line == 0 { 0 } else { t.floor_char_boundary(std.num.min(pen_line_from(t, line - 1) + (at - line), line - 1)) } },
+        "down" => { let end = pen_line_to(t, at); to = if end >= t.len() { end } else { t.floor_char_boundary(std.num.min(end + 1 + (at - line), pen_line_to(t, end + 1))) } },
+        _ => {},
+    }
+    if !wide { return pen_here(to) }
+    let anchor = if s.back { s.to } else { s.from }
+    if to < anchor { PenSel { from: to, to: anchor, back: true } } else { PenSel { from: anchor, to, back: false } }
+}
+
+priv fn pen_step_in(t: str, sels: Vec<PenSel>, out: bool, lines: bool) -> PenDone {
+    let many = lines || out
+    for s in sels { if pen_line_to(t, s.from) < s.to { many = true } }
+    if !many {
+        let texts: Vec<str> = []
+        for s in sels { let a = pen_line_from(t, s.from); texts.push(if a < t.len() && t.byte(a) == '\t' { "\t" } else { "  " }) }
+        return pen_put_each(sels, texts)
+    }
+    let edits: Vec<PenEdit> = []
+    for i in pen_in_order(sels) {
+        let at = pen_line_from(t, sels[i].from)
+        let end = pen_last_end(t, sels[i])
+        let block = pen_line_to(t, sels[i].from) < sels[i].to
+        while at <= end {
+            let next = pen_line_to(t, at)
+            let first = pen_text_from(t, at)
+            let blank = first == next
+            let done = !edits.is_empty() && edits[edits.len() - 1].from >= at
+            if !done && !(block && blank) {
+                let tab = at < next && t.byte(at) == '\t'
+                if !out { edits.push(PenEdit { from: at, to: at, text: if tab { "\t" } else { "  " } }) }
+                else if tab { edits.push(PenEdit { from: at, to: at + 1, text: "" }) }
+                else if first > at { let n: u64 = 0; while n < 2 && at + n < first && t.byte(at + n) == ' ' { n += 1 }; edits.push(PenEdit { from: at, to: at + n, text: "" }) }
+            }
+            at = next + 1
+        }
+    }
+    let next = pen_carried(sels, edits)
+    PenDone { edits, sels: move next }
+}
+
+priv fn pen_comment_lines(t: str, sels: Vec<PenSel>, token: str) -> PenDone {
+    // Per line: where it starts, where the comment would go, whether it is empty, whether it stands alone, where its comment is.
+    let at_: Vec<u64> = []
+    let put: Vec<u64> = []
+    let bare: Vec<bool> = []
+    let alone: Vec<bool> = []
+    let has: Vec<bool> = []
+    let first_: Vec<u64> = []
+    for s in sels {
+        let begin = at_.len()
+        let at = pen_line_from(t, s.from)
+        let end = pen_last_end(t, s)
+        let least = std.u64.MAX
+        while at <= end {
+            let next = pen_line_to(t, at)
+            if !at_.contains(at) {
+                let first = pen_text_from(t, at)
+                if first < next && first - at < least { least = first - at }
+                at_.push(at); put.push(first); first_.push(first); bare.push(first == next); alone.push(false)
+                has.push(first + token.len() <= next && t[first..first + token.len()] == token)
+            }
+            at = next + 1
+        }
+        for k in begin..at_.len() { if !bare[k] { put[k] = at_[k] + least } }
+        if at_.len() == begin + 1 { alone[begin] = true }
+    }
+    let on = false
+    for k in 0..at_.len() { if !has[k] && (!bare[k] || alone[k]) { on = true } }
+    let edits: Vec<PenEdit> = []
+    for k in 0..at_.len() {
+        if on { if !bare[k] || alone[k] { edits.push(PenEdit { from: put[k], to: put[k], text: "$token " }) } }
+        else if has[k] { let end = first_[k] + token.len(); edits.push(PenEdit { from: first_[k], to: if end < t.len() && t.byte(end) == ' ' { end + 1 } else { end }, text: "" }) }
+    }
+    edits.sort_by { a, b => if a.from < b.from { .Less } else { .Greater } }
+    let next = pen_carried(sels, edits)
+    PenDone { edits, sels: move next }
+}
+
+/// The comment marks around or just inside a range: where each begins and ends, or nothing.
+priv fn pen_marks_near(t: str, a: u64, b: u64, open: str, close: str) -> Vec<u64> {
+    let i = a
+    while i > 0 && a - i < 50 && (pen_white(t.byte(i - 1)) || t.byte(i - 1) == '\n') { i -= 1 }
+    let j = b
+    while j < t.len() && j - b < 50 && (pen_white(t.byte(j)) || t.byte(j) == '\n') { j += 1 }
+    if i >= open.len() && t[0..i].ends_with(open) && t[j..t.len()].starts_with(close) { return [i - open.len(), if i < a { i + 1 } else { i }, if j > b { j - 1 } else { j }, j + close.len()] }
+    let p = a
+    while p < b && (pen_white(t.byte(p)) || t.byte(p) == '\n') { p += 1 }
+    let q = b
+    while q > p && (pen_white(t.byte(q - 1)) || t.byte(q - 1) == '\n') { q -= 1 }
+    if q < p + open.len() + close.len() || !t[p..q].starts_with(open) || !t[p..q].ends_with(close) { return [] }
+    let x = p + open.len()
+    let y = q - close.len()
+    [p, if x < y && pen_white(t.byte(x)) { x + 1 } else { x }, if y > x + 1 && pen_white(t.byte(y - 1)) { y - 1 } else { y }, q]
+}
+
+priv fn pen_comment_around(t: str, sels: Vec<PenSel>, open: str, close: str, lines: bool) -> PenDone {
+    let all: Vec<PenSel> = []
+    for s in sels { all.push(if lines { PenSel { from: std.num.min(pen_text_from(t, pen_line_from(t, s.from)), pen_last_end(t, s)), to: pen_last_end(t, s), back: s.back } } else { PenSel { from: s.from, to: s.to, back: s.back } }) }
+    if lines { all = pen_joined(move all) }
+    let near: Vec<Vec<u64>> = []
+    for s in all { near.push(pen_marks_near(t, s.from, s.to, open, close)) }
+    let off = near.all { n => !n.is_empty() }
+    let edits: Vec<PenEdit> = []
+    for i in 0..all.len() {
+        if off { edits.push(PenEdit { from: near[i][0], to: near[i][1], text: "" }); edits.push(PenEdit { from: near[i][2], to: near[i][3], text: "" }) }
+        else if near[i].is_empty() {
+            if pen_flat(all[i]) { edits.push(PenEdit { from: all[i].from, to: all[i].from, text: "$open  $close" }) }
+            else { edits.push(PenEdit { from: all[i].from, to: all[i].from, text: "$open " }); edits.push(PenEdit { from: all[i].to, to: all[i].to, text: " $close" }) }
+        }
+    }
+    edits.sort_by { a, b => if a.from < b.from { .Less } else { .Greater } }
+    if lines { let next = pen_carried(sels, edits); return PenDone { edits, sels: move next } }
+    let next: Vec<PenSel> = []
+    for i in 0..all.len() {
+        if off { next.push(PenSel { from: pen_moved(near[i][1], edits), to: pen_moved(near[i][1], edits) + (near[i][2] - near[i][1]), back: all[i].back }) }
+        else if !near[i].is_empty() { next.push(PenSel { from: pen_moved(all[i].from, edits), to: pen_moved(all[i].to, edits), back: all[i].back }) }
+        else if pen_flat(all[i]) { next.push(pen_here(pen_moved(all[i].from, edits) - close.len() - 1)) }
+        else { let a = pen_moved(all[i].from, edits); next.push(PenSel { from: a, to: a + (all[i].to - all[i].from), back: all[i].back }) }
+    }
+    PenDone { edits, sels: move next }
+}
+
+priv fn pen_lines_moved(t: str, sels: Vec<PenSel>, up: bool) -> PenDone {
+    let all = pen_blocks(t, sels)
+    let edits: Vec<PenEdit> = []
+    let n = all.len()
+    if n == 0 || (up && all[0].from == 0) || (!up && all[n - 1].to >= t.len()) { return PenDone { edits: [], sels: [] } }
+    let by: Vec<i64> = []
+    for b in all {
+        if up { let p = pen_line_from(t, b.from - 1); edits.push(PenEdit { from: p, to: b.to, text: "${t[b.from..b.to]}\n${t[p..b.from - 1]}" }); by.push(p.to_i64() - b.from.to_i64()) }
+        else { let e = pen_line_to(t, b.to + 1); edits.push(PenEdit { from: b.from, to: e, text: "${t[b.to + 1..e]}\n${t[b.from..b.to]}" }); by.push((e - b.to).to_i64()) }
+    }
+    let next: Vec<PenSel> = []
+    let size = t.len().to_i64()
+    for s in sels { let d = by[pen_block_of(all, s.from)]; next.push(PenSel { from: std.num.min(s.from.to_i64() + d, size).to_u64(), to: std.num.min(s.to.to_i64() + d, size).to_u64(), back: s.back }) }
+    PenDone { edits, sels: move next }
+}
+
+priv fn pen_lines_copied(t: str, sels: Vec<PenSel>, up: bool) -> PenDone {
+    let all = pen_blocks(t, sels)
+    let edits: Vec<PenEdit> = []
+    let by: Vec<u64> = []
+    let sum: u64 = 0
+    for b in all {
+        let text: str = t[b.from..b.to].clone()
+        let n = text.len() + 1
+        if !up { edits.push(PenEdit { from: b.from, to: b.from, text: "$text\n" }) }
+        else if b.to < t.len() { edits.push(PenEdit { from: b.to + 1, to: b.to + 1, text: "$text\n" }) }
+        else { edits.push(PenEdit { from: b.to, to: b.to, text: "\n$text" }) }
+        by.push(sum + if up { 0 } else { n })
+        sum += n
+    }
+    let next: Vec<PenSel> = []
+    for s in sels { let d = by[pen_block_of(all, s.from)]; next.push(PenSel { from: s.from + d, to: s.to + d, back: s.back }) }
+    PenDone { edits, sels: move next }
+}
+
+priv fn pen_line_below(t: str, sels: Vec<PenSel>) -> PenDone {
+    let ends: Vec<PenSel> = []
+    let texts: Vec<str> = []
+    for s in sels { let a = pen_line_from(t, pen_caret(s)); ends.push(pen_here(pen_line_to(t, a))); texts.push("\n${t[a..pen_text_from(t, a)]}") }
+    // Two carets on one line make one new line.
+    let once: Vec<PenSel> = []
+    let said: Vec<str> = []
+    for i in 0..ends.len() { if !once.any({ o => o.from == ends[i].from }) { once.push(pen_here(ends[i].from)); said.push(texts[i].clone()) } }
+    pen_put_each(once, said)
+}
+
+/// The same text once more: every selection has to hold it.
+priv fn pen_one_more(t: str, sels: Vec<PenSel>) -> PenDone {
+    let none = PenDone { edits: [], sels: [] }
+    if sels.is_empty() || pen_flat(sels[0]) { return none }
+    let want: str = t[sels[0].from..sels[0].to].clone()
+    if sels.any({ s => t[s.from..s.to] != want }) { return none }
+    let pivot: u64 = 0
+    for s in sels { if s.to > pivot { pivot = s.to } }
+    let wrapped = std.u64.MAX
+    let at = t.find(want) ?? return none
+    loop {
+        if !sels.any({ s => at < s.to && at + want.len() > s.from }) {
+            if at >= pivot { wrapped = at; break }
+            if wrapped == std.u64.MAX { wrapped = at }
+        }
+        at = t.find_from(want, pen_letter_after(t, at)) ?? break
+    }
+    if wrapped == std.u64.MAX { return none }
+    let next: Vec<PenSel> = []
+    for s in sels { next.push(PenSel { from: s.from, to: s.to, back: s.back }) }
+    next.push(PenSel { from: wrapped, to: wrapped + want.len(), back: false })
+    PenDone { edits: [], sels: move next }
+}
+
+/// What each selection gives to the clipboard, from top to bottom. A caret gives its whole line.
+priv fn pen_clips(t: str, sels: Vec<PenSel>) -> Vec<PenSel> {
+    let out: Vec<PenSel> = []
+    for i in pen_in_order(sels) {
+        if !pen_flat(sels[i]) { out.push(PenSel { from: sels[i].from, to: sels[i].to, back: false }); continue }
+        let end = pen_line_to(t, sels[i].from)
+        out.push(PenSel { from: pen_line_from(t, sels[i].from), to: if end < t.len() { end + 1 } else { end }, back: false })
+    }
+    out
+}
+
+/// The text for the clipboard: each piece once, on lines of their own.
+pub fn pen_clip(t: str, sels: Vec<PenSel>) -> str {
+    let out = ""
+    let last = std.u64.MAX
+    for c in pen_clips(t, sels) {
+        let from = c.from
+        if last != std.u64.MAX && from <= last { if c.to <= last { continue }; from = last } else if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        out.push(t[from..c.to])
+        last = c.to
+    }
+    out
+}
+
+/// Cutting with only a caret takes its line away, and at the last line the break before it.
+priv fn pen_cut(t: str, sels: Vec<PenSel>) -> PenDone {
+    let gone: Vec<PenSel> = []
+    for s in sels {
+        if !pen_flat(s) { gone.push(PenSel { from: s.from, to: s.to, back: false }); continue }
+        let (a, b) = (pen_line_from(t, s.from), pen_line_to(t, s.from))
+        gone.push(PenSel { from: if b >= t.len() && a > 0 { a - 1 } else { a }, to: if b < t.len() { b + 1 } else { b }, back: false })
+    }
+    pen_put_each(gone, [""])
+}
+
+/// Everything a key can ask for. No edits and no selections means that nothing changes.
+pub fn pen_do(t: str, path: str, what: str, sels: Vec<PenSel>, texts: Vec<str>) -> PenDone {
+    let none = PenDone { edits: [], sels: [] }
+    if sels.is_empty() { return none }
+    match what {
+        "type" => { if texts.len() == 1 { pen_typed(t, sels, texts[0]) } else { pen_put_each(sels, texts) } },
+        "back" | "fore" | "word" | "line" | "kill" => { let gone: Vec<PenSel> = []; for s in sels { gone.push(pen_eaten(t, s, what)) }; pen_put_each(gone, [""]) },
+        "cut" => pen_cut(t, sels),
+        "in" => pen_step_in(t, sels, false, false),
+        "out" => pen_step_in(t, sels, true, false),
+        "more" => pen_step_in(t, sels, false, true),
+        "less" => pen_step_in(t, sels, true, true),
+        "up" => pen_lines_moved(t, sels, true),
+        "down" => pen_lines_moved(t, sels, false),
+        "copy-up" => pen_lines_copied(t, sels, true),
+        "copy-down" => pen_lines_copied(t, sels, false),
+        "below" => pen_line_below(t, sels),
+        "next" => pen_one_more(t, sels),
+        "comment" => { let (line, open, close) = comment_marks(path); if line.is_empty() { pen_comment_around(t, sels, open, close, true) } else { pen_comment_lines(t, sels, line) } },
+        "block" => { let (_, open, close) = comment_marks(path); pen_comment_around(t, sels, open, close, false) },
+        _ => {
+            let wide = what.starts_with("wide-")
+            let step: str = if wide { what[5..what.len()].clone() } else if what.starts_with("go-") { what[3..what.len()].clone() } else { return none }
+            let next: Vec<PenSel> = []
+            for s in sels { next.push(pen_stepped(t, s, step, wide)) }
+            PenDone { edits: [], sels: pen_joined(move next) }
+        },
+    }
+}
+
+/// The edits as one: from where to where, and what stands there then.
+pub fn pen_one(t: str, edits: Vec<PenEdit>) -> PenEdit {
+    if edits.is_empty() { return PenEdit { from: 0, to: 0, text: "" } }
+    let from = edits[0].from
+    let to = edits[edits.len() - 1].to
+    let h = std.bytes.Bytes.with_capacity(to - from + 64)
+    let at = from
+    for e in edits { h.push_str(t[at..e.from]); h.push_str(e.text); at = e.to }
+    h.push_str(t[at..to])
+    PenEdit { from, to, text: h.to_str() ?? "" }
+}
+
+// The browser counts a text in pairs of bytes, Blood in bytes.
+
+priv struct PenUnits { every: Vec<u64> }
+
+priv fn pen_units_in(t: str, a: u64, b: u64) -> u64 { let n: u64 = 0; for i in a..b { let c = t.byte(i); if c < 128u8 || c >= 192u8 { n += if c >= 240u8 { 2 } else { 1 } } }; n }
+priv fn PenUnits.of_(t: str) -> PenUnits { let every: Vec<u64> = [0]; let at: u64 = 0; let n: u64 = 0; while at + 1024 <= t.len() { n += pen_units_in(t, at, at + 1024); every.push(n); at += 1024 }; PenUnits { every } }
+priv fn PenUnits.count(u: PenUnits, t: str, at: u64) -> u64 { u.every[at / 1024] + pen_units_in(t, at / 1024 * 1024, at) }
+priv fn PenUnits.place(u: PenUnits, t: str, n: u64) -> u64 {
+    let k = u.every.len() - 1
+    while k > 0 && u.every[k] > n { k -= 1 }
+    let at = k * 1024
+    while at < t.len() && !t.is_char_boundary(at) { at += 1 }
+    let left = u.count(t, at)
+    while at < t.len() && left < n { left += if t.byte(at) >= 240u8 { 2 } else { 1 }; at = pen_letter_after(t, at) }
+    at
+}
+
+/// `value` is "what from,to,back;from,to,back" and then the texts, one for all or one each, split by a zero byte. The answer goes to the page in the same call.
+pub fn App.pen_key(mut s: App, i: u64, value: str) {
+    let cut = value.find("\n") ?? return
+    let first: str = value[0..cut].clone()
+    let head = first.split(" ")
+    if head.len() < 2 { return }
+    let t = s.panel.files.sheets[i].said(false)
+    let u = PenUnits.of_(t)
+    let sels: Vec<PenSel> = []
+    for one in head[1].split(";") {
+        let n = one.split(",")
+        if n.len() < 3 { continue }
+        sels.push(PenSel { from: u.place(t, n[0].parse_u64() ?? 0), to: u.place(t, n[1].parse_u64() ?? 0), back: n[2] == "1" })
+    }
+    let rest: str = value[cut + 1..value.len()].clone()
+    if head[0] == "copy" || head[0] == "cut" {
+        // The whole text, and then what each selection gave, for pasting into as many places.
+        let all = pen_clip(t, sels)
+        for c in pen_clips(t, sels) { all.push("\u{0}${t[c.from..c.to]}") }
+        s.dom.tell('J', "panel-pen-clip", all)
+        if head[0] == "copy" { return }
+    }
+    let d = pen_do(t, s.panel.files.sheets[i].path, head[0], sels, rest.split("\u{0}"))
+    if d.edits.is_empty() && d.sels.is_empty() { return }
+    let one = pen_one(t, d.edits)
+    let after = "${t[0..one.from]}${one.text}${t[one.to..t.len()]}"
+    let v = PenUnits.of_(after)
+    let said = ""
+    for x in d.sels { if !said.is_empty() { said.push(";") }; said.push("${v.count(after, x.from)},${v.count(after, x.to)},${if x.back { "1" } else { "0" }}") }
+    s.dom.tell('J', "panel-pen-put", "${if d.edits.is_empty() { "0" } else { "1" }} ${u.count(t, one.from)} ${u.count(t, one.to)} $said\n${one.text}")
+}

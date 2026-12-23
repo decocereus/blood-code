@@ -1,0 +1,369 @@
+/// The map of machines: which there are, how this app reaches each and which are linked, before anything is drawn.
+/// Pure, after T3's `client-runtime/environmentsMap.ts`; where things go is in `settings_map_layout.blood`.
+namespace hemo
+
+pub const MAP_ME: str = "client"
+
+pub struct MapRoute { id: str, kind: str, name: str }
+
+/// How a link is: "reachable", "unreachable", "failing" or "expired". `days` is how long it lasts yet once that is worth saying, else -1.
+pub struct MapHealth { kind: str, days: i64, why: str }
+
+/// What is known of one machine. `outgoing` is "loaded", "loading", "error", "off" or "unknown", `links` the links it holds, as the server has them.
+pub struct MapEnv {
+    id: str, label: str, machine: str, phase: str, on: bool
+    routes: Vec<MapRoute>, active: str, refused: Vec<str>
+    outgoing: str, why: str, links: Vec<str>
+    /// It takes part in links, this app may manage access there, and another machine could reach it.
+    offers: bool, write: bool, addressed: bool
+}
+
+/// `kind` is "client", "environment", "connect" (only on T3 Connect) or "target" (only known through a link).
+pub struct MapNode {
+    id: str, kind: str, env: str, label: str, machine: str, phase: str, on: bool, routes: i64
+    outgoing: str, why: str, linking: str, mintable: bool, write: bool, addressed: bool
+    offer: str, address: str
+}
+
+/// A route from this app to a machine, or a link from one machine to another, whose JSON is in `link`.
+pub struct MapEdge {
+    id: str, link: str, from: str, to: str
+    route: str, kind: str, name: str, state: str
+    source: str, access: str, health: MapHealth
+}
+
+pub struct MapGraph { nodes: Vec<MapNode>, edges: Vec<MapEdge> }
+
+pub fn MapEdge.is_link(e: MapEdge) -> bool { !e.link.is_empty() }
+pub fn MapGraph.at(g: MapGraph, id: str) -> u64 { for i in 0..g.nodes.len() { if g.nodes[i].id == id { return i } }; std.u64.MAX }
+pub fn MapGraph.label(g: MapGraph, id: str) -> str { let i = g.at(id); if i == std.u64.MAX { "" } else { g.nodes[i].label.clone() } }
+pub fn MapGraph.edge(g: MapGraph, id: str) -> u64 { for i in 0..g.edges.len() { if g.edges[i].id == id { return i } }; std.u64.MAX }
+
+pub const MAP_DAY: i64 = 86400000
+
+/// How a link is doing. The server only says whether the other machine answers, so a last error makes it a failing one.
+pub fn map_health(link: str, now: i64) -> MapHealth {
+    let ends = iso_ms(json_text(link, "expiresAt"))
+    let status = json_text(link, "status")
+    let why = json_text(link, "lastError")
+    if status == "expired" || ends <= now { return MapHealth { kind: "expired", days: -1, why: "" } }
+    if status == "unreachable" { return MapHealth { kind: "unreachable", days: -1, why } }
+    let raw = json_at(link, "lastError")
+    if !raw.is_empty() && raw != "null" { return MapHealth { kind: "failing", days: -1, why } }
+    let days = (ends - now + MAP_DAY - 1) / MAP_DAY
+    MapHealth { kind: "reachable", days: if days <= 5 { days } else { -1 }, why: "" }
+}
+
+/// Worst first: expired, failing, not answering, ending soon, fine.
+pub fn MapHealth.rank(h: MapHealth) -> i64 { match h.kind { "expired" => 0, "failing" => 1, "unreachable" => 2, _ => if h.days < 0 { 4 } else { 3 } } }
+pub fn MapHealth.asks(h: MapHealth) -> bool { h.rank() < 4 }
+
+priv fn route_state(e: MapEnv, id: str) -> str {
+    if e.refused.contains(id) { return "refused" }
+    if !e.on { return "idle" }
+    match e.phase { "connected" => if id == e.active { "in-use" } else { "standby" }, "connecting" => "trying", "unsupported" => "idle", "available" => "idle", _ => "down" }
+}
+
+/// One node for each machine however often it is named, and one edge for each saved route and each link.
+/// `cloud` are machines of the T3 Connect account that are not saved here: id, label, kind and whether they answer.
+pub fn map_graph(me: str, envs: Vec<MapEnv>, cloud: Vec<(str, str, str, str)>, now: i64) -> MapGraph {
+    let blank = MapNode { id: MAP_ME.clone(), kind: "client", env: "", label: me.clone(), machine: "", phase: "", on: true, routes: 0, outgoing: "", why: "", linking: "", mintable: false, write: false, addressed: false, offer: "", address: "" }
+    let none = MapHealth { kind: "", days: -1, why: "" }
+    let g = MapGraph { nodes: [blank.clone()], edges: [] }
+    for e in envs {
+        let id = "env:${e.id}"
+        if g.at(id) != std.u64.MAX { continue }
+        let n = blank.clone()
+        n.id = id.clone(); n.kind = "environment"; n.env = e.id.clone(); n.label = e.label.clone(); n.machine = e.machine.clone(); n.phase = e.phase.clone(); n.on = e.on
+        n.routes = e.routes.len().to_i64(); n.outgoing = e.outgoing.clone(); n.why = if e.outgoing == "error" { e.why.clone() } else { "" }
+        let up = e.phase == "connected"
+        n.linking = if !up { "disconnected" } else if !e.offers { "off" } else if e.write { "ready" } else { "forbidden" }
+        n.mintable = up && e.write && e.addressed; n.write = e.write; n.addressed = e.addressed
+        g.nodes.push(n)
+        for r in e.routes {
+            let edge = "route:$id:${r.id}"
+            if g.edge(edge) == std.u64.MAX { g.edges.push(MapEdge { id: edge, link: "", from: MAP_ME.clone(), to: id.clone(), route: r.id.clone(), kind: r.kind.clone(), name: r.name.clone(), state: route_state(e, r.id), source: "", access: "", health: none.clone() }) }
+        }
+    }
+    for (env, label, machine, offer) in cloud {
+        let id = "env:$env"
+        if g.at(id) != std.u64.MAX { continue }
+        let n = blank.clone()
+        n.id = id.clone(); n.kind = "connect"; n.env = env.clone(); n.label = label.clone(); n.machine = machine.clone(); n.offer = offer.clone()
+        g.nodes.push(n)
+        g.edges.push(MapEdge { id: "route:$id:offer", link: "", from: MAP_ME.clone(), to: id.clone(), route: "offer", kind: "relay", name: "", state: "offered", source: "", access: "", health: none.clone() })
+    }
+    let seen: Vec<str> = []
+    for e in envs {
+        if seen.contains(e.id) { continue }
+        seen.push(e.id.clone())
+        if e.outgoing != "loaded" { continue }
+        let from = "env:${e.id}"
+        for link in e.links {
+            let env = json_text(link, "environmentId")
+            let to = "env:$env"
+            let id = "link:$from>$to"
+            if to == from || g.edge(id) != std.u64.MAX { continue }
+            if g.at(to) == std.u64.MAX {
+                let n = blank.clone()
+                n.id = to.clone(); n.kind = "target"; n.env = env.clone(); n.label = json_text(link, "label"); n.address = json_nth(json_at(link, "urls"), 0)
+                g.nodes.push(n)
+            }
+            g.edges.push(MapEdge { id, link: link.clone(), from: from.clone(), to, route: "", kind: "", name: "", state: "", source: e.id.clone(), access: json_text(link, "access"), health: map_health(link, now) })
+        }
+    }
+    g
+}
+
+/// Links that go both ways at the same access, drawn as one line: the edge drawn and the one back.
+pub fn map_pairs(g: MapGraph) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..g.edges.len() { if g.edges[i].is_link() { at.insert(g.edges[i].id.clone(), i) } }
+    for i in 0..g.edges.len() {
+        if !g.edges[i].is_link() { continue }
+        let back = at.get("link:${g.edges[i].to}>${g.edges[i].from}") ?? std.u64.MAX
+        if back == std.u64.MAX || back < i || g.edges[back].access != g.edges[i].access { continue }
+        out.push((i, back))
+    }
+    out
+}
+
+/// The link a two-way line goes on with, or none.
+pub fn map_pair(pairs: Vec<(u64, u64)>, i: u64) -> (u64, u64) { for p in pairs { if p.0 == i || p.1 == i { return p.clone() } }; (std.u64.MAX, std.u64.MAX) }
+
+/// How many machines and links there are. The links are -1 while that is not known, and `true` says it is still being asked.
+pub fn map_summary(g: MapGraph) -> (i64, i64, bool) {
+    let (waits, some, bad) = (false, false, false)
+    for n in g.nodes { if n.kind == "environment" && n.phase == "connected" { if n.outgoing == "loading" { waits = true }; if n.outgoing == "loaded" { some = true }; if n.outgoing == "error" { bad = true } } }
+    let links: i64 = 0
+    for e in g.edges { if e.is_link() { links += 1 } }
+    (g.nodes.len().to_i64() - 1, if !waits && some && !bad { links } else { -1 }, waits)
+}
+
+// Many machines as one
+
+/// Machines drawn as one node: "targets" that the same machines link to with the same access, or "environments" this app is not connected to.
+pub struct MapStack {
+    id: str, kind: str, sources: Vec<(str, str)>, group: str
+    members: Vec<str>, edges: Vec<str>, reachable: i64, first: str, last: str, open: bool, shown: Vec<str>
+}
+
+priv const STACK_MIN: u64 = 5
+priv const FOLD_OVER: u64 = 12
+priv const FOLD_MIN: u64 = 3
+pub const STACK_SHOWN: u64 = 24
+
+priv fn fold_group(n: MapNode) -> str {
+    if n.kind == "connect" { return "not-added" }
+    if n.kind != "environment" { return "" }
+    if n.phase == "unsupported" { "update" } else if !n.on { "off" } else if n.phase == "offline" || n.phase == "error" || n.phase == "available" { "offline" } else { "" }
+}
+
+pub fn MapStack.partial(k: MapStack) -> bool { k.kind == "targets" && k.reachable < k.members.len().to_i64() }
+
+/// Ids in the order of their names.
+priv fn by_label(g: MapGraph, ids: Vec<str>) -> Vec<str> {
+    let list: Vec<(str, str)> = [(g.label(id), id.clone()) for id in ids]
+    list.sort_by { a, b => match natural(a.0, b.0) { .Equal => a.1.cmp(b.1), x => x } }
+    [p.1.clone() for p in list]
+}
+
+priv fn stack_of(g: MapGraph, id: str, kind: str, members: Vec<str>, open: Vec<str>) -> MapStack {
+    let shown: Vec<str> = []
+    for m in members { if shown.len() < STACK_SHOWN { shown.push(m.clone()) } }
+    MapStack { id: id.clone(), kind: kind.clone(), sources: [], group: "", members: members.clone(), edges: [], reachable: 0, first: g.label(members[0]), last: g.label(members[members.len() - 1]), open: open.contains(id), shown }
+}
+
+pub fn map_stacks(g: MapGraph, open: Vec<str>) -> Vec<MapStack> {
+    let out: Vec<MapStack> = []
+    // Grouped by exactly which machines link to them and how, so every member is drawn by the same lines.
+    let groups: Vec<(str, Vec<str>)> = []
+    let into: Vec<(str, Vec<u64>)> = []
+    let linked: Vec<str> = []
+    for i in 0..g.edges.len() {
+        let e: view MapEdge = g.edges[i]
+        if !e.is_link() { continue }
+        linked.push(e.from.clone()); linked.push(e.to.clone())
+        let n = g.at(e.to)
+        if n == std.u64.MAX || g.nodes[n].kind != "target" { continue }
+        let at = std.u64.MAX
+        for k in 0..into.len() { if into[k].0 == e.to { at = k } }
+        if at == std.u64.MAX { into.push((e.to.clone(), [i])) } else { into[at].1.push(i) }
+    }
+    for k in 0..into.len() {
+        let list = into[k].1.clone()
+        list.sort_by { a, b => g.at(g.edges[a].from).cmp(g.at(g.edges[b].from)) }
+        into[k].1 = list.clone()
+        let key = "stack:"
+        for i in list { key.push("${if key.len() > 6 { "|" } else { "" }}${g.edges[i].from}:${g.edges[i].access}") }
+        let at = std.u64.MAX
+        for m in 0..groups.len() { if groups[m].0 == key { at = m } }
+        if at == std.u64.MAX { groups.push((key, [into[k].0.clone()])) } else { groups[at].1.push(into[k].0.clone()) }
+    }
+    for (id, ids) in groups {
+        if ids.len() < STACK_MIN { continue }
+        let k = stack_of(g, id, "targets", by_label(g, ids), open)
+        for m in 0..k.members.len() {
+            for (to, list) in into {
+                if to != k.members[m] { continue }
+                let all = true
+                for i in list { if m == 0 { k.sources.push((g.edges[i].from.clone(), g.edges[i].access.clone())) }; k.edges.push(g.edges[i].id.clone()); if g.edges[i].health.kind != "reachable" { all = false } }
+                if all { k.reachable += 1 }
+            }
+        }
+        out.push(k)
+    }
+    let hosts: Vec<u64> = []
+    for i in 0..g.nodes.len() { if g.nodes[i].kind == "environment" || g.nodes[i].kind == "connect" { hosts.push(i) } }
+    if hosts.len() <= FOLD_OVER { return out }
+    for group in "offline off update not-added".split(" ") {
+        let ids: Vec<str> = []
+        for i in hosts { if !linked.contains(g.nodes[i].id) && fold_group(g.nodes[i]) == group { ids.push(g.nodes[i].id.clone()) } }
+        if ids.len() < FOLD_MIN { continue }
+        let k = stack_of(g, "fold:$group", "environments", by_label(g, ids), open)
+        k.group = group.clone()
+        for m in k.members { for e in g.edges { if !e.is_link() && e.to == m { k.edges.push(e.id.clone()) } } }
+        out.push(k)
+    }
+    out
+}
+
+// What belongs to what is chosen
+
+/// The nodes and edges next to a "node", an "edge" or a "stack": one step only, for a link does not lead on to the next one, and how this app gets there.
+pub fn map_near(g: MapGraph, stacks: Vec<MapStack>, kind: str, id: str) -> (Vec<str>, Vec<str>) {
+    let nodes: Vec<str> = []
+    let edges: Vec<str> = []
+    let sources: Vec<str> = []
+    let own: Vec<str> = []
+    if kind == "stack" { for k in stacks { if k.id == id { own = k.edges.clone() } } }
+    if kind == "edge" { own.push(id.clone()); let p = map_pair(map_pairs(g), g.edge(id)); if p.0 != std.u64.MAX { own.push(g.edges[p.0].id.clone()); own.push(g.edges[p.1].id.clone()) } }
+    for e in g.edges {
+        if !(if kind == "node" { e.from == id || e.to == id } else { own.contains(e.id) }) { continue }
+        edges.push(e.id.clone())
+        for n in [e.from.clone(), e.to.clone()] { if !nodes.contains(n) { nodes.push(n.clone()) } }
+        if e.is_link() && (kind != "node" || e.to == id) && !sources.contains(e.from) { sources.push(e.from.clone()) }
+    }
+    for e in g.edges { if !e.is_link() && sources.contains(e.to) { if !edges.contains(e.id) { edges.push(e.id.clone()) }; if !nodes.contains(e.from) { nodes.push(e.from.clone()) } } }
+    if kind == "node" && g.at(id) != std.u64.MAX && !nodes.contains(id) { nodes.push(id.clone()) }
+    (nodes, edges)
+}
+
+// Linking
+
+/// Whether a link can be made from one machine to another, and what it takes. `why` says what is in the way; empty means it can.
+/// `path` is "code-less" (this app makes the code there), "pairing-code" (the reader brings one) or "through-link" (`via` gets it).
+pub struct MapOffer {
+    why: str, source: str, path: str, renews: bool
+    /// The machine by id, or, when only a link knows it, the addresses to use; `saved` when they are the source's own.
+    env: str, addresses: Vec<str>, saved: bool
+    /// The machine that must answer there, when it may be named, and the one that can get a code from it.
+    expect: str, expect_label: str, via: str, known: bool
+}
+
+pub fn map_offer(g: MapGraph, source: str, target: str) -> MapOffer {
+    let o = MapOffer { why: "", source: "", path: "", renews: false, env: "", addresses: [], saved: false, expect: "", expect_label: "", via: "", known: true }
+    let a = g.at(source)
+    let b = g.at(target)
+    if a == std.u64.MAX || b == std.u64.MAX || g.nodes[a].kind != "environment" || g.nodes[b].kind == "client" { o.why = "not-an-environment"; return o }
+    if a == b { o.why = "same-machine"; return o }
+    let s: view MapNode = g.nodes[a]
+    let t: view MapNode = g.nodes[b]
+    if s.linking != "ready" { o.why = "source-${s.linking}"; return o }
+    o.source = s.env.clone()
+    let own = g.edge("link:$source>$target")
+    let has = own != std.u64.MAX
+    o.renews = has && g.edges[own].health.kind != "expired"
+    if t.kind != "target" { o.path = if t.kind == "environment" && t.mintable { "code-less" } else { "pairing-code" }; o.env = t.env.clone(); return o }
+    o.known = false
+    let knows = s.outgoing == "loaded"
+    for e in g.edges {
+        if !knows || !o.via.is_empty() || !e.is_link() || e.to != t.id || e.from == s.id || e.access != "full-access" || e.health.kind != "reachable" { continue }
+        let h = g.at(e.from)
+        if h != std.u64.MAX && g.nodes[h].kind == "environment" && g.nodes[h].phase == "connected" && g.nodes[h].write { o.via = e.source.clone() }
+    }
+    let urls: Vec<str> = []
+    if has { for (_, u) in json_each(json_at(g.edges[own].link, "urls")) { let u = unquoted(u); if !u.trim().is_empty() { urls.push(u) } } }
+    o.path = if o.via.is_empty() { "pairing-code" } else { "through-link" }
+    o.saved = !urls.is_empty()
+    o.addresses = if has { urls.clone() } else if t.address.is_empty() { [] } else { [t.address.clone()] }
+    if knows && (!has || !urls.is_empty()) || !o.via.is_empty() { o.expect = t.env.clone(); o.expect_label = t.label.clone() }
+    o
+}
+
+/// Whether a link can also be made the other way: "offered", "hidden", or what is in the way.
+/// `there` and `here` are the machine linked to and the one linking; `links` what the other one holds, "" while unknown.
+pub fn link_back(target_known: bool, target_up: bool, target_offers: bool, target_write: bool, links: str, source: str, source_up: bool, source_write: bool, source_urls: bool) -> str {
+    if !target_known || !target_up || !source_up { return "hidden" }
+    if !target_offers { return "target_links_off" }
+    if !target_write { return "target_no_access" }
+    for (_, l) in json_each(links) { if json_text(l, "environmentId") == source && json_text(l, "status") != "expired" { return "hidden" } }
+    if !source_write { return "source_no_access" }
+    if !source_urls { return "source_no_address" }
+    if links.is_empty() { "hidden" } else { "offered" }
+}
+
+pub fn map_back_offered(g: MapGraph, edge: u64) -> bool {
+    let a = g.at(g.edges[edge].from)
+    let b = g.at(g.edges[edge].to)
+    if a == std.u64.MAX || b == std.u64.MAX || g.nodes[a].kind != "environment" || g.nodes[b].kind != "environment" { return false }
+    let s: view MapNode = g.nodes[a]
+    let t: view MapNode = g.nodes[b]
+    let links = ""
+    if t.outgoing == "loaded" { links = "[]"; let list: Vec<str> = []; for e in g.edges { if e.is_link() && e.from == t.id { list.push(e.link.clone()) } }; links = "[${joined(list, ",")}]" }
+    link_back(true, t.phase == "connected", t.linking != "off", t.write, links, s.env, s.phase == "connected", s.write, s.addressed) == "offered"
+}
+
+/// What pressing or dropping a machine's handle starts: "" for nothing, "batch" for `envs`, "code-only" for machines that each need a code, "single" for one link or none named yet.
+pub struct MapAct { kind: str, source: str, envs: Vec<str>, nodes: Vec<str>, offer: Vec<MapOffer> }
+
+pub fn map_act(g: MapGraph, stacks: Vec<MapStack>, picked: Vec<str>, source: str, target: str) -> MapAct {
+    let none = MapAct { kind: "", source: "", envs: [], nodes: [], offer: [] }
+    let i = g.at(source)
+    if i == std.u64.MAX || g.nodes[i].kind != "environment" || g.nodes[i].linking != "ready" { return none }
+    let env = g.nodes[i].env.clone()
+    for k in stacks { if k.id == target && !target.is_empty() { return map_batch(g, source, env, k.members) } }
+    if target.is_empty() || picked.contains(target) { let b = map_batch(g, source, env, picked); if !b.kind.is_empty() { return b } }
+    if target.is_empty() { return MapAct { kind: "single", source: env, envs: [], nodes: [], offer: [] } }
+    let o = map_offer(g, source, target)
+    if o.why.is_empty() { MapAct { kind: "single", source: env, envs: [], nodes: [], offer: [o] } } else { none }
+}
+
+priv fn map_batch(g: MapGraph, source: str, env: str, picked: Vec<str>) -> MapAct {
+    let out = MapAct { kind: "", source: env.clone(), envs: [], nodes: [], offer: [] }
+    let known = false
+    for id in picked {
+        let i = g.at(id)
+        if i == std.u64.MAX || g.nodes[i].kind == "client" || id == source { continue }
+        if !out.envs.contains(g.nodes[i].env) { out.nodes.push(id.clone()); out.envs.push(g.nodes[i].env.clone()) }
+        if g.nodes[i].kind != "target" { known = true }
+    }
+    if out.envs.is_empty() { return out }
+    if known { out.kind = "batch"; return out }
+    if out.nodes.len() > 1 { out.kind = "code-only"; return out }
+    let o = map_offer(g, source, out.nodes[0])
+    if o.why.is_empty() { out.kind = "single"; out.offer.push(o) }
+    out
+}
+
+/// Machines whose name holds what was typed, in the order of their names.
+pub fn map_find(g: MapGraph, words: str) -> Vec<str> {
+    let need = lower(words.trim())
+    let out: Vec<str> = []
+    if need.is_empty() { return out }
+    for n in g.nodes { if n.kind != "client" && lower(n.label).contains(need) { out.push(n.id.clone()) } }
+    let list: Vec<(str, u64)> = []
+    for i in 0..out.len() { list.push((g.label(out[i]), i)) }
+    list.sort_by { a, b => match natural(a.0, b.0) { .Equal => a.1.cmp(b.1), x => x } }
+    [out[p.1].clone() for p in list]
+}
+
+/// Changes exactly when things have to be laid out anew.
+pub fn map_shape(g: MapGraph, stacks: Vec<MapStack>) -> str {
+    let out = std.bytes.Bytes.new()
+    for n in g.nodes { out.push_str("${n.kind}\t${n.id}\t${n.label}\n") }
+    for e in g.edges { out.push_str("${e.id}\t${e.access}\n") }
+    for k in stacks { out.push_str("${k.id}\t${k.open}\t${k.partial()}\t${if k.kind == "environments" { joined(k.members, ",") } else { "" }}\n") }
+    out.to_str() ?? ""
+}

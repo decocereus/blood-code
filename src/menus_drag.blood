@@ -1,0 +1,600 @@
+/// Dragging threads and groups in the sidebar: to another place, another part or another group, and out of it into the message box.
+/// The shell measures the rows once and says where the pointer is; what the rows do and what a drop writes is decided here.
+namespace hemo
+
+/// `on` is what is dragged: a thread's id or `group:<part>:<id>`. It came from `part` and would land in `to` and in the group `join`.
+/// `aside` is a drag that sorts nothing: it takes the thread somewhere else. `tops` and `highs` are what the shell measured, less than 0 for rows it does not show.
+pub struct Drag {
+    on: str, part: str, to: str, join: str, aside: bool, fixed: bool
+    rows: Vec<DropRow>, tops: Vec<f64>, highs: Vec<f64>, moves: Vec<f64>, late: Vec<str>
+    scale: f64, foot: f64, over: str, near: str, last: f64
+    /// What is left to send, one after another, and the threads as they were, in case one is refused.
+    steps: Vec<(str, str, str)>, was: Vec<Thread>
+}
+
+pub fn Drag.new() -> Drag { Drag { on: "", part: "", to: "", join: "", aside: false, fixed: false, rows: [], tops: [], highs: [], moves: [], late: [], scale: 1.0, foot: 0.0, over: "", near: "", last: 0.0, steps: [], was: [] } }
+
+/// Hidden while a drag shows the list as it would be.
+priv const GONE: f64 = -1000000.0
+
+/// The threads of a part as the list shows them.
+priv fn App.part_shown(s: App, want: Shelf) -> Vec<u64> {
+    let list = s.scoped(s.placed(want))
+    if want is .Active { list = s.live_active(list) }
+    let find = lower(s.search.trim())
+    [k for k in list if find.is_empty() || lower(s.threads[k].title).contains(find)]
+}
+
+/// Where threads stand, by the reader's settings.
+pub fn App.placed(s: App, want: Shelf) -> Vec<u64> { order_by(s.threads, s.now, want, s.drag_rule()) }
+
+priv fn App.drag_rule(s: App) -> Rule { if s.pages.settings.live.working && !s.pages.settings.live.folders { .Inbox } else { .Plain } }
+
+priv fn App.drag_lines(s: App, want: Shelf, mut rows: Vec<DropRow>) {
+    let part = shelf_name(want)
+    let last = ""
+    for k in s.part_shown(want) {
+        let t: view Thread = s.threads[k]
+        if t.group.is_empty() || !s.menus.grouping { rows.push(DropRow { kind: 't', key: t.id.clone(), part: part.clone(), group: "", hidden: false, shut: false }); last = ""; continue }
+        let open = s.grp_open(want, t.group)
+        if t.group != last { rows.push(DropRow { kind: 'g', key: "group:$part:${t.group}", part: part.clone(), group: t.group.clone(), hidden: false, shut: !open }); last = t.group.clone() }
+        rows.push(DropRow { kind: 't', key: t.id.clone(), part: part.clone(), group: t.group.clone(), hidden: !open && t.id != s.open, shut: false })
+    }
+}
+
+/// The whole list, with the marks between its parts.
+priv fn App.drag_rows(s: App) -> Vec<DropRow> {
+    let rows: Vec<DropRow> = [drop_mark("pinned-header")]
+    s.drag_lines(.Pinned, mut rows)
+    rows.push(drop_mark("pinned-divider"))
+    rows.push(drop_mark("active-placeholder"))
+    s.drag_lines(.Active, mut rows)
+    let w = [k for k in s.part_shown_all() if s.live_works(s.threads[k])]
+    if !w.is_empty() && s.pages.settings.live.working { rows.push(drop_mark("working-header")); if !s.folded.contains("shelf:working") { for k in w { rows.push(DropRow { kind: 't', key: s.threads[k].id.clone(), part: "working", group: "", hidden: false, shut: false }) } } }
+    if !s.scoped(s.placed(.Snoozed)).is_empty() { rows.push(drop_mark("snoozed-header")); if s.unfolded.contains("shelf:snoozed") { s.drag_lines(.Snoozed, mut rows) } }
+    rows.push(drop_mark("settled-header"))
+    rows.push(drop_mark("settled-placeholder"))
+    if s.unfolded.contains("shelf:settled") { s.drag_lines(.Settled, mut rows) }
+    rows
+}
+
+priv fn App.part_shown_all(s: App) -> Vec<u64> { s.scoped(s.placed(.Active)) }
+
+priv fn Drag.at(d: Drag, key: str) -> u64 { for i in 0..d.rows.len() { if d.rows[i].key == key { return i } }; std.u64.MAX }
+
+/// Whether the list shows its parts by name and lifts the row.
+pub fn App.drags(s: App) -> bool { !s.menus.drag.on.is_empty() && !s.menus.drag.aside }
+
+priv fn App.drags_group(s: App) -> bool { s.menus.drag.on.starts_with("group:") }
+
+pub fn App.drag_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("menus-drag-") { return false }
+    match name {
+        "menus-drag-on" => s.drag_begin(id),
+        "menus-drag-seen" => s.drag_seen(value),
+        "menus-drag-at" => s.drag_move(value),
+        "menus-drag-out" => s.drag_out(id == "1"),
+        "menus-drag-drop" => s.drag_drop(),
+        "menus-drag-into" => { let list = s.dragged(); s.drag_end(); for t in list { s.fill_thread(t) } },
+        "menus-drag-folder" => { let t = s.menus.drag.on.clone(); s.drag_end(); s.drag_folder(t, id) },
+        "menus-drag-off" => s.drag_end(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.drag_begin(mut s: App, id: str) {
+    let rows = s.drag_rows()
+    let folders = s.pages.settings.live.folders
+    let d = Drag.new()
+    for r in rows { if r.key == id && r.kind != 'm' { d.part = r.part.clone(); d.join = r.group.clone() } }
+    if d.part.is_empty() {
+        // A thread in a project's folder has no row of its own in the list above.
+        if folders && s.thread_at(id) != std.u64.MAX { d.part = "active" } else { return }
+    }
+    d.on = id.clone()
+    d.to = d.part.clone()
+    d.near = if d.part == "pinned" { "pinned" } else { "active" }
+    // Working goes by itself, folders have their own order, and a search shows a part of the list only.
+    d.fixed = folders || d.part == "working" || !s.search.trim().is_empty() || (id.starts_with("group:") && d.part != "pinned" && d.part != "active")
+    d.aside = d.fixed
+    d.steps = std.mem.replace(mut s.menus.drag.steps, [])
+    d.was = std.mem.replace(mut s.menus.drag.was, [])
+    let i = s.thread_at(id)
+    if i != std.u64.MAX {
+        // The place a thread takes when it settles now.
+        let list: Vec<(i64, str)> = [(s.now, id.clone())]
+        for k in s.part_shown(.Settled) { let t: view Thread = s.threads[k]; if t.id != id { list.push((if t.settled_at > 0 { t.settled_at } else { t.active_at() }, t.id.clone())) } }
+        if s.threads[i].settled { list[0].0 = s.threads[i].settled_at }
+        list.sort_by { a, b => b.0.cmp(a.0) }
+        d.late = [t.clone() for (_, t) in list]
+    }
+    if !d.aside && !id.starts_with("group:") {
+        let (now, old): (u64, u64) = (0, 0)
+        for r in rows { if r.kind == 't' { if r.part == "active" { now += 1 } else if r.part == "settled" { old += 1 } } }
+        let hints: u64 = 0
+        if now == 0 || (d.part == "active" && now == 1) { hints += 1 }
+        if old == 0 || (d.part == "settled" && old == 1) { hints += 1 }
+        s.dom.tell('J', "drag-reach", "$hints ${if d.part == "settled" || d.part == "snoozed" { "1" } else { "0" }} ${if d.part == "pinned" { "1" } else { "2" }}")
+    }
+    d.rows = move rows
+    s.menus.drag = move d
+    s.list_old = true
+}
+
+/// `scale`, the end of the scrolled list and the pointer, then a line for each row in sight: its key, top and height.
+priv fn App.drag_seen(mut s: App, value: str) {
+    if s.menus.drag.on.is_empty() { return }
+    let lines = value.split("\n")
+    let head = lines[0].split(" ")
+    if head.len() < 3 { return }
+    s.menus.drag.scale = std.num.parse_f64(head[0]) ?? 1.0
+    s.menus.drag.foot = std.num.parse_f64(head[1]) ?? 0.0
+    s.menus.drag.last = std.num.parse_f64(head[2]) ?? 0.0
+    let tops: Vec<f64> = []
+    let highs: Vec<f64> = []
+    for r in s.menus.drag.rows {
+        let (top, high): (f64, f64) = (GONE, 0.0)
+        for l in lines { let p = l.split("\t"); if p.len() == 3 && p[0] == r.key { top = std.num.parse_f64(p[1]) ?? GONE; high = std.num.parse_f64(p[2]) ?? 0.0 } }
+        tops.push(top)
+        highs.push(high)
+    }
+    s.menus.drag.moves = [0.0 for _ in tops]
+    s.menus.drag.tops = move tops
+    s.menus.drag.highs = move highs
+    s.menus.drag.over = s.menus.drag.on.clone()
+    s.drag_shift(s.menus.drag.on.clone())
+}
+
+/// The keys of all threads for Pinned or for Active, the way the list sorts them now.
+priv fn App.drag_keys(s: App, pins: bool) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for t in s.threads { if !(t.shelf(s.now) is .Hidden) { out.insert(t.id.clone(), if pins { t.pin_key.clone() } else { t.active_key.clone() }) } }
+    if pins { return out }
+    let list = s.placed(.Active)
+    let around: Vec<u64> = []
+    for i in 0..s.threads.len() { if !(s.threads[i].shelf(s.now) is .Hidden) { around.push(i) } }
+    let keys = order_keys(s.threads, list, around, s.drag_rule())
+    for n in 0..list.len() { out.insert(s.threads[list[n]].id.clone(), keys[n].clone()) }
+    out
+}
+
+/// What a drop over a row does: whether it does anything, where it lands, the writes, and whether the thread changes its group.
+struct DragPlan { ok: bool, at: DropAt, plan: DropPlan, joins: bool }
+
+priv fn App.drag_plan(s: App, over: str) -> DragPlan {
+    let d: view Drag = s.menus.drag
+    let at = drop_at(d.rows, d.on, over)
+    let out = DragPlan { ok: false, at: DropAt.none(), plan: DropPlan { kind: "", own: "", writes: [], unpin: false, unsettle: false, wake: false }, joins: false }
+    if !at.ok { return out }
+    let pins = [r.key.clone() for r in d.rows if r.kind == 't' && r.part == "pinned"]
+    let actives = [r.key.clone() for r in d.rows if r.kind == 't' && r.part == "active"]
+    if s.drags_group() {
+        let high = at.part == "pinned"
+        if if high { at.pins == pins } else { at.actives == actives } { return out }
+        let members = [r.key.clone() for r in d.rows if r.kind == 't' && r.group == at.group && r.part == at.part && (!high || s.is_pinned(r.key))]
+        out.plan.writes = plan_group(members, at, s.drag_keys(high), s.now)
+        out.plan.kind = if high { "pins" } else { "active" }
+        out.ok = !out.plan.writes.is_empty()
+        out.at = move at
+        return out
+    }
+    let i = s.thread_at(d.on)
+    if i == std.u64.MAX { return out }
+    let t: view Thread = s.threads[i]
+    // A thread that is not pinned itself stands in Pinned with its group. A drop there pins it.
+    let from = if d.part == "pinned" && !t.pinned { "active" } else { d.part.clone() }
+    let plan = plan_thread(d.on, from, t.pinned, t.settled, at, pins, s.drag_keys(true), actives, s.drag_keys(false), s.now)
+    // A pin without a key goes to the top of Pinned, and its group would go with it.
+    if (d.part == "pinned" || !at.group.is_empty()) && plan.kind == "pin" && plan.own.is_empty() { return out }
+    let joins = at.group != t.group && (d.part == "pinned" || d.part == "active") && s.menus.grouping && at.part != "settled"
+    if plan.kind.is_empty() {
+        let same = if at.part == "pinned" { at.pins == pins } else { at.actives == actives }
+        if !joins || at.part != from || !at.heir.is_empty() || !same { return out }
+    }
+    out.ok = true
+    out.at = move at
+    out.plan = move plan
+    out.joins = joins
+    out
+}
+
+/// The key that puts a thread first in Pinned, for the command that pins it.
+pub fn App.pin_top(s: App) -> str {
+    let first = ""
+    for t in s.threads { if t.pinned && !t.pin_key.is_empty() && (first.is_empty() || t.pin_key < first) { first = t.pin_key.clone() } }
+    let k = key_between("", first)
+    if k.is_empty() { "" } else { ",\"orderKey\":${quote(k)}" }
+}
+
+priv fn App.is_pinned(s: App, id: str) -> bool { let i = s.thread_at(id); i != std.u64.MAX && s.threads[i].pinned }
+
+// Moving
+
+/// `value` is where the top of the dragged row should be and where the pointer is, both from the top of the list, and what of the list is in sight.
+priv fn App.drag_move(mut s: App, value: str) {
+    if !s.drags() || s.menus.drag.tops.is_empty() { return }
+    let n = [std.num.parse_f64(p) ?? 0.0 for p in value.split(" ")]
+    if n.len() < 4 { return }
+    let i = s.menus.drag.at(s.menus.drag.on)
+    if i == std.u64.MAX { s.drag_end(); return }
+    let top = n[0]
+    // It stops under the name of the first part it can go to, at the edges of what is in sight, and before the threads it carries leave the end of the list.
+    let label = s.menus.drag.scale * 24.0
+    let mark = s.menus.drag.at(if s.drags_group() && s.menus.drag.part == "active" { "pinned-divider" } else { "pinned-header" })
+    let least = s.menus.drag.tops[mark] + (if s.drags_group() { 0.0 } else { label })
+    if top < least { top = least }
+    let high = s.menus.drag.highs[i]
+    if top < n[2] { top = n[2] }
+    if top + high > n[3] { top = n[3] - high }
+    if s.drags_group() { let most = s.menus.drag.foot - s.carried(i); if top + high > most { top = most - high } }
+    let over = if s.drags_group() { s.group_over(i, top) } else { s.thread_over(i, top, n[1]) }
+    if over != s.menus.drag.over { s.drag_shift(over) }
+    s.dom.tell('J', "drag-top", "${(top * 100.0).to_i64()}")
+}
+
+/// How tall the rows under a dragged heading are.
+priv fn App.carried(s: App, i: u64) -> f64 {
+    let d: view Drag = s.menus.drag
+    let end = d.tops[i] + d.highs[i]
+    let k = i + 1
+    while k < d.rows.len() && d.rows[k].kind == 't' && d.rows[k].group == d.rows[i].group { if d.tops[k] > GONE { end = d.tops[k] + d.highs[k] }; k += 1 }
+    end - d.tops[i] - d.highs[i]
+}
+
+/// The row a dragged thread is over: the nearest one of the part the pointer is in.
+priv fn App.thread_over(mut s: App, i: u64, top: f64, pointer: f64) -> str {
+    let d: view Drag = s.menus.drag
+    let cut = d.at("pinned-divider")
+    let shelf = std.u64.MAX
+    for k in 0..d.rows.len() { if shelf == std.u64.MAX && is_shelf_mark(d.rows[k].key) { shelf = k } }
+    let near = d.near.clone()
+    let line = d.tops[cut] + d.moves[cut] + 4.0 * d.scale
+    if pointer < d.last && pointer <= line + 16.0 * d.scale { near = "pinned" } else if pointer > d.last && pointer >= line { near = "active" }
+    let first = if d.part == "pinned" { cut } else { cut + 1 }
+    let late = d.part == "settled" || d.part == "snoozed"
+    let (from, to) = if near == "pinned" { (0u64, first) } else { (first, if late { shelf + 1 } else { shelf }) }
+    let y = top + d.highs[i] / 2.0
+    let best = ""
+    let far: f64 = 1.0e12
+    if near == "pinned" || (shelf != std.u64.MAX && d.tops[shelf] > GONE && pointer < d.tops[shelf] + d.moves[shelf]) {
+        for k in from..to { if d.tops[k] <= GONE { continue }; let gap = away(d.tops[k] + d.highs[k] / 2.0, y); if gap > far { break }; best = d.rows[k].key.clone(); far = gap }
+    }
+    if best.is_empty() { for k in 0..d.rows.len() { if d.tops[k] <= GONE { continue }; let gap = away(d.tops[k] + d.highs[k] / 2.0, y); if gap < far { best = d.rows[k].key.clone(); far = gap } } }
+    let on = d.on.clone()
+    let known = best == d.over
+    s.menus.drag.near = near
+    s.menus.drag.last = pointer
+    if best == on || known || s.drag_plan(best).ok { best } else { on }
+}
+
+priv fn away(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+/// The row a dragged group is over. Its leading edge picks the place: crossing the middle of a row moves the group past it.
+priv fn App.group_over(s: App, i: u64, top: f64) -> str {
+    let d: view Drag = s.menus.drag
+    let end = i + 1
+    while end < d.rows.len() && d.rows[end].kind == 't' && d.rows[end].group == d.rows[i].group { end += 1 }
+    let up = top < d.tops[i]
+    let edge = if up { top } else { top + d.highs[i] + s.carried(i) }
+    let crossed: Vec<str> = []
+    let k: i64 = if up { i.to_i64() - 1 } else { end.to_i64() }
+    while k >= 0 && k < d.rows.len().to_i64() {
+        let r: view DropRow = d.rows[k.to_u64()]
+        if r.kind == 'm' && (r.key == "pinned-divider" || is_shelf_mark(r.key)) { break }
+        if d.tops[k.to_u64()] > GONE {
+            let middle = d.tops[k.to_u64()] + d.highs[k.to_u64()] / 2.0
+            if if up { middle < edge } else { middle > edge } { break }
+            crossed.push(r.key.clone())
+        }
+        k = if up { k - 1 } else { k + 1 }
+    }
+    crossed.reverse()
+    for c in crossed { if s.drag_plan(c).ok { return c.clone() } }
+    d.on.clone()
+}
+
+/// Moves the other rows to where they would be after a drop, and says so in the list.
+priv fn App.drag_shift(mut s: App, over: str) {
+    let at = drop_at(s.menus.drag.rows, s.menus.drag.on, over)
+    let (to, join) = (at.part.clone(), at.group.clone())
+    s.menus.drag.over = over.clone()
+    if s.menus.drag.to != to || s.menus.drag.join != join { s.menus.drag.to = to; s.menus.drag.join = join; s.list_old = true }
+    s.menus.drag.moves = s.drag_room(at)
+    let out = std.bytes.Bytes.new()
+    for k in 0..s.menus.drag.rows.len() {
+        if s.menus.drag.tops[k] <= GONE || s.menus.drag.rows[k].key == s.menus.drag.on { continue }
+        let m = s.menus.drag.moves[k]
+        if m == 0.0 { continue }
+        out.push_str("${s.menus.drag.rows[k].key}\t${if m <= GONE { "-" } else { "${(m * 100.0).to_i64()}" }}\n")
+    }
+    s.dom.tell('J', "drag-rows", out.to_str() ?? "")
+}
+
+/// How far each row moves to show the list with the row at its new place; `GONE` for what would not be there.
+priv fn App.drag_room(s: App, at: DropAt) -> Vec<f64> {
+    let d: view Drag = s.menus.drag
+    let still = [0.0 for _ in d.rows]
+    let i = d.at(d.on)
+    if !at.ok || d.tops.is_empty() || d.tops[0] <= GONE { return still }
+    let me: view DropRow = d.rows[i]
+    let whole = me.kind == 'g'
+    let block: Vec<str> = [me.key.clone()]
+    if whole { for k in i + 1..d.rows.len() { if d.rows[k].kind != 't' || d.rows[k].group != me.group { break }; block.push(d.rows[k].key.clone()) } }
+    let names = ["pinned", "active", "working", "snoozed", "settled"]
+    let parts: Vec<Vec<DropRow>> = [[], [], [], [], []]
+    let (card, slim, ratio): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for k in 0..d.rows.len() {
+        let r: view DropRow = d.rows[k]
+        if r.kind == 'm' { if ratio == 0.0 && is_shelf_mark(r.key) && d.highs[k] > 0.0 { ratio = d.highs[k] / 32.0 }; continue }
+        if r.kind == 't' && r.hidden { continue }
+        if r.kind == 't' && r.group.is_empty() && d.tops[k] > GONE { if r.part == "snoozed" || r.part == "settled" { if slim == 0.0 { slim = d.highs[k] } } else if card == 0.0 { card = d.highs[k] } }
+        // A heading whose last thread leaves is not there after the drop.
+        let bare = r.kind == 'g' && !whole && me.group == r.group && me.part == r.part && (at.part != r.part || at.group != r.group) && !(d.rows.any { o => o.kind == 't' && o.key != me.key && o.group == r.group && o.part == r.part })
+        if block.contains(r.key) || bare { continue }
+        for p in 0..5u64 { if names[p] == r.part { parts[p].push(d.rows[k].clone()) } }
+    }
+    let unit = if slim > 0.0 { slim / 36.0 } else if ratio > 0.0 { ratio } else if card > 0.0 { card / 82.0 } else { 1.0 }
+    if card == 0.0 { card = 82.0 * unit }
+    if slim == 0.0 { slim = 36.0 * unit }
+    let to: u64 = if at.part == "pinned" { 0 } else if at.part == "active" { 1 } else { 4 }
+    let order: Vec<str> = if to == 4 { d.late.clone() } else { at.lines.clone() }
+    let rank = place_in(order, me.key)
+    let put = parts[to].len()
+    for k in 0..parts[to].len() { let r: view DropRow = parts[to][k]; let n = place_in(order, r.key); if r.kind == 'g' && n == std.i64.MAX { n = -1 }; if n > rank { put = k; break } }
+    if to == 4 && put > 0 && put < parts[to].len() && parts[to][put - 1].kind == 'g' && parts[to][put - 1].group != at.group { put -= 1 }
+    let n = put
+    for b in block { let k = d.at(b); if d.rows[k].kind == 't' && d.rows[k].hidden { continue }; let r = d.rows[k].clone(); r.part = at.part.clone(); parts[to].insert(n, r) ?? {}; n += 1 }
+    let settled = [k.clone() for k in (if d.late.is_empty() { [r.key.clone() for r in parts[4]] } else { d.late.clone() }) if k != me.key || to == 4]
+    let seen: Vec<str> = if s.unfolded.contains("shelf:settled") { settled.clone() } else { [] }
+    if !s.open.is_empty() && settled.contains(s.open) && !seen.contains(s.open) { seen.push(s.open.clone()) }
+    if !(parts[4].any { r => r.kind == 'g' }) { parts[4] = [DropRow { kind: 't', key: k.clone(), part: "settled", group: "", hidden: false, shut: false } for k in seen] }
+    let line: Vec<DropRow> = [drop_mark("pinned-header")]
+    for r in parts[0] { line.push(r.clone()) }
+    line.push(drop_mark("pinned-divider"))
+    if parts[1].is_empty() { line.push(drop_mark("active-placeholder")) }
+    for r in parts[1] { line.push(r.clone()) }
+    if d.at("working-header") != std.u64.MAX { line.push(drop_mark("working-header")); for r in parts[2] { line.push(r.clone()) } }
+    if !parts[3].is_empty() || (d.at("snoozed-header") != std.u64.MAX && (me.part != "snoozed" || s.scoped(s.placed(.Snoozed)).len() > 1)) { line.push(drop_mark("snoozed-header")); for r in parts[3] { line.push(r.clone()) } }
+    line.push(drop_mark("settled-header"))
+    if parts[4].is_empty() { line.push(drop_mark("settled-placeholder")) }
+    for r in parts[4] { line.push(r.clone()) }
+    let highs: Vec<f64> = []
+    for r in line {
+        let k = d.at(r.key)
+        let known = k != std.u64.MAX && d.tops[k] > GONE
+        let usual = if r.kind == 't' && r.group.is_empty() && r.part != "snoozed" && r.part != "settled" { card } else { slim }
+        highs.push(
+            if r.key == "pinned-header" || r.key == "pinned-divider" { (if known { d.highs[k] } else { 0.0 }) - 1.0 }
+            else if r.kind == 'm' && r.key.ends_with("-placeholder") { if whole { if known { d.highs[k] } else { 0.0 } } else { slim } }
+            else if r.kind == 't' && r.key == me.key && me.part != r.part { usual }
+            else if known { d.highs[k] } else { usual })
+    }
+    // What is left above the shelves keeps them at the foot of the sidebar.
+    let shelf = std.u64.MAX
+    let (prior, last): (f64, f64) = (GONE, 0.0)
+    for k in 0..d.rows.len() { if d.tops[k] <= GONE { continue }; if shelf == std.u64.MAX { if is_shelf_mark(d.rows[k].key) { shelf = k } else { prior = d.tops[k] + d.highs[k] } }; last = d.tops[k] + d.highs[k] }
+    let spare: f64 = 0.0
+    if shelf != std.u64.MAX && prior > GONE && d.tops[shelf] > prior + 1.0 {
+        let all: f64 = -1.0
+        for h in highs { all += h + 1.0 }
+        spare = last - d.tops[0] - all
+        if spare < 0.0 { spare = 0.0 }
+    }
+    let out = [GONE for _ in d.rows]
+    let top = d.tops[0]
+    for q in 0..line.len() {
+        if is_shelf_mark(line[q].key) { top += spare; spare = 0.0 }
+        let k = d.at(line[q].key)
+        if k != std.u64.MAX && d.tops[k] > GONE { out[k] = top - d.tops[k] }
+        top += highs[q] + 1.0
+    }
+    out[i] = 0.0
+    out
+}
+
+priv fn place_in(order: Vec<str>, key: str) -> i64 { for i in 0..order.len() { if order[i] == key { return i.to_i64() } }; std.i64.MAX }
+
+// The end of a drag
+
+pub fn App.drag_end(mut s: App) {
+    if s.menus.drag.on.is_empty() { return }
+    let steps = std.mem.replace(mut s.menus.drag.steps, [])
+    let was = std.mem.replace(mut s.menus.drag.was, [])
+    s.menus.drag = Drag.new()
+    s.menus.drag.steps = steps
+    s.menus.drag.was = was
+    s.dom.tell('J', "drag-ghost", "")
+    s.list_old = true
+}
+
+/// The threads a drag takes along: the one, or those under the heading.
+priv fn App.dragged(s: App) -> Vec<str> {
+    let d: view Drag = s.menus.drag
+    if !s.drags_group() { return if d.on.is_empty() { [] } else { [d.on.clone()] } }
+    let i = d.at(d.on)
+    if i == std.u64.MAX { return [] }
+    [r.key.clone() for r in d.rows if r.kind == 't' && r.group == d.rows[i].group && r.part == d.part]
+}
+
+/// Beside the list the drag takes the thread along as something to refer to: a small card follows the pointer.
+priv fn App.drag_out(mut s: App, out: bool) {
+    if s.menus.drag.on.is_empty() { return }
+    if !s.menus.drag.fixed && s.menus.drag.aside != out { s.menus.drag.aside = out; s.list_old = true }
+    if !out { s.dom.tell('J', "drag-ghost", ""); return }
+    let list = s.dragged()
+    if list.is_empty() { return }
+    let i = s.thread_at(list[0])
+    if i == std.u64.MAX { return }
+    let title = if s.drags_group() { s.threads[i].group_name.clone() } else { s.threads[i].title.clone() }
+    s.dom.tell('J', "drag-ghost", drag_card(if title.trim().is_empty() { "Thread" } else { title }, if list.len() > 1 { "<span class=\"shrink-0 rounded-full bg-muted px-1.5 text-xs text-secondary-label\">+${list.len() - 1}</span>" } else { "" }))
+}
+
+/// A thread dropped on the folder of another project: asks whether to move it there.
+priv fn App.drag_folder(mut s: App, thread: str, folder: str) {
+    let i = s.thread_at(thread)
+    if i == std.u64.MAX || !folder.starts_with("folder:") || !s.threads[i].run.is_empty() { return }
+    let key = folder[7..folder.len()].clone()
+    if s.project_key(s.threads[i].project) == key { return }
+    for p in s.projects { if s.project_key(p.id) == key { let to = p.id.clone(); s.moveto_open(thread); s.menus.mv.pick = to; return } }
+}
+
+priv fn App.drag_drop(mut s: App) {
+    if !s.drags() { s.drag_end(); return }
+    let p = s.drag_plan(s.menus.drag.over.clone())
+    let on = s.menus.drag.on.clone()
+    let alone = !s.drags_group()
+    let far = false
+    for t in s.dragged() { if !s.host_of(t).is_empty() { far = true } }
+    s.drag_end()
+    if !p.ok { return }
+    if p.plan.kind == "settle" { s.thread_do("settle", on); return }
+    let steps: Vec<(str, str, str)> = []
+    let was: Vec<Thread> = []
+    let touched: Vec<str> = [id.clone() for (id, _) in p.plan.writes]
+    if alone && !touched.contains(on) { touched.push(on.clone()) }
+    for id in touched { let k = s.thread_at(id); if k != std.u64.MAX { was.push(s.threads[k].clone()) } }
+    let i = s.thread_at(on)
+    if alone && i == std.u64.MAX { return }
+    if alone && p.plan.kind == "pin" { steps.push(("thread.pin", on.clone(), if p.plan.own.is_empty() { s.pin_top() } else { ",\"orderKey\":${quote(p.plan.own)}" })) }
+    if p.plan.unpin && alone { steps.push(("thread.unpin", on.clone(), "")) }
+    if p.plan.unsettle && alone { steps.push(("thread.unsettle", on.clone(), "")) }
+    if p.plan.wake && alone { steps.push(("thread.unsnooze", on.clone(), "")) }
+    for (id, key) in p.plan.writes {
+        let more = ",\"orderKey\":${quote(key)}"
+        if p.plan.kind == "active" { steps.push(("thread.active.reorder", id.clone(), more)) } else if s.is_pinned(id) { steps.push(("thread.pin.reorder", id.clone(), more)) } else { steps.push(("thread.pin", id.clone(), more)) }
+    }
+    // The list shows the outcome at once; the server's word follows.
+    if alone {
+        let was_settled = s.threads[i].settled
+        if p.at.part == "pinned" { s.threads[i].pinned = true; if !p.plan.own.is_empty() { s.threads[i].pin_key = p.plan.own.clone() } } else { s.threads[i].pinned = false; s.threads[i].pin_key = "" }
+        s.threads[i].snoozed_until = 0
+        if was_settled { s.threads[i].settled = false; s.threads[i].settled_at = 0; s.threads[i].unsettled = s.now }
+    }
+    for (id, key) in p.plan.writes {
+        let k = s.thread_at(id)
+        if k == std.u64.MAX { continue }
+        if p.plan.kind == "active" { s.threads[k].active_key = key.clone(); s.threads[k].moved = s.now } else { s.threads[k].pinned = true; s.threads[k].pin_key = key.clone() }
+    }
+    if p.joins && alone {
+        let old = if s.threads[i].group.is_empty() { "null" } else { group_json(s.threads[i]) }
+        let (json, name): (str, str) = ("null", "")
+        let icon = Icon.none()
+        for t in s.threads { if !p.at.group.is_empty() && t.group == p.at.group { json = group_json(t); name = t.group_name.clone(); icon = t.group_icon.clone(); break } }
+        steps.push(("thread.group.set", on.clone(), ",\"group\":$json,\"expectedGroup\":$old"))
+        s.threads[i].group = p.at.group.clone()
+        s.threads[i].group_name = name
+        s.threads[i].group_icon = icon
+    }
+    s.list_old = true
+    if far { for (kind, id, more) in steps { s.command(kind, id, more) }; return }
+    let idle = s.menus.drag.steps.is_empty()
+    for x in steps { s.menus.drag.steps.push(x.clone()) }
+    for w in was { s.menus.drag.was.push(w.clone()) }
+    if idle { s.drag_send() }
+}
+
+priv fn App.drag_send(mut s: App) {
+    if s.menus.drag.steps.is_empty() { s.menus.drag.was = []; return }
+    let (kind, thread, more) = s.menus.drag.steps[0].clone()
+    s.undo_saw(kind, thread)
+    let id = s.new_id("hemo-drag")
+    let _ = s.ask("menus:drag", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${quote(thread)}$more}")
+}
+
+/// The server answered one step. When it refused, the rest is dropped and the list is as before.
+pub fn App.drag_ended(mut s: App, failed: bool) {
+    if s.menus.drag.steps.is_empty() { return }
+    if failed {
+        for w in std.mem.replace(mut s.menus.drag.was, []) {
+            let k = s.thread_at(w.id)
+            if k == std.u64.MAX { continue }
+            s.threads[k].pinned = w.pinned; s.threads[k].pin_key = w.pin_key.clone(); s.threads[k].active_key = w.active_key.clone(); s.threads[k].moved = w.moved
+            s.threads[k].snoozed_until = w.snoozed_until; s.threads[k].settled = w.settled; s.threads[k].settled_at = w.settled_at; s.threads[k].unsettled = w.unsettled
+            s.threads[k].group = w.group.clone(); s.threads[k].group_name = w.group_name.clone(); s.threads[k].group_icon = w.group_icon.clone()
+        }
+        s.menus.drag.steps = []
+        s.list_old = true
+        return
+    }
+    let _ = s.menus.drag.steps.remove(0) ?? ("", "", "")
+    s.drag_send()
+}
+
+// What a drag changes in the list
+
+/// A mark between two parts: their names while a thread is dragged, or the space for one in an empty part.
+pub fn App.v_drag_mark(s: App, name: str) -> str {
+    if s.menus.drag.on.is_empty() || s.menus.drag.aside { return "" }
+    let d: view Drag = s.menus.drag
+    let named = !s.drags_group()
+    let row = "<li data-drag-mark=\"$name\" data-k=\"mark:$name\" class=\"list-none"
+    if name == "pinned-header" || name == "pinned-divider" {
+        let part = if name == "pinned-header" { "pinned" } else { "active" }
+        let on = d.to == part
+        let label = if named { "<div class=\"sidebar-drag-boundary-label absolute inset-x-2 top-1 flex h-4 items-center gap-2\"><span class=\"shrink-0 text-xs font-medium ${if on { "text-primary" } else { "text-sidebar-foreground/80" }}\">${if part == "pinned" { "Pinned" } else { "Active" }}</span><span aria-hidden=\"true\" class=\"h-px flex-1 ${if on { "bg-primary/50" } else { "bg-sidebar-foreground/25" }}\"></span></div>" } else { "" }
+        return "$row pointer-events-none relative mx-0.5 -mb-px ${if named { "h-6" } else { "h-0" }}\">$label</li>"
+    }
+    let part = if name == "active-placeholder" { "active" } else { "settled" }
+    let rows: u64 = 0
+    for r in d.rows { if r.kind == 't' && r.part == part { rows += 1 } }
+    let on = d.to == part
+    let hint = named && (rows == 0 || (d.part == part && rows == 1 && !d.to.is_empty() && !on))
+    let box = if hint { "<div class=\"absolute inset-x-0 top-0 flex h-9 items-center justify-center rounded-md border border-dashed text-xs ${if on { "border-primary/40 bg-primary/5 text-primary" } else { "border-sidebar-foreground/25 text-sidebar-foreground/80" }}\">${if part == "active" { "Active" } else { "Settled" }}</div>" } else { "" }
+    "$row relative mx-0.5 -mb-px h-0\">$box</li>"
+}
+
+/// The heading of Settled stands out while something can be dropped there.
+pub fn App.drag_shelf(s: App, html: str) -> str {
+    if !s.drags() || s.drags_group() { return html.clone() }
+    let on = s.menus.drag.to == "settled"
+    html.replace("px-2 text-sidebar-muted-foreground", if on { "px-2 text-primary" } else { "px-2 text-sidebar-foreground/80" }).replace("bg-sidebar-border/50 invisible", if on { "bg-primary/50 invisible" } else { "bg-sidebar-foreground/25 invisible" })
+}
+
+/// The end of the element that starts at `at`.
+priv fn past_element(html: str, at: u64, tag: str) -> u64 {
+    let (open, shut) = ("<$tag", "</$tag>")
+    let deep: i64 = 0
+    let i = at
+    loop {
+        let o = html.find_from(open, i) ?? std.u64.MAX
+        let c = html.find_from(shut, i) ?? return html.len()
+        if o < c { deep += 1; i = o + open.len() } else { deep -= 1; i = c + shut.len(); if deep == 0 { return i } }
+    }
+    html.len()
+}
+
+/// The dragged row: lifted, as deep as it would land, and with what a drop does at its end. A row under a dragged heading comes along.
+pub fn App.drag_row(s: App, html: str, t: Thread) -> str {
+    if !s.drags() { return html.clone() }
+    let d: view Drag = s.menus.drag
+    if s.drags_group() {
+        if !d.on.ends_with(":${t.group}") || t.group.is_empty() || shelf_name(t.shelf(s.now)) != d.part && !(d.part == "pinned" && t.shelf(s.now) is .Active) { return html.clone() }
+        return html.replace("class=\"list-none", "data-drag-with=\"\" class=\"list-none z-20 bg-sidebar")
+    }
+    if d.on != t.id { return html.clone() }
+    let inside = d.to != "settled" && !d.join.is_empty()
+    let out = html.replace("class=\"list-none", "data-drag-on=\"\" class=\"list-none relative z-20${if inside { " ps-5" } else { "" }}")
+    out = out.replace("list-none relative z-20${if inside { " ps-5" } else { "" }} ps-5 relative", "list-none relative z-20${if inside { " ps-5" } else { "" }}")
+    let tint = out.find(" isolate before:absolute") ?? 0
+    if tint > 0 { let end = out.find_from("\"", tint) ?? tint; out = "${out[0..tint]}${out[end..out.len()]}" }
+    if !inside { let g = out.find("<span aria-hidden=\"true\" class=\"pointer-events-none absolute start-3") ?? 0; if g > 0 { let e = past_element(out, g, "span"); out = "${out[0..g]}${out[e..out.len()]}" } }
+    out = out.replace(ROW_LIT, "text-sidebar-foreground").replace(ROW_DIM, "text-sidebar-foreground").replace("group/sidebar-row relative", "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active opacity-100 shadow-lg group/sidebar-row relative")
+    // The time, the state and the buttons make room for the word of the drop.
+    let slot = out.find("<span class=\"group/sidebar-status-slot") ?? out.find("<span class=\"relative flex h-6 shrink-0 items-center justify-end") ?? 0
+    if slot > 0 { let e = past_element(out, slot, "span"); out = "${out[0..slot]}${verb_badge(drop_verb(d.part, d.to))}${out[e..out.len()]}" }
+    out
+}
+
+priv fn verb_badge(verb: str) -> str {
+    let (mark, word) = match verb { "pin" => ("pin", "Pin"), "unpin" => ("pin-off", "Unpin"), "settle" => ("circle-check", "Settle"), "unsettle" => ("undo-2", "Un-settle"), "wake" => ("alarm-clock-off", "Wake"), _ => { return "" } }
+    "<span role=\"status\" class=\"pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-sm border border-primary/40 bg-primary/10 px-1.5 text-2xs font-medium text-primary\">${icon(mark, "size-3")}$word</span>"
+}
+
+/// A dragged heading, lifted.
+pub fn App.drag_head(s: App, html: str, id: str) -> str { if s.drags() && s.menus.drag.on == "group:$id" { html.replace("group/thread-group relative", "z-20 rounded-md bg-sidebar shadow-lg group/thread-group relative") } else { html.clone() } }
+
+/// The small card beside the pointer while a thread is taken out of the list.
+priv fn drag_card(title: str, more: str) -> str {
+    "<div class=\"pointer-events-none fixed left-0 top-0 z-[100] flex max-w-72 items-center gap-2 rounded-lg border bg-popover px-3 py-2 text-sm shadow-lg\">${icon("messages-square", "size-4 shrink-0 text-secondary-label")}<span class=\"truncate\">${esc(title)}</span>$more</div>"
+}

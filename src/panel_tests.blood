@@ -1,0 +1,164 @@
+/// Tests of the panel: the terminal screen, diffs and the file tree.
+namespace hemo
+
+priv fn screen_of(rows: u64, cols: u64, t: str) -> Screen { let s = Screen.new(rows, cols); s.feed(t); s }
+
+test "a terminal writes, wraps and scrolls" {
+    let s = screen_of(3, 10, "hello\r\nworld")
+    assert(s.line(0) == "hello")
+    assert(s.line(1) == "world")
+    s.feed("\r\n0123456789ab\r\nend")
+    assert(s.line(0) == "0123456789")
+    assert(s.line(1) == "ab")
+    assert(s.line(2) == "end")
+    assert(s.back.len() == 2)
+}
+
+test "a terminal moves, erases and colours" {
+    let s = screen_of(4, 20, "\u{1b}[2J\u{1b}[2;3Hab\u{1b}[31;1mred\u{1b}[0m\u{1b}[38;2;1;2;3mx\u{1b}[38;5;200my\u{1b}[0m")
+    assert(s.line(1) == "  abredxy")
+    assert(s.grid[1].cells[4].fg == 2u32)
+    assert(s.grid[1].cells[4].attr & BOLD == BOLD)
+    assert(s.grid[1].cells[7].fg == 0x1010203u32)
+    assert(s.grid[1].cells[8].fg == 201u32)
+    s.feed("\u{1b}[2;4H\u{1b}[K")
+    assert(s.line(1) == "  a")
+}
+
+test "a full-screen program leaves the shell as it was" {
+    let s = screen_of(4, 20, "$$ vim\u{1b}[?1049h\u{1b}[H~\r\n~\u{1b}[2;4r\u{1b}[4;1Hlast\r\nnew")
+    assert(s.alt)
+    assert(s.line(0) == "~")
+    assert(s.line(3) == "new")
+    assert(s.line(2) == "last")
+    s.feed("\u{1b}[?1049l")
+    assert(s.line(0) == "$$ vim")
+    assert(s.col == 5)
+    assert(s.back.len() == 0)
+}
+
+test "wide letters take two cells and lines are drawn" {
+    let s = screen_of(2, 12, "a漢b\u{1b}(0qx\u{1b}(B|")
+    assert(s.line(0) == "a漢b─│|")
+    assert(s.col == 7)
+}
+
+test "keys say what programs expect" {
+    let s = screen_of(2, 10, "")
+    assert(s.key("ArrowUp", 0) == "\u{1b}[A")
+    s.feed("\u{1b}[?1h")
+    assert(s.key("ArrowUp", 0) == "\u{1b}OA")
+    assert(s.key("c", 4) == "\u{3}")
+    assert(s.key("ArrowLeft", 2) == "\u{1b}b")
+    s.feed("\u{1b}[6n")
+    assert(s.replies == "\u{1b}[1;1R")
+}
+
+test "a patch becomes numbered lines with the gaps between them" {
+    let patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -3,3 +3,4 @@ fn\n three\n-four\n+4\n+4.5\n five\n\\ No newline at end of file\n"
+    let whole = "one\ntwo\nthree\n4\n4.5\nfive\nsix\n"
+    let shut = read_patch(patch, whole, [])
+    assert(shut.len() == 7)
+    assert(shut[0].kind == '@' && shut[0].old == 2u32)
+    assert(shut[2].kind == '-' && shut[2].old == 4u32)
+    assert(shut[4].kind == '+' && shut[4].new == 5u32)
+    assert(shut[5].old == 5u32 && shut[5].new == 6u32)
+    assert(shut[6].kind == '@' && shut[6].old == 1u32)
+    let open = read_patch(patch, whole, [1u32, 9u32])
+    assert(open[0].full && open[0].new == 1u32)
+    assert(open[1].kind == '@' && open[1].old == 1u32)
+    let last = open[open.len() - 1]
+    assert(last.full && last.old == 6u32 && last.new == 7u32)
+    assert(whole[last.at.to_u64()..last.end.to_u64()] == "six")
+}
+
+test "removed and added lines sit side by side" {
+    let lines = read_patch("@@ -1,3 +1,2 @@\n a\n-b\n-c\n+d\n", "", [])
+    let pairs = pair_up(lines)
+    assert(pairs.len() == 3)
+    assert(pairs[0].left == pairs[0].right)
+    assert(pairs[1].left == 1u32 && pairs[1].right == 3u32)
+    assert(pairs[2].left == 2u32 && pairs[2].right == 4294967295u32)
+}
+
+test "changed words and wrapped rows" {
+    let (was, now) = changed_words("let total = 10", "let sum = 10")
+    assert(was.len() == 1 && was[0].0 == 4 && was[0].1 == 9)
+    assert(now.len() == 1 && now[0].0 == 4 && now[0].1 == 7)
+    assert(rows_of("short", 20) == 1u32)
+    assert(rows_of("aaaa bbbb cccc", 10) == 2u32)
+    assert(rows_of("aaaaaaaaaaaaaaaaaaaaaaaaa", 10) == 3u32)
+    assert(brief(999) == "999" && brief(1540) == "1.5k" && brief(17320) == "17k")
+}
+
+test "changed files make a tree, folders first and numbers in order" {
+    let rows = changed_tree(["a10.ts", "a2.ts", "src/lib/x.ts", "docs/y.md"], ["docs"])
+    let names = ""
+    for r in rows { names.push("${r.name} ") }
+    assert(names == "docs src lib x.ts a2.ts a10.ts ")
+    assert(!rows[0].open && rows[1].open)
+}
+
+test "names and lines in a path" {
+    assert(parent_of("a/b/c.ts") == "a/b" && parent_of("c.ts") == "")
+    assert(number_at("x.ts:25-29", 5) == 25)
+    assert(base_of("c.ts") == "c.ts" && base_of("a/c.ts") == "c.ts")
+}
+
+test "the buttons of a full panel stay outside the column that takes no clicks" {
+    let out = put_away("<main><div class=\"flex overflow-x-hidden flex-1\" data-chat-column-maximized-away=\"false\"><header>")
+    assert((out.find("panel-bar") ?? 999) < (out.find("inert") ?? 0))
+}
+
+test "typing in a file changes its lines and keeps its line endings" {
+    let s = App.new()
+    let i = s.sheet_at("a.ts")
+    s.pen_read(i, "one\r\ntwo\r\nthree")
+    s.panel.files.sheets[i].here = true
+    s.pen_wrote(i, "1 1\ntwo!\nnew")
+    assert(s.panel.files.sheets[i].said(true) == "one\r\ntwo!\r\nnew\r\nthree")
+    assert(s.panel.files.sheets[i].pen.dirty())
+    s.pen_read(i, "someone else")
+    assert(s.panel.files.sheets[i].lines.len() == 4)
+}
+
+test "a text is named the way T3 Code names it" {
+    assert(revision_of("abc") == "3:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(revision_of("é🙂").starts_with("3:"))
+}
+
+test "a terminal cuts its lines again at a new width" {
+    let s = screen_of(4, 10, "0123456789abcdef\r\nxy\r\n$$ ")
+    assert(s.line(1) == "abcdef")
+    s.resize(4, 20)
+    assert(s.line(0) == "0123456789abcdef")
+    assert(s.line(1) == "xy")
+    assert(s.line(2) == "$$")
+    assert(s.row == 2 && s.col == 2)
+    s.resize(4, 5)
+    assert(s.back.len() == 2)
+    assert(s.line(0) == "abcde" || s.line(0) == "f")
+    assert(s.line(s.row) == "$$")
+    s.resize(4, 10)
+    assert(s.line(0) == "0123456789")
+    assert(s.line(1) == "abcdef")
+    assert(s.row == 3 && s.col == 2)
+}
+
+test "accents stay with their letter and links keep their target" {
+    let s = screen_of(2, 30, "e\u{301}a \u{1b}]8;;https://t3.gg/x\u{1b}\\here\u{1b}]8;;\u{1b}\\ src/a.ts:12, https://a.b/c.")
+    assert(s.line(0).starts_with("e\u{301}a here src/a.ts:12"))
+    assert(s.col == 1 || s.row == 1)
+    assert(s.link_at(0, 4).to == "https://t3.gg/x")
+    assert(s.link_at(0, 4).col == 3 && s.link_at(0, 4).end == 7)
+    assert(s.link_at(0, 10).to == "src/a.ts:12")
+    assert(s.link_at(0, 24).to == "https://a.b/c")
+    assert(s.link_at(0, 1).to == "")
+}
+
+test "the browser tab opens web addresses and nothing else" {
+    assert web_url("localhost:5173") == "http://localhost:5173"
+    assert web_url(" example.com/a ") == "https://example.com/a"
+    assert web_url("https://example.com") == "https://example.com"
+    for bad in ["", "https://", "javascript:alert(1)", "data:text/html,x", "file:///etc/hosts", "a b.com", "word", "x\" onload=\"y.z"] { assert web_url(bad).is_empty() }
+}

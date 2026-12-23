@@ -1,0 +1,475 @@
+/// One run: what it touched, its steps as a story, what a step left behind, and a linked item in its place.
+namespace hemo
+
+// What a run touched
+
+pub fn FlowRef.id(r: FlowRef) -> str { "${r.kind}\t${r.key}" }
+
+/// The issue or pull request as the pages here name one, empty for anything else.
+priv fn FlowRef.work(r: FlowRef) -> str {
+    let part = [json_text(r.at, k) for k in ["projectId", "host", "repository", "number", "tracker", "scope", "key"]]
+    if part[0].is_empty() { return "" }
+    let web = r.url.split("//")
+    let host = part[1].clone()
+    if host.is_empty() { let n: i64 = 0; for w in web { if n == 1 { host = w[0..w.find("/") ?? w.len()].clone() }; n += 1 } }
+    if r.kind == "pullRequest" && !part[2].is_empty() && !json_at(r.at, "number").is_empty() { return "$host:${part[2]}#${json_i64(r.at, "number")}" }
+    if r.kind == "issue" && !part[4].is_empty() && !part[6].is_empty() { return "i:${part[4]}|$host|${part[5]}|${part[6]}" }
+    ""
+}
+
+/// The agent's thread it names, as "machine tab thread"; the machine is empty for the run's own.
+priv fn FlowRef.talk(r: FlowRef) -> str { if r.kind == "thread" { json_text(r.at, "threadId") } else { "" } }
+
+/// "#412" on a git host, a tracker's own key such as ENG-12, else the title or the host of its address.
+pub fn FlowRef.label(r: FlowRef) -> str {
+    if !r.work().is_empty() {
+        if r.kind == "pullRequest" { return "#${json_i64(r.at, "number")}" }
+        let key = json_text(r.at, "key")
+        return if (key.parse_i64() ?? -1) >= 0 { "#$key" } else { key }
+    }
+    if !r.title.is_empty() { return r.title.clone() }
+    let cut = r.url.find("//") ?? return r.kind.clone()
+    let rest: str = r.url[cut + 2..r.url.len()].clone()
+    rest[0..rest.find("/") ?? rest.len()].clone()
+}
+
+priv fn FlowRef.mark(r: FlowRef) -> str {
+    let work = !r.work().is_empty()
+    if work && r.kind == "pullRequest" { let (glyph, tone, _) = state_look(r.state, false); return w_icon(glyph, "size-3 shrink-0 ${if r.state.is_empty() { "text-muted-foreground" } else { tone }}") }
+    if work { return w_icon(if r.state == "closed" { "circle-check" } else { "circle-dot" }, "size-3 shrink-0 ${if r.state.is_empty() { "text-muted-foreground" } else if r.state == "closed" { "text-violet-600 dark:text-violet-300/90" } else { "text-emerald-600 dark:text-emerald-300/90" }}") }
+    icon("link", "size-3 shrink-0 text-muted-foreground")
+}
+
+/// A thing the run touched, as a chip that opens it in place of the run.
+pub fn v_flow_ref(r: FlowRef, open: bool, small: bool) -> str {
+    let label = r.label()
+    let title = if r.title == label { "" } else { r.title.clone() }
+    "<button type=\"button\" aria-pressed=\"${yes(open)}\" aria-label=\"${esc(if title.is_empty() { label } else { "$label $title" })}\" data-act=\"flow-item\" data-id=\"${esc(r.id())}\" class=\"inline-flex min-w-0 max-w-72 cursor-pointer items-center gap-1.5 rounded-full border bg-card text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none ${if small { "py-px ps-1.5 pe-2 text-2xs" } else { "py-0.5 ps-2 pe-2.5 text-xs" }} ${if open { "border-primary ring-1 ring-primary" } else { "border-border" }}\">${r.mark()}<span class=\"shrink-0 text-muted-foreground\">${esc(label)}</span>${if small || title.is_empty() { "" } else { "<span dir=\"auto\" class=\"min-w-0 truncate\">${esc(title)}</span>" }}</button>"
+}
+
+pub fn App.flow_subject(s: App, run: str) -> str { let i = s.pages.flow.at.lookup(run) ?? return ""; s.pages.flow.runs[i].subject.clone() }
+
+priv fn App.flow_refs(s: App, run: str) -> Vec<FlowRef> { [read_ref(x) for x in flow_list_of(json_at(s.pages.flow.whole.lookup(run) ?? "", "references"))] }
+
+/// What a row links to: what opens here, the run's subject first, and what only opens on the web.
+pub fn App.flow_links(s: App, row: FlowRow) -> (Vec<FlowRef>, Vec<(str, str)>) {
+    let run = if row.ask is .Some(a) { a.run.clone() } else { row.run.clone() }
+    let all: Vec<FlowRef> = []
+    let subject = s.flow_subject(run)
+    if !subject.is_empty() { all.push(read_ref(subject)) }
+    for r in s.flow_refs(run) { let had = std.u64.MAX; for i in 0..all.len() { if all[i].id() == r.id() { had = i } }; if had == std.u64.MAX { all.push(r.clone()) } else { all[had].state = r.state.clone() } }
+    // The pages for issues and pull requests show those of the machine in use.
+    let own = s.pages.flow.host.is_empty()
+    let here: Vec<FlowRef> = [r.clone() for r in all if (own && !r.work().is_empty()) || !r.talk().is_empty()]
+    let known = [r.url.clone() for r in here if !r.url.is_empty()]
+    let far: Vec<(str, str)> = []
+    for r in all { if (!own || r.work().is_empty()) && r.talk().is_empty() && !r.url.is_empty() && web_url(r.url).len() > 0 && !known.contains(r.url) { known.push(r.url.clone()); far.push((r.label(), r.url.clone())) } }
+    if row.ask is .Some(a) { for (name, url) in a.links { if !known.contains(url) { known.push(url.clone()); far.push((name.clone(), url.clone())) } } }
+    (here, far)
+}
+
+// A linked item in place of what is under it
+
+/// "thread TAB machine TAB id" for an agent's thread, else a reference's own name.
+priv fn App.flow_item_ref(s: App, row: FlowRow) -> Option<FlowRef> {
+    let id = s.pages.flow.item.clone()
+    let run = if row.ask is .Some(a) { a.run.clone() } else { row.run.clone() }
+    for r in s.flow_refs(run) { if r.id() == id { return .Some(r.clone()) } }
+    let subject = s.flow_subject(run)
+    if !subject.is_empty() { let r = read_ref(subject); if r.id() == id { return .Some(r) } }
+    .None
+}
+
+pub fn App.v_flow_item(s: App, row: FlowRow) -> str {
+    let f: view FlowPage = s.pages.flow
+    if f.item.is_empty() { return "" }
+    let under = row.ask is .None || f.over
+    let head = ""
+    let body = ""
+    let host = ""
+    let talk = ""
+    if f.item.starts_with("talk\t") { let part = [p.clone() for p in f.item.split("\t")]; host = part[1].clone(); talk = part[2].clone() }
+    if talk.is_empty() {
+        let .Some(r) = s.flow_item_ref(row) else { return v_flow_cover(under, "", "<p class=\"p-4 text-xs text-muted-foreground\" role=\"status\">${if f.whole.contains(row.run) { "This run no longer lists it." } else { "Loading…" }}</p>") }
+        talk = r.talk()
+        if !r.work().is_empty() { head = v_button("ghost:icon-xs", "flow-item-page", "", "aria-label=\"Open on its own page\"", icon("maximize-2", "")); body = "<div class=\"flex min-h-0 flex-1 flex-col\" data-r=\"flow-item\"></div>" }
+        if !r.url.is_empty() && !web_url(r.url).is_empty() { head.push("<a href=\"${esc(r.url)}\" target=\"_blank\" rel=\"noreferrer\" aria-label=\"Open on the web\" data-slot=\"button\" class=\"${esc(css("ghost:icon-xs"))}\">${icon("external-link", "")}</a>") }
+    }
+    if !talk.is_empty() {
+        let at = if host.is_empty() { if f.host.is_empty() { s.machine_id() } else { f.host.clone() } } else { host.clone() }
+        body = "<x-chat data-k=\"${esc(talk)}\" title=\"Thread\" class=\"flex min-h-0 w-full flex-1\" data-on=\"${esc(talk)}\" data-at=\"/${esc(at)}/${esc(talk)}\"></x-chat>"
+    }
+    v_flow_cover(under, head, body)
+}
+
+priv fn v_flow_cover(under: bool, head: str, body: str) -> str {
+    "<div data-flow-viewer=\"\" class=\"absolute inset-0 isolate z-20 flex flex-col bg-background\"><div class=\"flex h-9 shrink-0 items-center gap-1 border-b px-2\">${flow_btn("ghost:compact", "flow-item-close", "", "", "${icon("arrow-left", "")}${if under { "Back to run" } else { "Back to question" }}${flow_kbd("Esc")}")}<span class=\"flex-1\"></span>$head</div><div data-flow-item=\"\" role=\"region\" tabindex=\"-1\" aria-label=\"Linked item\" class=\"flex min-h-0 flex-1 flex-col overflow-y-auto outline-none\">$body</div></div>"
+}
+
+/// The Issues or Pull requests page's own view of the item, drawn into its place.
+pub fn App.flow_item_paint(mut s: App) {
+    if s.pages.flow.item.is_empty() || s.pages.flow.item.starts_with("talk\t") || !s.pages.flow.host.is_empty() { return }
+    let .Some(row) = s.flow_now() else { return }
+    let .Some(r) = s.flow_item_ref(row) else { return }
+    let key = r.work()
+    if key.is_empty() { return }
+    s.work_seat("flow")
+    if s.front() != key { s.work_bring(key, json_text(r.at, "projectId")) }
+    let now = "$key ${s.now / 60000} ${s.kit.layer}"
+    if !s.pages.work.dirty && s.pages.work.drawn == now && !s.dom.is_blank("flow-item") { return }
+    s.pages.work.dirty = false
+    s.pages.work.drawn = now
+    s.code_draw()
+    let html = if key.starts_with("i:") { s.v_case(true) } else { s.v_pull(true) }
+    s.dom.paint("flow-item", html)
+    s.code_drawn()
+}
+
+/// The item on the page that is made for it.
+pub fn App.flow_item_page(mut s: App) {
+    let .Some(row) = s.flow_now() else { return }
+    let .Some(r) = s.flow_item_ref(row) else { return }
+    let key = r.work()
+    if key.is_empty() { return }
+    let page = if key.starts_with("i:") { "issues" } else { "pull-requests" }
+    s.page_to(page)
+    s.work_seat(page)
+    s.work_bring(key, json_text(r.at, "projectId"))
+}
+
+// The run
+
+/// A run's steps and which of them is looked at. `shown` is what the pane beside the steps shows.
+priv struct FlowSight { parts: Vec<FlowPart>, beats: Vec<FlowBeat>, loose: Vec<FlowAsk>, stuck: str, focus: str, shown: str, asking: bool, picked: bool }
+
+priv fn FlowPage.kin(f: FlowPage, i: u64, whole: str) -> Vec<FlowRun> {
+    let out: Vec<FlowRun> = []
+    if f.kids.lookup(f.runs[i].id) is .Some(list) { for k in list { out.push(f.runs[k].clone()) } }
+    for x in flow_list_of(json_at(whole, "children")) { let r = read_flow_run(x); if !(out.any { o => o.id == r.id }) { out.push(r) } }
+    out
+}
+
+priv fn FlowSight.has(v: FlowSight, name: str) -> bool { v.beats.any { b => b.name == name } }
+
+/// Opens on what waits on a person, then where it failed, then how it ended, then what is under way.
+pub fn FlowPage.sight(f: FlowPage, i: u64, whole: str, now: i64) -> FlowSight {
+    let r: view FlowRun = f.runs[i]
+    let parts = flow_parts(whole, r, f.kin(i, whole), now)
+    let beats = flow_beats(parts)
+    let asks: Vec<FlowAsk> = if f.asked.lookup(r.id) is .Some(list) { [f.asks[k].clone() for k in list] } else { [] }
+    let loose: Vec<FlowAsk> = [a.clone() for a in asks if !(beats.any { b => b.kind == "ask" && b.status == "running" && b.name == a.name })]
+    let stuck = flow_stuck(parts, r.status)
+    let v = FlowSight { parts, beats, loose, stuck, focus: "", shown: "", asking: false, picked: false }
+    let key = f.step.clone()
+    let ok = key == "pause" && r.status == "paused" && v.stuck.is_empty() || key == "end" && r.ended > 0
+    for b in v.beats { if key == "step:${b.name}" { ok = true } }
+    for a in v.loose { if key == "question:${a.name}" { ok = true } }
+    for p in v.parts { if p.kind == "quick" && key == "quick:${p.beats[0].name}" { ok = true } }
+    if ok && !key.is_empty() { v.focus = key; v.picked = true }
+    else if r.ended > 0 {
+        // A run that finished opens on its result when that says more than the last answer, else on the last agent's reply.
+        v.focus = "end"
+        if r.status == "completed" {
+            let lines = flow_lines(f.full_result(i, whole))
+            let answer = ""
+            let agent = ""
+            let to: i64 = 0
+            for b in v.beats { if b.kind == "ask" && b.status == "completed" { answer = flow_said(b.result).0 }; if b.kind == "agent" && b.status == "completed" && b.to >= to { agent = b.name.clone(); to = b.to } }
+            let more = !lines.is_empty() && !(lines.len() == 1 && !answer.is_empty() && lines[0].1 == answer)
+            if !more && !agent.is_empty() { v.focus = "step:$agent" }
+        }
+    } else if !asks.is_empty() {
+        v.focus = "question:${asks[0].name}"
+        for a in asks { if v.has(a.name) && !(v.loose.any { l => l.name == a.name }) { v.focus = "step:${a.name}"; break } }
+    } else if r.status == "paused" { v.focus = if v.stuck.is_empty() { "pause" } else { "step:${v.stuck}" } }
+    else {
+        for b in v.beats { v.focus = "step:${b.name}" }
+        for b in v.beats { if b.status == "running" { v.focus = "step:${b.name}" } }
+    }
+    // While a question waits, the pane shows what led up to it.
+    v.asking = v.focus.starts_with("question:")
+    for b in v.beats { if v.focus == "step:${b.name}" && b.kind == "ask" && b.status == "running" { v.asking = true } }
+    v.shown = v.focus.clone()
+    if v.asking {
+        v.shown = ""
+        let to: i64 = 0
+        for p in v.parts { if p.kind == "quick" { v.shown = "quick:${p.beats[0].name}" } }
+        for b in v.beats { if b.status != "running" && !one_of("ask sleep wait queue", b.kind) { v.shown = "step:${b.name}" } }
+        for b in v.beats { if b.kind == "agent" && b.status != "running" && b.to >= to { v.shown = "step:${b.name}"; to = b.to } }
+    }
+    v
+}
+
+/// The list cuts a large result short; the run by itself has all of it.
+priv fn FlowPage.full_result(f: FlowPage, i: u64, whole: str) -> str { let v = json_at(whole, "run.result"); if v.is_empty() { f.runs[i].result.clone() } else { v } }
+
+pub fn FlowPage.v_state(f: FlowPage, i: u64) -> str {
+    let (word, tone) = f.state(i)
+    let look = match tone { "input" => "text-warning-foreground", "failed" => "text-destructive", "working" => "text-info-foreground", "done" => "text-success-foreground", _ => "text-muted-foreground" }
+    "<span class=\"flex shrink-0 items-center gap-1 text-xs font-medium whitespace-nowrap $look\">${if tone == "working" { "<span aria-hidden=\"true\" class=\"size-1.5 rounded-full bg-info\"></span>" } else if tone == "done" { icon("check", "size-3") } else { "" }}$word</span>"
+}
+
+pub fn App.v_flow_run(s: App, id: str, lead: str) -> str {
+    let f: view FlowPage = s.pages.flow
+    let i = f.at.lookup(id) ?? return ""
+    let r: view FlowRun = f.runs[i]
+    let whole: str = f.whole.lookup(id) ?? ""
+    let now = if r.ended > 0 { r.ended } else { s.now }
+    let ran = if r.ended > 0 { "took ${flow_long(r.ended - r.started)}" } else { "${flow_long(flow_whole(now - r.started))} so far" }
+    let up = if r.parent.is_empty() { "" } else {
+        let name = if f.at.lookup(r.parent) is .Some(p) { f.runs[p].title.clone() } else { json_text(f.whole.lookup(r.parent) ?? "", "run.title") }
+        if name.is_empty() { "" } else { "<button type=\"button\" class=\"block cursor-pointer text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground\" data-act=\"flow-run\" data-id=\"${esc(r.parent)}\">Part of ${esc(name)}</button>" }
+    }
+    let stop = if r.ended > 0 { "" } else { "<button type=\"button\" data-slot=\"button\" class=\"${flow_look("stop")}\" title=\"Cancel run\" data-act=\"menu-flow-cancel\" data-id=\"${esc(id)}\" ${if f.busy.is_empty() { "" } else { "disabled=\"\"" }}>${icon("square", "size-2.5 fill-current")}Stop</button>" }
+    let dot = "<span aria-hidden=\"true\">·</span>"
+    let row = if s.flow_now() is .Some(x) { x } else { f.run_row(i) }
+    let refs = s.flow_refs(id)
+    let (inside, outside) = s.flow_links(row)
+    let chips = ""
+    for x in refs { chips.push("<li class=\"min-w-0\">${v_flow_ref(x, x.id() == f.item, !x.title.is_empty() && r.title.contains(x.title))}</li>") }
+    let links = "${if chips.is_empty() { "" } else { "<ul aria-label=\"What the run touched\" class=\"flex flex-wrap gap-1.5\">$chips</ul>" }}${if inside.is_empty() { "" } else { flow_kbd("L") }}${v_flow_links(outside)}"
+    let head = "<header class=\"space-y-1\">$lead$up<div class=\"flex items-center gap-2\"><h2 class=\"min-w-0 flex-1 text-base font-semibold break-words\"><bdi>${esc(r.title)}</bdi></h2>${f.v_state(i)}$stop</div><p class=\"flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground\">${v_flow_chip(r.flow)}<span>${esc(r.flow)}</span>$dot<span>started ${since(r.started, s.now)}</span>${if r.status == "paused" { "" } else { "$dot<span>$ran</span>" }}${if r.retired { "$dot<span>its version is no longer registered</span>" } else { "" }}</p>${if links.is_empty() { "" } else { "<div class=\"flex flex-wrap items-center gap-1.5 pt-1.5\">$links</div>" }}</header>"
+    let bad: str = f.bad.lookup(id) ?? ""
+    let v = f.sight(i, whole, now)
+    let body = ""
+    if !bad.is_empty() || whole.is_empty() || (v.parts.is_empty() && r.status == "paused" && v.loose.is_empty()) {
+        body = if !bad.is_empty() { "<p class=\"mt-4 text-xs text-destructive\">${esc(bad)}</p>" } else if whole.is_empty() { "<p class=\"mt-4 text-xs text-muted-foreground\" role=\"status\">Loading steps…</p>" } else { "" }
+        if r.status == "paused" { body.push("<div class=\"mt-4 border-t border-border pt-4\"><div class=\"max-w-2xl\">${s.v_flow_pause(i, "", r.pauses, r.detail, false, now)}</div></div>") }
+    } else {
+        body = "<div class=\"mt-4 flex flex-col gap-4 @2xl/feed:flex-row @2xl/feed:items-start\">${s.v_flow_line(i, v, now)}<section data-flow-panel=\"\" aria-label=\"What happened\" class=\"min-w-0 flex-1 border-t border-border pt-4 @2xl/feed:sticky @2xl/feed:top-4 @2xl/feed:self-stretch @2xl/feed:border-t-0 @2xl/feed:border-s @2xl/feed:ps-6 @2xl/feed:pt-1\">${s.v_flow_panel(i, v, refs, whole, now)}</section></div>"
+    }
+    "<article aria-label=\"${esc(r.title)}\" class=\"flex w-full min-w-0 flex-col px-5 pt-5 pb-10\">$head$body</article>"
+}
+
+// The line of steps
+
+/// A step's place on the rail: a ring, filled while it works, ticked when it is done.
+priv fn v_flow_mark(tone: str, pulse: bool, draw: bool) -> str {
+    let ring = match tone { "working" => "stroke-info", "input" => "stroke-warning", "done" => "stroke-muted-foreground/45", "failed" => "stroke-destructive", _ => "stroke-muted-foreground/60" }
+    let live = tone == "working" || tone == "input"
+    let ping = if live && pulse { "<span class=\"absolute inset-0.5 rounded-full border-2 opacity-0 motion-safe:animate-step-ping ${if tone == "input" { "border-warning" } else { "border-info" }}\"></span>" } else { "" }
+    let mid = match tone {
+        "working" => "<circle cx=\"10\" cy=\"10\" r=\"3.4\" class=\"fill-info\"></circle>",
+        "input" => "<circle cx=\"10\" cy=\"10\" r=\"3.4\" class=\"fill-warning\"></circle>",
+        "quiet" => "<circle cx=\"10\" cy=\"10\" r=\"3.4\" class=\"fill-muted-foreground/60\"></circle>",
+        "done" => "<path d=\"M6.3 10.3l2.5 2.4 4.9-5\" fill=\"none\" stroke-width=\"1.8\" stroke-dasharray=\"12\" stroke-linecap=\"round\" stroke-linejoin=\"round\" class=\"stroke-muted-foreground${if draw { " motion-safe:animate-check-draw" } else { "" }}\"></path>",
+        "failed" => "<path d=\"M10 6.2v4.6M10 13.6v.1\" fill=\"none\" stroke-width=\"1.8\" stroke-linecap=\"round\" class=\"stroke-destructive\"></path>",
+        _ => "<path d=\"M6.6 10h6.8\" fill=\"none\" stroke-width=\"1.6\" stroke-linecap=\"round\" class=\"stroke-muted-foreground\"></path>",
+    }
+    "<span aria-hidden=\"true\" class=\"relative z-10 grid size-5 shrink-0 place-items-center\">$ping<svg viewBox=\"0 0 20 20\" class=\"size-5 overflow-visible\"><circle cx=\"10\" cy=\"10\" r=\"8.2\" stroke-width=\"1.6\" ${if tone == "input" { "stroke-dasharray=\"2.6 2.2\"" } else { "" }} class=\"fill-background $ring\"></circle>$mid</svg></span>"
+}
+
+/// What a line of the run shows. `aside` is how it went, `note` a quieter word, `verb` what it is doing.
+priv struct FlowLine { key: str, tone: str, enters: bool, draw: bool, lead: str, name: str, note: str, verb: str, verb_tone: str, aside: str, took: str }
+
+priv fn v_flow_step(l: FlowLine, on: bool, near: bool, sub: bool) -> str {
+    let live = l.tone == "working" || l.tone == "input"
+    let mark = if sub { "<span aria-hidden=\"true\" class=\"relative z-10 grid size-5 shrink-0 place-items-center\"><span class=\"size-2.5 rounded-full border-2 ${match l.tone { "done" => "border-transparent bg-muted-foreground/45", "failed" => "border-destructive bg-destructive", "input" => "border-warning bg-warning", "working" => "border-info bg-info", _ => "border-muted-foreground/50 bg-background" }}\"></span></span>" } else { v_flow_mark(l.tone, l.enters, l.draw) }
+    let aside = if !l.aside.is_empty() { l.aside.clone() } else { l.note.clone() }
+    let more = if aside.is_empty() { "" } else { "<span dir=\"auto\" class=\"min-w-0 truncate text-xs ${if l.tone == "failed" && !l.aside.is_empty() && l.key != "end" { "text-destructive" } else { "text-muted-foreground" }}\">${esc(aside)}</span>" }
+    let verb = if l.verb.is_empty() { "" } else { "<span class=\"relative max-w-[40%] shrink-0 truncate text-xs ${match l.verb_tone { "input" => "text-warning-foreground", "quiet" => "text-muted-foreground", "failed" => "text-destructive", _ => "text-info-foreground" }}\">${esc(l.verb)}</span>" }
+    "<button type=\"button\" aria-current=\"${yes(on)}\" data-act=\"flow-step\" data-id=\"${esc(l.key)}\" class=\"group/row relative flex w-full min-w-0 cursor-pointer items-center gap-2.5 pe-2 text-left ${if sub { "py-1 ps-1" } else { "py-1.5" }}${if l.enters { " motion-safe:animate-step-in" } else { "" }}\"><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-y-0 end-0 rounded-lg start-6 ${if on { "bg-accent" } else { "group-hover/row:bg-accent/60" }}\"></span>$mark<span class=\"relative flex min-w-0 flex-1 items-baseline gap-2\"><span class=\"flex max-w-[60%] min-w-0 shrink-0 items-baseline gap-1.5\">${if l.lead.is_empty() { "" } else { "<span class=\"self-center\">${l.lead}</span>" }}<span dir=\"auto\" class=\"min-w-0 truncate text-sm ${if live || on || near { "font-medium text-foreground" } else { "text-foreground/75" }}\">${esc(l.name)}</span></span>$more</span>$verb<span class=\"relative min-w-12 shrink-0 text-right text-xs text-muted-foreground tabular-nums\">${l.took}</span><span aria-hidden=\"true\" class=\"relative hidden w-3 shrink-0 place-items-center @2xl/feed:grid\">${if on || near { icon("chevron-right", "size-3 ${if on { "text-foreground" } else { "text-muted-foreground" }}") } else { "" }}</span></button>"
+}
+
+priv fn FlowBeat.idle(b: FlowBeat) -> bool { b.kind == "sleep" || b.kind == "wait" || b.kind == "queue" }
+
+priv fn FlowBeat.took(b: FlowBeat) -> i64 { if b.status == "running" { flow_whole(b.to - b.from) } else { b.to - b.from } }
+
+priv fn queued_text(ahead: i64) -> str { if ahead <= 0 { "queued, next in line" } else { "queued, $ahead ahead" } }
+
+/// Where an agent's thread is in the one list of threads.
+priv fn App.flow_talk(s: App, b: FlowBeat) -> u64 { if b.thread.is_empty() { std.u64.MAX } else { s.thread_at(b.thread) } }
+
+/// What an agent under way does: "Asks you", "waits for your approval", "starting" or "working".
+priv fn App.flow_live(s: App, b: FlowBeat) -> str {
+    let t = s.flow_talk(b)
+    if t == std.u64.MAX { return "working" }
+    let it: view Thread = s.threads[t]
+    if it.request == "user_input" { "Asks you" } else if !it.request.is_empty() { "waits for your approval" } else if it.status == "preparing" || it.status == "starting" { "starting" } else { "working" }
+}
+
+/// The agent's mark and its model's name, empty while its thread is not known here.
+priv fn App.flow_agent(s: App, b: FlowBeat) -> (str, str) {
+    let t = s.flow_talk(b)
+    if t == std.u64.MAX { return ("", "") }
+    let it: view Thread = s.threads[t]
+    let a = s.agent_at(it.agent)
+    (if a == std.u64.MAX { "" } else { agent_logo(s.menus.agents[a].driver, "size-3.5") }, s.model_name(it.agent, it.model))
+}
+
+priv fn App.flow_mine(s: App, by: str) -> bool { !by.is_empty() && by == s.pages.flow.me }
+
+priv fn App.flow_beat(s: App, b: FlowBeat, i: u64, now: i64) -> FlowLine {
+    let f: view FlowPage = s.pages.flow
+    let since = f.since
+    let under = b.status == "running"
+    let failed = b.status == "failed"
+    let asks = f.asks.any { a => a.run == f.runs[i].id && a.name == b.name }
+    let child = if b.child.is_empty() { std.u64.MAX } else { f.at.lookup(b.child) ?? std.u64.MAX }
+    let live = if b.kind == "agent" && under { s.flow_live(b) } else { "" }
+    let you = (under && (asks || b.kind == "ask")) || live == "Asks you" || live == "waits for your approval"
+    let (mark, model) = if b.kind == "agent" { s.flow_agent(b) } else { ("", "") }
+    let verb = if !under { "" } else { match b.kind {
+        "agent" => live.clone(),
+        "ask" => if asks { "Asks you" } else { "" },
+        "sleep" => { let at = iso_ms(b.detail); if at > now { "wakes in ${flow_long(flow_whole(at - now))}" } else { "about to wake" } },
+        "wait" => "waiting",
+        "queue" => queued_text(b.ahead),
+        "run" => if child == std.u64.MAX { "running" } else { f.now(child) },
+        _ => "running",
+    } }
+    let said = if b.kind == "agent" { flow_told(b).0 } else { "" }
+    let aside = if failed { flow_line(if b.detail.is_empty() { "failed" } else { b.detail }) } else if under { "" } else { match b.kind {
+        "agent" => flow_line(said),
+        "ask" => { let (choice, _, who, by, _) = flow_said(b.result); if !choice.is_empty() { if who.is_empty() || s.flow_mine(by) { "You said $choice" } else { "$who said $choice" } } else { let by = json_text(b.result, "withdrawn.by"); if by.is_empty() { "nobody answered" } else { "withdrawn by $by" } } },
+        "run" => if child == std.u64.MAX { "" } else { f.now(child) },
+        "step" => { let l = flow_lines(b.result); if l.is_empty() { "" } else if l[0].0.is_empty() { l[0].1.clone() } else { "${l[0].0}: ${l[0].1}" } },
+        _ => "",
+    } }
+    FlowLine {
+        key: "step:${b.name}", tone: if failed { "failed" } else if you { "input" } else if under { if b.idle() { "quiet" } else { "working" } } else { "done" }, enters: b.from > since, draw: !under && b.to > since,
+        lead: if b.kind == "agent" { mark } else if b.kind == "run" { v_flow_chip(if b.child_flow.is_empty() { b.name } else { b.child_flow }) } else { "" },
+        name: if b.child_title.is_empty() { b.name.clone() } else { b.child_title.clone() }, note: if b.kind == "agent" && (under || said.is_empty()) { model } else { "" }, verb, verb_tone: if you { "input" } else if b.idle() { "quiet" } else { "working" }, aside, took: flow_took(b.took()),
+    }
+}
+
+/// One line per step that took time or involved someone. It never draws what comes next: a run can branch, so the rail just goes on.
+priv fn App.v_flow_line(s: App, i: u64, v: FlowSight, now: i64) -> str {
+    let f: view FlowPage = s.pages.flow
+    let r: view FlowRun = f.runs[i]
+    let rows: Vec<(str, str, bool)> = []
+    let on = if v.picked { v.focus.clone() } else { "" }
+    let near = v.shown.clone()
+    let blank = FlowLine { key: "", tone: "done", enters: false, draw: false, lead: "", name: "", note: "", verb: "", verb_tone: "", aside: "", took: "" }
+    for p in v.parts {
+        if p.kind == "quick" {
+            let l = blank.clone()
+            l.key = "quick:${p.beats[0].name}"
+            l.draw = p.to > f.since
+            l.name = if p.beats.len() == 1 { p.beats[0].name.clone() } else { "${p.beats[0].name} · ${p.beats[1].name}" }
+            if p.beats.len() > 2 { l.name.push(" and ${p.beats.len() - 2} more") }
+            l.took = flow_took(if p.to > p.from { p.to - p.from } else { 0 })
+            rows.push((p.beats[0].name.clone(), v_flow_step(l, on == l.key, near == l.key, false), false))
+        } else if p.kind == "one" { let l = s.flow_beat(p.beats[0], i, now); rows.push((p.beats[0].name.clone(), v_flow_step(l, on == l.key, near == l.key, false), false)) }
+        else {
+            let running: i64 = 0
+            let works = false
+            let bad = false
+            let asks = false
+            let list = ""
+            let last = p.beats.len() - 1
+            for k in 0..p.beats.len() {
+                let b: view FlowBeat = p.beats[k]
+                if b.status == "running" { running += 1; if !b.idle() { works = true }; if f.asks.any({ a => a.run == r.id && a.name == b.name }) { asks = true } }
+                if b.status == "failed" { bad = true }
+                let l = s.flow_beat(b, i, now)
+                let rail = "<span aria-hidden=\"true\" class=\"pointer-events-none absolute start-[13px] w-0.5 bg-border ${if k == 0 { "top-3.5" } else { "top-0" }} ${if k == last { "h-3.5" } else { "bottom-0" }}\"></span>"
+                let back = if k == last { "<svg aria-hidden=\"true\" viewBox=\"0 0 32 14\" class=\"pointer-events-none absolute -start-4 top-3.5 h-3.5 w-8 overflow-visible\"><path d=\"M30 0Q30 7 24 7H7Q1 7 1 13V14\" fill=\"none\" stroke-width=\"2\" class=\"stroke-border\"></path></svg><span aria-hidden=\"true\" class=\"pointer-events-none absolute -start-4 top-7 bottom-0 w-0.5 bg-border\"></span>" } else { "" }
+                list.push("<li data-k=\"${esc(b.name)}\" class=\"relative\">$rail$back${v_flow_step(l, on == l.key, near == l.key, true)}</li>")
+            }
+            let tone = if asks { "input" } else if works { "working" } else if running > 0 { "quiet" } else if bad { "failed" } else { "done" }
+            let took = p.to - p.from
+            rows.push((p.beats[0].name.clone(), "<div class=\"flex items-center gap-2.5 py-1.5 pe-2\">${v_flow_mark(tone, p.from > f.since, running == 0 && p.to > f.since)}<span class=\"min-w-0 flex-1 truncate text-sm ${if running > 0 { "font-medium" } else { "text-muted-foreground" }}\">${p.beats.len()} in parallel</span>${if works { "<span class=\"text-xs text-info-foreground\">$running running</span>" } else { "" }}<span class=\"min-w-12 shrink-0 text-right text-xs text-muted-foreground tabular-nums\">${flow_took(if running > 0 { flow_whole(took) } else { took })}</span><span aria-hidden=\"true\" class=\"hidden w-3 shrink-0 @2xl/feed:block\"></span></div><svg aria-hidden=\"true\" viewBox=\"0 0 32 20\" class=\"pointer-events-none absolute start-[9px] top-[26px] h-5 w-8 overflow-visible\"><path d=\"M1 0V1Q1 7 7 7H24Q30 7 30 13V20\" fill=\"none\" stroke-width=\"2\" class=\"stroke-border\"></path></svg><ol class=\"relative ms-[9px] ps-4\">$list</ol>", true))
+        }
+    }
+    for a in v.loose { let l = blank.clone(); l.key = "question:${a.name}"; l.tone = "input"; l.enters = a.asked > f.since; l.name = a.name.clone(); l.verb = "Asks you"; l.verb_tone = "input"; rows.push((a.name.clone(), v_flow_step(l, on == l.key, near == l.key, false), false)) }
+    if r.status == "paused" && v.stuck.is_empty() { let l = blank.clone(); l.key = "pause"; l.tone = "failed"; l.name = "Paused"; rows.push(("pause", v_flow_step(l, on == l.key, near == l.key, false), false)) }
+    if r.ended > 0 && r.status != "completed" { let l = blank.clone(); l.key = "end"; l.tone = "ended"; l.enters = r.ended > f.since; l.name = flow_end(r.status); l.aside = r.detail.clone(); rows.push(("end", v_flow_step(l, on == l.key, near == l.key, false), false)) }
+    let h = ""
+    for k in 0..rows.len() {
+        let (key, body, fork) = rows[k].clone()
+        let last = fork || (k == rows.len() - 1 && r.ended > 0)
+        h.push("<li data-k=\"${esc(key)}\" class=\"relative\"><span aria-hidden=\"true\" class=\"pointer-events-none absolute start-[9px] w-0.5 bg-border ${if k == 0 { "top-4" } else { "top-0" }} ${if last { "h-4" } else { "bottom-0" }}${if k == 0 && last { " hidden" } else { "" }}\"></span>$body</li>")
+    }
+    "<nav aria-label=\"Steps so far\" class=\"w-full shrink-0 @2xl/feed:w-[max(24rem,40%)]\"><ol>$h</ol>${if r.ended == 0 { "<div class=\"flex items-start gap-2.5\"><span aria-hidden=\"true\" class=\"ms-[9px] block h-5 w-0 border-s-2 border-dashed border-border\"></span></div>" } else { "" }}</nav>"
+}
+
+priv fn flow_end(status: str) -> str { match status { "completed" => "Finished", "stopped" => "Stopped", "skipped" => "Skipped", _ => "Cancelled" } }
+
+// What a step did
+
+/// A heading with an optional mark, a quieter line under it and what can be done. `body` follows.
+priv fn v_flow_card(mark: str, name: str, sub: str, act: str, body: str) -> str {
+    "<section aria-label=\"${esc(name)}\" class=\"min-w-0\"><div class=\"min-w-0\"><div class=\"flex min-w-0 items-center gap-2\">${if mark.is_empty() { "" } else { "<span class=\"grid h-6 shrink-0 place-items-center\">$mark</span>" }}<div dir=\"auto\" class=\"min-w-0 flex-1 truncate text-base leading-6 font-semibold\">${esc(name)}</div>${if act.is_empty() { "" } else { "<div class=\"shrink-0\">$act</div>" }}</div>${if sub.is_empty() { "" } else { "<div class=\"mt-0.5 text-xs break-words text-muted-foreground\">${esc(sub)}</div>" }}</div>$body</section>"
+}
+
+priv fn v_flow_facts(list: Vec<(str, str)>) -> str {
+    if list.is_empty() { return "" }
+    let h = ""
+    if list[0].0.is_empty() { for (_, v) in list { h.push("<p class=\"break-words whitespace-pre-wrap\">${esc(v)}</p>") }; return "<div class=\"mt-3 space-y-1 text-sm\">$h</div>" }
+    for (k, v) in list { h.push("<div class=\"contents\"><dt class=\"truncate text-muted-foreground\">${esc(k)}</dt><dd class=\"break-words whitespace-pre-wrap\">${esc(v)}</dd></div>") }
+    "<dl class=\"mt-3 grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm\">$h</dl>"
+}
+
+priv fn App.v_flow_pause(s: App, i: u64, name: str, tries: i64, why: str, kept: bool, now: i64) -> str {
+    let r: view FlowRun = s.pages.flow.runs[i]
+    let next = if r.retired { "cannot go on until its workflow version is registered again" } else if r.resumes == 0 { "waits for you to resume it" } else if r.resumes > now { "tries again by itself in ${flow_long(flow_whole(r.resumes - now))}" } else { "about to try again by itself" }
+    let act = flow_btn("default:compact", "flow-resume", r.id, if s.pages.flow.busy.is_empty() && !r.retired { "" } else { "disabled=\"\"" }, "Resume")
+    let body = "${if why.is_empty() { "" } else { "<p class=\"mt-3 text-sm break-words whitespace-pre-wrap\">${esc(why)}</p>" }}${if kept { "<p class=\"mt-2 text-xs text-muted-foreground\">Only the failed step runs again; what finished before it is kept.</p>" } else { "" }}"
+    v_flow_card(icon("circle-alert", "size-3.5 text-destructive"), if name.is_empty() { "Paused" } else { "Paused at $name" }, "${if tries > 0 { "${flow_nth(tries)} · " } else { "" }}${since(r.updated, s.now)} · $next", act, body)
+}
+
+priv fn App.v_flow_panel(s: App, i: u64, v: FlowSight, refs: Vec<FlowRef>, whole: str, now: i64) -> str {
+    let f: view FlowPage = s.pages.flow
+    let r: view FlowRun = f.runs[i]
+    let kept = json_at(whole, "steps").contains("\"status\":\"completed\"")
+    for b in v.beats { if v.shown == "step:${b.name}" {
+        let card = s.v_flow_beat(b, now)
+        if b.name == v.stuck { card = "<div class=\"flex flex-col gap-3\">${s.v_flow_pause(i, b.name, b.tries, if b.detail.is_empty() { r.detail } else { b.detail }, kept, now)}$card</div>" }
+        let chips = ""
+        // With one thing touched, the head already says it.
+        if refs.len() > 1 { for x in refs { if x.steps.contains(b.name) { chips.push(v_flow_ref(x, x.id() == f.item, true)) } } }
+        return "<div data-k=\"${esc(b.name)}\">$card${if chips.is_empty() { "" } else { "<div class=\"mt-4 flex flex-wrap gap-1.5\">$chips</div>" }}</div>"
+    } }
+    for p in v.parts { if p.kind == "quick" && v.shown == "quick:${p.beats[0].name}" { let h = ""; for b in p.beats { h.push("<li class=\"break-words\"><span class=\"font-semibold\">${esc(b.name)}</span>${v_flow_facts(flow_lines(b.result))}</li>") }; return "<section aria-label=\"Quick steps\" class=\"min-w-0\"><ul class=\"space-y-1.5 text-sm\">$h</ul></section>" } }
+    if v.asking { return "" }
+    if v.focus == "pause" { return s.v_flow_pause(i, "", r.pauses, r.detail, kept, now) }
+    if v.focus == "end" { let done = r.status == "completed"; return v_flow_card(if done { icon("check", "size-3.5 text-success-foreground") } else { "" }, flow_end(r.status), since(if r.ended > 0 { r.ended } else { r.updated }, s.now), "", "${if !done && !r.detail.is_empty() { "<p class=\"mt-3 text-sm break-words whitespace-pre-wrap\">${esc(r.detail)}</p>" } else { "" }}${v_flow_facts(flow_lines(f.full_result(i, whole)))}") }
+    "<p class=\"text-xs text-muted-foreground\">Nothing yet.</p>"
+}
+
+priv fn App.v_flow_beat(s: App, b: FlowBeat, now: i64) -> str {
+    let f: view FlowPage = s.pages.flow
+    let under = b.status == "running"
+    let took = flow_long(b.took())
+    let tries = if b.tries > 1 { " · ${flow_nth(b.tries)}" } else { "" }
+    let glass = icon("hourglass", "size-3.5 text-muted-foreground")
+    match b.kind {
+        "agent" => s.v_flow_said(b, took),
+        "ask" => {
+            let (choice, why, who, by, at) = flow_said(b.result)
+            if choice.is_empty() {
+                let out = json_text(b.result, "withdrawn.by")
+                if out.is_empty() { return v_flow_card("", b.name, "nobody answered · $took", "", "") }
+                let reason = json_text(b.result, "withdrawn.reason").trim().clone()
+                return v_flow_card("", b.name, "withdrawn · $took", "", "<p class=\"mt-3 text-sm\">Withdrawn by ${esc(out)}${if reason.is_empty() { "." } else { ": ${esc(reason)}" }}</p>")
+            }
+            let you = who.is_empty() || s.flow_mine(by)
+            v_flow_card("", b.name, took, "", "<p class=\"mt-3 text-sm\">${if you { "You" } else { esc(who) }} said <span class=\"font-semibold\">${esc(choice)}</span>${if why.is_empty() { "." } else { ": ${esc(why)}" }}</p>${if at == 0 { "" } else { "<p class=\"mt-1 text-xs text-muted-foreground\">answered ${since(at, s.now)}</p>" }}")
+        },
+        "sleep" => if !under { v_flow_card("", b.name, "slept · $took", "", "") } else { let at = iso_ms(b.detail); v_flow_card(icon("moon", "size-3.5 text-muted-foreground"), b.name, if at > now { "wakes in ${flow_long(flow_whole(at - now))}" } else { "about to wake" }, "", "") },
+        "wait" => if under { v_flow_card(glass, b.name, "$took so far", "", "") } else { v_flow_card("", b.name, "waited · $took", "", "") },
+        "queue" => if under { v_flow_card(glass, b.name, "${queued_text(b.ahead)} · $took", "", "") } else { v_flow_card("", b.name, "queued · $took", "", "") },
+        "run" => {
+            let k = f.at.lookup(b.child) ?? std.u64.MAX
+            v_flow_card(v_flow_chip(if b.child_flow.is_empty() { b.name } else { b.child_flow }), if b.child_title.is_empty() { b.name } else { b.child_title }, if k == std.u64.MAX { "${b.child_flow} · $took" } else { "${f.runs[k].flow} · ${f.now(k)}" }, "<div class=\"flex items-center gap-2\">${if k == std.u64.MAX { "" } else { f.v_state(k) }}${flow_btn("outline:compact", "flow-run", b.child, "", "Open run")}</div>", "")
+        },
+        _ => if under { v_flow_card("<span aria-hidden=\"true\" class=\"size-1.5 rounded-full bg-info\"></span>", b.name, "running for $took$tries", "", "") } else { v_flow_card("", b.name, "${if b.status == "failed" { "failed · " } else { "" }}$took$tries", "", v_flow_facts(flow_lines(b.result))) },
+    }
+}
+
+priv fn App.v_flow_said(s: App, b: FlowBeat, took: str) -> str {
+    let f: view FlowPage = s.pages.flow
+    let under = b.status == "running"
+    let (mark, model) = s.flow_agent(b)
+    let bits: Vec<str> = [x.clone() for x in [model, if under { s.flow_live(b) } else { "" }, took.clone(), if b.tries > 1 { flow_nth(b.tries) } else { "" }, if b.host.is_empty() { "" } else { "on ${s.machine_name(b.host)}" }] if !x.is_empty()]
+    let here = b.host.is_empty() || b.host == s.machine_id() || s.link_of(b.host) != std.u64.MAX
+    let id = "talk\t${b.host}\t${b.thread}"
+    let open = f.item == id
+    let act = if b.thread.is_empty() { "" } else if !here { "<span class=\"text-xs text-muted-foreground\">Thread on ${esc(b.host)}</span>" } else { flow_btn(if open { "secondary:compact" } else { "ghost-muted:compact" }, "flow-item", id, "aria-pressed=\"${yes(open)}\"", "${if under { "Watch live" } else { "Transcript" }}${icon("arrow-up-right", "")}") }
+    let (said, facts) = flow_told(b)
+    let start = flow_start(said, 320)
+    let words = if said.is_empty() { "" } else { "<div class=\"mt-3 border-t border-border/60 pt-3\"><div class=\"chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word] leading-relaxed text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)] text-sm\">${render_markdown(if !start.is_empty() && !f.all { start } else { said })}</div>${if start.is_empty() { "" } else { "<button type=\"button\" aria-expanded=\"${yes(f.all)}\" data-act=\"flow-said\" class=\"mt-1 cursor-pointer text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground\">${if f.all { "Show less" } else { "Show more" }}</button>" }}</div>" }
+    let bad = if b.status == "failed" && !b.detail.is_empty() { "<p class=\"mt-3 flex gap-1.5 text-sm text-destructive\">${icon("circle-alert", "mt-0.5 size-3.5 shrink-0")}<span class=\"break-words whitespace-pre-wrap\">${esc(b.detail)}</span></p>" } else { "" }
+    v_flow_card(if mark.is_empty() { icon("bot", "size-4 ${if under { "text-info-foreground" } else { "text-muted-foreground" }}") } else { mark }, b.name, joined(bits, " · "), act, "$bad$words${v_flow_facts(facts)}")
+}

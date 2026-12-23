@@ -1,0 +1,390 @@
+/// Where a thread runs: its project, its checkout, its branch, and the editor that opens it.
+namespace hemo
+
+pub struct Ref { name: str, away: bool, now: bool, usual: bool, tree: str }
+
+/// What the draft of a new thread will run in. `tree` is a worktree that is already there, `base` what a new one starts from.
+pub struct Spot {
+    fresh: bool, tree: str, tree_branch: str, base: str, origin: bool, refs: Vec<Ref>
+    /// The branch the counted changes are measured against. Empty when they are the uncommitted ones.
+    against: str
+}
+
+pub fn Spot.new() -> Spot { Spot { fresh: false, tree: "", tree_branch: "", base: "", origin: true, refs: [], against: "" } }
+
+/// Reads how new worktrees start from the server's settings.
+pub fn App.place_config(mut s: App, set: std.json.Cursor) fails { std.json.Bad } {
+    s.menus.spot.fresh = set.str_or("defaultThreadEnvMode", "")? == "worktree"
+    s.menus.spot.origin = set.bool_or("newWorktreesStartFromOrigin", true)?
+}
+
+pub fn App.place_reset(mut s: App) { s.menus.spot.tree = ""; s.menus.spot.base = ""; s.menus.spot.refs = [] }
+
+/// The workspace a launch asks for.
+pub fn App.strategy(s: App) -> str {
+    let p: view Spot = s.menus.spot
+    if !p.tree.is_empty() { return "{\"type\":\"existing_worktree\",\"worktreePath\":${quote(p.tree)}${if p.tree_branch.is_empty() { "" } else { ",\"branch\":${quote(p.tree_branch)}" }}}" }
+    let base = s.base_ref()
+    if p.fresh && !base.is_empty() { return "{\"type\":\"worktree\",\"baseRef\":${quote(base)},\"startFromOrigin\":${yes(p.origin && !s.base_away())}}" }
+    "{\"type\":\"root\"}"
+}
+
+/// A new worktree starts from the picked branch, else the default one, else the one checked out.
+priv fn App.base_ref(s: App) -> str {
+    if !s.menus.spot.base.is_empty() { return s.menus.spot.base.clone() }
+    for r in s.menus.spot.refs { if r.usual && !r.away { return r.name.clone() } }
+    s.branch.clone()
+}
+
+priv fn App.base_away(s: App) -> bool {
+    let base = s.base_ref()
+    for r in s.menus.spot.refs { if r.name == base { return r.away } }
+    false
+}
+
+/// What the branch button says.
+pub fn App.branch_said(s: App) -> str {
+    let p: view Spot = s.menus.spot
+    if !s.open.is_empty() { return if s.branch.is_empty() { "Select ref" } else { s.branch.clone() } }
+    if !p.tree.is_empty() { return if p.tree_branch.is_empty() { "Select ref" } else { p.tree_branch.clone() } }
+    if !p.fresh { return if s.branch.is_empty() { "Select ref" } else { s.branch.clone() } }
+    let base = s.base_ref()
+    if base.is_empty() { "Select ref" } else if p.origin && !s.base_away() { "From $base (remote)" } else { "From $base" }
+}
+
+priv fn App.space_said(s: App) -> str { if s.menus.spot.fresh { "New worktree" } else if s.menus.spot.tree.is_empty() { "Current checkout" } else { "Current worktree" } }
+
+priv fn App.space_icon(s: App, size: str) -> str { icon(if s.menus.spot.fresh { "folder-git-2" } else if s.menus.spot.tree.is_empty() { "folder" } else { "folder-git" }, size) }
+
+/// The newest worktree another thread of this project runs in.
+priv fn App.last_tree(s: App) -> u64 {
+    let best = std.u64.MAX
+    for i in 0..s.threads.len() {
+        let t: view Thread = s.threads[i]
+        if t.project != s.home || t.worktree.is_empty() || t.archived || t.worktree == s.menus.spot.tree { continue }
+        if best == std.u64.MAX || t.updated > s.threads[best].updated { best = i }
+    }
+    best
+}
+
+/// Projects, the one used last first.
+pub fn App.projects_by_use(s: App) -> Vec<u64> {
+    let used: Map<str, i64> = Map.new()
+    for t in s.threads { if t.archived { continue }; let at = if t.said > 0 { t.said } else { t.updated }; if (used.lookup(t.project) ?? 0) < at { used.insert(t.project.clone(), at) } }
+    let list: Vec<u64> = []
+    let find = lower(s.menus.find.trim())
+    for i in 0..s.projects.len() { if s.twin(i) { continue }; if find.is_empty() || lower(s.projects[i].title).contains(find) || lower(s.projects[i].root).contains(find) { list.push(i) } }
+    list.sort_by { a, b => if s.projects[a].pinned != s.projects[b].pinned { if s.projects[a].pinned { .Less } else { .Greater } } else { (used.lookup(s.projects[b].id) ?? 0).cmp(used.lookup(s.projects[a].id) ?? 0) } }
+    list
+}
+
+priv fn App.shown_refs(s: App) -> Vec<Ref> {
+    let find = lower(s.menus.find.trim())
+    let list: Vec<Ref> = []
+    for r in s.menus.spot.refs { if find.is_empty() || lower(r.name).contains(find) { list.push(r.clone()) } }
+    list
+}
+
+/// A name typed into the branch search that is no branch yet.
+priv fn App.new_ref(s: App) -> str {
+    let name = s.menus.find.trim().replace(" ", "-")
+    if name.is_empty() || (s.open.is_empty() && s.menus.spot.fresh) { return "" }
+    for r in s.menus.spot.refs { if r.name == name { return "" } }
+    name
+}
+
+const FILES: str = "file-manager"
+
+pub fn editor_title(id: str) -> str {
+    match id { "file-manager" => "Finder", "trae" => "Trae", "kiro" => "Kiro", "antigravity" => "Antigravity", "idea" => "IntelliJ IDEA", "aqua" => "Aqua", "clion" => "CLion", "datagrip" => "DataGrip", "dataspell" => "DataSpell", "goland" => "GoLand", "phpstorm" => "PhpStorm", "pycharm" => "PyCharm", "rider" => "Rider", "rubymine" => "RubyMine", "rustrover" => "RustRover", "webstorm" => "WebStorm", "devin" => "Devin", _ => editor_name(id) }
+}
+
+// Events
+
+priv fn App.ask_refs(mut s: App) {
+    let root = s.root()
+    if !root.is_empty() { let _ = s.ask("menus:refs", "vcs.listRefs", "{\"cwd\":${quote(root)},\"limit\":100}") }
+}
+
+pub fn App.heard_refs(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let list = v.field("refs")?
+    let refs: Vec<Ref> = []
+    while list.next_elem()? is .Some(r) {
+        let tree = ""
+        text(r, "worktreePath", mut tree)?
+        refs.push(Ref { name: r.str_or("name", "")?, away: r.bool_or("isRemote", false)?, now: r.bool_or("current", false)?, usual: r.bool_or("isDefault", false)?, tree })
+    }
+    s.menus.spot.refs = move refs
+}
+
+/// The branch the picker marks as chosen.
+priv fn App.picked_ref(s: App) -> str {
+    let p: view Spot = s.menus.spot
+    if s.open.is_empty() { if !p.tree.is_empty() { return p.tree_branch.clone() }; if p.fresh { return s.base_ref() } }
+    s.branch.clone()
+}
+
+/// Puts the open thread, or the draft, on a branch and in a checkout. No `tree` is the project's own folder.
+pub fn App.settle_on(mut s: App, branch: str, tree: str) {
+    if s.open.is_empty() {
+        s.menus.spot.tree = tree.clone()
+        s.menus.spot.tree_branch = branch.clone()
+        s.menus.spot.fresh = false
+        s.watch_branch()
+        return
+    }
+    s.command("thread.metadata.update", s.open.clone(), ",\"branch\":${quote(branch)},\"worktreePath\":${if tree.is_empty() { "null" } else { quote(tree) }}")
+}
+
+priv fn App.pick_ref(mut s: App, name: str) {
+    s.menus_close()
+    if name.starts_with("#") { s.take_open(name[1..name.len()].clone()); return }
+    if name.starts_with("+") {
+        let _ = s.ask("menus:made", "vcs.createRef", "{\"cwd\":${quote(s.root())},\"refName\":${quote(name[1..name.len()].clone())},\"switchRef\":true}")
+        return
+    }
+    if s.open.is_empty() && s.menus.spot.fresh { s.menus.spot.base = name.clone(); return }
+    let p = s.project(s.project_open())
+    let main = if p == std.u64.MAX { "" } else { s.projects[p].root.clone() }
+    for r in s.menus.spot.refs {
+        if r.name != name { continue }
+        if !r.tree.is_empty() { let tree = if r.tree == main { "" } else { r.tree.clone() }; s.settle_on(name, tree); return }
+        let _ = s.ask("menus:switched", "vcs.switchRef", "{\"cwd\":${quote(s.root())},\"refName\":${quote(name)}}")
+        return
+    }
+}
+
+/// The checkout moved to another branch, so the thread moves with it.
+pub fn App.heard_branch(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let name = ""
+    text(v, "refName", mut name)?
+    if name.is_empty() { return }
+    let i = s.thread_at(s.open)
+    let tree = if i == std.u64.MAX { s.menus.spot.tree.clone() } else { s.threads[i].worktree.clone() }
+    s.settle_on(name, tree)
+}
+
+pub fn App.place_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-project" => { s.menus_open("menus:project", ""); s.menus.hover = s.home.clone(); s.menus.focus = "menus-find" },
+        "menu-run-on" => { s.menus_open("menus:run-on", ""); s.menus.focus = "" },
+        "menus-run-on" => s.run_on(id),
+        "menu-refs" => { s.menus_open("menus:refs", id); s.ask_refs(); s.git_glance(); s.menus.focus = "menus-find" },
+        "menu-space" => { s.menus_open("menus:space", ""); s.ask_refs(); s.menus.focus = ""; s.menus.hover = if s.menus.spot.fresh { "worktree" } else { "local" } },
+        "menu-context" => { s.menus_open("menus:context", ""); s.ask_refs(); s.menus.focus = "" },
+        "menu-editor" => { s.menus_open("menus:editor", id); s.menus.focus = "" },
+        "menus-project" => {
+            s.menus_close()
+            if id == "+" { s.pal_open("", "add"); return true }
+            s.home = id.clone()
+            s.place_reset()
+            s.list_old = true
+            s.watch_branch()
+        },
+        "menus-project-pin" => { for p in s.projects { if p.id == id { let on = !p.pinned; let _ = s.ask("menus:pinned", "projects.mutate", "{\"type\":\"project.update\",\"commandId\":${quote("hemo-pin-${s.nonce}-${s.now}")},\"projectId\":${quote(id)},\"pinned\":${yes(on)}}"); break } } },
+        "menus-space" => {
+            s.menus_close()
+            if id == "worktree" { s.menus.spot.fresh = true; s.menus.spot.tree = ""; s.watch_branch() }
+            else if id == "local" { s.menus.spot.fresh = false }
+            else { let i = s.last_tree(); if i != std.u64.MAX { let b = s.threads[i].branch.clone(); let t = s.threads[i].worktree.clone(); s.settle_on(b, t) } }
+        },
+        "menus-origin" => { s.menus.spot.origin = !s.menus.spot.origin },
+        "menus-ref" => s.pick_ref(id),
+        "menus-editor-is" => { if s.editors.contains(id) || s.editors.is_empty() { s.editor = id.clone() }; if s.kit.layer == "menus:editor" { let file = s.kit.about == "file"; s.menus_close(); if file { let _ = s.panel_event("panel-file-edit", "", "") }; s.dom.tell('J', "keep-editor", id) } },
+        _ => { return false },
+    }
+    true
+}
+
+/// What the open list offers, in order.
+priv fn App.place_ids(s: App) -> Vec<str> {
+    let ids: Vec<str> = []
+    match s.kit.layer {
+        "menus:project" => { for i in s.projects_by_use() { ids.push(s.projects[i].id.clone()) }; if s.menus.find.is_empty() { ids.push("+") } },
+        "menus:refs" => { let pull = s.take_ref(); if !pull.is_empty() { ids.push("#$pull") }; for r in s.shown_refs() { ids.push(r.name.clone()) }; let made = s.new_ref(); if !made.is_empty() { ids.push("+$made") } },
+        "menus:editor" => { for e in s.editors { ids.push(e.clone()) } },
+        _ => { ids = ["local", "worktree"]; if s.last_tree() != std.u64.MAX { ids.push("last") } },
+    }
+    ids
+}
+
+/// True when the open layer is one of these lists.
+pub fn App.place_key(mut s: App, key: str) -> bool {
+    let act = match s.kit.layer { "menus:project" => "menus-project", "menus:refs" => "menus-ref", "menus:editor" => "menus-editor-is", "menus:space" => "menus-space", "menus:context" => "menus-space", _ => { return false } }
+    if key == "Tab" { s.menus_close(); return true }
+    let ids = s.place_ids()
+    if ids.is_empty() { return true }
+    let at = std.u64.MAX
+    for i in 0..ids.len() { if ids[i] == s.menus.hover { at = i } }
+    match key {
+        "ArrowDown" => { s.menus.hover = ids[if at == std.u64.MAX { 0 } else { (at + 1) % ids.len() }].clone() },
+        "ArrowUp" => { s.menus.hover = ids[if at == std.u64.MAX || at == 0 { ids.len() - 1 } else { at - 1 }].clone() },
+        "Enter" => { let id = ids[if at == std.u64.MAX { 0 } else { at }].clone(); let _ = s.place_event(act, id) },
+        _ => {},
+    }
+    s.dom.tell('J', "reveal", "")
+    true
+}
+
+/// Typing in a list's search puts the highlight on the first match.
+pub fn App.place_found(mut s: App) {
+    if s.kit.layer == "menus:filter" { s.filter_found(); return }
+    if s.kit.layer != "menus:project" && s.kit.layer != "menus:refs" { return }
+    let ids = s.place_ids()
+    s.menus.hover = if ids.is_empty() { "" } else { ids[0].clone() }
+}
+
+// Drawing
+
+/// "feature/" and "big-diff" apart, so a narrow row keeps the end.
+pub fn split_name(name: str) -> str {
+    let cut = name.rfind("/") ?? name.len()
+    if cut == name.len() { return "<span class=\"min-w-0 truncate\" dir=\"ltr\">${esc(name)}</span>" }
+    "<span class=\"peer min-w-0 overflow-hidden whitespace-pre\">${esc(name[0..cut + 1].clone())}</span><span class=\"shrink-0 whitespace-pre peer-data-overflow:before:content-['…']\">${esc(name[cut + 1..name.len()].clone())}</span>"
+}
+
+priv fn App.lit(s: App, id: str, on: bool) -> str { "data-hover=\"${esc(id)}\"${if id == s.menus.hover { " data-highlighted=\"\"" } else { "" }}${if on { " data-selected=\"\"" } else { "" }}" }
+
+priv fn v_layer(style: str, body: str) -> str { "<div class=\"z-[130]\" style=\"$style\">$body</div>" }
+
+/// The checkout choices. The strip under the composer and the details card draw them a little differently.
+priv fn App.v_spaces(s: App, card: bool) -> str {
+    let i = s.last_tree()
+    let old = if i == std.u64.MAX { "" } else { p_menus_space_old(s.threads[i].branch, split_name(s.threads[i].branch)) }
+    let now = if s.menus.spot.tree.is_empty() { "Current checkout" } else { "Current worktree" }
+    let first = icon(if s.menus.spot.tree.is_empty() { "folder" } else { "folder-git" }, "size-3")
+    let rows = ""
+    for id in s.place_ids() {
+        let on = if id == "worktree" { s.menus.spot.fresh } else { id == "local" && !s.menus.spot.fresh }
+        if card {
+            let body = if id == "last" { old.replace("inline-flex min-w-0 items-start", "flex min-w-0 items-start") } else { "<span class=\"flex min-w-0 items-center gap-1.5\">${if id == "local" { first } else { icon("folder-git-2", "size-3") }}<span class=\"min-w-0 truncate\">${if id == "local" { now } else { "New worktree" }}</span></span>" }
+            rows.push(marked(p_menus_context_row(id, "@", yes(on), body), "${s.lit(id, false)}${if on { " data-checked=\"\"" } else { " data-unchecked=\"\"" }}"))
+        } else {
+            let body = if id == "last" { old.clone() } else { "<span class=\"inline-flex items-center gap-1.5\">${if id == "local" { first } else { icon("folder-git-2", "size-3") }}${if id == "local" { now } else { "New worktree" }}</span>" }
+            rows.push(marked(p_menus_space(id, "@", yes(on), body), s.lit(id, on)))
+        }
+    }
+    if card { p_menus_popup("${p_menus_context_label()}$rows") } else { p_menus_spaces("${p_menus_space_label()}$rows") }
+}
+
+pub fn App.place_layer(s: App) -> str {
+    let m: view Menus = s.menus
+    match s.kit.layer {
+        "menus:project" => {
+            let rows = ""
+            for i in s.projects_by_use() { let p: view Project = s.projects[i]; rows.push(marked(p_menus_project(p.id, "@", yes(p.id == s.home), project_mark(p, false), p.title, if p.pinned { "" } else { "opacity-0 pointer-coarse:opacity-100" }, if p.pinned { "Unpin ${p.title} (⇧⌘P)" } else { "Pin ${p.title} (⇧⌘P)" }, icon(if p.pinned { "pin-off" } else { "pin" }, "size-3.5")), s.lit(p.id, p.id == s.home)).replace("data-pin=", "title=")) }
+            if m.find.is_empty() { let add = marked(p_menus_project("+", "@", "false", icon("folder-plus", "size-4 shrink-0"), "Add project", "", "", ""), s.lit("+", false)); let cut = add.find("<span class=\"group/pin") ?? add.len(); rows.push("${add[0..cut]}</div></div>") }
+            else if rows.is_empty() { rows = "<div class=\"p-2 text-center text-base text-muted-foreground sm:text-sm\">No matching projects</div>" }
+            v_layer("position:fixed;width:288px;left:${(m.ax + m.aw / 2 - 14400) / 100}px;top:${(m.ay + m.ah) / 100 + 4}px;--available-height:${(m.tall - m.ay - m.ah) / 100 - 16}px;max-height:${(m.tall - m.ay - m.ah) / 100 - 16}px", p_menus_projects(rows))
+        },
+        "menus:run-on" => v_layer("${s.near(44 + s.machines.list.len().to_i64() * 32 + 41, .Below, false)};width:262px", s.v_run_on()),
+        "menus:refs" => {
+            let card = s.kit.about == "card"
+            let rows = ""
+            let count: i64 = 0
+            let picked = s.picked_ref()
+            let pull = s.take_ref()
+            if !pull.is_empty() { rows.push(marked(p_menus_ref("#$pull", "@", "false", s.take_row()), s.lit("#$pull", false))); count += 2 }
+            for r in s.shown_refs() {
+                let note = if r.now { "current" } else if !r.tree.is_empty() { "worktree" } else if r.away { "remote" } else if r.usual { "default" } else { "" }
+                rows.push(marked(p_menus_ref(r.name, "@", yes(r.name == picked), p_menus_ref_name(r.name, split_name(r.name), note)), s.lit(r.name, r.name == picked)))
+                count += 1
+            }
+            let made = s.new_ref()
+            if !made.is_empty() { rows.push(marked(p_menus_ref("+$made", "@", "false", "<span class=\"truncate\">Create new ref \"${esc(made)}\"</span>"), s.lit("+$made", false))); count += 1 }
+            if count == 0 { rows = "<div class=\"p-2 text-center text-base text-muted-foreground sm:text-sm\">No refs found.</div>"; count = 1 }
+            let foot = s.open.is_empty() && m.spot.fresh && m.spot.tree.is_empty()
+            let on = m.spot.origin
+            let switch = if !foot { "" } else if on { p_menus_origin("true") } else { p_menus_origin("false").replace("data-checked=\"\"", "data-unchecked=\"\"") }
+            let tall = 43 + 24 + (if count * 28 > 224 { 224 } else { count * 28 }) + (if foot { 33 } else { 0 })
+            let place = if card { "${s.near(tall, .Below, false)};width:262px" } else { "${s.near(tall, .Above, true)};width:320px" }
+            let list = p_menus_refs(rows, switch)
+            v_layer(place, if card { list.replace("w-80", "w-full") } else { list })
+        },
+        "menus:space" => v_layer(s.near(140, .Below, false), s.v_spaces(false)),
+        "menus:context" => v_layer("${s.near(138, .Below, false)};width:262px", s.v_spaces(true)),
+        "menus:editor" => {
+            let rows = ""
+            for e in s.editors { rows.push(marked(p_menus_item(e, "@", "${if e == FILES { p_menus_finder() } else { editor_mark(e) }}${p_menus_item_name(editor_title(e))}${if e == s.editor { p_menus_item_key("⌘O") } else { "" }}"), s.lit(e, false)).replace("data-act=\"menus-do\"", "data-act=\"menus-editor-is\"")) }
+            v_layer("${s.near(s.editors.len().to_i64() * 28 + 10, .Below, true)};width:${if s.kit.about == "file" { "max-content" } else { "262px" }}", p_menus_popup(rows))
+        },
+        _ => "",
+    }
+}
+
+priv fn App.opened(s: App, layer: str, about: str) -> str { if s.kit.layer == layer && s.kit.about == about { " data-popup-open=\"\" data-pressed=\"\"" } else { "" } }
+
+/// The headline of a new thread, with its project's name as the way to another one.
+pub fn App.v_hero_menus(s: App) -> str {
+    let p = s.project(s.home)
+    if p == std.u64.MAX { return "" }
+    p_hero(s.projects[p].title).replace("data-draft-project-trigger=\"\"", "data-draft-project-trigger=\"\" data-act=\"menu-project\"${s.opened("menus:project", "")}")
+}
+
+/// The line under a new thread's composer.
+pub fn App.v_strip_menus(s: App) -> str {
+    let mode = s.mode_now()
+    let branch = s.branch_said()
+    let strip = p_strip(s.space_said(), branch, access_name(mode), icon(mode_icon(mode), "size-3"))
+    // On a narrow composer one button stands for the whole choice.
+    strip = strip.replace("data-composer-shortcut=\" composer.workspace\"", "data-act=\"menu-space\"${s.opened("menus:space", "")}")
+    let cut = strip.find("aria-label=\"Workspace\"") ?? 0
+    let rest = strip[cut..strip.len()].clone()
+    let from = rest.find("<svg") ?? 0
+    let to = (rest.find("</svg>") ?? 0) + 6
+    let out = "${strip[0..cut]}data-act=\"menu-space\"${s.opened("menus:space", "")} ${rest[0..from]}${s.space_icon("size-3")}${rest[to..rest.len()]}"
+    out.replace("aria-label=\"Branch: main\"", "aria-label=\"Branch: ${esc(branch)}\" data-act=\"menu-refs\" data-id=\"strip\"${s.opened("menus:refs", "strip")}").replace("aria-label=\"Permissions: Full access\"", "aria-label=\"Permissions: ${access_name(mode)}\" data-act=\"menu-access\"${s.opened("menus:access", "")}")
+}
+
+/// "Open in" of the details card, with the menu of editors.
+pub fn App.v_open_in(s: App) -> str {
+    if s.editor.is_empty() { return "" }
+    marked(p_menus_open_in("Open in ${editor_title(s.editor)}", if s.editor == FILES { p_menus_finder() } else { editor_mark(s.editor) }, "@"), s.opened("menus:editor", ""))
+}
+
+/// A branch with changes of its own counts all of them, committed or not. Otherwise the uncommitted ones count.
+pub fn App.branch_sum(mut s: App, local: std.json.Cursor) fails { std.json.Bad } {
+    s.menus.spot.against = ""
+    let .Some(b) = local.opt_field("branchChanges")? else { return }
+    let (more, less) = (b.i64_or("insertions", 0)?, b.i64_or("deletions", 0)?)
+    if more + less == 0 && s.added + s.removed > 0 { return }
+    s.added = more
+    s.removed = less
+    text(b, "baseRef", mut s.menus.spot.against)?
+}
+
+/// The details card's checkout and branch rows open their menus.
+pub fn App.menus_units(s: App, units: str) -> str {
+    let out = units.replace("aria-label=\"Branch: main\"", "aria-label=\"Branch: ${esc(s.branch_said())}\" data-act=\"menu-refs\" data-id=\"card\"${s.opened("menus:refs", "card")}")
+    out = out.replace("data-act=\"machine\" title=\"Switch machine\"", "data-act=\"menu-run-on\" title=\"Run on\"${s.opened("menus:run-on", "")}")
+    out = s.with_acts(out).replace("class=\"lucide lucide-file-diff", "data-changes=\"\" class=\"lucide lucide-file-diff")
+    // The row of changes opens the diff.
+    let mark = out.find("data-changes") ?? 0
+    let row = out[0..mark].rfind("<button ") ?? out.len()
+    if row + 8 <= mark { out = "${out[0..row]}<button data-act=\"panel-open\" data-id=\"diff\" ${out[row + 8..out.len()]}" }
+    if !s.menus.spot.against.is_empty() { out = out.replace(">Uncommitted<", ">vs ${esc(s.menus.spot.against)}<") }
+    if !s.open.is_empty() {
+        let t = s.thread_at(s.open)
+        if t == std.u64.MAX || s.threads[t].worktree.is_empty() { return out }
+        let from = (out.find("class=\"lucide lucide-folder ") ?? return out)
+        let open_ = out[0..from].rfind("<svg") ?? return out
+        let shut = (out.find_from("</svg>", from) ?? return out) + 6
+        return "${out[0..open_]}${icon("folder-git-2", "size-4 shrink-0 text-muted-foreground")}${out[shut..out.len()]}"
+    }
+    let at = out.find("aria-label=\"Run context: Current checkout\"") ?? out.len()
+    if at == out.len() { return out }
+    let rest = out[at..out.len()].clone()
+    let from = rest.find("<svg") ?? 0
+    let to = (rest.find("</svg>") ?? 0) + 6
+    "${out[0..at]}data-act=\"menu-context\"${s.opened("menus:context", "")} ${rest[0..from]}${s.space_icon("size-4 shrink-0 text-muted-foreground")}${rest[to..rest.len()].clone().replace("Current checkout", s.space_said())}"
+}
+
+/// The card's button for a first script, or the project's scripts in its place.
+priv fn App.with_acts(s: App, units: str) -> str {
+    let named = units.find("aria-label=\"Add project script\"") ?? return units.clone()
+    let acts = s.v_acts()
+    if acts.is_empty() { return units.replace("aria-label=\"Add project script\"", "aria-label=\"Add project script\" data-act=\"menus-act-new\"") }
+    let from = units[0..named].rfind("<button") ?? return units.clone()
+    let to = units.find_from("</button>", named) ?? return units.clone()
+    "${units[0..from]}$acts${units[to + 9..units.len()]}"
+}

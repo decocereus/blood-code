@@ -1,0 +1,295 @@
+/// What the thread is doing now, in one quiet line at the end of the conversation: something that needs the reader
+/// elsewhere, work that goes on behind the turn, then its goal.
+namespace hemo
+
+/// One piece of work that goes on after the turn that started it. `item` is its row in the conversation, if that is here.
+pub struct Duty { id: str, kind: str, label: str, child: str, forced: bool, awaited: bool, item: u64, said: str, mono: bool, since: i64 }
+
+priv fn duty_noun(kind: str) -> str { match kind { "subagent" => "subagent", "command" => "command", "monitor" => "monitor", _ => "background task" } }
+priv fn duty_rank(kind: str) -> i64 { match kind { "subagent" => 0, "command" => 1, "monitor" => 2, _ => 3 } }
+
+/// Reads what a provider says it still works on, and which of its threads is in use.
+pub fn App.hear_roster(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let id = x.str_or("id", "")?
+    let raw = ""
+    if x.opt_field("pendingBackgroundTasks")? is .Some(t) { if t.kind()? is .Array { raw = std.text.from_utf8_lossy(t.raw()?) } }
+    if raw.len() > 2 { s.talk.kin.rosters.insert(id, raw) } else { let _ = s.talk.kin.rosters.remove(id) }
+}
+
+priv fn read_duty(raw: str) -> Duty {
+    let kind = field(raw, "kind")
+    let said = field(raw, "description").trim()
+    Duty { id: field(raw, "taskId"), kind, label: said.clone(), child: field(raw, "childThreadId"), forced: field(raw, "needsUserAction") == "true" || raw.contains("\"needsUserAction\":true"), awaited: raw.contains("\"awaited\":true"), item: std.u64.MAX, said: "", mono: false, since: 0 }
+}
+
+priv fn native_of(raw: str) -> str { field(inner(raw, "nativeItemRef"), "nativeId") }
+
+priv fn works(kind: str) -> bool { kind == "command_execution" || kind == "dynamic_tool" || kind == "subagent" }
+
+/// Fills in what the row of a piece of work knows about it.
+priv fn App.duty_from(s: App, mut d: Duty, key: str) {
+    let i = if d.item == std.u64.MAX { s.items.len() } else { d.item + 1 }
+    while i > 0 {
+        i -= 1
+        let it: view Item = s.items[i]
+        if !works(it.kind) { if d.item != std.u64.MAX { return }; continue }
+        let .Some(f) = s.talk.facts.get_view(it.id) else { continue }
+        if d.item == std.u64.MAX && it.id != key && (!f.raw.contains(key) || native_of(f.raw) != key) { continue }
+        d.item = i
+        d.since = it.at
+        if it.kind == "subagent" {
+            if d.child.is_empty() { d.child = field(f.raw, "childThreadId") }
+            d.said = help_line(field(f.raw, "progress"))
+            if d.said.is_empty() { d.said = help_line(field(f.raw, "prompt")) }
+        } else if it.kind == "command_execution" && !it.input.is_empty() && bare_command(it.input) == bare_command(d.label) { d.mono = true }
+        return
+    }
+}
+
+/// The work that goes on behind the thread. The server's list counts while no turn runs; during one it is read from the
+/// rows of earlier turns, since what the turn itself does is no background work.
+priv fn App.duties_now(s: App) -> Vec<Duty> {
+    let out: Vec<Duty> = []
+    let at = s.thread_at(s.open)
+    if at == std.u64.MAX { return out }
+    let t: view Thread = s.threads[at]
+    if t.run.is_empty() && t.status != "queued" {
+        for raw in members(t.pending) {
+            let d = read_duty(raw)
+            let key = field(raw, "nativeItemId")
+            if key.is_empty() { key = d.id.clone() }
+            s.duty_from(mut d, key)
+            out.push(d)
+        }
+    } else {
+        let (live, undone): (Vec<str>, Vec<str>) = ([], [])
+        let last = ""
+        for r in s.runs {
+            if r.status == "queued" || r.status == "preparing" || r.status == "starting" || r.status == "running" { live.push(r.id.clone()) }
+            else { last = r.status.clone(); if r.status == "rolled_back" { undone.push(r.id.clone()) } }
+        }
+        if !(last == "cancelled" || last == "completed" || last == "failed" || last == "interrupted" || last == "waiting") { return out }
+        let mine: Vec<str> = []
+        for k in s.talk.kin.rosters.keys() { if s.talk.kin.provider.is_empty() || k == s.talk.kin.provider { for raw in members(s.talk.kin.rosters.get(k) ?? "") { mine.push(raw.clone()) } } }
+        for raw in mine {
+            let d = read_duty(raw)
+            if d.id.is_empty() || out.any({ o => o.id == d.id }) { continue }
+            let own = false
+            for it in s.items { if live.contains(it.run) && works(it.kind) && s.talk.facts.get_view(it.id) is .Some(f) { if f.raw.contains(d.id) && native_of(f.raw) == d.id { own = true; break } } }
+            if own { continue }
+            s.duty_from(mut d, d.id.clone())
+            out.push(d)
+        }
+        for i in 0..s.items.len() {
+            let it: view Item = s.items[i]
+            if !works(it.kind) || !agent_busy(it.status) || live.contains(it.run) || undone.contains(it.run) { continue }
+            let .Some(f) = s.talk.facts.get_view(it.id) else { continue }
+            if it.kind == "dynamic_tool" && f.raw.contains("\"persistent\":true") { continue }
+            let id = if it.kind == "subagent" && field(f.raw, "origin") == "app_owned" { field(f.raw, "subagentId") } else { "" }
+            if id.is_empty() { id = native_of(f.raw) }
+            if id.is_empty() { id = it.id.clone() }
+            if out.any({ o => o.id == id }) { continue }
+            let kind = if it.kind == "subagent" { "subagent" } else if it.kind == "command_execution" { if f.raw.contains("\"monitor\":true") { "monitor" } else { "command" } } else { "background_task" }
+            let label = field(f.raw, "title").trim()
+            if label.is_empty() { label = if it.kind == "command_execution" { it.input.trim() } else { field(f.raw, if it.kind == "subagent" { "prompt" } else { "toolName" }).trim() } }
+            let d = Duty { id, kind, label: label.clone(), child: "", forced: false, awaited: false, item: i, said: "", mono: false, since: 0 }
+            s.duty_from(mut d, "")
+            out.push(d)
+        }
+    }
+    // Two tasks given to one thread are one agent.
+    let kids: Vec<str> = []
+    let keep: Vec<Duty> = []
+    for d in out {
+        if d.kind == "subagent" && !d.child.is_empty() { if kids.contains(d.child) { continue }; kids.push(d.child.clone()) }
+        let x = d.clone()
+        if x.kind == "subagent" && x.label.starts_with("Subagent: ") { x.label = x.label[10..x.label.len()].trim().clone() }
+        if x.kind == "command" || x.kind == "monitor" { x.label = bare_command(x.label) }
+        if x.label.is_empty() { x.label = duty_noun(x.kind) }
+        let k: u64 = 0
+        while k < keep.len() && duty_rank(keep[k].kind) <= duty_rank(x.kind) { k += 1 }
+        keep.insert(k, x) ?? {}
+    }
+    keep
+}
+
+priv fn duty_list(all: Vec<str>) -> str {
+    let out = ""
+    for i in 0..all.len() { if i > 0 { out.push(if i + 1 < all.len() { ", " } else if all.len() == 2 { " and " } else { ", and " }) }; out.push(all[i]) }
+    out
+}
+
+priv fn duty_holds(all: Vec<Duty>) -> bool { all.any { d => d.awaited || d.kind == "subagent" || d.kind == "background_task" } }
+
+/// "Waiting on 2 subagents", "Running · npm run dev", "Running 2 commands and 1 monitor".
+pub fn duty_title(all: Vec<Duty>) -> str {
+    let waits = duty_holds(all)
+    if all.len() == 1 {
+        let d: view Duty = all[0]
+        if d.label == duty_noun(d.kind) { return "${if waits { "Waiting on" } else { "Running" }} a ${d.label}" }
+        return "${if waits { "Waiting" } else { "Running" }} · ${d.label}"
+    }
+    let parts: Vec<str> = []
+    for kind in ["subagent", "command", "monitor", "background_task"] {
+        let n: u64 = 0
+        for d in all { if d.kind == kind { n += 1 } }
+        if n > 0 { parts.push("$n ${duty_noun(kind)}${if n == 1 { "" } else { "s" }}") }
+    }
+    "${if waits { "Waiting on" } else { "Running" }} ${duty_list(parts)}"
+}
+
+priv const NOW_LINE: str = "mx-auto flex w-full min-w-0 max-w-(--chat-content-max-width) gap-1.5 px-1 pb-2 text-xs text-muted-foreground [&amp;_svg]:size-3.5 [&amp;_svg]:shrink-0 items-baseline"
+priv const NOW_BTN: str = "inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64"
+
+priv fn now_btn(act: str, id: str, label: str, more: str) -> str { "<button type=\"button\" data-slot=\"inline-button\" class=\"${if more.contains("data-only-cut") { NOW_BTN.replace("inline-flex", "hidden in-data-text-cut-off:inline-flex") } else { NOW_BTN.clone() }} text-foreground\" data-act=\"$act\" data-id=\"${esc(id)}\"$more>$label</button>" }
+
+/// One line: a mark, what happens, more about it, and what can be done. `below` opens under it.
+priv fn now_line(look: str, title: str, about: str, acts: str, below: str, alert: bool) -> str {
+    let more = if about.is_empty() { "" } else { " <span class=\"ms-0.5 text-muted-foreground/60 light:text-muted-foreground/80\">$about</span>" }
+    let end = if acts.is_empty() { "" } else { "<span class=\"ms-1.5 flex shrink-0 items-baseline gap-2.5\">$acts</span>" }
+    "<div class=\"mx-auto w-full max-w-(--chat-content-max-width)\"><div class=\"$NOW_LINE\" data-thread-now-line=\"true\"><span aria-hidden=\"true\" class=\"flex size-3.5 shrink-0 self-center items-center justify-center\">$look</span><span dir=\"auto\" class=\"min-w-0 truncate\"${if alert { " role=\"alert\"" } else { "" }}>$title$more</span>$end</div>$below</div>"
+}
+
+priv const BRANCH_ON: str = "<span class=\"absolute inset-y-0 start-0 border-s border-current\"></span>"
+priv fn branch(last: bool, body: str) -> str { "<div class=\"relative ps-6\"><span aria-hidden=\"true\" class=\"pointer-events-none absolute start-2.5 -top-px bottom-0 w-3 text-muted-foreground opacity-45\">${if last { "" } else { BRANCH_ON }}<span class=\"absolute start-0 top-0 h-[calc(50%+1px)] w-full rounded-es-md border-s border-b border-current\"></span></span>$body</div>" }
+
+/// What stands under the line once it is opened: each agent, then each command.
+priv fn App.v_duties(s: App, all: Vec<Duty>) -> str {
+    let agents = ""
+    let others = ""
+    let n: u64 = 0
+    for d in all {
+        n += 1
+        let last = n == all.len()
+        let took = if d.since == 0 { "" } else { help_span(s.now - d.since) }
+        if d.kind == "subagent" {
+            let at = if d.child.is_empty() { std.u64.MAX } else { s.thread_at(d.child) }
+            let asks = at != std.u64.MAX && !s.threads[at].request.is_empty()
+            let status = if d.item == std.u64.MAX { "running" } else { s.items[d.item].status.clone() }
+            let tail = if asks { "<span class=\"shrink-0 text-xs font-normal text-info-foreground group-hover/subagent:underline underline-offset-2\">Open ${if s.threads[at].request == "user_input" { "question" } else { "approval" }}</span>" } else { "<span class=\"shrink-0 text-xs font-normal text-muted-foreground/70\">${agent_word(status)}</span>" }
+            let time = if took.is_empty() { "" } else { "<span class=\"min-w-8 shrink-0 text-end text-xs font-normal text-muted-foreground/70 tabular-nums\">$took</span>" }
+            let press = if d.child.is_empty() { "disabled=\"\"" } else { "data-act=\"panel-tab\" data-id=\"chat:${esc(d.child)}\"" }
+            agents.push(branch(last, "<button type=\"button\" class=\"$CARD_CTL group/subagent h-5.5 pointer-coarse:h-8 w-full min-w-0 justify-start gap-1.5 rounded-md px-1.5 text-left text-xs font-normal text-muted-foreground\" aria-label=\"Open subagent: ${esc(d.label)}\" $press><span class=\"flex min-w-0 flex-1 items-baseline gap-1.5\"><span class=\"truncate text-xs font-normal text-muted-foreground transition-colors group-hover/subagent:text-foreground sm:max-w-3/5 sm:shrink-0\" dir=\"auto\">${esc(d.label)}</span><span dir=\"auto\" class=\"truncate text-xs font-normal text-muted-foreground/60 max-sm:hidden\">${esc(d.said)}</span></span>$tail$time</button>"))
+            continue
+        }
+        let command = if d.item != std.u64.MAX && s.items[d.item].kind == "command_execution" { bare_command(s.items[d.item].input.trim()) } else { "" }
+        let waits = d.awaited || d.kind == "background_task"
+        let state = "<span class=\"ms-auto flex shrink-0 items-baseline gap-2 text-xs text-muted-foreground\">${if waits || took.is_empty() { if waits { "Waiting" } else { "Running" } } else { "" }}${if took.is_empty() { "" } else { "<span class=\"min-w-14 text-right tabular-nums\">$took</span>" }}</span>"
+        let named = command.is_empty() || command != d.label
+        let head = if named { "<div class=\"flex items-baseline gap-2\"><span class=\"font-medium text-muted-foreground wrap-anywhere\">${esc(first_upper(d.label))}</span>$state</div>" } else { "" }
+        let code = if command.is_empty() { "" } else { s.shell_card(s.items[d.item].id, command, if named { "" } else { state }, if s.items[d.item].status == "running" && s.echoes() { echo_frame("echoes:${s.items[d.item].id}", "") } else { "" }) }
+        others.push(branch(last, "<div class=\"space-y-1 px-1.5 py-0.5 text-xs\">$head$code</div>"))
+    }
+    let both = !agents.is_empty() && !others.is_empty()
+    let name = if both { "<h3 class=\"flex min-h-5 items-center ps-6 text-xs font-medium text-muted-foreground/75\">Subagents</h3>" } else { "" }
+    "<div role=\"region\" aria-label=\"Background work\" class=\"relative mb-1.5 max-h-96 overflow-y-auto pe-0.5\">${if agents.is_empty() { "" } else { "<section>$name$agents</section>" }}${if others.is_empty() { "" } else { "<section${if both { " class=\"pt-1\"" } else { "" }}>$others</section>" }}</div>"
+}
+
+priv fn App.duty_line(s: App, all: Vec<Duty>, forced: bool, stop: bool) -> str {
+    let key = if forced { "user" } else { "work" }
+    let open = s.talk.kin.shown.contains(key)
+    let title = if forced { "Waiting on you" } else if all.len() == 1 && all[0].mono { let t = duty_title(all); let cut = t.find(" · ") ?? 0; "${t[0..cut]} · <span class=\"font-mono\">${esc(all[0].label)}</span>" } else { esc(duty_title(all)) }
+    let names: Vec<str> = []
+    for d in all { names.push(d.label.clone()) }
+    let about = ""
+    if forced || all.len() > 1 { for i in 0..names.len() { if i > 0 { about.push(", ") }; about.push(names[i]) } } else if all[0].item != std.u64.MAX && s.items[all[0].item].kind == "subagent" { about = all[0].said.clone() }
+    let acts = ""
+    if all.len() == 1 && all[0].since > 0 { acts.push("<span class=\"tabular-nums\">${span(s.now - all[0].since)}</span>") }
+    // Opened details that only say the line again help nobody, unless the line is cut off.
+    let adds = open || all.len() > 1 || all[0].kind == "subagent" || !all[0].mono || (all[0].item < s.items.len() && s.talk.printed.contains(s.items[all[0].item].id))
+    acts.push(now_btn("talk-now-open", key, if open { "Hide" } else { "Details" }, " aria-expanded=\"$open\"${if adds { "" } else { " data-only-cut=\"\"" }}"))
+    let t = s.thread_at(s.open)
+    let off = s.now - s.talk.kin.stopped < 10000
+    if stop { acts.push(now_btn("talk-now-stop", "", if off { "Stopping..." } else { "Stop" }, if off || (t != std.u64.MAX && !s.threads[t].run.is_empty()) { " disabled=\"\"" } else { "" })) }
+    let look = if forced { icon("user-round", "text-info-foreground") } else if all.any({ d => d.kind == "subagent" }) { icon("circle-dashed", "") } else { icon("terminal", "") }
+    now_line(look, title, esc(about), acts, if open { s.v_duties(all) } else { "" }, forced)
+}
+
+/// The threads this one started that wait for an answer.
+priv fn App.askers(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let me = s.thread_at(s.open)
+    if me == std.u64.MAX || !s.threads[me].request.is_empty() { return out }
+    for i in 0..s.threads.len() { let t: view Thread = s.threads[i]; if t.host.is_empty() && t.parent == s.open && (t.relation == "subagent" || t.relation == "side") && !t.request.is_empty() { out.push(i) } }
+    out
+}
+
+priv fn App.asker_line(s: App, all: Vec<u64>) -> str {
+    let (asks, sides): (u64, u64) = (0, 0)
+    for i in all { if s.threads[i].request != "user_input" { asks += 1 }; if s.threads[i].relation == "side" { sides += 1 } }
+    let n = all.len()
+    let need = if asks == 0 { "input" } else if asks == n { "approval" } else { "you" }
+    let kind = if sides == n { "side chat" } else if sides == 0 { "subagent" } else { "thread" }
+    let title = if n == 1 { "${first_upper(kind)} needs $need" } else { "$n ${kind}s need $need" }
+    let about = ""
+    for i in 0..n { let t: view Thread = s.threads[all[i]]; about.push("${if i > 0 { ", " } else { "" }}<button type=\"button\" class=\"$NOW_BTN text-muted-foreground\" data-act=\"panel-tab\" data-id=\"chat:${esc(t.id)}\">${esc(t.title)}</button>") }
+    let first: view Thread = s.threads[all[0]]
+    let asked = first.request != "user_input"
+    now_line(icon(if asked { "shield-question-mark" } else { "message-circle" }, "text-info-foreground"), title, about, now_btn("panel-tab", "chat:${first.id}", if asked { "Open approval" } else { "Open question" }, ""), "", true)
+}
+
+priv fn goal_tokens(n: i64) -> str { if n < 1000 { "$n" } else if n < 999500 { "${(n + 500) / 1000}k" } else { let t = (n + 50000) / 100000; if t % 10 == 0 { "${t / 10}m" } else { "${t / 10}.${t % 10}m" } } }
+
+/// The goal the thread works toward, with what it used so far.
+priv fn App.goal_line(s: App, t: Thread) -> str {
+    let g: view str = t.goal
+    let status = field(g, "status")
+    let works = !t.run.is_empty()
+    let name = match status { "active" => if works { "Pursuing goal" } else { "Goal set" }, "paused" => "Goal paused", "blocked" => "Goal blocked", "usage_limited" => "Goal hit a usage limit", "budget_limited" => "Goal reached its token budget", "complete" => "Goal complete", _ => "Goal" }
+    let used = number(g, "tokensUsed")
+    let most = number(g, "tokenBudget")
+    if used > 0 { name.push(" · ${goal_tokens(used)}${if most > 0 { " / ${goal_tokens(most)}" } else { "" }} tokens") }
+    let time = number(g, "timeUsedSeconds")
+    if time >= 60 { name.push(" · ${took(time * 1000)}") }
+    let checks = number(g, "checks")
+    if checks > 0 { name.push(" · $checks check${if checks == 1 { "" } else { "s" }}") }
+    let aim = field(g, "objective")
+    let who = lower(t.agent)
+    let acts = ""
+    if !who.contains("antigravity") {
+        if !who.contains("claude") && !works && status != "active" && status != "complete" { acts.push("${now_btn("talk-goal", "resume", "Resume", "")}<span aria-hidden=\"true\">·</span>") }
+        acts.push(now_btn("talk-goal", "clear", "Clear", "").replace("text-foreground", "text-muted-foreground"))
+    }
+    now_line(icon("target", ""), "<span title=\"${esc(aim)}\">${esc(name)}</span>", esc(aim), acts, "", false)
+}
+
+pub fn App.has_now(s: App) -> bool {
+    if s.open.is_empty() { return false }
+    let at = s.thread_at(s.open)
+    !s.talk.kin.duties.is_empty() || (at != std.u64.MAX && !s.threads[at].goal.is_empty()) || !s.askers().is_empty()
+}
+
+/// Up to three lines: what needs the reader, what goes on, what it is for.
+pub fn App.v_now(s: App) -> str {
+    let (mine, rest): (Vec<Duty>, Vec<Duty>) = ([], [])
+    for d in s.talk.kin.duties { if d.forced { mine.push(d.clone()) } else { rest.push(d.clone()) } }
+    let out = ""
+    let askers = s.askers()
+    if !mine.is_empty() { out.push(s.duty_line(mine, true, rest.is_empty())) } else if !askers.is_empty() { out.push(s.asker_line(askers)) }
+    if !rest.is_empty() { out.push(s.duty_line(rest, false, true)) }
+    let at = s.thread_at(s.open)
+    if at != std.u64.MAX && !s.threads[at].goal.is_empty() { out.push(s.goal_line(s.threads[at])) }
+    out
+}
+
+/// Called on every paint. The work is counted again only after something about it was said.
+pub fn App.now_paint(mut s: App) {
+    if !s.lost && s.shell > 0 && s.talk.kin.line != s.shell { s.talk.kin.line = s.shell; let _ = s.ask("talk:hosts", "subscribeDiscoveredLocalServers", "{}") }
+    s.kin_family()
+    let at = s.thread_at(s.open)
+    let about = if at == std.u64.MAX { "" } else { "${s.open} ${s.threads[at].run} ${s.threads[at].status} ${s.threads[at].pending}" }
+    if !s.talk.kin.dirty && about == s.talk.kin.about { return }
+    s.talk.kin.dirty = false
+    s.talk.kin.about = about
+    s.talk.kin.duties = s.duties_now()
+}
+
+pub fn App.now_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "talk-now-open" => { if s.talk.kin.shown.contains(id) { s.talk.kin.shown.retain { k => k != id } } else { s.talk.kin.shown.push(id.clone()) } },
+        "talk-now-stop" => { if s.now - s.talk.kin.stopped >= 10000 { s.talk.kin.stopped = s.now; s.command("thread.stop", s.open.clone(), "") } },
+        "talk-goal" => { let n = s.next; s.command("message.dispatch", s.open.clone(), ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-hemo-${s.nonce}-goal-$n\",\"text\":\"/goal ${if id == "resume" { "resume" } else { "clear" }}\",\"attachments\":[]${s.delivery()}") },
+        _ => { return false },
+    }
+    true
+}

@@ -1,0 +1,217 @@
+/// Sharing & access: the machine, who may connect to it, and pairing links. Environments: the machines this device knows.
+namespace hemo
+
+// Changing a list told by a stream
+
+/// The same list with the entry whose `field` is `id` replaced by `value`, or gone when `value` is empty. A new one goes first.
+pub fn json_swap(raw: str, field: str, id: str, value: str) -> str {
+    let out = "["
+    let seen = false
+    for (_, e) in json_each(raw) {
+        let mine = json_text(e, field) == id
+        if mine { seen = true }
+        if mine && value.is_empty() { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(if mine { value.clone() } else { e.clone() })
+    }
+    out.push("]")
+    if seen || value.is_empty() { out } else if out.len() == 2 { "[$value]" } else { "[$value,${out[1..out.len()]}" }
+}
+
+pub fn App.access_needs(mut s: App) {
+    s.set_follow("access", "subscribeAuthAccess", "{}")
+    if !s.pages.settings.asked.contains("base") { s.pages.settings.asked.push("base"); s.dom.tell('J', "set-base", "") }
+}
+
+pub fn App.access_flow(mut s: App, raw: str) {
+    let load = json_at(raw, "payload")
+    let now = s.set_data("access")
+    let next = match json_text(raw, "type") {
+        "snapshot" => load,
+        "clientUpserted" => json_put(now, "clientSessions", json_swap(json_at(now, "clientSessions"), "sessionId", json_text(load, "sessionId"), load)),
+        "clientRemoved" => json_put(now, "clientSessions", json_swap(json_at(now, "clientSessions"), "sessionId", json_text(load, "sessionId"), "")),
+        "pairingLinkUpserted" => json_put(now, "pairingLinks", json_swap(json_at(now, "pairingLinks"), "id", json_text(load, "id"), load)),
+        "pairingLinkRemoved" => json_put(now, "pairingLinks", json_swap(json_at(now, "pairingLinks"), "id", json_text(load, "id"), "")),
+        _ => return,
+    }
+    s.pages.settings.data.insert("access", next)
+}
+
+const SCOPES: str = "orchestration:read=View environment=Read threads, status, checkpoints, and configuration.¦orchestration:operate=Operate tasks=Start, update, and stop tasks.¦settings:write=Change environment settings=Edit environment preferences and keybindings.¦providers:manage=Manage providers=Configure, install, sign in to, and update providers and usage sources.¦environment:maintain=Maintain environment=Update the server and control environment processes.¦preview:operate=Control previews=Open browser previews and host browser automation.¦diagnostics:read=View diagnostics and usage=Read process diagnostics, resource history, and usage totals.¦terminal:read=View terminals=Read existing terminal output and status.¦terminal:operate=Use terminals=Create terminals and send input to running shells.¦source-control:write=Change source control=Commit, push, manage branches and repositories, and change pull requests.¦filesystem:read=Read files=Browse host files, search workspaces, and inspect local changes.¦filesystem:write=Write files=Edit workspace files and save plans to disk.¦access:read=View access=Inspect pairing links and authorized clients.¦access:write=Manage access=Issue and revoke credentials for other clients.¦relay:read=View relay=Inspect managed relay connectivity.¦relay:write=Manage relay=Update relay preferences or unlink T3 Connect.¦relay:configure=Configure relay (admin)=Set up or replace T3 Connect, including its trusted pairing credential issuer."
+
+priv fn scope_list() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for line in SCOPES.split("¦") { let part: Vec<str> = []; for p in line.split("=") { part.push(p.clone()) }; out.push((part[0].clone(), part[1].clone(), part[2].clone())) }
+    out
+}
+
+/// What this device's own sign-in allows, from the list of clients.
+priv fn App.my_scopes(s: App) -> str {
+    for (_, c) in json_each(json_at(s.set_data("access"), "clientSessions")) { if json_at(c, "current") == "true" { let p = json_at(c, "permissions"); return if p.is_empty() { json_at(c, "scopes") } else { p } } }
+    ""
+}
+
+pub fn App.set_can(s: App, scope: str) -> bool { s.my_scopes().contains("\"$scope\"") }
+
+priv fn set_item(id: str, left: str, right: str) -> str { "<div data-k=\"item:${esc(id)}\" class=\"first:rounded-t-xl last:rounded-b-xl px-3 py-3 sm:px-4\"><div class=\"flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between\"><div class=\"min-w-0 flex-1 space-y-1\">$left</div><div class=\"flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end\">$right</div></div></div>" }
+
+priv fn set_dot(on: bool, about: str) -> str { "<span class=\"inline-flex size-2 shrink-0 rounded-full ${if on { "bg-success" } else { "bg-muted-foreground/30" }}\" role=\"img\" aria-label=\"${esc(about)}\" title=\"${esc(about)}\"></span>" }
+
+priv fn scopes_said(raw: str) -> str { let n = json_each(raw).len(); "<span class=\"cursor-help underline decoration-border underline-offset-2\" title=\"${esc(raw.replace("\"", "").replace("[", "").replace("]", "").replace(",", ", "))}\">$n ${if n == 1 { "scope" } else { "scopes" }}</span>" }
+
+priv fn App.v_client(s: App, c: str) -> str {
+    let id = json_text(c, "sessionId")
+    let mine = json_at(c, "current") == "true"
+    let live = mine || json_at(c, "connected") == "true"
+    let last = json_text(c, "lastConnectedAt")
+    let who = json_at(c, "client")
+    let kind = json_text(who, "deviceType")
+    let bits: Vec<str> = []
+    if !kind.is_empty() && kind != "unknown" { bits.push(match kind { "desktop" => "Desktop", "mobile" => "Mobile", "tablet" => "Tablet", "bot" => "Bot", _ => kind.clone() }) }
+    for k in ["os", "browser", "ipAddress"] { let v = json_text(who, k); if !v.is_empty() { bits.push(v) } }
+    let name = json_text(who, "label")
+    if name.is_empty() { let a = json_text(who, "os"); let b = json_text(who, "browser"); name = if a.is_empty() || b.is_empty() { "$a$b" } else { "$a · $b" } }
+    if name.is_empty() { name = json_text(c, "subject") }
+    let told = if live { "Connected" } else if last.is_empty() { "Not connected yet." } else { "Last connected ${since(iso_ms(last), s.now)}" }
+    let busy = s.set_busy("revoke:$id")
+    set_item(id, "<div class=\"flex min-h-5 items-center gap-1.5\">${set_dot(live, told)}<h3 class=\"text-sm font-medium text-foreground\">${esc(name)}</h3>${if mine { "<span class=\"text-3xs text-muted-foreground/80 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5\">This device</span>" } else { "" }}</div><p class=\"text-xs text-muted-foreground\">${esc(joined(bits, " · "))}${if bits.is_empty() { "" } else { "<span aria-hidden=\"true\"> · </span>" }}${scopes_said(json_at(c, "scopes"))}</p>", if mine { "" } else { v_button("destructive-outline:xs", "link-client-off", id, if busy || !s.set_can("access:write") { "disabled=\"\"" } else { "" }, if busy { "Revoking…" } else { "Revoke" }) })
+}
+
+/// The address a pairing link opens.
+priv fn App.pair_link(s: App, code: str) -> str { let at = s.set_data("base"); if at.is_empty() { code.clone() } else { "${if at.ends_with("/") { at[0..at.len() - 1].clone() } else { at }}/pair#token=$code" } }
+
+priv fn App.v_pairing(s: App, p: str) -> str {
+    let id = json_text(p, "id")
+    let ends = iso_ms(json_text(p, "expiresAt"))
+    let left = (ends - s.now) / 60000
+    let code = json_text(s.set_data("pair:$id"), "credential")
+    let name = json_text(p, "label")
+    let busy = s.set_busy("unlink:$id")
+    let more = if code.is_empty() { "<p class=\"text-2xs text-muted-foreground/70\">Create a new link to share from this client.</p>" } else { "" }
+    let share = if code.is_empty() { "" } else { "<div class=\"mt-3 flex flex-col gap-3 border-t border-border/50 pt-3\"><div class=\"flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5\"><code class=\"min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground\">${esc(if s.set_data("base").is_empty() { "The link of this machine" } else { "${s.set_data("base")} · one-time code hidden" })}</code>${v_button("outline:xs", "set-pair-copy", id, "", "Copy link")}</div><div>${v_button("ghost:xs", "set-pair-code", id, "", "Copy code only")}</div></div>" }
+    "<div data-k=\"pair:${esc(id)}\" class=\"first:rounded-t-xl last:rounded-b-xl px-3 py-3 sm:px-4\"><div class=\"flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between\"><div class=\"min-w-0 flex-1 space-y-1\"><div class=\"flex min-h-5 items-center gap-1.5\">${set_dot(left > 0, "One-time link")}<h3 class=\"text-sm font-medium text-foreground\">${esc(if name.is_empty() { "Pairing link" } else { name })}</h3></div><p class=\"text-xs text-muted-foreground\">${if left > 0 { "Expires in ${left + 1}m" } else { "Expired" }}<span aria-hidden=\"true\"> · </span>${scopes_said(json_at(p, "scopes"))}</p>$more</div><div class=\"flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end\">${v_button("destructive-outline:xs", "set-unlink", id, if busy { "disabled=\"\"" } else { "" }, if busy { "Revoking…" } else { "Revoke" })}</div></div>$share</div>"
+}
+
+pub fn App.v_access(s: App) -> str {
+    let env = s.set_data("config.environment")
+    let at = s.set_data("base")
+    let url = if at.is_empty() { "" } else if at.ends_with("/") { at.clone() } else { "$at/" }
+    let mine = s.my_scopes()
+    let list = ""
+    for (id, name, _) in scope_list() { list.push("<li class=\"flex items-start justify-between gap-3\"><span>$name</span><span class=\"shrink-0 text-muted-foreground\">${if mine.is_empty() { "Checking" } else if mine.contains("\"$id\"") { "Allowed" } else { "Not granted" }}</span></li>") }
+    let local = url.contains("//127.") || url.contains("//localhost")
+    let machine = "${v_line("", "Version", "", "${esc(json_text(env, "serverVersion"))}${if url.is_empty() { "" } else { " · ${esc(url)}" }}", "<span class=\"text-xs text-muted-foreground\">Up to date</span>", "", false)}${v_line("", "Network access", "", if local { "Only this machine can connect. Restart with a non-loopback host for remote pairing." } else { "Other devices on this network can connect. The host is set where the server starts." }, v_switch(!local, "Enable network access", "", "", true), "", false)}${if url.is_empty() { "" } else { v_line("mcp-url", "MCP URL", "", "Give this URL to an agent running on this machine: ${esc(url)}mcp", v_button("outline:sm", "set-copy-text", "${url}mcp", "", "Copy"), "", false) }}${v_line("", "Preview tunnel", "", "Lets other devices open this machine's local servers: browser tabs loaded on the device, Open on this device, and port forwarding. Off: browser tabs stream from this machine.", v_switch(s.set_raw("s:previewTunnelEnabled") != "false", "Allow the preview tunnel", "set-flip", "s:previewTunnelEnabled", false), "", false)}<details data-k=\"may\" class=\"group px-3 sm:px-4\"><summary class=\"flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&amp;::-webkit-details-marker]:hidden\">Permissions${icon("chevron-right", "size-3 text-muted-foreground group-open:rotate-90")}</summary><div class=\"space-y-3 py-3 text-xs\"><p class=\"text-muted-foreground\">These permissions apply to this client’s current connection.</p><ul class=\"grid gap-x-6 gap-y-2 sm:grid-cols-2\">$list</ul></div></details>"
+    let raw = s.set_data("access")
+    let clients = json_each(json_at(raw, "clientSessions"))
+    // Devices of T3 Connect that wait have a list of their own.
+    let links = [l.clone() for l in json_each(json_at(raw, "pairingLinks")) if json_at(l.1, "connectDeviceRequest").is_empty()]
+    let open = s.pages.settings.folds.contains("clients")
+    let can = s.set_can("access:write")
+    let rows = ""
+    if open {
+        for (_, p) in links { rows.push(s.v_pairing(p)) }
+        for pass in 0u64..3u64 { for (_, c) in clients { let now = json_at(c, "current") == "true"; let live = json_at(c, "connected") == "true"; if (pass == 0) == now && (pass == 1) == (live && !now) { rows.push(s.v_client(c)) } } }
+    }
+    let count = if raw.is_empty() { s.pages.settings.wrong.get("access") ?? "Loading" } else { "${clients.len()} ${if clients.len() == 1 { "client" } else { "clients" }}${if links.is_empty() { "" } else { ", ${links.len()} ${if links.len() == 1 { "link" } else { "links" }}" }}" }
+    let off = if can { "" } else { "disabled=\"\"" }
+    let others = clients.len() < 2 || s.set_busy("others")
+    let tools = "${v_button("outline:xs", "menu-set-mcp-help", "", "", "${icon("plug", "size-3")}Use in another app (MCP)")}${v_button("destructive-outline:xs", "link-others-off", "", if others { "disabled=\"\"" } else { off }, if s.set_busy("others") { "Revoking…" } else { "Revoke others" })}${v_button("default:xs", "menu-set-link", "", off, "${icon("plus", "size-3")}Create link")}"
+    let fold = "<section id=\"authorized-clients\" data-k=\"clients\" tabindex=\"-1\" class=\"outline-none\"><div data-slot=\"collapsible\" class=\"relative overflow-visible text-foreground rounded-xl border border-border/60 bg-card/40 shadow-xs/5\"><div class=\"flex flex-wrap items-center gap-x-4 px-3 sm:px-4\"><button type=\"button\" aria-expanded=\"${yes(open)}\" data-slot=\"collapsible-trigger\" data-act=\"set-fold\" data-id=\"clients\" class=\"cursor-pointer flex min-h-11 min-w-0 flex-1 basis-auto items-center gap-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-md\">${icon("chevron-right", "size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")}<span class=\"shrink-0 text-sm font-medium\">Authorized clients</span><span class=\"min-w-10 grow truncate text-xs text-muted-foreground contain-inline-size\">$count</span></button><div class=\"ms-auto flex max-w-full items-center py-1.5\"><div class=\"flex flex-wrap items-center justify-end gap-2\">$tools</div></div></div>${if open { "<div class=\"border-t border-border/50 *:not-first:border-t *:not-first:border-border/50\">$rows</div>" } else { "" }}</div></section>"
+    "${v_part("connections-environment", "${icon("laptop", "size-4")}\t${esc(s.machine)}", v_button("ghost-muted:icon-xs", "menu-set-machine", "", "aria-label=\"More actions for this machine\" aria-haspopup=\"menu\"", icon("ellipsis", "size-3.5")), "$machine${s.v_link_rows()}", false)}$fold${s.v_link_devices()}"
+}
+
+/// A tick box with its name and what it does.
+pub fn v_check(on: bool, act: str, id: str, name: str, about: str) -> str {
+    "<div role=\"checkbox\" tabindex=\"0\" aria-checked=\"${yes(on)}\" data-k=\"check:${esc(id)}\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"flex cursor-pointer items-start gap-3 px-3 py-2.5 transition-colors hover:bg-muted/40\"><span class=\"mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-sm border ${if on { "border-primary bg-primary text-primary-foreground" } else { "border-input bg-background" }}\">${if on { icon("check", "size-3") } else { "" }}</span><span class=\"min-w-0\"><span class=\"block text-xs font-medium text-foreground\">$name</span><span class=\"block text-xs leading-snug text-muted-foreground\">$about</span></span></div>"
+}
+
+/// A named field of a form. What is typed waits under `key`.
+pub fn v_field(name: str, inner: str) -> str { "<label class=\"block\"><span class=\"mb-1.5 block text-xs font-medium text-foreground\">$name</span>$inner</label>" }
+
+/// A text field of a form; a secret shows dots and is never drawn back.
+pub fn App.v_typed(s: App, key: str, start: str, hint: str, secret: bool) -> str {
+    "<span data-slot=\"input-control\" class=\"${esc(css("input_box_big"))}\"><input data-slot=\"input\" data-set=\"$key\" data-live=\"\" autocomplete=\"off\" spellcheck=\"false\" ${if secret { "type=\"password\" data-1p-ignore=\"true\" data-lpignore=\"true\" " } else { "" }}placeholder=\"${esc(hint)}\" class=\"${esc(css("input_big"))}\" value=\"${if secret { "" } else { esc(s.typed(key, start)) }}\"></span>"
+}
+
+/// A text field of a form with room for several lines.
+pub fn App.v_typed_area(s: App, key: str, rows: i64, hint: str) -> str { "<span data-slot=\"textarea-control\" class=\"${esc(css("area_box"))}\"><textarea data-slot=\"textarea\" data-set=\"$key\" data-live=\"\" rows=\"$rows\" spellcheck=\"false\" placeholder=\"${esc(hint)}\" class=\"${esc(css("area"))}\" style=\"min-height:${rows * 20 + 12}px\">${esc(s.typed(key, ""))}</textarea></span>" }
+
+priv fn App.v_link_form(s: App) -> str {
+    let on = s.typed("link:scopes", "")
+    let rows = ""
+    for (id, name, about) in scope_list() { if s.set_can(id) { rows.push(v_check(one_of(on, id), "set-link-scope", id, name, about)) } }
+    let busy = s.set_busy("link")
+    v_form("Create pairing link", "Generate a one-time link that another device can use to pair with this backend as an authorized client.", "${v_field("Client label (optional)", s.v_typed("link:label", "", "e.g. Living room iPad", false))}<section class=\"space-y-3 pt-4\"><div class=\"flex items-center justify-between gap-3\"><div><h3 class=\"text-xs font-medium text-foreground\">Permissions</h3><p class=\"text-xs text-muted-foreground\">Limit what the paired client can do.</p></div><div class=\"flex gap-1\">${v_button("outline:xs", "set-link-some", "read", "", "Read only")}${v_button("outline:xs", "set-link-some", "all", "", "Standard")}</div></div><div class=\"divide-y divide-border/60 rounded-lg border border-input bg-muted/25\">$rows</div></section>${if let_wrong(s, "link").is_empty() { "" } else { "<p class=\"pt-3 text-xs text-destructive\">${esc(let_wrong(s, "link"))}</p>" }}", "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "set-link-make", "", if busy || on.trim().is_empty() { "disabled=\"\"" } else { "" }, if busy { "Creating…" } else { "Create link" })}")
+}
+
+/// Why something was refused, or nothing.
+pub fn let_wrong(s: App, name: str) -> str { s.pages.settings.wrong.get(name) ?? "" }
+
+pub fn App.access_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "set-http" => {
+            s.pages.settings.busy.retain { b => b != id }
+            if id == "link" {
+                let made = json_text(value, "id")
+                s.pages.settings.data.insert("pair:$made", value.clone())
+                s.type_off("link:")
+                if !s.pages.settings.folds.contains("clients") { s.pages.settings.folds.push("clients") }
+                s.close_layer()
+                s.say("Link created. Copy it from the list; it works once.")
+            }
+            else if id == "others" { s.say("Every other client was signed out.") }
+            else if id.starts_with("revoke:") { s.say("Client signed out.") }
+        },
+        "set-http-no" => { s.pages.settings.busy.retain { b => b != id }; s.pages.settings.wrong.insert(id.clone(), value.clone()); if id != "link" { s.say(value) } },
+        "set-base" => s.pages.settings.data.insert("base", value.clone()),
+        "menu-set-link" => { s.type_off("link:"); s.access_some("all"); s.show_layer("menu:set-link", "") },
+        "set-link-some" => s.access_some(id),
+        "set-link-scope" => {
+            let on = s.typed("link:scopes", "")
+            s.type_put("link:scopes", if one_of(on, id) { " $on ".replace(" $id ", " ").trim() } else { "$on $id" })
+        },
+        "set-link-make" => {
+            let list: Vec<str> = []
+            for (k, _, _) in scope_list() { if one_of(s.typed("link:scopes", ""), k) { list.push("\"$k\"") } }
+            let label = s.typed("link:label", "").trim()
+            s.set_http("link", "/api/auth/pairing-token", "{${if label.is_empty() { "" } else { "\"label\":${quote(label)}," }}\"scopes\":[${joined(list, ",")}]}")
+        },
+        "set-pair-copy" => { let code = json_text(s.set_data("pair:$id"), "credential"); let link = s.pair_link(code); s.dom.tell('J', "set-copy", link); s.say("Link copied.") },
+        "set-pair-code" => { let code = json_text(s.set_data("pair:$id"), "credential"); s.dom.tell('J', "set-copy", code); s.say("Code copied.") },
+        "set-unlink" => s.set_http("unlink:$id", "/api/auth/pairing-links/revoke", "{\"id\":${quote(id)}}"),
+        "set-copy-text" => { s.dom.tell('J', "set-copy", id); s.say("Copied.") },
+        "menu-set-mcp-help" => s.show_layer("menu:set-mcp-help", ""),
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.access_some(mut s: App, which: str) {
+    let out = ""
+    for (k, _, _) in scope_list() { if k != "relay:configure" && s.set_can(k) && (which == "all" || one_of("orchestration:read filesystem:read diagnostics:read terminal:read", k)) { out.push("$k ") } }
+    s.type_put("link:scopes", out.trim())
+}
+
+pub fn App.access_layer(s: App, layer: str, about: str) -> str {
+    match layer {
+        "menu:set-link" => s.v_link_form(),
+        "menu:set-mcp-help" => { let at = s.set_data("base"); v_form("Use in another app (MCP)", "Agents outside T3 Code can read and drive this machine through its MCP server.", "<p class=\"text-sm text-muted-foreground\">Add this address in the other app as a remote MCP server. The app opens a page where you choose what it may do.</p><div class=\"mt-3 flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5\"><code class=\"min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground\">${esc(at)}/mcp</code>${v_button("outline:xs", "set-copy-text", "$at/mcp", "", "Copy")}</div>", v_button("default:default", "layer-close", "", "", "Done")) },
+        _ => "",
+    }
+}
+
+// Environments
+
+pub fn App.v_environments(s: App) -> str {
+    let rows = ""
+    for m in s.machines.list {
+        let c = if m.off { Conn.default() } else { s.conn_of(m.id) }
+        let up = !m.off && c.phase == "up"
+        let fail = if m.off { "" } else { s.v_conn_failure(m.id) }
+        let about = if m.off { "Off" } else if up || fail.is_empty() { if m.about.is_empty() { conn_status(c, s.connect.offline) } else { m.about.clone() } } else { "" }
+        let acts = "${if m.on { v_button("outline:xs", "page", "settings/access", "", "Sharing &amp; access") } else if up { v_button("outline:xs", "machine-go", m.id, "", "Open") } else { "" }}${if s.machine_local(m.id) { "" } else { v_switch(!m.off, "Connect to ${m.label}", "machine-switch", m.id, false) }}"
+        rows.push(set_item(m.id, "<div class=\"flex min-h-5 items-center gap-1.5\">${v_conn_dot(c, s.connect.offline)}<h3 class=\"text-sm font-medium text-foreground\">${esc(m.label)}</h3>${if m.on { "<span class=\"text-3xs text-muted-foreground/80 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5\">In use</span>" } else { "" }}</div>${if about.is_empty() { "" } else { "<p class=\"text-xs text-muted-foreground\">${esc(about)}</p>" }}$fail", acts))
+    }
+    if rows.is_empty() { rows = set_item("one", "<div class=\"flex min-h-5 items-center gap-1.5\">${set_dot(true, "Connected")}<h3 class=\"text-sm font-medium text-foreground\">${esc(s.machine)}</h3><span class=\"text-3xs text-muted-foreground/80 rounded-md border border-border/50 bg-muted/50 px-1 py-0.5\">In use</span></div><p class=\"text-xs text-muted-foreground\">${esc(json_text(s.set_data("config.environment"), "serverVersion"))}</p>", v_button("outline:xs", "page", "settings/access", "", "Sharing &amp; access")) }
+    "${v_part("remote-environments", "Environments", v_button("ghost-muted:xs", "machine", "", "aria-label=\"Add environment\" aria-haspopup=\"dialog\"", "${icon("plus", "size-3")}<span>Add environment</span>"), "$rows${s.v_cloud(false)}", false)}${v_part("linked-environments", "Links between machines", "", v_note("Links let agents on one machine reach another. Blood Code shows one machine at a time and cannot draw or change links; do that on the map in T3 Code."), false)}"
+}

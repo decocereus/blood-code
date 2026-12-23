@@ -1,0 +1,517 @@
+/// What a thread can hold besides messages: questions, tools, plans, subagents, queued messages, files.
+/// This file keeps what the server said about them; the other talk files draw it.
+namespace hemo
+
+/// Where an item belongs in the thread.
+@derive(Copy)
+pub enum Sort { Work, Alone, Event, Agent, Plan, Hidden, Asked }
+
+/// What a row needs to know about one item. `raw` is the item as the server sent it, read again when it is opened.
+/// `after` is an answer, or what a tool is called among others and while it runs when that is not its label. `names` is a thread it is about, and its title.
+pub struct Fact { sort: Sort, icon: str, tone: str, label: str, after: str, action: str, object: str, names: str, opens: bool, status: str, raw: str }
+
+pub struct Talk {
+    facts: Map<str, Fact>
+    /// The run a queued message belongs to and where it stands, first to last.
+    queue: Vec<Waiting>, letters: Map<str, str>, all_queued: bool, editing: str, held: bool, steers: bool
+    ask: Asking
+    /// Outputs fetched when a row was opened, addresses of attachments, alerts put away.
+    outs: Map<str, str>, urls: Map<str, str>, away: Vec<str>
+    secret: str, peek: bool, thread: str, kept: str, base: str
+    /// States the chat can go back to, whether its agent can, and what is typed once it did.
+    marks: Vec<Mark>, rolls: bool, words: str, parcel: str
+    /// Turns drawn before the reader asks for older ones, and what the scroll position shows.
+    turns: u64, seen_from: i64, seen_to: i64, over: i64, far: bool, tall: i64, wide: i64
+    kin: Kin
+    /// Turns that only took in what a subagent sent back, each with the turn that sent it off.
+    wakes: Vec<(str, str)>
+    /// Commands listened to, and those that printed something.
+    echoes: Vec<Echo>, printed: Vec<str>, streams: bool, news: ThreadNews, allow: Allow, setup: Setup, squeezes: Map<str, str>, mcp: McpIn, plan: PlanIn
+}
+
+pub struct Waiting { run: str, item: str, at: i64, place: i64 }
+
+pub fn Talk.new() -> Talk {
+    Talk { facts: Map.new(), queue: [], letters: Map.new(), all_queued: false, editing: "", held: false, steers: false, ask: Asking.new(), outs: Map.new(), urls: Map.new(), away: [], secret: "", peek: false, thread: "", kept: "", base: "", marks: [], rolls: false, words: "", parcel: "", turns: 60, seen_from: 0, seen_to: 0, over: -1, far: false, tall: 0, wide: 0, kin: Kin.new(), wakes: [], echoes: [], printed: [], streams: false, news: ThreadNews.new(), allow: Allow.new(), setup: Setup.new(), squeezes: Map.new(), mcp: McpIn.new(), plan: PlanIn.new() }
+}
+
+/// One field of an item as text, empty when it is missing or something else.
+pub fn field(raw: str, key: str) -> str {
+    let out = ""
+    let _ = try { text(std.json.Cursor.new(std.bytes.of_str(raw)), key, mut out)?; true } catch { std.json.Bad { .. } => false }
+    out
+}
+
+pub fn number(raw: str, key: str) -> i64 { try { std.json.Cursor.new(std.bytes.of_str(raw)).i64_or(key, 0)? } catch { std.json.Bad { .. } => 0 } }
+
+/// A field that holds an object or a list, as JSON. Empty when it is missing.
+pub fn inner(raw: str, key: str) -> str {
+    try { if std.json.Cursor.new(std.bytes.of_str(raw)).opt_field(key)? is .Some(v) { if v.kind()? is .Str { v.as_str()? } else { std.text.from_utf8_lossy(v.raw()?) } } else { "" } } catch { std.json.Bad { .. } => "" }
+}
+
+/// The members of a list, each as JSON or plain text.
+pub fn members(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !raw.starts_with("[") { return out }
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        while c.next_elem()? is .Some(v) { out.push(if v.kind()? is .Str { v.as_str()? } else { std.text.from_utf8_lossy(v.raw()?) }) }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+pub fn App.talk_root(s: App) -> str {
+    let t = s.thread_at(s.open)
+    let p = s.project(s.project_open())
+    if t != std.u64.MAX && !s.threads[t].worktree.is_empty() { s.threads[t].worktree.clone() } else if p != std.u64.MAX { s.projects[p].root.clone() } else { "" }
+}
+
+/// A path the way a row names it: from the project's folder on, or whole when it is outside.
+pub fn App.short_path(s: App, path: str) -> str {
+    let root = s.talk_root()
+    if root.is_empty() { return path.clone() }
+    let folder = base_of(root)
+    if path.starts_with("$root/") { return "$folder/${path[root.len() + 1..path.len()]}" }
+    if path.starts_with("/") || path.is_empty() { path.clone() } else { "$folder/$path" }
+}
+
+/// Called with everything the server says about the open thread, before the base reads it.
+pub fn App.talk_heard(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    // The base reads the same message after this, so this works on its own cursor.
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    let v = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = v.str_or("kind", "")?
+    if kind == "snapshot" {
+        let p = v.field("projection")?
+        if s.talk.thread != s.open { s.talk_leave() }
+        s.leash_shot(json_at(raw, "projection"))
+        s.talk.setup.runs = Map.new()
+        s.talk.squeezes = Map.new()
+        s.allow_shot(json_at(raw, "projection"))
+        s.repos_shot(json_at(raw, "projection"))
+        s.talk.facts = Map.new()
+        s.talk.queue = []
+        s.talk.letters = Map.new()
+        s.talk.marks = []
+        s.talk.wakes = []
+        s.talk.rolls = false
+        if p.opt_field("checkpoints")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.hear_mark(m)? } } }
+        s.talk.steers = false
+        s.comp.pi = ""
+        if p.opt_field("providerSessions")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_session(x)? } } }
+        s.panel.helpers.all = []
+        s.talk.kin.rosters = Map.new()
+        s.talk.kin.dirty = true
+        s.talk.kin.provider = if p.opt_field("thread")? is .Some(x) { x.str_or("activeProviderThreadId", "")? } else { "" }
+        if p.opt_field("providerThreads")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_roster(x)? } } }
+        if p.opt_field("subagents")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_helper(std.text.from_utf8_lossy(x.raw()?)) } } }
+        if p.opt_field("runtimeRequests")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.ask_heard(std.text.from_utf8_lossy(x.raw()?)) } } }
+        let runs = p.field("runs")?
+        while runs.next_elem()? is .Some(r) { s.hear_run(r)? }
+        if p.opt_field("messages")? is .Some(sent) { if sent.kind()? is .Array { while sent.next_elem()? is .Some(m) { if s.talk_waits(m.str_or("runId", "")?) { s.hear_letter(m)? } } } }
+        let list = p.field("turnItems")?
+        while list.next_elem()? is .Some(t) { s.hear_item(t)? }
+        return
+    }
+    if kind != "event" { return }
+    let e = v.field("event")?
+    let what = e.str_or("type", "")?
+    if !what.starts_with("message.") { s.talk.kin.dirty = true }
+    s.leash_heard(what, raw)
+    if what == "provider-thread.updated" || what == "provider-thread.created" { s.hear_roster(e.field("payload")?)? }
+    if what == "turn-item.updated" { s.hear_item(e.field("payload")?)? }
+    else if what == "provider-session.attached" || what == "provider-session.updated" { s.hear_session(e.field("payload")?)? }
+    else if what == "checkpoint.captured" { s.repos_mark(std.text.from_utf8_lossy(e.field("payload")?.raw()?)); s.hear_mark(e.field("payload")?)? }
+    else if what == "runtime-request.updated" { let asked = std.text.from_utf8_lossy(e.field("payload")?.raw()?); s.allow_asked(asked); s.ask_heard(asked) }
+    else if what == "checkpoint-scope.created" { s.repos_scope(std.text.from_utf8_lossy(e.field("payload")?.raw()?)) }
+    else if what == "subagent.updated" { s.hear_helper(std.text.from_utf8_lossy(e.field("payload")?.raw()?)) }
+    else if what == "message.updated" { s.hear_letter(e.field("payload")?)? }
+    else if what == "run.updated" || what == "run.created" { s.hear_run(e.field("payload")?)? }
+}
+
+/// Another thread was opened: what was typed as an answer or an edit stays behind.
+priv fn App.talk_leave(mut s: App) {
+    s.talk.thread = s.open.clone()
+    s.kin_leave()
+    s.ask_leave()
+    s.talk.editing = ""
+    s.talk.all_queued = false
+    s.talk.held = false
+    s.talk.turns = 60
+    s.talk.far = false
+    s.talk.over = -1
+}
+
+priv fn App.hear_run(mut s: App, r: std.json.Cursor) fails { std.json.Bad } {
+    s.setup_run(std.text.from_utf8_lossy(r.raw()?))
+    let run = r.str_or("id", "")?
+    let queued = r.str_or("status", "")? == "queued"
+    s.talk.queue.retain { q => q.run != run }
+    s.talk.held = queued && r.bool_or("queueHeld", false)?
+    if !queued { let _ = s.talk.letters.remove(run); return }
+    let place = r.i64_or("queuePosition", r.i64_or("ordinal", 0)?)?
+    let at: u64 = 0
+    while at < s.talk.queue.len() && s.talk.queue[at].place <= place { at += 1 }
+    s.talk.queue.insert(at, Waiting { run, item: "", at: iso_ms(r.str_or("requestedAt", "")?), place }) ?? {}
+}
+
+/// A turn the chat went back past.
+pub fn App.undone(s: App, run: str) -> bool { let at = s.run_at(run); at != std.u64.MAX && s.runs[at].status == "rolled_back" }
+
+pub fn App.talk_waits(s: App, run: str) -> bool {
+    if s.undone(run) { return true }
+    for q in s.talk.queue { if q.run == run { return true } }
+    false
+}
+
+/// Whether a message can go into the running turn.
+priv fn App.hear_session(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(x.raw()?)
+    s.pi_heard(raw)
+    let all = inner(raw, "capabilities")
+    let can = inner(all, "turns")
+    s.talk.rolls = inner(inner(all, "threads"), "canRollbackThread") == "true"
+    s.talk.steers = inner(can, "supportsActiveSteering") == "true" || (inner(can, "supportsInterrupt") == "true" && inner(can, "supportsSteeringByInterruptRestart") == "true")
+}
+
+/// What a queued message says: it has no item in the thread before its turn starts.
+priv fn App.hear_letter(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
+    let run = m.str_or("runId", "")?
+    let at = s.run_at(run)
+    if run.is_empty() || m.str_or("role", "")? != "user" || (at != std.u64.MAX && !s.talk_waits(run)) { return }
+    let raw = std.text.from_utf8_lossy(m.raw()?)
+    s.want_urls(raw)
+    s.talk.letters.insert(run, raw)
+}
+
+/// What a fork took over from the conversation it came from, and the line that says so. It stands before everything of its own.
+/// A side chat says it in one line instead.
+pub fn App.inherited(mut s: App, p: std.json.Cursor) -> Vec<Item> fails { std.json.Bad } {
+    let out: Vec<Item> = []
+    let me = s.thread_at(s.open)
+    if me != std.u64.MAX && s.threads[me].relation == "side" { return out }
+    let .Some(list) = p.opt_field("visibleTurnItems")? else { return out }
+    if list.kind()? is .Array {} else { return out }
+    while list.next_elem()? is .Some(v) {
+        if v.str_or("visibility", "local")? == "local" { continue }
+        let raw = std.text.from_utf8_lossy(v.field("item")?.raw()?)
+        s.app_from(json_text(raw, "id"), v.str_or("sourceThreadId", "")?, v.str_or("sourceItemId", "")?)
+        s.hear_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
+        let i = read_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
+        i.order = v.i64_or("position", 0)? - 1000000000
+        out.push(i)
+    }
+    out
+}
+
+pub fn App.hear_item(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    let raw = std.text.from_utf8_lossy(c.raw()?)
+    s.media_heard(raw)
+    s.allow_heard(raw)
+    s.squeeze_heard(raw)
+    if mcp_card(raw) { s.mcp_wants() }
+    if c.str_or("type", "")? == "user_message" { s.want_urls(raw); s.sender_heard(raw); let run = c.str_or("runId", "")?; for i in s.items { if i.run == run && i.kind == "user_message" { s.stale.push(i.id.clone()) } } }
+    if s.fact_of(raw) is .Some(f) { s.talk.facts.insert(id, f) }
+}
+
+pub fn first_upper(t: str) -> str {
+    let end: u64 = 0
+    for c in t.chars() { end = std.text.from_scalar(c).len(); break }
+    "${upper(t[0..end])}${t[end..t.len()]}"
+}
+
+priv fn work(icon: str, label: str, action: str, object: str, status: str, raw: str) -> Option<Fact> {
+    .Some(Fact { sort: .Work, icon: icon.clone(), tone: "", label: label.clone(), after: "", action: action.clone(), object: object.clone(), names: "", opens: true, status: status.clone(), raw: raw.clone() })
+}
+
+priv fn other(sort: Sort, icon: str, label: str, opens: bool, status: str, raw: str) -> Option<Fact> {
+    .Some(Fact { sort, icon: icon.clone(), tone: "", label: label.clone(), after: "", action: "", object: "", names: "", opens, status: status.clone(), raw: raw.clone() })
+}
+
+/// A tool's row that is called something else among others and while it runs.
+priv fn also(f: Option<Fact>, after: str, object: str) -> Option<Fact> {
+    let .Some(y) = f else { return .None }
+    let x = y.clone()
+    x.after = after.clone()
+    if !object.is_empty() { x.object = object.clone() }
+    .Some(x)
+}
+
+/// Reads an item. `.None` for the kinds the base draws itself.
+pub fn App.fact_of(s: App, raw: str) -> Option<Fact> {
+    let kind = field(raw, "type")
+    let status = field(raw, "status")
+    let title = field(raw, "title")
+    match kind {
+        "assistant_message" => .None,
+        "approval_request" => .None,
+        "user_message" => { if inner(raw, "attachments").len() > 2 || !inner(raw, "context").is_empty() || !inner(raw, "modelSwitch").is_empty() || field(raw, "inputIntent").contains("steer") || status == "failed" || !sender_of(raw).kind.is_empty() || inner(raw, "freshContext") == "true" || field(raw, "creationSource") == "provider" || raw.contains("](t3-c") { other(.Hidden, "", "", false, status, raw) } else { .None } },
+        "checkpoint" => other(.Hidden, "", "", false, status, raw),
+        "run_interrupt_request" => other(.Hidden, "", "", false, status, raw),
+        "command_execution" => {
+            let command = field(raw, "input")
+            if command == "Preparing workspace" { return other(.Hidden, "", "", false, status, raw) }
+            let state = tool_state(raw, status)
+            let what = field(raw, "description").trim().clone()
+            let live = if what.is_empty() && !command.trim().is_empty() { cmd_live(command, state) } else { "" }
+            if (state == "completed" || state == "idle") && cmd_failed(raw) { state = "failed" }
+            let label = if !what.is_empty() { "${match state { "running" => "Running · ", "failed" => "Failed · ", "declined" => "Declined · ", "stopped" => "Stopped · ", _ => "" }}$what" }
+                else if !command.trim().is_empty() { cmd_shown(command) }
+                else if title.is_empty() || one_of("Ran_command Run_command Command", tw_heading(title).replace(" ", "_")) { "${match state { "running" => "Running", "failed" => "Failed", "declined" => "Declined", "stopped" => "Stopped", _ => "Ran" }} command" }
+                else { first_upper(tw_heading(title)) }
+            also(work("terminal", label, "command", "", state, raw), live, "")
+        },
+        "file_change" => {
+            let state = tool_state(raw, status)
+            let all = members(inner(raw, "changes"))
+            let paths: Vec<str> = []
+            for x in all { let p = field(x, "path"); if !paths.contains(p) { paths.push(p) } }
+            if paths.is_empty() { paths.push(field(raw, "fileName")) }
+            let made = if all.is_empty() { field(raw, "operation") } else if all.len() > 1 { "" } else { match field(all[0], "operation") { "add" => "create", "added" => "create", "create" => "create", "modify" => "edit", "modified" => "edit", "update" => "edit", "edit" => "edit", _ => "" } }
+            if made == "edit" && !all.is_empty() { let was = field(all[0], "oldPath"); if !was.is_empty() && was != paths[0] { made = "" } }
+            let shown = s.short_path(paths[0])
+            if made != "create" && made != "edit" {
+                return also(work("square-pen", "Changed ${plural(paths.len(), "file")}", "edit", "", state, raw), if all.len() > 1 { "$shown +${all.len() - 1} more" } else { shown }, std.text.join(paths, "\n"))
+            }
+            let label = match state {
+                "running" => "${if made == "create" { "Creating" } else { "Editing" }} $shown",
+                "completed" => "${if made == "create" { "Created" } else { "Edited" }} $shown",
+                "failed" => "Failed to $made $shown",
+                "declined" => "Declined · $shown",
+                "stopped" => "Stopped · $shown",
+                _ => shown,
+            }
+            work("square-pen", label, "edit", paths[0], state, raw)
+        },
+        "file_search" => {
+            let said = search_said(raw)
+            let glob = "Searched files ${field(raw, "pattern")}"
+            work("search", if !title.is_empty() { title } else if said.is_empty() { "Searched files" } else { said }, if !field(raw, "pattern").is_empty() && (title == glob || title.starts_with("$glob in ")) { "files" } else { "code" }, "", tool_state(raw, status), raw)
+        },
+        "web_search" => {
+            let name = if title.is_empty() { "Web search" } else { title }
+            let words = std.text.join(members(inner(raw, "patterns")), ", ").trim().clone()
+            also(work("globe", name, "web", "", tool_state(raw, status), raw), if words.is_empty() || words.contains("\n") { "" } else { words }, "")
+        },
+        "reasoning" => {
+            let running = status == "running" || inner(raw, "streaming") == "true"
+            let text = field(raw, "text")
+            // A thought nobody has read yet says nothing, and one that comes later says so.
+            if text.trim().is_empty() && inner(raw, "textOmitted") != "true" { return other(.Hidden, "", "", false, status, raw) }
+            let said = thought_said(text)
+            also(work("brain", if !said.is_empty() { said } else if running { "Thinking" } else { "Thought" }, "think", "", if running { "running" } else { "completed" }, raw), "", thought_now(text))
+        },
+        "dynamic_tool" => s.fact_of_tool(raw, status, title),
+        "thread_created" => {
+            let f = other(.Work, "thread", "Created thread", false, status, raw)
+            if f is .Some(x) { let y = x.clone(); y.action = "thread-create"; y.object = "?"; return .Some(y) }
+            f
+        },
+        "notification" => {
+            let commands = field(inner(raw, "source"), "kind") == "command"
+            let done = field(raw, "outcome") == "completed"
+            let from = inner(raw, "source")
+            let y = Fact { sort: if commands && done { .Work } else { .Alone }, icon: notice_icon(field(raw, "outcome"), field(from, "kind")), tone: "text-foreground/80", label: field(raw, "summary"), after: "", action: "notice", object: std.text.join(members(inner(from, "taskIds")), "\n"), names: field(from, "childThreadId"), opens: !field(raw, "detail").is_empty(), status, raw: raw.clone() }
+            .Some(y)
+        },
+        "user_input_request" => {
+            if status == "waiting" || status == "pending" { return work("message-circle", if title.is_empty() { "Input requested" } else { title }, "tool", "", "running", raw) }
+            let given = inner(raw, "questionAnswer")
+            if given.is_empty() { return if status == "completed" { other(.Asked, "message-circle", "Input requested", false, status, raw) } else { other(.Alone, "message-circle", "Question dismissed", false, status, raw) } }
+            let asked = members(inner(raw, "questions"))
+            let words: Vec<str> = []
+            let said: Vec<str> = []
+            for q in asked { words.push(field(q, "question")); let a = answer_text(inner(inner(given, "answers"), field(q, "id"))); if !a.is_empty() { said.push(a) } }
+            let y = Fact { sort: .Asked, icon: "message-circle", tone: "", label: std.text.join(words, " · "), after: std.text.join(said, " · "), action: "", object: "", names: "", opens: true, status, raw: raw.clone() }
+            .Some(y)
+        },
+        "todo_list" => {
+            let steps = members(inner(raw, "steps"))
+            let done: u64 = 0
+            for x in steps { if field(x, "status") == "completed" { done += 1 } }
+            let y = Fact { sort: .Alone, icon: "list-todo", tone: "text-foreground/80", label: "Tasks $done/${steps.len()}${now_on(steps)}", after: "", action: "", object: "", names: "", opens: !steps.is_empty(), status, raw: raw.clone() }
+            .Some(y)
+        },
+        "proposed_plan" => other(.Plan, "", plan_title(field(raw, "markdown")), false, status, raw),
+        "system_notice" => {
+            let warns = field(raw, "level") == "warning" || field(raw, "level") == "error"
+            .Some(Fact { sort: .Alone, icon: if field(raw, "level") == "info" { "zap" } else { "circle-alert" }, tone: if warns { "font-medium text-warning-foreground" } else { "text-foreground/80" }, label: field(raw, "message"), after: "", action: "", object: "", names: "", opens: false, status, raw: raw.clone() })
+        },
+        "error" => {
+            let retry = inner(raw, "retry")
+            if !retry.is_empty() {
+                let said = retry_said(status, retry, field(inner(raw, "failure"), "class"))
+                return if status == "failed" { other(.Alone, "circle-alert", said, false, "failed", raw) } else { work("hammer", said, "retry", "", tool_state(raw, status), raw) }
+            }
+            let limit = field(inner(raw, "failure"), "class") == "usage_limit"
+            other(.Alone, "circle-alert", if limit { "Usage limit reached" } else if !title.is_empty() { title } else { "Provider error" }, false, "failed", raw)
+        },
+        "compaction" => other(.Alone, "minimize-2", match tool_state(raw, status) { "running" => "Compacting context", "failed" => "Context compaction failed", "stopped" => "Context compaction stopped", "declined" => "Context compaction stopped", _ => "Context compacted" }, false, status, raw),
+        "run_interrupt_result" => other(.Event, "circle-stop", "Run interrupted", false, status, raw),
+        "handoff" => other(.Event, "arrow-right-left", "Context handoff", false, status, raw),
+        "fork" => other(.Event, "git-fork", "Forked from conversation", false, status, raw),
+        "subagent" => also(other(.Agent, "bot", helper_name(title), false, status, raw), "", field(raw, "subagentId")),
+        "secret_request" => other(.Event, "key-round", field(raw, "label"), false, field(raw, "secretStatus"), raw),
+        "link_request" => other(.Event, "link", "Link a machine to this environment", false, field(raw, "linkStatus"), raw),
+        "handoff_request" => other(.Event, "arrow-right-left", "Move this thread to another machine?", false, field(raw, "handoffStatus"), raw),
+        "feedback_request" => other(.Event, "message-square-warning", field(inner(raw, "preview"), "title"), false, field(raw, "feedbackStatus"), raw),
+        // A kind this client does not know still says that something happened.
+        _ => { let y = Fact { sort: .Alone, icon: "circle-dot", tone: "", label: if title.is_empty() { first_upper(kind.replace("_", " ")) } else { title }, after: "", action: "", object: "", names: "", opens: false, status, raw: raw.clone() }; .Some(y) },
+    }
+}
+
+priv fn App.fact_of_tool(s: App, raw: str, said: str, title: str) -> Option<Fact> {
+    let status = tool_state(raw, said)
+    let name = field(raw, "toolName")
+    if status == "completed" && home_widget_in(raw) { return .Some(Fact { sort: .Alone, icon: "layout-grid", tone: "", label: "Home Screen widget", after: "", action: "widget", object: "", names: "", opens: false, status, raw: raw.clone() }) }
+    if tw_fact(if name.is_empty() { title } else { name }, status, raw) is .Some(f) { return .Some(f) }
+    let given = inner(raw, "input")
+    let low = if name.contains("__") || name.contains(".") || name.contains("/") { "" } else { lower(name).replace("_", "").replace("-", "").replace(" ", "") }
+    let label = first_upper(tw_heading(if !title.is_empty() { title } else if name.is_empty() { "Tool" } else { name }))
+    let from = inner(raw, "toolSource")
+    let source = field(from, "name")
+    let kind = field(from, "kind")
+    let surface = field(raw, "toolSurface")
+    let icon = "wrench"
+    let scripted = name == "js" || name == "cua_repl.js" || name == "node_repl.js"
+    if scripted {
+        let code = field(given, "code")
+        if surface.is_empty() && (name == "cua_repl.js" || code.contains("sky.") || code.contains("@oai/sky")) { surface = "computer" }
+        icon = "code-2"
+        let own = field(given, "title").trim().clone()
+        label = if !own.is_empty() { own } else if !title.is_empty() && lower(title) != "js" && lower(title) != lower(name) { title.clone() } else if surface == "computer" { "Computer use" } else { "Run JavaScript" }
+    }
+    if surface.is_empty() && (kind == "computer" || kind == "browser") { surface = kind.clone() }
+    if surface == "computer" && kind != "computer" { source = "Computer Use"; kind = "computer" }
+    if surface == "computer" || surface == "browser" { icon = "browser" }
+    if name == "Skill" && !field(given, "skill").trim().is_empty() { label = "Skill: ${field(given, "skill").trim()}" }
+    let act = "tool"
+    let object = ""
+    if low == "read" || low == "readfile" || !field(raw, "viewedImagePath").is_empty() {
+        act = "read"
+        let paths = given_paths("{\"input\":${if given.is_empty() { "null" } else { given }}}")
+        if paths.is_empty() { if field(raw, "viewedImagePath").is_empty() { label = "Read file" } }
+        else { label = "Read ${s.near_path(paths[0])}${if paths.len() > 1 { " +${paths.len() - 1} more" } else { "" }}" }
+        object = std.text.join(paths, "\n")
+        if icon == "wrench" { icon = "eye" }
+    } else if one_of("find grep glob rg ls", low) {
+        act = "code"
+        let words = search_said(given)
+        if !words.is_empty() { label = words }
+        icon = "search"
+    } else if one_of("terminal bash shell", low) { act = "command"; icon = "terminal" }
+    if !source.is_empty() { act = "${if kind == "integration" { "from:" } else { "with:" }}$source" }
+    work(icon, label, act, object, status, raw)
+}
+
+/// A path as a tool that read it shows it.
+priv fn App.near_path(s: App, path: str) -> str { if path.starts_with("${s.talk_root()}/") || !path.starts_with("/") { s.short_path(path) } else { path.clone() } }
+
+/// What a subagent is called: the last part of its path in words, or its title as it is.
+pub fn helper_name(title: str) -> str {
+    let t: str = if lower(first_part(title, 9)) == "subagent:" { title[9..title.len()].trim().clone() } else { title.clone() }
+    if t.is_empty() { return "Subagent" }
+    if !t.starts_with("/root/") { return t }
+    let out = ""
+    for w in base_of(if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t.clone() }).replace("_", " ").split(" ") { if !w.is_empty() { if !out.is_empty() { out.push(" ") }; out.push(first_upper(w)) } }
+    if out.is_empty() { t } else { out }
+}
+
+/// The step a list of tasks is on, after a dot.
+priv fn now_on(steps: Vec<str>) -> str {
+    for state in ["running", "in_progress", "pending"] { for x in steps { if field(x, "status") == state { return " · ${field(x, "text")}" } } }
+    ""
+}
+
+/// An answer as it reads: one text, or several with commas.
+pub fn answer_text(v: str) -> str {
+    if !v.starts_with("[") { return v.clone() }
+    let out = ""
+    for x in members(v) { if !out.is_empty() { out.push(", ") }; out.push(x) }
+    out
+}
+
+/// True when the event was one of these.
+pub fn App.talk_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if name == "layer-key" && s.kit.layer.starts_with("talk") { return s.layer_key(id) }
+    if !name.starts_with("talk") && !name.starts_with("menu-talk") { return false }
+    s.ask_event(name, id, value) || s.back_event(name, id) || s.agents_event(name, id) || s.kin_event(name, id) || s.queue_event(name, id, value) || s.row_event(name, id, value) || s.media_event(name, id, value) || s.scroll_event(name, id, value)
+}
+
+/// The answer to something asked with `App.ask("talk:...", ...)`, or one part of it when it streams.
+pub fn App.talk_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if kind.starts_with("talk:url:") {
+        s.talk.urls.insert(kind[9..kind.len()].clone(), v.str_or("relativeUrl", "")?)
+        for i in s.items { if i.kind == "user_message" { s.stale.push(i.id.clone()) } }
+    }
+    if kind == "talk:hosts" { s.hear_hosts(v)? }
+    if kind == "talk:host-stop" { s.talk.kin.halted = "" }
+    if kind.starts_with("talk:back:") { s.went_back(kind[10..kind.len()].clone()) }
+    if kind.starts_with("talk:fork:") { s.select(kind[10..kind.len()].clone()) }
+    if kind.starts_with("talk:echo:") { let id: str = kind[10..kind.len()].clone(); s.echo_heard(id, v)? }
+    if kind.starts_with("talk:setup:") { let id: str = kind[11..kind.len()].clone(); s.setup_heard(id, std.text.from_utf8_lossy(v.raw()?)) }
+    if kind == "talk:note:clones" { s.news_heard("clones", v)? }
+    if kind.starts_with("talk:out:") {
+        let id = kind[9..kind.len()].clone()
+        let item = std.text.from_utf8_lossy(v.raw()?)
+        s.talk.outs.insert(id.clone(), if inner(item, "item").is_empty() { item } else { inner(item, "item") })
+        s.stale.push(id)
+    }
+}
+
+/// Puts text in the message box.
+pub fn App.type_in(mut s: App, t: str) { s.draft = t.clone(); s.dom.tell('J', "talk-draft", t) }
+
+/// Paints this area's own regions. Called on every render, so skip what did not change.
+pub fn App.talk_paint(mut s: App) {
+    s.ask_paint()
+    s.now_paint()
+    s.rows_paint()
+    s.scroll_paint()
+}
+
+const SEND: str = "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground"
+
+/// The turn that can go on where it stopped, empty when none can.
+pub fn App.resumable(s: App) -> str {
+    let run = s.last_run()
+    let at = s.run_at(run)
+    if at == std.u64.MAX { return "" }
+    if s.runs[at].status == "interrupted" { return run }
+    if s.runs[at].status != "failed" { return "" }
+    for i in s.items { if i.run == run && i.kind == "error" && s.talk.facts.get_view(i.id) is .Some(f) { if field(inner(f.raw, "failure"), "class") == "usage_limit" { return run } } }
+    ""
+}
+
+/// The buttons at the end of the message box when this area has a say in them: answering, going on, keeping an edit.
+pub fn App.v_talk_send(s: App) -> str {
+    if s.asking() { return s.v_ask_send() }
+    ""
+}
+
+pub fn swap_icon(html: str, with: str) -> str {
+    let from = html.find("<svg") ?? html.len()
+    let to = html.find("</svg>") ?? html.len()
+    if from >= to { html.clone() } else { "${html[0..from]}$with${html[to + 6..html.len()]}" }
+}
+
+pub fn App.resume(mut s: App) {
+    let run = s.resumable()
+    let thread = s.open.clone()
+    if !run.is_empty() {
+        let id = "hemo-${s.nonce}-${s.next}"
+        s.command("message.dispatch", thread, ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$id\",\"text\":\"\",\"attachments\":[],\"manualContinuationOfRunId\":${quote(run)},\"dispatchMode\":{\"type\":\"start_immediately\"}")
+    }
+    if s.talk.held { s.command("queue.resume", thread, "") }
+}
+
+/// Sends what was typed when it is an answer, an edit of a queued message, or has to wait its turn.
+pub fn App.talk_send(mut s: App) -> bool {
+    if s.lost { return false }
+    if s.open.is_empty() { return s.own_order() }
+    if s.asking() { s.ask_next(); return true }
+    if s.talk.editing.is_empty() && (s.own_order() || s.files_wait()) { return true }
+    s.queue_send()
+}

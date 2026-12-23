@@ -1,0 +1,542 @@
+/// Pictures, video and sound in a thread: what a source may load, where it comes from, and what is known about it.
+///
+/// A view leaves a place for a medium with `Shot.place`. `App.media_paint` fills every place on the page,
+/// so a message that was settled long ago still goes from loading to shown.
+namespace hemo
+
+@derive(Copy)
+pub enum Medium { Picture, Video, Sound }
+
+/// Where a source points: nowhere it may load from, an address of its own, or a file of the thread's machine.
+@derive(Eq)
+pub enum Origin { Blocked, Direct { to: str }, File { path: str, inside: bool, part: str } }
+
+/// One medium as a view asks for it. `rem` is the most height it may take, `wide` and `tall` what the text asks for.
+pub struct Shot {
+    src: str, alt: str, wide: str, tall: str, dark: str, light: str
+    alone: bool, linked: bool, waits: bool, rem: i64
+    /// The size a tool wrote down, such as `640 400`.
+    size: str
+    /// How something a person sent is framed. Empty in text.
+    form: str
+}
+
+pub fn Shot.of(src: str, alt: str) -> Shot { Shot { src: src.clone(), alt: alt.clone(), wide: "", tall: "", dark: "", light: "", alone: false, linked: false, waits: false, rem: 30, size: "", form: "" } }
+
+priv const CUT: str = "\u{1f}"
+
+/// The place this medium takes on the page. Everything needed to draw it is in its name.
+pub fn Shot.place(s: Shot) -> str {
+    let name = "media:"
+    for t in [s.src.clone(), s.alt.clone(), s.wide.clone(), s.tall.clone(), s.dark.clone(), s.light.clone(), s.size.clone()] { name.push(t.replace(CUT, " ")); name.push(CUT) }
+    name.push("${if s.alone { "a" } else { "" }}${if s.linked { "l" } else { "" }}${if s.waits { "w" } else { "" }}$CUT${s.rem}$CUT${s.form}")
+    "<span class=\"contents\" data-r=\"${esc(name)}\"></span>"
+}
+
+priv fn shot_at(place: str) -> Shot {
+    let p: Vec<str> = []
+    let end = place.rfind("#") ?? place.len()
+    let body = place[6..end].clone()
+    for t in body.split(CUT) { p.push(t.clone()) }
+    while p.len() < 10 { p.push("") }
+    Shot { src: p[0].clone(), alt: p[1].clone(), wide: p[2].clone(), tall: p[3].clone(), dark: p[4].clone(), light: p[5].clone(), size: p[6].clone(), alone: p[7].contains("a"), linked: p[7].contains("l"), waits: p[7].contains("w"), rem: std.num.parse_i64(p[8]) ?? 30, form: p[9].clone() }
+}
+
+/// What is known about one medium. `path` or `raw` is what the server is asked for.
+pub struct Asset {
+    asked: i64, tries: i64, url: str, bad: bool, why: str
+    /// The browser showed it, or could not.
+    shown: bool, broken: bool
+    /// A sound: how far it is and how long, in tenths of a second.
+    plays: bool, part: i64, total: i64
+    wide: i64, tall: i64
+    /// The thread it belongs to and the resource the server is asked for. Empty for an address of its own.
+    wants: str, path: str, name: str, inside: bool, kind: Medium
+}
+
+/// A picture with an address of its own.
+pub fn Asset.own(url: str, name: str) -> Asset { Asset { asked: 0, tries: 0, url: url.clone(), bad: false, why: "", shown: false, broken: false, plays: false, part: 0, total: 0, wide: 0, tall: 0, wants: "", path: "", name: name.clone(), inside: false, kind: .Picture } }
+
+pub struct Media {
+    /// Where each medium stands in `all`, by its key.
+    keys: Map<str, u64>, all: Vec<Asset>, thread: str
+    /// Sizes messages came with, by the source as written.
+    sizes: Map<str, str>, dark: bool
+    /// The large preview: what it pages through and where it is.
+    list: Vec<str>, at: u64, open: bool, names: Vec<str>
+    /// The medium the menu is about.
+    menu: str
+    /// Messages whose files are all shown.
+    cards: Vec<str>
+    /// Messages too tall to show whole, and the ones the reader opened.
+    tall: Vec<str>, full: Vec<str>
+    sketches: Sketches
+    /// The colours the theme gave, by their role.
+    worn: Map<str, str>
+    /// What the machine calls showing a file in its folder. Empty when it cannot.
+    reveal: str
+    /// A changed file to scroll to once its turn's changes are there.
+    seek: str
+    /// The captured window whose words stand in place of its picture.
+    told: str
+    /// Titles of threads that are not in the list, whose agents wrote here.
+    senders: Map<str, str>
+    /// Replies that are drawn as ones with an insight.
+    lit: Vec<str>
+    /// The workflow the open thread runs, as the thread above tells it, for which thread and when it was asked.
+    flow: str, flow_of: str, flow_at: i64, flow_wait: bool
+}
+
+pub fn Media.new() -> Media { Media { keys: Map.new(), all: [], thread: "", sizes: Map.new(), dark: true, list: [], at: 0, open: false, names: [], menu: "", cards: [], tall: [], full: [], sketches: Sketches.new(), worn: Map.new(), reveal: "", seek: "", told: "", senders: Map.new(), lit: [], flow: "", flow_of: "", flow_at: 0, flow_wait: false } }
+
+// What may load
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The scheme an address starts with, in small letters. Empty when it has none.
+pub fn scheme_of(t: str) -> str {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ':' { return if i == 0 { "" } else { lower(t[0..i]) } }
+        if !(is_alpha(c) || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))) { return "" }
+        i += 1
+    }
+    ""
+}
+
+priv fn hex_digit(c: u8) -> i64 { if c >= '0' && c <= '9' { (c - 48u8).to_i64() } else if c >= 'a' && c <= 'f' { (c - 87u8).to_i64() } else if c >= 'A' && c <= 'F' { (c - 55u8).to_i64() } else { -1 } }
+
+/// Reads `%20` and the like. What is not two hex digits stays as written.
+pub fn percent_read(t: str) -> str {
+    if !t.contains("%") { return t.clone() }
+    let h = std.bytes.Bytes.with_capacity(t.len())
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '%' && i + 2 < t.len() {
+            let a = hex_digit(t.byte(i + 1))
+            let b = hex_digit(t.byte(i + 2))
+            if a >= 0 && b >= 0 { h.push_byte((a * 16 + b).to_u8()); i += 3; continue }
+        }
+        h.push_byte(t.byte(i))
+        i += 1
+    }
+    h.to_str() ?? t.clone()
+}
+
+/// `C:\` or `C:/`.
+priv fn has_drive(t: str) -> bool { t.len() > 2 && is_alpha(t.byte(0)) && t.byte(1) == ':' && (t.byte(2) == '/' || t.byte(2) == '\\') }
+
+/// The machine and share a network path starts with, such as `//host/share/`.
+priv fn share_of(path: str) -> str {
+    let p = path.replace("\\", "/")
+    if !p.starts_with("//") { return "" }
+    let a = p.find_from("/", 2) ?? p.len()
+    if a == 2 || a >= p.len() { return "" }
+    let b = p.find_from("/", a + 1) ?? p.len()
+    if b == a + 1 { "" } else { lower("${p[0..b]}/") }
+}
+
+/// Reads the source of an image. Only web addresses, data and files of the thread's machine load. A network
+/// path would sign in to another machine, so it loads only from the share the project is on.
+pub fn origin_of(src: str, root: str) -> Origin {
+    let t = src.trim()
+    if t.len() > 1 && t.starts_with("<") && t.ends_with(">") { t = t[1..t.len() - 1].trim() }
+    if t.is_empty() || t.starts_with("#") || t.starts_with("?") { return .Blocked }
+    let scheme = if has_drive(t) { "" } else { scheme_of(t) }
+    if scheme == "http" || scheme == "https" || scheme == "blob" { return .Direct { to: t } }
+    if scheme == "data" { return if medium_of(t) is .Some(_) { .Direct { to: t } } else { .Blocked } }
+    if t.starts_with("//") { return .Direct { to: "https:$t" } }
+    let from: u64 = 0
+    if scheme == "file" {
+        from = 5
+        if t[from..t.len()].starts_with("///") { from += 2 }
+        else if t[from..t.len()].starts_with("//localhost/") { from += 11 }
+    } else if !scheme.is_empty() { return .Blocked }
+    let end = t.len()
+    for mark in ["?", "#"] { let k = t.find_from(mark, from) ?? t.len(); if k < end { end = k } }
+    let hash = t.find_from("#", from) ?? t.len()
+    let part = t[hash..t.len()].clone()
+    let path = percent_read(t[from..end].clone())
+    if scheme == "file" && path.starts_with("/") && has_drive(path[1..path.len()].clone()) { path = path[1..path.len()].clone() }
+    if path.is_empty() || path.contains("\0") || path.starts_with("~/") || path.starts_with("~\\") { return .Blocked }
+    if path.starts_with("//") || path.starts_with("\\\\") {
+        let share = share_of(path)
+        return if share.is_empty() || share != share_of("$root/") { .Blocked } else { .File { path, inside: false, part } }
+    }
+    if path.starts_with("/") || has_drive(path) { return .File { path, inside: false, part } }
+    if scheme == "file" || root.is_empty() { return .Blocked }
+    let rest: str = path
+    while rest.starts_with("./") { rest = rest[2..rest.len()].clone() }
+    .File { path: "${if root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }}/$rest", inside: true, part }
+}
+
+priv const PICTURES: str = " apng avif bmp gif ico heic heif jfif jpeg jpg png svg tif tiff webp "
+priv const VIDEOS: str = " avi m2t m2ts m4v mkv mov mp4 ogv webm "
+priv const SOUNDS: str = " mp3 wav ogg oga flac aac m4a opus aiff weba "
+
+/// What a path or address holds, by its ending. `.None` when it is none of the three.
+pub fn medium_of(t: str) -> Option<Medium> {
+    let low = lower(t[0..if t.len() > 4096 { 64 } else { t.len() }])
+    if low.starts_with("data:") {
+        return if low.starts_with("data:image/") { .Some(.Picture) } else if low.starts_with("data:video/") { .Some(.Video) } else if low.starts_with("data:audio/") { .Some(.Sound) } else { .None }
+    }
+    let end = low.len()
+    for mark in ["?", "#"] { let k = low.find(mark) ?? low.len(); if k < end { end = k } }
+    let name = base_of(low[0..end].clone())
+    let dot = name.rfind(".") ?? name.len()
+    if dot + 1 >= name.len() { return .None }
+    let kind = " ${name[dot + 1..name.len()]} "
+    if PICTURES.contains(kind) { .Some(.Picture) } else if VIDEOS.contains(kind) { .Some(.Video) } else if SOUNDS.contains(kind) { .Some(.Sound) } else { .None }
+}
+
+/// The path of a picture a tool looked at, or nothing when it is no path of a picture.
+pub fn looked_at(path: str) -> str {
+    let t = path.trim()
+    if t.is_empty() || t.len() > 4096 || t.contains("\n") || t.contains("\r") { return "" }
+    let scheme = if has_drive(t) { "" } else { scheme_of(t) }
+    if !scheme.is_empty() && scheme != "file" { return "" }
+    if medium_of(t) is .Some(m) { if m is .Picture { return t } }
+    ""
+}
+
+/// A path written as a source: what an address reads as something else is spelled out.
+pub fn as_source(path: str) -> str { if path.starts_with("file:") { path.clone() } else { path.replace("%", "%25").replace("#", "%23").replace("?", "%3F") } }
+
+// What is known about it
+
+priv fn short_key(t: str) -> str {
+    if t.len() <= 400 { return t.replace("\n", "%0A") }
+    let h: u64 = 14695981039346656037
+    for i in 0..t.len() { h = (h ^ t.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    "${t[0..12]}…${t.len()}:$h"
+}
+
+/// The source to show under the theme in use.
+pub fn App.src_of(s: App, x: Shot) -> str {
+    let own = if s.media.dark { x.dark.clone() } else { x.light.clone() }
+    if own.is_empty() { x.src.clone() } else { own }
+}
+
+/// The key of what a shot shows, and the asset it stands for. `.None` when it may not load.
+pub fn App.asset_for(s: App, x: Shot) -> Option<(str, Asset)> {
+    let src = s.src_of(x)
+    let fresh = Asset.own("", "")
+    let thread = quote(s.open)
+    if src.starts_with("t3-tool:") {
+        let cut = src.rfind(":") ?? return .None
+        fresh.wants = "{\"_tag\":\"tool-output-image\",\"threadId\":$thread,\"itemId\":${quote(src[8..cut].clone())},\"index\":${src[cut + 1..src.len()]}}"
+        fresh.name = x.alt.clone()
+        return .Some(("${s.open} ${short_key(src)}", fresh))
+    }
+    if src.starts_with("t3-file:") {
+        fresh.wants = "{\"_tag\":\"attachment\",\"attachmentId\":${quote(src[8..src.len()].clone())}}"
+        fresh.name = x.alt.clone()
+        fresh.kind = medium_of(x.alt) ?? .Picture
+        return .Some((short_key(src), fresh))
+    }
+    match origin_of(src, s.talk_root()) {
+        .Blocked => .None,
+        .Direct { to } => {
+            fresh.url = to.clone()
+            fresh.kind = medium_of(to) ?? .Picture
+            fresh.name = if to.starts_with("data:") { x.alt.clone() } else { percent_read(web_name(to)) }
+            .Some((short_key(to), fresh))
+        },
+        .File { path, inside, part } => {
+            let .Some(kind) = medium_of(path) else { return .None }
+            fresh.kind = kind
+            fresh.wants = "{\"_tag\":\"media-file\",\"threadId\":$thread,\"path\":${quote(path)}${if inside && !(kind is .Sound) { ",\"hostOnly\":true" } else { "" }}}"
+            fresh.name = base_of(path.replace("\\", "/"))
+            fresh.inside = inside
+            fresh.path = path.clone()
+            // The part after `#` picks a view of an SVG. The file is the same.
+            .Some(("${s.open} ${short_key("$path$part")}", fresh))
+        },
+    }
+}
+
+priv fn web_name(to: str) -> str {
+    let end = to.len()
+    for mark in ["?", "#"] { let k = to.find(mark) ?? to.len(); if k < end { end = k } }
+    let from = (to.find("://") ?? 0) + 3
+    let slash = to.find_from("/", from) ?? end
+    if slash >= end { "" } else { base_of(to[0..end].clone()) }
+}
+
+/// The address the browser loads, on the machine that owns the thread. Empty until it is known.
+pub fn App.address(s: App, a: Asset) -> str { if a.wants.is_empty() || !a.url.starts_with("/") { a.url.clone() } else if s.talk.base.is_empty() { "" } else { "${s.talk.base}${a.url}" } }
+
+/// Fills every place, and asks for what has no address yet. Runs last in a render.
+pub fn App.media_paint(mut s: App) {
+    if s.media.thread != s.open {
+        // What failed gets another chance when the reader comes back.
+        s.media.thread = s.open.clone()
+        s.media.sketches.leave()
+        for i in 0..s.media.all.len() { if s.media.all[i].bad || s.media.all[i].broken { s.again(i) } }
+    }
+    s.flow_ask()
+    let places = s.dom.places.clone()
+    for p in places {
+        if p.starts_with(SKETCH) { s.sketch_paint(p); continue }
+        let x = shot_at(p)
+        if s.asset_for(x) is .Some((key, fresh)) { let i = s.keep(key, fresh); if !x.waits { s.want(key, i) } }
+        let html = s.v_shot(x)
+        s.dom.paint(p, if x.form == "given" { html.replace("inline-block! ", "inline-block! mb-1.5 ") } else { html })
+    }
+    s.media_view_paint()
+    s.seek_change()
+    s.sender_tasks()
+}
+
+/// Where the medium with this key stands. A new one is added.
+pub fn App.keep(mut s: App, key: str, fresh: Asset) -> u64 {
+    if s.media.keys.lookup(key) is .Some(i) { return i }
+    let i = s.media.all.len()
+    s.media.all.push(fresh.clone())
+    s.media.keys.insert(key.clone(), i)
+    i
+}
+
+/// Forgets that it failed, so it is asked for and loaded once more.
+pub fn App.again(mut s: App, i: u64) {
+    let a = s.media.all[i].clone()
+    a.bad = false; a.broken = false; a.shown = false; a.asked = 0; a.tries = 0; a.why = ""
+    if !a.wants.is_empty() { a.url = "" }
+    s.media.all[i] = move a
+}
+
+/// Asks for an address: the first time, when no answer came, and before the old one ends.
+pub fn App.want(mut s: App, key: str, i: u64) {
+    let a: view Asset = s.media.all[i]
+    if a.wants.is_empty() || a.bad || s.lost { return }
+    let old = s.now - a.asked
+    if !(a.asked == 0 || (a.url.is_empty() && old > 20000 && a.tries < 4) || (!a.url.is_empty() && old > 1800000)) { return }
+    let ask = a.wants.clone()
+    s.media.all[i].asked = s.now
+    s.media.all[i].tries += 1
+    let _ = s.ask("media:$key", "assets.createUrl", "{\"resource\":$ask}")
+}
+
+pub fn App.media_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    if kind.starts_with(FILE_ASK) { s.file_here(kind[FILE_ASK.len()..kind.len()].clone(), field(raw, "relativeUrl")); return }
+    if kind.starts_with(FLOW_ASK) { s.flow_answer(kind, raw); return }
+    if kind.starts_with(TITLE_ASK) { let id: str = kind[TITLE_ASK.len()..kind.len()].clone(); s.sender_named(id, field(raw, id)); return }
+    let .Some(i) = s.media.keys.lookup(kind[6..kind.len()].clone()) else { return }
+    let size = inner(raw, "imageDimensions")
+    s.media.all[i].url = field(raw, "relativeUrl")
+    s.media.all[i].bad = s.media.all[i].url.is_empty()
+    s.media.all[i].tries = 0
+    if number(size, "width") > 0 { s.media.all[i].wide = number(size, "width"); s.media.all[i].tall = number(size, "height") }
+}
+
+/// The request ended. True when it was refused: the place says so, not a notice over the page.
+pub fn App.media_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if exit.str_or("_tag", "")? != "Failure" { return false }
+    let raw = std.text.from_utf8_lossy(exit.raw()?)
+    if kind.starts_with(FILE_ASK) { s.say(if kind.starts_with("${FILE_ASK}web") { "Unable to open file in browser" } else { "Could not download file" }); return true }
+    let .Some(i) = s.media.keys.lookup(kind[6..kind.len()].clone()) else { return true }
+    if raw.contains("\"_tag\":\"Interrupt\"") { s.media.all[i].asked = 0; return true }
+    if s.media.all[i].url.is_empty() { s.media.all[i].bad = true }
+    if raw.contains("EnvironmentAuthorizationError") { s.media.all[i].why = "This connection cannot read host files. Pair again with a new link to view it." }
+    true
+}
+
+/// A message brings the sizes of its pictures, so their places are right before they load.
+pub fn App.media_heard(mut s: App, raw: str) {
+    if !raw.contains("\"mediaSizes\"") { return }
+    for (key, v) in json_each(inner(raw, "mediaSizes")) { if number(v, "width") > 0 { s.media.sizes.insert(key.clone(), "${number(v, "width")} ${number(v, "height")}") } }
+}
+
+// Pictures tools looked at or gave back
+
+/// The picture an item looked at, or nothing.
+pub fn picture_of(f: Fact) -> str {
+    let seen = looked_at(field(f.raw, "viewedImagePath"))
+    if !seen.is_empty() { seen } else if f.action == "read" { looked_at(f.object) } else { "" }
+}
+
+priv fn shot_of_tool(path: str, f: Fact, rem: i64) -> Shot {
+    let x = Shot.of(as_source(path), base_of(path.replace("\\", "/")))
+    let size = inner(f.raw, "viewedImageDimensions")
+    if number(size, "width") > 0 { x.size = "${number(size, "width")} ${number(size, "height")}" }
+    x.alone = true
+    x.rem = rem
+    x
+}
+
+/// Every picture the tools of one row looked at, once each. A read that still runs only holds the place.
+pub fn App.strip_of(s: App, part: Stretch) -> str {
+    let paths: Vec<str> = []
+    let shots: Vec<Shot> = []
+    for f in s.facts_of(part) {
+        if f.status == "failed" { continue }
+        let path = picture_of(f)
+        if path.is_empty() { continue }
+        let x = shot_of_tool(path, f, 10)
+        x.waits = f.status == "running" || f.status == "pending"
+        let at = paths.len()
+        for i in 0..paths.len() { if paths[i] == path { at = i } }
+        if at == paths.len() { paths.push(path); shots.push(move x); continue }
+        if !x.waits { shots[at].waits = false }
+        if !x.size.is_empty() { shots[at].size = x.size.clone() }
+    }
+    let html = v_strip_of(shots)
+    if html.is_empty() { "" } else { "<div class=\"pb-2\">$html</div>" }
+}
+
+/// The picture an opened row shows, large.
+pub fn App.v_looked(s: App, f: Fact) -> str {
+    let path = picture_of(f)
+    if path.is_empty() || f.status == "failed" || f.status == "running" { return "" }
+    "<div class=\"cursor-auto ms-1 mt-1\" data-image-gallery=\"\">${shot_of_tool(path, f, 16).place()}</div>"
+}
+
+priv fn image_block(b: str) -> bool {
+    if field(b, "type") != "image" { return false }
+    let from = inner(b, "source")
+    if from.starts_with("{") && field(from, "type") != "base64" { return false }
+    let mime = lower(if from.starts_with("{") { field(from, "media_type") } else { field(b, "mimeType") })
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+}
+
+priv fn blocks_of(output: str) -> Vec<str> {
+    if output.starts_with("[") { return members(output) }
+    let all = inner(output, "content")
+    if all.starts_with("[") { members(all) } else { [output.clone()] }
+}
+
+/// The pictures in what a tool gave back, by their number. At most eight.
+pub fn App.v_given(s: App, id: str, output: str) -> str {
+    let all = ""
+    let n: u64 = 0
+    let blocks = blocks_of(output)
+    let many: u64 = 0
+    for b in blocks { if many < 8 && image_block(b) { many += 1 } }
+    for b in blocks {
+        if n >= many || !image_block(b) { continue }
+        let x = Shot.of("t3-tool:$id:$n", "Tool output image")
+        x.alone = true
+        x.rem = 16
+        if n + 1 < many { x.form = "given" }
+        all.push(x.place())
+        n += 1
+    }
+    if all.is_empty() { "" } else { "<div data-image-gallery=\"\">$all</div>" }
+}
+
+/// What a tool gave back without its pictures. A list of texts reads as text.
+pub fn given_words(output: str) -> str {
+    let blocks = blocks_of(output)
+    let some = false
+    let left: u64 = 0
+    for b in blocks { if image_block(b) { some = true } }
+    if !some { return output.clone() }
+    let out = ""
+    for b in blocks {
+        if image_block(b) { left += 1; if left > 8 { out.push("[image]\n") }; continue }
+        let t = field(b, "text")
+        out.push(if t.is_empty() { b.clone() } else { t })
+        out.push("\n")
+    }
+    out.trim()
+}
+
+// What the reader does with it
+
+/// Which pictures stand together, as the page has them: the ones a preview pages through.
+priv fn App.media_near(mut s: App, value: str) {
+    s.media.list = []
+    s.media.names = []
+    s.media.at = 0
+    for l in value.split("\n") {
+        let cut = l.find("\t") ?? continue
+        // The pressed one is marked: the same picture may stand here twice.
+        let pressed = l.starts_with("*")
+        let key = l[if pressed { 1 } else { 0 }..cut].clone()
+        let .Some(i) = s.media.keys.lookup(key) else { continue }
+        if s.media.all[i].bad || s.media.all[i].broken { continue }
+        if pressed { s.media.at = s.media.list.len() }
+        s.media.list.push(key)
+        s.media.names.push(l[cut + 1..l.len()].clone())
+    }
+}
+
+priv fn App.media_show(mut s: App, key: str) {
+    if s.media.at >= s.media.list.len() || s.media.list[s.media.at] != key {
+        s.media.at = 0
+        for i in 0..s.media.list.len() { if s.media.list[i] == key { s.media.at = i } }
+    }
+    if s.media.list.is_empty() { return }
+    s.media.menu = ""
+    s.media.told = ""
+    s.show_layer("media:view", key)
+}
+
+priv fn App.media_step(mut s: App, by: u64) { let n = s.media.list.len(); if s.kit.layer == "media:view" && n > 1 { s.media.at = (s.media.at + by) % n } }
+
+pub fn App.media_on(mut s: App, name: str, id: str, value: str) -> bool {
+    if name == "layer-key" { return s.kit.layer.starts_with("media:") }
+    if name == "layer-close" && s.kit.layer == "media:view" && !s.media.menu.is_empty() { s.media.menu = ""; return true }
+    if !name.starts_with("media-") && name != "menu-media" && name != "menu-media-link" { return false }
+    if name == "media-link" || name == "media-web" || name.starts_with("media-link-") || name == "menu-media-link" { s.link_on(name, id); return true }
+    if name.starts_with("media-draw-") { s.sketch_on(name, id, value); return true }
+    let at = s.media.keys.lookup(if id.is_empty() { s.media.menu } else { id })
+    match name {
+        "media-dark" => { s.media.dark = value == "1" },
+        "media-near" => s.media_near(value),
+        "media-cards" => { if s.media.cards.contains(id) { s.media.cards.retain { c => c != id } } else { s.media.cards.push(id.clone()) }; s.stale.push(id.clone()) },
+        "media-tall" => { s.media.tall.retain { c => c != id }; if value == "1" { s.media.tall.push(id.clone()) }; s.stale.push(id.clone()) },
+        "media-run" => s.term_run("$id\r", false),
+        "media-full" => { if s.media.full.contains(id) { s.media.full.retain { c => c != id } } else { s.media.full.push(id.clone()) }; s.stale.push(id.clone()) },
+        "media-open" => s.media_show(id),
+        "media-before" => { let n = s.media.list.len(); if n > 0 { s.media_step(n - 1) } },
+        "media-after" => s.media_step(1),
+        "media-words" => { s.media.told = if s.media.told == id { "" } else { id.clone() } },
+        "media-close" => s.close_layer(),
+        "menu-media" => { if at is .Some(_) { s.media.menu = id.clone(); if s.kit.layer != "media:view" { s.show_layer("media:menu", id) } } },
+        "media-menu-close" => s.media_menu_off(),
+        _ => {
+            let .Some(i) = at else { return true }
+            let a = s.media.all[i].clone()
+            match name {
+                "media-loaded" => {
+                    s.media.all[i].shown = true
+                    s.media.all[i].broken = false
+                    if a.kind is .Sound { s.media.all[i].total = std.num.parse_i64(value) ?? 0 }
+                },
+                "media-failed" => { s.media.all[i].broken = true; s.media.all[i].shown = false; s.media.all[i].plays = false },
+                "media-sound" => {
+                    let cut = value.find(" ") ?? value.len()
+                    s.media.all[i].plays = value[0..cut] == "1"
+                    s.media.all[i].part = std.num.parse_i64(value[if cut < value.len() { cut + 1 } else { cut }..value.len()]) ?? 0
+                },
+                "media-play" => s.dom.tell('J', "media-play", id),
+                "media-retry" => s.again(i),
+                "media-file" => { let near = s.within(a.path); s.media_done(); s.panel_show("file:${if near.is_empty() { a.path } else { near }}") },
+                "media-path" => { s.dom.tell('Y', a.path, ""); s.media_menu_off() },
+                "media-near-path" => { s.dom.tell('Y', s.within(a.path), ""); s.media_menu_off() },
+                "media-url" => { s.dom.tell('Y', a.url, ""); s.media_menu_off() },
+                "media-save" => { s.dom.tell('J', "media-save", "${s.address(a)}\n${save_name(a)}"); s.media_menu_off() },
+                "media-copy" => { s.dom.tell('J', "media-copy", s.address(a)); s.media_menu_off() },
+                "media-attach" => { s.dom.tell('J', "media-attach", "${s.address(a)}\n${save_name(a)}"); s.close_layer() },
+                _ => {},
+            }
+        },
+    }
+    true
+}
+
+pub fn App.media_menu_off(mut s: App) { s.media.menu = ""; if s.kit.layer == "media:menu" { s.close_layer() } }
+
+priv fn App.media_done(mut s: App) { s.media.menu = ""; if s.kit.layer.starts_with("media:") { s.close_layer() } }
+
+priv fn save_name(a: Asset) -> str { if !a.path.is_empty() { base_of(a.path.replace("\\", "/")) } else if a.name.trim().is_empty() { if a.kind is .Video { "video.mp4" } else { "image.png" } } else { a.name.clone() } }
+
+/// Tells the shell when the preview opened or closed, so it can hold the keys and give the focus back.
+priv fn App.media_view_paint(mut s: App) {
+    let open = s.kit.layer == "media:view"
+    if !s.kit.layer.starts_with("media:") { s.media.menu = "" }
+    if open != s.media.open { s.media.open = open; s.dom.tell('J', "media-view", if open { "1" } else { "" }) }
+}

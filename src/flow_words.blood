@@ -1,0 +1,300 @@
+/// What a run is doing in words, and its steps as the story of the run: what took time or involved someone, with the quick steps between folded.
+namespace hemo
+
+// Times
+
+/// "300ms", "1.4s", "12s", "2m 5s", "1h 2m 3s".
+pub fn flow_long(ms: i64) -> str {
+    if ms < 0 { return "0ms" }
+    if ms < 1000 { return "${if ms < 1 { 1 } else { ms }}ms" }
+    if ms < 10000 { let t = (ms + 50) / 100; return if t % 10 == 0 { "${t / 10}s" } else { "${t / 10}.${t % 10}s" } }
+    let s = (ms + 500) / 1000
+    if s < 60 { return "${s}s" }
+    let (h, m, r) = (s / 3600, s % 3600 / 60, s % 60)
+    if h == 0 { "${m}m ${r}s" } else if m > 0 { "${h}h ${m}m ${r}s" } else if r > 0 { "${h}h ${r}s" } else { "${h}h" }
+}
+
+/// A step's time in one shape down a column: 0.3s, 9.7s, 12s, then minutes.
+pub fn flow_took(ms: i64) -> str {
+    if ms < 9950 && ms % 1000 != 0 { let t = ((if ms < 100 { 100 } else { ms }) + 49) / 100; return "${t / 10}.${t % 10}s" }
+    let s = (ms + 500) / 1000
+    if s < 60 { "${s}s" } else { flow_long(ms) }
+}
+
+/// A time that still counts is told to the second: its tenths would only flicker.
+pub fn flow_whole(ms: i64) -> i64 { let s = (ms + 500) / 1000 * 1000; if s < 1000 { 1000 } else { s } }
+
+pub fn flow_nth(n: i64) -> str {
+    let end = if n % 100 >= 11 && n % 100 <= 13 { "th" } else { match n % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" } }
+    "$n$end try"
+}
+
+// A run in words
+
+/// A run's state as one word, and its tone: input, failed, working, quiet or done.
+pub fn FlowPage.state(f: FlowPage, i: u64) -> (str, str) {
+    let r: view FlowRun = f.runs[i]
+    if f.asked.contains(r.id) { return ("Needs you", "input") }
+    match r.status {
+        "paused" => ("Paused", "failed"),
+        "completed" => ("Done", "done"),
+        "stopped" => ("Stopped", "quiet"),
+        "skipped" => ("Skipped", "quiet"),
+        "cancelled" => ("Cancelled", "quiet"),
+        _ => {
+            // Something below it holds it up: that is said over what it does meanwhile.
+            if f.kids.lookup(r.id) is .Some(list) { for k in list { if f.needs(k) { return ("Needs you", "input") } } }
+            if r.status == "running" || r.detail.starts_with("agent ") { ("Working", "working") }
+            else if r.detail.starts_with("sleep ") { ("Sleeping", "quiet") }
+            else if r.detail.starts_with("queue ") { ("Queued", "quiet") }
+            else { ("Waiting", "quiet") }
+        },
+    }
+}
+
+/// What a run is doing in a few words, the tone, and since when: the step it is on while it works, else its state.
+pub fn FlowPage.phase(f: FlowPage, i: u64, now: i64) -> (str, str, i64) {
+    let r: view FlowRun = f.runs[i]
+    let (word, tone) = f.state(i)
+    let on = r.ended == 0 && !r.at.is_empty() && tone == "working"
+    let last = if r.at_ms > r.updated { r.at_ms } else { r.updated }
+    let text = if on { r.at.replace("-", " ").replace("_", " ") } else { word }
+    let since = if r.ended > 0 { r.ended } else if on { r.at_ms } else { r.updated }
+    // Past a quarter of an hour without a change, a run that says it works is worth a second look.
+    if r.ended == 0 && tone == "working" && now - last > 900000 { return ("$text · may be stalled", "input", since) }
+    (text, tone, since)
+}
+
+priv fn first_line(t: str) -> str { let x = t.trim(); x[0..x.find("\n") ?? x.len()].trim().clone() }
+
+/// Every run under this one, parents first.
+priv fn FlowPage.under(f: FlowPage, i: u64, mut out: Vec<u64>) { if f.kids.lookup(f.runs[i].id) is .Some(list) { for k in list { out.push(k); f.under(k, mut out) } } }
+
+/// What a run is at right now, as the line under its title.
+pub fn FlowPage.now(f: FlowPage, i: u64) -> str {
+    let r: view FlowRun = f.runs[i]
+    let detail = r.detail.trim().clone()
+    if f.asked.lookup(r.id) is .Some(list) { let t = f.asks[list[0]].title.clone(); return if list.len() > 1 { "Asks: $t and ${list.len() - 1} more" } else { "Asks: $t" } }
+    match r.status {
+        "paused" => if detail.is_empty() { "A step failed" } else { first_line(detail) },
+        "completed" => { let l = flow_lines(r.result); if l.is_empty() { "Finished" } else { first_line(if l[0].0.is_empty() { l[0].1.clone() } else { "${l[0].0}: ${l[0].1}" }) } },
+        "stopped" | "skipped" | "cancelled" => if detail.is_empty() { "Ended early" } else { first_line(detail) },
+        _ => {
+            let below: Vec<u64> = []
+            f.under(i, mut below)
+            for k in below { if f.asked.contains(f.runs[k].id) || f.runs[k].status == "paused" { return "${f.runs[k].title}: ${f.now(k)}" } }
+            if r.status == "running" { return "Running its own steps" }
+            if detail.starts_with("agent ") { return "${detail[6..detail.len()]} is working" }
+            if detail.starts_with("sleep ") { return "Sleeping at ${detail[6..detail.len()]}" }
+            if detail.starts_with("queue ") { return "Queued for ${detail[6..detail.len()]}" }
+            let open: Vec<u64> = [k for k in below if f.runs[k].ended == 0]
+            if open.len() == 1 { "Runs ${f.runs[open[0]].title}" } else if open.len() > 1 { "${open.len()} runs under way" } else if detail.is_empty() { "Waiting" } else { "Waiting for $detail" }
+        },
+    }
+}
+
+/// A result as lines a person can read: a sentence without a name, or the fields of an object.
+pub fn flow_lines(raw: str) -> Vec<(str, str)> {
+    let v = raw.trim()
+    if v.is_empty() || v == "null" { return [] }
+    if v.starts_with("\"") { return [("", unquoted(v))] }
+    if !v.starts_with("{") { return [("", v.clone())] }
+    [(k.clone(), if x.starts_with("\"") { unquoted(x) } else { x.clone() }) for (k, x) in json_each(v)]
+}
+
+/// Two letters and one of five colours for a workflow, the same every time.
+pub fn flow_chip(name: str) -> (str, u64) {
+    let words: Vec<str> = []
+    let word = ""
+    let sum: u64 = 0
+    for c in name.chars() {
+        let n = c.to_u64()
+        sum = (sum * 31 + n) % 9973
+        if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n >= 192 { word.push_char(c) } else if !word.is_empty() { words.push(word); word = "" }
+    }
+    if !word.is_empty() { words.push(word) }
+    let letters = ""
+    if words.len() > 1 { for w in [words[0].clone(), words[1].clone()] { for c in w.chars() { letters.push_char(c); break } } }
+    else { let n: i64 = 0; for c in (if words.is_empty() { name.clone() } else { words[0].clone() }).chars() { if n < 2 { letters.push_char(c) }; n += 1 } }
+    (upper(letters), sum % 5)
+}
+
+// The steps
+
+/// A step that took time or involved someone. `child` is the run it started and waited for; `thread` its agent, on `host` when that is another machine.
+pub struct FlowBeat { kind: str, name: str, status: str, tries: i64, detail: str, result: str, said: str, ahead: i64, from: i64, to: i64, thread: str, host: str, child: str, child_title: str, child_flow: str, both: bool }
+
+/// A row of the story: "one" step, steps "together", or "quick" ones folded.
+pub struct FlowPart { kind: str, beats: Vec<FlowBeat>, from: i64, to: i64 }
+
+priv fn FlowBeat.open_end(b: FlowBeat) -> i64 { if b.status == "running" { 9000000000000000 } else { b.to } }
+
+/// The steps of a run as it is read. `whole` is the run as the server tells it by itself.
+pub fn flow_parts(whole: str, run: FlowRun, kids: Vec<FlowRun>, clock: i64) -> Vec<FlowPart> {
+    let kin: Map<str, FlowRun> = Map.new()
+    for k in kids { if k.parent == run.id && !k.step.is_empty() { kin.insert(k.step.clone(), k.clone()) } }
+    let steps = flow_list_of(json_at(whole, "steps"))
+    // The page's clock can be behind. Now is never before anything the run has done.
+    let now = if clock > run.started { clock } else { run.started }
+    for x in steps { for k in ["startedAt", "endedAt"] { let t = iso_ms(json_text(x, k)); if t > now { now = t } } }
+    let line: Vec<FlowPart> = []
+    let quick: Vec<FlowBeat> = []
+    for x in steps {
+        let (kind, name, status) = (json_text(x, "kind"), json_text(x, "name"), json_text(x, "status"))
+        // The step that started another run is told by the wait that follows it.
+        if kind == "step" && name.ends_with("/start") && kin.contains(name[0..name.len() - 6]) { continue }
+        let from = iso_ms(json_text(x, "startedAt"))
+        let end = json_text(x, "endedAt")
+        let to = if end.is_empty() { now } else { iso_ms(end) }
+        let ahead = json_at(x, "ahead")
+        let b = FlowBeat { kind: kind.clone(), name: name.clone(), status: status.clone(), tries: json_i64(x, "attempts"), detail: json_text(x, "detail"), result: json_at(x, "result"), said: json_text(x, "said"), ahead: if ahead.is_empty() { 0 } else { json_i64(x, "ahead") }, from, to: if to < from { from } else { to }, thread: json_text(x, "threadId"), host: json_text(x, "environmentId"), child: "", child_title: "", child_flow: "", both: false }
+        if (kind == "step" || kind == "queue") && status == "completed" && b.tries <= 1 && to - from < 1000 { quick.push(move b); continue }
+        if !quick.is_empty() { line.push(FlowPart { kind: "quick", from: quick[0].from, to: quick[quick.len() - 1].to, beats: quick.clone() }); quick = [] }
+        if kind == "wait" { if kin.lookup(name) is .Some(k) { b.kind = "run"; b.child = k.id.clone(); b.child_title = k.title.clone(); b.child_flow = k.flow.clone() } }
+        line.push(FlowPart { kind: "one", from: b.from, to: b.to, beats: [b.clone()] })
+    }
+    if !quick.is_empty() { line.push(FlowPart { kind: "quick", from: quick[0].from, to: quick[quick.len() - 1].to, beats: quick.clone() }) }
+    for i in 0..line.len() { if line[i].kind == "one" { for k in 0..line.len() { if k != i && line[k].kind == "one" && line[i].beats[0].from < line[k].beats[0].open_end() && line[k].beats[0].from < line[i].beats[0].open_end() { line[i].beats[0].both = true } } } }
+    // Steps that overlapped become one row, so two at once do not look like one after the other.
+    let out: Vec<FlowPart> = []
+    let until: i64 = 0
+    let join = false
+    for p in line {
+        if p.kind == "quick" { out.push(p.clone()); join = false; continue }
+        let b = p.beats[0].clone()
+        let at = out.len()
+        if join && b.both && b.from < until {
+            out[at - 1].kind = "together"
+            if b.from < out[at - 1].from { out[at - 1].from = b.from }
+            if b.to > out[at - 1].to { out[at - 1].to = b.to }
+            if b.open_end() > until { until = b.open_end() }
+            out[at - 1].beats.push(move b)
+        } else { until = b.open_end(); out.push(p.clone()); join = true }
+    }
+    out
+}
+
+pub fn flow_beats(parts: Vec<FlowPart>) -> Vec<FlowBeat> { let out: Vec<FlowBeat> = []; for p in parts { if p.kind != "quick" { for b in p.beats { out.push(b.clone()) } } }; out }
+
+/// The step a paused run stopped at: the last that failed, unless the run went on after it.
+pub fn flow_stuck(parts: Vec<FlowPart>, status: str) -> str {
+    if status != "paused" { return "" }
+    let name = ""
+    let to: i64 = 0
+    for b in flow_beats(parts) { if b.status == "failed" { name = b.name.clone(); to = b.to } }
+    if name.is_empty() { return "" }
+    for p in parts { for b in p.beats { if b.name != name && b.from >= to { return "" } } }
+    name
+}
+
+/// What a person answered with: choice, reason, who, which sign-in, when. An empty choice is no answer.
+pub fn flow_said(raw: str) -> (str, str, str, str, i64) {
+    if !raw.starts_with("{") || !json_at(raw, "choice").starts_with("\"") { return ("", "", "", "", 0) }
+    let at = json_text(raw, "answeredAt")
+    (json_text(raw, "choice"), json_text(raw, "reason").trim().clone(), json_text(raw, "answeredBy"), json_text(raw, "answeredBySession"), if at.is_empty() { 0 } else { iso_ms(at) })
+}
+
+/// What an agent has to say for itself: its words, or the longest prose of its result, and the short facts of its result.
+pub fn flow_told(b: FlowBeat) -> (str, Vec<(str, str)>) {
+    let said = b.said.trim().clone()
+    if b.result.starts_with("\"") { return (if said.is_empty() { unquoted(b.result).trim().clone() } else { said }, []) }
+    if !b.result.starts_with("{") { return (said, []) }
+    let facts: Vec<(str, str)> = []
+    let most: u64 = 79
+    let kept = !said.is_empty()
+    for (k, v) in json_each(b.result) {
+        if !kept && v.starts_with("\"") { let t = unquoted(v); if t.trim().len() > most { most = t.trim().len(); said = t.trim().clone() } }
+        if facts.len() < 6 { let t = flow_fact(v); if !t.is_empty() { facts.push((flow_key(k), t)) } }
+    }
+    (said, facts)
+}
+
+/// A field's name as words: "testsPassed" is "tests passed".
+priv fn flow_key(k: str) -> str {
+    let out = ""
+    let low = false
+    for c in k.chars() {
+        let n = c.to_u64()
+        if n == 95 || n == 45 { if !out.ends_with(" ") { out.push(" ") }; low = false; continue }
+        if low && n >= 65 && n <= 90 { out.push(" ") }
+        low = (n >= 97 && n <= 122) || (n >= 48 && n <= 57)
+        out.push_char(c)
+    }
+    lower(out)
+}
+
+priv fn flow_fact(v: str) -> str {
+    if v == "true" { return "yes" }
+    if v == "false" { return "no" }
+    if v.starts_with("\"") { let t = unquoted(v).trim().clone(); return if t.len() <= 48 && !t.contains("\n") { t } else { "" } }
+    if v.starts_with("[") {
+        let all = [flow_fact(x) for x in flow_list_of(v)]
+        if all.is_empty() || all.len() > 4 { return "" }
+        for x in all { if x.is_empty() { return "" } }
+        let t = joined(all, ", ")
+        return if t.len() <= 48 { t } else { "" }
+    }
+    if v.starts_with("{") || v == "null" { "" } else { v.clone() }
+}
+
+/// The start of what an agent said, cut where a paragraph ends so no code block is left half open. Empty when all of it fits.
+pub fn flow_start(said: str, most: u64) -> str {
+    let t = said.replace("\r\n", "\n")
+    if t.len() <= most { return "" }
+    let kept = ""
+    let part = ""
+    let fence = false
+    for l in "$t\n".split("\n") {
+        if l.trim().starts_with("```") || l.trim().starts_with("~~~") { fence = !fence }
+        if !l.trim().is_empty() || fence { if !part.is_empty() { part.push("\n") }; part.push(l); continue }
+        if part.is_empty() { continue }
+        if !kept.is_empty() && kept.len() + part.len() + 2 > most { part = ""; break }
+        if !kept.is_empty() { kept.push("\n\n") }
+        kept.push(part)
+        part = ""
+    }
+    if kept.is_empty() { kept = part }
+    if kept.len() > most * 2 {
+        // One paragraph that runs on is cut at a word.
+        let cut: u64 = 0
+        for i in 0..most { if kept.byte(i) == ' ' { cut = i } }
+        if cut == 0 { cut = most; while cut > 0 && kept.byte(cut) >= 128u8 && kept.byte(cut) < 192u8 { cut -= 1 } }
+        kept = "${kept[0..cut]}…"
+    }
+    if kept == t.trim() { "" } else { kept }
+}
+
+/// The first sentence of a reply as one line of plain text: headings, tables and code blocks are skipped, marks are taken off.
+pub fn flow_line(t: str) -> str {
+    let fence = false
+    let line = ""
+    for l in t.split("\n") {
+        let x = l.trim()
+        if x.starts_with("```") || x.starts_with("~~~") { fence = !fence; continue }
+        if fence || x.is_empty() || x.starts_with("#") || x.starts_with("|") { continue }
+        line = x.clone()
+        break
+    }
+    while line.starts_with(">") { line = line[1..line.len()].trim().clone() }
+    if line.starts_with("- ") || line.starts_with("* ") { line = line[2..line.len()].trim().clone() }
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) >= '0' && line.byte(n) <= '9' { n += 1 }
+    if n > 0 && line[n..line.len()].starts_with(". ") { line = line[n + 2..line.len()].trim().clone() }
+    let out = ""
+    let code = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == '`' { code = !code; i += 1; continue }
+        if !code {
+            if c == '*' && i + 1 < line.len() && line.byte(i + 1) == '*' { i += 2; continue }
+            // A link reads as its words.
+            if c == '[' { let end = line[i..line.len()].find("](") ?? 0; let shut = if end > 0 { line[i + end..line.len()].find(")") ?? 0 } else { 0 }; if shut > 0 { let said: str = line[i + 1..i + end].clone(); out.push(said.replace("`", "")); i += end + shut + 1; continue } }
+            if (c == '.' || c == '!' || c == '?') && (i + 1 == line.len() || line.byte(i + 1) == ' ') { out.push(line[i..i + 1]); return out }
+        }
+        let w: u64 = if c < 128u8 { 1 } else if c < 224u8 { 2 } else if c < 240u8 { 3 } else { 4 }
+        out.push(line[i..i + w])
+        i += w
+    }
+    out
+}

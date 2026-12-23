@@ -1,0 +1,800 @@
+/// Theme files: reading and writing them, names and ids, themes of VS Code, and packages of Open VSX. The rules are T3's
+/// (themeFile.ts, vscodeThemeImport.ts, openVsxThemes.ts). A theme is kept as JSON: id, label, appearance, colors, and
+/// what else it has. What reads one gives the theme and, when that is empty, why not.
+namespace hemo
+
+// JSON as people write it
+
+struct Tidy { t: str, at: u64, out: str, bad: bool }
+
+priv fn Tidy.now(p: Tidy) -> u8 { if p.at < p.t.len() { p.t.byte(p.at) } else { 0u8 } }
+
+priv fn Tidy.gap(mut p: Tidy) {
+    while p.at < p.t.len() {
+        let c = p.now()
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { p.at += 1 }
+        else if c == '/' && p.t[p.at..p.t.len()].starts_with("//") { p.at = p.t.find_from("\n", p.at) ?? p.t.len() }
+        else if c == '/' && p.t[p.at..p.t.len()].starts_with("/*") { let end = p.t.find_from("*/", p.at + 2) ?? p.t.len(); if end == p.t.len() { p.bad = true; p.at = end } else { p.at = end + 2 } }
+        else { return }
+    }
+}
+
+priv fn Tidy.word(mut p: Tidy) {
+    let from = p.at
+    p.at += 1
+    while p.at < p.t.len() {
+        let c = p.now()
+        if c == '"' { p.at += 1; p.out.push(p.t[from..p.at]); return }
+        if c < 32u8 { p.bad = true; return }
+        if c == '\\' {
+            p.at += 1
+            let e = p.now()
+            if e == 'u' { if p.at + 4 >= p.t.len() { p.bad = true; return }; for i in p.at + 1..p.at + 5 { let h = p.t.byte(i); if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) { p.bad = true; return } } }
+            else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') { p.bad = true; return }
+        }
+        p.at += 1
+    }
+    p.bad = true
+}
+
+priv fn Tidy.digits(mut p: Tidy) { let from = p.at; while p.now() >= '0' && p.now() <= '9' { p.at += 1 }; if p.at == from { p.bad = true } }
+
+priv fn Tidy.value(mut p: Tidy, deep: i64) {
+    p.gap()
+    if p.bad || deep > 200 { p.bad = true; return }
+    let c = p.now()
+    if c == '"' { p.word(); return }
+    if c == '{' || c == '[' {
+        let end: u8 = if c == '{' { '}' } else { ']' }
+        p.out.push(if c == '{' { "{" } else { "[" })
+        p.at += 1
+        let first = true
+        loop {
+            p.gap()
+            if p.bad { return }
+            if p.now() == end && p.at < p.t.len() { p.at += 1; break }
+            if !first { p.out.push(",") }
+            first = false
+            if c == '{' { if p.now() != '"' { p.bad = true; return }; p.word(); p.gap(); if p.bad || p.now() != ':' { p.bad = true; return }; p.at += 1; p.out.push(":") }
+            p.value(deep + 1)
+            p.gap()
+            if p.bad { return }
+            // A comma may stand before the end, but nothing else may.
+            if p.now() == ',' { p.at += 1 } else if p.now() != end { p.bad = true; return }
+        }
+        p.out.push(if c == '{' { "}" } else { "]" })
+        return
+    }
+    for w in ["true", "false", "null"] { if p.t[p.at..p.t.len()].starts_with(w) { p.at += w.len(); p.out.push(w); return } }
+    let from = p.at
+    if p.now() == '-' { p.at += 1 }
+    if p.now() == '0' { p.at += 1 } else { p.digits() }
+    if p.now() == '.' { p.at += 1; p.digits() }
+    if p.now() == 'e' || p.now() == 'E' { p.at += 1; if p.now() == '+' || p.now() == '-' { p.at += 1 }; p.digits() }
+    if !p.bad { p.out.push(p.t[from..p.at]) }
+}
+
+/// The same JSON without comments and commas too many, or nothing when it is none.
+pub fn jsonc(source: str) -> str {
+    let p = Tidy { t: source.clone(), at: 0, out: "", bad: false }
+    p.value(0)
+    p.gap()
+    if p.bad || p.at < p.t.len() { "" } else { p.out.clone() }
+}
+
+// Names and ids
+
+priv const RESERVED_IDS: str = "system light dark t3-chat grove ocean ember iris t3-chat-dark t3-grove t3-ocean t3-ember t3-iris"
+
+pub fn theme_reserved(id: str) -> bool { one_of(RESERVED_IDS, id) }
+
+/// Length as T3 counts it.
+priv fn units_of(t: str) -> i64 { let n: i64 = 0; for c in t.chars() { n += if c > 0xffffu32 { 2i64 } else { 1i64 } }; n }
+
+priv fn is_theme_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 48 || id.starts_with("-") { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
+}
+
+/// A letter or number the short form of a name would lose.
+priv fn far_letter(c: u32) -> bool {
+    if c < 0x370u32 { return c == 0xb5u32 || c == 0xb2u32 || c == 0xb3u32 || c == 0xb9u32 || (c >= 0xbcu32 && c <= 0xbeu32) }
+    for (from, to) in [(0x1d00u32, 0x1dbfu32), (0x1e00u32, 0x1effu32), (0x2000u32, 0x245fu32), (0x249cu32, 0x2bffu32), (0x2c60u32, 0x2c7fu32), (0x2e00u32, 0x3004u32), (0x3008u32, 0x3020u32), (0xa720u32, 0xa7ffu32), (0xe000u32, 0xf8ffu32), (0xfb00u32, 0xfb06u32), (0xfe00u32, 0xfe6fu32), (0xff00u32, 0xff0fu32), (0xff1au32, 0xff65u32), (0x1f000u32, 0x1faffu32), (0xe0000u32, 0xfffffu32)] { if c >= from && c <= to { return false } }
+    true
+}
+
+priv fn name_slug(low: str) -> str {
+    let out = ""
+    for c in low.chars() { if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) { out.push(std.text.from_scalar(c)) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") } }
+    if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// The id a name gives. Names in other scripts would all be the same, so theirs is a number made of them.
+pub fn theme_id_of(name: str) -> str {
+    let low = lower(name.trim())
+    if low.is_empty() { return "custom-theme" }
+    let slug = name_slug(low)
+    let far = false
+    for c in low.chars() { if far_letter(c) { far = true } }
+    if !slug.is_empty() && !far { return slug[0..if slug.len() > 48 { 48u64 } else { slug.len() }].clone() }
+    let hash: u64 = 2166136261
+    for c in low.chars() {
+        let part: Vec<u64> = if c > 0xffffu32 { let x = c.to_u64() - 65536; [55296 + x / 1024, 56320 + x % 1024] } else { [c.to_u64()] }
+        for u in part { hash = ((hash ^ u) * 16777619) & 4294967295 }
+    }
+    let code = ""
+    while hash > 0 || code.is_empty() { let d = hash % 36; code = "${"0123456789abcdefghijklmnopqrstuvwxyz"[d..d + 1]}$code"; hash /= 36 }
+    let out = "theme-$code"
+    let room = 47 - out.len()
+    let tail: str = if slug.len() > room { slug[slug.len() - room..slug.len()].clone() } else { slug.clone() }
+    while tail.starts_with("-") { tail = tail[1..tail.len()].clone() }
+    if tail.is_empty() { out } else { "$out-$tail" }
+}
+
+/// At most 48 letters.
+pub fn theme_name_cut(t: str) -> str { if units_of(t) <= 48 { return t.clone() }; let out = ""; let n: i64 = 0; for c in t.chars() { n += if c > 0xffffu32 { 2i64 } else { 1i64 }; if n > 48 { break }; out.push(std.text.from_scalar(c)) }; out }
+
+/// "solarized-light" is "Solarized Light".
+pub fn theme_name_said(raw: str) -> str {
+    let t: str = raw.trim().clone()
+    if t.contains(" ") || t.contains("\t") || !(t.contains("-") || t.contains("_") || t.contains(".")) { return t }
+    let out: Vec<str> = []
+    for w in t.replace("_", "-").replace(".", "-").split("-") { if !w.is_empty() { let n = 1u64; while n < w.len() && !w.is_char_boundary(n) { n += 1 }; out.push("${upper(w[0..n].clone())}${w[n..w.len()]}") } }
+    joined(out, " ")
+}
+
+/// "Nord 2": the name with its number, shortened until both fit and give an id of their own.
+pub fn theme_name_numbered(label: str, suffix: str) -> str {
+    let mark = theme_id_of(suffix)
+    let base: Vec<str> = [std.text.from_scalar(c) for c in label.chars()]
+    while !base.is_empty() {
+        let stem: str = joined(base, "").trim_end().clone()
+        let name = "$stem$suffix"
+        let id = theme_id_of(name)
+        if units_of(name) <= 48 && (id == mark || id.ends_with("-$mark")) && id != theme_id_of(stem) { return name }
+        let _ = base.pop() ?? ""
+    }
+    suffix.trim().clone()
+}
+
+// Theme files
+
+pub fn theme_file(id: str, name: str, side: str, colors: str, variants: str, managed: bool, css: str, syntax: str) -> str {
+    let out = "{\"version\":1,"
+    if !id.is_empty() { out.push("\"id\":${quote(id)},") }
+    out.push("\"name\":${quote(name)},\"appearance\":${quote(side)},\"colors\":$colors")
+    if variants.len() > 2 { out.push(",\"variants\":$variants") }
+    if managed { out.push(",\"managed\":true") }
+    if !css.is_empty() { out.push(",\"css\":${quote(css)}") }
+    if syntax.len() > 2 { out.push(",\"syntax\":$syntax") }
+    "$out}"
+}
+
+priv fn is_text(raw: str) -> bool { raw.starts_with("\"") }
+
+priv fn colors_read(raw: str, start: Map<str, str>) -> (str, str) {
+    let all: Map<str, str> = Map.new()
+    for k in start.keys() { all.insert(k.clone(), start.lookup(k) ?? "") }
+    if !raw.starts_with("{") { return ("", "Theme colors must be objects.") }
+    let n: i64 = 0
+    for (role, v) in json_each(raw) {
+        if !one_of(ROLES, role) { return ("", "\"$role\" is not a supported theme color role.") }
+        let c = if is_text(v) { hue_text(unquoted(v)) } else { "" }
+        if c.is_empty() { return ("", "The color for \"$role\" must be a literal CSS color such as oklch(0.62 0.2 280).") }
+        all.insert(role.clone(), c)
+        n += 1
+    }
+    if n == 0 { return ("", "Add at least one color role to the theme file.") }
+    (shades_text(all), "")
+}
+
+priv fn is_code_hue(t: str) -> bool { t.starts_with("#") && (t.len() == 7 || t.len() == 9) && is_hex_word(lower(t[1..t.len()].clone())) }
+
+/// Colours of code: only what can be drawn stays.
+priv fn syntax_read(raw: str) -> str {
+    let out = ""
+    for side in ["light", "dark"] {
+        let rows = ""
+        for (name, style) in json_each(if json_at(raw, side).starts_with("{") { json_at(raw, side) } else { "{}" }) {
+            let s = ""
+            let hue = json_text(style, "color")
+            if is_code_hue(hue) { s.push("\"color\":${quote(hue)}") }
+            let slant = json_text(style, "font_style")
+            if slant == "italic" || slant == "normal" { if !s.is_empty() { s.push(",") }; s.push("\"font_style\":${quote(slant)}") }
+            let weight = json_at(style, "font_weight")
+            if weight == "700" || weight == "400" { if !s.is_empty() { s.push(",") }; s.push("\"font_weight\":$weight") }
+            if !s.is_empty() { if !rows.is_empty() { rows.push(",") }; rows.push("${quote(name)}:{$s}") }
+        }
+        if !rows.is_empty() { if !out.is_empty() { out.push(",") }; out.push("${quote(side)}:{$rows}") }
+    }
+    if out.is_empty() { "" } else { "{$out}" }
+}
+
+priv fn collection_read(raw: str) -> str {
+    let id = json_text(raw, "id")
+    let label: str = json_text(raw, "label").trim().clone()
+    if id.is_empty() || id.len() > 128 || label.is_empty() || units_of(label) > 48 { return "" }
+    for i in 0..id.len() { let c = id.byte(i); let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); if !letter && (i == 0 || !(c == '.' || c == ':' || c == '-')) { return "" } }
+    "{\"id\":${quote(id)},\"label\":${quote(label)}}"
+}
+
+/// A theme file as a theme.
+pub fn theme_read(raw: str) -> (str, str) {
+    if !raw.starts_with("{") { return ("", "Theme files must contain a JSON object.") }
+    if json_at(raw, "version") != "1" { return ("", "This theme file uses an unsupported version. Expected 1.") }
+    let name: str = if is_text(json_at(raw, "name")) { json_text(raw, "name").trim().clone() } else { "" }
+    if name.is_empty() || units_of(name) > 48 { return ("", "Theme files need a name (48 characters or fewer).") }
+    let side = json_text(raw, "appearance")
+    if !one_of("light dark", side) { return ("", "Theme files need an appearance of \"light\" or \"dark\".") }
+    if !json_at(raw, "colors").starts_with("{") { return ("", "Theme files need a colors object.") }
+    let id = if json_at(raw, "id").is_empty() { theme_id_of(name) } else if is_text(json_at(raw, "id")) { json_text(raw, "id") } else { "" }
+    if !is_theme_id(id) { return ("", "Theme ids may only contain lowercase letters, numbers, and hyphens.") }
+    if theme_reserved(id) { return ("", "The theme id \"$id\" is reserved.") }
+    let dark = side == "dark"
+    // Checked before the seeds, as T3 does, so the first fault is the one named.
+    let (_, bad) = colors_read(json_at(raw, "colors"), Map.new())
+    if !bad.is_empty() { return ("", bad) }
+    let group = collection_read(json_at(raw, "collection"))
+    if !json_at(raw, "collection").is_empty() && group.is_empty() { return ("", "Theme collections need a valid id and label.") }
+    let css = json_at(raw, "css")
+    if !css.is_empty() && (!is_text(css) || units_of(unquoted(css)) > 100000) { return ("", "Theme CSS must be text of 100000 characters or fewer.") }
+    let start = usual_shades(dark)
+    if !json_at(raw, "canvas").is_empty() && !json_at(raw, "accent").is_empty() {
+        for key in ["canvas", "accent"] { if !is_text(json_at(raw, key)) || !is_hue(json_text(raw, key)) { return ("", "The theme's \"$key\" must be a literal CSS color.") } }
+        start = vivid_shades(dark, json_text(raw, "canvas"), json_text(raw, "accent"))
+    }
+    let (colors, _) = colors_read(json_at(raw, "colors"), start)
+    let out = "{\"id\":${quote(id)},\"label\":${quote(name)},\"appearance\":${quote(side)},\"colors\":$colors"
+    let others = json_at(raw, "variants")
+    if !others.is_empty() {
+        if !others.starts_with("{") { return ("", "Theme variants must be an object.") }
+        for (other, v) in json_each(others) {
+            if !one_of("light dark", other) { return ("", "Theme variants may only be named \"light\" or \"dark\".") }
+            if other == side { return ("", "Theme variants must not repeat the base appearance \"$side\".") }
+            let (more, why) = colors_read(v, usual_shades(!dark))
+            if !why.is_empty() { return ("", why) }
+            out.push(",\"variants\":{${quote(other)}:$more}")
+        }
+    }
+    let syntax = syntax_read(json_at(raw, "syntax"))
+    if !syntax.is_empty() { out.push(",\"syntax\":$syntax") }
+    if !group.is_empty() { out.push(",\"collection\":$group") }
+    if json_at(raw, "managed") == "true" { out.push(",\"managed\":true") }
+    if css.len() > 2 { out.push(",\"css\":$css") }
+    ("$out}", "")
+}
+
+/// A kept theme, or nothing when it cannot be used. What its colours lack is filled in, as T3 reads its own storage.
+pub fn theme_kept(raw: str) -> str {
+    let id = json_text(raw, "id")
+    let label: str = json_text(raw, "label").trim().clone()
+    let side = json_text(raw, "appearance")
+    if !is_theme_id(id) || theme_reserved(id) || label.is_empty() || units_of(label) > 48 || !one_of("light dark", side) || !json_at(raw, "colors").starts_with("{") { return "" }
+    let out = "{\"id\":${quote(id)},\"label\":${quote(label)},\"appearance\":${quote(side)},\"colors\":${colors_kept(json_at(raw, "colors"), side == "dark")}"
+    let others = json_at(raw, "variants")
+    if !others.is_empty() {
+        if !others.starts_with("{") { return "" }
+        for (other, v) in json_each(others) {
+            if !one_of("light dark", other) || !v.starts_with("{") { return "" }
+            if other != side { out.push(",\"variants\":{${quote(other)}:${colors_kept(v, other == "dark")}}") }
+        }
+    }
+    let syntax = syntax_read(json_at(raw, "syntax"))
+    if !syntax.is_empty() { out.push(",\"syntax\":$syntax") }
+    let group = collection_read(json_at(raw, "collection"))
+    if !group.is_empty() { out.push(",\"collection\":$group") }
+    if json_at(raw, "managed") == "true" { out.push(",\"managed\":true") }
+    if json_text(raw, "css").len() > 0 { out.push(",\"css\":${json_at(raw, "css")}") }
+    "$out}"
+}
+
+priv fn colors_kept(raw: str, dark: bool) -> str { let all = usual_shades(dark); for (role, v) in json_each(raw) { let c = if is_text(v) { hue_text(unquoted(v)) } else { "" }; if one_of(ROLES, role) && !c.is_empty() { all.insert(role.clone(), c) } }; shades_text(all) }
+
+/// The theme's colours in light or dark, or nothing when it has no such side.
+pub fn theme_side(theme: str, side: str) -> str {
+    let v = if json_text(theme, "appearance") == side { json_at(theme, "colors") } else { json_at(theme, "variants.$side") }
+    if v.starts_with("{") { v } else { "" }
+}
+
+pub fn theme_sides(theme: str) -> Vec<str> { let out: Vec<str> = []; for side in ["light", "dark"] { if !theme_side(theme, side).is_empty() { out.push(side.clone()) } }; out }
+
+/// A copy under another name, out of its collection.
+pub fn theme_named(theme: str, name: str) -> (str, str) {
+    theme_read(theme_file("", name, json_text(theme, "appearance"), json_at(theme, "colors"), json_at(theme, "variants"), json_at(theme, "managed") == "true", json_text(theme, "css"), json_at(theme, "syntax")))
+}
+
+/// An older id this name had, when the reader still keeps the theme under it.
+pub fn theme_known(theme: str, kept: Vec<str>) -> str {
+    let low = lower(json_text(theme, "label").trim())
+    let slug = name_slug(low)
+    if slug.len() > 48 { slug = slug[0..48].clone() }
+    let was = if theme_reserved(slug) { "$slug-vscode" } else { slug.clone() }
+    let id = json_text(theme, "id")
+    if was.is_empty() || was == id || id != theme_id_of(low) { return theme.clone() }
+    let old = false
+    for k in kept { if json_text(k, "id") == id { return theme.clone() }; if json_text(k, "id") == was && lower(json_text(k, "label").trim()) == low { old = true } }
+    if old { theme_with(theme, "id", quote(was)) } else { theme.clone() }
+}
+
+/// The theme with one field set, in its place.
+pub fn theme_with(theme: str, key: str, value: str) -> str {
+    let out = "{"
+    let found = false
+    for (k, v) in json_each(theme) { if k == key { found = true; if value.is_empty() { continue } }; if out.len() > 1 { out.push(",") }; out.push("${quote(k)}:${if k == key { value.clone() } else { v.clone() }}") }
+    if !found && !value.is_empty() { if out.len() > 1 { out.push(",") }; out.push("${quote(key)}:$value") }
+    "$out}"
+}
+
+priv fn pretty(raw: str, lead: str) -> str {
+    let map = raw.starts_with("{")
+    if (!map && !raw.starts_with("[")) || raw.len() == 2 { return raw.clone() }
+    let out = if map { "{" } else { "[" }
+    let first = true
+    for (k, v) in json_each(raw) { out.push(if first { "\n" } else { ",\n" }); first = false; out.push("$lead  ${if map { "${quote(k)}: " } else { "" }}${pretty(v, "$lead  ")}") }
+    "$out\n$lead${if map { "}" } else { "]" }}"
+}
+
+/// The theme as a file to keep or give away.
+pub fn theme_export(theme: str) -> str {
+    let out = "{\"version\":1,\"id\":${json_at(theme, "id")},\"name\":${json_at(theme, "label")}"
+    for key in ["appearance", "colors", "variants", "collection", "managed", "css", "syntax"] { let v = json_at(theme, key); if !v.is_empty() && v != "false" { out.push(",\"$key\":$v") } }
+    "${pretty("$out}", "")}\n"
+}
+
+// Themes of VS Code
+
+/// Its colours are written as hex digits, or as `color(…)`.
+priv fn vs_hue(raw: str) -> Option<(Rgb, f64)> {
+    if !is_text(raw) { return .None }
+    let t: str = lower(unquoted(raw).trim())
+    if t.starts_with("color(") {
+        if !(t.starts_with("color(srgb ") || t.starts_with("color(display-p3 ")) { return .None }
+        let .Some((x, a)) = hue_read(t) else { return .None }
+        let c = linear_of(x)
+        return .Some((Rgb { r: to_channel(c.r), g: to_channel(c.g), b: to_channel(c.b) }, a))
+    }
+    let bare = if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() }
+    if !is_hex_word(bare) { return .None }
+    if bare.len() < 5 { let long = ""; for i in 0..bare.len() { long.push(bare[i..i + 1]); long.push(bare[i..i + 1]) }; bare = long }
+    .Some((Rgb { r: hex_pair(bare[0..2]), g: hex_pair(bare[2..4]), b: hex_pair(bare[4..6]) }, if bare.len() == 8 { hex_pair(bare[6..8]) / 255.0 } else { 1.0 }))
+}
+
+priv fn vs_laid(c: Rgb, a: f64, ground: Rgb) -> str { hex_rgb(even_rgb(if a >= 1.0 { c } else { blend(ground, c, a) })) }
+
+struct VsLook { colors: Map<str, str> }
+
+priv fn VsLook.pick(v: VsLook, keys: str) -> Option<(Rgb, f64)> { for k in keys.split(" ") { if vs_hue(v.colors.lookup(k) ?? "") is .Some(c) { return .Some(c) } }; .None }
+
+/// The first of these colours there is, laid over what it stands on.
+priv fn VsLook.over(v: VsLook, ground: Rgb, keys: str) -> str { if v.pick(keys) is .Some((c, a)) { vs_laid(c, a, ground) } else { "" } }
+
+priv fn code_rgb(value: str) -> Rgb { rgb_or(value, 0.0, 0.0, 0.0) }
+
+priv fn stands_apart(a: str, b: str) -> bool { apart_by(code_rgb(a), code_rgb(b)) >= 1.1 }
+
+priv fn VsLook.readable(v: VsLook, ground: str, fallback: str, keys: str) -> str {
+    let on = code_rgb(ground)
+    let own = v.over(on, keys)
+    if !own.is_empty() && apart_by(code_rgb(own), on) >= 4.5 { return own }
+    if apart_by(code_rgb(fallback), on) >= 4.5 { return fallback.clone() }
+    if luminance(on) < 0.179 { "#ffffff" } else { "#000000" }
+}
+
+priv fn or_else(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// Kinds of code, each with the names VS Code's own rules may use for it, best first.
+priv const CODE_SCOPES: str = "comment comment;string string;string.escape constant.character.escape;string.regex string.regexp;number constant.numeric;boolean constant.language.boolean constant.language;constant variable.other.constant constant;keyword keyword.control keyword storage;keyword.declaration storage.type storage;keyword.import keyword.control.import;operator keyword.operator;function entity.name.function support.function;type entity.name.type entity.name.class support.type;variable variable.other.readwrite variable;variable.parameter variable.parameter;variable.special variable.language;property variable.other.property support.type.property-name;punctuation punctuation;tag entity.name.tag;attribute entity.other.attribute-name;namespace entity.name.namespace;title markup.heading;emphasis markup.italic;emphasis.strong markup.bold;link_uri markup.underline.link;text.literal markup.inline.raw;diff.plus markup.inserted;diff.minus markup.deleted"
+
+struct VsRule { on: Vec<str>, hue: str, style: str }
+
+priv fn is_selector(t: str) -> bool {
+    for i in 0..t.len() { let c = t.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (i > 0 && (c == '.' || c == '-'))) { return false } }
+    !t.is_empty()
+}
+
+priv fn dots(t: str) -> i64 { let n: i64 = 0; for i in 0..t.len() { if t.byte(i) == '.' { n += 1 } }; n }
+
+/// What the rules say about a name: the longest that fits wins, then the later one.
+priv fn rule_for(rules: Vec<VsRule>, scope: str, style: bool) -> str {
+    let out = ""
+    let deep: i64 = -1
+    for r in rules {
+        let v = if style { r.style.clone() } else { r.hue.clone() }
+        if v.is_empty() { continue }
+        for on in r.on { if (scope == on || scope.starts_with("$on.")) && dots(on) >= deep { deep = dots(on); out = v.clone() } }
+    }
+    out
+}
+
+priv fn vs_code(raw: str, canvas: Rgb, ink: str) -> str {
+    if !raw.starts_with("[") { return "" }
+    let rules: Vec<VsRule> = []
+    for (_, r) in json_each(raw) {
+        let set = json_at(r, "settings")
+        if !set.starts_with("{") { continue }
+        let scope = json_at(r, "scope")
+        let on: Vec<str> = []
+        if is_text(scope) { for w in unquoted(scope).split(",") { let t: str = w.trim().clone(); if is_selector(t) { on.push(t) } } }
+        else if scope.starts_with("[") { for (_, w) in json_each(scope) { if is_text(w) { let t: str = unquoted(w).trim().clone(); if is_selector(t) { on.push(t) } } } }
+        rules.push(VsRule { on, hue: json_at(set, "foreground"), style: json_at(set, "fontStyle") })
+    }
+    let out = ""
+    for row in CODE_SCOPES.split(";") {
+        let w: Vec<str> = [x.clone() for x in row.split(" ")]
+        for i in 1..w.len() {
+            let part: Vec<str> = []
+            if vs_hue(rule_for(rules, w[i], false)) is .Some((c, a)) { part.push("\"color\":${quote(vs_laid(c, a, canvas))}") }
+            let style = rule_for(rules, w[i], true)
+            if is_text(style) {
+                let t = unquoted(style)
+                if t.is_empty() { part.push("\"font_style\":\"normal\",\"font_weight\":400") }
+                if one_of(t, "italic") { part.push("\"font_style\":\"italic\"") }
+                if one_of(t, "bold") { part.push("\"font_weight\":700") }
+            }
+            if part.is_empty() { continue }
+            if !out.is_empty() { out.push(",") }
+            out.push("${quote(w[0])}:{${joined(part, ",")}}")
+            break
+        }
+    }
+    if out.is_empty() { return "" }
+    if !ink.is_empty() { out.push(",\"foreground\":{\"color\":${quote(ink)}}") }
+    "{$out}"
+}
+
+pub fn is_vs_theme(raw: str) -> bool {
+    if !raw.starts_with("{") || json_at(raw, "version") == "1" { return false }
+    if json_at(raw, "tokenColors").starts_with("[") { return true }
+    let colors = json_at(raw, "colors")
+    if colors.starts_with("{") { for (k, _) in json_each(colors) { if k.contains(".") { return true } } }
+    false
+}
+
+/// A VS Code colour theme as one of T3's.
+pub fn vs_theme(raw: str) -> (str, str) {
+    let v = VsLook { colors: Map.new() }
+    let all = json_at(raw, "colors")
+    if all.starts_with("{") { for (k, x) in json_each(all) { v.colors.insert(k.clone(), x.clone()) } }
+    let .Some((canvas, _)) = v.pick("editor.background editorPane.background") else { return ("", "That VS Code theme has no \"editor.background\" color, so there is nothing to build a palette from.") }
+    let kind = lower(json_text(raw, "type"))
+    let dark = if one_of("light hc-light", kind) { false } else if one_of("dark hc-black", kind) { true } else { luminance(canvas) < 0.179 }
+    let base = hex_rgb(even_rgb(canvas))
+    let raised = v.over(canvas, "editorWidget.background dropdown.background")
+    // The accent has to be seen on the page and on what lies above it.
+    let accent = ""
+    for key in ["focusBorder", "button.background", "textLink.foreground", "activityBarBadge.background", "progressBar.background", "badge.background"] {
+        let c = v.over(canvas, key)
+        if c.is_empty() || !stands_apart(c, base) || (!raised.is_empty() && !stands_apart(c, raised)) { continue }
+        accent = c
+        // What shines through is mixed again below, so its own strength counts.
+        break
+    }
+    let plain = plain_shades(dark)
+    if accent.is_empty() {
+        let own = hue_code(plain.lookup("accent") ?? "")
+        for c in [own.clone(), "#ffffff".clone(), "#000000".clone()] { if accent.is_empty() && stands_apart(c, base) && (raised.is_empty() || stands_apart(c, raised)) { accent = c.clone() } }
+        if accent.is_empty() { accent = own }
+    }
+    let lead = code_rgb(accent)
+    for key in ["focusBorder", "button.background", "textLink.foreground", "activityBarBadge.background", "progressBar.background", "badge.background"] { if v.over(canvas, key) == accent { if v.pick(key) is .Some((c, _)) { lead = c }; break } }
+    let made = vivid_shades(dark, base, vs_laid(lead, 0.2, canvas))
+    let role = Map.new()
+    for k in made.keys() { role.insert(k.clone(), made.lookup(k) ?? "") }
+    let from = Map.new()
+    for k in made.keys() { from.insert(k.clone(), made.lookup(k) ?? "") }
+    let side = or_else(v.over(canvas, "sideBar.background activityBar.background"), from.get("sidebar") ?? "")
+    let on_side = code_rgb(side)
+    let term = or_else(v.over(canvas, "terminal.background panel.background"), from.get("terminalBackground") ?? "")
+    let on_term = code_rgb(term)
+    let lift = or_else(raised, from.get("surfaceRaised") ?? "")
+    let button = v.over(canvas, "button.background")
+    let action = if !button.is_empty() && stands_apart(button, base) && stands_apart(button, lift) { button.clone() } else { accent.clone() }
+    // A switch that is off must differ from one that is on.
+    let input = ""
+    for key in ["input.background", "input.border"] { let c = v.over(canvas, key); if input.is_empty() && !c.is_empty() && stands_apart(c, base) && stands_apart(c, action) { input = c } }
+    for c in [from.get("input") ?? "", from.get("surfaceRaised") ?? "", plain.get("input") ?? "", "#000000".clone(), "#ffffff".clone(), "#808080".clone()] { if input.is_empty() && stands_apart(c, base) && stands_apart(c, action) { input = c.clone() } }
+    if input.is_empty() { input = "#808080" }
+    let hit = or_else(v.over(canvas, "editor.findMatchHighlightBackground"), from.get("searchMatchBackground") ?? "")
+    let hit_now = or_else(v.over(canvas, "editor.findMatchBackground"), from.get("searchMatchActiveBackground") ?? "")
+    for (name, ground, keys) in [("textMuted", base.clone(), "descriptionForeground disabledForeground"), ("text", base.clone(), "editor.foreground foreground"), ("placeholder", lift.clone(), "input.placeholderForeground"), ("searchMatchForeground", hit.clone(), "editor.findMatchHighlightForeground editor.foreground foreground"), ("searchMatchActiveForeground", hit_now.clone(), "editor.findMatchForeground editor.foreground foreground"), ("sidebarForeground", side.clone(), "sideBar.foreground"), ("terminalForeground", term.clone(), "terminal.foreground"), ("messageActionForeground", action.clone(), "button.foreground"), ("accentForeground", accent.clone(), "button.foreground")] {
+        role.insert(name.clone(), v.readable(ground, from.get(name) ?? "", keys))
+    }
+    for (name, ground, keys) in [("surface", canvas, "editorWidget.background"), ("surfaceOverlay", canvas, "menu.background quickInput.background dropdown.background"), ("border", canvas, "panel.border editorGroup.border contrastBorder"), ("accentSurface", canvas, "list.activeSelectionBackground list.hoverBackground"), ("codeBackground", canvas, "textCodeBlock.background"), ("sidebarBorder", on_side, "sideBar.border"), ("sidebarRowHover", on_side, "list.hoverBackground"), ("sidebarRowActive", on_side, "list.inactiveSelectionBackground list.hoverBackground"), ("sidebarRowSelected", on_side, "list.activeSelectionBackground"), ("terminalCursor", on_term, "terminalCursor.foreground editorCursor.foreground"), ("terminalSelection", on_term, "terminal.selectionBackground editor.selectionBackground"), ("terminalScrollbar", on_term, "scrollbarSlider.background")] {
+        let c = v.over(ground, keys)
+        if !c.is_empty() { role.insert(name.clone(), c) }
+    }
+    for (name, keys) in [("error", "editorError.foreground errorForeground"), ("warning", "editorWarning.foreground")] {
+        let own = v.over(canvas, keys)
+        role.insert(name.clone(), hue_readable(if !own.is_empty() && stands_apart(own, base) { own } else { from.get(name) ?? "" }, base, 4.5))
+    }
+    for (name, c) in [("canvas", base.clone()), ("surfaceRaised", lift.clone()), ("input", input), ("searchMatchBackground", hit), ("searchMatchActiveBackground", hit_now), ("sidebar", side), ("terminalBackground", term), ("accent", accent.clone()), ("focus", accent), ("messageAction", action.clone())] { role.insert(name.clone(), c.clone()) }
+    // Pressed, the button moves away from its words where it can.
+    let words = code_rgb(role.get("messageActionForeground") ?? "")
+    let press = code_rgb(action)
+    let hover = if action == button { v.over(canvas, "button.hoverBackground") } else { "" }
+    if hover.is_empty() || !stands_apart(hover, base) || !stands_apart(hover, lift) || apart_by(words, code_rgb(hover)) < 4.5 {
+        hover = ""
+        for ink in (if luminance(words) > luminance(press) { [INK_BLACK, INK_WHITE] } else { [INK_WHITE, INK_BLACK] }) { let c = hex_rgb(even_rgb(blend(press, ink, 0.12))); if hover.is_empty() && c != action && apart_by(words, code_rgb(c)) >= 4.5 { hover = c } }
+        if hover.is_empty() { hover = action.clone() }
+    }
+    role.insert("messageActionHover", hover)
+    let name = ""
+    for key in ["displayName", "name"] { if name.is_empty() && is_text(json_at(raw, key)) { name = theme_name_cut(theme_name_said(json_text(raw, key))) } }
+    if name.is_empty() { name = "VS Code theme" }
+    let id = theme_id_of(name)
+    let code = vs_code(json_at(raw, "tokenColors"), canvas, v.over(canvas, "editor.foreground foreground"))
+    let kind_is = if dark { "dark" } else { "light" }
+    theme_read(theme_file(if theme_reserved(id) { "$id-vscode" } else { "" }, name, kind_is, shades_text(role), "", false, "", if code.is_empty() { "" } else { "{\"$kind_is\":$code}" }))
+}
+
+/// Any theme file someone may have: T3's own or VS Code's.
+pub fn theme_import(source: str) -> (str, str) {
+    let raw = jsonc(source)
+    if raw.is_empty() { return ("", "That theme file is not valid JSON.") }
+    if is_vs_theme(raw) { vs_theme(raw) } else { theme_read(raw) }
+}
+
+// Several at once
+
+/// Themes whose names give one id get their files' names, or a number.
+pub fn themes_told_apart(all: Vec<(str, str)>) -> Vec<str> {
+    let count: Map<str, i64> = Map.new()
+    for (t, _) in all { let id = json_text(t, "id"); count.insert(id.clone(), (count.get(id) ?? 0) + 1) }
+    let named: Vec<str> = []
+    for (t, file) in all {
+        let next = t.clone()
+        if (count.get(json_text(t, "id")) ?? 0) > 1 && !file.is_empty() {
+            let stem = theme_name_said(file[0..file.rfind(".") ?? file.len()].clone())
+            if !stem.is_empty() && lower(stem) != lower(json_text(t, "label")) { let (other, _) = theme_named(t, theme_name_cut(stem)); if !other.is_empty() { next = other } }
+        }
+        named.push(next)
+    }
+    let given: Vec<str> = [json_text(t, "id") for t in named]
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for t in named {
+        let id = json_text(t, "id")
+        let next = t.clone()
+        if seen.contains(id) {
+            for n in 2..100 {
+                let (other, _) = theme_named(t, theme_name_cut(theme_name_numbered(json_text(t, "label"), " $n")))
+                let own = json_text(other, "id")
+                if !other.is_empty() && !given.contains(own) && !seen.contains(own) { next = other; break }
+            }
+        }
+        seen.push(json_text(next, "id"))
+        out.push(next)
+    }
+    out
+}
+
+priv fn wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// "Nord Light" and "Nord (dark)" are both "Nord".
+priv fn name_without_side(label: str) -> str {
+    let low = lower(label)
+    if low.len() != label.len() { return label.clone() }
+    let out = ""
+    let at: u64 = 0
+    let cut = false
+    while at < low.len() {
+        let n: u64 = if low[at..low.len()].starts_with("light") { 5 } else if low[at..low.len()].starts_with("dark") { 4 } else { 0 }
+        if n > 0 && (at == 0 || !wordy(low.byte(at - 1))) && (at + n == low.len() || !wordy(low.byte(at + n))) { out.push(" "); at += n; cut = true }
+        else { let to = at + 1; while to < low.len() && !low.is_char_boundary(to) { to += 1 }; out.push(label[at..to]); at = to }
+    }
+    if !cut { return label.clone() }
+    out = out.replace("\t", " ")
+    while out.contains("  ") { out = out.replace("  ", " ") }
+    out = out.replace("( )", " ").replace("[ ]", " ").replace("()", " ").replace("[]", " ").replace("( ", "(").replace("[ ", "[").replace(" )", ")").replace(" ]", "]")
+    while out.contains("  ") { out = out.replace("  ", " ") }
+    loop {
+        let was = out.len()
+        for m in [" ", "-", "–", "—", ":", "/", "|", "·", "•"] { if out.starts_with(m) { out = out[m.len()..out.len()].clone() }; if out.ends_with(m) { out = out[0..out.len() - m.len()].clone() } }
+        if out.len() == was { return out }
+    }
+    out
+}
+
+priv fn has_letter(t: str) -> bool { for c in t.chars() { if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 0xc0u32 && c < 0x370u32) || far_letter(c) { return true } }; false }
+
+struct Twins { key: str, at: Vec<u64> }
+
+/// A light and a dark theme of one name become one theme. `package` names the ids of an Open VSX package.
+pub fn themes_paired(all: Vec<str>, package: str) -> Vec<str> {
+    let groups: Vec<Twins> = []
+    let rows: Vec<(u64, str)> = []
+    for i in 0..all.len() {
+        let label = json_text(all[i], "label")
+        let key = name_without_side(label)
+        if theme_sides(all[i]).len() != 1 || key == label || !has_letter(key) { rows.push((i, all[i].clone())); continue }
+        let known = false
+        for g in mut groups { if g.key == key { g.at.push(i); known = true } }
+        if !known { groups.push(Twins { key, at: [i] }) }
+    }
+    // Two left alone may still belong together when only their letters' case differs.
+    for a in 0..groups.len() {
+        if groups[a].at.len() != 1 { continue }
+        let mates: Vec<u64> = []
+        for b in 0..groups.len() { if groups[b].at.len() == 1 && lower(groups[b].key) == lower(groups[a].key) { mates.push(b) } }
+        if mates.len() == 2 && mates[0] == a { let more = groups[mates[1]].at[0]; groups[a].at.push(more); groups[mates[1]].at.clear() }
+    }
+    for g in groups {
+        if g.at.is_empty() { continue }
+        let made = ""
+        if g.at.len() == 2 {
+            let (a, b) = (all[g.at[0]].clone(), all[g.at[1]].clone())
+            let (light, dark) = if json_text(a, "appearance") == "light" { (a, b) } else { (b, a) }
+            let (one, two) = (json_text(light, "css"), json_text(dark, "css"))
+            if json_text(light, "appearance") == "light" && json_text(dark, "appearance") == "dark" && (one.is_empty() || two.is_empty() || one == two) {
+                let id = theme_id_of(g.key)
+                let own = if !package.is_empty() { let (p, q) = (json_text(light, "id"), json_text(dark, "id")); vsx_id(package, if p > q { "$q:$p" } else { "$p:$q" }) } else if theme_reserved(id) { "$id-vscode" } else { "" }
+                let code = ""
+                for (side, t) in [("light", light.clone()), ("dark", dark.clone())] { let c = json_at(t, "syntax.$side"); if !c.is_empty() { if !code.is_empty() { code.push(",") }; code.push("\"$side\":$c") } }
+                let (t, _) = theme_read(theme_file(own, g.key, "light", json_at(light, "colors"), "{\"dark\":${json_at(dark, "colors")}}", false, or_else(one, two), if code.is_empty() { "" } else { "{$code}" }))
+                made = t
+            }
+        }
+        if made.is_empty() { for i in g.at { rows.push((i, all[i].clone())) } } else { rows.push((if g.at[0] < g.at[1] { g.at[0] } else { g.at[1] }, made)) }
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    [t.clone() for (_, t) in rows]
+}
+
+// Packages of Open VSX
+
+priv fn vsx_hash(t: str) -> str { let all = std.crypto.sha256(std.bytes.of_str(t)); let out = ""; for i in 0..6u64 { let n = all[i].to_u64(); out.push("0123456789abcdef"[n / 16..n / 16 + 1]); out.push("0123456789abcdef"[n % 16..n % 16 + 1]) }; out }
+
+priv fn vsx_id(package: str, source: str) -> str { "ovx-theme-${vsx_hash("$package:$source")}" }
+
+priv fn vsx_group(id: str) -> str { let t = "open-vsx:${lower(id)}"; if collection_read("{\"id\":${quote(t)},\"label\":\"x\"}").is_empty() { "open-vsx:${vsx_hash(id)}" } else { t } }
+
+priv fn vsx_own(raw: str) -> str { let t = unquoted(raw); if is_text(raw) && lower(t).starts_with("https://open-vsx.org/") { t } else { "" } }
+
+priv fn vsx_source(raw: str) -> str {
+    let t = if is_text(raw) { unquoted(raw) } else if raw.starts_with("{") { json_text(raw, "url") } else { "" }
+    if !lower(t).starts_with("https://") || t.len() < 11 { return "" }
+    let end = t.find_from("/", 8) ?? t.len()
+    if t[8..end].contains("@") || t[8..end].contains(" ") { "" } else { t }
+}
+
+priv fn vsx_themes(manifest: str) -> Vec<str> { let list = json_at(manifest, "contributes.themes"); if !list.starts_with("[") { return [] }; [t.clone() for (_, t) in json_each(list) if t.starts_with("{")] }
+
+priv fn vsx_licensed(manifest: str, license: str) -> bool { is_text(json_at(manifest, "license")) && lower(json_text(manifest, "license").trim()) == lower(license) }
+
+priv fn trimmed_at(raw: str, key: str) -> str { json_text(raw, key).trim().clone() }
+
+/// One found package as `{id, collectionId, name, …}`, or nothing when it cannot be offered.
+pub fn vsx_found(detail: str, manifest_text: str) -> str {
+    let (space, name, version, license) = (trimmed_at(detail, "namespace"), trimmed_at(detail, "name"), trimmed_at(detail, "version"), trimmed_at(detail, "license"))
+    let files: Vec<str> = [vsx_own(json_at(detail, "files.$k")) for k in ["manifest", "sha256", "download"]]
+    if space.is_empty() || name.is_empty() || version.is_empty() || files.contains("") { return "" }
+    if !one_of("0BSD Apache-2.0 BSD-2-Clause BSD-3-Clause CC0-1.0 ISC MIT MPL-2.0 Unlicense", license) { return "" }
+    let manifest = jsonc(manifest_text)
+    if vsx_themes(manifest).is_empty() || !vsx_licensed(manifest, license) { return "" }
+    let id = "$space.$name"
+    let source = or_else(or_else(vsx_source(json_at(detail, "repository")), vsx_source(json_at(detail, "homepage"))), vsx_source(json_at(detail, "url")))
+    "{\"id\":${quote(id)},\"collectionId\":${quote(vsx_group(id))},\"name\":${quote(or_else(trimmed_at(detail, "displayName"), name))},\"publisher\":${quote(space)},\"description\":${quote(json_text(detail, "description"))},\"downloadCount\":${json_i64(detail, "downloadCount")},\"iconUrl\":${quote(vsx_own(json_at(detail, "files.icon")))},\"sourceUrl\":${quote(source)},\"manifestUrl\":${quote(files[0])},\"sha256Url\":${quote(files[1])},\"vsixUrl\":${quote(files[2])},\"version\":${quote(version)},\"license\":${quote(license)}}"
+}
+
+/// Why the themes this manifest speaks of cannot be taken, or nothing.
+pub fn vsx_refused(manifest_text: str) -> str {
+    let manifest = jsonc(manifest_text)
+    if !manifest.starts_with("{") { return "Extension manifest is not valid JSON." }
+    let n = vsx_themes(manifest).len()
+    if n == 0 { "That extension does not contain color themes." } else if n > 40 { "That extension contains too many color themes to import safely." } else { "" }
+}
+
+/// Whether what came is what was chosen.
+pub fn vsx_mismatch(found: str, manifest_text: str) -> str {
+    let why = vsx_refused(manifest_text)
+    if why == "Extension manifest is not valid JSON." { return why }
+    let manifest = jsonc(manifest_text)
+    let by = json_text(manifest, "publisher")
+    if lower(by) != lower(json_text(found, "publisher")) || lower("$by.${json_text(manifest, "name")}") != lower(json_text(found, "id")) || json_text(manifest, "version") != json_text(found, "version") { return "That extension package does not match the selected Open VSX theme." }
+    if !vsx_licensed(manifest, json_text(found, "license")) { return "That extension package does not match its advertised license." }
+    why
+}
+
+/// A path inside the package. It may not leave it.
+pub fn vsx_path(path: str, beside: str) -> str {
+    if path.is_empty() || path.len() > 1024 || path.starts_with("/") || path.contains("\0") || (path.len() > 1 && path.byte(1) == ':') { return "" }
+    let part: Vec<str> = [w.clone() for w in beside.split("/")]
+    let _ = part.pop() ?? ""
+    for w in path.replace("\\", "/").split("/") {
+        if w.is_empty() || w == "." { continue }
+        if w == ".." { if part.len() <= 1 { return "" }; let _ = part.pop() ?? ""; continue }
+        part.push(w.clone())
+    }
+    if part.is_empty() || part[0] != "extension" { "extension/${joined(part, "/")}" } else { joined(part, "/") }
+}
+
+/// Files read from the package so far, what is still wanted, and what went wrong. A wanted file of rules begins with "=".
+struct VsxFiles { have: Map<str, str>, want: Vec<str>, bad: str }
+
+priv fn VsxFiles.get_file(mut f: VsxFiles, path: str) -> str {
+    if f.have.lookup(path) is .Some(t) { if t.starts_with("!") { f.bad = t[1..t.len()].clone(); return "" }; return t.clone() }
+    if !f.want.contains(path) { f.want.push(path.clone()) }
+    ""
+}
+
+/// A theme with everything it includes, as VS Code puts it together.
+priv fn VsxFiles.theme(mut f: VsxFiles, path: str, above: Vec<str>) -> str {
+    if above.len() >= 8 { f.bad = "Theme includes are nested too deeply."; return "" }
+    if above.contains(path) { f.bad = "Theme includes contain a cycle."; return "" }
+    let text = f.get_file(path)
+    if text.is_empty() { return "" }
+    let raw = jsonc(text)
+    if !raw.starts_with("{") { f.bad = "$path is not valid JSON."; return "" }
+    let colors = if json_at(raw, "colors").starts_with("{") { json_at(raw, "colors") } else { "{}" }
+    let rules = json_at(raw, "tokenColors")
+    if is_text(rules) && !unquoted(rules).trim().is_empty() {
+        let at = vsx_path(unquoted(rules), path)
+        if at.is_empty() { f.bad = "Theme path is not a safe relative package path."; return "" }
+        rules = f.get_file("=$at")
+        if rules.is_empty() { return "" }
+        // The rule without a name says what colour all other code has.
+        let ink = ""
+        for (_, r) in json_each(rules) { if json_text(r, "scope").is_empty() && json_at(r, "settings").starts_with("{") { ink = json_at(r, "settings.foreground") } }
+        if is_text(ink) { colors = json_put(colors, "editor.foreground", ink) }
+    }
+    if !rules.starts_with("[") { rules = "[]" }
+    let base = json_at(raw, "include")
+    if is_text(base) {
+        let at = vsx_path(unquoted(base), path)
+        if at.is_empty() { f.bad = "Theme path is not a safe relative package path."; return "" }
+        let more = above.clone()
+        more.push(path.clone())
+        let under = f.theme(at, more)
+        if under.is_empty() { return "" }
+        for (k, v) in json_each(json_at(under, "colors")) { if json_field(colors, k).is_empty() { colors = json_put(colors, k, v) } }
+        let low = json_at(under, "tokenColors")
+        rules = if low == "[]" { rules } else if rules == "[]" { low } else { "${low[0..low.len() - 1]},${rules[1..rules.len()]}" }
+    }
+    "{\"colors\":$colors,\"tokenColors\":$rules}"
+}
+
+/// All themes of a package, ready to be kept. While files are missing it names them instead.
+pub fn vsx_read(found: str, manifest_text: str, have: Map<str, str>) -> (Vec<str>, Vec<str>, str) {
+    let f = VsxFiles { have: Map.new(), want: [], bad: "" }
+    for k in have.keys() { f.have.insert(k.clone(), have.lookup(k) ?? "") }
+    let made: Vec<(str, str)> = []
+    let broken = false
+    let failed = "One or more color themes in that extension could not be imported safely."
+    for c in vsx_themes(jsonc(manifest_text)) {
+        let path = vsx_path(json_text(c, "path"), "extension/")
+        if path.is_empty() { broken = true; continue }
+        f.bad = ""
+        let look = f.theme(path, [])
+        if !f.bad.is_empty() { broken = true; continue }
+        if look.is_empty() { continue }
+        let label: str = json_text(c, "label").trim().clone()
+        let type_is = match json_text(c, "uiTheme") { "vs" => "light", "vs-dark" => "dark", "hc-black" => "hc-black", "hc-light" => "hc-light", _ => "" }
+        let (t, why) = vs_theme("{\"displayName\":${quote(or_else(label, json_text(found, "name")))},\"type\":${quote(type_is)},${look[1..look.len()]}")
+        if !why.is_empty() { broken = true } else { made.push((t, path)) }
+    }
+    if broken { return ([], [], failed) }
+    if !f.want.is_empty() { return ([], f.want.clone(), "") }
+    if made.is_empty() { return ([], [], "That extension has no compatible color themes.") }
+    let package = lower(json_text(found, "id"))
+    let seen: Vec<str> = []
+    let ids: Vec<str> = []
+    for (_, path) in made { let n: i64 = 0; for p in seen { if p == path { n += 1 } }; seen.push(path.clone()); ids.push(vsx_id(package, if n == 0 { path.clone() } else { "$path\0$n" })) }
+    let told = themes_told_apart([(t.clone(), p[(p.rfind("/") ?? 0) + 1..p.len()].clone()) for (t, p) in made])
+    let one: Vec<str> = []
+    for i in 0..told.len() { one.push(theme_with(told[i], "id", quote(ids[i]))) }
+    let pairs = themes_paired(one, package)
+    let given: Vec<str> = [theme_id_of(json_text(t, "label")) for t in pairs]
+    let used: Vec<str> = []
+    let label: str = theme_name_cut(json_text(found, "name")).trim().clone()
+    let group = "{\"id\":${json_at(found, "collectionId")},\"label\":${quote(or_else(label, theme_name_cut(json_text(found, "collectionId"))))}}"
+    let out: Vec<str> = []
+    for t in pairs {
+        let id = theme_id_of(json_text(t, "label"))
+        let next = t.clone()
+        if used.contains(id) { for n in 2..100 { let name = theme_name_numbered(json_text(t, "label"), " $n"); let own = theme_id_of(name); if !given.contains(own) && !used.contains(own) { next = theme_with(t, "label", quote(name)); id = own; break } } }
+        used.push(id)
+        out.push(theme_with(next, "collection", group))
+    }
+    (out, [], "")
+}

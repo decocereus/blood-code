@@ -1,0 +1,89 @@
+/// "Edit from here": takes the chat back to before a message and puts its words in the message box.
+namespace hemo
+
+/// A state the server can go back to: what stood after `turn` turns, 0 for the start.
+/// `files` are the ones that turn changed; `more` says the server left some out.
+pub struct Mark { id: str, scope: str, run: str, turn: i64, ready: bool, chat_only: bool, files: Vec<str>, more: bool }
+
+pub fn App.hear_mark(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    let state = c.str_or("status", "")?
+    let within = c.i64_or("ordinalWithinScope", -1)?
+    let turn = c.i64_or("appRunOrdinal", -1)?
+    let chat_only = c.bool_or("conversationOnly", false)?
+    let files: Vec<str> = []
+    if c.opt_field("files")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(f) { files.push(f.str_or("path", "")?) } } }
+    let more = c.opt_field("filesTotal")? is .Some(_)
+    s.talk.marks.retain { m => m.id != id }
+    // One without a turn counts when it is the start, or keeps the chat alone.
+    if turn < 0 && (within == 0 || chat_only) { turn = within }
+    if state == "stale" || turn < 0 { return }
+    for i in s.items { if i.kind == "user_message" { s.stale.push(i.id.clone()) } }
+    s.talk.marks.push(Mark { id, scope: c.str_or("scopeId", "")?, run: c.str_or("runId", "")?, turn, ready: state == "ready", chat_only, files, more })
+}
+
+/// The state before the turn that message `i` started.
+priv fn App.mark_before(s: App, i: u64) -> u64 {
+    let run: view str = s.items[i].run
+    if !s.talk.rolls || s.items[i].kind != "user_message" || s.is_steer(i) || !s.ended(run) || s.talk_waits(run) { return std.u64.MAX }
+    let j = i
+    let last = ""
+    while j > 0 && last.is_empty() { j -= 1; if s.items[j].run != run && !s.undone(s.items[j].run) { last = s.items[j].run.clone() } }
+    let k = s.talk.marks.len()
+    while k > 0 { k -= 1; let m: view Mark = s.talk.marks[k]; if if last.is_empty() { m.turn == 0 } else { s.home_turn(m.run) == last && m.turn > 0 } { return k } }
+    std.u64.MAX
+}
+
+/// Adds the button under a message when there is a state to go back to.
+pub fn App.with_back(s: App, i: u64, html: str) -> str {
+    let first = "<div class=\"flex items-center gap-0.5\"><button"
+    let at = html.rfind(first) ?? html.len()
+    if at == html.len() || s.mark_before(i) == std.u64.MAX { return html.clone() }
+    let cut = at + first.len() - "<button".len()
+    "${html[0..cut]}${p_talk_rewind(s.items[i].id)}${html[cut..html.len()]}"
+}
+
+pub fn App.v_back_layer(s: App) -> str {
+    for i in 0..s.items.len() {
+        if s.items[i].id != s.kit.about { continue }
+        let at = s.mark_before(i)
+        if at == std.u64.MAX { return "" }
+        // The server puts files back only in a worktree of the thread's own.
+        let files = s.talk.marks[at].ready && !s.talk.marks[at].chat_only && !s.worktree_now().is_empty()
+        let box = p_talk_back(s.items[i].id)
+        return "<div>${p_menus_back()}${if files { box.replace(" disabled=\"\"", "") } else { box }}</div>"
+    }
+    ""
+}
+
+priv fn App.worktree_now(s: App) -> str { for t in s.threads { if t.id == s.open { return t.worktree.clone() } }; "" }
+
+pub fn App.back_event(mut s: App, name: str, id: str) -> bool {
+    if name == "talk-back" {
+        if !s.running().is_empty() { s.say("Interrupt the current turn before reverting checkpoints.") } else { s.show_layer("talk:back", id) }
+        return true
+    }
+    if name != "talk-back-chat" && name != "talk-back-files" { return false }
+    s.close_layer()
+    for i in 0..s.items.len() {
+        if s.items[i].id != id { continue }
+        let at = s.mark_before(i)
+        if at == std.u64.MAX { break }
+        let once = "hemo-${s.nonce}-${s.next}"
+        let m: view Mark = s.talk.marks[at]
+        let body = "{\"type\":\"checkpoint.rollback\",\"restoreFiles\":${name == "talk-back-files"},\"commandId\":\"$once\",\"threadId\":${quote(s.open)},\"scopeId\":${quote(m.scope)},\"checkpointId\":${quote(m.id)}}"
+        s.talk.words = s.items[i].text.clone()
+        s.talk.parcel = if s.talk.facts.get_view(id) is .Some(f) { f.raw.clone() } else { "" }
+        let _ = s.ask("talk:back:${s.open}", "orchestration.dispatchCommand", body)
+        break
+    }
+    true
+}
+
+/// The chat went back: what was asked there can be changed and sent again.
+pub fn App.went_back(mut s: App, thread: str) {
+    let text = std.mem.replace(mut s.talk.words, "")
+    if s.open != thread { return }
+    let raw = std.mem.replace(mut s.talk.parcel, "")
+    s.take_back(text, raw)
+}

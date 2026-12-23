@@ -1,0 +1,120 @@
+/// The usage answers of several machines as one, by T3's rules: a folder two machines can read counts once,
+/// from the newest reading that went well, and an answer of another contract is left out.
+namespace hemo
+
+pub struct UseAnswer { id: str, label: str, raw: str }
+
+/// `raw` holds what counts, `twice` the folders that counted once, `apart` the machines left out and whether they are the older side.
+pub struct UseJoin { raw: str, twice: Vec<str>, apart: Vec<(str, bool)> }
+
+priv struct UseSource { at: u64, who: str, home: str, key: str, state: str, sessions: i64, raw: str, owner: bool }
+
+/// The names of one folder: its older one, and the one that is the same on Windows and inside WSL.
+priv struct UseNames { from: Vec<str>, to: Vec<str> }
+
+priv fn UseNames.root(n: UseNames, key: str) -> str {
+    let k = key.clone()
+    for _turn in 0..n.from.len() + 1 {
+        let next = ""
+        for i in 0..n.from.len() { if n.from[i] == k { next = n.to[i].clone(); break } }
+        if next.is_empty() || next == k { break }
+        k = next
+    }
+    k
+}
+
+/// Learns the second name of a folder, when it has one.
+priv fn UseNames.learn(mut n: UseNames, src: str) {
+    let same = json_text(src, "fingerprint.physicalSourceId")
+    if same.is_empty() { return }
+    let (a, b) = (n.root(use_print(src)), n.root("\t${json_text(src, "fingerprint.provider")}\t$same"))
+    if a != b { n.from.push(a); n.to.push(b) }
+}
+
+priv fn use_print(src: str) -> str { "${json_text(src, "fingerprint.hostId")}\t${json_text(src, "fingerprint.provider")}\t${json_text(src, "fingerprint.resolvedHomePath")}\t${json_text(src, "fingerprint.volumeId")}" }
+
+/// The day, hour, agent and model a row of an answer is about.
+priv fn use_cell(b: str) -> str { "${json_text(b, "day")}\t${json_text(b, "hourStart")}\t${json_text(b, "provider")}\t${json_text(b, "model")}" }
+
+/// The rows of a folder. An older server does not say the folder, so it is only clear with one of that agent.
+priv fn use_rows_of(raw: str, src: UseSource, all: Vec<UseSource>) -> Vec<str> {
+    let n: u64 = 0
+    for s in all { if s.at == src.at && s.who == src.who { n += 1 } }
+    let out: Vec<str> = []
+    for (_, b) in json_each(json_at(raw, "buckets")) {
+        if json_text(b, "provider") != src.who { continue }
+        let home = json_text(b, "sourcePath")
+        if home == src.home || (home.is_empty() && n == 1) { out.push(b.clone()) }
+    }
+    out
+}
+
+pub fn use_join(answers: Vec<UseAnswer>, hidden: Vec<str>) -> UseJoin {
+    let apart: Vec<(str, bool)> = []
+    let use: Vec<u64> = []
+    for i in 0..answers.len() {
+        let v = json_i64(answers[i].raw, "contractVersion")
+        if v < 4 || v > 6 { apart.push((answers[i].label.clone(), v < 6)) } else { use.push(i) }
+    }
+    // The newest answer first.
+    use.sort_by { a, b => match iso_ms(json_text(answers[b].raw, "readAt")).cmp(iso_ms(json_text(answers[a].raw, "readAt"))) { .Equal => answers[a].id.cmp(answers[b].id), x => x } }
+    // A machine that is left out may not say which folders are the same.
+    let names = UseNames { from: [], to: [] }
+    let told_names = UseNames { from: [], to: [] }
+    let all: Vec<UseSource> = []
+    let notes: Vec<str> = []
+    for i in 0..answers.len() {
+        for (_, src) in json_each(json_at(answers[i].raw, "sources")) {
+            let who = json_text(src, "fingerprint.provider")
+            if hidden.contains(who) { continue }
+            told_names.learn(src)
+            notes.push(src.clone())
+            if use.contains(i) { names.learn(src); all.push(UseSource { at: i, who, home: json_text(src, "fingerprint.resolvedHomePath"), key: use_print(src), state: json_text(src, "status"), sessions: json_i64(src, "distinctSessions"), raw: src.clone(), owner: false }) }
+        }
+    }
+    for k in 0..all.len() { all[k].key = names.root(all[k].key) }
+    let twice: Vec<str> = []
+    let owned: Vec<(str, u64)> = []
+    for state in ["ok", "partial", "failed"] {
+        for i in use {
+            for k in 0..all.len() {
+                if all[k].at != i || all[k].state != state { continue }
+                let had = false
+                for (key, _) in owned { if key == all[k].key { had = true } }
+                if had { twice.push("${answers[i].label}: ${all[k].home}"); continue }
+                owned.push((all[k].key.clone(), k))
+                all[k].owner = true
+            }
+        }
+    }
+    // A newer reading that broke off may still know rows the good one lacks.
+    let more: Vec<str> = []
+    let seen: Vec<(str, Vec<str>)> = []
+    for i in use {
+        for k in 0..all.len() {
+            if all[k].at != i || all[k].state != "partial" || all[k].owner { continue }
+            let o = std.u64.MAX
+            for (key, at) in owned { if key == all[k].key { o = at } }
+            if o == std.u64.MAX || all[o].state != "ok" { continue }
+            let (mine, theirs) = (answers[i].raw.clone(), answers[all[o].at].raw.clone())
+            if iso_ms(json_text(mine, "readAt")) <= iso_ms(json_text(theirs, "readAt")) || json_at(mine, "modelFilter") != json_at(theirs, "modelFilter") { continue }
+            let s = std.u64.MAX
+            for j in 0..seen.len() { if seen[j].0 == all[k].key { s = j } }
+            if s == std.u64.MAX { s = seen.len(); seen.push((all[k].key.clone(), [use_cell(b) for b in use_rows_of(theirs, all[o], all)])) }
+            let added = false
+            for b in use_rows_of(mine, all[k], all) { let c = use_cell(b); if !seen[s].1.contains(c) { seen[s].1.push(c); more.push(b.clone()); added = true } }
+            if added && all[k].sessions > all[o].sessions { all[o].sessions = all[k].sessions }
+        }
+    }
+    let sources: Vec<str> = []
+    let rows: Vec<str> = []
+    for i in use {
+        let homes: Vec<str> = []
+        for s in all { if s.at == i && s.owner { homes.push("${s.who}\t${s.home}"); homes.push("${s.who}\t"); sources.push(json_put(s.raw, "distinctSessions", "${s.sessions}")) } }
+        if homes.is_empty() { continue }
+        for (_, b) in json_each(json_at(answers[i].raw, "buckets")) { if homes.contains("${json_text(b, "provider")}\t${json_text(b, "sourcePath")}") { rows.push(b.clone()) } }
+    }
+    for b in more { rows.push(b.clone()) }
+    let told: Vec<str> = [json_put(n, "print", quote(told_names.root(use_print(n)))) for n in notes]
+    UseJoin { raw: "{\"joined\":true,\"notes\":[${joined(told, ",")}],\"sources\":[${joined(sources, ",")}],\"buckets\":[${joined(rows, ",")}]}", twice, apart }
+}

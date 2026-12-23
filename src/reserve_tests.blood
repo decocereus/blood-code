@@ -1,0 +1,289 @@
+namespace hemo
+
+priv const RT_NOON: str = "2026-12-23T12:00:00.000Z"
+priv const RT_HOUR: i64 = 3600000
+priv const RT_PART: i64 = 1000000000
+
+priv fn rt_now() -> i64 { iso_ms(RT_NOON) }
+
+/// A limit with `used` percent that ends in so many hours.
+priv fn rt_span(id: str, kind: str, label: str, used: i64, hours: i64, long: i64) -> str { "{\"id\":\"$id\",\"kind\":\"$kind\",\"label\":\"$label\",\"usedPercent\":$used,\"resetsAt\":${if hours == 0 { "null" } else { "\"${iso(rt_now() + hours * RT_HOUR)}\"" }},\"windowDurationMins\":$long}" }
+
+priv fn rt_agent(id: str, driver: str, more: str, windows: str) -> str { "{\"instanceId\":\"$id\",\"driver\":\"$driver\",\"enabled\":true,\"installed\":true,\"displayName\":\"\",$more,\"usageLimits\":{\"checkedAt\":\"$RT_NOON\",\"windows\":[$windows]}}" }
+
+priv fn rt_place(id: str, agents: str) -> LimPlace { LimPlace { id: id.clone(), label: "Box $id", agents: "[$agents]", hubs: "[]" } }
+
+priv fn rt_plans(agents: str) -> Vec<Plan> { let seen: Vec<Watch> = []; plans_of([rt_place("a", agents)], rt_now(), mut seen) }
+
+priv fn rt_app(agents: str) -> App { let s = App.new(); s.now = rt_now(); s.reserve.plans = rt_plans(agents); s }
+
+priv fn rt_limit(used: i64, out: i64, ends: i64, whole: bool) -> PlanLimit { PlanLimit { id: "x", label: "Weekly", used: used * RT_PART, ends, long: 60, whole, out, rank: 4 }.ranked(0) }
+
+test "a limit runs out before its reset only at a pace that takes it there" {
+    let at = rt_now()
+    // Half of five hours gone and four fifths used: the rest lasts for 37.5 minutes.
+    assert run_out(80 * RT_PART, at + 150 * 60000, 300, at, []) == at + 2250000
+    // Half gone, 40 used: it lasts.
+    assert run_out(40 * RT_PART, at + 150 * 60000, 300, at, []) == 0
+    // Just before the reset is not worth a warning.
+    assert run_out(50 * RT_PART, at + 151 * 60000, 300, at, []) == 0
+}
+
+test "nothing is foretold where nobody can tell" {
+    let at = rt_now()
+    // The window has only just begun.
+    assert run_out(9 * RT_PART, at + 295 * 60000, 300, at, []) == 0
+    // Unused, spent, ended, or without a length.
+    assert run_out(0, at + RT_HOUR, 300, at, []) == 0 && run_out(100 * RT_PART, at + RT_HOUR, 300, at, []) == 0
+    assert run_out(90 * RT_PART, at, 300, at, []) == 0 && run_out(90 * RT_PART, at + RT_HOUR, -1, at, []) == 0
+}
+
+test "what was seen lately counts more than the window so far" {
+    let at = rt_now()
+    // 80 used, but nothing in the last forty minutes: no warning.
+    assert run_out(80 * RT_PART, at + 150 * 60000, 300, at, [Reading { at: at - 40 * 60000, used: 80 * RT_PART }]) == 0
+    // 40 used, but 20 of it in the last forty minutes: the rest is gone in two hours.
+    assert run_out(40 * RT_PART, at + 150 * 60000, 300, at, [Reading { at: at - 40 * 60000, used: 20 * RT_PART }]) == at + 120 * 60000
+    // Five minutes are too short to say anything about pace.
+    assert run_out(40 * RT_PART, at + 150 * 60000, 300, at, [Reading { at: at - 5 * 60000, used: 20 * RT_PART }]) == 0
+}
+
+test "a reset forgets what was seen before it" {
+    let seen: Vec<Reading> = []
+    note_reading(mut seen, Reading { at: 0, used: 50 }, 300)
+    note_reading(mut seen, Reading { at: 600000, used: 60 }, 300)
+    note_reading(mut seen, Reading { at: 600000, used: 60 }, 300)
+    assert seen.len() == 2
+    note_reading(mut seen, Reading { at: 1200000, used: 3 }, 300)
+    assert seen.len() == 1 && seen[0].used == 3
+}
+
+test "readings do not pile up" {
+    let seen: Vec<Reading> = []
+    for i in 0i64..400i64 { note_reading(mut seen, Reading { at: i * 60000, used: i }, 300) }
+    assert seen.len() < 60 && seen[seen.len() - 1].used == 399 && 399 * 60000 - seen[0].at >= 30 * 60000
+}
+
+test "the limit that ends the work first speaks for the plan" {
+    // Least left, unless another runs out before.
+    assert lead_limit([rt_limit(30, 0, 9, true), rt_limit(60, 0, 9, true)]) == 1
+    assert lead_limit([rt_limit(30, 5, 9, true), rt_limit(60, 0, 9, true)]) == 0
+    assert lead_limit([rt_limit(30, 5, 9, true), rt_limit(20, 4, 9, true)]) == 1
+    // One that is nearly empty comes before one that runs out in some days, and after one that does today.
+    assert lead_limit([rt_limit(44, 400000000, 9, true), rt_limit(97, 0, 9, true)]) == 1
+    assert lead_limit([rt_limit(44, 40000000, 9, true), rt_limit(97, 0, 9, true)]) == 0
+    // Of two that are used up, the one that comes back last.
+    assert lead_limit([rt_limit(100, 0, 9, true), rt_limit(100, 0, 20, true), rt_limit(99, 1, 9, true)]) == 1
+}
+
+test "a limit for some models does not stop the plan" {
+    assert lead_limit([rt_limit(35, 0, 9, true), rt_limit(100, 0, 20, false)]) == 0
+    // Where every limit is for some models, the work goes on with what is left, or with the first that comes back.
+    assert lead_limit([rt_limit(100, 0, 9, false), rt_limit(70, 0, 9, false)]) == 1
+    assert lead_limit([rt_limit(100, 0, 20, false), rt_limit(100, 0, 9, false)]) == 1
+}
+
+test "a plan on two machines is one row, two accounts are two with their owners" {
+    let one = rt_agent("codex", "codex", "\"auth\":{\"email\":\"a@example.com\"}", rt_span("primary", "weekly", "Weekly", 20, 48, 10080))
+    let two = rt_agent("codex", "codex", "\"auth\":{\"email\":\"b@example.com\"}", rt_span("primary", "weekly", "Weekly", 50, 48, 10080))
+    let seen: Vec<Watch> = []
+    let same = plans_of([rt_place("a", one), rt_place("b", one)], rt_now(), mut seen)
+    assert same.len() == 1 && same[0].more.is_empty() && same[0].name == "Codex"
+    let both = plans_of([rt_place("a", one), rt_place("b", two)], rt_now(), mut seen)
+    assert both.len() == 2 && both[0].more == "Box b" && both[1].more == "Box a"
+    // Moving to the other machine changes neither the names nor the order.
+    let turned = plans_of([rt_place("b", two), rt_place("a", one)], rt_now(), mut seen)
+    assert turned[0].key == both[0].key && turned[1].key == both[1].key
+}
+
+test "used up stands first, then what runs out, then what has least left" {
+    let list = rt_plans("${rt_agent("a", "opencode", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 10, 300, 43200))},${rt_agent("b", "claudeAgent", "\"auth\":{}", rt_span("five_hour", "session", "Session", 80, 2, 300))},${rt_agent("c", "codex", "\"auth\":{}", rt_span("primary", "weekly", "Weekly", 100, 50, 10080))},${rt_agent("d", "grok", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 40, 300, 43200))}")
+    assert [p.driver.clone() for p in list] == ["codex", "claudeAgent", "grok", "opencode"]
+}
+
+test "the sentence for the page of all agents" {
+    let s = rt_app(rt_agent("c", "codex", "\"auth\":{}", rt_span("primary", "weekly", "Weekly", 100, 50, 10080)))
+    assert s.limit_notice() == "Codex weekly is used up. Back Friday 2:00 PM."
+    s = rt_app(rt_agent("c", "claudeAgent", "\"auth\":{}", rt_span("seven_day", "weekly", "Weekly", 88, 14, 10080)))
+    assert s.limit_notice() == "Claude weekly has 12% left. Resets tomorrow 2:00 AM."
+    s = rt_app(rt_agent("c", "claudeAgent", "\"auth\":{}", rt_span("five_hour", "session", "Session", 75, 2, 300)))
+    assert s.limit_notice() == "Claude session runs out about 1:00 PM. Resets 2:00 PM."
+}
+
+test "limits that are fine say nothing there" {
+    // 15 percent is enough, and a week that is long over is about to be read again.
+    let s = rt_app(rt_agent("c", "claudeAgent", "\"auth\":{}", rt_span("seven_day", "weekly", "Weekly", 85, 14, 10080)))
+    assert s.limit_notice().is_empty()
+    s = rt_app(rt_agent("c", "claudeAgent", "\"auth\":{}", rt_span("seven_day", "weekly", "Weekly", 100, -1, 10080)))
+    assert s.limit_notice().is_empty()
+    // Neither is a limit for some models while the plan goes on.
+    s = rt_app(rt_agent("c", "antigravity", "\"auth\":{}", "${rt_span("gemini-weekly", "weekly", "Weekly", 35, 90, 10080)},${rt_span("3p-weekly", "weekly", "Claude and GPT weekly", 100, 60, 10080)}"))
+    assert s.limit_notice().is_empty()
+    let (when, warn, more) = s.plan_said(s.reserve.plans[0])
+    assert when == "Weekly resets Sunday 6:00 AM" && !warn && more == "Claude and GPT back Saturday 12:00 AM"
+}
+
+test "coming times are named the way people say them" {
+    let s = App.new()
+    s.now = rt_now()
+    s.zone = 120
+    assert s.back_at(rt_now() + 9 * RT_HOUR) == "11:00 PM"
+    assert s.back_at(rt_now() + 10 * RT_HOUR) == "tomorrow 12:00 AM"
+    assert s.back_at(rt_now() + 144 * RT_HOUR) == "Tuesday 2:00 PM" && s.back_at(rt_now() + 168 * RT_HOUR) == "Dec 30"
+    // A guess is never more exact than it is, and never in the past.
+    assert s.about_at(rt_now() + 67 * 60000) == "3:10 PM" && s.about_at(rt_now() + 26 * RT_HOUR + 1000000) == "tomorrow 4:00 PM"
+    assert s.about_at(rt_now() - 60000) == "2:10 PM"
+}
+
+test "nearly nothing is not nothing" {
+    let w = rt_limit(0, 0, 9, true)
+    w.used = 99700000000
+    assert left_words(w, false) == "Under 1% left" && !w.spent()
+    w.used = 100 * RT_PART
+    assert left_words(w, false) == "Used up" && left_words(w, true) == "Used up"
+    w.used = 38 * RT_PART
+    assert left_words(w, false) == "62% left" && left_words(w, true) == "38% used"
+}
+
+test "a level goes to its number without passing it and then lies still" {
+    let t = Tube.new("a", 0.1)
+    assert !t.moves()
+    t.goal = 1.0
+    let steps = 0i64
+    let last = t.level
+    while t.moves() && steps < 1000 { t.step(0.016667); assert t.level >= last - 0.0005 && t.level <= 1.0005; last = t.level; steps += 1 }
+    assert t.level == 1.0 && steps > 60 && steps < 400
+    t.step(0.016667)
+    assert t.level == 1.0 && !t.moves()
+}
+
+test "a slow screen shows the same way as a fast one" {
+    let a = Tube.new("a", 0.0)
+    let b = Tube.new("a", 0.0)
+    a.goal = 0.7
+    b.goal = 0.7
+    for _ in 0..12 { a.step(0.05) }
+    for _ in 0..72 { b.step(0.0083333) }
+    assert abs_of(a.level - b.level) < 0.01
+}
+
+test "the pointer moves the front a little and never the number" {
+    let t = Tube.new("a", 0.5)
+    t.touch()
+    let most: f32 = 0.0
+    let steps = 0i64
+    // It is woken by the touch, so it steps at least once.
+    t.step(0.016667)
+    while t.moves() && steps < 1000 { t.step(0.016667); if abs_of(t.bend) > most { most = abs_of(t.bend) }; steps += 1; assert t.level == 0.5 }
+    assert most > 0.6 && most < 3.0 && steps < 120
+}
+
+test "a tube keeps its level when the plans change places" {
+    let old = [Tube.new("a", 0.2), Tube.new("b", 0.6)]
+    let list = tubes_for(mut [old[0].clone(), old[1].clone()], [("b", 1.0), ("a", 0.2), ("c", 0.9)])
+    assert list[0].level == 0.6 && list[0].goal == 1.0 && list[1].level == 0.2 && list[2].level == 0.9
+    assert list[0].moves() && !list[1].moves() && !list[2].moves()
+}
+
+test "the row says it aloud, and the T3 look keeps its own page" {
+    let s = rt_app(rt_agent("c", "codex", "\"auth\":{}", rt_span("primary", "weekly", "Weekly", 100, 50, 10080)))
+    s.blood = true
+    let html = s.v_reserve()
+    assert html.contains("aria-label=\"Codex. Used up. Back Friday 2:00 PM.\"") && html.contains("aria-expanded=\"false\"") && !html.contains("rv-more")
+    let key = s.reserve.plans[0].key.clone()
+    assert s.reserve_event("set-plan-open", key) && s.v_reserve().contains("aria-label=\"All limits of Codex\"")
+}
+
+test "a warning is for today, and who is missing is named without the machine" {
+    let s = rt_app("${rt_agent("c", "claudeAgent", "\"auth\":{}", rt_span("seven_day", "weekly", "Weekly", 60, 100, 10080))},${rt_agent("d", "codex", "\"auth\":{}", rt_span("five_hour", "session", "Session", 75, 2, 300))}")
+    let (near, warn, _) = s.plan_said(s.reserve.plans[0])
+    let (far, calm, _) = s.plan_said(s.reserve.plans[1])
+    assert near.starts_with("Runs out about") && warn && far.starts_with("Runs out about") && !calm
+    let bad = "{\"instanceId\":\"grok\",\"driver\":\"opencode\",\"enabled\":true,\"usageLimits\":{\"windows\":[],\"unavailable\":{\"reason\":\"probeFailed\"}}}"
+    rt_told(mut s, "here\t", rt_config(bad))?
+    s.reserve_count()
+    assert s.v_reserve().contains(">No limits from OpenCode<")
+}
+
+test "rows stay where they are while the page is open, and a new one goes where it belongs" {
+    let a = rt_agent("a", "codex", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 80, 300, -1))
+    let b = rt_agent("b", "claudeAgent", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 50, 300, -1))
+    let c = rt_agent("c", "grok", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 60, 300, -1))
+    let keys: Vec<str> = [p.key.clone() for p in rt_plans("$a,$b")]
+    // Codex began again: it would stand last now.
+    let fresh = rt_agent("a", "codex", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 0, 700, -1))
+    let list = keep_order(rt_plans("$fresh,$b,$c"), keys)
+    assert [p.driver.clone() for p in list] == ["grok", "codex", "claudeAgent"]
+    assert [p.driver.clone() for p in keep_order(rt_plans("$fresh,$b,$c"), [])] == ["grok", "claudeAgent", "codex"]
+    // The sentence is about the most urgent one, wherever it stands.
+    let spent = rt_agent("b", "claudeAgent", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 100, 300, -1))
+    let low = rt_agent("a", "codex", "\"auth\":{}", rt_span("m", "monthly", "Monthly", 90, 300, -1))
+    let first = urgent_plan(keep_order(rt_plans("$low,$spent"), keys), rt_now())
+    assert (if first is .Some(p) { p.driver.clone() } else { "" }) == "claudeAgent"
+}
+
+/// What a machine says first on its stream, with what nobody needs here.
+priv fn rt_config(agents: str) -> str { "{\"type\":\"compactSnapshot\",\"config\":{\"environment\":{},\"providers\":[$agents]}}" }
+
+priv fn rt_told(mut s: App, what: str, raw: str) fails { std.json.Bad } { s.plans_told(what, std.json.Cursor.new(std.bytes.of_str(raw)))? }
+
+test "an answer without agents, as a machine gives after it read its limits, forgets nothing" {
+    let s = App.new()
+    s.now = rt_now()
+    let agent = rt_agent("c", "codex", "\"auth\":{}", rt_span("primary", "weekly", "Weekly", 20, 48, 10080))
+    rt_told(mut s, "here\t", rt_config(agent))?
+    s.reserve_count()
+    assert s.reserve.plans.len() == 1
+    rt_told(mut s, "here", "{\"providers\":[]}")?
+    s.reserve.dirty = true
+    s.reserve_count()
+    assert s.reserve.plans.len() == 1 && s.reserve.plans[0].limits[0].left() == 80
+    // What the machine says later replaces it.
+    rt_told(mut s, "here\t", "{\"type\":\"providerStatuses\",\"payload\":{\"providers\":[${agent.replace(":20,", ":30,")}]}}")?
+    s.reserve_count()
+    assert s.reserve.plans[0].limits[0].left() == 70
+}
+
+test "of a machine's configuration only what the rows need is kept" {
+    let agent = rt_agent("c", "codex", "\"models\":[{\"id\":\"m\"}],\"workspaceSnapshots\":[{\"cwd\":\"/w\"}],\"auth\":{\"label\":\"Pro\"}", "")
+    let list = std.json.Cursor.new(std.bytes.of_str("[$agent,{\"driver\":\"grok\",\"skills\":[]}]"))
+    let kept = slim_agents(mut list)?
+    assert !kept.contains("models") && !kept.contains("cwd") && !kept.contains("skills")
+    let all = json_each(kept)
+    assert all.len() == 2 && json_text(all[0].1, "auth.label") == "Pro" && json_text(all[0].1, "usageLimits.checkedAt") == RT_NOON && json_text(all[1].1, "driver") == "grok"
+}
+
+test "each connection is followed once, and left when nobody looks" {
+    let s = App.new()
+    s.now = rt_now()
+    s.shell = 4
+    s.next = 9
+    s.plans_follow()
+    s.plans_follow()
+    let n = 0u64
+    for (_, k) in s.kit.asks.entries() { if k.starts_with("fleet:tale:plans:") { n += 1 } }
+    assert n == 1
+    // A new connection knows nothing of it.
+    s.shell = 20
+    s.plans_follow()
+    assert s.reserve.from.len() == 1 && s.reserve.from[0].on == 20
+    s.plans_leave()
+    assert s.reserve.from[0].wire == 0 && !s.kit.asks.contains("${s.next}")
+}
+
+test "two plans of one name are told apart without anybody's address" {
+    let one = rt_agent("a", "codex", "\"auth\":{\"label\":\"Pro\",\"email\":\"fern@pond.dev\"}", rt_span("primary", "weekly", "Weekly", 20, 48, 10080))
+    let two = rt_agent("b", "codex", "\"auth\":{\"label\":\"Plus\",\"email\":\"moss@pond.dev\"}", rt_span("primary", "weekly", "Weekly", 30, 48, 10080))
+    let list = rt_plans("$one,$two")
+    assert list.len() == 2
+    for p in list { assert p.more == (if p.mail == "fern@pond.dev" { "Pro" } else { "Plus" }) }
+    let same = rt_plans("$one,${two.replace("Plus", "Pro")}")
+    assert same[0].more != same[1].more && !same[0].more.contains("@") && same[0].more.starts_with("Account ")
+}
+
+test "a service with quotas of its own has a plan for each account" {
+    let hub = "{\"id\":\"h\",\"kind\":\"http\",\"label\":\"Pond\",\"quotaAccounts\":[{\"label\":\"Reed\",\"windows\":[${rt_span("w", "weekly", "Weekly", 100, 5, 10080)}]}]}"
+    let seen: Vec<Watch> = []
+    let list = plans_of([LimPlace { id: "a", label: "Box", agents: "[]", hubs: "[$hub]" }], rt_now(), mut seen)
+    assert list.len() == 1 && list[0].name == "Reed" && list[0].limits[0].rank == 0 && list[0].extras.is_empty()
+}

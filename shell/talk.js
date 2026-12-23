@@ -1,0 +1,68 @@
+// What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
+import { extra, hello } from './main.js'
+const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]')
+const rows = () => find('[data-r=rows]'), scroller = () => { let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
+const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 1000) }
+const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
+let later, stay
+Object.assign(extra, {
+  'talk-draft': t => { const d = box(); if (!d) return; d.textContent = t; if (document.activeElement === d && t) { const r = document.createRange(); r.selectNodeContents(d); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r) } },
+  'talk-later': id => { clearTimeout(later); later = setTimeout(() => app.event('talk-later', '', id), 200) },
+  'talk-open': u => window.open(u, '_blank', 'noreferrer'),
+  'talk-save': v => { const [u, name] = cut(v); save(name || 'file', u) },
+  'talk-write': v => { const [name, text] = cut(v); save(name, new Blob([text], { type: 'text/markdown' })) },
+  'talk-link': id => navigator.clipboard.writeText(`${location.origin}${location.pathname}#${id}`),
+  'talk-goto': id => { const e = find(`[data-r="row:${CSS.escape(id)}"]`), s = scroller(); if (e && s) s.scrollTo({ top: s.scrollTop + e.getBoundingClientRect().top - s.getBoundingClientRect().top - 60, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }) },
+  // Older turns come in above, so what the reader looks at stays where it is.
+  'talk-stay': () => { const s = scroller(); if (s) stay = s.scrollHeight - s.scrollTop },
+})
+const boxed = () => app.event('talk-box', '', document.activeElement === box() ? '1' : '')
+document.addEventListener('focusin', boxed); document.addEventListener('focusout', () => setTimeout(boxed)); boxed()
+document.addEventListener('keydown', e => {
+  if (e.isComposing) return
+  const n = /^Digit([1-9])$/.exec(e.code)?.[1]; if (!n || !find('[data-pending-user-input-options]') || e.metaKey || e.shiftKey) return
+  const typing = e.target.closest?.('input,textarea,[contenteditable]'); if (typing ? !(e.target === box() && (e.altKey || e.ctrlKey)) : e.altKey || e.ctrlKey) return
+  e.preventDefault(); e.stopImmediatePropagation(); app.event('talk-digit', '', n)
+}, true)
+// Enter and space press a row that is not a button.
+document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role=button][data-act]')) { e.preventDefault(); e.target.click() } })
+// Which turns are on screen, whether the end is far, and how much room there is left of the text.
+let told = '', due = 0, moved = false
+let base = ''
+const look = () => {
+  due = 0; if (base !== extra.base()) app.event('talk-base', '', base = extra.base()); const s = scroller(), list = rows(); if (!s || !list) return
+  if (stay !== undefined) { s.scrollTop = s.scrollHeight - stay; stay = undefined }
+  const top = s.getBoundingClientRect(), turns = [...list.querySelectorAll('[data-message-role=user]')]
+  let a = -1, b = -1; turns.forEach((e, i) => { const r = e.getBoundingClientRect(), end = turns[i + 1]?.getBoundingClientRect().top ?? list.getBoundingClientRect().bottom; if (end > top.top + 52 && r.top < top.bottom - 140) { if (a < 0) a = i; b = i } })
+  const lane = list.querySelector('.chat-content-lane'), left = lane ? Math.round(lane.getBoundingClientRect().left + parseFloat(getComputedStyle(lane).paddingLeft) - top.left) : 0
+  const gone = s.scrollHeight - s.scrollTop - s.clientHeight, said = [a, b, moved && gone > 40 ? 1 : 0, left].join(' ')
+  if (gone <= 40) moved = false
+  if (said !== told) app.event('talk-seen', '', told = said)
+  if (s.scrollTop < 400 && moved) app.event('talk-older')
+}
+const soon = () => { due ||= requestAnimationFrame(look) }
+// The reader stays at the end while a picture loads or the message box grows: the space under the last row is as tall as the box.
+let tail = true, high = 0
+const end = () => { const s = scroller(); if (s && tail) s.scrollTop = s.scrollHeight }
+document.addEventListener('scroll', e => { const s = e.target; if (s === scroller()) tail = s.scrollHeight - s.scrollTop - s.clientHeight < 80 }, true)
+document.addEventListener('load', e => { if (e.target.localName === 'img' && scroller()?.contains(e.target)) end() }, true)
+const boxes = new ResizeObserver(all => { const n = all.at(-1).contentRect.height; if (!n || n === high) return; high = n; document.documentElement.style.setProperty('--chat-tail', `${n + 44}px`); end() })
+// So does opening the terminal or the panel: it makes the conversation lower or narrower.
+// The conversation's own margin gives back what the scrollbar takes.
+const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) document.documentElement.style.setProperty('--chat-timeline-gutter', `${(s.offsetWidth - s.clientWidth) / 2}px`); end() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }
+let watched; new MutationObserver(() => { sized(); const f = box()?.closest('form'); if (f && f !== watched) { if (watched) boxes.unobserve(watched); boxes.observe(watched = f) } }).observe(document.body, { childList: true, subtree: true })
+document.addEventListener('scroll', soon, true); addEventListener('resize', soon); new MutationObserver(soon).observe(document.body, { childList: true, subtree: true })
+for (const k of ['wheel', 'touchmove']) document.addEventListener(k, e => { if (rows()?.contains(e.target)) { moved = true; soon(); if (e.deltaY < 0 && scroller()?.scrollTop <= 1) app.event('talk-older') } }, { passive: true, capture: true })
+document.addEventListener('keydown', e => { if (/^(Page|Home|Arrow(Up|Down))/.test(e.key)) moved = true })
+// The map follows the pointer; a press goes to that turn.
+let over = -1
+const at = e => { const m = e.target.closest?.('[data-talk-map]'); if (!m) return -1; const r = m.getBoundingClientRect(), n = +m.dataset.talkMap; return Math.max(0, Math.min(n - 1, Math.round((e.clientY - r.top) / r.height * (n - 1)))) }
+document.addEventListener('pointermove', e => { const i = at(e); if (i !== over) app.event('talk-over', '', String(over = i)) })
+document.addEventListener('click', e => { const i = at(e); if (i >= 0) { moved = true; app.event('talk-goto', '', String(i)) } })
+// Another machine is in use: what it was told about the page is told again.
+hello.push(() => { base = told = ''; look() })
+
+// Which parts of the card beside a thread are shut.
+extra['keep-folds'] = v => localStorage.setItem('blood:folds', v)
+const folds = () => { const v = localStorage.getItem('blood:folds'); if (v !== null) app.event('talk-folds', v) }
+folds(); hello.push(folds)

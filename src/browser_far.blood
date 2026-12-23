@@ -1,0 +1,255 @@
+/// A page in the server's own browser. Its pictures come here and what is pressed goes there, so it works without the desktop app,
+/// for another machine, and for the pages an agent opened out of sight. shell/browser_far.js does the streaming. Wording and classes are T3 Code's.
+namespace hemo
+
+/// What is known of one streamed page. `ctl` is the server's word on who holds it, `ask` tells one question of the page from the next.
+pub struct Far {
+    ctl: str, drawn: bool, stalled: bool
+    files: str, busy: bool, setup: str, away: str, denied: bool, copied: bool
+    ask: str, text: str, pass: str
+}
+
+/// The streamed pages, and what they left behind: a list one of them opened, a file it saved, words it copied, pages it opened that are not here yet.
+pub struct FarAll { pages: Map<str, Far>, list: str, list_of: str, file: str, words: str, opened: Vec<str>, out: str, can_out: bool }
+
+pub fn FarAll.new() -> FarAll { FarAll { pages: Map.new(), list: "", list_of: "", file: "", words: "", opened: [], out: "", can_out: false } }
+
+priv fn far_none() -> Far { Far { ctl: "", drawn: false, stalled: false, files: "", busy: false, setup: "", away: "", denied: false, copied: false, ask: "", text: "", pass: "" } }
+
+/// Whether a page is streamed here from the server's browser.
+pub fn App.page_far(s: App, i: u64) -> bool { i != std.u64.MAX && s.panel.net.pages[i].server && !s.page_native(i) }
+
+pub fn App.stream_of(s: App, key: str) -> Far { let f: Far = s.panel.net.far.pages.lookup(key) ?? far_none(); f }
+
+pub fn Far.mine(f: Far) -> bool { json_text(f.ctl, "controller") == "you" }
+
+pub fn Far.can(f: Far) -> bool { json_at(f.ctl, "canOperate") == "true" }
+
+/// Whether the reader may press the row's buttons and type an address. Any page but a streamed one someone else holds.
+pub fn App.page_held(s: App, i: u64) -> bool { !s.page_far(i) || s.stream_of(s.page_key(i)).mine() }
+
+/// Whether the first picture is still on its way.
+pub fn App.far_waits(s: App, i: u64) -> bool { if !s.page_far(i) || one_of("Idle LoadFailed", s.panel.net.pages[i].nav.state) { return false }; let f = s.stream_of(s.page_key(i)); !f.drawn && !f.stalled }
+
+pub fn Far.says(f: Far) -> str {
+    if f.ctl.is_empty() { return "Connecting..." }
+    if !f.can() { return "Read-only" }
+    match json_text(f.ctl, "controller") { "you" => "You have control", "agent" => "Agent has control", "another-viewer" => "Another viewer has control", _ => "Watching" }
+}
+
+pub fn App.far_send(mut s: App, i: u64, what: str) { let key = s.page_key(i); s.dom.tell('J', "web-far-send", "[${quote(key)},$what]") }
+
+/// The address a PDF of the server is loaded from. One of any other site stays in the server's browser.
+priv fn App.far_pdf(s: App, i: u64) -> str {
+    let n: view Nav = s.panel.net.pages[i].nav
+    if n.state != "Success" { return "" }
+    let from = url_origin(n.url)
+    let path: str = n.url[from.len()..n.url.len()].clone()
+    let bare: str = path[0..path.find("?") ?? path.find("#") ?? path.len()].clone()
+    if !bare.starts_with("/api/assets/") || !lower(bare).ends_with(".pdf") { return "" }
+    let host = url_host(n.url)
+    let near: str = host[0..host.rfind(":") ?? host.len()].clone()
+    if one_of("localhost 127.0.0.1 0.0.0.0 [::1]", near) || near.ends_with(".localhost") { path } else { "" }
+}
+
+priv fn far_box(more: str, name: str, body: str) -> str { "<div data-k=\"$more\" class=\"absolute inset-x-2 top-2 z-10 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg\" role=\"dialog\" aria-label=\"$name\">$body</div>" }
+
+priv fn far_field(what: str, name: str, value: str, key: str, secret: bool) -> str { "<span data-slot=\"input-control\" class=\"$WEB_GROUP\"><input data-input=\"$what\" data-k=\"$what-${esc(key)}\" ${if secret { "type=\"password\"" } else { "type=\"text\"" }} aria-label=\"$name\" ${if name == "Dialog response" { "" } else { "placeholder=\"$name\"" }} autocomplete=\"off\" class=\"$WEB_FIELD\" value=\"${esc(value)}\"></span>" }
+
+/// The page wants an answer: a notice, a question, or a name and password.
+priv fn App.v_far_ask(s: App, key: str, f: Far) -> str {
+    let _ = s
+    let d = json_at(f.ctl, "dialog")
+    if d.is_empty() || d == "null" { return "" }
+    let kind = json_text(d, "type")
+    let h = "<p class=\"break-words text-sm\">${esc(json_text(d, "message"))}</p>"
+    if !f.mine() { h.push("<p class=\"text-xs text-muted-foreground\">Take control to respond.</p>"); return far_box("far-ask", "Browser dialog", h) }
+    if kind == "prompt" { h.push(far_field("web-far-text", "Dialog response", f.text, f.ask, false)) }
+    if kind == "auth" { h.push(far_field("web-far-text", "Username", f.text, f.ask, false)); h.push(far_field("web-far-pass", "Password", f.pass, f.ask, true)) }
+    h.push("<div class=\"flex justify-end gap-2\">${v_button("outline:sm", "web-far-no", key, "", "Dismiss")}${v_button("default:sm", "web-far-yes", key, "", "Accept")}</div>")
+    far_box("far-ask", "Browser dialog", h)
+}
+
+priv fn v_far_files(key: str, f: Far) -> str {
+    if f.files.is_empty() || !f.mine() { return "" }
+    let many = json_at(f.files, "many") == "true"
+    let off = if f.busy { "disabled=\"\"" } else { "" }
+    far_box("far-files", "Choose files for the page", "<p class=\"text-sm\">${if many { "The page asks for files." } else { "The page asks for a file." }}</p><div class=\"flex justify-end gap-2\">${v_button("outline:sm", "web-far-none", key, off, "Cancel")}${v_button("default:sm", "web-far-pick", key, off, if many { "Choose files" } else { "Choose file" })}</div>")
+}
+
+/// Why there is no picture at all, and the way to try again.
+priv fn App.v_far_over(s: App, key: str, f: Far) -> str {
+    let _ = s
+    let (say, more) = if !f.setup.is_empty() {
+        let command = json_text(f.setup, "command")
+        (if json_text(f.setup, "need") == "sandbox" { "This server's host blocks the sandbox its browser runs in. Run this once on the host, then try again:" } else { "This server's host is missing libraries its browser needs. Run this once on the host, then try again:" },
+        "<div class=\"flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/50 font-mono px-3 py-2.5 text-sm w-full max-w-md text-left\"><span class=\"min-w-0 truncate\" dir=\"ltr\"><span class=\"mr-2 text-muted-foreground\">$$</span>${esc(command)}</span>${v_button("ghost:icon-xs", "web-far-command", key, "aria-label=\"${if f.copied { "Copied" } else { "Copy command" }}\"", icon(if f.copied { "check" } else { "copy" }, "size-3.5"))}</div>${v_button("outline:sm", "web-far-retry", key, "", "Try again")}")
+    } else if !f.away.is_empty() { (f.away.clone(), v_button("outline:sm", "web-far-retry", key, "", "Try again")) }
+    else if f.denied { return "<div data-k=\"far-denied\" class=\"visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-background p-3 text-center\"><p role=\"alert\" class=\"text-xs text-muted-foreground\">Browser connection was refused.</p>${v_button("outline:sm", "web-far-retry", key, "", "Reconnect")}</div>" }
+    else { return "" }
+    "<div data-k=\"far-over\" class=\"visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center\"><p role=\"alert\" class=\"max-w-sm text-sm text-muted-foreground\">${esc(say)}</p>$more</div>"
+}
+
+/// The streamed page. `small` is the one over the chat, whose bar stands under it and which does not ask the page to take its size.
+pub fn App.v_far(s: App, i: u64, small: bool) -> str {
+    let p: view Page = s.panel.net.pages[i]
+    let key = s.page_key(i)
+    let f = s.stream_of(key)
+    let pdf = s.far_pdf(i)
+    let can = f.can()
+    let hold = if can { v_button("outline:xs", "web-far-hold", key, if json_text(f.ctl, "controller") == "another-viewer" { "disabled=\"\"" } else { "" }, if f.mine() { "Release control" } else { "Take control" }) } else { "" }
+    let bar = "<div class=\"visible relative z-20 flex shrink-0 items-center justify-between gap-2 border-border bg-background px-2 py-1 ${if small { "order-last border-t" } else { "border-b" }}\"><span role=\"status\" class=\"text-xs text-muted-foreground\">${f.says()}</span>$hold</div>"
+    let h = std.bytes.Bytes.new()
+    h.push_str("<div class=\"relative flex flex-col overflow-hidden ${if small { "size-full" } else { "absolute inset-0 h-full w-full" }}\" data-server-browser-surface=\"${esc(p.id)}\">$bar<div class=\"relative min-h-0 flex-1\">")
+    if !pdf.is_empty() { h.push_str("<embed data-far-pdf=\"${esc(pdf)}\" type=\"application/pdf\" title=\"PDF document\" class=\"absolute inset-0 z-10 size-full border-0\">") }
+    h.push_str("<x-far data-k=\"far:${esc(key)}\" data-key=\"${esc(key)}\" data-env=\"${esc(s.here_id())}\" data-thread=\"${esc(p.thread)}\" data-tab=\"${esc(p.id)}\" ${if small { "" } else { "data-follow=\"\"" }} ${if pdf.is_empty() { "" } else { "data-shut=\"\"" }} class=\"absolute inset-0 block\"></x-far>")
+    if f.stalled && pdf.is_empty() && json_text(f.ctl, "dialog.type") != "auth" { h.push_str("<div data-k=\"far-still\" class=\"absolute inset-0 flex items-center justify-center bg-background p-4 text-center\"><p role=\"alert\" class=\"max-w-sm text-sm text-muted-foreground\">The server's browser loaded this page but is not drawing it. Try reloading, or open the page in a browser on this computer.</p></div>") }
+    h.push_str("${v_far_files(key, f)}${s.v_far_ask(key, f)}</div>${s.v_far_over(key, f)}</div>")
+    h.to_str() ?? ""
+}
+
+/// The streamed page in the panel, under the bar of a device. It stays connected behind the empty page, so an address chosen there reaches it.
+pub fn App.v_far_panel(s: App, i: u64) -> str {
+    let p: view Page = s.panel.net.pages[i]
+    let away = one_of("Idle LoadFailed", p.now().state)
+    let bar = !p.port.fills()
+    "${if bar && !away { "<div class=\"absolute inset-x-0 top-0 z-10\">${s.v_web_device(i)}</div>" } else { "" }}<div data-k=\"far-panel\" class=\"absolute inset-x-0 bottom-0 ${if away { "invisible" } else { "" }}\" style=\"top:${if bar { PORT_BAR.to_i64() } else { 0 }}px\">${s.v_far(i, false)}</div>"
+}
+
+/// The list a page opened, under its place in the picture.
+pub fn App.v_far_list(s: App) -> str {
+    let l = s.panel.net.far.list.clone()
+    if l.is_empty() { return "" }
+    let on = json_i64(l, "on")
+    let rows = ""
+    let n = 0i64
+    for (_, o) in json_each(json_at(l, "all")) {
+        let row = w_radio(false, "web-far-choose", "$n", n == on, "", json_text(o, "label"), "")
+        rows.push(if json_at(o, "disabled") == "true" { row.replace("role=\"menuitemradio\"", "data-disabled=\"\" aria-disabled=\"true\" role=\"menuitemradio\"").replace("data-act=\"web-far-choose\"", "data-act=\"\"") } else { row })
+        n += 1
+    }
+    let b: view Vec<i64> = s.panel.net.spot
+    let k: view Kit = s.kit
+    let tall = 28 * n + 10
+    let y = if b[1] + b[3] + tall > k.tall && b[1] > k.tall - b[1] - b[3] { "bottom:${k.tall - b[1]}px;--available-height:${b[1] - 5}px" } else { "top:${b[1] + b[3]}px;--available-height:${k.tall - b[1] - b[3] - 5}px" }
+    w_menu("position:fixed;width:max-content;min-width:${b[2]}px;left:${b[0]}px;$y", rows).replace("role=\"menu\"", "role=\"menu\" aria-label=\"Page select options\"")
+}
+
+priv fn App.far_toast(mut s: App, what: str, act: str, name: str) { s.work_tell(what, "info"); s.pages.work.said_do = (act.clone(), "", name.clone()); s.work_toast() }
+
+priv fn App.far_hush(mut s: App) { s.pages.work.said = ""; s.work_toast() }
+
+/// Shows the pages that pages opened, once they are known here.
+pub fn App.far_popups(mut s: App) {
+    let left: Vec<str> = []
+    let all = s.panel.net.far.opened.clone()
+    for o in all {
+        let w: Vec<str> = o.split("\t")
+        if w.len() < 3 { continue }
+        if s.page_at(w[0], w[1]) == std.u64.MAX { left.push(o.clone()); continue }
+        if w[2] == "float" { let host = s.web_host(w[0]); s.web_float(host, w[0], w[1]) } else if w[0] == s.web_here() { s.panel_show("web:${w[1]}") }
+    }
+    s.panel.net.far.opened = move left
+}
+
+/// What a streamed page says, and what is pressed around it. `id` is the page's key.
+pub fn App.far_event(mut s: App, name: str, id: str, value: str) -> bool {
+    let what: str = name[8..name.len()].clone()
+    match what {
+        "out" => { s.panel.net.far.out = id.clone(); return true },
+        "may-out" => { s.panel.net.far.can_out = true; return true },
+        "save" => { let f = s.panel.net.far.file.clone(); s.dom.tell('J', "web-far-save", f); s.far_hush(); return true },
+        "words" => { let w = s.panel.net.far.words.clone(); s.dom.tell('J', "web-far-copy", w); s.far_hush(); return true },
+        "choose" => {
+            let key = s.panel.net.far.list_of.clone()
+            let list = json_text(s.panel.net.far.list, "id")
+            s.close_layer()
+            s.panel.net.far.list = ""
+            s.dom.tell('J', "web-far-send", "[${quote(key)},{\"type\":\"selectMenu\",\"id\":${quote(list)},\"index\":${id.parse_i64() ?? 0}}]")
+            return true
+        },
+        _ => {},
+    }
+    // The two fields say what is typed without saying where.
+    let key = if one_of("text pass", what) { s.far_asking() } else { id.clone() }
+    let i = s.page_keyed(key)
+    if i == std.u64.MAX { return true }
+    let f = s.stream_of(key)
+    match what {
+        "begin" => { let old = f.clone(); f = far_none(); f.ask = old.ask; f.text = old.text; f.pass = old.pass },
+        "control" => {
+            f.ctl = value.clone()
+            let d = json_at(value, "dialog")
+            if !value.is_empty() {
+                let at = json_text(d, "dialogId")
+                if at.is_empty() { at = json_text(d, "authChallengeId") }
+                let ask = if d.is_empty() || d == "null" { "" } else if at.is_empty() { "${json_text(d, "type")} ${json_text(d, "message")} ${json_text(d, "defaultValue")}" } else { at }
+                if ask != f.ask { f.ask = ask; f.text = json_text(d, "defaultValue"); f.pass = "" }
+            }
+        },
+        "drawn" => { f.drawn = true; f.stalled = false },
+        "stalled" => f.stalled = true,
+        "files" => f.files = value.clone(),
+        "busy" => f.busy = !value.is_empty(),
+        "setup" => f.setup = value.clone(),
+        "away" => f.away = value.clone(),
+        "denied" => f.denied = true,
+        "text" => f.text = value.clone(),
+        "pass" => f.pass = value.clone(),
+        "retry" => { f.setup = ""; f.away = ""; f.denied = false; f.copied = false; s.dom.tell('J', "web-far-again", key) },
+        "command" => { f.copied = true; s.dom.tell('J', "web-far-copy", json_text(f.setup, "command")) },
+        "hold" => s.far_send(i, if f.mine() { "{\"type\":\"releaseControl\"}" } else { "{\"type\":\"takeControl\"}" }),
+        "pick" => s.dom.tell('J', "web-far-pick", key),
+        "none" => s.dom.tell('J', "web-far-none", key),
+        "yes" | "no" => {
+            let kind = json_text(f.ctl, "dialog.type")
+            let auth = json_at(f.ctl, "dialog.authChallengeId")
+            let more = if auth.is_empty() || auth == "null" { "" } else { ",\"authChallengeId\":$auth" }
+            if what == "yes" { if kind == "prompt" { more.push(",\"promptText\":${quote(f.text)}") } else if kind == "auth" { more.push(",\"username\":${quote(f.text)},\"password\":${quote(f.pass)}") } }
+            s.far_send(i, "{\"type\":\"dialog\",\"accept\":${what == "yes"}$more}")
+        },
+        "list" => {
+            if value.is_empty() { if s.kit.layer == "web:list" { s.close_layer() }; s.panel.net.far.list = ""; return true }
+            s.panel.net.far.list = value.clone()
+            s.panel.net.far.list_of = key.clone()
+            let at: Vec<i64> = []
+            for (_, n) in json_each(json_at(value, "at")) { at.push(n.parse_i64() ?? 0) }
+            if at.len() == 4 { s.panel.net.spot = move at }
+            s.show_layer("web:list", "")
+        },
+        "popup" => {
+            let p: view Page = s.panel.net.pages[i]
+            let how = if s.web_floating() == i { "float" } else { "panel" }
+            s.panel.net.far.opened.push("${p.thread}\t$value\t$how")
+            s.far_popups()
+        },
+        "file" => { s.panel.net.far.file = value.clone(); s.far_toast("Downloaded ${json_text(value, "name")}", "web-far-save", "Save") },
+        "copied" => { s.panel.net.far.words = value.clone(); s.far_toast("The page copied text", "web-far-words", "Copy") },
+        _ => {},
+    }
+    s.panel.net.far.pages.insert(key.clone(), f)
+    true
+}
+
+/// The page whose question is on screen.
+priv fn App.far_asking(s: App) -> str {
+    for i in [s.page_front(), s.web_floating()] { if s.page_far(i) { let key = s.page_key(i); if !s.stream_of(key).ask.is_empty() { return key } } }
+    ""
+}
+
+/// What is done to a page of this app, said to a streamed one.
+pub fn App.far_tell(mut s: App, i: u64, what: str, more: str) {
+    let say = match what { "goBack" => "{\"type\":\"history\",\"delta\":-1}", "goForward" => "{\"type\":\"history\",\"delta\":1}", "refresh" => "{\"type\":\"reload\"}", "stopLoading" => "{\"type\":\"stopLoading\"}", "navigate" => "{\"type\":\"navigate\",\"url\":$more}", _ => "" }
+    if !say.is_empty() { s.far_send(i, say) }
+}
+
+/// Whether the page can go into a window of its own.
+pub fn App.far_leaves(s: App, i: u64) -> bool { s.panel.net.far.can_out && s.far_pdf(i).is_empty() }
+
+/// Opens or closes the window of its own of a streamed page.
+pub fn App.far_window(mut s: App, i: u64) {
+    let p = s.panel.net.pages[i].clone()
+    let key = s.page_key(i)
+    let env = s.here_id()
+    s.dom.tell('J', "web-far-window", "{\"open\":${s.panel.net.far.out != key},\"key\":${quote(key)},\"env\":${quote(env)},\"thread\":${quote(p.thread)},\"tab\":${quote(p.id)}}")
+}

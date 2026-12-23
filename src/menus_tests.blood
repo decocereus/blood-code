@@ -1,0 +1,164 @@
+namespace hemo
+
+priv fn drain(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A client with two projects, on a thread that runs when `live`.
+priv fn on_thread(live: bool) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"lamp\"},{\"id\":\"q\",\"title\":\"boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"One\",\"updatedAt\":\"2026-12-23T07:00:00.000Z\"},{\"id\":\"u\",\"projectId\":\"q\",\"title\":\"Two\",\"updatedAt\":\"2026-12-23T07:00:00.000Z\"}]}}]}"))?
+    s.event("open", "t", "")
+    let k = s.thread_at("t")
+    if live { s.threads[k].run = "r" }
+    let _ = drain(mut s)
+    s
+}
+
+test "a follow-up goes the way the reader set, and the other way on request" {
+    let s = on_thread(true)?
+    s.talk.steers = true
+    assert s.delivery().contains("\"deliveryIntent\":\"steer\"")
+    s.menus.alternate = true
+    assert s.delivery().contains("queue_after_active")
+    s.menus.follow = "queue"
+    assert s.delivery().contains("\"deliveryIntent\":\"steer\"")
+    s.menus.alternate = false
+    assert s.delivery().contains("queue_after_active")
+    s.menus.follow = ""
+    s.talk.steers = false
+    assert s.delivery().contains("queue_after_active")
+    let idle = on_thread(false)?
+    assert idle.delivery().contains("\"deliveryIntent\":\"auto\"")
+    idle.menus.fill.fresh = true
+    assert idle.delivery().contains("\"freshContext\":true")
+}
+
+test "a message waits for its files and then carries them" {
+    let s = on_thread(false)?
+    s.event("menus-held", "", "[{\"key\":\"k1\",\"name\":\"a.csv\",\"mime\":\"text/csv\",\"size\":2000,\"url\":\"\"},{\"key\":\"k2\",\"name\":\"empty.txt\",\"mime\":\"text/plain\",\"size\":0,\"url\":\"\"}]")
+    assert s.menus.held.len() == 1
+    assert drain(mut s).contains("attachments.createUploadUrl")
+    s.event("draft", "", "see [a.csv](t3-context://v1/file/file_k1)")
+    s.event("send", "", "")
+    assert !drain(mut s).contains("message.dispatch")
+    s.event("menus-held-up", "k1", "up-1")
+    let out = drain(mut s)
+    assert out.contains("message.dispatch")
+    assert out.contains("\"id\":\"up-1\"")
+    assert out.contains("\"contextId\":\"file_k1\"")
+    assert s.menus.held.is_empty()
+}
+
+test "a file whose link was deleted leaves the message" {
+    let s = on_thread(false)?
+    s.event("menus-held", "", "[{\"key\":\"k1\",\"name\":\"a.csv\",\"mime\":\"text/csv\",\"size\":9,\"url\":\"\"}]")
+    s.event("menus-check", "", "")
+    assert s.menus.held.len() == 1
+    s.event("draft", "", "[a.csv](t3-context://v1/file/file_k1) x")
+    s.event("menus-check", "", "")
+    s.event("draft", "", "x")
+    s.event("menus-check", "", "")
+    assert s.menus.held.is_empty()
+}
+
+test "links read as names in a first title" {
+    assert said_plain("see [a.csv](t3-context://v1/file/file_1) and ![b.png](t3-context://v1/image/image_2) now") == "see a.csv and b.png now"
+    assert said_plain("plain [x](y)") == "plain [x](y)"
+}
+
+test "sizes read as in T3 Code" {
+    assert size_name(12) == "1 KB"
+    assert size_name(5120) == "5 KB"
+    assert size_name(1572864) == "1.5 MB"
+    assert size_name(10485760) == "10 MB"
+}
+
+test "the project filter limits the list and can hold several" {
+    let s = on_thread(false)?
+    let all: Vec<u64> = [0, 1]
+    assert s.scoped(all).len() == 2
+    s.event("menus-scope", "p", "")
+    assert s.scoped(all).len() == 1
+    s.event("menus-scope-also", "q", "")
+    assert s.scoped(all).len() == 2
+    s.event("menus-scope-also", "p", "")
+    assert s.scoped(all).len() == 1
+    s.event("menus-scope", "*", "")
+    assert s.scoped(all).len() == 2
+}
+
+test "a list opens on the word at the caret" {
+    assert cue_of("see @READ", "").kind == "path"
+    assert cue_of("see @READ", "").find == "READ"
+    assert cue_of("use $$an", "").kind == "skill"
+    assert cue_of("/mod", "").kind == "slash"
+    assert cue_of("see README", "").kind == ""
+}
+
+test "a closer match ranks first" {
+    let exact = rank("goal", "goal", 0, 2, 100)
+    let start = rank("goals", "goal", 0, 2, 100)
+    let loose = rank("my goal", "goal", 0, 2, 100)
+    assert exact < start
+    assert start < loose
+    assert rank("model", "zz", 0, 2, 100) == -1
+}
+
+test "a file becomes a link" { assert file_link("docs/big.md") == "[big.md](docs/big.md)" }
+
+test "a title ranks by how much of its word was typed" {
+    assert title_rank("Talk real now", "re") > title_rank("README animation review", "re")
+    assert title_rank("Pick a real one", "real") == 1.0
+    assert title_rank("Untrue", "re") == 0.0
+}
+
+test "an unsent message stays with its thread" {
+    let s = on_thread(false)?
+    s.draft = "half a thought"
+    s.event("open", "u", "")
+    assert s.draft.is_empty()
+    s.draft = "another"
+    s.event("open", "t", "")
+    assert s.draft == "half a thought"
+    s.event("new", "", "")
+    assert s.draft.is_empty()
+    s.event("open", "u", "")
+    assert s.draft == "another"
+}
+
+test "a machine address has a scheme and a host" {
+    assert link_ok("https://box.example.ts.net") && link_ok(" http://10.0.0.2:3773 ")
+    assert !link_ok("box.example.ts.net") && !link_ok("https://") && !link_ok("https:///x") && !link_ok("javascript:alert(1)")
+}
+
+test "a machine that cannot take the thread says why, one without the project asks" {
+    let list = read_machines("[{\"environmentId\":\"a\",\"label\":\"Mac\",\"projectId\":\"p\"},{\"environmentId\":\"b\",\"label\":\"Old\",\"reason\":\"too old\"},{\"environmentId\":\"c\",\"label\":\"Box\",\"reason\":\"no match\",\"projectSelectionRequired\":true,\"projectChoices\":[{\"id\":\"x\",\"title\":\"site\"}]}]")
+    assert list.len() == 3
+    assert list[0].name == "Mac" && list[0].why.is_empty()
+    assert list[1].why == "too old" && !list[1].asks
+    assert list[2].asks && list[2].choices.contains("site")
+}
+
+test "the row of changes opens the diff" {
+    let html = on_thread(false)?.menus_units("<div><button type=\"button\"><svg class=\"lucide lucide-file-diff size-4\"></svg>Changes</button></div>")
+    assert html.contains("<button data-act=\"panel-open\" data-id=\"diff\" type=\"button\">")
+}
+
+test "changes count against the main branch once a branch has its own" {
+    let s = on_thread(false)?
+    s.added = 3
+    s.removed = 1
+    s.branch_sum(std.json.Cursor.new(std.bytes.of_str("{\"branchChanges\":{\"baseRef\":\"main\",\"insertions\":0,\"deletions\":0}}")))?
+    assert s.added == 3 && s.menus.spot.against.is_empty()
+    s.branch_sum(std.json.Cursor.new(std.bytes.of_str("{\"branchChanges\":{\"baseRef\":\"main\",\"insertions\":17000,\"deletions\":0}}")))?
+    assert s.added == 17000 && s.removed == 0 && s.menus.spot.against == "main"
+    s.added = 2
+    s.branch_sum(std.json.Cursor.new(std.bytes.of_str("{}")))?
+    assert s.added == 2 && s.menus.spot.against.is_empty()
+}

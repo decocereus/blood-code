@@ -1,0 +1,416 @@
+/// The words a row has for commands, thoughts and searches, worked out once when an item is heard.
+namespace hemo
+
+/// How a tool stands: running, completed, failed, declined, stopped or idle.
+pub fn tool_state(raw: str, status: str) -> str {
+    match status {
+        "running" => "running", "pending" => "running", "waiting" => "running",
+        "cancelled" => if field(raw, "toolNonExecutionKind") == "declined" { "declined" } else { "stopped" },
+        "interrupted" => if field(raw, "toolNonExecutionKind") == "declined" { "declined" } else { "stopped" },
+        _ => status.clone(),
+    }
+}
+
+// Commands
+
+/// The first command of a line as words, what ends it, and what comes after.
+priv struct Cut { words: Vec<str>, sep: str, rest: str, swaps: bool, sends: bool, whole: bool }
+
+/// Where the bracket or quote that opens at `at` closes, or the end when it never does.
+priv fn cmd_close(t: str, at: u64) -> u64 {
+    let c = t.byte(at)
+    if c == '\'' { return t.find_from("'", at + 1) ?? t.len() }
+    let end: u8 = if c == '(' { ')' } else if c == '{' { '}' } else { c }
+    let i = at + 1
+    while i < t.len() {
+        let x = t.byte(i)
+        if x == '\\' { i += 2; continue }
+        if x == end { return i }
+        if (x == '\'' && c != '"') || (x == '"' && c != '"') || (x == '(' && c != '"') || (x == '`' && c != '`') { i = cmd_close(t, i) + 1; continue }
+        if x == '$' && i + 1 < t.len() && (t.byte(i + 1) == '(' || t.byte(i + 1) == '{') { i = cmd_close(t, i + 1) + 1; continue }
+        i += 1
+    }
+    t.len()
+}
+
+priv fn cmd_cut(line: str) -> Cut {
+    let t = line.clone()
+    let out = Cut { words: [], sep: "", rest: "", swaps: false, sends: false, whole: true }
+    let word = std.bytes.Bytes.new()
+    let has = false
+    // The word after `>` or `<` is a file, not part of the command.
+    let file = false
+    let i: u64 = 0
+    while i <= t.len() {
+        let c: u8 = if i < t.len() { t.byte(i) } else { '\n' }
+        let next: u8 = if i + 1 < t.len() { t.byte(i + 1) } else { 0 }
+        let sign = c == '>' || c == '<' || (c == '&' && next == '>')
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '|' || (c == '&' && !sign) || sign {
+            if has {
+                let w = word.to_str() ?? ""
+                word = std.bytes.Bytes.new()
+                has = false
+                if file { file = false } else if !(sign && all_digits(w)) { out.words.push(w) }
+            }
+            if sign {
+                out.sends = true
+                let j = i
+                while j < t.len() && (t.byte(j) == '>' || t.byte(j) == '<' || t.byte(j) == '&' || t.byte(j) == '-' || (t.byte(j) == '|' && j > i)) { j += 1 }
+                if t[i..j].starts_with("<<") && !t[i..j].starts_with("<<<") {
+                    // The text of a here-document is not a command.
+                    let k = j
+                    while k < t.len() && t.byte(k) == ' ' { k += 1 }
+                    let m = k
+                    while m < t.len() && !shell_gap(t.byte(m)) && t.byte(m) != ';' && t.byte(m) != '|' && t.byte(m) != ')' && t.byte(m) != '>' && t.byte(m) != '&' { m += 1 }
+                    let mark = t[k..m].clone().replace("'", "").replace("\"", "").replace("\\", "")
+                    let eol = t.find_from("\n", m) ?? t.len()
+                    let at = eol
+                    while at < t.len() { let end = t.find_from("\n", at + 1) ?? t.len(); let over = t[at + 1..end].trim() == mark; at = end; if over { break } }
+                    t = "${t[0..i]} ${t[m..eol]}${t[at..t.len()]}"
+                    continue
+                }
+                file = true
+                i = j
+                continue
+            }
+            if c == '\n' || c == ';' || c == '|' || c == '&' {
+                if i >= t.len() { break }
+                if c == '\n' && out.words.is_empty() { i += 1; continue }
+                let j = i + 1
+                if (c == '|' && (next == '|' || next == '&')) || (c == '&' && next == '&') { j += 1 }
+                while c == ';' && j < t.len() && (t.byte(j) == ';' || t.byte(j) == '&') { j += 1 }
+                out.sep = t[i..j].clone()
+                out.rest = t[j..t.len()].trim().clone()
+                return out
+            }
+            i += 1
+            continue
+        }
+        if c == '#' && !has { i = t.find_from("\n", i) ?? t.len(); continue }
+        has = true
+        if c == '\\' { if next == '\n' { i += 2; continue }; if i + 1 < t.len() { word.push_byte(next) }; i += 2; continue }
+        if c == '\'' || c == '"' {
+            let end = cmd_close(t, i)
+            if end >= t.len() { out.whole = false; return out }
+            if c == '\'' { word.push_str(t[i + 1..end]) } else {
+                let k = i + 1
+                while k < end {
+                    if t.byte(k) == '\\' && k + 1 < end && (t.byte(k + 1) == '"' || t.byte(k + 1) == '\\' || t.byte(k + 1) == '$' || t.byte(k + 1) == '`') { k += 1 } else if t.byte(k) == '`' || (t.byte(k) == '$' && k + 1 < end && t.byte(k + 1) == '(') { out.swaps = true }
+                    word.push_byte(t.byte(k))
+                    k += 1
+                }
+            }
+            i = end + 1
+            continue
+        }
+        if c == '`' || (c == '$' && (next == '(' || next == '{')) {
+            let end = cmd_close(t, if c == '`' { i } else { i + 1 })
+            if end >= t.len() { out.whole = false; return out }
+            if next != '{' { out.swaps = true }
+            word.push_str(t[i..end + 1])
+            i = end + 1
+            continue
+        }
+        word.push_byte(c)
+        i += 1
+    }
+    out
+}
+
+priv const CMD_SHELLS: str = "sh bash zsh dash ash ksh fish"
+/// Words that say nothing about what a command does, when another follows.
+priv const CMD_QUIET: str = "! . : [ [[ alias and autoload begin bg bind bindkey break builtin caller case catch cd command compgen complete compopt continue coproc declare dirs disown do done elif else enable end esac eval exec exit export false fc fg fi finally for foreach function getopts history if in jobs let local logout mapfile nocorrect noglob not or popd pushd read readarray readonly repeat return select set setopt shift shopt source switch suspend test then time times trap try true type typeset ulimit umask unalias until unset unsetopt wait while"
+priv const CMD_ENDS: str = "and begin break case catch continue coproc do done elif else end esac exec exit false fi finally for foreach function if in not or repeat return select switch then try until while"
+priv const CMD_SMALL: str = "date echo mkdir printf pwd"
+
+/// Where the script of `sh -c "..."` stands among the words, or the end when there is none.
+priv fn cmd_script(words: Vec<str>, from: u64) -> u64 {
+    let on = false
+    let i = from
+    while i < words.len() {
+        let w: view str = words[i]
+        if !w.starts_with("-") && !w.starts_with("+") { break }
+        i += 1
+        if w == "--" || w == "-" { break }
+        if w == "--command" { return i }
+        if w.starts_with("--") { if w == "--rcfile" || w == "--init-file" || w == "--emulate" { i += 1 }; continue }
+        if w.contains("c") { on = true }
+        if w.ends_with("o") { i += 1 }
+    }
+    if on { i } else { words.len() }
+}
+
+priv fn cmd_base(w: str) -> str { let p = w.split("/"); p[p.len() - 1].clone() }
+
+/// True for `NAME=value`.
+priv fn cmd_sets(w: str) -> bool {
+    let i: u64 = 0
+    while i < w.len() && named(w.byte(i)) { i += 1 }
+    if i == 0 || (w.byte(0) >= '0' && w.byte(0) <= '9') { return false }
+    w[i..w.len()].starts_with("=") || w[i..w.len()].starts_with("+=")
+}
+
+/// Which word a command that only starts another one leads to, or 0 when it does not.
+priv fn cmd_leads(name: str, words: Vec<str>, at: u64) -> u64 {
+    let i = at + 1
+    match name {
+        "nohup" => { if i < words.len() && words[i] == "--" { i += 1 } },
+        "nice" => { while i < words.len() && words[i].starts_with("-") { i += if words[i] == "-n" || words[i] == "--adjustment" { 2 } else { 1 } } },
+        "time" => { while i < words.len() && words[i].starts_with("-") { i += if words[i] == "-o" || words[i] == "-f" { 2 } else { 1 } } },
+        "gtime" => { while i < words.len() && words[i].starts_with("-") { i += if words[i] == "-o" || words[i] == "-f" { 2 } else { 1 } } },
+        "timeout" => { while i < words.len() && words[i].starts_with("-") { i += if words[i] == "-k" || words[i] == "-s" { 2 } else { 1 } }; i += 1 },
+        "gtimeout" => { while i < words.len() && words[i].starts_with("-") { i += if words[i] == "-k" || words[i] == "-s" { 2 } else { 1 } }; i += 1 },
+        "arch" => { while i < words.len() && words[i].starts_with("-") { i += 1 } },
+        "bundle" => { if i >= words.len() || words[i] != "exec" { return 0 }; i += 1 },
+        "perl" => { if i + 2 >= words.len() || words[i] != "-e" || !words[i + 1].contains("alarm") || !words[i + 1].contains("exec @ARGV") { return 0 }; i += if words[i + 1].contains("alarm shift") { 3 } else { 2 } },
+        _ => return 0,
+    }
+    if i < words.len() && !words[i].starts_with("-") { i } else { 0 }
+}
+
+/// The program a command line is about, empty when no single one says it.
+pub fn cmd_program(line: str, deep: u64 = 0) -> str {
+    let rest: str = line.trim().clone()
+    if deep > 6 { return "" }
+    for _ in 0..64u64 {
+        if rest.is_empty() { return "" }
+        let c = cmd_cut(rest)
+        if !c.whole { return "" }
+        let more: str = c.rest.clone()
+        rest = more.clone()
+        let i: u64 = 0
+        let set = false
+        let wrap = ""
+        let found = ""
+        let skip = false
+        while i < c.words.len() {
+            let w: str = c.words[i].clone()
+            if cmd_sets(w) { set = true; i += 1; continue }
+            if wrap.is_empty() && (w == ":" || w == "[" || w == "[[") { skip = true; break }
+            if w.is_empty() || ("<>(){}[];|&$$`#!%@:".contains(w[0..1]) && w.is_char_boundary(1) && !(w.starts_with("$$") && w.contains("/"))) { return "" }
+            let name: str = cmd_base(w).clone()
+            if name == "env" || name == "sudo" { wrap = name.clone(); i += 1; continue }
+            if !wrap.is_empty() && w.starts_with("-") {
+                if wrap == "env" && w.starts_with("-S") { return cmd_program(if w.len() > 2 { w[2..w.len()].clone() } else if i + 1 < c.words.len() { c.words[i + 1].clone() } else { "" }, deep + 1) }
+                i += if one_of(if wrap == "env" { "-a -C -u --argv0 --chdir --unset" } else { "-C -D -g -h -p -R -r -T -t -U -u" }, w.clone()) { 2 } else { 1 }
+                continue
+            }
+            if one_of(CMD_SHELLS, name) { let at = cmd_script(c.words, i + 1); if at < c.words.len() { found = cmd_program(c.words[at], deep + 1); if found.is_empty() { return "" }; break } }
+            if wrap.is_empty() && (w == "nocorrect" || w == "noglob" || w == "time") { i += 1; if i < c.words.len() && c.words[i] == "-p" { i += 1 }; continue }
+            let to = cmd_leads(name, c.words, i)
+            if to > 0 { let ahead: Vec<str> = []; for k in to..c.words.len() { ahead.push(c.words[k].clone()) }; let inside = cmd_words_program(ahead, deep + 1); if !inside.is_empty() { found = inside.clone(); break } }
+            if one_of("builtin command exec", w.clone()) && i + 1 < c.words.len() && !c.words[i + 1].starts_with("-") { i += 1; wrap = "exec"; continue }
+            if w == name && wrap.is_empty() && one_of(CMD_QUIET, name) {
+                if (one_of(CMD_ENDS, name) && !(name == "false" && c.sep != "&&") && !(name == "exit" && c.sep != "&&")) || (name == "true" && c.sep == "||") || more.is_empty() { return "" }
+                if c.swaps && one_of("declare export local readonly typeset", name) { return "" }
+                skip = true
+                break
+            }
+            if w == name && one_of(CMD_QUIET, name) { return "" }
+            let last = name.byte(name.len() - 1)
+            if last == ')' || last == '{' || last == ']' || last == '}' || last == '`' { return "" }
+            found = name.clone()
+            if one_of(CMD_SMALL, lower(name)) && (name == "mkdir" || !c.sends) && !more.is_empty() && !c.sep.starts_with("|") {
+                let next = cmd_program(more, deep + 1)
+                if !next.is_empty() && !one_of(CMD_SMALL, lower(next)) { return next.clone() }
+            }
+            break
+        }
+        if !found.is_empty() { return if found == "sleep" && !more.is_empty() { "" } else { found.clone() } }
+        if !skip && !set && !c.sends && !c.words.is_empty() { return "" }
+        if set && c.swaps && !skip { return "" }
+    }
+    ""
+}
+
+/// The program of a command that is already cut into words.
+priv fn cmd_words_program(words: Vec<str>, deep: u64) -> str {
+    let line = ""
+    for w in words { line.push("'"); line.push(w.replace("'", "'\\''")); line.push("' ") }
+    cmd_program(line, deep)
+}
+
+/// A command as a row shows it: without the shell that only runs it, control letters made visible.
+pub fn cmd_shown(line: str) -> str {
+    let t: str = line.trim().clone()
+    let c = cmd_cut(t)
+    if c.whole && c.sep.is_empty() && !c.sends && !c.words.is_empty() && one_of(CMD_SHELLS, lower(cmd_base(c.words[0]))) {
+        let at = cmd_script(c.words, 1)
+        if at + 1 == c.words.len() && !c.words[at].trim().is_empty() { t = c.words[at].trim().clone() }
+    }
+    let odd = false
+    for i in 0..t.len() { let b = t.byte(i); if (b < 32 && b != '\t' && b != '\n' && b != '\r') || b == 127 { odd = true } }
+    if !odd { return t }
+    let out = ""
+    for ch in t.chars() { out.push(std.text.from_scalar(if ch == 127 { 0x2421 } else if ch < 32 && ch != 9 && ch != 10 && ch != 13 { 0x2400 + ch } else { ch })) }
+    out
+}
+
+/// What the live row says of a command nobody described.
+pub fn cmd_live(line: str, state: str) -> str {
+    let name = cmd_program(line)
+    "${match state { "running" => "Running", "failed" => "Failed", "declined" => "Declined", "stopped" => "Stopped", _ => "Ran" }} ${if name.is_empty() { "command" } else { name }}"
+}
+
+/// Some agents say that a command is done although what it wrote says it failed.
+pub fn cmd_failed(raw: str) -> bool {
+    let code = inner(raw, "exitCode")
+    if !code.is_empty() && code != "null" { return code != "0" }
+    if inner(raw, "outputIndicatesFailure") == "true" { return true }
+    let out = inner(raw, "output")
+    if out.is_empty() { return false }
+    let low = lower(first_part(out, 32768))
+    for words in ["file not found", "no files found", "enoent", "no such file", "commandnotfoundexception", "command not found", "is not recognized as the name of a cmdlet"] { if low.contains(words) { return true } }
+    for lead in ["exit with exit code ", "exited with exit code ", "exit code: ", "exit code ", "exit code:", "\nexited with code ", "\nexit with code ", "command exited with code ", "process exited with code "] {
+        let at = low.find(lead) ?? low.len()
+        if at + lead.len() < low.len() { let d = low.byte(at + lead.len()); if d >= '1' && d <= '9' { return true } }
+    }
+    false
+}
+
+// Searches and files
+
+/// The last part of a folder's path.
+priv fn search_place(path: str) -> str { let out = ""; for p in path.replace("\\", "/").split("/") { if !p.is_empty() && p != "." { out = p.clone() } }; out }
+
+priv fn given_of(given: str, keys: str) -> str { for k in keys.split(" ") { let v = field(given, k).trim().clone(); if !v.is_empty() { return v } }; "" }
+
+/// `Searched words in place`, empty when the call names neither.
+pub fn search_said(given: str) -> str {
+    let what = given_of(given, "pattern query searchTerm regex grep needle")
+    let glob = given_of(given, "glob globPattern glob_pattern include filePattern file_pattern")
+    let place = search_place(given_of(given, "path target_directory targetDirectory directory cwd root"))
+    let where_ = if place.is_empty() { glob.clone() } else { place.clone() }
+    if !what.is_empty() { return if where_.is_empty() { "Searched $what" } else { "Searched $what in ${where_}" } }
+    if !glob.is_empty() { return if place.is_empty() { "Searched files $glob" } else { "Searched files $glob in $place" } }
+    if place.is_empty() { "" } else { "Searched in $place" }
+}
+
+/// The files a call was given, first to last.
+pub fn given_paths(given: str, deep: u64 = 0) -> Vec<str> {
+    let out: Vec<str> = []
+    if deep > 4 { return out }
+    if given.starts_with("[") { for x in members(given) { for p in given_paths(x, deep + 1) { if out.len() < 8 && !out.contains(p) { out.push(p.clone()) } } }; return out }
+    if !given.starts_with("{") { return out }
+    for k in ["path", "filePath", "file_path", "relativePath", "filename", "fileName", "newPath", "oldPath"] { let v = field(given, k); if !v.trim().is_empty() && !out.contains(v) { out.push(v) } }
+    for k in ["locations", "item", "input", "result", "rawInput", "data", "changes"] { let v = inner(given, k); if v.starts_with("{") || v.starts_with("[") { for p in given_paths(v, deep + 1) { if out.len() < 8 && !out.contains(p) { out.push(p.clone()) } } } }
+    out
+}
+
+/// How a retry of the provider went.
+pub fn retry_said(status: str, retry: str, class: str) -> str {
+    let n = number(retry, "attempt")
+    let most = inner(retry, "maxAttempts")
+    let of = if most.is_empty() || most == "null" { "$n" } else { "$n/$most" }
+    let times = if n == 1 { "retry" } else { "retries" }
+    match status {
+        "running" => "Retrying provider ($of)",
+        "completed" => "Provider recovered ($of $times)",
+        "failed" => "${if class == "usage_limit" { "Usage limit reached" } else { "Provider error" }} after $of $times",
+        _ => "Provider retry stopped ($of)",
+    }
+}
+
+// Thoughts
+
+/// Markdown as one line of plain words. Links keep their text, code and emphasis lose their marks.
+pub fn plain_said(markdown: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let fenced = false
+    for l in markdown.lines() {
+        let t: str = l.trim().clone()
+        if t.starts_with("```") || t.starts_with("~~~") { fenced = !fenced; continue }
+        if fenced { out.push_str(t); out.push_byte(' '); continue }
+        if t.starts_with("#") { let n: u64 = 0; while n < t.len() && t.byte(n) == '#' { n += 1 }; if n <= 6 && n < t.len() && t.byte(n) == ' ' { t = t[n..t.len()].trim().clone() } }
+        else if t.starts_with("> ") { t = t[2..t.len()].trim().clone() }
+        else if t == "---" || t == "***" || t == "___" || t == ">" { continue }
+        if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") { t = t[2..t.len()].trim().clone() }
+        else { let n: u64 = 0; while n < t.len() && t.byte(n) >= '0' && t.byte(n) <= '9' { n += 1 }; if n > 0 && n < 10 && (t[n..t.len()].starts_with(". ") || t[n..t.len()].starts_with(") ")) { t = t[n + 2..t.len()].trim().clone() } }
+        plain_line(mut out, t)
+        out.push_byte(' ')
+    }
+    let flat = ""
+    for w in (out.to_str() ?? "").replace("\t", " ").replace("\n", " ").split(" ") { if !w.is_empty() { if !flat.is_empty() { flat.push(" ") }; flat.push(w) } }
+    flat
+}
+
+/// The bytes of a line without the marks of links, code and emphasis.
+priv fn plain_line(mut out: std.bytes.Bytes, t: str) {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        let before: u8 = if i == 0 { ' ' } else { t.byte(i - 1) }
+        if c == '\\' && i + 1 < t.len() && "\\`*_{}[]()#+-.!|~>".contains(t[i + 1..t.floor_char_boundary(i + 2)]) && t.is_char_boundary(i + 2) { out.push_byte(t.byte(i + 1)); i += 2; continue }
+        if c == '`' {
+            let n: u64 = 0
+            while i + n < t.len() && t.byte(i + n) == '`' { n += 1 }
+            let ticks: str = t[i..i + n].clone()
+            let end = t.find_from(ticks, i + n) ?? t.len()
+            out.push_str(t[i + n..end])
+            i = std.num.min(end + n, t.len())
+            continue
+        }
+        if c == '[' || (c == '!' && i + 1 < t.len() && t.byte(i + 1) == '[') {
+            let from = if c == '[' { i + 1 } else { i + 2 }
+            let mid = t.find_from("](", from) ?? t.len()
+            if mid < t.len() && (t.find_from("]", from) ?? 0) == mid {
+                let deep: u64 = 1
+                let j = mid + 2
+                while j < t.len() && deep > 0 { if t.byte(j) == '(' { deep += 1 } else if t.byte(j) == ')' { deep -= 1 }; j += 1 }
+                if deep == 0 { plain_line(mut out, t[from..mid].clone()); i = j; continue }
+            }
+        }
+        if c == '~' && i + 1 < t.len() && t.byte(i + 1) == '~' { i += 2; continue }
+        if c == '*' || c == '_' {
+            let n: u64 = 0
+            while i + n < t.len() && t.byte(i + n) == c { n += 1 }
+            let after: u8 = if i + n < t.len() { t.byte(i + n) } else { ' ' }
+            // A mark with room on both sides, or one inside a word or a path, is meant as written.
+            let opens = !shell_gap(after) && after != '/' && (c == '*' || !named(before)) && !(named(before) && named(after))
+            let ends = !shell_gap(before) && before != '/' && (c == '*' || !named(after)) && !(named(before) && named(after))
+            if n <= 3 && ((opens && plain_pair(t, i + n, t[i..i + n].clone())) || (ends && t[0..i].contains(t[i..i + n]))) { i += n; continue }
+            out.push_str(t[i..i + n])
+            i += n
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+/// True when `mark` comes again after `from`. A bold start that has not ended yet is still being written.
+priv fn plain_pair(t: str, from: u64, mark: str) -> bool { mark == "**" || (t.find_from(mark, from) ?? t.len()) < t.len() }
+
+/// The part of a thought that a row can show, on one line.
+pub fn thought_said(text: str) -> str { first_part(plain_said(first_part(text, 8192)), 2048) }
+
+/// What the agent thinks right now: the newest heading of a thought that has them, else its first sentence.
+pub fn thought_now(text: str) -> str {
+    let first = true
+    let fenced = false
+    let head = ""
+    let lines = text.trim().split("\n")
+    for i in 0..lines.len() {
+        let t: str = lines[i].trim().clone()
+        if t.starts_with("```") || t.starts_with("~~~") { fenced = !fenced; continue }
+        let bold = t.len() > 4 && t.starts_with("**") && t.ends_with("**") && !t[2..t.len() - 2].contains("*")
+        if first && !bold { break }
+        // The last line may go on, so it is not a heading before the next begins.
+        if bold && !fenced && (first || i + 1 < lines.len()) { head = t[2..t.len() - 2].clone() }
+        first = false
+    }
+    if !head.is_empty() { return plain_said(head) }
+    let flat = plain_said(first_part(text, 8192))
+    let i: u64 = 0
+    while i < flat.len() {
+        let c = flat.byte(i)
+        if c == '.' || c == '?' || c == '!' {
+            let j = i + 1
+            for q in ["\"", "'", "”", "’", ")"] { if flat[j..flat.len()].starts_with(q) { j += q.len(); break } }
+            if j < flat.len() && flat.byte(j) == ' ' { return flat[0..j].clone() }
+        }
+        if c >= 0xe3 { for q in ["。", "！", "？"] { if flat.is_char_boundary(i) && flat[i..flat.len()].starts_with(q) { return flat[0..i + 3].clone() } } }
+        i += 1
+    }
+    flat
+}

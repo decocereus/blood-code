@@ -1,0 +1,88 @@
+namespace hemo
+
+priv fn chunk(of: str, v: str) -> str { "{\"_tag\":\"Chunk\",\"requestId\":\"$of\",\"values\":[$v]}" }
+
+priv fn thread(id: str, made: str, more: str) -> str {
+    "{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"Thread $id\",\"status\":\"idle\",\"createdAt\":\"2026-12-23T07:$made:00.000Z\"$more}"
+}
+
+/// A client whose shell answered with these threads. Its first request is the shell's.
+priv fn client(threads: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str(chunk("1", "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"paper-boat\",\"workspaceRoot\":\"/tmp/boat\"}],\"threads\":[$threads]}}")))?
+    s
+}
+
+/// Everything told to the shell so far, as text.
+priv fn told(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "times survive the way to the server and back" {
+    assert iso(iso_ms("2026-12-23T07:14:49.337Z")) == "2026-12-23T07:14:49.337Z"
+    assert iso(iso_ms("2028-02-29T23:59:59.007Z")) == "2028-02-29T23:59:59.007Z"
+    assert clock(iso_ms("2026-12-23T07:14:49.337Z"), 330) == "12:44 PM"
+}
+
+test "groups stand before loose threads, and a pin lifts its whole group" {
+    let group = ",\"group\":{\"id\":\"g\",\"name\":\"G\"}"
+    let s = client("${thread("new", "50", "")},${thread("a", "10", group)},${thread("old", "05", "")}")?
+    let at = order(s.threads, s.now, .Active)
+    assert [s.threads[i].id.clone() for i in at] == ["a", "new", "old"]
+    let pinned = client("${thread("new", "50", "")},${thread("a", "10", group)},${thread("b", "20", "$group,\"pinnedAt\":\"2026-12-23T07:30:00.000Z\"")}")?
+    assert [pinned.threads[i].id.clone() for i in order(pinned.threads, pinned.now, .Pinned)] == ["a", "b"]
+    assert [pinned.threads[i].id.clone() for i in order(pinned.threads, pinned.now, .Active)] == ["new"]
+}
+
+test "a snapshot that only names repositories keeps the threads" {
+    let s = client(thread("a", "10", ""))?
+    s.frame(std.bytes.of_str(chunk("1", "{\"kind\":\"snapshot\",\"resolvedRepositoryIdentityRoots\":[],\"snapshot\":{\"projects\":[],\"threads\":[]}}")))?
+    assert s.threads.len() == 1
+}
+
+test "opening a finished thread marks it seen no earlier than it finished" {
+    let s = client(thread("a", "10", ",\"latestRunCompletedAt\":\"2026-12-23T08:00:00.900Z\",\"lastVisitedAt\":\"2026-12-23T07:00:00.000Z\""))?
+    let _ = told(mut s)
+    s.event("open", "a", "")
+    assert told(mut s).contains("\"visitedAt\":\"2026-12-23T08:00:00.900Z\"")
+}
+
+test "streamed text is drawn once, and markup in it cannot run" {
+    let s = client(thread("a", "10", ""))?
+    s.event("open", "a", "")
+    let sub = "${s.sub}"
+    s.frame(std.bytes.of_str(chunk(sub, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:58.000Z\"}],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"},{\"id\":\"m\",\"runId\":\"r\",\"type\":\"assistant_message\",\"ordinal\":2,\"text\":\"\",\"streaming\":true}]}}")))?
+    let _ = told(mut s)
+    s.frame(std.bytes.of_str(chunk(sub, "{\"kind\":\"text-delta\",\"target\":\"turn-item\",\"id\":\"m\",\"offset\":0,\"chunk\":\"First.\\n\\nSecond <img src=x onerror=alert(1)>\\n\"}")))?
+    let first = told(mut s)
+    assert first.contains("First.")
+    // The picture has no ending of one, so it is named as a file. Nothing of its tag gets through.
+    assert first.contains("Second") && !first.contains("onerror") && !first.contains("\u{0}img")
+    s.frame(std.bytes.of_str(chunk(sub, "{\"kind\":\"text-delta\",\"target\":\"turn-item\",\"id\":\"m\",\"offset\":45,\"chunk\":\"More\\n\"}")))?
+    let second = told(mut s)
+    assert second.contains("More") && !second.contains("First.")
+}
+
+test "a message sent while an approval waits declines it with that text" {
+    let s = client(thread("a", "10", ""))?
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[{\"id\":\"q\",\"type\":\"approval_request\",\"ordinal\":1,\"requestId\":\"R\",\"requestKind\":\"command\",\"prompt\":\"rm x\",\"status\":\"waiting\"}]}}")))?
+    let _ = told(mut s)
+    s.event("draft", "", "Use trash instead")
+    s.event("send", "", "")
+    let sent = told(mut s)
+    assert sent.contains("\"requestId\":\"R\",\"decision\":\"decline\",\"feedback\":\"Use trash instead\"")
+    assert !sent.contains("message.dispatch")
+}
+
+test "theme rules that could reach the network are refused" {
+    assert !css_fetches("a{background:url(\"data:image/svg+xml,x\")}")
+    assert css_fetches("a[title^=x]{background:url(https://example.com/x)}")
+    assert css_fetches("a{background:\\75rl(https://example.com)}")
+    assert css_fetches("@import 'x';")
+}

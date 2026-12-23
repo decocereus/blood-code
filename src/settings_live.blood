@@ -1,0 +1,206 @@
+/// What the device settings change outside the settings window. Views read them here, already taken apart.
+namespace hemo
+
+pub struct Live {
+    /// The 24 hours as this reader's clock writes them, each with "47" where the minutes go, and a date with and without its year.
+    hours: Vec<str>, date: str, dated: str
+    unpin_asks: bool, tools: str, effort: str, title_status: bool, quiet_title: bool
+    notes: str, notes_in: bool, notes_need: bool
+    /// The sidebar.
+    working: bool, tint: bool, folders: bool, two_lines: bool, sorted: str
+    row: RowPlan
+    said: str, title: str
+    /// What each thread asked or finished when it was last heard, so only news is told.
+    heard: Map<str, Heard>
+    acts: Effect
+    aloud: Aloud
+    /// How many helpers of a thread are at work.
+    helpers: Map<str, i64>
+}
+
+pub struct Heard { asks: str, done: i64, quiet: bool, stopped: bool }
+
+pub fn Live.new() -> Live {
+    Live { acts: Effect.new(), aloud: Aloud.new(), hours: [], date: "", dated: "", unpin_asks: false, tools: "showAll", effort: "", title_status: false, quiet_title: false, notes: "off", notes_in: true, notes_need: false, working: false, tint: false, folders: false, two_lines: false, sorted: "manual", row: RowPlan.usual(), said: "", title: "", heard: Map.new(), helpers: Map.new() }
+}
+
+/// Takes the settings apart again. Called whenever one of this device's settings changed.
+pub fn App.live_read(mut s: App) {
+    let format = s.set_text("d:timestampFormat")
+    let hours: Vec<str> = []
+    for (_, h) in json_each(json_at(s.set_raw("d:@clock"), if format.is_empty() { "locale" } else { format })) { hours.push(unquoted(h)) }
+    let row = row_plan(s.set_raw("d:sidebarRowLayout"))
+    let old = std.mem.replace(mut s.pages.settings.live, Live.new())
+    s.pages.settings.live = Live {
+        acts: old.acts.clone(), aloud: old.aloud.clone(),
+        hours, date: s.set_text("d:@date"), dated: s.set_text("d:@dated"),
+        unpin_asks: s.set_raw("d:confirmThreadUnpin") == "true", tools: s.set_text("d:toolCallVisibility"), effort: s.set_text("d:effortDisplay"),
+        title_status: s.set_raw("d:screenReaderWindowTitle") == "true", quiet_title: s.set_raw("d:broadcastMode") == "true",
+        notes: s.set_text("d:notificationMode"), notes_in: s.set_raw("d:inAppNotificationsEnabled") != "false", notes_need: s.set_raw("d:notificationsOnlyWhenNeeded") == "true",
+        working: s.set_raw("d:sidebarWorkingShelfEnabled") == "true", tint: s.set_raw("d:sidebarThreadGroupTint") == "true",
+        folders: s.set_raw("d:boringSidebarEnabled") == "true", two_lines: s.set_raw("d:boringSidebarMultilineRows") == "true", sorted: s.set_text("d:sidebarProjectSortOrder"),
+        row, said: old.said.clone(), title: old.title.clone(), heard: old.heard.clone(), helpers: old.helpers.clone(),
+    }
+    s.effect_read(old.acts.clone())
+    s.list_old = true
+    for i in s.items { s.stale.push(i.id.clone()) }
+}
+
+// Time
+
+/// The time of day the way this reader's clock writes it.
+pub fn App.hour_at(s: App, ms: i64) -> str { s.hour_said((ms / 60000 + s.zone) % 1440) }
+
+/// A time of day, in minutes since midnight.
+pub fn App.hour_said(s: App, minutes: i64) -> str {
+    let w: view Live = s.pages.settings.live
+    let h = (minutes / 60).to_u64()
+    if h >= w.hours.len() { return clock(minutes * 60000, 0) }
+    let m = minutes % 60
+    w.hours[h].replace("47", "${if m < 10 { "0" } else { "" }}$m")
+}
+
+/// "12:44 PM" today, "yesterday at 12:44 PM", then with the date.
+pub fn App.said_at(s: App, ms: i64) -> str {
+    let time = s.hour_at(ms)
+    let day: i64 = 86400000
+    let off = s.zone * 60000
+    let gone = (s.now + off) / day - (ms + off) / day
+    if gone <= 0 || s.now == 0 { return time }
+    if gone == 1 { return "yesterday at $time" }
+    "${s.date_said(ms)} $time"
+}
+
+/// A coming time: "5:00 PM" today, "tomorrow at 5:00 PM", then with the date.
+pub fn App.comes_at(s: App, ms: i64) -> str {
+    let day: i64 = 86400000
+    let off = s.zone * 60000
+    let left = (ms + off) / day - (s.now + off) / day
+    if left < 0 { return s.said_at(ms) }
+    if left == 0 { return s.hour_at(ms) }
+    if left == 1 { "tomorrow at ${s.hour_at(ms)}" } else { "${s.date_said(ms)} ${s.hour_at(ms)}" }
+}
+
+/// The snooze choices with their times in this reader's words.
+pub fn App.wakes_here(s: App, naps: Vec<Nap>) -> Vec<Wake> {
+    let list = wakes(naps, s.now, s.zone)
+    for i in 0..list.len() { list[i].when = list[i].when.replace(clock(list[i].at, s.zone), s.hour_at(list[i].at)) }
+    list
+}
+
+/// When a scheduled task runs, with its time in this reader's words.
+pub fn App.task_said(s: App, plan: str) -> str {
+    let said = task_when(plan, s.zone)
+    let day = json_text(plan, "timeOfDay")
+    if !day.is_empty() {
+        let cut = day.find(":") ?? return said
+        let at = (day[0..cut].clone().parse_i64() ?? 0) * 60 + (day[cut + 1..day.len()].clone().parse_i64() ?? 0)
+        return said.replace(clock(at * 60000, 0), s.hour_said(at))
+    }
+    let ms = iso_ms(json_text(plan, "runAt"))
+    if ms == 0 { said } else { said.replace(clock(ms, s.zone), s.hour_at(ms)) }
+}
+
+/// The day in numbers, with its year when that is another one.
+pub fn App.date_said(s: App, ms: i64) -> str {
+    let w: view Live = s.pages.settings.live
+    let at = iso(ms + s.zone * 60000)
+    let far = at[0..4] != iso(s.now + s.zone * 60000)[0..4]
+    let form = if far { if w.dated.is_empty() { "2/3/2001" } else { w.dated.clone() } } else { if w.date.is_empty() { "2/3" } else { w.date.clone() } }
+    let m = (at[5..7].clone().parse_i64() ?? 1)
+    let d = (at[8..10].clone().parse_i64() ?? 1)
+    let two = form.contains("02")
+    let out = form.replace("2001", "Y")
+    out = if two { out.replace("02", "M").replace("03", "D") } else { out.replace("2", "M").replace("3", "D") }
+    out.replace("Y", at[0..4]).replace("M", padded(m, two)).replace("D", padded(d, two))
+}
+
+priv fn padded(v: i64, two: bool) -> str { if two && v < 10 { "0$v" } else { "$v" } }
+
+// The window's title
+
+/// "Project / Thread", or the thread first with what it is doing for those who hear it.
+pub fn App.live_title(s: App) -> str {
+    let w: view Live = s.pages.settings.live
+    let at = s.thread_at(s.open)
+    if w.quiet_title || at == std.u64.MAX || s.threads[at].title.trim().is_empty() { return "Blood Code" }
+    let t: view Thread = s.threads[at]
+    let p = s.project(t.project)
+    let home: str = if p == std.u64.MAX { "" } else { s.projects[p].title.clone() }
+    let name = if home.is_empty() { t.title.clone() } else if w.title_status { "${t.title} - $home" } else { "$home / ${t.title}" }
+    let state = if !w.title_status { "" } else { match t.mood() { .Approval => "Needs approval: ", .Question => "Needs your input: ", .Working => "Working: ", .Connecting => "Working: ", .Waiting => "Working: ", _ => "" } }
+    let all = "$state$name"
+    if s.pages.settings.desktop { all } else { "$all - Blood Code" }
+}
+
+/// What the page shows outside its regions, told only when it changed.
+pub fn App.live_paint(mut s: App) {
+    let title = s.live_title()
+    if title != s.pages.settings.live.title { s.pages.settings.live.title = title.clone(); s.dom.tell('J', "title", title) }
+    s.live_speak()
+    s.live_place()
+    let here = s.here_id()
+    if here != s.pages.settings.live.aloud.here { s.pages.settings.live.aloud.here = here.clone(); s.dom.tell('J', "aloud", "[\"here\",${quote(here)}]") }
+}
+
+// News of threads
+
+/// Compares a thread with what was last heard of it and tells what is new: `c` is the thread or the change of it.
+pub fn App.live_heard(mut s: App, place: str, t: Thread, c: std.json.Cursor) fails { std.json.Bad } {
+    if place.is_empty() { if c.opt_field("runningSubagentCount")? is .Some(n) { s.pages.settings.live.helpers.insert(t.id.clone(), n.as_i64()?); s.list_old = true } }
+    if t.relation == "subagent" || t.relation == "side" { return }
+    let w: view Live = s.pages.settings.live
+    if w.notes == "off" && !w.notes_in { return }
+    let key = "$place/${t.id}"
+    let known = w.heard.get_view(key) is .Some(_)
+    let was = w.heard.get(key) ?? Heard { asks: "", done: 0, quiet: false, stopped: false }
+    let failed = t.status == "failed" || t.status == "error"
+    let asks = if !t.request.is_empty() { "${if t.request == "user_input" { "input" } else { "approval" }}:${t.word.ask}" } else if failed { "failed:${t.finished}" } else { "" }
+    let next = Heard { asks: asks.clone(), done: if t.status == "completed" { t.finished } else { 0 }, quiet: c.bool_or("latestRunQuiet", was.quiet)?, stopped: c.bool_or("latestRunStopRequested", was.stopped)? }
+    let done = next.done
+    let silent = next.quiet || next.stopped || t.archived || t.snoozed_until > s.now
+    if done < was.done { next.done = was.done }
+    s.pages.settings.live.heard.insert(key, move next)
+    if !known || t.archived { return }
+    let limit = t.word.error.contains("usage limit")
+    if !asks.is_empty() && asks != was.asks {
+        let kind: str = asks[0..asks.find(":") ?? 0].clone()
+        s.live_note("input", if kind == "failed" && limit { "limited" } else { kind }, place, t)
+    } else if done > was.done && !silent && t.visited < done { s.live_note("completion", "done", place, t) }
+}
+
+/// Sound, a note in the page or one of the system. The browser decides between the last two: it knows whether it is looked at.
+priv fn App.live_note(mut s: App, kind: str, state: str, place: str, t: Thread) {
+    let w: view Live = s.pages.settings.live
+    let (title, mark, tone) = match state {
+        "approval" => ("Approval needed", "shield-question-mark", "text-warning-foreground"),
+        "limited" => ("Usage limit reached", "circle-alert", "text-warning-foreground"),
+        "failed" => ("Thread failed", "circle-alert", "text-destructive-foreground"),
+        "input" => ("Input needed", "message-circle-question-mark", "text-info-foreground"),
+        _ => ("Thread completed", "circle-check", "text-success-foreground"),
+    }
+    let mode = if kind == "completion" && w.notes_need { "off" } else { w.notes.clone() }
+    let here = place.is_empty() && t.id == s.open
+    let body = "<div class=\"flex min-w-0 flex-1 gap-2\"><div class=\"[&_svg]:pointer-events-none [&_svg]:shrink-0 [&>svg]:h-lh\" data-slot=\"toast-icon\">${icon(mark, "size-4 $tone")}</div><div class=\"flex min-w-0 flex-1 flex-col gap-0.5\"><h2 class=\"min-w-0 wrap-break-word font-medium\" data-slot=\"toast-title\">${esc(title)}</h2><p class=\"min-w-0 select-text wrap-break-word text-muted-foreground\" data-slot=\"toast-description\">${esc(t.title)}</p></div></div>"
+    let act = v_button("default:xs", "live-open", "", "", "Open thread")
+    s.dom.tell('J', "note", "{\"kind\":\"$kind\",\"mode\":${quote(mode)},\"in\":${w.notes_in},\"here\":$here,\"place\":${quote(place)},\"id\":${quote(t.id)},\"title\":${quote(title)},\"text\":${quote(t.title)},\"body\":${quote(body)},\"act\":${quote(act)},\"close\":${quote(icon("x", "size-3"))}}")
+}
+
+/// News of another machine's list: it takes the news, and what is new in it is told like that of this one.
+pub fn App.live_far(mut s: App, link: u64, v: std.json.Cursor) fails { std.json.Bad } {
+    s.fleet.links[link].hear(v)?
+    s.far_mirror(link, v)?
+    let place = s.fleet.links[link].id.clone()
+    let kind = v.str_or("kind", "")?
+    if kind == "snapshot" {
+        if v.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { return }
+        let list = v.field("snapshot")?.field("threads")?
+        while list.next_elem()? is .Some(t) { s.live_one(link, place, t.str_or("id", "")?, t)? }
+    } else if kind == "thread.updated" { let t = v.field("thread")?; s.live_one(link, place, t.str_or("id", "")?, t)? }
+    else if kind == "thread.patched" { s.live_one(link, place, v.str_or("threadId", "")?, v.field("patch")?)? }
+}
+
+priv fn App.live_one(mut s: App, link: u64, place: str, id: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let at = s.fleet.links[link].thread_at(id)
+    if at != std.u64.MAX { let t = s.fleet.links[link].threads[at].clone(); s.work_ties(id, c)?; s.live_heard(place, t, c)? }
+}

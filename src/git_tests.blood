@@ -1,0 +1,186 @@
+/// Tests of a folder's git: which step is offered, what is sent, and what is said while it runs.
+namespace hemo
+
+/// A branch with an upstream and a remote, with nothing to do.
+priv fn git_still() -> GitState {
+    let g = GitState.new("/tmp/boat")
+    g.known = true
+    g.local.refName = .Some("harbor/night-berths")
+    g.local.hasPrimaryRemote = true
+    g.remote.hasUpstream = true
+    g
+}
+
+priv fn git_says(files: i64, more: str) -> str {
+    let list = ""
+    for i in 0..files { list.push("${if i == 0 { "" } else { "," }}{\"path\":\"src/f$i.ts\",\"insertions\":2,\"deletions\":1}") }
+    "{\"_tag\":\"snapshot\",\"local\":{\"isRepo\":true,\"hasPrimaryRemote\":true,\"isDefaultRef\":false,\"refName\":\"harbor/night-berths\",\"headSha\":null,\"hasWorkingTreeChanges\":${files > 0},\"workingTree\":{\"rootPath\":\"/tmp/boat\",\"files\":[$list],\"insertions\":${files * 2},\"deletions\":$files}$more},\"remote\":{\"hasUpstream\":true,\"aheadCount\":0,\"behindCount\":0,\"pr\":null}}"
+}
+
+priv fn git_client(files: i64) -> App fails { std.json.Bad } {
+    let s = client("{\"id\":\"a\",\"projectId\":\"p\",\"title\":\"A\",\"status\":\"idle\",\"createdAt\":\"2026-12-23T07:10:00.000Z\",\"latestRun\":{\"id\":\"r1\"}}")?
+    s.event("open", "a", "")
+    s.git_heard(std.json.Cursor.new(std.bytes.of_str(git_says(files, ""))))
+    s
+}
+
+test "the next step follows the branch, as in T3 Code" {
+    let g = git_still()
+    g.remote.pr = .Some(GitPull { number: 7, title: "Berths", url: "https://example.test/7", state: "open" })
+    g.remote.aheadCount = 2
+    assert(g.quick(false).label == "Push" && g.quick(false).action == "push")
+    assert(g.rows(false).len() == 2)
+    // Level with its upstream but past the default branch: a pull request can be made, with changes lying around too.
+    let h = git_still()
+    h.remote.aheadOfDefaultCount = .Some(3)
+    assert(h.quick(false).label == "Create PR" && h.quick(false).action == "create_pr")
+    h.local.hasWorkingTreeChanges = true
+    assert(h.rows(false)[2].why.is_empty())
+    assert(h.quick(false).label == "Commit, push & PR")
+    h.local.isDefaultRef = true
+    assert(h.quick(false).action == "commit_push")
+    // Behind its upstream it can only be committed.
+    let b = git_still()
+    b.local.hasWorkingTreeChanges = true
+    b.remote.behindCount = 1
+    assert(b.quick(false).action == "commit" && b.rows(false)[1].why.starts_with("Branch is behind upstream."))
+    b.local.hasWorkingTreeChanges = false
+    assert(b.quick(false).kind == "pull" && b.notices().len() == 1)
+    b.remote.aheadCount = 1
+    assert(b.quick(false).label == "Sync ref" && b.quick(false).off)
+}
+
+test "a branch without an upstream or a remote" {
+    let g = git_still()
+    g.remote.hasUpstream = false
+    assert(g.quick(false).hint == "No local commits to push.")
+    g.remote.aheadCount = 1
+    assert(g.quick(false).action == "create_pr" && g.quick(false).label == "Push & create PR")
+    g.local.hasPrimaryRemote = false
+    assert(g.quick(false).kind == "publish" && g.homeless() && g.rows(false).len() == 1)
+    g.local.refName = .None
+    assert(g.quick(false).off && g.notices()[0].starts_with("Detached HEAD"))
+    assert(g.quick(true).hint == "Git action in progress.")
+    assert(!GitState.new("/tmp").offers(false))
+}
+
+test "the default branch is asked about before anything leaves the machine" {
+    assert(asks_first("push", true) && asks_first("commit_push_pr", true) && !asks_first("commit", true) && !asks_first("push", false))
+    let (title, about, go) = usual_words("commit_push", "main", true, "github")
+    assert(title == "Commit & push to default ref?" && go == "Commit & push to main" && about.contains("on \"main\"."))
+    assert(no_new_branch("push", "main", true).starts_with("This action doesn't commit"))
+    assert(no_new_branch("commit_push", "main", true).is_empty() && no_new_branch("commit_push", "main", false).starts_with("There are no changes"))
+}
+
+test "a commit sends what is chosen and waits for its end" {
+    let s = git_client(3)?
+    let _ = told(mut s)
+    s.event("work-git-commit", "", "")
+    let kind = "work:git:full"
+    s.git_answer(kind, std.json.Cursor.new(std.bytes.of_str(git_says(3, ""))))?
+    s.event("work-git-edit", "", "")
+    s.event("work-git-file", "src/f1.ts", "")
+    s.event("work-git-message", "", "  Night berths  ")
+    assert(s.git_layer().contains("+4") && s.git_layer().contains("Excluded"))
+    s.event("work-git-take", "", "")
+    let sent = told(mut s)
+    assert(sent.contains("git.runStackedAction"))
+    assert(sent.contains("\"action\":\"commit\",\"commitMessage\":\"Night berths\",\"expectedBranch\":\"harbor/night-berths\",\"filePaths\":[\"src/f0.ts\",\"src/f2.ts\"],\"threadId\":\"a\""))
+    assert(s.kit.layer.is_empty() && s.git_job("/tmp/boat") is .Some(_))
+    let run = "work:git:run:/tmp/boat"
+    s.git_answer(run, std.json.Cursor.new(std.bytes.of_str("{\"kind\":\"phase_started\",\"phase\":\"commit\",\"label\":\"Committing...\"}")))?
+    s.git_answer(run, std.json.Cursor.new(std.bytes.of_str("{\"kind\":\"hook_started\",\"hookName\":\"pre-commit\"}")))?
+    s.git_answer(run, std.json.Cursor.new(std.bytes.of_str("{\"kind\":\"hook_output\",\"hookName\":\"pre-commit\",\"text\":\" checking \\n\"}")))?
+    assert(s.git_job("/tmp/boat") is .Some(j) && j.said() == "Running pre-commit..." && j.line == "checking" && !j.stops())
+    s.git_answer(run, std.json.Cursor.new(std.bytes.of_str("{\"kind\":\"action_finished\",\"result\":{\"action\":\"commit\",\"branch\":{\"status\":\"skipped_not_requested\"},\"commit\":{\"status\":\"created\",\"subject\":\"Night berths\"},\"push\":{\"status\":\"skipped_not_requested\"},\"pr\":{\"status\":\"skipped_not_requested\"},\"toast\":{\"title\":\"Committed bbbbbbb\",\"description\":\"Night berths\"}}}")))?
+    s.git_ended(run, "", false)
+    assert(s.git_job("/tmp/boat") is .None && s.pages.work.git.done[0].title == "Committed bbbbbbb")
+    assert(s.pages.work.git.form.message.is_empty() && s.pages.work.git.form.out.is_empty())
+}
+
+test "nothing chosen commits nothing, and a failed commit keeps the words" {
+    let s = git_client(1)?
+    s.event("work-git-commit", "", "")
+    s.git_answer("work:git:full", std.json.Cursor.new(std.bytes.of_str(git_says(1, ""))))?
+    s.event("work-git-message", "", "Keep me")
+    s.event("work-git-edit", "", "")
+    s.event("work-git-all", "", "")
+    s.event("work-git-take", "", "")
+    assert(s.git_job("/tmp/boat") is .None && s.kit.layer == "menu:work-git-commit")
+    s.event("work-git-all", "", "")
+    s.event("work-git-take", "", "")
+    s.git_ended("work:git:run:/tmp/boat", "The hook said no.", false)
+    assert(s.pages.work.git.form.message == "Keep me" && s.pages.work.said == "Action failed" && s.pages.work.said_more == "The hook said no.")
+}
+
+test "a push can be stopped, and a new branch is followed by its thread" {
+    let s = git_client(1)?
+    s.pages.work.git.now.remote.pr = .Some(GitPull { number: 7, title: "B", url: "https://example.test/7", state: "open" })
+    s.event("work-git-quick", "", "")
+    assert(s.git_job("/tmp/boat") is .Some(j) && j.action == "commit_push" && j.stops())
+    let _ = told(mut s)
+    s.event("work-git-stop", "", "")
+    assert(told(mut s).contains("Interrupt"))
+    s.git_ended("work:git:run:/tmp/boat", "", true)
+    assert(s.git_job("/tmp/boat") is .None && s.pages.work.said.is_empty())
+    assert(s.git_run("commit", "", [], true, true, true, "harbor/night-berths"))
+    s.git_answer("work:git:run:/tmp/boat", std.json.Cursor.new(std.bytes.of_str("{\"kind\":\"action_finished\",\"result\":{\"action\":\"commit\",\"branch\":{\"status\":\"created\",\"name\":\"feature/berths\"},\"commit\":{\"status\":\"created\"},\"pr\":{\"status\":\"skipped_not_requested\"},\"toast\":{\"title\":\"Committed\"}}}")))?
+    s.git_ended("work:git:run:/tmp/boat", "", false)
+    assert(told(mut s).contains("\"branch\":\"feature/berths\""))
+}
+
+test "hosts are offered as the server found them" {
+    let raw = "{\"sourceControlProviders\":[{\"kind\":\"github\",\"label\":\"GitHub\",\"status\":\"available\",\"auth\":{\"status\":\"authenticated\",\"account\":{\"_tag\":\"Some\",\"value\":\"mina\"},\"host\":{\"_tag\":\"None\"},\"detail\":{\"_tag\":\"None\"}}},{\"kind\":\"gitlab\",\"label\":\"GitLab\",\"status\":\"available\",\"auth\":{\"status\":\"unauthenticated\",\"account\":{\"_tag\":\"None\"},\"host\":{\"_tag\":\"None\"},\"detail\":{\"_tag\":\"None\"}}},{\"kind\":\"forgejo\",\"label\":\"Forgejo\",\"status\":\"missing\",\"installHint\":\"Install tea.\",\"auth\":{\"status\":\"unknown\"}}]}"
+    assert(read_places(raw, "").len() == 1)
+    let all = read_places(raw, "{\"gitlab\":true,\"forgejo\":true}")
+    assert(all.len() == 3 && all[0].kind == "github" && all[1].why == "Install tea." && all[2].why.starts_with("GitLab is not authenticated."))
+    let h = GitPublish.new()
+    h.places = all
+    assert(h.ready() && h.name() == "mina/" && !h.can())
+    h.repo = .Some("mina/harbor")
+    assert(h.can())
+    assert(h.json("/tmp/boat") == "{\"cwd\":\"/tmp/boat\",\"provider\":\"github\",\"repository\":\"mina/harbor\",\"visibility\":\"private\",\"remoteName\":\"origin\",\"protocol\":\"ssh\"}")
+}
+
+test "a folder that has just become a repository has no branch to compare with" {
+    let s = git_client(1)?
+    let v = std.json.Cursor.new(std.bytes.of_str(git_says(1, ",\"branchChanges\":{\"baseRef\":null,\"insertions\":1,\"deletions\":0}")))
+    s.git_heard(v)
+    assert(s.git_now().known && s.git_now().local.branchChanges is .Some(b) && b.baseRef is .None)
+}
+
+test "changed lines are split by kind of file" {
+    assert(is_prose("docs/night.md") && is_prose("README") && is_prose("LICENSE-MIT") && !is_prose("requirements.txt") && !is_prose("src/a.ts"))
+    assert(split_kinds([GitFile { path: "src/a.ts", insertions: 3, deletions: 1 }, GitFile { path: "a.md", insertions: 2, deletions: 0 }]).starts_with("{\"code\":{\"additions\":3,\"deletions\":1}"))
+    assert(went_on(0, 65000) == "1m 5s" && went_on(1000, 13500) == "12s")
+}
+
+test "a pull request is known by its number, its address and a host's own command" {
+    assert(pull_ref("42") == "42" && pull_ref(" #42 ") == "42" && pull_ref("0").is_empty() && pull_ref("berths").is_empty() && pull_ref("#4x").is_empty())
+    assert(pull_ref("gh pr checkout 42") == "42" && pull_ref("gh pr co #42") == "42" && pull_ref("gh co 42") == "42" && pull_ref("glab mr checkout 9") == "9" && pull_ref("tea pulls co 3") == "3" && pull_ref("az repos pr checkout --id 5") == "5" && pull_ref("gh pr view 42").is_empty())
+    let u = "https://github.com/northwind/harbor/pull/42/files?x=1"
+    assert(pull_ref(u) == u && pull_ref("gh pr checkout \"$u\"") == u)
+    let p = pull_place(u)
+    assert(p.kind == "github" && p.host == "github.com" && p.repository == "northwind/harbor" && p.number == 42)
+    let g = pull_place("https://git.example.test:8443/team/deep/harbor/-/merge_requests/9#note")
+    assert(g.kind == "gitlab" && g.host == "git.example.test" && g.repository == "team/deep/harbor" && g.number == 9)
+    assert(pull_place("https://bitbucket.org/a/b/pull-requests/7").kind == "bitbucket" && pull_place("https://codeberg.org/a/b/pulls/7").kind == "forgejo" && pull_place("https://dev.azure.com/o/p/_git/w/pullrequest/7").repository == "o/p/_git/w" && pull_place("https://source.tanstack.com/@o/r/pull/7").repository == "o/r")
+    assert(pull_place("https://example.test/a/b/pull/7").kind == "github" && pull_place("https://github.com/a/b/issues/7").number == 0 && pull_place("ftp://github.com/a/b/pull/7").number == 0)
+}
+
+priv fn harbor_thread(id: str, tree: str) -> str { "{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"$id\",\"status\":\"idle\",\"worktreePath\":\"$tree\",\"createdAt\":\"2026-12-23T07:10:00.000Z\"}" }
+
+test "a worktree goes only when nobody else is in it" {
+    let s = client("${harbor_thread("a", "/srv/trees/night")},${harbor_thread("b", "/srv/trees/day")},${harbor_thread("c", "/srv/trees/day/inner")}")?
+    assert(s.tree_alone("a", "/srv/trees/night") && !s.tree_alone("b", "/srv/trees/day") && !s.tree_alone("a", "") && !s.tree_alone("a", "/srv/trees"))
+    assert(tree_name("/srv/trees/night/") == "night" && tree_name("C:\\trees\\day") == "day")
+    s.tree_delete("a")
+    s.tree_answer("work:git:tree:who:a", "{\"threadIds\":[\"a\"]}")
+    assert(s.kit.layer == "menu:work-git-tree" && s.v_git_tree().contains("night"))
+    let _ = s.git_event("work-git-tree-yes", "", "")
+    assert(s.kit.layer.is_empty() && s.pages.work.git.drops[0].drops)
+    // Somebody came in meanwhile: the folder stays.
+    s.tree_answer("work:git:tree:gone:a", "{}")
+    s.tree_answer("work:git:tree:sure:a", "{\"threadIds\":[\"z\"]}")
+    assert(s.pages.work.git.drops.is_empty())
+}

@@ -1,0 +1,404 @@
+/// "Add a theme": community themes from Open VSX, files, or JSON pasted in. The shell fetches, unpacks and reads
+/// (`shell/themeadd.js`); what counts as a theme and what happens to it is decided here.
+namespace hemo
+
+pub struct ThemeAdd {
+    json: str, file: str, wrong: str, reading: bool, drop: bool
+    /// Themes that are already here, and the file they came from.
+    twice: Vec<str>, twice_file: str
+    /// The search: `ask` counts questions, so an older answer is let go; `wait` counts keystrokes until typing rests.
+    query: str, sort: str, found: Vec<str>, has: bool, seeking: bool, seek_wrong: str
+    ask: i64, wait: i64, typing: bool, shown: str, handled: str, cut: bool
+    /// The package being added, what the reader had of it before, and its files so far.
+    pack: str, pack_n: i64, before: str, manifest: str, have: Map<str, str>, update: str
+}
+
+pub fn ThemeAdd.new() -> ThemeAdd { ThemeAdd { json: "", file: "", wrong: "", reading: false, drop: false, twice: [], twice_file: "", query: "", sort: "downloadCount", found: [], has: false, seeking: false, seek_wrong: "", ask: 0, wait: 0, typing: false, shown: "", handled: "", cut: false, pack: "", pack_n: 0, before: "", manifest: "", have: Map.new(), update: "" } }
+
+priv const VSX_SORTS: str = "downloadCount=Most downloaded;rating=Best rated;timestamp=Newest;relevance=Most relevant"
+priv const THEME_FILE_MOST: i64 = 262144
+
+/// "3.42 KB", as T3 writes sizes.
+pub fn file_size_said(bytes: i64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let n = bytes.to_f64() / 1024.0
+    let unit = 0u64
+    while unit < 3 && n >= 1023.5 { n = n / 1024.0; unit += 1 }
+    let name = ["KB", "MB", "GB", "TB"][unit]
+    let two = (n * 100.0 + 0.5).floor().to_i64()
+    if two < 1000 { return "${two / 100}.${two % 100 / 10}${two % 10} $name" }
+    let one = (n * 10.0 + 0.5).floor().to_i64()
+    if one < 1000 { "${one / 10}.${one % 10} $name" } else { "${(n + 0.5).floor().to_i64()} $name" }
+}
+
+/// "491.6K"
+pub fn downloads_said(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let (part, name) = if n < 999950 { (1000i64, "K") } else if n < 999950000 { (1000000i64, "M") } else { (1000000000i64, "B") }
+    let tenths = (n * 10 + part / 2) / part
+    if tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
+}
+
+priv fn too_big(bytes: i64) -> str { if bytes <= THEME_FILE_MOST { "" } else { "That file is ${file_size_said(bytes)}. Theme files are only a few KB, so this one was not read (limit ${file_size_said(THEME_FILE_MOST)})." } }
+
+// Colours in the JSON field
+
+priv fn digits_end(t: str, from: u64) -> u64 { let i = from; while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }; i }
+
+/// Where the number that starts here ends, or its start when there is none.
+priv fn number_end(t: str, from: u64) -> u64 {
+    let i = if t.byte(from) == '-' { from + 1 } else { from }
+    let whole = digits_end(t, i)
+    if whole == i { return from }
+    if t.byte(i) == '0' { whole = i + 1 }
+    if whole < t.len() && t.byte(whole) == '.' { let more = digits_end(t, whole + 1); if more > whole + 1 { whole = more } }
+    if whole < t.len() && (t.byte(whole) == 'e' || t.byte(whole) == 'E') {
+        let sign = if whole + 1 < t.len() && (t.byte(whole + 1) == '-' || t.byte(whole + 1) == '+') { whole + 2 } else { whole + 1 }
+        let more = digits_end(t, sign)
+        if more > sign { whole = more }
+    }
+    whole
+}
+
+/// JSON with its names, texts, numbers and words in the theme's colours. Comments stay plain.
+pub fn json_lit(t: str) -> str {
+    let out = ""
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        let end = i
+        let hue = ""
+        if c == '"' {
+            let j = i + 1
+            while j < t.len() && t.byte(j) != '"' { j += if t.byte(j) == '\\' { 2u64 } else { 1u64 } }
+            if j < t.len() {
+                end = j + 1
+                let k = end
+                while k < t.len() && (t.byte(k) == ' ' || t.byte(k) == '\n' || t.byte(k) == '\r' || t.byte(k) == '\t') { k += 1 }
+                hue = if k < t.len() && t.byte(k) == ':' { "accent,var(--color-blue-600)" } else { "message-action,var(--color-emerald-600)" }
+            }
+        } else if c == '/' && i + 1 < t.len() && (t.byte(i + 1) == '/' || t.byte(i + 1) == '*') {
+            end = if t.byte(i + 1) == '/' { t.find_from("\n", i) ?? t.len() } else { let shut = t.find_from("*/", i + 2) ?? t.len(); if shut == t.len() { shut } else { shut + 2 } }
+        } else if c == '-' || (c >= '0' && c <= '9') { end = number_end(t, i); hue = "secondary-foreground,var(--color-amber-600)" }
+        else { for w in ["true", "false", "null"] { if t[i..t.len()].starts_with(w) { end = i + w.len(); hue = "accent-surface-foreground,var(--color-violet-600)" } } }
+        if end == i { i += 1; while i < t.len() && t.byte(i) >= 128 && t.byte(i) < 192 { i += 1 }; continue }
+        if !hue.is_empty() { out.push(esc(t[plain..i])); out.push("<span class=\"text-[var(--app-theme-$hue)]\">${esc(t[i..end])}</span>"); plain = end }
+        i = end
+    }
+    out.push(esc(t[plain..t.len()]))
+    out
+}
+
+// Files and JSON
+
+priv fn App.theme_here(s: App, id: str) -> bool { for t in s.own_themes() { if json_text(t, "id") == id { return true } }; false }
+
+/// A copy beside the theme of the same name: called as its file, or with a number.
+priv fn App.theme_copied(s: App, theme: str, file: str) -> str {
+    let label = json_text(theme, "label")
+    let name: str = theme_name_cut(file).trim().clone()
+    if !name.is_empty() && lower(name) != lower(label) && !theme_reserved(theme_id_of(name)) { let (c, _) = theme_named(theme, name); if !c.is_empty() && !s.theme_here(json_text(theme_known(c, s.own_themes()), "id")) { return c } }
+    for n in 1..100 { let (c, _) = theme_named(theme, theme_name_numbered(label, " ($n)")); if !c.is_empty() && !s.theme_here(json_text(theme_known(c, s.own_themes()), "id")) { return c } }
+    ""
+}
+
+/// Adds what is in the field.
+priv fn App.theme_submit(mut s: App) {
+    let text = s.pages.settings.adding.json.clone()
+    let big = too_big(text.len().to_i64())
+    if !big.is_empty() { s.pages.settings.adding.wrong = big; return }
+    let (raw, why) = theme_import(text)
+    if !why.is_empty() { s.pages.settings.adding.wrong = why; return }
+    let theme = theme_known(raw, s.own_themes())
+    if s.theme_here(json_text(theme, "id")) { s.pages.settings.adding.wrong = ""; s.pages.settings.adding.twice_file = s.pages.settings.adding.file.clone(); s.pages.settings.adding.twice = [theme]; return }
+    s.theme_keep(theme)
+    s.close_layer()
+    s.theme_welcome(theme)
+}
+
+priv fn App.theme_files(mut s: App, raw: str) {
+    let files: Vec<str> = [f.clone() for (_, f) in json_each(raw)]
+    s.pages.settings.adding.reading = false
+    if files.is_empty() { return }
+    if files.len() == 1 {
+        let big = too_big(json_i64(files[0], "size"))
+        let a = s.pages.settings.adding.clone()
+        if !big.is_empty() { a.wrong = big } else if !is_text(json_field(files[0], "text")) { a.wrong = "Could not read that file. Paste the JSON below instead." } else { a.json = json_text(files[0], "text"); a.file = json_text(files[0], "name"); a.wrong = "" }
+        s.pages.settings.adding = a
+        return
+    }
+    let wrong: Vec<str> = []
+    let read: Vec<(str, str)> = []
+    for f in files {
+        let name = json_text(f, "name")
+        let big = too_big(json_i64(f, "size"))
+        if !big.is_empty() { wrong.push("$name: $big"); continue }
+        if !is_text(json_field(f, "text")) { wrong.push("$name: not a theme file"); continue }
+        let (t, why) = theme_import(json_text(f, "text"))
+        if why.is_empty() { read.push((t, name)) } else { wrong.push("$name: $why") }
+    }
+    let new: Vec<str> = []
+    let twice: Vec<str> = []
+    for t in themes_told_apart([(p.clone(), "") for p in themes_paired(themes_told_apart(read), "")]) {
+        let one = theme_known(t, s.own_themes())
+        if s.theme_here(json_text(one, "id")) { twice.push(one) } else { s.theme_keep(one); new.push(one) }
+    }
+    s.pages.settings.adding.wrong = joined(wrong, "; ")
+    if !twice.is_empty() { s.pages.settings.adding.twice_file = ""; s.pages.settings.adding.twice = twice } else if !new.is_empty() && wrong.is_empty() { s.close_layer() }
+    if !new.is_empty() { s.themes_added(new, false) }
+}
+
+/// Themes that are here already: `over` puts the new ones in their place, else both stay.
+priv fn App.theme_settle(mut s: App, over: bool) {
+    let a = s.pages.settings.adding.clone()
+    let done: Vec<str> = []
+    let wrong: Vec<str> = []
+    let dot = a.twice_file.rfind(".") ?? a.twice_file.len()
+    let file = if a.twice.len() == 1 && !a.twice_file.is_empty() { theme_name_said(a.twice_file[0..dot].clone()) } else { "" }
+    for t in a.twice {
+        let next = t.clone()
+        if over { for k in s.own_themes() { if json_text(k, "id") == json_text(t, "id") && json_at(k, "collection").starts_with("{") { next = theme_with(t, "collection", json_at(k, "collection")) } } }
+        else { next = s.theme_copied(t, file); if next.is_empty() { wrong.push("${json_text(t, "label")}: Too many copies of \"${json_text(t, "label")}\"."); continue } }
+        s.theme_keep(next)
+        done.push(next)
+    }
+    s.pages.settings.adding.twice = []
+    if !wrong.is_empty() { if !a.wrong.is_empty() { wrong.insert(0, a.wrong.clone()) ?? {} }; s.pages.settings.adding.wrong = joined(wrong, "; ") } else if a.wrong.is_empty() { s.close_layer() }
+    if !done.is_empty() { s.themes_added(done, over) }
+}
+
+// Searching Open VSX
+
+priv fn ThemeAdd.key(a: ThemeAdd) -> str { "${a.query.trim()}\0${a.sort}" }
+
+/// Asks for the words in the field. An answer still on its way is let go.
+priv fn App.vsx_fetch(mut s: App) {
+    s.pages.settings.adding.ask += 1
+    let a: view ThemeAdd = s.pages.settings.adding
+    s.dom.tell('J', "vsx-seek", "{\"n\":${a.ask},\"query\":${quote(a.query.trim())},\"sort\":${quote(a.sort)}}")
+}
+
+priv fn App.vsx_clear(mut s: App) {
+    let a = s.pages.settings.adding.clone()
+    a.ask += 1; a.wait += 1; a.typing = false; a.shown = ""; a.handled = ""; a.found = []; a.has = false; a.seek_wrong = ""; a.seeking = false
+    s.pages.settings.adding = a
+}
+
+/// Typing came to rest, or an install ended: asks when what is shown belongs to other words.
+priv fn App.vsx_settle(mut s: App) {
+    let a = s.pages.settings.adding.clone()
+    if !a.pack.is_empty() || a.query.trim().is_empty() { return }
+    let key = a.key()
+    let other = a.handled != key
+    if !other && !a.cut { return }
+    a.handled = key.clone()
+    a.cut = false
+    let fetch = a.shown != key
+    if fetch || other { a.seek_wrong = "" }
+    a.seeking = fetch
+    if !fetch { a.ask += 1 }
+    s.pages.settings.adding = a
+    if fetch { s.vsx_fetch() }
+}
+
+/// Enter, or the same suggestion once more.
+priv fn App.vsx_now(mut s: App) {
+    let a = s.pages.settings.adding.clone()
+    if !a.pack.is_empty() || a.query.trim().is_empty() { return }
+    a.wait += 1; a.typing = false; a.handled = a.key(); a.cut = false; a.seek_wrong = ""; a.seeking = true
+    s.pages.settings.adding = a
+    s.vsx_fetch()
+}
+
+priv fn App.vsx_query(mut s: App, text: str) {
+    let was: str = s.pages.settings.adding.query.trim().clone()
+    s.pages.settings.adding.query = text.clone()
+    if text.trim() == was { return }
+    s.pages.settings.adding.wait += 1
+    s.pages.settings.adding.typing = false
+    if text.trim().is_empty() { if s.pages.settings.adding.pack.is_empty() { s.vsx_clear() }; return }
+    s.pages.settings.adding.typing = true
+    s.dom.tell('J', "vsx-rest", "${s.pages.settings.adding.wait}")
+}
+
+/// What came for a question: `[{detail, manifest, off}]`. `off` counts what could not be read.
+pub fn vsx_results(raw: str) -> (Vec<str>, str) {
+    let out: Vec<str> = []
+    let all: i64 = 0
+    let bad: i64 = 0
+    for (_, r) in json_each(raw) {
+        all += 1
+        let detail = json_text(r, "detail")
+        if json_at(r, "off") == "true" || !detail.starts_with("{") { bad += 1; continue }
+        let one = vsx_found(detail, json_text(r, "manifest"))
+        if !one.is_empty() && out.len() < 8 { out.push(one) }
+    }
+    if all > 0 && bad == all { ([], "Open VSX theme details are unavailable right now.") } else { (out, "") }
+}
+
+// Adding a package
+
+priv fn App.vsx_had(s: App, group: str) -> str { let out = ""; for t in s.own_themes() { if json_text(json_at(t, "collection"), "id") == group { out.push(t) } }; out }
+
+priv fn App.vsx_install(mut s: App, id: str, over: bool) {
+    let a = s.pages.settings.adding.clone()
+    if !a.pack.is_empty() { return }
+    let found = ""
+    for f in a.found { if json_text(f, "id") == id { found = f.clone() } }
+    if found.is_empty() { return }
+    a.seek_wrong = ""
+    a.before = s.vsx_had(json_text(found, "collectionId"))
+    a.update = ""
+    if !a.before.is_empty() && !over { a.update = id.clone(); s.pages.settings.adding = a; return }
+    a.ask += 1; a.cut = true; a.seeking = false; a.pack = found.clone(); a.pack_n += 1; a.manifest = ""; a.have = Map.new()
+    s.dom.tell('J', "vsx-manifest", "{\"n\":${a.pack_n},\"url\":${json_at(found, "manifestUrl")}}")
+    s.pages.settings.adding = a
+}
+
+/// The package is in, or it failed with these words.
+priv fn App.vsx_end(mut s: App, why: str) {
+    s.pages.settings.adding.pack = ""
+    s.pages.settings.adding.have = Map.new()
+    s.pages.settings.adding.seek_wrong = why.clone()
+    if s.pages.settings.adding.query.trim().is_empty() { s.vsx_clear() } else if !s.pages.settings.adding.typing { s.vsx_settle() }
+}
+
+/// Reads the package as far as its files are here, and asks for those that are missing.
+priv fn App.vsx_step(mut s: App) {
+    let a = s.pages.settings.adding.clone()
+    let (themes, want, why) = vsx_read(a.pack, a.manifest, a.have)
+    if !why.is_empty() { s.vsx_end(why); return }
+    if !want.is_empty() {
+        let list: Vec<str> = [quote(w) for w in want]
+        s.dom.tell('J', "vsx-files", "{\"n\":${a.pack_n},\"files\":[${joined(list, ",")}]}")
+        return
+    }
+    let group = json_text(a.pack, "collectionId")
+    if s.vsx_had(group) != a.before { s.vsx_end("Your installed themes changed while this package was downloading. Try again."); return }
+    let no = s.themes_keep(group, themes)
+    if !no.is_empty() { s.vsx_end(no); return }
+    s.pages.settings.adding.pack = ""
+    s.close_layer()
+    s.themes_added(themes, !a.before.is_empty())
+}
+
+pub fn App.themeadd_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if name == "menu-set-theme" { let (ask, pack) = (s.pages.settings.adding.ask, s.pages.settings.adding.pack_n); let a = ThemeAdd.new(); a.ask = ask + 1; a.pack_n = pack + 1; s.pages.settings.adding = a; s.show_layer("menu:set-theme", ""); return true }
+    if s.kit.layer != "menu:set-theme" { return name.starts_with("theme-") || name.starts_with("vsx-") }
+    match name {
+        "theme-pick-files" => s.dom.tell('J', "theme-pick-files", ""),
+        "theme-reading" => { s.pages.settings.adding.reading = id == "on" },
+        "theme-files" => s.theme_files(value),
+        "theme-drop" => { s.pages.settings.adding.drop = id == "on" },
+        "theme-add" => if !s.pages.settings.adding.json.trim().is_empty() && !s.pages.settings.adding.reading { s.theme_submit() },
+        "theme-over" => s.theme_settle(true),
+        "theme-both" => s.theme_settle(false),
+        "theme-back" => { s.pages.settings.adding.twice = [] },
+        "vsx-hint" => if s.pages.settings.adding.query.trim() == id { s.vsx_now() } else { s.vsx_query(id) },
+        "vsx-now" => if !s.pages.settings.adding.seeking { s.vsx_now() },
+        "vsx-empty" => s.vsx_query(""),
+        "vsx-rested" => if s.pages.settings.adding.typing && "${s.pages.settings.adding.wait}" == id { s.pages.settings.adding.typing = false; s.vsx_settle() },
+        "vsx-results" => if "${s.pages.settings.adding.ask}" == id {
+            let (found, why) = vsx_results(value)
+            let a = s.pages.settings.adding.clone()
+            a.has = why.is_empty(); a.shown = if a.has { a.key() } else { "" }; a.found = found; a.seek_wrong = why; a.seeking = false
+            s.pages.settings.adding = a
+        },
+        "vsx-lost" => if "${s.pages.settings.adding.ask}" == id { let a = s.pages.settings.adding.clone(); a.has = false; a.found = []; a.shown = ""; a.seek_wrong = value.clone(); a.seeking = false; s.pages.settings.adding = a },
+        "vsx-install" => s.vsx_install(id, false),
+        "vsx-update" => s.vsx_install(id, true),
+        "vsx-update-no" => { s.pages.settings.adding.update = "" },
+        "vsx-manifest" | "vsx-package" | "vsx-files" | "vsx-no" => {
+            if s.pages.settings.adding.pack.is_empty() || "${s.pages.settings.adding.pack_n}" != id { return true }
+            let found = s.pages.settings.adding.pack.clone()
+            if name == "vsx-no" { s.vsx_end(value) }
+            else if name == "vsx-manifest" { let why = vsx_refused(value); if why.is_empty() { s.dom.tell('J', "vsx-package", "{\"n\":$id,\"url\":${json_at(found, "vsixUrl")},\"sum\":${json_at(found, "sha256Url")}}") } else { s.vsx_end(why) } }
+            else if name == "vsx-package" { let why = vsx_mismatch(found, value); if why.is_empty() { s.pages.settings.adding.manifest = value.clone(); s.vsx_step() } else { s.vsx_end(why) } }
+            else { for (k, v) in json_each(value) { s.pages.settings.adding.have.insert(k.clone(), unquoted(v)) }; s.vsx_step() }
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn App.themeadd_typed(mut s: App, key: str, value: str) {
+    if s.kit.layer != "menu:set-theme" { return }
+    if key == "json" { s.pages.settings.adding.json = value.clone(); s.pages.settings.adding.wrong = "" }
+    if key == "query" { s.vsx_query(value) }
+    if key == "sort" { s.pages.settings.adding.sort = value.clone(); if !s.pages.settings.adding.typing { s.vsx_settle() } }
+}
+
+// Drawing
+
+priv fn v_error(why: str) -> str { if why.is_empty() { "" } else { "<div class=\"relative rounded-xl border px-3.5 py-3 text-sm border-error/32 bg-error-surface text-error-foreground [&amp;_[data-slot=alert-description]]:text-error-foreground/80 [&amp;_svg]:text-error\" data-slot=\"alert\" data-variant=\"error\" role=\"alert\" aria-live=\"polite\"><div class=\"flex flex-wrap gap-2 items-center\"><div class=\"flex min-w-0 max-w-max grow basis-[min(10rem,calc(100%-1.5rem))] flex-col gap-0.5\">${esc(why)}</div></div></div>" } }
+
+/// The mark of the place a theme's source is at.
+priv fn v_source_mark(url: str) -> str {
+    let low = lower(url)
+    let host: str = low[8..low.find_from("/", 8) ?? low.len()].clone()
+    let at = host.find(":") ?? host.len()
+    match host[0..at] { "github.com" | "www.github.com" => set_logo("github", "size-3.5"), "gitlab.com" | "www.gitlab.com" => set_logo("gitlab", "size-3.5"), "bitbucket.org" | "www.bitbucket.org" => set_logo("bitbucket", "size-3.5"), "dev.azure.com" => set_logo("azure-devops", "size-3.5"), _ => icon("external-link", "size-3.5") }
+}
+
+priv fn App.v_vsx_card(s: App, f: str) -> str {
+    let a: view ThemeAdd = s.pages.settings.adding
+    let (id, name) = (json_text(f, "id"), json_text(f, "name"))
+    let busy = json_text(a.pack, "id") == id
+    let have = !s.vsx_had(json_text(f, "collectionId")).is_empty()
+    let n = json_i64(f, "downloadCount")
+    let picture = json_text(f, "iconUrl")
+    let source = json_text(f, "sourceUrl")
+    let about = json_text(f, "description")
+    let (doing, does) = if have { ("Updating", "Update") } else { ("Installing", "Install") }
+    let link = if source.is_empty() { "" } else { "<a href=\"${esc(source)}\" rel=\"noreferrer\" target=\"_blank\" class=\"${esc(css("ghost-muted:icon-micro"))}\" data-slot=\"button\" aria-label=\"View source for ${esc(name)}\">${v_source_mark(source)}</a>" }
+    let go = v_button("outline:xs", "vsx-install", id, "aria-label=\"${if busy { doing } else { does }} ${esc(name)}\"${if a.pack.is_empty() { "" } else { " disabled=\"\"" }}", "${if busy { icon("loader-circle", "animate-spin") } else if have { icon("refresh-cw", "") } else { icon("package-plus", "") }}${if busy { "$doing..." } else { does }}")
+    "<article class=\"group flex min-w-0 flex-col gap-3 rounded-xl border border-border/70 bg-card/60 p-3 transition-colors hover:bg-accent/20\" data-k=\"vsx:${esc(id)}\"><div class=\"flex min-w-0 gap-3\"><div class=\"flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted text-muted-foreground\">${if picture.is_empty() { "" } else { "<img alt=\"\" class=\"size-full object-cover\" loading=\"lazy\" referrerpolicy=\"no-referrer\" src=\"${esc(picture)}\" data-vsx-icon=\"\">" }}${icon("palette", if picture.is_empty() { "size-4" } else { "size-4 hidden" })}</div><div class=\"min-w-0 flex-1\"><h4 dir=\"auto\" class=\"truncate text-sm font-medium\">${esc(name)}</h4><p class=\"truncate text-muted-foreground text-xs\">${esc(json_text(f, "publisher"))} · ${downloads_said(n)} ${if n == 1 { "download" } else { "downloads" }}</p></div></div><p dir=\"auto\" class=\"line-clamp-2 min-h-8 text-muted-foreground text-xs leading-4\">${esc(if about.is_empty() { "A community color theme for your editor." } else { about })}</p><div class=\"mt-auto flex items-center justify-between gap-2\"><div class=\"flex min-w-0 items-center gap-2\">$link</div>$go</div></article>"
+}
+
+priv fn App.v_vsx(s: App) -> str {
+    let a: view ThemeAdd = s.pages.settings.adding
+    let busy = if a.pack.is_empty() { "" } else { "disabled=\"\"" }
+    let hints = ""
+    for w in ["Dracula", "Catppuccin", "Nord", "Tokyo Night"] { hints.push(v_button("ghost:xs", "vsx-hint", w, busy, w)) }
+    let sort = ""
+    if !a.found.is_empty() {
+        let rows: Vec<(str, str)> = []
+        for row in VSX_SORTS.split(";") { let cut = row.find("=") ?? 0; rows.push((row[0..cut].clone(), row[cut + 1..row.len()].clone())) }
+        let pick = v_pick("Sort themes", "select", "w-40", "vsx:sort", a.sort, "", rows)
+        sort = "<div class=\"flex shrink-0 items-center justify-end gap-2\"><p class=\"text-muted-foreground text-xs\">Sort</p>${if busy.is_empty() { pick } else { pick.replace("tabindex=\"0\"", "disabled=\"\" data-disabled=\"\" tabindex=\"-1\"") }}</div>"
+    }
+    let shown = ""
+    if a.has {
+        if a.found.is_empty() { shown = "<div class=\"flex min-h-40 flex-col items-center justify-center rounded-2xl border border-dashed text-center\"><p class=\"text-sm font-medium\">No supported open-source themes found</p><p class=\"mt-1 text-muted-foreground text-xs\">Try a broader search.</p></div>" }
+        else { let cards = ""; for f in a.found { cards.push(s.v_vsx_card(f)) }; shown = "<div class=\"grid gap-2 sm:grid-cols-2\">$cards</div>" }
+    } else if a.seeking { shown = "<div class=\"flex min-h-20 items-center justify-center gap-2 text-muted-foreground text-sm\">${icon("loader-circle", "size-4 animate-spin")} Searching themes...</div>" }
+    let said = if a.seeking { "Searching themes..." } else if a.has { "${a.found.len()} supported ${if a.found.len() == 1 { "theme" } else { "themes" }} found." } else { "" }
+    let box = esc(css("find_box").replace(" basis-full **:[input]:h-9 sm:flex-1 sm:**:[input]:h-8", ""))
+    "<section class=\"space-y-3\" aria-labelledby=\"theme-search-heading\" data-k=\"seek\"><div><h3 class=\"text-sm font-medium\" id=\"theme-search-heading\">Search community themes</h3><p class=\"mt-0.5 text-muted-foreground text-xs\">Find open-source themes from Open VSX.</p></div><div class=\"$box\" data-slot=\"input-group\" role=\"group\"><div class=\"${esc(css("find_mark"))}\" data-align=\"inline-start\" data-slot=\"input-group-addon\">${if a.seeking { icon("loader-circle", "animate-spin") } else { icon("search", "") }}</div><span data-size=\"lg\" data-slot=\"input-control\"><input data-slot=\"input\" dir=\"auto\" aria-label=\"Search Open VSX themes\" placeholder=\"Search themes...\" role=\"searchbox\" data-theme-field=\"query\" class=\"w-full min-w-0 rounded-[inherit] px-[calc(--spacing(3)-1px)] outline-none placeholder:text-placeholder [transition:background-color_5000000s_ease-in-out_0s] h-9.5 leading-9.5 sm:h-8.5 sm:leading-8.5\" type=\"text\" value=\"${esc(a.query)}\"></span></div>${if a.seeking && !a.has { "" } else { "<div class=\"flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between\"><div class=\"flex min-w-0 flex-wrap items-center gap-1.5\"><p class=\"text-muted-foreground text-xs\">Popular</p>$hints</div>$sort</div>" }}<div class=\"sr-only\" role=\"status\">$said</div>${v_error(a.seek_wrong).replace("role=\"alert\"", "role=\"status\"")}$shown</section>"
+}
+
+priv const FRAME: str = "dialog-glass rounded-2xl border -translate-y-[calc(1.25rem*var(--nested-dialogs))] relative flex min-h-0 w-full min-w-0 flex-col outline-none [-webkit-app-region:no-drag] scale-[calc(1-0.1*var(--nested-dialogs))] opacity-[calc(1-0.1*var(--nested-dialogs))] transition-[scale,opacity,translate] duration-200 ease-in-out will-change-transform row-start-2 text-popover-foreground max-h-full max-sm:max-w-none max-sm:rounded-none max-sm:border-x-0 max-sm:border-t max-sm:border-b-0 max-sm:opacity-[calc(1-min(var(--nested-dialogs),1))] max-w-3xl overflow-hidden"
+
+/// The window "Add a theme".
+pub fn App.v_theme_add(s: App) -> str {
+    let a: view ThemeAdd = s.pages.settings.adding
+    let lower_part = ""
+    if !a.twice.is_empty() {
+        let names: Vec<str> = [json_text(t, "label") for t in a.twice]
+        lower_part = "<div class=\"space-y-3\" data-k=\"twice\"><div class=\"rounded-xl border border-border/70 bg-muted/20 p-3\"><p class=\"text-sm font-medium\">Already installed</p><p class=\"mt-1 text-xs text-muted-foreground\">${esc(joined(names, ", "))}</p></div><div class=\"flex flex-wrap items-center gap-2\">${v_button("default:sm", "theme-over", "", "", "Update existing")}${v_button("outline:sm", "theme-both", "", "", "Keep both")}${v_button("ghost:sm", "theme-back", "", "", "Back")}${v_button("ghost:sm", "layer-close", "", "", "Cancel")}</div></div>"
+    } else {
+        let plain = a.json.len() > 20000
+        let tail = if a.json.ends_with("\r") { "\n\n" } else if a.json.ends_with("\n") { "\n" } else { "" }
+        let lit = if plain { "" } else { "<pre aria-hidden=\"true\" class=\"pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre-wrap break-words p-3 font-mono text-xs leading-5 text-foreground\"><code>${json_lit(a.json)}$tail</code></pre>" }
+        let off = a.reading || a.json.trim().is_empty()
+        lower_part = "<div class=\"space-y-4\" data-k=\"file\"><div class=\"flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-3 py-3 transition-colors ${if a.drop { "border-ring bg-accent/20" } else { "border-border/80 bg-muted/20" }}\" data-theme-drop=\"\"><div class=\"min-w-0\"><p class=\"text-sm font-medium\">Theme file</p><p dir=\"ltr\" class=\"truncate text-xs text-muted-foreground\">${if a.file.is_empty() { "Drop T3 Code or VS Code .json files" } else { esc(a.file) }}</p></div>${v_button("outline:sm", "theme-pick-files", "", if a.reading { "disabled=\"\"" } else { "" }, "${icon("download", "")}${if a.reading { "Reading…" } else { "Choose files" }}")}<input accept=\".json,application/json\" class=\"sr-only\" multiple=\"\" type=\"file\" data-theme-files=\"\"></div><div class=\"space-y-2\"><div class=\"flex items-baseline justify-between gap-3\"><label class=\"text-sm font-medium\" for=\"theme-json-editor\">Theme JSON</label></div><div class=\"relative overflow-hidden rounded-xl border border-input bg-background shadow-xs/5 focus-within:border-ring focus-within:ring-3 focus-within:ring-inset focus-within:ring-ring/24\">$lit<textarea aria-label=\"Theme JSON\" class=\"relative z-10 block min-h-44 w-full resize-y overflow-auto bg-transparent p-3 font-mono text-xs leading-5 caret-foreground outline-none placeholder:text-muted-foreground selection:bg-primary selection:text-primary-foreground ${if plain { "text-foreground" } else { "text-transparent" }}\" id=\"theme-json-editor\" data-theme-field=\"json\" data-k=\"json\" placeholder=\"{&#10;  &quot;version&quot;: 1,&#10;  &quot;name&quot;: &quot;Rosewood&quot;,&#10;  &quot;appearance&quot;: &quot;light&quot;,&#10;  &quot;colors&quot;: { ... }&#10;}\" spellcheck=\"false\">${esc(a.json)}</textarea></div></div><div class=\"flex flex-col-reverse gap-2 sm:flex-row sm:justify-end\">${v_button("ghost:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "theme-add", "", if off { "disabled=\"\"" } else { "" }, "${icon("plus", "")}Add theme")}</div></div>"
+    }
+    let ask = ""
+    if !a.update.is_empty() {
+        let name = ""
+        for f in a.found { if json_text(f, "id") == a.update { name = json_text(f, "name") } }
+        ask = v_ask("Update “$name”?", "This replaces its installed variants, including any local edits. Variants no longer in the extension will be removed.", "Update theme", "vsx-update", a.update, false).replace("data-act=\"layer-close\"", "data-act=\"vsx-update-no\"")
+    }
+    "<div data-theme-add=\"\">${p_menus_back()}<div data-open=\"\" role=\"presentation\" data-slot=\"dialog-viewport\" class=\"fixed inset-0 z-50 grid grid-rows-[1fr_auto_1fr] justify-items-center p-4 [-webkit-app-region:no-drag] max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-12\" data-act=\"layer-close\"><div role=\"dialog\" tabindex=\"-1\" data-slot=\"dialog-popup\" class=\"$FRAME\" style=\"--nested-dialogs: ${if ask.is_empty() { "0" } else { "1" }}\" data-act=\"menus-none\"><div class=\"flex flex-col gap-2 p-6 in-[[data-slot=dialog-popup]:has([data-slot=dialog-panel])]:pb-3 max-sm:pb-4\" data-slot=\"dialog-header\"><h2 data-slot=\"dialog-title\" class=\"wrap-anywhere font-semibold text-xl leading-snug\">Add a theme</h2></div><div role=\"presentation\" class=\"relative size-full min-h-0 overflow-hidden rounded-[inherit]\"><div tabindex=\"-1\" class=\"${esc(css("scroll"))}\" data-slot=\"scroll-area-viewport\"><div class=\"space-y-4 p-6 in-[[data-slot=dialog-popup]:has([data-slot=dialog-header])]:pt-1 in-[[data-slot=dialog-popup]:has([data-slot=dialog-footer]:not(.border-t))]:pb-1\" data-slot=\"dialog-panel\">${s.v_vsx()}<div class=\"flex items-center gap-3\" aria-hidden=\"true\"><div class=\"h-px flex-1 bg-border\"></div><span class=\"text-muted-foreground text-2xs uppercase tracking-wider\">or import a file</span><div class=\"h-px flex-1 bg-border\"></div></div>$lower_part${v_error(a.wrong)}</div></div></div>${v_button("ghost:icon", "layer-close", "", "aria-label=\"Close\"", icon("x", "")).replace("class=\"", "class=\"absolute end-2 top-2 ").replace(" relative ", " ")}</div></div>$ask</div>"
+}

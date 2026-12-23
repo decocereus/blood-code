@@ -1,0 +1,381 @@
+/// Diagnostics: what T3 Code uses of the machine, its processes, and its own trace.
+namespace hemo
+
+priv const PERIODS: str = "300000\t15000\t5m\n900000\t30000\t15m\n1800000\t60000\t30m\n3600000\t120000\t1h"
+
+priv fn App.period(s: App) -> str {
+    let on = s.typed("health:period", "900000")
+    for l in PERIODS.split("\n") { if field_of(l, 0) == on { return l.clone() } }
+    "900000\t30000\t15m"
+}
+
+pub fn App.health_needs(mut s: App) {
+    s.set_follow("telemetry", "subscribeResourceTelemetry", "{}")
+    s.set_need("procs", "server.getProcessDiagnostics", "{}")
+    s.set_need("trace", "server.getTraceDiagnostics", "{}")
+    let p = s.period()
+    s.set_need("proc-use", "server.getProcessResourceHistory", s.proc_ask())
+    s.set_need("history", "server.getResourceTelemetryHistory", "{\"windowMs\":${field_of(p, 0)},\"bucketMs\":${field_of(p, 1)}}")
+}
+
+priv fn App.proc_ask(s: App) -> str { let on = s.typed("health:use", "900000"); for l in PERIODS.split("\n") { if field_of(l, 0) == on { return "{\"windowMs\":$on,\"bucketMs\":${field_of(l, 1)}}" } }; "{\"windowMs\":900000,\"bucketMs\":30000}" }
+
+/// A number of the server in thousandths.
+pub fn thousandths(raw: str) -> i64 {
+    if raw.contains("e-") { return 0 }
+    let minus = raw.starts_with("-")
+    let t: str = if minus { raw[1..raw.len()].clone() } else { raw.clone() }
+    let dot = t.find(".") ?? t.len()
+    let whole = t[0..dot].clone().parse_i64() ?? 0
+    let part = if dot < t.len() { "${t[dot + 1..t.len()]}000" } else { "000" }
+    let n = whole * 1000 + (part[0..3].clone().parse_i64() ?? 0)
+    if part.len() > 6 && part.byte(3) >= '5' { n += 1 }
+    if minus { -n } else { n }
+}
+
+pub fn milli(raw: str, path: str) -> i64 { thousandths(json_at(raw, path)) }
+
+/// Thousandths with so many decimals.
+pub fn fixed_of(n: i64, digits: i64) -> str {
+    let step = match digits { 0 => 1000, 1 => 100, 2 => 10, _ => 1 }
+    let r = (n + step / 2) / step
+    if digits == 0 { return commas(r) }
+    let base = 1000 / step
+    let rest = "${r % base}"
+    while rest.len().to_i64() < digits { rest = "0$rest" }
+    "${r / base}.$rest"
+}
+
+/// The same without needless zeros at a whole number.
+priv fn short_of(n: i64, digits: i64) -> str { let t = fixed_of(n, digits); if t.ends_with(".0") || t.ends_with(".00") { t[0..t.find(".") ?? t.len()].clone() } else { t } }
+
+pub fn bytes_said(n: i64) -> str {
+    if n < 1024 { return "$n B" }
+    let size = n * 1000 / 1024
+    for unit in ["KB", "MB", "GB", "TB"] {
+        if size < 1023500 || unit == "TB" { return "${if size < 9995 { fixed_of(size, 2) } else if size < 99950 { fixed_of(size, 1) } else { "${(size + 500) / 1000}" }} $unit" }
+        size = size / 1024
+    }
+    ""
+}
+
+/// A length of time, given in thousandths of a millisecond.
+pub fn took_said(n: i64) -> str { if n < 999500 { "${(n + 500) / 1000} ms" } else { "${short_of(n / 1000, if n >= 10000000 { 1 } else { 2 })} s" } }
+
+pub fn cpu_said(ms: i64) -> str {
+    if ms < 59950 { return "${short_of(ms, if ms >= 10000 { 1 } else { 2 })}s" }
+    if ms < 3597000 { let m = ms * 1000 / 60000; return "${short_of(m, if m >= 10000 { 1 } else { 2 })}m" }
+    "${short_of(ms * 1000 / 3600000, 2)}h"
+}
+
+priv fn App.ago_said(s: App, at: str) -> str { if at.is_empty() { return "never" }; let t = ago(iso_ms(at), s.now); if t == "now" { "just now" } else { "$t ago" } }
+
+priv fn state_pill(name: str, state: str) -> str {
+    let (look, dot) = match state { "healthy" | "active" | "running" | "available" => ("border-success/30 bg-success/10 text-success", "bg-success"), "degraded" | "starting" => ("border-warning/30 bg-warning/10 text-warning", "bg-warning"), "" => ("border-border/70 bg-muted/45 text-muted-foreground", "bg-muted-foreground/55"), _ => ("border-destructive/30 bg-destructive/10 text-destructive", "bg-destructive") }
+    "<span class=\"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-3xs font-semibold uppercase tracking-widest $look\"><span class=\"size-1.5 rounded-full $dot\"></span>$name</span>"
+}
+
+priv fn again(name: str, what: str, busy: bool) -> str { v_button("ghost-muted:icon-xs", "set-health-again", what, "aria-label=\"$name\"${if busy { " disabled=\"\"" } else { "" }}", icon("refresh-cw", if busy { "animate-spin" } else { "" })) }
+
+/// The same in the small size of a head with a picture.
+priv fn again_small(name: str, what: str, busy: bool) -> str { v_button("row_icon", "set-health-again", what, "aria-label=\"$name\"${if busy { " disabled=\"\"" } else { "" }}", icon("refresh-cw", if busy { "size-3 animate-spin" } else { "size-3" })) }
+
+priv fn big_stat(glyph: str, name: str, value: str, about: str, tone: str) -> str { "<div class=\"group min-w-0 px-4 py-4 sm:px-5\"><div class=\"flex items-center gap-2 text-3xs font-semibold uppercase tracking-widest text-muted-foreground/70\"><span class=\"text-muted-foreground/55 transition-colors group-hover:text-foreground/65\">${icon(glyph, "size-3.5")}</span><span class=\"min-w-0 break-words\">$name</span></div><div class=\"mt-2.5 truncate font-mono text-2xl font-semibold tracking-tighter tabular-nums $tone\">$value</div><div class=\"mt-1.5 truncate text-3xs text-muted-foreground/60\">$about</div></div>" }
+
+priv fn group_card(name: str, hue: str, g: str) -> str {
+    let n = json_i64(g, "processCount")
+    let pairs = ""
+    for (k, v) in [("CPU", "${fixed_of(milli(g, "currentCpuPercent"), 1)}%"), ("Memory", bytes_said(json_i64(g, "currentRssBytes"))), ("Read", "${bytes_said(json_i64(g, "ioReadBytesPerSecond"))}/s"), ("Write", "${bytes_said(json_i64(g, "ioWriteBytesPerSecond"))}/s")] { pairs.push("<div class=\"min-w-0\"><div class=\"text-3xs font-semibold uppercase tracking-widest text-muted-foreground/45\">$k</div><div class=\"truncate font-mono text-xs font-medium tabular-nums text-foreground/90\">$v</div></div>") }
+    "<div class=\"relative overflow-hidden border-t border-border/60 px-4 py-4 first:border-t-0 md:border-t-0 md:border-l md:first:border-l-0 sm:px-5\"><span class=\"absolute inset-x-5 top-0 h-0.5 rounded-full opacity-75 $hue\"></span><div class=\"flex items-center justify-between gap-3\"><div class=\"text-3xs font-semibold uppercase tracking-widest text-muted-foreground/75\">$name</div><div class=\"rounded-md bg-muted/55 px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground/70\">$n ${if n == 1 { "process" } else { "processes" }}</div></div><div class=\"mt-3.5 grid grid-cols-2 gap-x-4 gap-y-2.5\">$pairs</div></div>"
+}
+
+priv fn mark_of(glyph: str) -> str { icon(glyph, "size-4 text-muted-foreground") }
+
+priv fn pair_line(name: str, value: str) -> str { "<div class=\"flex items-center justify-between gap-4 border-t border-border/50 py-2.5 first:border-t-0\"><span class=\"text-2xs text-muted-foreground/75\">$name</span><span class=\"min-w-0 truncate text-right font-mono text-2xs tabular-nums text-foreground/85\">$value</span></div>" }
+
+priv fn source_line(name: str, h: str, desk: bool) -> str {
+    let state = json_text(h, "status")
+    let why = json_text(h, "lastError.value")
+    "<div class=\"flex items-start justify-between gap-4 border-t border-border/50 py-3 first:border-t-0\"><div class=\"min-w-0\"><div class=\"text-sm font-medium text-foreground\">$name</div><div class=\"mt-1 text-2xs leading-relaxed text-muted-foreground/65\">${if desk && state == "unavailable" { "Available when this page runs inside the desktop app." } else if why.is_empty() { "Reporting." } else { esc(why) }}</div></div>${if desk && state == "unavailable" { state_pill("Desktop only", "") } else { state_pill(esc(state), state) }}</div>"
+}
+
+priv fn state_word(v: str, a: str, b: str) -> str { if v == "true" { a.clone() } else if v == "false" { b.clone() } else { "Unknown" } }
+
+priv fn App.v_monitor(s: App) -> str {
+    let t = s.set_data("telemetry")
+    if t.is_empty() { return v_part("resource-monitor", "${mark_of("activity")}\tResource monitor", "", v_waiting("Waiting for the first sample…"), false) }
+    let a = json_at(t, "groups.allT3")
+    let state = json_text(t, "health.native.status")
+    let every = json_i64(t, "sampleIntervalMs")
+    let write = json_i64(a, "ioWriteBytesPerSecond")
+    let limit = json_at(t, "speedLimitPercent.value")
+    let starts = json_i64(a, "processStarts")
+    let exits = json_i64(a, "processExits")
+    let plain: str = "text-foreground"
+    let stats = "${big_stat("cpu", "Current CPU", "${fixed_of(milli(a, "currentCpuPercent"), 1)}%", "${cpu_said(json_i64(a, "cpuTimeMs"))} observed CPU time", plain.clone())}${big_stat("memory-stick", "Resident memory", bytes_said(json_i64(a, "currentRssBytes")), "${bytes_said(json_i64(a, "peakRssBytes"))} combined process peaks", plain.clone())}${big_stat("activity", "Process count", json_at(a, "processCount"), "$starts ${if starts == 1 { "start" } else { "starts" }} · $exits ${if exits == 1 { "exit" } else { "exits" }}", plain.clone())}${big_stat("hard-drive", "Read throughput", "${bytes_said(json_i64(a, "ioReadBytesPerSecond"))}/s", "${bytes_said(json_i64(a, "ioReadBytes"))} observed", plain.clone())}${big_stat("database", "Write throughput", "${bytes_said(write)}/s", "${bytes_said(json_i64(a, "ioWriteBytes"))} observed", if write >= 10485760 { "text-destructive" } else if write >= 1048576 { "text-warning-foreground" } else { plain })}${big_stat("gauge", "CPU speed limit", if limit.is_empty() { "Unknown" } else { "$limit%" }, "${esc(json_text(t, "power.thermalState"))} thermal state", plain.clone())}"
+    let sampling = if every <= 0 { "Sampling on demand" } else if every < 1000 { "Sampling every $every ms" } else { "Sampling every ${short_of(every, 1)} ${if every == 1000 { "second" } else { "seconds" }}" }
+    let groups = "${group_card("Backend + agents", "bg-success/80", json_at(t, "groups.backend"))}${group_card("Desktop", "bg-info/80", json_at(t, "groups.electron"))}${group_card("Monitor overhead", "bg-warning/80", json_at(t, "groups.monitor"))}"
+    let body = "<div class=\"overflow-hidden rounded-[inherit]\"><div class=\"flex flex-col gap-3 border-b border-border/60 bg-linear-to-r from-muted/45 via-muted/20 to-transparent px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5\"><div><div class=\"text-3xs font-semibold uppercase tracking-widest text-muted-foreground/70\">T3 system footprint</div><p class=\"mt-1 max-w-xl text-xs leading-relaxed text-muted-foreground\">Live native counters for the server, providers, terminals, desktop processes, and the monitor itself.</p></div><div class=\"flex items-center gap-2 text-3xs text-muted-foreground/65\"><span class=\"size-1.5 rounded-full ${if every > 0 { "bg-success" } else { "bg-muted-foreground/55" }}\"></span>$sampling</div></div><div class=\"grid grid-cols-1 *:border-border/55 *:not-first:border-t sm:grid-cols-2 sm:*:nth-[-n+2]:border-t-0 sm:*:even:border-s lg:grid-cols-3 lg:*:nth-[-n+3]:border-t-0 lg:*:border-s lg:*:nth-[3n+1]:border-s-0\">$stats</div><div class=\"grid border-t border-border/60 bg-muted/10 md:grid-cols-3\">$groups</div></div>"
+    let top = v_part("resource-monitor", "${mark_of("activity")}\tResource monitor", "<div class=\"flex items-center gap-2\">${state_pill("Native ${esc(state)}", state)}<span class=\"text-2xs text-muted-foreground/60\">Updated ${mono_ago(s.ago_said(json_text(t, "readAt")))}</span>${again_small("Refresh resource telemetry", "telemetry", false)}</div>", body, false)
+    let p = json_at(t, "power")
+    let host = if json_text(p, "source") == "unknown" { "<div class=\"rounded-xl border border-dashed border-border/70 bg-muted/20 px-4 py-5\"><div class=\"text-sm font-medium text-foreground\">Desktop host signals not connected</div><p class=\"mt-1.5 max-w-sm text-2xs leading-relaxed text-muted-foreground/70\">Power, idle, lock, and thermal state are supplied by the desktop host. Process telemetry remains fully active in this browser session.</p></div>" } else { "${pair_line("Power source", state_word(json_text(p, "onBattery"), "Battery", "External power"))}${pair_line("Low power mode", state_word(json_text(p, "lowPowerMode"), "On", "Off"))}${pair_line("Idle", esc(json_text(p, "idle")))}${pair_line("Session", state_word(json_text(p, "locked"), "Locked", "Unlocked"))}${pair_line("Thermal", esc(json_text(p, "thermalState")))}" }
+    let h = json_at(t, "health")
+    let micros = json_i64(h, "collectionDurationMicros")
+    let side = json_text(h, "sidecarVersion.value")
+    let headline = "mb-3 flex items-center gap-2 text-3xs font-semibold uppercase tracking-widest text-muted-foreground/70"
+    let pip = "flex size-6 items-center justify-center rounded-md bg-muted/60"
+    let health = "${source_line("Native process monitor", json_at(h, "native"), false)}${source_line("Electron main process", json_at(h, "desktop"), true)}${pair_line("Collection time", if micros < 1000 { "$micros µs" } else if micros < 1000000 { "${short_of(micros, 2)} ms" } else { "${short_of(micros / 1000, 2)} s" })}${pair_line("Process scan", "${json_at(h, "retainedProcessCount")}/${json_at(h, "scannedProcessCount")} retained")}${pair_line("Inaccessible", json_at(h, "inaccessibleProcessCount"))}${pair_line("Sidecar", if side.is_empty() { "Unavailable" } else { esc(side) })}${pair_line("Restarts", json_at(h, "restartCount"))}"
+    let retry = if one_of("degraded unavailable stopped", state) { v_button("outline:xs", "set-health-retry", "", if s.set_busy("retry") { "disabled=\"\"" } else { "" }, "${icon("refresh-cw", if s.set_busy("retry") { "size-3 animate-spin" } else { "size-3" })}Retry monitor") } else { "" }
+    "$top${v_part("host-collection", "${mark_of("gauge")}\tHost &amp; collection", retry, "<div class=\"grid overflow-hidden rounded-[inherit] md:grid-cols-2 md:divide-x md:divide-border/60\"><div class=\"px-4 py-4 sm:px-5\"><div class=\"$headline\"><span class=\"$pip\">${icon("battery", "size-3.5")}</span>Host state</div>$host</div><div class=\"border-t border-border/60 px-4 py-4 md:border-t-0 sm:px-5\"><div class=\"$headline\"><span class=\"$pip\">${icon("gauge", "size-3.5")}</span>Collection health</div>$health</div></div>", false)}"
+}
+
+/// A table: `cols` are widths, `heads` names; a name with ">" stands at the right.
+priv fn sheet(wide: str, cols: str, heads: str, rows: str, none: str, tall: str) -> str {
+    // The two lists of plain processes are set a little larger than those of the monitor.
+    let low = wide == "1040" || wide == "980"
+    let c = ""
+    let n = 0u64
+    for w in cols.split(" ") { c.push("<col style=\"width:$w%\">"); n += 1 }
+    let h = ""
+    let i = 0u64
+    for t in heads.split("|") {
+        i += 1
+        let end = t.starts_with(">")
+        let name: str = if end { t[1..t.len()].clone() } else { t.clone() }
+        h.push("<th class=\"${if i == 1 { "px-4 sm:pl-5" } else if i == n && wide == "1040" { "px-2 sm:pr-4" } else if i == n { "px-3 sm:pr-5" } else { "px-3" }} py-2 font-semibold${if end { " text-right" } else { "" }}\">$name</th>")
+    }
+    let body = if rows.is_empty() { "<tr><td colspan=\"$n\" class=\"px-4 ${if low { "py-4" } else { "py-5" }} text-xs text-muted-foreground sm:px-5\">$none</td></tr>" } else { rows.clone() }
+    "<div class=\"border-t border-border/60 first:border-t-0\"><div class=\"$tall w-full max-w-full overflow-auto overscroll-contain rounded-[inherit] [scrollbar-width:none]\"><table class=\"w-full table-fixed text-left text-xs\" style=\"min-width:${wide}px\"><colgroup>$c</colgroup><thead class=\"sticky top-0 z-10 border-b border-border/60 bg-card ${if low { "text-2xs text-muted-foreground/70" } else { "text-3xs text-muted-foreground/65" }} uppercase tracking-widest\"><tr>$h</tr></thead><tbody class=\"divide-y divide-border/50\">$body</tbody></table></div></div>"
+}
+
+priv fn kind_said(k: str) -> str { match k { "server" => "Server", "server-child" => "Backend child", "provider-root" => "Provider", "terminal-root" => "Terminal", "electron-main" => "Electron main", "electron-renderer" => "Renderer", "electron-gpu" => "GPU", "electron-utility" => "Electron utility", "resource-monitor" => "Monitor", _ => "T3 process" } }
+
+/// The last part of a command's first word.
+pub fn process_name(name: str, command: str) -> str {
+    if !name.trim().is_empty() { return name.clone() }
+    let t = command.trim()
+    let first: str = t[0..t.find(" ") ?? t.len()].clone()
+    let last = ""
+    for p in first.split("/") { if !p.is_empty() { last = p.clone() } }
+    if last.is_empty() { command.clone() } else { last }
+}
+
+priv fn num_cell(t: str) -> str { "<td class=\"px-3 py-2 text-right font-mono tabular-nums\">$t</td>" }
+
+priv fn kill_pair(pid: str, start: str, busy: bool) -> str {
+    let one = "inline-flex shrink-0 cursor-pointer items-center font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64"
+    let off = if busy { " disabled=\"\"" } else { "" }
+    "<span class=\"flex items-center justify-end gap-1.5\"><button type=\"button\" class=\"$one text-muted-foreground hover:text-foreground\" data-act=\"menu-set-ask\" data-id=\"signal\t$pid $start SIGINT\" aria-label=\"Send SIGINT\"$off>INT</button><button type=\"button\" class=\"$one text-destructive\" data-act=\"menu-set-ask\" data-id=\"signal\t$pid $start SIGKILL\" aria-label=\"Send SIGKILL\"$off>KILL</button></span>"
+}
+
+priv fn segments_of(on: str, name: str) -> str { v_segments([("300000", "5m"), ("900000", "15m"), ("1800000", "30m"), ("3600000", "1h")], on, "set-health-period", name) }
+
+priv fn bar_of(value: i64, most: i64, least: i64) -> i64 { if value <= 0 { 0 } else { let p = value * 100 / most; if p < least { least } else { p } } }
+
+priv fn App.v_use_time(s: App) -> str {
+    let on = field_of(s.period(), 0)
+    let raw = s.set_data("history")
+    let cpu: i64 = 1000
+    let io: i64 = 1
+    for (_, b) in json_each(json_at(raw, "buckets")) { let c = milli(b, "avgCpuPercent"); if c > cpu { cpu = c }; for k in ["ioReadBytes", "ioWriteBytes"] { let n = json_i64(b, k); if n > io { io = n } } }
+    let bars = ""
+    for (_, b) in json_each(json_at(raw, "buckets")) { bars.push("<div class=\"grid h-full min-w-1 flex-1 grid-cols-3 items-end gap-px\" title=\"CPU ${fixed_of(milli(b, "avgCpuPercent"), 1)}% · read ${bytes_said(json_i64(b, "ioReadBytes"))} · write ${bytes_said(json_i64(b, "ioWriteBytes"))}\"><span class=\"block rounded-t-sm bg-foreground/65\" style=\"height:${bar_of(milli(b, "avgCpuPercent"), cpu, 2)}%\"></span><span class=\"block rounded-t-sm bg-info/70\" style=\"height:${bar_of(json_i64(b, "ioReadBytes"), io, 2)}%\"></span><span class=\"block rounded-t-sm bg-warning/80\" style=\"height:${bar_of(json_i64(b, "ioWriteBytes"), io, 2)}%\"></span></div>") }
+    let rows = ""
+    for (_, p) in json_each(json_at(raw, "topProcesses")) { rows.push("<tr class=\"hover:bg-muted/20\"><td class=\"px-4 py-2 sm:pl-5\"><span dir=\"ltr\" class=\"block truncate font-medium text-foreground\" title=\"${esc(json_text(p, "command"))}\">${esc(process_name(json_text(p, "name"), json_text(p, "command")))}</span></td><td class=\"truncate px-3 py-2 text-2xs text-muted-foreground\">${kind_said(json_text(p, "category"))}</td>${num_cell(cpu_said(json_i64(p, "cpuTimeMs")))}${num_cell("${fixed_of(milli(p, "maxCpuPercent"), 1)}%")}${num_cell(bytes_said(json_i64(p, "peakRssBytes")))}${num_cell(bytes_said(json_i64(p, "ioReadBytes")))}${num_cell(bytes_said(json_i64(p, "ioWriteBytes")))}${num_cell(commas(json_i64(p, "sampleCount")))}${num_cell(json_at(p, "identity.pid"))}</tr>") }
+    let key = ""
+    for (hue, name) in [("bg-foreground/70", "CPU average"), ("bg-info/70", "I/O reads"), ("bg-warning/80", "I/O writes")] { key.push("<span class=\"inline-flex items-center gap-1.5\"><span class=\"h-1.5 w-3 rounded-full $hue\"></span>$name</span>") }
+    v_part("resource-timeline", "${mark_of("hard-drive")}\tResource timeline", "<div class=\"flex items-center gap-2\">${segments_of(on, "Resource history period")}${again_small("Refresh resource history", "history", s.set_busy("history"))}</div>", "<div class=\"overflow-hidden rounded-[inherit]\"><div class=\"px-4 py-4 sm:px-5\"><div class=\"mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-3xs text-muted-foreground/65\">$key</div><div class=\"flex h-32 items-end gap-1 overflow-hidden rounded-lg border border-border/40 bg-muted/8 px-2 pt-3 pb-2\">$bars</div></div><div class=\"border-t border-border/60\">${sheet("1020", "24 11 10 10 11 11 11 7 5", "Process|Category|>CPU Time|>Peak CPU|>Peak Mem|>Read|>Write|>Samples|>PID", rows, "No retained process samples in this window.", "max-h-[28rem]")}</div></div>", false)
+}
+
+/// The processes that are shown: what hangs under a closed one is not.
+priv fn App.v_live_tree(s: App) -> str {
+    let raw = s.set_data("telemetry")
+    let shut = 1000i64
+    let rows = ""
+    for (_, p) in json_each(json_at(raw, "processes")) {
+        let deep = json_i64(p, "depth")
+        if deep > shut { continue }
+        shut = 1000
+        let pid = json_at(p, "identity.pid")
+        let start = json_at(p, "identity.startTimeMs")
+        let name = process_name(json_text(p, "name"), json_text(p, "command"))
+        let kind = json_text(p, "category")
+        let folded = s.pages.settings.folds.contains("pid:$pid:$start")
+        if folded { shut = deep }
+        let kids = !json_each(json_at(p, "childPids")).is_empty()
+        let dot = if kind == "resource-monitor" { "bg-warning" } else if kind.starts_with("electron-") { "bg-info" } else if kind == "server" { "bg-violet-500" } else { "bg-success" }
+        let grip = if kids { v_button("ghost-muted:icon-xs", "set-fold", "pid:$pid:$start", "aria-label=\"${if folded { "Expand" } else { "Collapse" }} ${esc(name)}\"", icon(if folded { "chevron-right" } else { "chevron-down" }, "size-3.5")).replace(esc(css("ghost-muted:icon-xs")), esc(css("row_icon"))) } else { "<span class=\"size-5\"></span>" }
+        rows.push("<tr class=\"hover:bg-muted/20\"><td class=\"px-4 py-2 sm:pl-5\"><div class=\"grid min-w-0 grid-cols-[1.25rem_0.375rem_minmax(0,1fr)] items-center gap-2\" style=\"padding-left:${(if deep > 7 { 7 } else { deep }) * 10}px\">$grip<span class=\"size-1.5 rounded-full $dot\"></span><span dir=\"ltr\" class=\"min-w-0 truncate font-medium text-foreground\" title=\"${esc(json_text(p, "command"))}\">${esc(name)}</span></div></td><td class=\"truncate px-3 py-2 text-2xs text-muted-foreground\">${kind_said(kind)}</td>${num_cell("${fixed_of(milli(p, "cpuPercent"), 1)}%")}${num_cell(cpu_said(json_i64(p, "cpuTimeMs")))}${num_cell(bytes_said(json_i64(p, "residentBytes")))}${num_cell("${bytes_said(json_i64(p, "ioReadBytesPerSecond"))}/s")}${num_cell("${bytes_said(json_i64(p, "ioWriteBytesPerSecond"))}/s")}${num_cell(bytes_said(json_i64(p, "ioReadBytes")))}${num_cell(bytes_said(json_i64(p, "ioWriteBytes")))}${num_cell(pid)}<td class=\"px-2 py-2 text-right sm:pr-4\">${if one_of("server-child provider-root terminal-root", kind) { kill_pair(pid, start, s.set_busy("signal")) } else { "<span class=\"text-3xs text-muted-foreground/35\">-</span>" }}</td></tr>")
+    }
+    v_part("live-tree", "${mark_of("cpu")}\tLive process tree", "<span class=\"text-3xs text-muted-foreground/55\">Identity: <span class=\"font-mono\">PID + start time</span></span>", "<div class=\"overflow-hidden rounded-[inherit]\"><div class=\"border-t border-border/60\">${sheet("1320", "20 10 7 8 9 9 9 10 8 6 4", "Process|Category|>CPU|>CPU Time|>Memory|>Read/s|>Write/s|>Read Total|>Write Total|>PID|>Kill", rows, "Waiting for the native process monitor.", "max-h-[min(68vh,48rem)]")}</div></div>", false)
+}
+
+priv fn App.v_own_io(s: App) -> str {
+    let rows = ""
+    for (_, e) in json_each(json_at(s.set_data("telemetry"), "attribution.entries")) { rows.push("<tr class=\"hover:bg-muted/20\"><td class=\"truncate px-4 py-2 font-medium text-foreground sm:pl-5\">${esc(json_text(e, "component"))}</td><td class=\"truncate px-3 py-2 text-muted-foreground\">${esc(json_text(e, "operation"))}</td>${num_cell(bytes_said(json_i64(e, "logicalReadBytes")))}${num_cell(bytes_said(json_i64(e, "logicalWriteBytes")))}${num_cell(commas(json_i64(e, "count")))}${num_cell(took_said(json_i64(e, "durationMs") * 1000))}</tr>") }
+    v_part("own-io", "${mark_of("database")}\tInstrumented application I/O", "<span class=\"text-3xs text-muted-foreground/55\">Logical bytes by operation</span>", "<div class=\"overflow-hidden rounded-[inherit]\"><div class=\"bg-muted/15 px-4 py-3 text-2xs leading-relaxed text-muted-foreground sm:px-5\">Native counters identify which process is reading or writing. These application-level counters identify known T3 operations so process spikes can be correlated with specific persistence and logging paths.</div>${sheet("720", "22 28 14 14 10 12", "Component|Operation|>Logical Read|>Logical Write|>Count|>Time", rows, "No instrumented application I/O has been recorded yet.", "")}</div>", false)
+}
+
+/// Four numbers in a row. A number with a sentence has a button that shows it.
+priv fn four(list: Vec<(str, str, str, str)>) -> str {
+    let out = "<span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-y-0 left-1/2 w-px bg-border/60\"></span><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-x-0 top-1/2 h-px bg-border/60 sm:hidden\"></span><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-y-0 left-1/4 hidden w-px bg-border/60 sm:block\"></span><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-y-0 left-3/4 hidden w-px bg-border/60 sm:block\"></span>"
+    for (name, value, tone, why) in list { out.push("<div class=\"min-w-0 border-border/60 px-4 py-3 sm:px-5\"><div class=\"flex min-w-0 items-center gap-1.5 text-2xs font-medium uppercase tracking-widest text-muted-foreground/70\"><span class=\"min-w-0 truncate\">$name</span>${if why.is_empty() { "" } else { "<button type=\"button\" data-act=\"menu-set-why\" data-id=\"$why\" class=\"cursor-pointer inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:text-foreground\" aria-label=\"$name details\">${icon("info", "size-3")}</button>" }}</div><div class=\"mt-1 truncate font-mono text-lg font-semibold tabular-nums $tone\">$value</div></div>") }
+    "<div class=\"relative grid grid-cols-2 sm:grid-cols-4\">$out</div>"
+}
+
+priv fn trouble(why: str) -> str { if why.is_empty() { "" } else { "<div class=\"space-y-2 border-t border-border/60 px-4 py-3 text-xs text-muted-foreground sm:px-5\"><div class=\"flex items-start gap-2 text-destructive\">${icon("triangle-alert", "size-3.5 h-lh shrink-0")}<span>${esc(why)}</span></div></div>" } }
+
+/// The name of a process, set in as deep as it stands, with its arrow if others hang under it.
+priv fn name_cell(name: str, deep: i64, grip: str, dot: str, command: str) -> str { "<div class=\"grid min-w-0 grid-cols-[1.25rem_0.375rem_minmax(0,1fr)] items-center gap-2\" style=\"padding-left:${(if deep > 6 { 6 } else { deep }) * 10}px\">${if grip.is_empty() { "<span class=\"size-5 shrink-0\" aria-hidden=\"true\"></span>" } else { grip.clone() }}<span class=\"size-1.5 shrink-0 rounded-full $dot\"></span><span dir=\"ltr\" class=\"min-w-0 truncate font-medium text-foreground\" title=\"${esc(command)}\">$name</span></div>" }
+
+/// The number of a "5m ago" in even digits.
+priv fn mono_ago(said: str) -> str { if said.ends_with(" ago") { "<span class=\"font-mono tabular-nums\">${said[0..said.len() - 4]}</span> ago" } else { said.clone() } }
+
+priv fn App.checked(s: App, raw: str) -> str { "<span class=\"text-2xs text-muted-foreground/60\">Checked ${mono_ago(s.ago_said(json_text(raw, "readAt")))}</span>" }
+
+priv fn App.v_children(s: App) -> str {
+    let raw = s.set_data("procs")
+    if raw.is_empty() { return "" }
+    let rows = ""
+    let hid: i64 = -1
+    for (_, p) in json_each(json_at(raw, "processes")) {
+        let command = json_text(p, "command")
+        let deep = json_i64(p, "depth")
+        if hid >= 0 && deep > hid { continue }
+        let pid = json_at(p, "pid")
+        let shut = s.pages.settings.folds.contains("pid:$pid")
+        hid = if shut { deep } else { -1 }
+        let name = esc(process_name(json_text(p, "name"), command))
+        let kids = json_at(p, "childPids")
+        let grip = if kids.is_empty() || kids == "[]" { "" } else { v_button("row_icon", "set-fold", "pid:$pid", "aria-label=\"${if shut { "Expand" } else { "Collapse" }} $name\"", icon(if shut { "chevron-right" } else { "chevron-down" }, "size-3.5")) }
+        rows.push("<tr class=\"hover:bg-muted/20\"><td class=\"px-4 py-2 align-middle sm:pl-5\">${name_cell(name, deep, grip, "bg-success/80", command)}</td>${num_cell("${fixed_of(milli(p, "cpuPercent"), 1)}%")}${num_cell(bytes_said(json_i64(p, "rssBytes")))}<td class=\"px-3 py-2 align-middle text-muted-foreground\" title=\"${esc(command)}\"><span dir=\"ltr\" class=\"block truncate\">${esc(command)}</span></td>${num_cell(pid).replace("tabular-nums", "tabular-nums text-muted-foreground")}<td class=\"truncate px-3 py-2 align-middle text-muted-foreground\">${if deep > 0 { "Subprocess" } else { "Process" }}</td><td class=\"p-2 align-middle sm:pr-4\">${kill_pair(pid, json_at(p, "startTimeMs"), s.set_busy("signal"))}</td></tr>")
+    }
+    let scope = "live child processes of the current server process. The desktop shell and other parent processes are not included."
+    v_part("live-processes", "Live Processes", "<div class=\"flex items-center gap-1.5\">${s.checked(raw)}${again("Refresh process diagnostics", "procs", s.set_busy("procs"))}</div>", "${four([("Child Processes", json_at(raw, "processCount"), "text-foreground", ""), ("CPU", "${fixed_of(milli(raw, "totalCpuPercent"), 1)}%", "text-foreground", "Total CPU across $scope"), ("Memory", bytes_said(json_i64(raw, "totalRssBytes")), "text-foreground", "Total resident memory across $scope"), ("Server PID", json_at(raw, "serverPid"), "text-foreground", "")])}${trouble(json_text(raw, "error.value.message"))}${sheet("1040", "24 8 10 33 8 11 6", "Name|>CPU|>Memory|Command|>PID|Type|>Kill", rows, "No live descendant processes found.", "max-h-[min(64vh,44rem)]")}", false)
+}
+
+priv fn App.v_long(s: App, id: str, text: str) -> str {
+    let open = s.pages.settings.folds.contains(id)
+    "<div class=\"min-w-0\"><div class=\"whitespace-pre-wrap break-words${if open { "" } else { " ${if id.starts_with("log:") { "line-clamp-2" } else { "line-clamp-3" }}" }}\">${esc(text)}</div>${if text.len() > 160 { "<button type=\"button\" data-act=\"set-fold\" data-id=\"$id\" aria-expanded=\"${yes(open)}\" class=\"mt-1 inline-flex shrink-0 cursor-pointer items-center font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring\">${if open { "Show less" } else { if id.starts_with("log:") { "Show full message" } else { "Show full error" } }}</button>" } else { "" }}</div>"
+}
+
+priv fn trace_table(wide: str, cols: str, heads: str, rows: str) -> str {
+    let c = ""
+    for w in cols.split(" ") { c.push(if w == "0" { "<col>" } else { "<col style=\"width:$w%\">" }) }
+    let h = ""
+    for t in heads.split("|") { h.push("<th class=\"whitespace-nowrap px-4 py-2.5 font-semibold first:sm:pl-5 last:sm:pr-5\">$t</th>") }
+    "<div class=\"w-full max-w-full overflow-x-auto [scrollbar-width:none]\"><table class=\"w-full text-left text-xs${if cols.contains("0 ") || cols == "0" { "" } else { " table-fixed" }}\" style=\"min-width:${wide}px\"><colgroup>$c</colgroup><thead class=\"border-b border-border/60 text-2xs uppercase tracking-widest text-muted-foreground/70\"><tr>$h</tr></thead><tbody class=\"divide-y divide-border/60\">$rows</tbody></table></div>"
+}
+
+priv fn span_cell(t: str) -> str { "<td class=\"px-4 py-3 align-top text-xs font-medium text-foreground first:sm:pl-5\">${esc(t)}</td>" }
+
+priv fn mono_cell(t: str) -> str { "<td class=\"whitespace-nowrap px-4 py-3 align-top font-mono tabular-nums\">$t</td>" }
+
+priv fn time_cell(t: str) -> str { "<td class=\"whitespace-nowrap px-4 py-3 align-top font-mono tabular-nums text-muted-foreground last:sm:pr-5\">$t</td>" }
+
+priv fn trace_id(id: str) -> str { "<td class=\"min-w-0 whitespace-nowrap px-4 py-3 align-top text-muted-foreground last:sm:pr-5\"><div class=\"flex w-full min-w-0 max-w-full items-center gap-2\"><span class=\"min-w-0 flex-1 truncate font-mono text-2xs\">${esc(id)}</span>${v_button("row_icon", "set-copy-text", id, "aria-label=\"Copy trace ID\"", icon("copy", "size-3"))}</div></td>" }
+
+priv fn App.v_trace(s: App) -> str {
+    let raw = s.set_data("trace")
+    if raw.is_empty() { return v_part("trace", "Trace Diagnostics", "", if let_wrong(s, "trace").is_empty() { v_waiting("Reading the trace files…") } else { trouble(let_wrong(s, "trace")) }, false) }
+    let path = json_text(raw, "traceFilePath")
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    let bad = json_i64(raw, "failureCount")
+    let slow = json_i64(raw, "slowSpanCount")
+    let wrong = json_i64(raw, "parseErrorCount")
+    let least = took_said(json_i64(raw, "slowSpanThresholdMs") * 1000)
+    let out = v_part("trace", "Trace Diagnostics", "<div class=\"flex items-center gap-1.5\">${s.checked(raw)}${v_button("ghost-muted:icon-xs", "set-copy-text", path[0..cut].clone(), "aria-label=\"Copy the path of the logs folder\"", icon("copy", ""))}${again("Refresh trace diagnostics", "trace", s.set_busy("trace"))}</div>", "${four([("Spans", commas(json_i64(raw, "recordCount")), "text-foreground", ""), ("Failures", commas(bad), if bad > 0 { "text-destructive" } else { "text-foreground" }, ""), ("Slow Spans", commas(slow), if slow > 0 { "text-warning-foreground" } else { "text-foreground" }, "Spans that took $least or longer."), ("Parse Errors", commas(wrong), if wrong > 0 { "text-warning-foreground" } else { "text-foreground" }, "")])}${trouble(json_text(raw, "error.value.message"))}", false)
+    let rows = ""
+    for (i, f) in json_each(json_at(raw, "latestFailures")) { rows.push("<tr>${span_cell(json_text(f, "name"))}<td class=\"max-w-[360px] px-4 py-3 align-top text-muted-foreground\">${s.v_long("fail:$i", json_text(f, "cause"))}</td>${mono_cell(took_said(milli(f, "durationMs")))}${time_cell(s.ago_said(json_text(f, "endedAt")))}</tr>") }
+    out.push(v_part("latest-failures", "Latest Failures", "", if rows.is_empty() { v_note("No failures found.") } else { trace_table("640", "0 0 0 0", "Span|Cause|Duration|Ended", rows) }, false))
+    rows = ""
+    for (i, f) in json_each(json_at(raw, "commonFailures")) { rows.push("<tr>${span_cell(json_text(f, "name"))}${mono_cell(commas(json_i64(f, "count")))}<td class=\"max-w-[360px] px-4 py-3 align-top text-muted-foreground\">${s.v_long("often:$i", json_text(f, "cause"))}</td>${time_cell(s.ago_said(json_text(f, "lastSeenAt")))}</tr>") }
+    out.push(v_part("common-failures", "Most Common Failures", "", if rows.is_empty() { v_note("No repeated failures found.") } else { trace_table("760", "0 0 0 0", "Span|Count|Cause|Last Seen", rows) }, false))
+    rows = ""
+    for (_, f) in json_each(json_at(raw, "slowestSpans")) { rows.push("<tr>${span_cell(json_text(f, "name"))}${mono_cell(took_said(milli(f, "durationMs")))}${time_cell(s.ago_said(json_text(f, "endedAt")))}${trace_id(json_text(f, "traceId"))}</tr>") }
+    out.push(v_part("slowest-spans", "Slowest Spans", "", if rows.is_empty() { v_note("No spans found.") } else { trace_table("900", "44 14 12 30", "Span|Duration|Ended|Trace", rows) }, false))
+    rows = ""
+    for (i, f) in json_each(json_at(raw, "latestWarningAndErrorLogs")) { rows.push("<tr class=\"hover:bg-muted/15\">${time_cell(s.ago_said(json_text(f, "seenAt")))}<td class=\"px-4 py-3 align-top\"><span class=\"inline-flex rounded bg-muted px-1.5 py-0.5 font-mono text-2xs font-medium uppercase text-foreground/80\">${esc(json_text(f, "level"))}</span></td><td class=\"px-4 py-3 align-top\"><div class=\"truncate font-medium text-foreground\">${esc(json_text(f, "spanName"))}</div></td><td class=\"px-4 py-3 align-top text-muted-foreground\">${s.v_long("log:$i", json_text(f, "message"))}</td>${trace_id(json_text(f, "traceId"))}</tr>") }
+    out.push(v_part("span-logs", "Span Logs", "", if rows.is_empty() { v_note("No warnings or errors found.") } else { trace_table("920", "11 9 24 26 30", "Time|Level|Span|Message|Trace", rows) }, false))
+    rows = ""
+    for (_, f) in json_each(json_at(raw, "topSpansByCount")) { rows.push("<tr>${span_cell(json_text(f, "name"))}${mono_cell(commas(json_i64(f, "count")))}${mono_cell(commas(json_i64(f, "failureCount")))}${mono_cell(took_said(milli(f, "averageDurationMs")))}${mono_cell(took_said(milli(f, "maxDurationMs")))}</tr>") }
+    out.push(v_part("top-spans", "Top Span Names", "", if rows.is_empty() { v_note("No spans found.") } else { trace_table("760", "48 13 13 13 13", "Span|Count|Failures|Average|Max", rows) }, false))
+    out
+}
+
+priv fn App.v_exports(s: App) -> str {
+    let rows = ""
+    for (key, name, path) in [("otlpTracesUrl", "Traces", "traces"), ("otlpMetricsUrl", "Metrics", "metrics"), ("otlpLogsUrl", "Logs", "logs")] {
+        let live = json_text(s.set_data("config.observability"), key)
+        rows.push(v_line("export-$path", name, "", "Running: ${if live.is_empty() { "Disabled" } else { esc(live) }}", v_text("otlp:$key", s.set_text("s:observability.$key"), "http://localhost:4318/v1/$path", "$name endpoint", "w-full sm:w-80", ""), "", false))
+    }
+    v_part("telemetry-export", "OpenTelemetry export", "\tSaves when you leave a field and applies after the server restarts. Environment variables override these settings.", rows, false)
+}
+
+/// What the processes used in a period, sampled while this page is open.
+priv fn App.v_proc_use(s: App) -> str {
+    let raw = s.set_data("proc-use")
+    let list = json_each(json_at(raw, "topProcesses"))
+    let low = -1i64
+    for (_, p) in list { if json_at(p, "isServerRoot") != "true" { let d = json_i64(p, "depth"); if low < 0 || d < low { low = d } } }
+    let rows = ""
+    for (_, p) in list {
+        let command = json_text(p, "command")
+        let deep = if json_at(p, "isServerRoot") == "true" || low < 0 { 0 } else { let d = json_i64(p, "depth") - low + 1; if d < 1 { 1 } else if d > 7 { 7 } else { d } }
+        rows.push("<tr class=\"hover:bg-muted/20\"><td class=\"px-4 py-2 align-middle sm:pl-5\">${name_cell(esc(process_name(json_text(p, "name"), command)), deep, "", if json_at(p, "isServerRoot") == "true" { "bg-warning/90" } else { "bg-success/80" }, command)}</td>${num_cell(cpu_said(milli(p, "cpuSecondsApprox")))}${num_cell("${fixed_of(milli(p, "currentCpuPercent"), 1)}%")}${num_cell("${fixed_of(milli(p, "avgCpuPercent"), 1)}%")}${num_cell("${fixed_of(milli(p, "maxCpuPercent"), 1)}%")}${num_cell(bytes_said(json_i64(p, "maxRssBytes")))}<td class=\"truncate px-3 py-2 text-muted-foreground\" title=\"${esc(command)}\">${esc(command)}</td>${num_cell(json_at(p, "pid"))}</tr>")
+    }
+    let most = 1000i64
+    let buckets = json_each(json_at(raw, "buckets"))
+    for (_, b) in buckets { let n = milli(b, "maxCpuPercent"); if n > most { most = n } }
+    let bars = ""
+    for (_, b) in buckets {
+        let peak = milli(b, "maxCpuPercent")
+        let avg = milli(b, "avgCpuPercent")
+        let part = "absolute inset-x-0 bottom-0 rounded-t-sm transition-colors"
+        bars.push("<div class=\"flex h-full min-w-1 flex-1 items-end\" title=\"Avg ${fixed_of(avg, 1)}%, peak ${fixed_of(peak, 1)}%\"><div class=\"relative h-full w-full\"><div class=\"$part bg-foreground/15\" style=\"height:${if peak * 100 / most < 2 { 2 } else { peak * 100 / most }}%\"></div><div class=\"$part bg-foreground/60\" style=\"height:${if avg * 100 / most < 2 { 2 } else { avg * 100 / most }}%\"></div></div></div>")
+    }
+    let every = json_i64(raw, "sampleIntervalMs")
+    let plain: str = "text-foreground"
+    let none = raw.is_empty()
+    let stats = four([("CPU Time", if none { "..." } else { cpu_said(milli(raw, "totalCpuSecondsApprox")) }, plain.clone(), "Approximate active CPU time for the T3 server root process and its descendants during the selected window. It grows only while sampled processes use CPU and older samples leave as the window moves."), ("Samples", if none { "..." } else { commas(json_i64(raw, "retainedSampleCount")) }, plain.clone(), "In-memory process samples retained by the server. The server samples only while diagnostics is open, and this resets when the server restarts."), ("Interval", if none { "..." } else if every == 0 { "On demand" } else { took_said(every * 1000) }, plain.clone(), ""), ("Processes", if none { "..." } else { "${list.len()}" }, plain.clone(), "")])
+    v_part("resource-history", "Resource History", "<div class=\"flex items-center gap-1.5\">${v_segments([("300000", "5m"), ("900000", "15m"), ("1800000", "30m"), ("3600000", "1h")], s.typed("health:use", "900000"), "set-health-use", "Process history period")}${s.checked(raw)}${again("Refresh resource history", "proc-use", s.set_busy("proc-use"))}</div>", "$stats${trouble(if let_wrong(s, "proc-use").is_empty() { json_text(raw, "error.value.message") } else { let_wrong(s, "proc-use") })}<div class=\"border-t border-border/60 px-4 py-3 sm:px-5\"><div class=\"flex h-28 items-end gap-1 overflow-hidden rounded-sm bg-muted/10 p-2\">$bars</div></div>${sheet("980", "24 10 10 10 10 10 16 10", "Process|>CPU Time|>Current|>Average|>Peak|>Max Mem|Command|>PID", rows, if none { "Collecting process resource samples..." } else { "No process resource samples found for this window." }, "max-h-[min(64vh,44rem)]").replace("text-3xs uppercase tracking-widest text-muted-foreground/65", "text-2xs uppercase tracking-widest text-muted-foreground/70").replace("py-5 text-xs", "py-4 text-xs")}", false)
+}
+
+pub fn App.v_health(s: App) -> str { "${s.v_monitor()}${s.v_use_time()}${s.v_live_tree()}${s.v_own_io()}${s.v_children()}${s.v_proc_use()}${s.v_trace()}${s.v_exports()}" }
+
+pub fn App.health_typed(mut s: App, key: str, value: str) {
+    let url = value.trim()
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") { s.say("Enter an HTTP or HTTPS endpoint, or leave empty to disable export."); return }
+    if s.set_text("s:observability.$key") == url { return }
+    s.set_put("s:observability.$key", quote(url))
+    s.say("Saved. Restart the server to apply.")
+}
+
+pub fn App.health_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "set-health-period" => { s.type_put("health:period", if value.is_empty() { id } else { value }); s.set_again("history"); s.health_needs() },
+        "set-health-use" => { s.type_put("health:use", if value.is_empty() { id } else { value }); let ask = s.proc_ask(); s.set_do("proc-use", "server.getProcessResourceHistory", ask) },
+        "set-health-again" => match id {
+            "proc-use" => { let ask = s.proc_ask(); s.set_do("proc-use", "server.getProcessResourceHistory", ask) },
+            "procs" => s.set_do("procs", "server.getProcessDiagnostics", "{}"),
+            "trace" => s.set_do("trace", "server.getTraceDiagnostics", "{}"),
+            "history" => { let p = s.period(); s.set_do("history", "server.getResourceTelemetryHistory", "{\"windowMs\":${field_of(p, 0)},\"bucketMs\":${field_of(p, 1)}}") },
+            _ => { let f = s.pages.settings.flows.get("telemetry") ?? 0; s.hang_up(f); let _ = s.pages.settings.flows.remove("telemetry"); s.health_needs() },
+        },
+        "set-health-retry" => s.set_do("retry", "server.retryResourceTelemetry", "{}"),
+        "set-signal" => { s.close_layer(); let part: Vec<str> = []; for p in id.split(" ") { part.push(p.clone()) }; s.set_do("signal", "server.signalProcess", "{\"pid\":${part[0]},\"startTimeMs\":${part[1]},\"signal\":${quote(part[2])}}") },
+        _ => return false,
+    }
+    true
+}
+
+pub fn App.health_did(mut s: App, name: str, raw: str) -> bool {
+    match name {
+        "procs" | "trace" | "history" | "proc-use" => s.pages.settings.data.insert(name.clone(), raw.clone()),
+        "retry" => { let t = json_at(raw, "snapshot"); if !t.is_empty() { s.pages.settings.data.insert("telemetry", t) }; s.say(if json_at(raw, "accepted") == "true" { "The monitor is starting again." } else { "The monitor could not be started again." }) },
+        "signal" => { let why = json_text(raw, "message.value"); s.say(if json_at(raw, "signaled") == "true" { "Signal sent." } else if why.is_empty() { "The process did not take the signal." } else { why }); s.set_do("procs", "server.getProcessDiagnostics", "{}") },
+        _ => return false,
+    }
+    true
+}

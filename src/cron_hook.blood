@@ -1,0 +1,254 @@
+/// Webhooks of scheduled tasks: which requests run a task, the address others call, and what arrived there.
+/// The rules are T3 Code's own (scheduledTaskWebhook.ts, contracts/scheduledTask.ts), so what passes here also saves.
+namespace hemo
+
+pub const HOOK_PROMPT: str = "Handle this webhook:\n{{body}}"
+
+/// One row of the filters. `list` of "is one of" is written with commas.
+pub struct HookFilter { path: str, op: str, value: str }
+
+priv const HOOK_OPS: str = "equals=equals¦notEquals=does not equal¦in=is one of¦startsWith=starts with¦exists=exists"
+
+/// "body", "headers.x-event", "query.a.b": a request part and names after dots, none of them blank.
+pub fn hook_path(path: str) -> bool {
+    let first = true
+    for part in path.split(".") {
+        if first { if !one_of("body headers query", part) || part.is_empty() { return false }; first = false; continue }
+        if part.trim().is_empty() { return false }
+    }
+    true
+}
+
+/// A key made of a request: at least one placeholder such as {{body.id}}, and no broken one.
+pub fn hook_template(text: str) -> bool {
+    let from: u64 = 0
+    let n: u64 = 0
+    let rest = ""
+    loop {
+        let at = text.find_from("{{", from) ?? text.len()
+        rest.push(text[from..at])
+        if at == text.len() { break () }
+        let end = text.find_from("}}", at) ?? return false
+        let inner: str = text[at + 2..end].trim()
+        if inner.contains("{") || inner.contains("}") { return false }
+        if inner != "request" && !hook_path(inner) { return false }
+        n += 1
+        from = end + 2
+        continue()
+    }
+    n > 0 && !rest.contains("}}")
+}
+
+/// A stored filter as a row of the form.
+pub fn hook_filter(raw: str) -> HookFilter {
+    let op = json_text(raw, "op")
+    let value = if op == "exists" { "" } else if op == "in" { joined([unquoted(v) for (_, v) in json_each(json_at(raw, "value"))], ", ") } else { json_text(raw, "value") }
+    HookFilter { path: json_text(raw, "path"), op, value }
+}
+
+/// The filters as the server takes them, or what is wrong with the first bad one.
+pub fn hook_filters_json(list: Vec<HookFilter>) -> Result<str, str> {
+    let out = "["
+    let n: i64 = 0
+    for f in list {
+        n += 1
+        let path = f.path.trim()
+        let need = "Filter $n needs a path under body, headers or query"
+        if !hook_path(path) { return .Err(if f.op == "exists" { "$need." } else if f.op == "in" { "$need, and at least one value." } else { "$need, and a value." }) }
+        if n > 1 { out.push(",") }
+        out.push("{\"path\":${quote(path)},\"op\":${quote(f.op)}")
+        if f.op == "in" {
+            let some: Vec<str> = []
+            for v in f.value.split(",") { let v = v.trim(); if !v.is_empty() { some.push(quote(v)) } }
+            if some.is_empty() { return .Err("$need, and at least one value.") }
+            out.push(",\"value\":[${joined(some, ",")}]")
+        } else if f.op != "exists" { out.push(",\"value\":${quote(f.value)}") }
+        out.push("}")
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+/// "Ran", "Opened window", "Too old": what became of a request.
+pub fn hook_said(d: str) -> str {
+    let out = json_text(d, "outcome")
+    match out {
+        "accepted" => if json_at(d, "pendingWindow") == "true" { "Opened window" } else { "Ran" },
+        "dispatch_failed" => "Run failed", "duplicate" => "Duplicate", "coalesced" => "Coalesced", "filtered" => "Filtered", "rejected_signature" => "Bad signature", "disabled" => "Task paused", "rate_limited" => "Rate limited", "expired" => "Too old",
+        _ => out.replace("_", " "),
+    }
+}
+
+priv fn hook_look(d: str) -> str {
+    if json_at(d, "pendingWindow") == "true" { return "warning" }
+    match json_text(d, "outcome") { "accepted" => "success", "duplicate" | "coalesced" | "disabled" | "rate_limited" | "expired" => "warning", "dispatch_failed" | "rejected_signature" => "error", _ => "outline" }
+}
+
+// The part of the form
+
+/// The rows of the form, in order.
+pub fn App.hook_rows(s: App) -> Vec<HookFilter> {
+    [HookFilter { path: s.typed("task:f$n:path", ""), op: s.typed("task:f$n:op", "equals"), value: s.typed("task:f$n:value", "") } for n in s.hook_ids()]
+}
+
+priv fn App.hook_ids(s: App) -> Vec<str> { [n.clone() for n in s.typed("task:filters", "").split(" ") if !n.is_empty()] }
+
+/// The rows as one text, to tell whether they were changed. A value that is not used does not count.
+pub fn App.hook_rows_text(s: App) -> str { joined(["${f.path}\t${f.op}\t${if f.op == "exists" { "" } else { f.value.clone() }}" for f in s.hook_rows()], "\n") }
+
+pub fn App.hook_keys_text(s: App) -> str { "${s.typed("task:replay", "")}\n${s.typed("task:coalesce", "")}\n${s.typed("task:window", "")}" }
+
+pub fn App.hook_add(mut s: App, f: HookFilter) {
+    let n = (s.typed("task:filter-next", "1").parse_i64() ?? 1)
+    s.type_put("task:filter-next", "${n + 1}")
+    s.type_put("task:f$n:path", f.path); s.type_put("task:f$n:op", f.op); s.type_put("task:f$n:value", f.value)
+    let all = s.hook_ids()
+    all.push("$n")
+    s.type_put("task:filters", joined(all, " "))
+}
+
+/// Fills the form from a stored schedule, or with what a new webhook starts from.
+pub fn App.hook_start(mut s: App, plan: str) {
+    let sig = json_at(plan, "signature")
+    let on = sig.starts_with("{")
+    let age = json_text(plan, "maxDeliveryAgeMinutes")
+    let set: Vec<(str, str)> = [("sig", if on { "yes" } else { "no" }), ("sig-head", if on { json_text(sig, "header") } else { "x-hub-signature-256" }), ("sig-code", if on { json_text(sig, "encoding") } else { "hex" }), ("sig-prefix", if on { json_text(sig, "prefix") } else { "sha256=" }), ("age", age), ("replay", json_text(plan, "dedupe.replayKey")), ("coalesce", json_text(plan, "dedupe.coalesceKey")), ("window", json_text(plan, "dedupe.coalesceWindowSeconds"))]
+    for (k, v) in set { s.type_put("task:$k", v) }
+    for (_, f) in json_each(json_at(plan, "filters")) { s.hook_add(hook_filter(f)) }
+    s.type_put("task:was-filters", s.hook_rows_text())
+    s.type_put("task:was-keys", s.hook_keys_text())
+}
+
+/// What is wrong with the webhook part of the form: the title and what to do.
+pub fn App.hook_wrong(s: App) -> (str, str) {
+    let age = s.typed("task:age", "").trim()
+    if !age.is_empty() { let n = age.parse_i64() ?? 0; if n < 1 || n > 1440 { return ("Invalid age limit", "Enter whole minutes from 1 to 1440, or leave it blank.") } }
+    for (k, name) in [("task:replay", "Duplicate request key"), ("task:coalesce", "Coalesce key")] { let v = s.typed(k, "").trim(); if !v.is_empty() && !hook_template(v) { return ("Invalid webhook settings", "$name must contain a valid request placeholder.") } }
+    let wait = s.typed("task:window", "").trim()
+    if !wait.is_empty() { let n = wait.parse_i64() ?? 0; if n < 10 || n > 3600 { return ("Invalid webhook settings", "Coalesce window must be whole seconds from 10 to 3600.") } }
+    ("", "")
+}
+
+/// The schedule as the server takes it. What was not changed is left out, so it stays as it is there, unless `whole`.
+pub fn App.hook_plan(s: App, whole: bool) -> str {
+    let age = s.typed("task:age", "").trim()
+    let secret = s.typed("task:sig-secret", "").trim()
+    let sig = if s.typed("task:sig", "no") != "yes" { "null" } else { "{\"header\":${quote(s.typed("task:sig-head", "").trim())},\"encoding\":${quote(s.typed("task:sig-code", "hex"))},\"prefix\":${quote(s.typed("task:sig-prefix", ""))}${if secret.is_empty() { "" } else { ",\"secret\":${quote(secret)}" }}}" }
+    let out = "{\"type\":\"webhook\",\"signature\":$sig,\"maxDeliveryAgeMinutes\":${if age.is_empty() { "null" } else { age }}"
+    if whole || s.hook_keys_text() != s.typed("task:was-keys", "\n\n") {
+        let keys: Vec<str> = []
+        for (k, name) in [("task:replay", "replayKey"), ("task:coalesce", "coalesceKey")] { let v = s.typed(k, "").trim(); if !v.is_empty() { keys.push("\"$name\":${quote(v)}") } }
+        let wait = s.typed("task:window", "").trim()
+        if !wait.is_empty() { keys.push("\"coalesceWindowSeconds\":$wait") }
+        out.push(",\"dedupe\":{${joined(keys, ",")}}")
+    }
+    if whole || s.hook_rows_text() != s.typed("task:was-filters", "") { if hook_filters_json(s.hook_rows()) is .Ok(list) { out.push(",\"filters\":$list") } }
+    out.push("}")
+    out
+}
+
+priv fn hook_note(text: str) -> str { "<p class=\"text-xs text-muted-foreground\">$text</p>" }
+
+priv fn App.v_hook_filters(s: App) -> str {
+    let ids = s.hook_ids()
+    let rows = ""
+    let n: i64 = 0
+    let ops: Vec<(str, str)> = [(o[0..o.find("=") ?? 0].clone(), o[(o.find("=") ?? 0) + 1..o.len()].clone()) for o in HOOK_OPS.split("¦")]
+    for id in ids {
+        n += 1
+        let op = s.typed("task:f$id:op", "equals")
+        let value = if op == "exists" { "" } else { "<div class=\"grid min-w-0 flex-1 grid-cols-1\">${s.v_task_box("task:f$id:value", if op == "in" { "opened, reopened" } else { "opened" }, "aria-label=\"Filter $n value\"")}</div>" }
+        rows.push("<div data-k=\"filter:$id\" class=\"space-y-2 pt-1\"><div class=\"flex items-center gap-2\"><div class=\"grid min-w-0 flex-1 grid-cols-1\">${s.v_task_box("task:f$id:path", "body.action", "dir=\"ltr\" aria-label=\"Filter $n path\"")}</div>${v_button("ghost:icon-sm", "set-task-filter-off", id, "aria-label=\"Remove filter $n\"", icon("trash-2", ""))}</div><div class=\"flex items-center gap-2\"><div class=\"grid w-44 shrink-0 grid-cols-1\">${v_pick_plain("Filter $n test", "task:f$id:op", op, ops)}</div>$value</div></div>")
+    }
+    "<div class=\"space-y-2\"><div class=\"flex items-center justify-between gap-2\"><div class=\"min-w-0 space-y-1\">${v_task_label("Filters", "")}<p class=\"text-sm text-muted-foreground\">Run only when every filter matches. Other requests are logged as filtered. Separate “is one of” values with commas; a value can't contain a comma.</p></div>${v_button("outline:sm", "set-task-filter", "", if ids.len() >= 16 { "disabled=\"\"" } else { "" }, "${icon("plus", "")}Add filter")}</div>$rows</div>"
+}
+
+/// The address others call: `(address, may be copied, what to know about it)`.
+pub fn hook_address(hook: str, base: str) -> (str, bool, str) {
+    let url = json_text(hook, "url")
+    if !url.is_empty() { return (url, true, "") }
+    let path = json_text(hook, "path")
+    if base.is_empty() { return (path, false, "Link this environment to T3 Connect for a public URL.") }
+    let near = base.contains("://127.0.0.1") || base.contains("://localhost") || base.contains("://[::1]")
+    ("$base$path", true, if near { "Only this computer can call this address. Link T3 Connect for a public URL." } else { "Works wherever this environment's address is reachable, for example over Tailscale or your own proxy. Link T3 Connect for a public URL." })
+}
+
+priv fn App.v_hook_address(s: App, t: str) -> str {
+    let hook = json_at(t, "webhook")
+    if !hook.starts_with("{") { return "<p class=\"text-sm text-muted-foreground\">The URL appears after you save.</p>" }
+    let (url, ok, note) = hook_address(hook, s.set_data("cron:base:${s.typed("task:host", "")}"))
+    let copied = s.typed("task:copied", "") == url
+    let box = "<span data-slot=\"input-control\" class=\"${esc(css("input_box_big"))}\"><input readonly=\"\" data-slot=\"input\" data-pick-all=\"\" aria-label=\"Webhook URL\" class=\"${esc(css("input_big"))}\" value=\"${esc(url)}\"></span>"
+    "<div class=\"space-y-1.5\"><div class=\"flex items-center gap-2\">$box${v_button("outline:sm", "set-task-hook-copy", url, if ok { "" } else { "disabled=\"\"" }, "${icon("copy", "")}${if copied { "Copied" } else { "Copy" }}")}${v_button("outline:sm", "menu-over", "own\t@rotate", if s.set_busy("task:rotate") { "disabled=\"\"" } else { "" }, "Rotate")}</div>${if note.is_empty() { "" } else { hook_note(note) }}</div>"
+}
+
+pub fn App.v_hook_form(s: App, t: str) -> str {
+    let on = s.typed("task:sig", "no") == "yes"
+    let kept = json_text(t, "schedule.type") == "webhook" && json_at(t, "webhook.hasSecret") == "true"
+    let sig = if !on { "" } else { "<div class=\"grid gap-3 sm:grid-cols-2\">${v_task_field("Header", "", s.v_task_box("task:sig-head", "", "aria-label=\"Header\""))}${v_task_field("Prefix", "", s.v_task_box("task:sig-prefix", "None", "aria-label=\"Prefix\""))}${v_task_field("Encoding", "", v_pick_plain("Encoding", "task:sig-code", s.typed("task:sig-code", "hex"), [("hex", "hex"), ("base64", "base64")]))}${v_task_field("Secret", "", s.v_task_box("task:sig-secret", if kept { "Unchanged" } else { "Shared secret" }, "type=\"password\" data-1p-ignore=\"true\" data-lpignore=\"true\" aria-label=\"Secret\""))}</div>" }
+    let words = "Each request runs the prompt. Use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} or {{request}} in the prompt; only what it names reaches the agent."
+    "<div class=\"space-y-4\">${s.v_hook_address(t)}${hook_note(words)}${v_task_field("Skip requests older than", "minutes, optional", s.v_task_box("task:age", "Run every request", "type=\"number\" min=\"1\" max=\"1440\" aria-label=\"Skip requests older than, in minutes\""))}${s.v_hook_filters()}${v_task_field("Duplicate request key", "template, optional", s.v_task_box("task:replay", "{{headers.delivery-id}}", "aria-label=\"Duplicate request key\""))}${hook_note("Requests with the same key run only once within 7 days.")}${v_task_field("Coalesce key", "template, optional", s.v_task_box("task:coalesce", "{{body.id}}", "aria-label=\"Coalesce key\""))}${v_task_field("Coalesce window", "seconds, 10–3600", s.v_task_box("task:window", "120", "type=\"number\" min=\"10\" max=\"3600\" aria-label=\"Coalesce window, in seconds\""))}${hook_note("Coalescing runs the latest payload once when the window from the first delivery closes. Empty keys run normally.")}<div class=\"flex items-center justify-between gap-4\"><div class=\"min-w-0 space-y-1\">${v_task_label("Require signature", "")}<p class=\"text-sm text-muted-foreground\">Reject requests without a valid HMAC-SHA256 signature of the body.</p></div>${v_switch(on, "Require signature", "set-task-turn", "sig", false)}</div>$sig</div>"
+}
+
+pub fn v_hook_rotate() -> str { "<div data-set-over=\"\">${v_ask("Rotate this webhook URL?", "The current URL stops working.", "Rotate", "set-task-rotate", "", true).replace("data-act=\"layer-close\"", "data-act=\"over-off\"")}</div>" }
+
+// What arrived
+
+priv fn hook_block(title: str, text: str) -> str { "<div class=\"space-y-1\">${v_task_label(title, "")}<pre class=\"max-h-64 overflow-auto rounded-md bg-muted p-2 text-xs whitespace-pre-wrap break-all\">${esc(text)}</pre></div>" }
+
+priv fn App.v_hook_one(s: App, d: str) -> str {
+    let waits = json_at(d, "pendingWindow") == "true"
+    let bad = json_text(d, "error")
+    let prompt = json_text(d, "renderedPrompt")
+    let gone = joined([unquoted(v) for (_, v) in json_each(json_at(d, "missingFields"))], ", ")
+    let heads = joined(["$k: ${unquoted(v)}" for (k, v) in json_each(json_at(d, "headers"))], "\n")
+    let query = json_text(d, "query")
+    let body = json_text(d, "body")
+    let tone = if json_text(d, "outcome") == "filtered" { "text-muted-foreground" } else { "text-destructive" }
+    "<div class=\"space-y-4\"><div class=\"flex flex-wrap items-center gap-2 text-sm\">${task_badge(hook_look(d), hook_said(d))}<span>${esc(json_text(d, "method"))} · ${task_near(json_text(d, "receivedAt"), s.now)}</span>${if json_at(d, "signatureVerified") == "true" { "<span class=\"text-muted-foreground\">Signature verified</span>" } else { "" }}</div>${if bad.is_empty() { "" } else { "<p class=\"text-sm $tone\">${esc(bad)}</p>" }}${hook_block(if waits { "Scheduled run" } else { "Prompt sent to the agent" }, if !prompt.is_empty() { prompt } else if waits { "Run scheduled when the window closes; no run started yet." } else { "No run was started for this request." })}${if gone.is_empty() { "" } else { "<p class=\"text-sm text-muted-foreground\">Empty placeholders: ${esc(gone)}</p>" }}${hook_block("Headers", heads)}${if query.is_empty() { "" } else { hook_block("Query", query) }}${hook_block(if json_at(d, "bodyTruncated") == "true" { "Body (truncated)" } else { "Body" }, if body.is_empty() { "(empty)" } else { body })}</div>"
+}
+
+/// The requests of one task, or the one that was picked.
+pub fn App.v_hooks(s: App, task: str) -> str {
+    let one = s.typed("task:hook", "")
+    let what = if one.is_empty() { "task:hooks" } else { "task:hook:$one" }
+    let why = let_wrong(s, what)
+    let raw = s.set_data(what)
+    let body = if !why.is_empty() { "<p class=\"text-sm text-destructive\">${esc(why)}</p>" }
+        else if raw.is_empty() { "<p role=\"status\" class=\"text-sm text-muted-foreground\">${if one.is_empty() { "Loading deliveries…" } else { "Loading delivery…" }}</p>" }
+        else if !one.is_empty() { s.v_hook_one(json_at(raw, "delivery")) }
+        else {
+            let rows = ""
+            for (_, d) in json_each(json_at(raw, "deliveries")) {
+                let gone = json_each(json_at(d, "missingFields")).len()
+                let bad = json_text(d, "error")
+                rows.push("<li data-k=\"hook:${esc(json_text(d, "id"))}\"><button type=\"button\" data-act=\"set-task-hook\" data-id=\"${esc(json_text(d, "id"))}\" class=\"flex w-full flex-wrap items-center gap-2 py-2 text-left text-sm hover:bg-accent/40 cursor-pointer\">${task_badge(hook_look(d), hook_said(d))}<span>${esc(json_text(d, "method"))}</span><span class=\"text-muted-foreground\">${task_near(json_text(d, "receivedAt"), s.now)}</span>${if json_text(d, "outcome") == "filtered" && !bad.is_empty() { "<span class=\"text-muted-foreground\">${esc(bad)}</span>" } else { "" }}${if gone == 0 { "" } else { "<span class=\"text-muted-foreground\">$gone empty placeholder${if gone == 1 { "" } else { "s" }}</span>" }}</button></li>")
+            }
+            if rows.is_empty() { "<p class=\"text-sm text-muted-foreground\">No requests yet.</p>" } else { "<ul class=\"divide-y divide-border\">$rows</ul>" }
+        }
+    let left = if one.is_empty() { v_button("outline:sm", "set-task-hooks-again", task, if s.set_busy("task:hooks") { "disabled=\"\"" } else { "" }, "Refresh") } else { v_button("outline:sm", "set-task-hook", "", "", "Back") }
+    v_form("Deliveries · ${json_text(s.task_of(task), "title")}", "Recent requests to this task's webhook URL.", body, "$left${v_button("default:sm", "layer-close", "", "", "Done")}").replace("sm:max-w-md", "max-w-2xl")
+}
+
+priv fn App.hooks_ask(mut s: App, task: str) { s.cron_do(s.task_host(task), "task:hooks", "scheduledTasks.listWebhookDeliveries", "{\"id\":${quote(task)},\"acceptAnyOutcome\":true}") }
+
+pub fn App.cron_hook_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menu-set-task-hooks" => { let _ = s.pages.settings.data.remove("task:hooks"); s.type_put("task:hook", ""); s.show_layer("menu:set-task-hooks", id); s.hooks_ask(id) },
+        "set-task-hooks-again" => s.hooks_ask(id),
+        "set-task-hook" => {
+            s.type_put("task:hook", id)
+            if id.is_empty() { return true }
+            let task = s.kit.about.clone()
+            let _ = s.pages.settings.data.remove("task:hook:$id")
+            s.cron_do(s.task_host(task), "task:hook:$id", "scheduledTasks.getWebhookDelivery", "{\"id\":${quote(task)},\"deliveryId\":${quote(id)},\"acceptAnyOutcome\":true}")
+        },
+        "set-task-hook-copy" => { s.dom.tell('Y', id, ""); s.type_put("task:copied", id) },
+        "set-task-rotate" => { s.over_off(); let task = s.typed("task:id", ""); s.cron_do(s.typed("task:host", ""), "task:rotate", "scheduledTasks.rotateWebhookToken", "{\"id\":${quote(task)}}") },
+        "set-task-filter" => s.hook_add(HookFilter { path: "", op: "equals", value: "" }),
+        "set-task-filter-off" => { let all = s.hook_ids(); all.retain { n => n != id }; s.type_put("task:filters", joined(all, " ")) },
+        "set-task-base" => { s.pages.settings.data.insert("cron:base:$id", value.clone()) },
+        _ => return false,
+    }
+    true
+}

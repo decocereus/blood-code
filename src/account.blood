@@ -1,0 +1,264 @@
+/// The account at T3 Connect: who is signed in, and what T3 Connect knows of this account. Clerk and the requests are in shell/account.js.
+namespace hemo
+
+/// One list of T3 Connect: what came last, why the last try failed, and whether one is under way.
+@derive(Default)
+pub struct AcctList { raw: str, wrong: str, trace: str, busy: bool, at: i64 }
+
+/// `state` is none (no T3 Connect here), loading, error, out or in.
+pub struct Account {
+    state: str, id: str, relay: str
+    /// This account does not want the setup shown after a sign-in.
+    skip: bool
+    pulls: Map<str, AcctList>
+    /// The T3 page of the account window that is on screen.
+    page: str
+    /// The environment whose removal is asked about, and the one being removed.
+    asked: str, leaving: str
+    /// Removed here, by id with the date of its link, until the list says so too.
+    gone: Map<str, str>
+    /// link or unlink, while T3 Chat is asked, and the address to confirm at.
+    chat: str, chat_url: str
+    /// A machine's request being decided.
+    deciding: str, reviewed: str, reviewed_key: str, approved: str, approved_at: i64, muted: i64
+    /// The avatar is on the page.
+    face: bool
+}
+
+pub fn Account.new() -> Account { Account { state: "none", id: "", relay: "", skip: false, pulls: Map.new(), page: "", asked: "", leaving: "", gone: Map.new(), chat: "", chat_url: "", deciding: "", reviewed: "", reviewed_key: "", approved: "", approved_at: 0, muted: 0, face: false } }
+
+pub const TUNNELS: i64 = 3
+pub const TUNNELS_PRO: i64 = 10
+pub const TUNNELS_PREMIER: i64 = 100
+
+pub fn Account.pull(a: Account, name: str) -> AcctList { a.pulls.get(name) ?? AcctList.default() }
+pub fn Account.signed(a: Account) -> bool { a.state == "in" }
+
+/// How this account may have more tunnels: how many it may have now, and what raises that (link, pro, premier or nothing).
+pub fn tunnel_cap(chat: str) -> (i64, str) {
+    let own = json_at(chat, "maxTunnelsOverride")
+    if !own.is_empty() { return (json_i64(chat, "maxTunnelsOverride"), "") }
+    if json_at(chat, "available") != "true" { return (TUNNELS, "") }
+    match json_text(chat, "link.plan") {
+        "premier" => (TUNNELS_PREMIER, ""),
+        "pro" => (TUNNELS_PRO, "premier"),
+        "free" => (TUNNELS, "pro"),
+        _ => (TUNNELS, "link"),
+    }
+}
+
+/// Tunnels in use, how many there may be, and what raises that. None while either list is missing.
+pub fn Account.tunnels(a: Account) -> Option<(i64, i64, str)> {
+    let list = a.pull("envs").raw
+    let chat = a.pull("chat").raw
+    if list.is_empty() || chat.is_empty() { return .None }
+    let used: i64 = 0
+    for (_, e) in json_each(json_at(list, "environments")) { if json_text(e, "endpoint.providerKind") == "cloudflare_tunnel" { used += 1 } }
+    let (most, raise) = tunnel_cap(chat)
+    .Some((used, most, raise))
+}
+
+/// The environments of the account, without those just removed here.
+pub fn Account.environments(a: Account) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, e) in json_each(json_at(a.pull("envs").raw, "environments")) { let gone = a.gone.get(json_text(e, "environmentId")) ?? ""; if gone != json_text(e, "linkedAt") { out.push(e.clone()) } }
+    out
+}
+
+/// Why T3 Connect did not do it, in one line, from what the browser reports.
+pub fn relay_reason(why: str) -> str {
+    let status = json_i64(why, "status")
+    let body = json_at(why, "body")
+    if status == 0 {
+        if json_text(why, "kind") == "session" { return "The T3 Connect session token is unavailable." }
+        let said = json_text(why, "detail")
+        if said.starts_with("Could not obtain") || said.starts_with("Timed out obtaining") { return said }
+        return if json_text(why, "kind") == "timeout" { "T3 Connect timed out. Try again." } else { "Could not reach T3 Connect. Check your network." }
+    }
+    if status == 504 && relay_text(body).is_empty() { return "T3 Connect timed out. Try again." }
+    if json_text(body, "_tag") == "RelayInternalError" || (status >= 500 && relay_text(body).is_empty()) { return "T3 Connect is unavailable. Try again." }
+    relay_said(status, body)
+}
+
+// Machines that ask to join
+
+/// A request that still waits for a decision.
+priv fn waits(a: Account, r: str, now: i64) -> bool { json_text(r, "status") == "pending" && json_text(r, "requestId") != a.approved && iso_ms(json_text(r, "expiresAt")) > now }
+
+/// What the page says of requests by itself: ("review", request) while one is looked at, ("toast", request) for a new one, or nothing.
+pub fn Account.plea(a: Account, now: i64) -> (str, str) {
+    let list = json_each(json_at(a.pull("hosts").raw, "requests"))
+    // Only the key that was shown may be approved: another key is another request.
+    if !a.reviewed.is_empty() { for (_, r) in list { if waits(a, r, now) && json_text(r, "requestId") == a.reviewed && "${json_text(r, "hostKeyThumbprint")} ${json_text(r, "environmentPublicKey")}" == a.reviewed_key { return ("review", r.clone()) } } }
+    if now >= a.muted { for (_, r) in list { if waits(a, r, now) && iso_ms(json_text(r, "createdAt")) > a.muted { return ("toast", r.clone()) } } }
+    ("", "")
+}
+
+/// How long until the requests are asked for again.
+pub fn Account.plea_wait(a: Account, now: i64) -> i64 {
+    if a.page == "t3-connect" || a.plea(now).0 == "review" || (a.approved_at > 0 && now - a.approved_at < 180000) { 10000 } else { 60000 }
+}
+
+/// "Berlin, DE · Hetzner": where T3 Connect saw a request come from.
+pub fn seen_from(r: str) -> str {
+    let city = json_text(r, "observed.city")
+    let land = json_text(r, "observed.country")
+    let net = json_text(r, "observed.asOrganization")
+    let place = "$city${if city.is_empty() || land.is_empty() { "" } else { ", " }}$land"
+    "$place${if place.is_empty() || net.is_empty() { "" } else { " · " }}$net"
+}
+
+// What happens
+
+priv fn tag_of(t: str) -> (str, str) { let i = t.find(":") ?? t.len(); (t[0..i].clone(), if i < t.len() { t[i + 1..t.len()].clone() } else { "" }) }
+
+pub fn App.acct_ask(mut s: App, tag: str, method: str, path: str, body: str) { s.dom.tell('J', "relay", "{\"tag\":${quote(tag)},\"method\":\"$method\",\"path\":${quote(path)}${if body.is_empty() { "" } else { ",\"body\":$body" }}${if tag.starts_with("seen:") { ",\"scopes\":[\"environment:status\"]" } else { "" }}}") }
+
+/// Asks T3 Connect for one of its lists: envs, devices, chat or hosts.
+pub fn App.acct_pull(mut s: App, name: str) {
+    if !s.connect.acct.signed() { return }
+    let p = s.connect.acct.pull(name)
+    if p.busy && s.now - p.at < 30000 { return }
+    p.busy = true
+    p.at = s.now
+    s.connect.acct.pulls.insert(name.clone(), p)
+    s.acct_ask(name, "GET", match name { "envs" => "/v1/environments", "devices" => "/v2/client/devices", "chat" => "/v1/client/t3chat-link", _ => "/v1/client/host-requests" }, "")
+}
+
+/// The same, unless it came a moment ago.
+pub fn App.acct_want(mut s: App, name: str) { let p = s.connect.acct.pull(name); if (p.raw.is_empty() && p.wrong.is_empty()) || s.now - p.at > 15000 { s.acct_pull(name) } }
+
+/// Everything a page of the account window shows.
+priv fn App.acct_open(mut s: App, page: str) {
+    match page {
+        "mobile-clients" => s.acct_want("devices"),
+        "t3-connect" => { s.acct_want("envs"); s.acct_want("chat"); s.acct_want("hosts") },
+        _ => { s.acct_want("chat"); s.acct_want("envs") },
+    }
+}
+
+priv fn App.acct_failed(mut s: App, title: str, why: str) {
+    let trace = json_text(why, "body.traceId")
+    s.say("$title. ${relay_reason(why)}${if trace.is_empty() { "" } else { " Trace ID: $trace" }}")
+}
+
+pub fn App.account_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("acct") { return false }
+    match name {
+        "acct" => {
+            let who = json_text(value, "id")
+            // Someone who was signed out here a moment ago is new; who was signed in already is not.
+            let fresh = s.connect.acct.state == "out" && id == "in"
+            if s.connect.acct.id != who { let relay = s.connect.acct.relay.clone(); s.connect.acct = Account { relay, id: who, page: s.connect.acct.page.clone(), ..Account.new() } }
+            s.connect.acct.state = id.clone()
+            s.connect.acct.relay = json_text(value, "relay")
+            s.connect.acct.muted = json_i64(value, "muted")
+            s.connect.acct.skip = json_at(value, "skip") == "true"
+            if fresh { s.connect.link.fresh = true; s.link_read() }
+            if id != "in" && !s.connect.link.setup.is_empty() { s.setup_end() }
+            s.account_changed()
+        },
+        "acct-page" => { s.connect.acct.page = if value == "on" { id.clone() } else if s.connect.acct.page == id { "" } else { s.connect.acct.page.clone() }; s.connect.acct.asked = ""; if value == "on" { s.acct_open(id) } },
+        "acct-got" => s.acct_got(id, value),
+        "acct-no" => s.acct_no(id, value),
+        "acct-in" => s.dom.tell('J', "acctIn", ""),
+        "acct-again" => s.dom.tell('J', "acctAgain", ""),
+        "acct-open" => s.dom.tell('J', "acctOpen", id),
+        "acct-pull" => { for n in id.split(" ") { s.acct_pull(n) } },
+        "acct-drop-ask" => { s.connect.acct.asked = if s.connect.acct.asked == id { "" } else { id.clone() } },
+        "acct-drop" => { if s.connect.acct.leaving.is_empty() { s.connect.acct.leaving = id.clone(); s.acct_ask("drop:$id", "DELETE", "/v1/client/environment-links/${percent(id)}", "") } },
+        "acct-chat" => {
+            if !s.connect.acct.chat.is_empty() { return true }
+            s.connect.acct.chat = id.clone()
+            if id == "link" { s.acct_ask("chat-link", "POST", "/v1/client/t3chat-link-requests", "") } else { s.acct_ask("chat-unlink", "DELETE", "/v1/client/t3chat-link", "") }
+        },
+        "acct-approve" => s.acct_decide(id, true),
+        "acct-reject" => s.acct_decide(id, false),
+        "acct-review" => { for (_, r) in json_each(json_at(s.connect.acct.pull("hosts").raw, "requests")) { if json_text(r, "requestId") == id { s.connect.acct.reviewed = id.clone(); s.connect.acct.reviewed_key = "${json_text(r, "hostKeyThumbprint")} ${json_text(r, "environmentPublicKey")}" } } },
+        // Not now: nothing new is told for a day.
+        "acct-mute" => s.acct_mute(),
+        _ => { return false },
+    }
+    true
+}
+
+priv fn App.acct_mute(mut s: App) {
+    s.connect.acct.muted = s.now + 86400000
+    s.connect.acct.reviewed = ""
+    s.dom.tell('J', "acctMute", "${s.connect.acct.muted}")
+}
+
+priv fn App.acct_decide(mut s: App, id: str, yes: bool) {
+    if !s.connect.acct.deciding.is_empty() { return }
+    for (_, r) in json_each(json_at(s.connect.acct.pull("hosts").raw, "requests")) {
+        if json_text(r, "requestId") != id { continue }
+        s.connect.acct.deciding = id.clone()
+        if yes { s.acct_ask("approve:$id", "POST", "/v1/client/host-requests/${percent(id)}/approve", "{\"hostKeyThumbprint\":${quote(json_text(r, "hostKeyThumbprint"))}}") }
+        else { s.acct_ask("reject:$id", "POST", "/v1/client/host-requests/${percent(id)}/reject", "") }
+        return
+    }
+}
+
+priv fn App.acct_got(mut s: App, tag: str, raw: str) {
+    let (what, id) = tag_of(tag)
+    match what {
+        "envs" | "devices" | "chat" | "hosts" => {
+            // A request that is gone was claimed: its machine is in the list soon.
+            if what == "hosts" { let had = s.connect.acct.pull("hosts").raw; for (_, r) in json_each(json_at(had, "requests")) { if !raw.contains(json_text(r, "requestId")) { s.acct_pull("envs") } } }
+            s.connect.acct.pulls.insert(what.clone(), AcctList { raw: raw.clone(), wrong: "", trace: "", busy: false, at: s.now })
+            if what == "envs" && s.cloud_shown() { for e in s.connect.acct.environments() { let id = json_text(e, "environmentId"); s.acct_ask("seen:$id", "POST", "/v1/environments/${percent(id)}/status", "") } }
+        },
+        "drop" => {
+            for e in s.connect.acct.environments() { if json_text(e, "environmentId") == id { s.connect.acct.gone.insert(id.clone(), json_text(e, "linkedAt")) } }
+            s.connect.acct.leaving = ""
+            s.connect.acct.asked = ""
+            s.acct_pull("envs")
+            s.say("Server deregistered. T3 Connect access was revoked and a host space is now available.")
+        },
+        "chat-link" => { s.connect.acct.chat = ""; s.connect.acct.chat_url = json_text(raw, "url"); s.dom.tell('J', "set-open", s.connect.acct.chat_url) },
+        "chat-unlink" => { s.connect.acct.chat = ""; s.connect.acct.chat_url = ""; s.acct_pull("chat") },
+        "seen" => s.connect.link.seen.insert(id.clone(), raw.clone()),
+        "approve" => { s.connect.acct.deciding = ""; s.connect.acct.approved = id.clone(); s.connect.acct.approved_at = s.now; if s.connect.acct.reviewed == id { s.connect.acct.reviewed = "" }; s.acct_pull("hosts") },
+        "reject" => { s.connect.acct.deciding = ""; s.acct_mute(); s.acct_pull("hosts") },
+        _ => {},
+    }
+}
+
+priv fn App.acct_no(mut s: App, tag: str, why: str) {
+    let (what, id) = tag_of(tag)
+    match what {
+        "envs" | "devices" | "chat" | "hosts" => {
+            let p = s.connect.acct.pull(what)
+            p.busy = false
+            p.wrong = relay_reason(why)
+            p.trace = json_text(why, "body.traceId")
+            s.connect.acct.pulls.insert(what.clone(), p)
+        },
+        "seen" => s.connect.link.seen.insert(id.clone(), "!${relay_reason(why)}"),
+        // It may be gone although the answer was lost.
+        "drop" => { s.connect.acct.leaving = ""; s.connect.acct.asked = ""; s.acct_pull("envs"); s.acct_failed("Could not deregister server", why) },
+        "chat-link" => { s.connect.acct.chat = ""; s.acct_failed("Could not start linking", why) },
+        "chat-unlink" => { s.connect.acct.chat = ""; s.acct_failed("Could not unlink T3 Chat", why) },
+        "approve" => { s.connect.acct.deciding = ""; s.acct_failed("Could not add machine", why); s.acct_pull("hosts") },
+        "reject" => { s.connect.acct.deciding = ""; s.acct_failed("Could not reject machine", why); s.acct_pull("hosts") },
+        _ => {},
+    }
+}
+
+/// Another account, or none: what depends on it starts over.
+priv fn App.account_changed(mut s: App) {
+    if !s.connect.acct.signed() { return }
+    s.acct_pull("hosts")
+    // What waited for the sign-in is tried at once.
+    let wait: Vec<str> = []
+    for m in s.machines.list { let c = s.conn_of(m.id); if !m.off && c.failed && c.phase != "up" && (c.miss.reason == "session-pending" || c.miss.hop == "relay") { wait.push(m.id.clone()) } }
+    for id in wait { s.conn_retry(id, false) }
+}
+
+/// Requests of machines are looked for while someone is signed in and wants to hear of them.
+pub fn App.account_tick(mut s: App) {
+    s.link_tick()
+    if !s.connect.acct.signed() { return }
+    let on = s.set_text("d:hostRequestNotificationsEnabled") != "false" || s.connect.acct.page == "t3-connect"
+    if on && s.now - s.connect.acct.pull("hosts").at >= s.connect.acct.plea_wait(s.now) { s.acct_pull("hosts") }
+}

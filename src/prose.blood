@@ -1,0 +1,370 @@
+/// Markdown as the conversation shows it: highlighted code blocks and framed tables.
+namespace hemo
+
+pub fn render_markdown(t: str) -> str { with_notes(t, true, false) }
+
+/// A part of an agent's reply. A reply with an insight in it keeps every line, so the whole of it is asked.
+pub fn render_reply(t: str, whole: str) -> str { let lit = has_insight(whole); with_notes(shell_runs(if lit { insights(t) } else { t.clone() }), true, lit) }
+
+/// Markdown a person typed: HTML in it stays text.
+pub fn render_said(t: str) -> str { with_notes(t, false, true) }
+
+priv fn page_of(t: str, tags: bool, breaks: bool) -> str { let o = md.Options.gfm(); o.unsafe_html = tags; tidy_lines(md.to_html_with(keep_titles(t), o), breaks) }
+
+/// Languages the lexer has no rules for borrow the nearest ones.
+pub fn lexer_for(lang: str) -> str {
+    let l = lower(lang)
+    if l == "wgsl" || l == "glsl" || l == "go" || l == "swift" || l == "kotlin" || l == "zig" { "rust" } else if l == "jsonc" { "json" } else { l }
+}
+
+pub fn paint_of(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "var(--sk,#ff678d)", .StringLit => "var(--ss,#5ecc71)", .Comment => "var(--sc,#737373)", .Number => "var(--sn,#68cdf2)", .Constant => "var(--sn,#68cdf2)", .Type => "var(--st,#d568ea)", .Function => "var(--sf,#9d6afb)",
+        .Property => "var(--sv,#ffa359)", .Parameter => "var(--sv,#ffa359)", .Variable => "var(--sv,#ffa359)", .Operator => "var(--so,#08c0ef)", .Punctuation => "var(--sp,#636363)", .Addition => "var(--sa,#5ecc71)", .Deletion => "var(--sd,#ff6762)", .Info => "var(--st,#d568ea)",
+        .Plain => "", .Space => "",
+    }
+}
+
+priv fn is_shader_type(t: view str) -> bool {
+    t.starts_with("vec2") || t.starts_with("vec3") || t.starts_with("vec4") || t.starts_with("mat2x") || t.starts_with("mat3x") || t.starts_with("mat4x") || t.starts_with("texture_") || t == "sampler" || t == "f32" || t == "i32" || t == "u32"
+}
+
+pub fn highlight(code: str, lang: str) -> str {
+    let h = std.bytes.Bytes.with_capacity(code.len() * 4)
+    let shader = lower(lang) == "wgsl" || lower(lang) == "glsl"
+    let lexer = syntax.start(lexer_for(lang))
+    let spans: Vec<syntax.Span> = []
+    let end = if code.ends_with("\n") { code.len() - 1 } else { code.len() }
+    let at: u64 = 0
+    loop {
+        let to = code.find_from("\n", at) ?? end
+        if to > end { to = end }
+        let line: view str = code[at..to]
+        h.push_str("<span class=\"line\">")
+        syntax.lex_line(mut lexer, line, mut spans)
+        for p in spans {
+            let color = paint_of(p.tone)
+            if shader && is_shader_type(line[p.start..p.end]) { color = "var(--st,#d568ea)" }
+            if color.is_empty() { esc_into(mut h, line[p.start..p.end]); continue }
+            h.push_str("<span style=\"color:"); h.push_str(color); h.push_str("\">")
+            esc_into(mut h, line[p.start..p.end])
+            h.push_str("</span>")
+        }
+        h.push_str("</span>")
+        if to >= end { break }
+        h.push_str("\n")
+        at = to + 1
+    }
+    h.to_str() ?? ""
+}
+
+/// Where the text can be cut so that nothing later changes what stands before it: a blank line,
+/// outside a fence, with something after it that starts a block of its own.
+pub fn settled_to(t: str, from: u64) -> u64 {
+    let cut = from
+    let at = from
+    let fence = false
+    let blank = false
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? t.len()
+        if end == t.len() { break }
+        let line: view str = t[at..end]
+        let empty = line.trim_view().is_empty()
+        if !fence && blank && !empty {
+            let c = line.byte(0)
+            let joins = c == ' ' || c == '\t' || c == '-' || c == '*' || c == '+' || c == '|' || c == '>' || c == '[' || (c >= '0' && c <= '9')
+            if !joins || line.starts_with("**") { cut = at }
+        }
+        // An insight stays open until its last line.
+        if !fence && insight_edge(line.clone(), true) is .Some(deep) {
+            let shut = insight_end(t, end + 1, deep)
+            if shut == 0 { return cut }
+            at = shut
+            blank = false
+            continue
+        }
+        // A note's text may still come, so what points at one stays open.
+        if !fence && line.contains("[^") { return cut }
+        if line.starts_with("```") || line.starts_with("~~~") { fence = !fence }
+        blank = empty
+        at = end + 1
+    }
+    cut
+}
+
+/// The newest `wgsl` block so far, up to its last whole line. The shell keeps the last one that ran.
+pub fn last_shader(t: str) -> str {
+    let found = ""
+    let at: u64 = 0
+    loop {
+        let open = t.find_from("```wgsl\n", at) ?? t.len()
+        if open >= t.len() { break }
+        let from = open + 8
+        let end = t.find_from("\n```", from) ?? t.len()
+        // Only code that draws a picture belongs on the canvas.
+        if t[from..end].contains("fn image(") { found = t[from..end] }
+        at = end
+        if end >= t.len() { break }
+    }
+    found
+}
+
+// Insights: `★ Insight ───` opens one and a line of `───` ends it
+
+/// How far in the line stands when it opens (or ends) an insight.
+priv fn insight_edge(l: str, opens: bool) -> Option<u64> {
+    let deep: u64 = 0
+    while deep < l.len() && l.byte(deep) == ' ' { deep += 1 }
+    if deep > 3 { return .None }
+    let rest = l[deep..l.len()].trim()
+    if rest.starts_with("`") { if !rest.ends_with("`") || rest.len() < 2 { return .None }; rest = rest[1..rest.len() - 1].clone() }
+    if opens {
+        if !rest.starts_with("★ Insight ") && !rest.starts_with("★ Insight\t") { return .None }
+        rest = rest["★ Insight".len()..rest.len()].trim()
+    }
+    let n: u64 = 0
+    for c in rest.chars() { if std.text.from_scalar(c) != "─" { return .None }; n += 1 }
+    if n < 3 { .None } else { .Some(deep) }
+}
+
+/// Where the text after the insight that opened before `from` starts. 0 while it has no end.
+priv fn insight_end(t: str, from: u64, deep: u64) -> u64 {
+    let at = from
+    let fence = false
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? t.len()
+        let l = t[at..end].clone()
+        if l.trim().starts_with("```") { fence = !fence }
+        if !fence && insight_edge(l, false) == .Some(deep) { return if end < t.len() { end + 1 } else { 0 } }
+        at = end + 1
+    }
+    0
+}
+
+pub fn has_insight(t: str) -> bool {
+    if !t.contains("★ Insight") { return false }
+    let fence = false
+    for l in t.split("\n") {
+        if l.trim().starts_with("```") { fence = !fence }
+        if !fence && insight_edge(l.clone(), true) is .Some(_) { return true }
+    }
+    false
+}
+
+/// An insight becomes a quote that names itself. The name is no text a message can hold by itself.
+priv fn insights(t: str) -> str {
+    let out: Vec<str> = []
+    let fence = false
+    let open: Option<u64> = .None
+    for l in t.split("\n") {
+        if l.trim().starts_with("```") { fence = !fence }
+        if open is .Some(deep) {
+            if !fence && insight_edge(l.clone(), false) == .Some(deep) { open = .None; out.push("") } else { out.push("> $l") }
+            continue
+        }
+        if !fence && insight_edge(l.clone(), true) is .Some(deep) { open = .Some(deep); out.push("> [!$INSIGHT]") } else { out.push(l.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+// Code blocks
+
+/// The name of a file a code block gives after its language: `title="a b.ts"`, `file=a.ts` or a bare `src/a.ts`.
+pub fn fence_title(info: str) -> str {
+    let low = lower(info)
+    for key in ["title=", "filename=", "file="] {
+        let at = low.find(key) ?? continue
+        if at > 0 && low.byte(at - 1) != ' ' && low.byte(at - 1) != '{' { continue }
+        let rest = info[at + key.len()..info.len()].clone()
+        if rest.is_empty() { continue }
+        let mark = rest[0..1].clone()
+        if mark == "\"" || mark == "'" { let end = rest.find_from(mark, 1) ?? continue; let name = rest[1..end].trim(); if name.is_empty() { continue }; return name }
+        return rest[0..rest.find(" ") ?? rest.len()].clone()
+    }
+    for word in info.split(" ") {
+        let dot = word.rfind(".") ?? continue
+        if dot == 0 || dot + 1 == word.len() || word.starts_with("-") { continue }
+        let fits = true
+        for i in 0..word.len() {
+            let c = word.byte(i)
+            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            if i > dot { if !(plain || (c >= '0' && c <= '9')) { fits = false } }
+            else if !(plain || c >= 128u8 || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '@' || c == '.' || c == '/' || c == '+' || c == '[' || c == ']' || c == '(' || c == ')' || c == '~') { fits = false }
+        }
+        if fits { return word.clone() }
+    }
+    ""
+}
+
+/// The renderer keeps only the first word after a fence, so the title is tied to it.
+priv fn keep_titles(t: str) -> str {
+    if !t.contains("```") && !t.contains("~~~") { return t.clone() }
+    let out: Vec<str> = []
+    let fence = ""
+    let last: u64 = 0
+    for l in t.split("\n") {
+        let bare = l.trim()
+        let mark = if bare.starts_with("```") { "`" } else if bare.starts_with("~~~") { "~" } else { "" }
+        if mark.is_empty() { out.push(l.clone()); continue }
+        let n: u64 = 0
+        while n < bare.len() && bare[n..n + 1].clone() == mark { n += 1 }
+        let info = bare[n..bare.len()].trim()
+        if !fence.is_empty() { if fence.starts_with(mark) && n >= fence.len() && info.is_empty() { fence = "" }; out.push(l.clone()); continue }
+        if mark == "`" && info.contains("`") { out.push(l.clone()); continue }
+        fence = bare[0..n].clone()
+        last = out.len()
+        let gap = info.find(" ") ?? info.len()
+        let title = if gap < info.len() { fence_title(info[gap + 1..info.len()].clone()) } else { "" }
+        if title.is_empty() { out.push(l.clone()); continue }
+        let head = l.find(mark) ?? 0
+        out.push("${l[0..head]}$fence${info[0..gap]}\u{E004}${title.replace(" ", "\u{E005}")}")
+    }
+    // A diagram that is still being written is shown as code.
+    if !fence.is_empty() && lower(out[last]).contains("mermaid") { out[last] = "${out[last].trim_end()}${if out[last].contains("\u{E004}") { "" } else { "\u{E004}" }}$OPEN_FENCE" }
+    std.text.join(out, "\n")
+}
+
+priv const CODE_ENDS: str = " bash=sh csharp=cs elixir=ex haskell=hs javascript=js kotlin=kt markdown=md plaintext=txt powershell=ps1 python=py ruby=rb rust=rs shell=sh shellscript=sh typescript=ts yaml=yml "
+
+/// A code block under its file's name, the picture of its language, or the language in words.
+pub fn code_block(tag: str, code: str) -> str { block_of(tag, code, false) }
+
+/// `plain_only`: a diagram's source as code.
+pub fn block_of(tag: str, code: str, plain_only: bool) -> str {
+    let cut = tag.find("\u{E004}") ?? tag.len()
+    let lang = tag[0..cut].clone()
+    let runs = lang.ends_with(RUNS)
+    if runs { lang = lang[0..lang.len() - RUNS.len()].clone() }
+    let title = if cut < tag.len() { let kept: str = tag[cut + 3..tag.len()].clone(); kept.replace("\u{E005}", " ") } else { "" }
+    let grows = title.ends_with(OPEN_FENCE)
+    if grows { title = title[0..title.len() - OPEN_FENCE.len()].clone() }
+    if lang == "mermaid" && !grows && !plain_only && !code.trim().is_empty() { return sketch_place(title, code) }
+    // The captured block has the dark look's ink written into it.
+    let html = swap_once(p_code_block(lang, highlight(code, lang)), "color:#fafafa;", "color:var(--sf,#fafafa);")
+    if runs { let to = html.rfind("<button") ?? 0; html = "${html[0..to]}${block_button(html, "media-run", code.trim(), "Run in terminal", "play")}${html[to..html.len()]}" }
+    let words = "<span class=\"truncate\">${esc(lang)}</span>"
+    if !title.is_empty() { return swap_once(html, words, "${file_icon(title, "size-3.5")}<span dir=\"ltr\" class=\"truncate\">${esc(title)}</span>") }
+    let l = lower(lang)
+    let at = CODE_ENDS.find(" $l=") ?? CODE_ENDS.len()
+    let end = if at < CODE_ENDS.len() { let from = at + l.len() + 2; CODE_ENDS[from..CODE_ENDS.find_from(" ", from) ?? from].clone() } else { l.clone() }
+    let mark = file_icon(if l == "dockerfile" { "Dockerfile" } else { "file.$end" }, "size-3.5")
+    if mark == file_icon("file", "size-3.5") { return html }
+    swap_once(html, words, "<span class=\"inline-flex shrink-0 rounded-sm\" role=\"img\" title=\"${esc(lang)}\" aria-label=\"Language: ${esc(lang)}\">$mark</span>")
+}
+
+priv const RUNS: str = "\u{E00A}"
+
+/// Marks the closed shell blocks of one command, which get a button that runs it.
+priv fn shell_runs(t: str) -> str {
+    if !t.contains("```") { return t.clone() }
+    let lines = t.split("\n")
+    let out: Vec<str> = []
+    let fence = false
+    for i in 0..lines.len() {
+        let l: str = lines[i].clone()
+        if !l.trim().starts_with("```") { out.push(l); continue }
+        fence = !fence
+        if !fence || i + 2 >= lines.len() || lines[i + 2].trim() != "```" { out.push(l); continue }
+        let bare: str = l.trim()[3..l.trim().len()].clone()
+        let gap = bare.find(" ") ?? bare.len()
+        let word: str = bare[0..gap].clone()
+        let cmd = lines[i + 1].trim()
+        let fits = " sh bash zsh fish shell powershell pwsh ".contains(" $word ") && !word.is_empty() && !cmd.is_empty() && !cmd.ends_with("\\") && !has_unseen(lines[i + 1])
+        out.push(if fits { "${l[0..l.find("```") ?? 0]}```$word$RUNS${bare[gap..bare.len()]}" } else { l })
+    }
+    std.text.join(out, "\n")
+}
+
+/// Signs that are not drawn can make a command read differently from what would run.
+priv fn has_unseen(t: str) -> bool {
+    for c in t.chars() {
+        let n = c.to_u64()
+        if n < 32 || (n >= 127 && n < 160) || n == 0xAD || (n >= 0x600 && n <= 0x605) || n == 0x61C || n == 0x6DD || n == 0x70F || n == 0x180E || (n >= 0x200B && n <= 0x200F) || (n >= 0x202A && n <= 0x202E) || (n >= 0x2060 && n <= 0x206F) || n == 0xFEFF || (n >= 0xFFF9 && n <= 0xFFFB) || (n >= 0xE0000 && n <= 0xE007F) { return true }
+    }
+    false
+}
+
+/// The code itself may hold the same words, so only the first place changes.
+priv fn swap_once(t: str, old: str, new: str) -> str { let at = t.find(old) ?? return t.clone(); "${t[0..at]}$new${t[at + old.len()..t.len()]}" }
+
+// Notes: `[^1]` in the text and `[^1]: …` on a line of its own
+
+priv struct Footnote { name: str, text: str, number: u64, back: str }
+
+priv fn with_notes(t: str, tags: bool, breaks: bool) -> str {
+    if !t.contains("[^") || !t.contains("]:") { return page_of(t, tags, breaks) }
+    let notes: Vec<Footnote> = []
+    let kept: Vec<str> = []
+    let fence = false
+    let within = false
+    for l in t.split("\n") {
+        let bare = l.trim()
+        if bare.starts_with("```") || bare.starts_with("~~~") { fence = !fence }
+        if !fence && l.starts_with("[^") {
+            let end = l.find("]:") ?? 0
+            let name = if end > 2 { lower(l[2..end].clone()) } else { "" }
+            if !name.is_empty() && !name.contains(" ") && !name.contains("]") {
+                let known = false
+                for n in notes { if n.name == name { known = true } }
+                if !known { notes.push(Footnote { name, text: l[end + 2..l.len()].trim(), number: 0, back: "" }) }
+                within = !known
+                continue
+            }
+        }
+        // Lines further in belong to the note above them, and so do the words right under it.
+        if within && !notes.is_empty() {
+            let last = notes.len() - 1
+            if l.starts_with("    ") { notes[last].text.push("\n"); notes[last].text.push(l[4..l.len()]); continue }
+            if bare.is_empty() { notes[last].text.push("\n"); kept.push(""); continue }
+            within = false
+        }
+        kept.push(l.clone())
+    }
+    if notes.is_empty() { return page_of(t, tags, breaks) }
+    // The same note in two messages must not lead to one place.
+    let salt = "${t.len()}"
+    let used: u64 = 0
+    let marks: Vec<str> = []
+    let out = ""
+    fence = false
+    for l in kept {
+        let bare = l.trim()
+        if bare.starts_with("```") || bare.starts_with("~~~") { fence = !fence }
+        let at: u64 = 0
+        let code = false
+        while !fence && at < l.len() {
+            let from = l.find_from("[^", at) ?? break
+            for i in at..from { if l.byte(i) == '`' { code = !code } }
+            let end = l.find_from("]", from) ?? break
+            let name = lower(l[from + 2..end].clone())
+            let hit = std.u64.MAX
+            for i in 0..notes.len() { if notes[i].name == name { hit = i } }
+            out.push(l[at..from])
+            if code || hit == std.u64.MAX { out.push("[^"); at = from + 2; continue }
+            if notes[hit].number == 0 { used += 1; notes[hit].number = used; notes[hit].back = "fnref-$salt-$used" }
+            let n = notes[hit].number
+            let first = true
+            for m in marks { if m.contains(">$n</a>") { first = false } }
+            out.push("\u{E006}${marks.len()}\u{E007}")
+            marks.push("<sup><a${if first { " id=\"fnref-$salt-$n\"" } else { "" }} data-footnote-ref=\"\" href=\"#fn-$salt-$n\">$n</a></sup>")
+            at = end + 1
+        }
+        out.push(l[at..l.len()])
+        out.push("\n")
+    }
+    let html = page_of(out, tags, breaks)
+    for i in 0..marks.len() { html = html.replace("\u{E006}$i\u{E007}", marks[i]) }
+    if used == 0 { return html }
+    html.push("<section data-footnotes=\"\" class=\"footnotes relative\" dir=\"ltr\"><h2 class=\"sr-only\" aria-level=\"5\">Footnotes</h2><ol${if used > 9 { " style=\"--list-gutter:4ch\"" } else { "" }}>")
+    for k in 1..used + 1 {
+        for n in notes {
+            if n.number != k { continue }
+            let body = page_of(n.text, tags, breaks)
+            let back = " <a data-footnote-backref=\"\" aria-label=\"Back to reference $k\" class=\"data-footnote-backref\" href=\"#${n.back}\">↩</a>"
+            let end = body.rfind("</p>") ?? body.len()
+            html.push("<li id=\"fn-$salt-$k\">${body[0..end]}$back${body[end..body.len()]}</li>")
+        }
+    }
+    html.push("</ol></section>")
+    html
+}

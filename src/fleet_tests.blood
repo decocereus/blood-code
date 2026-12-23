@@ -1,0 +1,321 @@
+namespace hemo
+
+fn far_thread(id: str, more: str) -> str { "{\"id\":\"$id\",\"projectId\":\"q\",\"title\":\"Far $id\"${if more.contains("\"status\"") { "" } else { ",\"status\":\"completed\"" }},\"createdAt\":\"2026-12-23T07:10:00.000Z\"$more}" }
+priv fn far_list(threads: str) -> str { "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"q\",\"title\":\"copper\",\"workspaceRoot\":\"/tmp/copper\"}],\"threads\":[$threads]}}" }
+fn far_chunk(of: str, v: str) -> str { "{\"_tag\":\"Chunk\",\"requestId\":\"$of\",\"values\":[$v]}" }
+fn far_in(id: str) -> str { ",\"group\":{\"id\":\"$id\",\"name\":\"Group $id\"}" }
+fn far_of(id: str) -> str { ",\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"$id\"}" }
+const FAR_ASK: str = ",\"status\":\"running\",\"activeRunId\":\"r1\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\",\"pendingRuntimeRequest\":{\"id\":\"ask-1\",\"kind\":\"command\",\"createdAt\":\"2026-12-23T07:55:00.000Z\"}"
+
+/// Everything told to the shell so far, as text.
+fn far_told(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+fn far_says(mut s: App, frame: str) fails { std.json.Bad } { s.far(std.bytes.of_str("m2\n$frame"))? }
+
+/// A client on machine m1 with a second one, m2, that answered with these threads. The page of all agents is open.
+fn pair_of(threads: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    let now = iso_ms("2026-12-23T08:00:00.000Z")
+    s.tick(now, 0)
+    s.start("test")
+    s.frame(std.bytes.of_str(far_chunk("1", "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[],\"threads\":[]}}")))?
+    s.event("fleet-ready", "", "")
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"a\",\"on\":true,\"ours\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"b\",\"on\":false,\"ours\":true}]")
+    s.tick(now + 1000, 0)
+    s.event("fleet-up", "m2", "")
+    far_says(mut s, far_chunk("1", far_list(threads)))?
+    s.event("fleet-toggle", "", "")
+    s
+}
+
+test "one machine opens no second connection" {
+    let s = App.new()
+    s.tick(1000, 0)
+    s.start("test")
+    s.event("fleet-ready", "", "")
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"a\",\"on\":true,\"ours\":true}]")
+    for i in 0..5 { s.tick(2000 + i.to_i64() * 1000, 0) }
+    assert s.fleet.links.is_empty()
+    assert !far_told(mut s).contains("fleetDial")
+}
+
+test "every other machine is dialled once, and never the one in use" {
+    let s = pair_of("")?
+    assert s.fleet.links.len() == 1
+    assert s.fleet.links[0].id == "m2"
+    let said = far_told(mut s)
+    assert said.contains("fleetDial")
+    assert said.contains("orchestration.subscribeShell")
+    // It becomes the machine in use: its second connection goes.
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"a\",\"on\":false,\"ours\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"b\",\"on\":true,\"ours\":true}]")
+    s.tick(s.now + 1000, 0)
+    assert s.fleet.links.len() == 1
+    assert s.fleet.links[0].id == "m1"
+    assert far_told(mut s).contains("fleetHang")
+}
+
+test "a link pings when it is quiet, gives up when nothing comes, and waits longer each time" {
+    let l = Tether.new("m", "M")
+    assert l.turn(1000) == .Dial
+    assert l.turn(2000) == .Nothing
+    let _ = l.up(2000)
+    assert l.turn(11000) == .Nothing
+    assert l.turn(12000) == .Ping
+    assert l.turn(13000) == .Nothing
+    assert l.turn(27001) == .Drop
+    assert l.tie == .Off
+    assert l.turn(28000) == .Nothing
+    assert l.turn(29001) == .Dial
+    // No answer to the dialling either.
+    assert l.turn(49002) == .Drop
+    assert l.again == 49002 + 4000
+    assert [link_wait(i.to_i64()) for i in 0..7] == [2000, 4000, 8000, 16000, 32000, 60000, 60000]
+}
+
+test "a list starts the waits over and a broken one is asked for again" {
+    let s = pair_of(far_thread("a", ""))?
+    assert s.fleet.links[0].tries == 0
+    assert s.fleet.links[0].known
+    far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"1\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[]}}")?
+    assert s.fleet.links[0].tie == .Off
+    // What was known stays, but is not counted as here.
+    assert s.fleet.links[0].threads.len() == 1
+    assert s.gather().is_empty()
+}
+
+test "the list follows what the machine says" {
+    let s = pair_of("${far_thread("a", "")},${far_thread("b", "")}")?
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.patched\",\"threadId\":\"a\",\"patch\":{\"title\":\"New name\",\"itemCount\":7}}"))?
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.removed\",\"threadId\":\"b\"}"))?
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.patched\",\"threadId\":\"gone\",\"patch\":{\"title\":\"x\"}}"))?
+    far_says(mut s, far_chunk("1", "{\"kind\":\"snapshot\",\"snapshot\":{},\"resolvedRepositoryIdentityRoots\":[]}"))?
+    assert s.fleet.links[0].threads.len() == 1
+    assert s.fleet.links[0].threads[0].title == "New name"
+    assert s.fleet.links[0].threads[0].word.count == 7
+    assert far_told(mut s).contains("\"_tag\":\"Ack\"")
+}
+
+test "who needs the reader stands first, then what ended unseen, then who works" {
+    let done = ",\"latestRunCompletedAt\":\"2026-12-23T07:40:00.000Z\""
+    let s = pair_of("${far_thread("rest", "$done,\"lastVisitedAt\":\"2026-12-23T07:41:00.000Z\"")},${far_thread("done", done)},${far_thread("run", ",\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\"")},${far_thread("ask", FAR_ASK)},${far_thread("bad", ",\"status\":\"failed\",\"latestRunCompletedAt\":\"2026-12-23T07:45:00.000Z\"")}")?
+    assert [o.key.clone() for o in s.fleet.souls] == ["m2/ask", "m2/bad", "m2/done", "m2/run", "m2/rest"]
+    assert [o.set for o in s.fleet.souls] == [0, 0, 2, 1, 3]
+    assert s.needs() == 2
+    assert s.fleet.nests.len() == 1
+    assert s.fleet.nests[0].name == "copper"
+}
+
+test "an old failure or one put away does not need anyone, an open request always does" {
+    let bad = ",\"status\":\"failed\",\"latestRunCompletedAt\":"
+    let old = far_thread("old", "$bad\"2026-12-14T07:45:00.000Z\"")
+    let away = far_thread("away", "$bad\"2026-12-23T07:45:00.000Z\",\"settledOverride\":\"settled\"")
+    let plan = far_thread("plan", ",\"hasActionableProposedPlan\":true,\"latestRunCompletedAt\":\"2026-12-20T07:45:00.000Z\"")
+    let asks = far_thread("asks", "$FAR_ASK,\"settledOverride\":\"settled\"")
+    let s = pair_of("$old,$away,$plan,$asks")?
+    assert s.needs() == 1
+    assert [(o.key.clone(), o.set) for o in s.fleet.souls] == [("m2/asks", 0), ("m2/plan", 3), ("m2/old", 3)]
+}
+
+test "threads stand in the reader's groups, those at work first, and an old group at the end" {
+    let rest = ",\"lastVisitedAt\":\"2026-12-23T07:59:00.000Z\",\"latestRunCompletedAt\":"
+    let a = far_thread("a", "$rest\"2026-12-23T07:55:00.000Z\"${far_in("one")}")
+    let b = far_thread("b", ",\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\"${far_in("two")}")
+    let c = far_thread("c", "$rest\"2026-11-02T07:55:00.000Z\"${far_in("three")}")
+    let d = far_thread("d", "$rest\"2026-12-22T07:55:00.000Z\"")
+    let s = pair_of("$a,$b,$c,$d")?
+    assert [n.name.clone() for n in s.fleet.nests] == ["Group two", "Group one", "copper", "Group three"]
+    assert [n.cold for n in s.fleet.nests] == [false, true, true, true]
+    assert !s.v_fleet().contains("Far c") && !s.v_fleet().contains("Far a")
+    assert s.v_fleet().contains("3 quiet groups")
+    s.event("fleet-rest", "", "")
+    assert s.v_fleet().contains("Far c")
+    assert s.v_fleet().contains("1 agent working")
+}
+
+test "helpers at work stand under their thread, which works as long as they do" {
+    let run = ",\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\""
+    let host = far_thread("host", ",\"latestRunCompletedAt\":\"2026-12-23T07:40:00.000Z\",\"lastVisitedAt\":\"2026-12-23T07:41:00.000Z\"")
+    let s = pair_of("${far_thread("h2", "$run${far_of("h1")}")},${far_thread("h1", "$run${far_of("host")}")},$host,${far_thread("ended", far_of("host"))},${far_thread("lost", "$run${far_of("nobody")}")}")?
+    assert [(o.key.clone(), o.host.clone(), o.set) for o in s.fleet.souls] == [("m2/host", "", 1), ("m2/h1", "m2/host", 1), ("m2/h2", "m2/host", 1)]
+    assert s.fleet.nests[0].help == 2
+    assert s.v_fleet().contains("Waits for its helpers")
+    s.event("fleet-fold", "m2/host", "")
+    s.fleet_paint()
+    // Every line has its place in the picture, in the order of the page.
+    assert s.fleet.flow.order == ["#m2/p:q", "m2/host", "m2/h1", "m2/h2"]
+}
+
+test "resting threads are only counted until they are asked for" {
+    let list: Vec<str> = [far_thread("t$i", ",\"latestRunCompletedAt\":\"2026-12-22T07:1$i:00.000Z\",\"lastVisitedAt\":\"2026-12-23T07:41:00.000Z\"") for i in 0..9]
+    let s = pair_of("${std.text.join(list, ",")},${far_thread("w", FAR_ASK)}")?
+    assert s.fleet.flow.order == ["#m2/p:q", "m2/w"]
+    assert s.v_fleet().contains("9 quiet threads")
+    s.event("fleet-more", "#m2/p:q", "")
+    s.fleet_paint()
+    assert s.fleet.flow.order.len() == 11
+}
+
+test "what goes quiet keeps its place while the reader looks at it" {
+    let s = pair_of("${far_thread("a", FAR_ASK)}")?
+    s.event("fleet-eyes", "", "1")
+    s.fleet_paint()
+    far_says(mut s, far_chunk("1", "{\"kind\":\"thread.patched\",\"threadId\":\"a\",\"patch\":{\"status\":\"completed\",\"activeRunId\":null,\"pendingRuntimeRequest\":null,\"latestRunCompletedAt\":\"2026-12-23T07:59:00.000Z\",\"lastVisitedAt\":\"2026-12-23T07:59:30.000Z\"}}"))?
+    assert s.fleet.souls[0].set == 3
+    assert s.fleet.flow.order == ["#m2/p:q", "m2/a"]
+    s.event("fleet-eyes", "", "")
+    s.fleet_paint()
+    assert s.fleet.flow.order.is_empty()
+    assert s.v_fleet().contains("1 quiet group") && s.v_fleet().contains("All quiet")
+}
+
+test "an approval on another machine is answered only once it is on the page" {
+    let s = pair_of(far_thread("ask", FAR_ASK))?
+    let _ = far_told(mut s)
+    s.event("fleet-yes", "m2/ask", "")
+    // Its text is still on the way.
+    assert !far_told(mut s).contains("runtime-request.respond")
+    assert s.v_fleet().contains("Reading what it asks")
+    assert !s.v_fleet().contains("fleet-yes")
+    let at = s.fleet.links[0].next
+    let of = ""
+    for (k, v) in s.fleet.links[0].asks.entries() { if v == "wish:m2/ask" { of = k.clone() } }
+    assert !of.is_empty()
+    far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"turnItems\":[{\"requestId\":\"ask-1\",\"prompt\":\"rm <b>x</b>\"}]}}}")?
+    assert s.v_fleet().contains("rm &lt;b&gt;x&lt;/b&gt;")
+    let _ = far_told(mut s)
+    s.event("fleet-no", "m2/ask", "")
+    let said = far_told(mut s)
+    assert s.fleet.links[0].next == at + 1
+    assert said.contains("runtime-request.respond")
+    assert said.contains("\"decision\":\"decline\"")
+    assert said.contains("\"requestId\":\"ask-1\"")
+    assert s.v_fleet().contains("Declined")
+}
+
+test "a question is answered by its choice, and by words of one's own" {
+    let ask = FAR_ASK.replace("\"kind\":\"command\"", "\"kind\":\"user_input\"")
+    let s = pair_of(far_thread("ask", ask))?
+    let of = ""
+    for (k, v) in s.fleet.links[0].asks.entries() { if v == "wish:m2/ask" { of = k.clone() } }
+    far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"turnItems\":[{\"requestId\":\"ask-1\",\"questions\":[{\"id\":\"q\",\"question\":\"Which end?\",\"options\":[{\"label\":\"Bridge\"},{\"label\":\"Ferry\"}]}]}]}}}")?
+    assert s.v_fleet().contains("Which end?")
+    let _ = far_told(mut s)
+    s.event("fleet-answer:m2/ask", "", "")
+    assert !far_told(mut s).contains("respond")
+    s.event("fleet-word:m2/ask|0", "", "The island")
+    s.event("fleet-answer:m2/ask", "", "")
+    let said = far_told(mut s)
+    assert said.contains("The island")
+    assert said.contains("\"answers\"")
+}
+
+test "a refused command says so at its agent" {
+    let s = pair_of(far_thread("run", ",\"status\":\"running\",\"activeRunId\":\"r9\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\""))?
+    s.event("fleet-stop", "m2/run", "")
+    let of = "${s.fleet.links[0].next}"
+    let said = far_told(mut s)
+    assert said.contains("run.interrupt")
+    assert said.contains("\"runId\":\"r9\"")
+    assert s.v_fleet().contains("Stopping")
+    far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"No such run.\"}}]}}")?
+    assert s.v_fleet().contains("No such run.")
+    assert !s.v_fleet().contains("Stopping")
+}
+
+test "a follow-up goes to the machine its agent is on, and what was not sent is kept" {
+    let s = pair_of(far_thread("run", ",\"status\":\"running\",\"activeRunId\":\"r9\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\""))?
+    s.event("fleet-reply", "m2/run", "")
+    s.event("fleet-say:m2/run", "", "one \"more\" thing")
+    let _ = far_told(mut s)
+    s.event("fleet-open", "m2/run", "")
+    let left = far_told(mut s)
+    assert left.contains("seat")
+    assert s.open == "run"
+    s.event("fleet-send", "", "")
+    let said = far_told(mut s)
+    assert said.contains("message.dispatch")
+    assert said.contains("one \\\"more\\\" thing")
+    s.event("fleet-send", "", "")
+    assert !far_told(mut s).contains("message.dispatch")
+}
+
+test "a draft left behind is back when its thread is" {
+    let s = App.new()
+    s.tick(1000, 0)
+    s.start("test")
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"a\",\"on\":true,\"ours\":true}]")
+    s.event("fleet-ready", "", "{\"draft:m1/\":\"half a \\\"thought\\\"\",\"reply:m1/t\":\"later\"}")
+    s.fleet_paint()
+    assert s.draft == "half a \"thought\""
+    assert (s.fleet.words.lookup("m1/t") ?? "") == "later"
+    assert s.fleet.left.lookup("m1/") is .None
+}
+
+test "two machines of one name are told apart" {
+    let s = App.new()
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"Mac\",\"about\":\"This device\",\"on\":true,\"ours\":true},{\"id\":\"m2\",\"label\":\"Mac\",\"about\":\"10.0.0.2:3773\",\"on\":false,\"ours\":true},{\"id\":\"m3\",\"label\":\"Box\",\"about\":\"c\",\"on\":false,\"ours\":true}]")
+    assert s.fleet_name("") == "Mac (This device)"
+    assert s.fleet_name("m2") == "Mac (10.0.0.2:3773)"
+    assert s.fleet_name("m3") == "Box"
+}
+
+test "the last words are short and plain" {
+    assert last_line("First\n\n- **Checking** the `cache`\n") == "Checking the cache"
+    assert last_line("| a | b |") == ""
+    assert last_line("") == ""
+    assert first_lines("# Done\n\nAll [tests](http://x.test/a) pass. ![shot](/tmp/a.png)", 80) == "Done All tests pass."
+    assert first_lines("ééééé", 5).ends_with("…")
+    assert bare_command("/bin/zsh -lc 'git status'") == "git status"
+    assert bare_command("git log -lc x") == "git log -lc x"
+    assert model_said("claude-haiku-5-5") == "Haiku 5.5"
+    assert model_said("claude-opus-5-6-20261101") == "Opus 5.6"
+}
+
+test "sixty agents in twelve groups on three machines keep the picture finite, and it comes to rest" {
+    let f = Flow.new()
+    f.knots = [Knot { id: "$k", label: "", up: true, y: 0.0, aim: 0.0, r: 0.0, busy: 20, need: 0, all: 20, fresh: 0.0 } for k in 0..3]
+    f.trunks = [Vein.new("", k) for k in 0..3]
+    for g in 0..12 { let v = Vein.new("#$g", g % 3); v.set = 1; v.y = 40.0 + g.to_f32() * 160.0; v.aim = v.y; f.veins.push(move v); f.stems.push(Vein.new("stem", g)) }
+    for i in 0..60 { let v = Vein.new("v$i", i / 5); v.set = i % 2; v.asks = v.set == 0; v.y = 70.0 + i.to_f32() * 30.0; v.aim = v.y; if i % 5 == 4 { v.helps = true; v.knot = i - 1 }; f.twigs.push(move v) }
+    f.busy = 30
+    f.wide = 480.0
+    f.tall = 900.0
+    f.band = 450.0
+    f.laid = true
+    let out: Vec<f32> = [0.0 for _i in 0..flow_floats()]
+    for i in 0..240 {
+        if i % 40 == 0 { for k in 0..60 { f.twigs[k].push(FLOW_M - 4, 1.5) }; for g in 0..12 { f.veins[g].push(FLOW_M - 4, 1.5) } }
+        assert f.step(0.0167, 0.0, -128.0, 1156.0, mut out)
+    }
+    // A junction of twenty vessels must not add pressure.
+    for v in f.veins { for p in v.now { assert p < 2.41 && p > -1.21 } }
+    for v in f.twigs { for p in v.now { assert p < 2.41 && p > -1.21 } }
+    for x in out { assert x == x && x < 100000.0 && x > -100000.0 }
+    assert f.cells.len() <= FLOW_CELLS
+    assert f.cells.any { c => c.live && c.tier == 3 }
+    for i in 0..60 { f.twigs[i].set = 3; f.twigs[i].asks = false }
+    for g in 0..12 { f.veins[g].set = 3 }
+    for k in 0..3 { f.knots[k].busy = 0 }
+    f.busy = 0
+    let still = false
+    for _i in 0..1200 { if !f.step(0.0167, 0.0, -128.0, 1156.0, mut out) { still = true; break } }
+    assert still
+}
+
+priv fn boss_away(at: str) -> str { far_thread("boss", ",\"settledOverride\":\"settled\",\"settledAt\":\"$at\"") }
+
+test "a helper whose thread was put away after it asked does not need anyone" {
+    let kid = far_thread("kid", "$FAR_ASK${far_of("boss")}")
+    let s = pair_of("${boss_away("2026-12-23T07:58:30.000Z")},$kid")?
+    assert s.needs() == 0
+    assert !s.fleet.souls.any { o => o.set == 0 }
+    // It asked after its thread was put away: that is new.
+    let again = pair_of("${boss_away("2026-12-01T00:00:00.000Z")},$kid")?
+    assert again.needs() == 1
+    assert again.fleet.souls.any { o => o.key == "m2/kid" && o.set == 0 }
+}

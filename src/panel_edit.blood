@@ -1,0 +1,309 @@
+/// Typing in an open file, saving it, and the menu of a file in the tree.
+namespace hemo
+
+/// How an open file stands against what is on disk. `Sheet.text` is the disk's text, `Sheet.lines` what is on screen.
+pub struct FilePen {
+    cwd: str
+    /// Which lines end in a carriage return.
+    ends: Vec<bool>
+    /// Counts the texts that came from outside, so the field on the page takes them over.
+    turn: i64
+    /// The line of the caret, marked while the field has the keyboard.
+    row: i64, live: bool
+    edits: i64, saved: i64, sent: i64, sending: str, tried: Vec<str>
+    clash: bool, over: bool, told: bool
+    hunt: PenHunt
+}
+
+pub fn FilePen.new(cwd: str) -> FilePen { FilePen { cwd: cwd.clone(), ends: [], turn: 0, row: 0, live: false, edits: 0, saved: 0, sent: 0, sending: "", tried: [], clash: false, over: false, told: false, hunt: PenHunt.new() } }
+
+pub fn FilePen.dirty(p: FilePen) -> bool { p.edits != p.saved }
+
+/// The caret and the selection have the colours of the code's own theme.
+priv const PEN_LOOK: str = "position:absolute;top:8px;left:var(--pen-left);width:var(--pen-width);margin:0;border:0;outline:none;resize:none;background:transparent;color:transparent;caret-color:transparent;overflow-y:hidden;tab-size:2;font:13px/20px ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;padding:0 1ch"
+
+/// The text on screen. `raw` keeps the line endings of the file.
+pub fn Sheet.said(f: Sheet, raw: bool) -> str {
+    if !f.pen.dirty() && raw { return f.text.clone() }
+    let h = std.bytes.Bytes.with_capacity(f.text.len() + 256)
+    for k in 0..f.lines.len() {
+        h.push_str(f.lines[k])
+        if k + 1 < f.lines.len() { h.push_str(if raw && k < f.pen.ends.len() && f.pen.ends[k] { "\r\n" } else { "\n" }) }
+    }
+    h.to_str() ?? ""
+}
+
+/// Files that were cut short, pictures and rendered pages are only read.
+pub fn Sheet.open_to_edit(f: Sheet) -> bool { f.here && !f.cut && f.picture.is_empty() && f.plain }
+
+/// How T3 Code names a text: how many letters it has in a browser, and its sum.
+pub fn revision_of(t: str) -> str {
+    let n: i64 = 0
+    for i in 0..t.len() { let c = t.byte(i); if c < 128u8 || c >= 192u8 { n += if c >= 240u8 { 2 } else { 1 } } }
+    let out = "$n:"
+    let sum = std.crypto.sha256(std.bytes.of_str(t))
+    for b in sum { for n in [b / 16u8, b % 16u8] { out.push("0123456789abcdef"[n.to_u64()..n.to_u64() + 1]) } }
+    out
+}
+
+/// The field that lies over the coloured lines.
+pub fn App.v_pen(s: App, i: u64, tall: i64) -> str {
+    let f: view Sheet = s.panel.files.sheets[i]
+    if !f.open_to_edit() || !s.writes_here() { return "" }
+    let wrap = if s.panel.files.nowrap { "white-space:pre;overflow-x:auto;scrollbar-width:none" } else { "white-space:pre-wrap;word-break:break-word;overflow-x:hidden" }
+    "<textarea data-pen=\"${esc(f.path)}\" data-turn=\"${f.pen.turn}\" data-gaps=\"${f.gaps()}\" aria-label=\"${esc(f.path)}\" autocapitalize=\"off\" autocomplete=\"off\" autocorrect=\"off\" spellcheck=\"false\" translate=\"no\" rows=\"1\" style=\"$PEN_LOOK;$wrap;height:${tall}px\"></textarea>"
+}
+
+/// The question over a file that somebody else changed meanwhile.
+pub fn App.v_clash(s: App, i: u64) -> str {
+    if !s.panel.files.sheets[i].pen.clash { return "" }
+    let off = yes(s.panel.files.sheets[i].pen.sent > 0)
+    let html = p_gaps_clash().replace("data-off=\"\"", if off == "true" { "disabled=\"\"" } else { "" })
+    if off == "true" || s.writes_here() { html } else { html.replace("data-act=\"panel-pen-over\"", "data-act=\"panel-pen-over\" disabled=\"\"") }
+}
+
+/// What was read from disk. Unsaved edits stay.
+pub fn App.pen_read(mut s: App, i: u64, t: str) {
+    if s.panel.files.sheets[i].pen.dirty() { return }
+    let first = !s.panel.files.sheets[i].here
+    if !first && s.panel.files.sheets[i].text == t { return }
+    s.panel.files.sheets[i].text = t.clone()
+    s.panel.files.sheets[i].pen.turn += 1
+    s.panel.files.sheets[i].pen.tried = []
+    s.sheet_cut(i)
+}
+
+/// `value` is "row gone" and then the lines that stand there now.
+pub fn App.pen_wrote(mut s: App, i: u64, value: str) {
+    let cut = value.find("\n") ?? return
+    let head: str = value[0..cut].clone()
+    let at = head.find(" ") ?? return
+    let row = std.num.parse_u64(head[0..at]) ?? return
+    let gone = std.num.parse_u64(head[at + 1..head.len()]) ?? return
+    let was = s.panel.files.sheets[i].lines.len()
+    if row > was || row + gone > was { return }
+    let lines: Vec<str> = []
+    let ends: Vec<bool> = []
+    let end = if row < s.panel.files.sheets[i].pen.ends.len() { s.panel.files.sheets[i].pen.ends[row] } else if !s.panel.files.sheets[i].pen.ends.is_empty() { s.panel.files.sheets[i].pen.ends[0] } else { false }
+    for k in 0..row { lines.push(s.panel.files.sheets[i].lines[k].clone()); ends.push(k < s.panel.files.sheets[i].pen.ends.len() && s.panel.files.sheets[i].pen.ends[k]) }
+    let rest: str = value[cut + 1..value.len()].clone()
+    for l in rest.split("\n") { lines.push(l.clone()); ends.push(end) }
+    for k in row + gone..was { lines.push(s.panel.files.sheets[i].lines[k].clone()); ends.push(k < s.panel.files.sheets[i].pen.ends.len() && s.panel.files.sheets[i].pen.ends[k]) }
+    s.panel.files.sheets[i].lines = move lines
+    s.panel.files.sheets[i].pen.ends = move ends
+    // The highlighter's memory is good up to the changed line.
+    let keep = row / 64 + 1
+    while s.panel.files.sheets[i].marks.len() > keep { let _ = s.panel.files.sheets[i].marks.pop() ?? break }
+    s.panel.files.sheets[i].pen.edits += 1
+    s.panel.files.sheets[i].line = 0
+    let now = pen_rows(rest)
+    let path = s.panel.files.sheets[i].path.clone()
+    s.notes_shift(path, row.to_i64(), gone.to_i64(), now)
+    if s.panel.files.loose == "file:${s.panel.files.sheets[i].path}" { s.panel.files.loose = "" }
+    s.sheet_lay(i)
+    s.panel.files.version += 1
+    s.pen_soon(i)
+}
+
+priv fn pen_rows(t: str) -> i64 { let n: i64 = 1; for i in 0..t.len() { if t.byte(i) == '\n' { n += 1 } }; n }
+
+priv fn App.pen_soon(mut s: App, i: u64) { s.dom.tell('J', "panel-soon", "500 ${s.panel.files.sheets[i].pen.cwd}\t${s.panel.files.sheets[i].path}") }
+
+priv fn App.pen_at(s: App, key: str) -> u64 {
+    let cut = key.find("\t") ?? return std.u64.MAX
+    for i in 0..s.panel.files.sheets.len() { if s.panel.files.sheets[i].pen.cwd == key[0..cut] && s.panel.files.sheets[i].path == key[cut + 1..key.len()] { return i } }
+    std.u64.MAX
+}
+
+/// Sends the newest text, unless one is on its way: then this runs again after its answer.
+pub fn App.pen_save(mut s: App, i: u64) {
+    let p: view FilePen = s.panel.files.sheets[i].pen
+    if !p.dirty() || p.sent > 0 || s.lost || (p.clash && !p.over) || !s.writes_here() { return }
+    let may = ""
+    if !p.over {
+        may = ",\"ifRevisions\":[${quote(revision_of(s.panel.files.sheets[i].text))}"
+        for t in p.tried { may.push(",${quote(t)}") }
+        may.push("]")
+    }
+    let now = s.panel.files.sheets[i].said(true)
+    s.panel.files.sheets[i].pen.sent = s.panel.files.sheets[i].pen.edits
+    s.panel.files.sheets[i].pen.sending = now.clone()
+    let key = "${s.panel.files.sheets[i].pen.cwd}\t${s.panel.files.sheets[i].path}"
+    let body = "{\"cwd\":${quote(s.panel.files.sheets[i].pen.cwd)},\"relativePath\":${quote(s.panel.files.sheets[i].path)},\"contents\":${quote(now)}$may}"
+    let _ = s.ask("panel:file-write:$key", "projects.writeFile", body)
+}
+
+/// Everything unsaved, now: the page is about to go, or another project comes to the front.
+pub fn App.pen_flush(mut s: App) { for i in 0..s.panel.files.sheets.len() { s.pen_save(i) } }
+
+/// Files with unsaved text outlive a change of project.
+pub fn App.pen_keep(mut s: App) {
+    s.pen_flush()
+    let kept: Vec<Sheet> = []
+    let all = std.mem.replace(mut s.panel.files.sheets, [])
+    for f in move all { if f.pen.dirty() { kept.push(move f) } }
+    s.panel.files.sheets = move kept
+}
+
+pub fn App.pen_saved(mut s: App, key: str) {
+    let i = s.pen_at(key)
+    if i == std.u64.MAX { return }
+    let sent = std.mem.replace(mut s.panel.files.sheets[i].pen.sending, "")
+    let same = s.panel.files.sheets[i].said(true) == sent
+    s.panel.files.sheets[i].text = move sent
+    let to = if same { s.panel.files.sheets[i].pen.edits } else { s.panel.files.sheets[i].pen.sent }
+    s.panel.files.sheets[i].pen.saved = to
+    s.panel.files.sheets[i].pen.sent = 0
+    s.panel.files.sheets[i].pen.tried = []
+    s.panel.files.sheets[i].pen.clash = false
+    s.panel.files.sheets[i].pen.over = false
+    s.panel.files.sheets[i].pen.told = false
+    s.pen_warn()
+    s.panel.files.version += 1
+    if !same { s.pen_soon(i) }
+}
+
+/// True when a request of the panel was refused, and that was dealt with here. A file that cannot be read says so in its own place.
+pub fn App.panel_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if kind.starts_with("panel:dev:") { return s.device_ended(kind[10..kind.len()].clone(), exit)? }
+    let failed = exit.str_or("_tag", "")? == "Failure"
+    if kind == "panel:flow-stop" { s.panel.helpers.stopping = ""; if failed { s.say("Could not stop workflow") }; return true }
+    if !failed { return false }
+    if kind.starts_with("panel:repos-") { s.repos_ended(kind[6..kind.len()].clone(), std.text.from_utf8_lossy(exit.raw()?)); return true }
+    if kind.starts_with("panel:diff-") { s.rev_ended(kind[6..kind.len()].clone(), std.text.from_utf8_lossy(exit.raw()?)); return true }
+    if kind.starts_with("panel:term-link:") { return true }
+    if kind.starts_with("panel:file-list:") || kind.starts_with("panel:file-all:") || kind.starts_with("panel:file-find:") { s.files_refused(kind[6..kind.len()].clone(), std.text.from_utf8_lossy(exit.raw()?)); return true }
+    if kind.starts_with("panel:term-on:") { s.term_refused("${kind[14..kind.len()]}\tTerminal could not be opened", exit)?; return true }
+    if kind.starts_with("panel:term-said:") { s.term_refused(kind[16..kind.len()].clone(), exit)?; return true }
+    if kind.starts_with("panel:file-look:") { s.look_refused(kind[16..kind.len()].clone()); return true }
+    if kind.starts_with("panel:file-read:") {
+        let i = s.sheet_at(kind[16..kind.len()].clone())
+        let (why, tried) = read_refused(std.text.from_utf8_lossy(exit.raw()?))
+        s.panel.files.sheets[i].error = why
+        s.panel.files.sheets[i].tried = tried
+        s.panel.files.sheets[i].wait = 0
+        s.panel.files.version += 1
+        return true
+    }
+    if !kind.starts_with("panel:file-write:") { return false }
+    let why = ""
+    let .Some(causes) = exit.opt_field("cause")? else { return false }
+    if causes.next_elem()? is .Some(first) { if first.opt_field("error")? is .Some(e) { if e.kind()? is .Object { why = e.str_or("message", "")? } } }
+    s.pen_refused(kind[17..kind.len()].clone(), std.text.from_utf8_lossy(exit.raw()?), why)
+    true
+}
+
+/// The file has text that is not on disk yet.
+pub fn App.pen_waits(s: App, path: str) -> bool { s.panel.files.sheets.any { f => f.path == path && f.pen.cwd == s.panel.files.cwd && f.pen.dirty() } }
+
+/// A save that was refused. The text stays on the page.
+pub fn App.pen_refused(mut s: App, key: str, raw: str, why: str) {
+    let i = s.pen_at(key)
+    if i == std.u64.MAX { return }
+    let newer = s.panel.files.sheets[i].pen.sent != s.panel.files.sheets[i].pen.edits
+    s.panel.files.sheets[i].pen.sent = 0
+    s.panel.files.sheets[i].pen.over = false
+    s.panel.files.version += 1
+    let path = s.panel.files.sheets[i].path.clone()
+    if raw.contains("\"changed_on_disk\"") {
+        s.panel.files.sheets[i].pen.clash = true
+        s.pen_warn()
+        if s.panel_tab() != "file:$path" || !s.panel_on() { s.say("Could not save file. $path changed on disk while you were editing. Open it again to choose which version to keep.") }
+        return
+    }
+    if !s.panel.files.sheets[i].pen.told { s.panel.files.sheets[i].pen.told = true; s.say("Could not save file. ${if why.is_empty() { "Please try again." } else { why }}") }
+    if newer { s.pen_soon(i) }
+}
+
+/// A lost connection may have taken a save with it. It is sent again, and what it wrote counts as mine.
+pub fn App.pen_again(mut s: App) {
+    for i in 0..s.panel.files.sheets.len() {
+        if s.panel.files.sheets[i].pen.sent > 0 { let r = revision_of(s.panel.files.sheets[i].pen.sending); s.panel.files.sheets[i].pen.tried.push(r); s.panel.files.sheets[i].pen.sent = 0 }
+        if s.panel.files.sheets[i].pen.dirty() { s.pen_soon(i) }
+    }
+}
+
+/// The page asks before it closes while a file waits for an answer.
+priv fn App.pen_warn(mut s: App) { let any = s.panel.files.sheets.any { f => f.pen.clash }; s.dom.tell('J', "panel-hold", if any { "1" } else { "" }) }
+
+pub fn App.pen_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "panel-pen" => { let i = s.sheet_now(); if i != std.u64.MAX && s.panel.files.sheets[i].path == id { s.pen_wrote(i, value) } },
+        "panel-pen-key" => { let i = s.sheet_now(); if i != std.u64.MAX && s.panel.files.sheets[i].path == id { s.pen_key(i, value) } },
+        "panel-pen-row" => { let i = s.sheet_now(); let row = value.parse_i64() ?? 0; if i != std.u64.MAX && s.panel.files.sheets[i].path == id && s.panel.files.sheets[i].pen.row != row { s.panel.files.sheets[i].pen.row = row; s.panel.files.sheets[i].line = 0; s.panel.files.version += 1 } },
+        "panel-pen-live" => { for f in mut s.panel.files.sheets { if f.path == id { f.pen.live = value == "1" } }; s.panel.files.version += 1 },
+        "panel-pen-want" => { let i = s.sheet_now(); if i != std.u64.MAX && s.panel.files.sheets[i].path == id { let t = s.panel.files.sheets[i].said(false); s.dom.tell('J', "panel-pen-text", "${s.panel.files.sheets[i].pen.turn} $id\n$t") } },
+        "panel-pen-save" => { let i = s.pen_at(id); if i != std.u64.MAX { s.pen_save(i) } },
+        "panel-pen-flush" => s.pen_flush(),
+        "panel-pen-over" => { let i = s.sheet_now(); if i != std.u64.MAX { s.panel.files.sheets[i].pen.over = true; s.panel.files.version += 1; s.pen_save(i) } },
+        "panel-pen-drop" => {
+            let i = s.sheet_now()
+            if i == std.u64.MAX { return true }
+            let p = FilePen.new(s.panel.files.cwd)
+            p.turn = s.panel.files.sheets[i].pen.turn + 1
+            s.panel.files.sheets[i].pen = move p
+            s.panel.files.sheets[i].here = false
+            s.panel.files.sheets[i].asked = false
+            s.panel.files.sheets[i].wait = 0
+            s.panel.files.version += 1
+            s.pen_warn()
+        },
+        "menu-panel-editor" => { s.menus_open("menus:editor", "file"); s.menus.focus = "" },
+        "menu-panel-term" => { s.menus.px = s.kit.x; s.menus.py = s.kit.y; s.menus.sub = ""; s.menus.hover = ""; s.menus.focus = ""; s.show_layer("menus:term", id) },
+        "menu-panel-node" => { s.menus.px = s.kit.x; s.menus.py = s.kit.y; s.menus.sub = ""; s.menus.hover = ""; s.menus.focus = ""; s.show_layer("menus:node", id) },
+        _ => { return false },
+    }
+    true
+}
+
+/// Opens a file in a tab of its own and shows it in the tree.
+pub fn App.open_kept(mut s: App, path: str, line: i64) {
+    let was = std.mem.replace(mut s.panel.files.loose, "")
+    s.files_load()
+    s.reveal(path)
+    s.panel_show("file:$path")
+    s.open_file(path, line)
+    s.panel.files.loose = if was == "file:$path" { "" } else { was }
+}
+
+// The menu of a file or folder in the tree. A folder's path ends in "/".
+
+pub fn App.node_menu(s: App, id: str) -> Vec<Entry> {
+    if s.kit.layer == "menus:term" { return s.term_menu(id) }
+    if s.kit.layer == "menus:tab" { return s.tab_menu(id) }
+    let dir = id.ends_with("/")
+    let list: Vec<Entry> = []
+    if !dir { list.push(entry("node:keep", "Open in new tab", "")) }
+    if !dir && is_page(id) { list.push(entry("node:page", "Open preview", "")) }
+    if s.editors.contains("file-manager") {
+        let open = entry("node:open", "Open", ""); open.glyph = "pencil"; list.push(open)
+        let show = entry("node:show", "Reveal in Finder", ""); show.glyph = "folder-tree"; list.push(show)
+    }
+    let with = entry("node:with", "Open with", "")
+    for e in s.editors { if e != "file-manager" { let k = entry("node:in:$e", editor_title(e), ""); k.glyph = "@$e"; with.kids.push(k) } }
+    if !with.kids.is_empty() { list.push(with) }
+    if !dir { list.push(entry("node:save", "Download", "")) }
+    list.push(entry("node:path", "Copy path", ""))
+    list.push(entry("node:mention", "Copy mention", ""))
+    list.push(entry("node:chat", "Add to chat", ""))
+    list
+}
+
+pub fn App.node_do(mut s: App, what: str, id: str) {
+    if what.starts_with("term:") { s.term_do(what, id); return }
+    if what.starts_with("tab:") { s.tab_do(what, id); return }
+    let path = if id.ends_with("/") { id[0..id.len() - 1].clone() } else { id.clone() }
+    let full = "${s.panel.files.cwd}/$path"
+    s.menus_close()
+    match what {
+        "node:keep" => s.open_kept(path, 0),
+        "node:page" => { s.open_file(path, 0); let i = s.sheet_at(path); s.panel.files.sheets[i].plain = false; s.panel.files.version += 1 },
+        "node:open" => { let _ = s.request("shell.openInEditor", "{\"cwd\":${quote(full)},\"editor\":\"file-manager\",\"position\":{}}") },
+        "node:show" => { let _ = s.request("shell.openInEditor", "{\"cwd\":${quote(full)},\"editor\":\"file-manager\",\"position\":{},\"reveal\":true}") },
+        "node:save" => s.save_file(path),
+        "node:path" => s.dom.tell('Y', full, ""),
+        "node:mention" => s.dom.tell('Y', file_link(path), ""),
+        "node:chat" => s.fill_file(path),
+        _ => { if what.starts_with("node:in:") { let _ = s.request("shell.openInEditor", "{\"cwd\":${quote(full)},\"editor\":${quote(what[8..what.len()])},\"position\":{}}") } },
+    }
+}

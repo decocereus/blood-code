@@ -1,0 +1,520 @@
+/// Being connected: what each machine's connection is doing, why it failed, when it is tried again, and how that is said.
+/// The browser only reports what happened (shell/link.js, shell/main.js, shell/fleet.js); it is judged here, by T3 Code's own rules.
+namespace hemo
+
+/// Why an attempt failed. `held` ones wait for the reader; the others are tried again.
+@derive(Default)
+pub struct Miss { held: bool, reason: str, hop: str, cause: str, via: str, http: i64, trace: str, code: str, detail: str, update: bool }
+
+/// One machine's connection. `phase` is "" before anything happened, then connecting, up, backoff or blocked.
+@derive(Default)
+pub struct Conn { phase: str, attempt: i64, fails: i64, waits: i64, retry_at: i64, failed: bool, miss: Miss, since: i64, up_at: i64, server: str, away: i64 }
+
+pub struct Connect {
+    all: Map<str, Conn>
+    offline: bool
+    /// What a machine said about a freeze, already told.
+    froze: Vec<str>
+    /// The failure whose details are open.
+    open: str
+    guest: GuestShare
+    front: Front
+    acct: Account
+    link: CloudLink
+}
+
+pub fn Connect.new() -> Connect { Connect { all: Map.new(), offline: false, froze: [], open: "", guest: GuestShare.new(), front: Front.new(), acct: Account.new(), link: CloudLink.new() } }
+
+const NET_HINT: str = "Your DNS or firewall may be blocking T3 Connect. Try another network, such as a different Wi-Fi or mobile data."
+const CLOCK_HINT: str = "Hint: Check that automatic date and time is enabled on both devices, then try again."
+
+// What an answer means
+
+pub fn dpop_text(said: str, why: str) -> str {
+    let hint = match why {
+        "time_window" => CLOCK_HINT,
+        "" => "Hint: Try again. If it still fails, clock skew may be the cause; check that automatic date and time is enabled on both devices.",
+        _ => "Hint: Try again. If the problem continues, copy the trace ID.",
+    }
+    "$said $hint"
+}
+
+/// What T3 Connect's refusal says, from its body.
+pub fn relay_text(b: str) -> str {
+    let why = json_text(b, "reason")
+    match json_text(b, "_tag") {
+        "RelayAuthInvalidError" => match why {
+            "invalid_dpop" => dpop_text("Relay rejected the DPoP proof.", json_text(b, "dpopFailureReason")),
+            "not_authorized" => "Relay rejected the authenticated request.",
+            _ => "Relay rejected the cloud session token.",
+        },
+        "RelayEnvironmentLinkProofExpiredError" => "Relay rejected an expired environment link proof.",
+        "RelayEnvironmentLinkProofInvalidError" => "Relay rejected the environment link proof ($why).",
+        "RelayEnvironmentConnectNotAuthorizedError" => match why {
+            "environment_link_not_found" => "Relay has no active link for this environment. If it was deregistered from T3 Connect, link it again on that machine.",
+            "managed_endpoint_allocation_not_ready" => "The environment's T3 Connect tunnel is still being set up.",
+            "endpoint_provider_not_managed" => "This environment is linked only to publish agent activity, so it cannot accept connections. On that computer, open Settings > Sharing & access and turn T3 Connect on.",
+            "" => "Relay rejected the environment connection request.",
+            _ => "Relay rejected the environment connection request ($why).",
+        },
+        "RelayEnvironmentEndpointUnavailableError" => "Relay could not reach the environment endpoint ($why).",
+        "RelayEnvironmentEndpointTimedOutError" => "Relay timed out while contacting the environment endpoint.",
+        "RelayEnvironmentLinkFailedError" => "Relay could not link the environment ($why).",
+        "RelayEnvironmentLinkUnavailableError" => { let at = json_text(b, "provisioningStage"); if at.is_empty() { "Relay cannot provision the managed endpoint ($why)." } else { "Relay cannot provision the managed endpoint ($why). Failed stage: $at." } },
+        "RelayEnvironmentLinkLimitExceededError" => {
+            let most = json_i64(b, "maxTunnels")
+            if most < 100 { "Relay refused the link: this account already has its maximum of $most managed tunnels. Unlink an environment, or link a paid T3 Chat account in your T3 Connect account settings on web or desktop. Pro raises the default limit to 10 and Premier to 100." } else { "Relay refused the link: this account already has its maximum of $most managed tunnels. Unlink an environment to free one up." }
+        },
+        "RelayAgentActivityPublishProofExpiredError" => "Relay rejected an expired agent activity publish proof.",
+        "RelayAgentActivityPublishProofInvalidError" => "Relay rejected the agent activity publish proof ($why).",
+        "RelayAgentActivityPublishRateLimitedError" => "Relay is limiting agent activity updates from this environment.",
+        "RelayHostRequestInvalidError" => if why == "key_mismatch" { "This machine's key changed. Refresh and compare the code again." } else { "Relay rejected the machine request ($why)." },
+        "RelayHostRequestNotFoundError" => "This machine request no longer exists.",
+        "RelayHostRequestConflictError" => "This machine request was already handled.",
+        "RelayHostRequestRateLimitedError" => "Too many machines are waiting for this address.",
+        "RelayInternalError" => "Relay encountered an internal error ($why).",
+        _ => "",
+    }
+}
+
+/// The same for an answer without a body T3 Connect declares.
+pub fn relay_said(status: i64, body: str) -> str {
+    let t = relay_text(body)
+    if !t.is_empty() { t } else if status == 504 { "Relay timed out before it finished the request (HTTP 504). Try again in a few minutes. If it keeps failing, copy the trace ID when you report it." } else { "Relay returned an unexpected HTTP $status." }
+}
+
+priv fn miss(held: bool, reason: str, hop: str, cause: str, detail: str) -> Miss { Miss { held, reason: reason.clone(), hop: hop.clone(), cause: cause.clone(), detail: detail.clone(), ..Miss.default() } }
+
+priv fn relay_miss(status: i64, b: str) -> Miss {
+    let said = relay_said(status, b)
+    let why = json_text(b, "reason")
+    match json_text(b, "_tag") {
+        "RelayAuthInvalidError" => { let d = json_text(b, "dpopFailureReason"); miss(true, "authentication", "relay", if d == "time_window" { "clock_skew" } else if d.is_empty() { "" } else { "dpop_proof_rejected" }, said) },
+        "RelayEnvironmentLinkProofExpiredError" => miss(true, "authentication", "relay", "", said),
+        "RelayEnvironmentConnectNotAuthorizedError" => match why {
+            "managed_endpoint_allocation_not_ready" => miss(false, "endpoint-unavailable", "tunnel", "tunnel_pending", said),
+            "endpoint_provider_not_managed" => miss(true, "permission", "tunnel", "tunnel_not_enabled", said),
+            _ => miss(true, "permission", "relay", if why == "environment_link_not_found" { "not_linked" } else { "" }, said),
+        },
+        "RelayEnvironmentEndpointTimedOutError" => miss(false, "timeout", "tunnel", "timeout", said),
+        "RelayEnvironmentEndpointUnavailableError" => {
+            let f = json_text(b, "endpointFailure")
+            if f.is_empty() && why == "endpoint_response_invalid" { f = "invalid_response" }
+            let m = miss(false, "endpoint-unavailable", if f == "origin_unreachable" || f == "invalid_response" { "server" } else { "tunnel" }, f, said)
+            m.http = json_i64(b, "endpointStatus")
+            m
+        },
+        "RelayEnvironmentLinkUnavailableError" => miss(false, "endpoint-unavailable", "tunnel", "", said),
+        "RelayEnvironmentLinkProofInvalidError" => miss(true, "permission", "relay", "", said),
+        "RelayEnvironmentLinkLimitExceededError" => miss(true, "permission", "relay", "", said),
+        _ => { let m = miss(false, "relay-unavailable", "relay", "relay_error", said); m.http = status; m },
+    }
+}
+
+priv fn host_miss(status: i64, b: str, via: str, bound: bool) -> Miss {
+    match json_text(b, "_tag") {
+        "EnvironmentAuthInvalidError" => {
+            if json_text(b, "reason") == "missing_credential" { return miss(true, "authentication", "server", "missing_credential", "The environment did not receive credentials for this request.") }
+            let why = json_text(b, "credentialFailureReason")
+            if why == "session_expired" { return miss(true, "authentication", "server", why, "The environment session has expired.") }
+            if why == "session_revoked" { return miss(true, "authentication", "server", why, "The environment session was revoked.") }
+            let d = json_text(b, "dpopFailureReason")
+            let said = "The environment credential is invalid."
+            miss(true, "authentication", "server", if d == "time_window" { "clock_skew" } else if d.is_empty() { "" } else { "dpop_proof_rejected" }, if bound || !d.is_empty() { dpop_text(said, d) } else { said })
+        },
+        "EnvironmentScopeRequiredError" => miss(true, "permission", "server", "", "The environment credential does not grant the required access."),
+        "EnvironmentOperationForbiddenError" => miss(true, "permission", "server", "", "The environment credential does not grant the required access."),
+        "EnvironmentRequestInvalidError" => miss(true, "configuration", "server", "", "The environment rejected the authentication request."),
+        "EnvironmentResourceNotFoundError" => miss(true, "configuration", "server", "", "The environment endpoint could not be found."),
+        "EnvironmentConnectApprovalPendingError" => miss(false, "approval-pending", "server", "approval_pending", "This device is waiting for approval on the host."),
+        "EnvironmentInternalError" => miss(false, "remote-unavailable", "server", "", "The environment could not authorize the connection."),
+        _ => { let m = miss(false, "remote-unavailable", "server", "", "The environment returned an unexpected HTTP $status."); m.http = status; m },
+    }
+}
+
+/// Judges what the browser reports: `step` is where it stopped (device, relay, host, socket, version, other), `kind` how
+/// (network, timeout, answer, session), with the status and body of an answer.
+pub fn miss_of(raw: str, name: str) -> Miss {
+    let step = json_text(raw, "step")
+    let kind = json_text(raw, "kind")
+    let via = json_text(raw, "via")
+    let body = json_at(raw, "body")
+    let status = json_i64(raw, "status")
+    let said = json_text(raw, "detail")
+    let m = match step {
+        "device" => if kind == "session" { miss(false, "session-pending", "device", "", "Sign in to T3 Connect to connect this environment.") } else { miss(true, if kind.is_empty() { "authentication" } else { kind }, "device", "", said) },
+        "relay" => if status > 0 { relay_miss(status, body) } else if kind == "timeout" { miss(false, "timeout", "relay", "", "T3 Connect timed out. Try again.") } else { miss(false, "relay-unavailable", "relay", "", "Could not reach T3 Connect. Check your network.") },
+        "host" => if status > 0 { host_miss(status, body, via, json_at(raw, "bound") == "true") } else {
+            let t = if kind == "timeout" { "The environment did not answer in time." } else { "The environment could not be reached." }
+            miss(false, if kind == "timeout" { "timeout" } else { "network" }, if via == "relay" { "tunnel" } else { "server" }, "", if via == "relay" { "$t $NET_HINT" } else { t })
+        },
+        "socket" => miss(false, "transport", if via == "relay" { "tunnel" } else { "server" }, "", if kind == "timeout" { "$name did not respond during connection setup." } else if kind == "silent" { "$name did not respond to a connection health check." } else { "The connection to $name was closed before it opened." }),
+        "version" => {
+            // Servers shipped before they could be asked speak the first protocol.
+            let theirs = json_i64(body, "orchestrationProtocolVersion")
+            let how = json_text(body, "capabilities.serverSelfUpdate")
+            let m = miss(true, "unsupported", "", "", if theirs > 2 { "This client is not supported by this server. Update your app or use a compatible release to connect to $name." } else { "This client requires a newer server. Update T3 Code on $name to connect." })
+            m.update = theirs < 2 && !how.is_empty() && (how != "desktop-managed" || json_at(body, "capabilities.desktopAppUpdate") == "true")
+            m
+        },
+        "other" => miss(true, "configuration", "server", "", "This address now runs a different T3 Code install (${json_text(raw, "actual")}, not ${json_text(raw, "expected")}). Remove this connection and add it again."),
+        _ => miss(false, "transport", "", "", if said.is_empty() { "$name connection failed unexpectedly." } else { said }),
+    }
+    m.via = via
+    m.trace = json_text(body, "traceId")
+    m.code = json_text(body, "verificationCode")
+    m
+}
+
+// What the reader is told about it
+
+pub struct Hop { name: str, state: str }
+pub struct Diagnosis { headline: str, retry: i64, hops: Vec<Hop>, steps: Vec<str>, facts: Vec<(str, str)>, more: str }
+
+priv fn blames(m: Miss) -> bool { m.reason == "network" || m.reason == "transport" || m.reason == "timeout" }
+
+/// Where it stopped and why. The hop is a guess when the failure names none.
+priv fn conn_found(offline: bool, m: Miss) -> (str, str, bool) {
+    if offline { return ("device", "offline", false) }
+    if m.held && m.update { return ("server", "outdated", false) }
+    if m.reason == "session-pending" { return ("device", "session_pending", false) }
+    if !m.hop.is_empty() { return (m.hop.clone(), m.cause.clone(), false) }
+    (if (blames(m) || m.reason.is_empty()) && m.via == "relay" { "tunnel" } else { "server" }, "", true)
+}
+
+priv fn headline(h: str, hop: str, cause: str, m: Miss) -> str {
+    match cause {
+        "offline" => { return "This device is offline" },
+        "session_pending" => { return "This device is still loading its T3 Connect sign-in" },
+        "approval_pending" => { return "$h is waiting for someone to approve this device" },
+        "outdated" => { return "$h runs an older T3 Code" },
+        "clock_skew" => { return "This device's clock is off" },
+        "session_expired" => { return "This device's session on $h expired" },
+        "session_revoked" => { return "This device's access to $h was revoked" },
+        "missing_credential" => { return "T3 Code on $h did not receive this device's sign-in" },
+        "dpop_proof_rejected" => { return if hop == "relay" { "T3 Connect rejected this device's sign-in proof" } else { "T3 Code on $h rejected this device's sign-in proof" } },
+        "not_linked" => { return "$h is not linked to your T3 Connect account" },
+        "relay_error" => { return "T3 Connect returned an error" },
+        "tunnel_pending" => { return "$h's tunnel is still being set up" },
+        "tunnel_not_enabled" => { return "T3 Connect is not turned on for $h" },
+        "released" => { return "$h's tunnel is offline" },
+        "tunnel_down" => { return "$h's tunnel is offline" },
+        "origin_unreachable" => { return "Tunnel works, but T3 Code on $h did not answer" },
+        "invalid_response" => { return "T3 Code on $h sent an unexpected answer" },
+        "dns" => { return "$h's tunnel address did not resolve" },
+        "tls" => { return "Secure connection to $h's tunnel failed" },
+        "refused" => { return "$h's tunnel refused the connection" },
+        "timeout" => { return "$h did not answer in time" },
+        _ => {},
+    }
+    match hop {
+        "device" => "This device could not prepare the connection",
+        "relay" => if m.reason == "authentication" { "T3 Connect did not accept this device's sign-in" } else { "This device can't reach T3 Connect" },
+        "tunnel" => if blames(m) { "This device can't reach $h's tunnel" } else { "T3 Connect could not reach $h's tunnel" },
+        _ => if m.reason == "permission" { "This device does not have permission to access $h" } else if m.reason == "authentication" { "T3 Code on $h did not accept this device" } else { "T3 Code on $h did not answer" },
+    }
+}
+
+priv fn steps_for(h: str, hop: str, cause: str, m: Miss, relay: bool) -> Vec<str> {
+    let look = "On $h, check Settings > Sharing & access or run `t3 connect status`."
+    let turn_on = "On $h, open Settings > Sharing & access and turn T3 Connect on."
+    let again = "Retry. If it keeps failing, sign out of T3 Connect and sign in again."
+    match cause {
+        "offline" => { return ["Connect this device to the internet. T3 Code reconnects on its own."] },
+        "session_pending" => { return ["Wait a moment. T3 Code retries on its own.", "If it keeps waiting, reload or restart T3 Code on this device."] },
+        "approval_pending" => { return ["On a device already connected to $h, open Settings > Sharing & access and approve ${if m.code.is_empty() { "this device" } else { "the device showing ${m.code}" }}.", "Or run `t3 auth connect-device approve ${if m.code.is_empty() { "<code>" } else { m.code.clone() }}` on $h."] },
+        "outdated" => { return ["Update T3 Code on $h."] },
+        "clock_skew" => { return ["Turn on automatic date and time on this device and on $h, then retry."] },
+        "session_expired" => { return ["This device's session on $h expired. ${if relay { "Retry, or sign out of T3 Connect and sign in again." } else { "Pair it again with a new pairing link from $h." }}"] },
+        "session_revoked" => { return ["This device's access to $h was revoked. ${if relay { "Retry, or approve this device again on $h." } else { "Pair it again with a new pairing link from $h." }}"] },
+        "missing_credential" => { return [if relay { again } else { "Check whether a reverse proxy in front of $h is stripping the Authorization header, or pair this device again with a new pairing link from $h." }] },
+        "dpop_proof_rejected" => { return [if relay { again } else { "Retry. If it keeps failing, check any proxy between this device and $h, or pair this device again." }] },
+        "not_linked" => { return ["Check that this device is signed in to the same T3 Connect account as the host.", turn_on] },
+        "tunnel_pending" => { return ["Wait a minute. T3 Code retries on its own.", look] },
+        "relay_error" => { return ["Wait a few minutes. T3 Code retries on its own.", "If it keeps failing, copy the diagnostics and report it."] },
+        "tunnel_not_enabled" => { return [turn_on] },
+        "origin_unreachable" => { return ["Open or restart T3 Code on $h.", look] },
+        "invalid_response" => { return ["Open or restart T3 Code on $h.", look] },
+        "" => {},
+        _ => { return if cause == "released" || cause == "tunnel_down" { ["Make sure $h is awake and T3 Code is running on it.", look, "A VPN or Tailscale exit node on $h can block the tunnel (port 7844). Turn it off or allow the tunnel."] } else { ["Make sure $h is awake and online.", look] } },
+    }
+    match hop {
+        "device" => ["Restart T3 Code on this device.", "If it keeps failing, remove $h from this device and add it again."],
+        "relay" => if m.reason == "authentication" { ["Sign out of T3 Connect and sign in again."] } else { ["Check this device's internet connection.", "A VPN, firewall, or ad blocker on this device can block T3 Connect."] },
+        "tunnel" => if blames(m) { ["A VPN, firewall, or DNS filter on this device can block the tunnel.", "Try another network, or add a direct route such as a Tailscale address."] } else { ["Make sure $h is awake and online.", look] },
+        _ => if m.reason == "permission" { ["This device's sign-in to $h does not grant the required access. ${if relay { "Retry, or sign out of T3 Connect and sign in again." } else { "Pair it again with a pairing link from $h that grants the needed permissions." }}"] }
+            else if m.reason == "authentication" { [if relay { "T3 Code on $h did not accept this device's sign-in. Retry, or sign out of T3 Connect and sign in again." } else { "This device's sign-in to $h expired or was revoked. Pair it again with a new pairing link from $h." }] }
+            else { ["Make sure T3 Code is running on $h.", "Retry. If it keeps failing, copy the diagnostics."] },
+    }
+}
+
+const HELP: str = "https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#"
+
+priv fn help_for(hop: str, cause: str, m: Miss) -> str {
+    match cause {
+        "offline" => "this-device-cant-reach-t3-connect",
+        "outdated" => "the-host-runs-an-older-t3-code",
+        "clock_skew" => "the-clock-is-off",
+        "relay_error" => "t3-connect-returned-an-error",
+        "released" => "the-hosts-tunnel-is-offline",
+        "tunnel_down" => "the-hosts-tunnel-is-offline",
+        "tunnel_pending" => "the-hosts-tunnel-is-offline",
+        "origin_unreachable" => "the-tunnel-works-but-t3-code-does-not-answer",
+        "invalid_response" => "the-tunnel-works-but-t3-code-does-not-answer",
+        "" => match hop {
+            "device" => "this-device-cant-reach-t3-connect",
+            "relay" => if m.reason == "authentication" { "sign-in-account-or-link-problems" } else { "this-device-cant-reach-t3-connect" },
+            "tunnel" => if blames(m) { "this-device-cant-reach-t3-connect" } else { "the-hosts-tunnel-is-offline" },
+            _ => if m.reason == "authentication" || m.reason == "permission" { "sign-in-account-or-link-problems" } else { "the-tunnel-works-but-t3-code-does-not-answer" },
+        },
+        _ => if one_of("dns tls refused timeout unknown", cause) { "the-t3-connect-address-does-not-resolve-or-answer" } else { "sign-in-account-or-link-problems" },
+    }
+}
+
+/// What failed on the way to a machine, in order, and what to try. Nothing while it is connected or has not failed.
+pub fn diagnose(c: Conn, offline: bool, h: str) -> Option<Diagnosis> {
+    if c.phase == "up" || (!c.failed && !offline) || (c.phase == "blocked" && c.miss.reason == "unsupported" && !c.miss.update) { return .None }
+    let m: view Miss = c.miss
+    let (hop, cause, guess) = conn_found(offline, m)
+    let relay = hop == "relay" || hop == "tunnel" || m.via == "relay"
+    let order: Vec<str> = if relay { ["device", "relay", "tunnel", "server"] } else { ["device", "server"] }
+    let at: u64 = 0
+    for i in 0..order.len() { if order[i] == hop { at = i } }
+    let hops: Vec<Hop> = []
+    for i in 0..order.len() { hops.push(Hop { name: match order[i] { "device" => "This device", "relay" => "T3 Connect", "tunnel" => "$h tunnel", _ => "T3 Code on $h" }, state: if i == at { "failed" } else if i < at && !guess { "ok" } else { "unchecked" } }) }
+    let facts: Vec<(str, str)> = []
+    let add: Vec<(str, str)> = [("Cause", if cause.is_empty() { m.reason.clone() } else { cause.clone() }), ("HTTP status", if m.http > 0 { "${m.http}" } else { "" }), ("Attempts", if c.attempt > 0 { "${c.attempt}" } else { "" }), ("Next retry", if c.retry_at > 0 { iso(c.retry_at) } else { "" }), ("Route", if relay { "T3 Connect" } else { "Direct" }), ("App version", "Blood Code"), ("Host version", c.server.clone()), ("Error", m.detail.clone()), ("Trace ID", m.trace.clone())]
+    for (k, v) in add { if !v.is_empty() { facts.push((k.clone(), v.clone())) } }
+    .Some(Diagnosis { headline: headline(h, hop, cause, m), retry: if c.phase == "backoff" || (c.phase == "connecting" && c.failed) { c.attempt } else { 0 }, hops, steps: steps_for(h, hop, cause, m, relay), facts, more: if relay || cause == "session_pending" { "$HELP${help_for(hop, cause, m)}" } else { "" } })
+}
+
+/// One plain text for a report.
+pub fn diagnosis_text(h: str, d: Diagnosis) -> str {
+    let out = "T3 Code connection to $h: ${d.headline}\n\n"
+    for x in d.hops { out.push("${x.name}: ${match x.state { "ok" => "ok", "failed" => "FAILED", _ => "not checked" }}\n") }
+    out.push("\n")
+    for (k, v) in d.facts { out.push("$k: $v\n") }
+    if !d.more.is_empty() { out.push("\nMore info: ${d.more}\n") }
+    out.trim()
+}
+
+/// The state in a few words, as T3 Code writes it beside a machine.
+pub fn conn_status(c: Conn, offline: bool) -> str {
+    let why = if c.failed { c.miss.detail.clone() } else { "" }
+    if c.phase == "up" { return "Connected" }
+    if offline { return "Offline" }
+    match c.phase {
+        "" => "Available",
+        "blocked" => if c.miss.reason == "unsupported" { "Client not supported" } else if why.is_empty() { "Connection failed" } else { "Connection failed. Reason: $why" },
+        _ => if c.miss.reason == "approval-pending" && c.failed { why } else if c.phase == "connecting" && !c.failed && c.attempt <= 1 { "Connecting..." } else if why.is_empty() { "Reconnecting..." } else { "Failed to connect. Reconnecting... Reason: $why" },
+    }
+}
+
+/// The colour of its dot: the class, and the class of what pulses behind it.
+pub fn conn_dot(c: Conn, offline: bool) -> (str, str) {
+    if c.phase == "up" { ("bg-success", "") } else if offline || c.phase.is_empty() { ("bg-muted-foreground/40", "") } else if c.phase == "blocked" { (if c.miss.reason == "unsupported" { "bg-muted-foreground/40" } else { "bg-destructive" }, "") } else { ("bg-warning", "bg-warning/60 duration-2000") }
+}
+
+pub fn v_conn_dot(c: Conn, offline: bool) -> str {
+    let (dot, ping) = conn_dot(c, offline)
+    let said = conn_status(c, offline)
+    "<button type=\"button\" aria-label=\"${esc(said)}\" title=\"${esc(said)}\" class=\"relative flex size-3 shrink-0 cursor-help items-center justify-center rounded-full outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\">${if ping.is_empty() { "" } else { "<span class=\"absolute inline-flex h-full w-full motion-safe:animate-status-ping rounded-full $ping\"></span>" }}<span class=\"relative inline-flex size-2 rounded-full $dot\"></span></button>"
+}
+
+// What happens to a connection
+
+/// How long to wait after so many failures in a row: twice as long each time up to five minutes, with a spread so that many devices do not return at once.
+pub fn retry_wait(fails: i64, now: i64) -> i64 {
+    let top: i64 = 1000
+    for _i in 0..(if fails < 0 { 0 } else if fails > 9 { 9 } else { fails }) { top = top * 2 }
+    if top > 300000 { top = 300000 }
+    top / 2 + top / 2 * (now % 1000) / 1000
+}
+
+pub fn Conn.trying(mut c: Conn, now: i64) {
+    if c.phase != "connecting" && c.phase != "backoff" && c.phase != "blocked" { c.since = now }
+    c.phase = "connecting"
+    c.attempt += 1
+    c.retry_at = 0
+    if c.away == 0 { c.away = now }
+}
+
+pub fn Conn.opened(mut c: Conn, now: i64) { c.phase = "up"; c.failed = false; c.miss = Miss.default(); c.retry_at = 0; c.up_at = now; c.since = now; c.away = 0 }
+
+/// A live connection ended. The first loss is tried again almost at once.
+pub fn Conn.ended(mut c: Conn, now: i64) -> i64 {
+    if c.phase == "up" && now - c.up_at >= 30000 { c.fails = 0; c.attempt = 0; c.waits = 0 }
+    let wait: i64 = if c.fails == 0 { 200 } else { retry_wait(c.fails + 1, now) }
+    c.phase = "backoff"
+    c.fails += 1
+    c.since = now
+    if c.away == 0 { c.away = now }
+    c.retry_at = now + wait
+    wait
+}
+
+/// An attempt failed. How long until the next, or -1 when it waits for the reader.
+pub fn Conn.missed(mut c: Conn, m: Miss, now: i64) -> i64 {
+    c.miss = m.clone()
+    c.failed = true
+    c.retry_at = 0
+    if m.held { c.phase = "blocked"; return -1 }
+    c.phase = "backoff"
+    let wait: i64 = 4000
+    if m.reason == "approval-pending" { c.waits += 1 }
+    if m.reason != "approval-pending" || c.waits > 75 { c.fails += 1; let next = retry_wait(c.fails, now); wait = if m.reason == "approval-pending" && next < 4000 { 4000 } else { next } }
+    c.retry_at = now + wait
+    wait
+}
+
+pub fn App.conn_of(s: App, host: str) -> Conn { let id = if host.is_empty() { s.machine_id() } else { host.clone() }; s.connect.all.get(id) ?? Conn.default() }
+
+/// The connection of a machine that is watched but not in use, told what happened to it.
+pub fn App.conn_far(mut s: App, id: str, what: str, raw: str) {
+    let c = s.connect.all.get(id) ?? Conn.default()
+    let name = s.machine_name(id)
+    match what {
+        "try" => c.trying(s.now),
+        "up" => c.opened(s.now),
+        "off" => { c = Conn.default() },
+        _ => { if raw.is_empty() { let _ = c.ended(s.now) } else { let _ = c.missed(miss_of(raw, name), s.now) } },
+    }
+    s.connect.all.insert(id.clone(), c)
+}
+
+/// When a machine that is only watched is tried again.
+pub fn App.conn_next(mut s: App, id: str, at: i64) { let c = s.connect.all.get(id) ?? return; if c.retry_at > 0 { c.retry_at = at; s.connect.all.insert(id.clone(), c) } }
+
+/// True when the event was about a connection.
+pub fn App.connect_event(mut s: App, name: str, id: str, value: str) -> bool {
+    let at = if id.is_empty() { s.machine_id() } else { id.clone() }
+    let c = s.connect.all.get(at) ?? Conn.default()
+    match name {
+        "conn-try" => { c.trying(s.now); s.connect.all.insert(at, c) },
+        "conn-up" => { c.opened(s.now); s.connect.all.insert(at, c); s.connect.offline = false },
+        "conn-lost" => { let wait = c.ended(s.now); s.connect.all.insert(at, c); s.lost = true; s.dom.tell('J', "redial", "$wait") },
+        "conn-miss" => {
+            let wait = c.missed(miss_of(value, s.machine_name(at)), s.now)
+            s.connect.all.insert(at, c)
+            s.lost = true
+            if wait >= 0 { s.dom.tell('J', "redial", "$wait") }
+        },
+        "conn-net" => { s.connect.offline = value == "off"; if value == "on" { s.conn_retry(at, false) } },
+        // The reader is back after a while: what waits is tried at once.
+        "conn-wake" => { if c.phase == "backoff" || c.phase == "blocked" { s.conn_retry(at, false) } },
+        "conn-retry" => s.conn_retry(at, true),
+        "conn-more" => { s.connect.open = if s.connect.open == at { "" } else { at } },
+        "conn-copy" => { let h = s.machine_name(at); if diagnose(c, s.connect.offline, h) is .Some(d) { s.dom.tell('Y', diagnosis_text(h, d), ""); s.say("Copied.") } },
+        "conn-drop" => s.dom.tell('J', "machineOff", at),
+        // The main button of an open dialog.
+        "layer-key" => { if !s.kit.layer.starts_with("conn:") { return false }; if id == "Enter" { s.connect_enter() } },
+        _ => { return s.guest_event(name, id, value) || s.account_event(name, id, value) || s.link_event(name, id, value) },
+    }
+    true
+}
+
+pub fn App.conn_retry(mut s: App, id: str, asked: bool) {
+    let c = s.connect.all.get(id) ?? Conn.default()
+    if c.phase == "up" || (c.phase == "connecting" && !asked) { return }
+    c.fails = 0
+    c.waits = 0
+    if c.phase == "blocked" || c.phase == "backoff" { c.phase = "connecting"; c.retry_at = 0 }
+    s.connect.all.insert(id.clone(), c)
+    if id == s.machine_id() { s.dom.tell('J', "redial", "0") } else { let k = s.link_of(id); if k != std.u64.MAX { s.fleet.links[k].tries = 0; if s.fleet.links[k].tie == .Off { s.fleet.links[k].again = s.now } } }
+}
+
+// The row above the message box
+
+/// Says that the machine in use is away, after a moment, so a short break shows nothing.
+pub fn App.v_conn(s: App) -> str {
+    if s.machines.list.is_empty() && s.machine_id().is_empty() { return "" }
+    let id = s.machine_id()
+    let c = s.conn_of("")
+    if c.phase.is_empty() || c.phase == "up" { return "" }
+    let approve = c.failed && c.miss.reason == "approval-pending"
+    let again = !s.connect.offline && c.phase != "blocked"
+    if again && !approve && s.now - c.since < 2000 { return "" }
+    let name = esc(s.machine_name(id))
+    let title = if approve { "$name is waiting to approve this device" } else if again { "$name is reconnecting" } else { "$name is offline" }
+    let about = if approve { c.miss.detail.clone() } else if diagnose(c, s.connect.offline, s.machine_name(id)) is .Some(d) { d.headline.clone() } else if c.failed { c.miss.detail.clone() } else { "" }
+    let off = c.away > 0 && s.now - c.away >= 20000 && !s.machine_local(id)
+    let acts = "${if off { v_button("ghost:xs", "conn-drop", id, "title=\"Hide this server's threads. Switch it on again in Environments.\"", "Disconnect server") } else { "" }}${v_button("ghost:xs", "conn-retry", id, if c.phase == "connecting" && !c.failed { "disabled=\"\"" } else { "" }, if again { "Retry now" } else { "Reconnect" })}"
+    v_banner(if c.phase == "blocked" && c.miss.reason != "unsupported" { "error" } else { "warning" }, icon("wifi-off", ""), title, about, acts)
+}
+
+/// True for the machine this app runs on, which cannot be switched off here.
+pub fn App.machine_local(s: App, id: str) -> bool { for m in s.machines.list { if m.id == id { return m.about == "This device" } }; false }
+
+
+// T3 Code's row on top of the message box, for whoever has something to say there.
+
+priv const B_ATT: str = "mx-auto -mb-[calc(1rem+1px)] w-[calc(100%-2*var(--chat-composer-drawer-inset))] [&amp;:has(+[data-slot=composer-banner-attachment])]:[--chat-composer-attached-seam:transparent] [&amp;+[data-slot=composer-banner-attachment]_[data-composer-banner-surface=attached]]:before:rounded-none [&amp;+[data-slot=composer-banner-attachment]_[data-composer-banner-surface=attached]]:before:border-t-0 [&amp;+[data-slot=composer-banner-attachment]_[data-composer-banner-surface=attached]]:[--composer-banner-corner-top:var(--control-radius)] transition-opacity duration-150 ease-out starting:opacity-0 motion-reduce:transition-none"
+priv const B_FACE: str = "[--chat-composer-attached-surface:var(--chat-composer-glass-surface,var(--card))] dark:[--chat-composer-attached-surface:var(--chat-composer-glass-surface,var(--surface-raised))] [html[data-theme-id]_&amp;]:[--chat-composer-attached-surface:var(--app-theme-surface-raised)] relative isolate border-0 bg-transparent shadow-none [--chat-composer-attached-tint:transparent]"
+priv const B_PLAIN: str = "[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--contrast-foreground)_8%,transparent))] dark:[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--color-white)_5%,transparent))] [html[data-theme-id]_&amp;]:[--chat-composer-attached-outline:var(--chat-composer-outline,var(--app-theme-toolbar-border))] dark:[html[data-theme-id]:not([data-theme-id=t3-chat])_&amp;]:[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--app-theme-input)_30%,var(--background)))] dark:[html[data-theme-id=t3-chat]_&amp;]:[--chat-composer-attached-outline:#241e28]"
+priv const B_ERROR: str = "[--chat-composer-attached-outline:color-mix(in_srgb,var(--error)_32%,transparent)] [--chat-composer-attached-tint:color-mix(in_srgb,var(--error)_8%,transparent)]"
+priv const B_WARN: str = "[--chat-composer-attached-outline:color-mix(in_srgb,var(--warning)_28%,transparent)] [--chat-composer-attached-tint:color-mix(in_srgb,var(--warning)_8%,transparent)]"
+priv const B_ROOT: str = "[--chat-composer-attachment-overlap:calc(1rem+1px)] before:rounded-t-2xl before:mask-t-from-transparent before:mask-t-from-4 before:mask-t-to-black before:mask-t-to-4 before:pointer-events-none before:absolute before:inset-0 before:-z-1 before:border before:border-(--chat-composer-attached-outline) before:bg-(--chat-composer-attached-surface)/(--glass-opacity) before:bg-linear-to-b before:from-(--chat-composer-attached-tint) before:to-(--chat-composer-attached-tint) before:glass-backdrop before:shadow-composer dark:before:shadow-composer-dark dark:supports-[(backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px))]:before:bg-composer-seam-above not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:before:bg-(--chat-composer-attached-surface) min-w-0 px-1 py-(--composer-banner-padding-block) after:block after:h-(--chat-composer-attachment-overlap) text-xs/4 [--composer-banner-corner-top:var(--radius-xl)] [--composer-banner-icon-column:--spacing(7)] [--composer-banner-padding-block:--spacing(1.25)] sm:[--composer-banner-icon-column:--spacing(6)] @container [&amp;&gt;[data-composer-banner-row]:first-child&gt;[data-slot=composer-banner-actions]&gt;[data-slot=button]:last-child]:rounded-se-(--composer-banner-corner-top)"
+priv const B_ROW: str = "group/banner-row min-h-(--composer-banner-icon-column) w-full min-w-0 items-center gap-x-1 text-start flex flex-wrap *:data-[slot=composer-banner-content]:max-w-[calc(100%-var(--composer-banner-icon-column)-var(--spacing))] *:data-[slot=composer-banner-content]:grow"
+priv const B_ICON: str = "col-start-1 row-start-1 flex w-(--composer-banner-icon-column) min-w-0 flex-none items-center justify-center text-muted-foreground [&amp;&gt;svg]:size-3 h-(--composer-banner-icon-column) self-start"
+
+/// `look` is default, warning or error. A cut text is whole when pointed at.
+pub fn v_banner(look: str, mark: str, title: str, about: str, acts: str) -> str {
+    let edge = match look { "error" => B_ERROR, "warning" => B_WARN, _ => B_PLAIN }
+    let more = if about.is_empty() { "" } else { "<span title=\"${esc(about)}\" class=\"w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only\">${esc(about)}</span>" }
+    "<div data-slot=\"composer-banner-attachment\" data-composer-banner-stack=\"true\" class=\"$B_ATT\"><div data-composer-banner-surface=\"attached\" data-variant=\"$look\" data-slot=\"composer-banner\" data-composer-banner-width=\"fill\"${if look == "default" { "" } else { " role=\"alert\"" }} class=\"$B_FACE $edge $B_ROOT\"><div class=\"$B_ROW\" data-composer-banner-row=\"true\" data-composer-banner-layout=\"wrap-actions\"><span aria-hidden=\"true\" data-slot=\"composer-banner-icon\" class=\"$B_ICON\">$mark</span><span data-slot=\"composer-banner-content\" class=\"col-start-2 row-start-1 flex min-w-0 gap-1 items-baseline whitespace-nowrap\"><span class=\"min-w-0 truncate font-medium leading-7 sm:leading-6\">$title</span>$more</span>${if acts.is_empty() { "" } else { "<span data-slot=\"composer-banner-actions\" class=\"col-start-3 row-start-1 flex flex-wrap items-center justify-end gap-1 min-w-14 sm:min-w-12 ms-auto\">$acts</span>" }}</div></div></div>"
+}
+
+// The details a machine's row unfolds in Settings
+
+pub fn App.v_conn_failure(s: App, id: str) -> str {
+    let c = s.conn_of(id)
+    let h = s.machine_name(id)
+    let .Some(d) = diagnose(c, s.connect.offline, h) else { return "" }
+    let open = s.connect.open == id
+    let left = (c.retry_at - s.now + 999) / 1000
+    let when = if c.retry_at == 0 { "" } else if left > 0 { "retrying in ${left}s" } else { "retrying" }
+    let dot = "<span aria-hidden=\"true\">·</span>"
+    let head = "<div class=\"text-xs\"><p class=\"text-destructive\">${esc(d.headline)}</p><p class=\"flex flex-wrap items-center gap-1 text-muted-foreground\">$when${if !when.is_empty() && c.attempt > 0 { dot } else { "" }}${if c.attempt > 0 { "<span>attempt ${c.attempt}</span>" } else { "" }}${if when.is_empty() && c.attempt == 0 { "" } else { dot }}<button type=\"button\" aria-expanded=\"${yes(open)}\" data-act=\"conn-more\" data-id=\"${esc(id)}\" class=\"inline-flex cursor-pointer items-center gap-0.5 rounded-sm outline-none hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring\">Details${icon("chevron-right", "size-3 transition-transform duration-150 motion-reduce:transition-none${if open { " rotate-90" } else { "" }}")}</button></p></div>"
+    if !open { return head }
+    let hops = ""
+    for x in d.hops { hops.push("<li class=\"flex gap-2 ${if x.state == "failed" { "text-destructive" } else { "text-muted-foreground" }}\"><span aria-hidden=\"true\" class=\"w-3 text-center\">${match x.state { "ok" => "✓", "failed" => "✕", _ => "–" }}</span><span class=\"${if x.state == "ok" { "text-foreground" } else { "" }}\">${esc(x.name)}</span><span>${match x.state { "failed" => "Failed", "ok" => "", _ => "Not checked" }}</span></li>") }
+    let steps = ""
+    for t in d.steps { steps.push("<li>${esc(t)}</li>") }
+    let facts = ""
+    for (k, v) in d.facts { facts.push("<div class=\"contents\"><dt>$k</dt><dd class=\"break-all text-foreground\">${esc(v)}</dd></div>") }
+    let more = if d.more.is_empty() { "" } else { "<a href=\"${esc(d.more)}\" target=\"_blank\" rel=\"noreferrer\" class=\"text-muted-foreground underline underline-offset-2 hover:text-foreground\">More info</a>" }
+    "$head<div class=\"mt-2 grid gap-3 border-t border-border/50 pt-2 text-xs\"><ol class=\"grid gap-0.5\">$hops</ol><div><p class=\"font-medium text-foreground\">What to try</p><ol class=\"list-decimal pl-4 text-muted-foreground\">$steps</ol>$more</div><dl class=\"grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 font-mono text-muted-foreground\">$facts</dl><div class=\"flex flex-wrap gap-2\">${v_button("outline:xs", "conn-retry", id, "", "Retry now")}${v_button("outline:xs", "conn-copy", id, "", "Copy diagnostics")}</div></div>"
+}
+
+/// Says why a machine dropped, once per stall, when it reports one on connecting.
+pub fn App.conn_froze(mut s: App, host: str, stall: str) {
+    let at = json_text(stall, "detectedAt")
+    if at.is_empty() { return }
+    let key = "${if host.is_empty() { s.machine_id() } else { host.clone() }}:$at"
+    if s.connect.froze.contains(key) { return }
+    s.connect.froze.push(key)
+    let name = s.machine_name(host)
+    let load = std.num.parse_f64(json_at(stall, "loadAverage")) ?? 0.0
+    let cores = json_i64(stall, "cpuCount")
+    s.say("$name froze for ${(json_i64(stall, "durationMs") + 500) / 1000}s. ${if load > cores.to_f64() { "Its CPU is overloaded (load ${(load + 0.5).to_i64()} on $cores ${if cores == 1 { "core" } else { "cores" }})." } else { "T3 Code on $name was too busy to answer." }}")
+}
+
+// Dialogs and answers of this area
+
+pub fn App.connect_layer(s: App) -> str { match s.kit.layer { "conn:guest" => s.v_guest_share(), _ => s.link_layer() } }
+
+/// Enter in one of the dialogs.
+priv fn App.connect_enter(mut s: App) {
+    match s.kit.layer { "conn:guest" => { let _ = s.guest_event(if s.connect.guest.step == "created" { "guest-close" } else { "guest-create" }, "", "") }, "conn:relay-client" => { let _ = s.link_event("link-install", "", "") }, _ => {} }
+}
+
+pub fn App.connect_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    match kind { "conn:guest-link" => s.guest_link(raw), _ => s.link_answer(kind, raw) }
+}
+
+/// One of the requests failed. True when its own place says so.
+pub fn App.connect_ended(mut s: App, kind: str, why: str) -> bool {
+    match kind { "conn:guest-link" => s.guest_refused(why), _ => { return s.link_ended(kind, why) } }
+    true
+}

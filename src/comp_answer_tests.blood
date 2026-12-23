@@ -1,0 +1,115 @@
+namespace hemo
+
+priv fn ans_say(mut s: App, v: str) fails { std.json.Bad } { s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"${s.sub}\",\"values\":[$v]}"))? }
+
+priv const ASKS: str = "[{\"id\":\"a\",\"question\":\"Which?\",\"options\":[{\"label\":\"One\"},{\"label\":\"Two\"}]},{\"id\":\"b\",\"question\":\"Where?\",\"options\":[]},{\"id\":\"c\",\"question\":\"Sure?\",\"allowCustomAnswer\":false,\"options\":[{\"label\":\"Yes\"}]}]"
+
+priv fn ans_item(how: str) -> str { "{\"id\":\"q\",\"runId\":\"r\",\"type\":\"user_input_request\",\"ordinal\":2,\"status\":\"$how\",\"requestId\":\"rq\",\"responseMode\":\"message\",\"questions\":$ASKS}" }
+
+priv fn ans_shot(items: str) -> str { "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:00.000Z\"}],\"turnItems\":[$items]}}" }
+
+/// A client whose thread has a draft of its own when the question arrives.
+priv fn ans_on() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"T\",\"status\":\"idle\"},{\"id\":\"u\",\"projectId\":\"p\",\"title\":\"U\"}]}}]}"))?
+    s.event("open", "t", "")
+    ans_say(mut s, ans_shot("{\"id\":\"m\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"}"))?
+    s.event("draft", "", "my own words")
+    ans_say(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":${ans_item("waiting")}}}")?
+    s
+}
+
+priv fn ans_out(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn ans_file(mut s: App, key: str) {
+    s.event("menus-held", "", "[{\"key\":\"$key\",\"name\":\"$key.txt\",\"mime\":\"text/plain\",\"size\":9,\"url\":\"\"}]")
+    s.event("menus-held-up", key, "up-$key")
+}
+
+test "each question carries its own words and files, and the reader's draft waits" {
+    let s = ans_on()?
+    assert s.asking() && s.draft.is_empty() && s.v_hint().starts_with("Type your own answer")
+    ans_file(mut s, "f1")
+    s.event("draft", "", "see this")
+    s.event("send", "", "")
+    assert s.talk.ask.at == 1 && s.menus.held.is_empty() && s.draft.is_empty() && s.v_hint() == "Type your answer"
+    // A file alone answers a question without choices.
+    assert s.v_ask_send().contains("disabled=\"\"")
+    ans_file(mut s, "f2")
+    assert !s.v_ask_send().contains("<button type=\"submit\" class=\"inline-flex\" disabled")
+    s.event("send", "", "")
+    assert s.talk.ask.at == 2 && s.v_hint() == "Choose an option above" && !s.ask_takes_files()
+    s.event("talk-ask-previous", "", "")
+    assert s.menus.held.len() == 1 && s.menus.held[0].key == "f2"
+    s.event("send", "", "")
+    s.event("talk-pick", "Yes", "")
+    let _ = ans_out(mut s)
+    s.event("send", "", "")
+    let out = ans_out(mut s)
+    assert out.contains("\"answers\":{\"a\":\"see this\",\"b\":\"\",\"c\":\"Yes\"}")
+    assert out.contains("\"attachmentsByQuestionId\":{\"a\":[{\"type\":\"file\",\"id\":\"up-f1\"") && out.contains("\"b\":[{\"type\":\"file\",\"id\":\"up-f2\"")
+    assert s.v_ask_send().contains("Submitting...")
+    ans_say(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":${ans_item("completed")}}}")?
+    assert !s.asking() && s.draft == "my own words" && s.menus.held.is_empty()
+}
+
+test "a question that ends without an answer gives back what was written" {
+    let s = ans_on()?
+    s.event("draft", "", "half an answer")
+    ans_file(mut s, "f1")
+    // Another thread in between changes nothing.
+    s.event("open", "u", "")
+    assert s.draft.is_empty() && s.menus.held.is_empty()
+    s.event("open", "t", "")
+    ans_say(mut s, ans_shot(ans_item("waiting")))?
+    assert s.asking() && s.draft == "half an answer" && s.menus.held.len() == 1
+    assert s.keep_json().contains("my own words") && s.keep_json().contains("half an answer")
+    ans_say(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":${ans_item("cancelled")}}}")?
+    assert s.draft == "my own words\n\nhalf an answer" && s.menus.held.len() == 1
+}
+
+test "picking an option sets typed words aside" {
+    let s = ans_on()?
+    s.event("draft", "", "or maybe")
+    s.event("talk-pick", "Two", "")
+    assert s.draft.is_empty() && s.talk.ask.picks.lookup("a") == .Some(["Two"])
+    let .Some(b) = s.menus.aid.boxes.get_view("t") else { assert false; return }
+    assert b.draft == "my own words\n\nor maybe"
+}
+
+test "an answer that did not arrive stays, and a gone agent takes none" {
+    let s = ans_on()?
+    s.talk.ask.at = 0
+    for i in 0..3 { let q = s.talk.ask.list[i].id.clone(); s.talk.ask.picks.insert(q, ["Yes"]) }
+    s.ask_turn(2)
+    s.ask_next()
+    assert s.talk.ask.sent
+    s.ask_refused("comp:answer:rq", "No room")
+    assert !s.talk.ask.sent && s.asking() && ans_out(mut s).contains("runtime-request.respond")
+    s.ask_heard("{\"id\":\"rq\",\"responseCapability\":{\"type\":\"not_resumable\",\"reason\":\"gone\"}}")
+    s.ask_next()
+    assert !s.talk.ask.sent && s.v_ask().contains("cursor-not-allowed")
+}
+
+test "what counts as an answer follows what the question asks for" {
+    let none: Vec<str> = []
+    let q = Question { id: "q", head: "", text: "", many: true, optional: false, must: true, least: 2, counted: true, custom: true, seed: "", seeded: false, choices: [Offer { label: "A", about: "", value: "A", look: "" }] }
+    assert answer_of(q, .Some("words"), none, 0, false).is_empty()
+    assert answer_of(q, .None, ["A"], 0, false).is_empty() && answer_of(q, .None, ["A", "B"], 0, false) == "[\"A\",\"B\"]"
+    q.must = false
+    q.counted = false
+    assert answer_of(q, .None, none, 0, false) == "[]" && answer_of(q, .Some(" x "), none, 0, false) == "\"x\""
+    assert answer_of(q, .None, ["A"], 1, true).is_empty()
+    q.many = false
+    assert answer_of(q, .None, none, 0, false).is_empty() && answer_of(q, .None, none, 1, false) == "\"\""
+    let link = "[Boat](t3-context://v1/thread/thread_1) and [L1](t3-context://v1/terminal/terminal_1)"
+    let said = reader_text(link, ["{\"kind\":\"thread\",\"contextId\":\"thread_1\",\"environmentId\":\"e\",\"threadId\":\"x\"}", "{\"kind\":\"terminal\",\"contextId\":\"terminal_1\",\"terminalLabel\":\"zsh\",\"lineStart\":3,\"lineEnd\":3,\"text\":\"ls\"}"])
+    assert said.starts_with("[Boat](t3-thread://v2/e/x) and [Terminal: L1; ref=terminal_1]") && said.contains("terminal: zsh\n3 | ls\n</context>")
+}

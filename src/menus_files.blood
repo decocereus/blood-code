@@ -1,0 +1,279 @@
+/// Files and pictures added to a message: they go to the server at once and leave with the message.
+namespace hemo
+
+/// `up` is the server's id for it once it is there. `key` is this page's, `seen` that its chip has reached the draft.
+pub struct Held { key: str, name: str, mime: str, size: i64, url: str, image: bool, chip: bool, seen: bool, up: str
+    /// How much of it is there in percent, -1 while nobody knows, and why it did not get there.
+    pct: i64, bad: str
+    /// For a captured window: which one, and what it says in words. The server takes it as it is.
+    source: str
+}
+
+const HELD_MOST: u64 = 100
+
+priv fn takes_image(mime: str) -> bool { mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp" }
+
+pub fn size_name(n: i64) -> str {
+    if n < 1048576 { return "${if n < 1024 { 1 } else { (n + 512) / 1024 }} KB" }
+    let tenths = (n * 10 + 524288) / 1048576
+    if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+}
+
+priv fn Held.kind(h: Held) -> str { if h.image { "image" } else { "file" } }
+
+/// The link that stands for it in the message.
+priv fn Held.raw(h: Held) -> str {
+    let label = h.name.replace("[", " ").replace("]", " ").replace("\\", " ")
+    "${if h.image { "!" } else { "" }}[$label](t3-context://v1/${h.kind()}/${h.kind()}_${h.key})"
+}
+
+pub fn App.held_at(s: App, key: str) -> u64 {
+    for i in 0..s.menus.held.len() { if s.menus.held[i].key == key { return i } }
+    std.u64.MAX
+}
+
+/// Takes what was picked, pasted or dropped: a list of {key, name, mime, size, url}.
+priv fn App.hold(mut s: App, json: str, way: str) fails { std.json.Bad } {
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    // Files stand before pictures in the text, in the order they came.
+    let chips = ""
+    let shots = ""
+    let said = !s.draft.trim().is_empty() || s.asking()
+    let shut = s.asking() && !s.ask_takes_files()
+    let told = false
+    while list.next_elem()? is .Some(f) {
+        let mime = lower(f.str_or("mime", "")?)
+        let h = Held { key: f.str_or("key", "")?, name: f.str_or("name", "file")?, mime: if mime.is_empty() { "application/octet-stream" } else { mime.clone() }, size: f.i64_or("size", 0)?, url: f.str_or("url", "")?, image: takes_image(mime), chip: false, seen: false, up: "", pct: -1, bad: "", source: capture_of(f)? }
+        if !h.source.is_empty() && (s.menus.held.len() >= HELD_MOST || h.size == 0 || h.size > 10485760) { s.dom.tell('J', "capture-no", h.key); continue }
+        if shut && h.source.is_empty() { if !told { told = true; s.work_tell("This question cannot accept attachments.", "error") }; s.dom.tell('J', "drop-file", h.key); continue }
+        if s.menus.held.len() >= HELD_MOST { s.say("You can attach up to $HELD_MOST files per message."); break }
+        if h.size == 0 { s.say("'${h.name}' is empty or could not be read."); continue }
+        if h.image && h.size > 10485760 { s.dom.tell('J', "file-no", "${h.key}\n'${h.name}' is too large to attach, even after compression."); continue }
+        if !h.image { let no = s.file_refused(h.name, h.size, way); if !no.is_empty() { s.dom.tell('J', "file-no", "${h.key}\n$no"); continue } }
+        if s.held_found(h) { continue }
+        let marks = s.annotated(h.key)
+        h.chip = marks || !h.image || (said && h.source.is_empty())
+        if h.chip && !marks {
+            let raw = h.raw()
+            let part = "{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(p_menus_token(raw, "${if h.image { "Image" } else { "File" }} attachment, ${h.name}, ${size_name(h.size)}", "--context-chip-accent:currentColor", icon(if h.image { "image" } else { "paperclip" }, ""), h.name))}}"
+            if h.image { shots.push("${if shots.is_empty() { "" } else { "," }}$part") } else { chips.push("${if chips.is_empty() { "" } else { "," }}$part") }
+        }
+        let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+        if shut { s.hold_aside(h) } else { s.menus.held.push(move h) }
+    }
+    if !chips.is_empty() && !shots.is_empty() { chips.push(",") }
+    if !chips.is_empty() || !shots.is_empty() { s.dom.tell('J', "put-all", "[$chips$shots]"); for i in 0..s.menus.held.len() { if s.menus.held[i].up.is_empty() { s.held_told(i) } } }
+}
+
+/// The files of a message that came back are here again.
+pub fn App.held_back(mut s: App, json: str) fails { std.json.Bad } {
+    s.menus.aid.busy -= 1
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(f) {
+        let mime = f.str_or("mime", "")?
+        let h = Held { key: f.str_or("key", "")?, name: f.str_or("name", "file")?, mime: mime.clone(), size: f.i64_or("size", 0)?, url: f.str_or("url", "")?, image: takes_image(mime), chip: false, seen: false, up: "", pct: -1, bad: "", source: "" }
+        h.chip = s.draft.contains("_${h.key})")
+        h.seen = h.chip
+        let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+        s.menus.held.push(move h)
+    }
+}
+
+/// The files of the message go to the machine that is in use now.
+pub fn App.held_again(mut s: App) {
+    for i in 0..s.menus.held.len() {
+        s.menus.held[i].up = ""
+        s.held_lift(i)
+    }
+}
+
+/// Asks where one file can be sent.
+pub fn App.held_lift(mut s: App, i: u64) {
+    s.menus.held[i].bad = ""
+    s.menus.held[i].pct = -1
+    s.held_told(i)
+    let h = s.menus.held[i].clone()
+    let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+}
+
+/// The server said where to send one.
+pub fn App.held_url(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let key = kind[9..kind.len()].clone()
+    if s.held_at(key) == std.u64.MAX && !s.box_has(key) { return }
+    s.dom.tell('J', "upload", "{\"key\":${quote(key)},\"id\":${quote(v.str_or("attachmentId", "")?)},\"url\":${quote(v.str_or("relativeUrl", "")?)}}")
+}
+
+pub fn App.let_go(mut s: App, key: str) {
+    let i = s.held_at(key)
+    if i == std.u64.MAX { return }
+    let up = s.menus.held[i].up.clone()
+    s.menus.held.retain { h => h.key != key }
+    if !up.is_empty() { let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(up)}}") }
+    s.dom.tell('J', "drop-file", key)
+}
+
+pub fn App.files_held_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menus-held" => { let _ = try { s.hold(value, id)?; true } catch { std.json.Bad { .. } => false } },
+        "menus-held-up" => {
+            let i = s.held_at(id)
+            if i == std.u64.MAX { if s.box_up(id, value) { return true }; let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(value)}}"); return true }
+            s.menus.held[i].up = value.clone()
+            s.held_told(i)
+            if s.menus.sending && s.held_ready() { s.menus.sending = false; s.submit(); s.key_sent() }
+        },
+        "menus-held-bad" => s.held_failed(id, value),
+        "menus-other" => { s.menus.alternate = true; s.submit(); if !s.menus.sending { s.menus.alternate = false } },
+        "menus-check" => s.held_check(),
+        "menus-held-off" => { if s.draft.contains("_$id)") { s.show_layer("menus:unhold", id); s.menus.focus = "@first" } else { s.let_go(id) } },
+        "menus-peek" => { let i = s.held_at(id); if i != std.u64.MAX && !s.menus.held[i].image { let h = s.menus.held[i].clone(); s.peek_open(id, h.name, h.mime, h.size, "", id) } else { s.show_layer("menus:peek", id) } },
+        "menu-attach" => { s.menus_open("menus:attach", ""); s.menus.focus = "" },
+        "menus-attach" => { s.menus_close(); if id == "files" { s.dom.tell('J', "pick-files", "") } else if id == "folder" { s.dom.tell('J', "desk-pick-put", s.talk_root()) } else { s.secret_open() } },
+        _ => { return false },
+    }
+    true
+}
+
+/// A file whose chip was deleted from the draft is not part of the message any more.
+pub fn App.held_check(mut s: App) {
+    let gone: Vec<str> = []
+    for i in 0..s.menus.held.len() {
+        if !s.menus.held[i].chip { continue }
+        if s.draft.contains("_${s.menus.held[i].key})") { s.menus.held[i].seen = true } else if s.menus.held[i].seen && (!s.menus.held[i].image || s.annotated(s.menus.held[i].key)) { gone.push(s.menus.held[i].key.clone()) }
+    }
+    for k in gone { s.let_go(k) }
+}
+
+pub fn App.held_ready(s: App) -> bool { if s.menus.aid.busy > 0 { return false }; for h in s.menus.held { if h.up.is_empty() { return false } }; true }
+
+/// The attachments of the message about to leave, and the records its links need as a field after a comma.
+pub fn App.held_json(s: App) -> str { held_list(s.menus.held) }
+
+pub fn held_list(list: Vec<Held>) -> str {
+    let out = ""
+    for h in list { out.push("${if out.is_empty() { "" } else { "," }}{\"type\":\"${h.kind()}\",\"id\":${quote(h.up)},\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}${if h.source.is_empty() { "" } else { ",\"source\":${h.source}" }}}") }
+    "[$out]"
+}
+
+pub fn App.message_context(s: App, message: str) -> str {
+    let list: Vec<str> = []
+    for r in s.menus.fill.refs { if message.contains("/${field(r, "contextId")})") && !list.contains(r) { list.push(r.clone()) } }
+    for h in s.menus.held {
+        let id = "${h.kind()}_${h.key}"
+        if message.contains("/$id)") || (s.annotated(h.key) && message.contains("/preview-annotation_${h.key})")) { list.push("{\"version\":1,\"kind\":\"${h.kind()}\",\"contextId\":\"$id\",\"label\":${quote(h.name)},\"attachmentId\":${quote(h.up)},\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}") }
+    }
+    if list.is_empty() { return "" }
+    let out = ""
+    for r in list { out.push("${if out.is_empty() { "" } else { "," }}$r") }
+    ",\"context\":{\"version\":1,\"records\":[$out]}"
+}
+
+/// True when there is nothing to send.
+pub fn App.nothing(s: App) -> bool { s.draft.trim().is_empty() && s.menus.held.is_empty() && s.menus.aid.busy == 0 }
+
+/// The message left: what it carried is no longer the draft's.
+pub fn App.held_sent(mut s: App) { s.menus.sent = std.mem.replace(mut s.menus.held, []); s.menus.sending = false; s.menus.sent_refs = std.mem.replace(mut s.menus.fill.refs, []); s.menus.fill.fresh = false; s.menus.alternate = false; s.menus.aid.born = ""; s.dom.tell('J', "drop-files", "") }
+
+/// The new thread was refused: its message comes back.
+pub fn App.launch_failed(mut s: App) {
+    s.menus.held = std.mem.replace(mut s.menus.sent, [])
+    s.menus.fill.refs = std.mem.replace(mut s.menus.sent_refs, [])
+    s.dom.tell('J', "undraft", "")
+}
+
+/// A thread with uploads needs its id before it exists, so the files can move to it. The first file's id is as good as any.
+pub fn App.launch_id(s: App) -> str { "${if s.menus.grp.join.is_empty() { "" } else { ",\"group\":${s.menus.grp.join}" }}${if !s.menus.aid.born.is_empty() { ",\"threadId\":${quote(s.menus.aid.born)}" } else if s.menus.held.is_empty() { "" } else { ",\"threadId\":\"thread_${s.menus.held[0].key}\"" }}" }
+
+/// A message with its links read as their names, for a thread's first title.
+pub fn said_plain(text: str) -> str {
+    let out = text.clone()
+    while true {
+        let mid = out.find("](t3-context://") ?? out.len()
+        if mid == out.len() { return out }
+        let from = out[0..mid].rfind("[") ?? mid
+        let to = out.find_from(")", mid) ?? out.len()
+        if from == mid || to == out.len() { return out }
+        let start = if from > 0 && out[from - 1..from] == "!" { from - 1 } else { from }
+        out = "${out[0..start]}${out[from + 1..mid]}${out[to + 1..out.len()]}"
+    }
+    out
+}
+
+/// A group without a picture of its own shows only its name.
+pub fn group_head(html: str) -> str {
+    let end = html.find("size-4 shrink-0\"></span>") ?? html.len()
+    if end == html.len() { return html.clone() }
+    let at = html[0..end].rfind("<span") ?? end
+    "${html[0..at]}${html[end + 24..html.len()]}"
+}
+
+/// How a message for a running thread goes out: at once as steering, or after the run. `;` more fields for the command.
+pub fn App.delivery(s: App) -> str {
+    let i = s.thread_at(s.open)
+    let fresh = if s.menus.fill.fresh { ",\"freshContext\":true" } else { "" }
+    let model = s.sown()
+    let queue = s.menus.follow == "queue"
+    if i == std.u64.MAX || s.threads[i].run.is_empty() { return "$fresh$model,\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}" }
+    if !s.talk.steers || queue != s.menus.alternate { return "$model,\"dispatchMode\":{\"type\":\"queue_after_active\"}" }
+    "$model,\"deliveryIntent\":\"steer\",\"dispatchMode\":{\"type\":\"start_immediately\"}"
+}
+
+priv fn capture_of(f: std.json.Cursor) -> str fails { std.json.Bad } { f.str_or("source", "")? }
+
+// Drawing
+
+/// The pictures above the draft.
+pub fn App.v_held(s: App) -> str {
+    let out = ""
+    for h in s.menus.held { if h.image || !h.source.is_empty() { out.push(s.v_tile(h)) } }
+    out.push(s.v_prep())
+    out.push(s.v_coming())
+    if out.is_empty() { "" } else { "<div class=\"mb-3 flex max-w-full gap-2 flex-wrap\">$out</div>" }
+}
+
+pub fn App.v_unhold(s: App) -> str {
+    let i = s.held_at(s.kit.about)
+    if i == std.u64.MAX { return "" }
+    "<div>${p_menus_back()}${p_menus_confirm("Remove ${s.menus.held[i].name} from the message?", "It is referenced in your text; removing it also removes every reference.")}</div>"
+}
+
+pub fn App.v_attach(s: App) -> str {
+    let rows = ""
+    for id in s.attach_ids() {
+        let row = p_menus_item(id, "@", "${icon(if id == "files" { "file" } else if id == "folder" { "folder" } else { "key-round" }, "")}${if id == "files" { "Files…" } else if id == "folder" { "Folder…" } else { "Secret…" }}").replace("data-act=\"menus-do\"", "data-act=\"menus-attach\"")
+        rows.push(marked(row, "data-hover=\"$id\"${if s.menus.hover == id { " data-highlighted=\"\"" } else { "" }}"))
+    }
+    "<div class=\"z-[130]\" style=\"${s.near(66, .Below, false)}\">${p_menus_popup(rows)}</div>"
+}
+
+pub fn App.v_peek(s: App) -> str {
+    let i = s.held_at(s.kit.about)
+    if i == std.u64.MAX { return "" }
+    "<div class=\"fixed inset-0 z-[130] flex items-center justify-center bg-black/80 p-8\" data-act=\"layer-close\"><img class=\"max-h-full max-w-full rounded-lg object-contain\" alt=\"${esc(s.menus.held[i].name)}\" src=\"${esc(s.menus.held[i].url)}\"></div>"
+}
+
+/// The page with this area's places and buttons in it.
+pub fn menus_frame(page: str) -> str {
+    let box = "<div class=\"relative transition-opacity duration-150\"><div class=\"relative grid"
+    let at = page.find("aria-label=\"Projects\"") ?? page.len()
+    let from = page.find_from("<svg", at) ?? page.len()
+    let to = page.find_from("</svg>", from) ?? page.len()
+    if to < page.len() { return menus_frame("${page[0..at]}data-act=\"menu-scope\"${page[at + 21..from]}<span class=\"contents\" data-r=\"scope\"></span>${page[to + 6..page.len()]}") }
+    // The microphone changes while it records, so it is a region of its own.
+    let ear = page.find("aria-label=\"Start voice input\"") ?? page.len()
+    if ear < page.len() {
+        let open = ear
+        while open > 0 && page.byte(open) != '<' { open -= 1 }
+        let end = page.find_from("</button>", ear) ?? page.len() - 9
+        return menus_frame("${page[0..open]}<span class=\"contents\" data-r=\"mic\"></span>${page[end + 9..page.len()]}")
+    }
+    let page = undo_place(page)
+    page.replace(box, "<div class=\"contents\" data-r=\"held\"></div>$box").replace("aria-label=\"Attach files or a secret\"", "aria-label=\"Attach files or a secret\" data-act=\"menu-attach\"")
+}
+
+/// The sidebar's foot keeps room after its buttons for the word that something can be taken back.
+priv fn undo_place(page: str) -> str {
+    let at = page.find("aria-label=\"Usage\"") ?? page.find("aria-label=\"Issues\"") ?? return page.clone()
+    let end = page.find_from("</ul>", at) ?? return page.clone()
+    "${page[0..end]}<li data-slot=\"sidebar-menu-item\" data-sidebar=\"menu-item\" class=\"group/menu-item relative @container flex min-w-0 flex-1\" data-r=\"undo\"></li>${page[end..page.len()]}"
+}

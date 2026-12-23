@@ -1,0 +1,124 @@
+/// Messages the reader did not write: other agents and automations fold to one line, T3 Code and guests are named.
+namespace hemo
+
+priv const TASK_LEAD: str = "[Triggered by schedule task: "
+priv const ONLY_FILES: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+const TITLE_ASK: str = "media:\u{1c}"
+
+/// `kind` is empty for the reader's own words. `thread` is where an agent wrote from, `task` what an automation runs.
+pub struct Sender { kind: str, text: str, name: str, thread: str, task: str }
+
+pub fn sender_of(raw: str) -> Sender {
+    let out = Sender { kind: "", text: field(raw, "text"), name: "", thread: "", task: field(raw, "scheduledTaskId") }
+    let guest = inner(inner(raw, "context"), "guest")
+    if guest.starts_with("{") { out.kind = "guest"; out.text = field(guest, "text"); out.name = field(guest, "name"); return out }
+    if !out.task.is_empty() { out.kind = "automation"; return out }
+    let agent = field(raw, "createdBy") == "agent"
+    if out.text.starts_with(TASK_LEAD) {
+        let end = out.text.find("]") ?? out.text.len()
+        let rest: str = out.text[std.num.min(end + 1, out.text.len())..out.text.len()].clone().replace("\r\n", "\n")
+        let id = field(raw, "messageId")
+        let ours = id.starts_with("scheduled-task-message:") && (id.ends_with(":scheduled") || id.ends_with(":manual"))
+        if rest.starts_with("\n\n") && (ours || agent) {
+            out.kind = "automation"
+            out.text = rest[2..rest.len()].clone()
+            if ours { let core: str = id[23..id.rfind(":") ?? id.len()].clone(); out.task = core[0..core.rfind(":") ?? core.len()].clone() }
+            return out
+        }
+    }
+    if out.text == ONLY_FILES { out.text = "" }
+    if !agent { return out }
+    if field(raw, "creationSource") == "server" { out.kind = "t3code"; return out }
+    out.kind = "agent"
+    let far = inner(raw, "linkedSender")
+    out.thread = if far.starts_with("{") { field(far, "threadId") } else { field(raw, "senderThreadId") }
+    out.name = field(far, "title").trim().clone()
+    out
+}
+
+/// True when the message at `i` is the reader's own.
+pub fn App.own_words(s: App, i: u64) -> bool { let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return true }; sender_of(f.raw).kind.is_empty() }
+
+/// The sender's title is asked for once when its thread is not in the list.
+pub fn App.sender_heard(mut s: App, raw: str) {
+    let who = sender_of(raw)
+    if who.kind == "automation" && !who.task.is_empty() && !s.media.senders.contains("tasks") { s.media.senders.insert("tasks", ""); s.tasks_needs() }
+    if who.thread.is_empty() || s.thread_at(who.thread) != std.u64.MAX || s.media.senders.contains(who.thread) { return }
+    s.media.senders.insert(who.thread.clone(), "")
+    let _ = s.ask("$TITLE_ASK${who.thread}", "orchestration.getThreadTitles", "{\"threadIds\":[${quote(who.thread)}]}")
+}
+
+/// The names of automations came after the messages they sent.
+pub fn App.sender_tasks(mut s: App) { if s.media.senders.lookup("tasks") is .Some(t) { if t.is_empty() && !s.set_data("tasks").is_empty() { s.sender_named("tasks", "here") } } }
+
+pub fn App.sender_named(mut s: App, thread: str, title: str) {
+    s.media.senders.insert(thread.clone(), title.trim().clone())
+    for i in s.items { if i.kind == "user_message" { s.stale.push(i.id.clone()) } }
+}
+
+/// The words of a message on one line, a reference as its name.
+pub fn said_line(t: str) -> str {
+    let line = ""
+    for l in t.split("\n") { if !l.trim().is_empty() { line = l.trim().clone(); break } }
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let mid = line.find_from("](", at) ?? break
+        let end = line.find_from(")", mid) ?? break
+        let to: str = line[mid + 2..end].clone()
+        let from = line[at..mid].rfind("[") ?? line.len()
+        if from == line.len() || !(to.starts_with("t3-context:") || to.starts_with("/") || to.starts_with("file:")) { out.push(line[at..end + 1].clone()); at = end + 1; continue }
+        out.push(line[at..at + from].clone())
+        out.push(line[at + from + 1..mid].clone())
+        at = end + 1
+    }
+    out.push(line[at..line.len()].clone())
+    out.trim().clone()
+}
+
+/// The one line a folded message shows. `opens`: the label leads to the sender's thread.
+priv fn fold_line(id: str, mark: str, label: str, fits: bool, opens: str, words: str, open: bool) -> str {
+    let look = "shrink-0 text-muted-foreground${if fits { "" } else { " max-w-1/2 truncate" }}"
+    let sign = icon(mark, "size-4 shrink-0 stroke-2 text-muted-foreground")
+    let name = if opens.is_empty() { "$sign<span class=\"$look\" dir=\"auto\">${esc(label)}</span>" } else { "" }
+    let calls = if !opens.is_empty() && words.is_empty() { " aria-label=\"${esc(label)}\"" } else { "" }
+    let fold = "<button type=\"button\" aria-expanded=\"${if open { "true" } else { "false" }}\"$calls data-scroll-anchor-ignore=\"\" data-act=\"talk-more\" data-id=\"${esc(id)}\" class=\"flex min-w-0 items-center gap-1.5 rounded-2xl py-2 pr-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring ${if opens.is_empty() { "w-full pl-3" } else { "flex-1 before:absolute before:inset-0" }}\">$name<span class=\"min-w-0 flex-1 truncate\" dir=\"auto\">${esc(words)}</span>${icon("chevron-down", "size-3.5 shrink-0 text-muted-foreground transition-transform${if open { " rotate-180" } else { "" }}")}</button>"
+    if opens.is_empty() { return fold }
+    "<div class=\"relative flex w-full min-w-0 items-center gap-1.5 pl-3 text-sm\">$sign<button type=\"button\" data-act=\"open\" data-id=\"${esc(opens)}\" title=\"Open thread ${esc(label)}\" class=\"$look relative z-1 cursor-pointer rounded-sm underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring\" dir=\"auto\">${esc(label)}</button>$fold</div>"
+}
+
+/// Folds a message that `html` shows in full. `with` came along and stands inside, over the words.
+pub fn App.folded_said(s: App, id: str, who: Sender, html: str, with: str, note: str) -> str {
+    let open = s.unfolded.contains("row:$id")
+    let task = who.kind == "automation"
+    let label = "Agent"
+    if task { label = "Automation" } else if !who.thread.is_empty() {
+        let k = s.thread_at(who.thread)
+        let known = if k != std.u64.MAX { s.threads[k].title.clone() } else { s.media.senders.lookup(who.thread) ?? "" }
+        if !known.is_empty() { label = known } else if !who.name.is_empty() { label = who.name.clone() }
+    } else if !who.name.is_empty() { label = who.name.clone() }
+    let line = said_line(who.text)
+    if task && !who.task.is_empty() { for (_, t) in json_each(json_at(s.set_data("tasks"), "tasks")) { if json_text(t, "id") == who.task { line = json_text(t, "title") } } }
+    let from = html.find("<div class=\"relative min-w-0 max-w-[80%] rounded-2xl") ?? return html.clone()
+    let foot = html.rfind("<div class=\"flex w-full max-w-[80%] min-w-0 flex-wrap-reverse") ?? return html.clone()
+    let words = html.find_from("<div class=\"relative\" data-user-message-body=", from) ?? return html.clone()
+    // The words end before the five elements around them and the bubble.
+    let end = html[words..foot].rfind("</div></div></div></div></div>") ?? return html.clone()
+    let body = if open { "<div class=\"overflow-hidden rounded-b-2xl\"><div class=\"px-3 pb-3 max-h-96 overflow-auto\">$with${html[words..words + end]}</div></div>" } else { "" }
+    let under = html[foot..html.len()].clone()
+    if !open { under = if note.is_empty() { "</div></div>" } else { "<div class=\"flex w-full max-w-[80%] min-w-0 flex-wrap-reverse items-center justify-end gap-x-2 pe-1\">$note</div></div></div>" } }
+    else if task && !who.task.is_empty() {
+        let row = "<div class=\"flex items-center justify-end gap-x-2 gap-y-0.5 shrink-0\">"
+        under = under.replace(row, "$row<button type=\"button\" data-act=\"page\" data-id=\"settings/scheduled-tasks\" class=\"rounded-sm text-xs text-muted-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring\">Open automation</button>")
+    }
+    let named = html[0..from].clone().replace("<div class=\"group @container", "<div data-user-message-attribution=\"${who.kind}\" class=\"group @container")
+    "$named<div class=\"relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground [&amp;_[data-slot=context-chip]]:[--context-chip-message-ink:var(--context-chip-message)] bg-message${if open { " w-full" } else { "" }}\" data-user-message-bubble=\"\"><h3 class=\"sr-only select-none\">${esc(label)}</h3>${fold_line(id, if task { "calendar-clock" } else { "messages-square" }, label, task || label == "Agent", if task { "" } else { who.thread.clone() }, line, open)}$body</div>$under"
+}
+
+/// The name over a message of T3 Code or a guest, and its colour.
+pub fn named_said(who: Sender, html: str) -> str {
+    let row = "<div class=\"group @container flex flex-col items-end gap-1\">"
+    if who.kind == "t3code" { return html.replace(row, "$row<p class=\"me-1 text-2xs text-muted-foreground/70\" data-user-message-attribution=\"t3code\">Sent by T3 Code</p>").replace(YOU, YOU.replace("You", "T3 Code")) }
+    if who.kind != "guest" { return html.clone() }
+    html.replace(row, "$row<div aria-hidden=\"true\"><p class=\"me-1 text-2xs text-guest-foreground\">${esc(who.name)}</p></div>").replace(YOU, YOU.replace("You", "${esc(who.name)} (guest)")).replace(" bg-message p-3\" data-user-message-bubble", " bg-guest-surface p-3\" data-user-message-bubble")
+}

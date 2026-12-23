@@ -1,0 +1,127 @@
+/// What a thread's card can do about its agent session and, on a fork, about the conversation it came from.
+namespace hemo
+
+/// The provider sessions of the open thread, who is on them, and where a fork merges back to. `busy` is what waits for the server.
+pub struct Leash { sessions: Vec<(str, str)>, lines: Vec<(str, str, str)>, now: str, target: str, busy: str }
+
+pub fn Leash.new() -> Leash { Leash { sessions: [], lines: [], now: "", target: "", busy: "" } }
+
+/// Reads everything the server says about a thread that is opened. `p` is its projection.
+pub fn App.leash_shot(mut s: App, p: str) {
+    let t = Leash.new()
+    let thread = json_at(p, "thread")
+    t.now = unquoted(json_at(thread, "activeProviderThreadId"))
+    if json_text(thread, "lineage.relationshipToParent") == "fork" {
+        t.target = if json_text(thread, "forkedFrom.type") == "run" { json_text(thread, "forkedFrom.threadId") } else { json_text(thread, "lineage.parentThreadId") }
+    }
+    s.menus.leash = move t
+    for (_, x) in json_each(json_at(p, "providerSessions")) { s.leash_session(x) }
+    for (_, x) in json_each(json_at(p, "providerThreads")) { s.leash_line(x) }
+}
+
+/// Reads one event about the open thread.
+pub fn App.leash_heard(mut s: App, what: str, raw: str) {
+    match what {
+        "provider-session.attached" | "provider-session.updated" => s.leash_session(json_at(raw, "event.payload")),
+        "provider-session.detached" => { let id = json_text(raw, "event.payload.providerSessionId"); s.menus.leash.sessions.retain { x => x.0 != id } },
+        "provider-thread.updated" | "provider-thread.created" => s.leash_line(json_at(raw, "event.payload")),
+        _ => { if what.starts_with("thread.") { let now = json_text(raw, "event.payload.activeProviderThreadId"); if !now.is_empty() { s.menus.leash.now = now } } },
+    }
+}
+
+priv fn App.leash_session(mut s: App, x: str) {
+    let id = json_text(x, "id")
+    let status = json_text(x, "status")
+    for i in 0..s.menus.leash.sessions.len() { if s.menus.leash.sessions[i].0 == id { s.menus.leash.sessions[i].1 = status; return } }
+    s.menus.leash.sessions.push((id, status))
+}
+
+priv fn App.leash_line(mut s: App, x: str) {
+    let id = json_text(x, "id")
+    let (app, on) = (json_text(x, "appThreadId"), json_text(x, "providerSessionId"))
+    for i in 0..s.menus.leash.lines.len() { if s.menus.leash.lines[i].0 == id { s.menus.leash.lines[i] = (id, app, on); return } }
+    s.menus.leash.lines.push((id, app, on))
+}
+
+/// Whether an agent session of this thread is there to be disconnected.
+pub fn App.can_detach(s: App) -> bool {
+    let t: view Leash = s.menus.leash
+    let on = ""
+    let known = false
+    for l in t.lines { if !t.now.is_empty() && l.0 == t.now { on = l.2.clone(); known = true } }
+    if !known { for l in t.lines { if on.is_empty() && l.1 == s.open { on = l.2.clone() } } }
+    for x in t.sessions { if (on.is_empty() || x.0 == on) && x.1 != "stopped" && x.1 != "error" { return true } }
+    false
+}
+
+/// The newest turn that can go back to the conversation this fork came from. Nothing while a newer one is at work.
+pub fn App.merge_run(s: App) -> str {
+    let i = s.runs.len()
+    while i > 0 {
+        i -= 1
+        let w: view str = s.runs[i].status
+        if w == "waiting" || w == "completed" { return s.runs[i].id.clone() }
+        if w == "preparing" || w == "starting" || w == "running" { return "" }
+    }
+    ""
+}
+
+/// True when the event was one of these.
+pub fn App.leash_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menus-leash" => { s.menus_open("menus:leash", id); s.menus.focus = "" },
+        "menus-leash-do" => { s.menus_close(); s.menus.focus = ""; s.detach_agent() },
+        "menus-leash-merge" => {
+            let run = s.merge_run()
+            let to = s.menus.leash.target.clone()
+            if run.is_empty() || to.is_empty() || !s.menus.leash.busy.is_empty() { return true }
+            s.menus.leash.busy = "merge"
+            let cmd = s.new_id("hemo-merge")
+            let _ = s.ask("menus:leash-merge:$to", "orchestration.dispatchCommand", "{\"type\":\"thread.merge_back\",\"commandId\":${quote(cmd)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${quote(s.open)},\"targetThreadId\":${quote(to)},\"sourcePoint\":{\"type\":\"run\",\"runId\":${quote(run)}}}")
+        },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn App.detach_agent(mut s: App) {
+    if !s.can_detach() || !s.menus.leash.busy.is_empty() { return }
+    s.menus.leash.busy = "detach"
+    let ids: Vec<str> = []
+    for x in s.menus.leash.sessions { ids.push(x.0.clone()) }
+    for id in ids {
+        let cmd = s.new_id("hemo-detach")
+        let _ = s.ask("menus:leash-detach", "orchestration.dispatchCommand", "{\"type\":\"provider-session.detach\",\"commandId\":${quote(cmd)},\"threadId\":${quote(s.open)},\"providerSessionId\":${quote(id)},\"reason\":\"client-requested\"}")
+    }
+}
+
+/// The server took one of the two, or did not.
+pub fn App.leash_ended(mut s: App, kind: str, failed: bool) {
+    if !kind.starts_with("menus:leash-") { return }
+    s.menus.leash.busy = ""
+    if failed { s.say(if kind == "menus:leash-detach" { "Could not disconnect agent session" } else { "Could not merge back" }); return }
+    if kind.starts_with("menus:leash-merge:") { s.select(kind[18..kind.len()].clone()) }
+}
+
+// Drawing
+
+/// The button with three dots at the end of the line over the family.
+pub fn App.v_leash_more(s: App) -> str {
+    if !s.can_detach() { return "" }
+    let state = if s.kit.layer == "menus:leash" { " data-popup-open=\"\" data-pressed=\"\" aria-expanded=\"true\"" } else { " aria-expanded=\"false\"" }
+    "<button type=\"button\" class=\"$CARD_CTL size-6 justify-center rounded-md p-0 disabled:opacity-64\" aria-label=\"More thread actions\" aria-haspopup=\"menu\" data-act=\"menus-leash\" data-id=\"\"$state${if s.menus.leash.busy.is_empty() { "" } else { " disabled=\"\"" }}>${icon("ellipsis", "size-3.5")}</button>"
+}
+
+pub fn App.v_leash_menu(s: App) -> str {
+    let row = p_menus_item("detach", "@", "${icon("unplug", "size-3.5")}Disconnect agent session").replace("data-act=\"menus-do\"", "data-act=\"menus-leash-do\"")
+    let body = marked(row, if s.menus.hover == "detach" { "data-highlighted=\"\"" } else { "" })
+    "<div class=\"z-[130]\" style=\"${s.near(38, .Below, true)}\">${p_menus_popup(body).replace("w-full overflow-y-auto", "w-full min-w-60 max-w-(--available-width) overflow-y-auto")}</div>"
+}
+
+/// The button on the row of the conversation a fork came from, with the line before it. `title` is that conversation's.
+pub fn App.v_merge_back(s: App, title: str) -> str {
+    let can = !s.merge_run().is_empty()
+    let tip = if can { "Merge this conversation back into ${esc(title)}" } else { "Complete a run in this fork before merging it back" }
+    let mark = if s.menus.leash.busy == "merge" { icon("loader-circle", "size-3 animate-spin") } else { icon("git-merge", "size-3") }
+    "<span aria-hidden=\"true\" class=\"h-4 w-px shrink-0 bg-transparent group-hover/details-split:bg-border/65 group-has-[[data-popup-open]]/details-split:bg-border/65\"></span><button type=\"button\" class=\"$CARD_CTL min-w-0 rounded-lg gap-2.5 text-left text-[13px] font-medium text-foreground/80 h-auto min-h-8 w-8 self-stretch justify-center rounded-s-none px-0\" aria-label=\"Merge back to ${esc(title)}\" title=\"$tip\" data-act=\"menus-leash-merge\"${if can && s.menus.leash.busy.is_empty() { "" } else { " aria-disabled=\"true\"" }}>$mark</button>"
+}

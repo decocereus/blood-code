@@ -1,0 +1,125 @@
+namespace hemo
+
+priv fn mic_out(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Two threads, one of them open, and this computer chosen for the words.
+priv fn mic_on() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"First\"},{\"id\":\"u\",\"projectId\":\"p\",\"title\":\"Second\"}]}}]}"))?
+    s.pages.settings.data.insert("config.environment", "{\"environmentId\":\"e\",\"capabilities\":{\"voiceTranscription\":true}}")
+    s.event("open", "t", "")
+    let _ = mic_out(mut s)
+    s
+}
+
+test "the first press takes this computer, and only this computer" {
+    let s = mic_on()?
+    s.event("menus-mic-can", "", "mic near")
+    s.event("menus-mic", "", "")
+    let told = mic_out(mut s)
+    assert told.contains("set-grant") && told.contains("mic-start") && s.menus.mic.state == "open" && s.v_mic().contains("Starting…")
+    let far = mic_on()?
+    far.event("menus-mic-can", "", "mic")
+    assert far.v_mic().is_empty()
+    far.event("menus-mic-key", "", "")
+    assert far.menus.mic.state.is_empty()
+}
+
+test "a message sent while it is spoken leaves with the words" {
+    let s = mic_on()?
+    s.event("menus-mic", "", "")
+    assert s.v_send().contains("Preparing voice input")
+    s.event("menus-mic-on", "", "")
+    assert s.v_mic().contains("Stop voice input") && s.v_mic_bars().contains("data-mic-level") && !s.v_send().contains("disabled=\"\"")
+    s.event("send", "", "")
+    assert s.menus.mic.state == "write" && s.comp.out.is_empty()
+    let _ = mic_out(mut s)
+    s.event("menus-mic-text", "", " hello there ")
+    let told = mic_out(mut s)
+    assert told.contains("mic-put") && told.contains("hello there") && told.contains("mic-then") && s.menus.mic.state.is_empty()
+}
+
+test "words belong to the thread they were spoken in" {
+    let s = mic_on()?
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-on", "", "")
+    s.event("open", "u", "")
+    assert s.v_mic_far().contains("First") && s.v_mic_bars().is_empty() && s.v_mic().contains("disabled")
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-text", "", "for the first")
+    assert s.v_mic_far().is_empty() && s.draft.is_empty()
+    s.event("open", "t", "")
+    assert s.draft == "for the first"
+    // Sent before the reader left: it goes out from there.
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-on", "", "")
+    s.event("send", "", "")
+    s.event("open", "u", "")
+    s.event("menus-mic-text", "", "and more")
+    assert s.comp.out.len() == 1 && s.comp.out[0].thread == "t" && s.comp.out[0].text == "for the first and more"
+}
+
+test "what went wrong says what helps, and a queued message stays" {
+    let s = mic_on()?
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-on", "", "")
+    s.event("send", "", "")
+    s.event("menus-mic-bad", "transcription-failed|retry", "It broke.")
+    let html = s.v_mic()
+    assert html.contains("Transcription failed") && html.contains("It broke.") && html.contains(">Retry<") && html.contains("Retry transcription") && s.menus.mic.then.is_empty()
+    s.event("menus-mic-off", "", "")
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-bad", "microphone-missing|settings", "No microphone found.")
+    assert s.v_mic().contains("No mic found") && s.v_mic().contains(">Settings<")
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-on", "", "")
+    s.event("menus-mic-text", "", "  ")
+    assert s.v_mic().contains("No speech heard")
+    s.event("menus-mic-later", "", "")
+    assert !s.v_mic().contains("No speech heard")
+}
+
+test "a key let go before the microphone opened still ends the recording" {
+    let s = mic_on()?
+    s.event("menus-mic-key", "", "")
+    s.event("menus-mic-let", "", "")
+    assert s.menus.mic.state == "open"
+    s.event("menus-mic-on", "", "")
+    assert s.menus.mic.state == "write"
+}
+
+test "the words to listen for come once, the project's first" {
+    let (words, hints) = mic_words("[{\"term\":\"Blood\",\"aliases\":[\"blud\"]},{\"term\":\"Orbit\",\"aliases\":[]}]", "[{\"term\":\"blood\",\"aliases\":[\"bloat\",\"Orbit\"]}]", ["orbit", "boat"])
+    assert words == "[{\"term\":\"blood\",\"aliases\":[\"bloat\",\"Orbit\"]}]" && hints == "[\"boat\"]"
+}
+
+test "the model offered first speaks the reader's language" {
+    let list = "[{\"id\":\"en\",\"name\":\"E\",\"languages\":[\"en\"]},{\"id\":\"two\",\"name\":\"T\",\"languages\":[\"de\",\"en\"]},{\"id\":\"all\",\"name\":\"A\",\"languages\":[\"en\",\"de\",\"fr\"],\"supportsLanguageDetection\":true}]"
+    let (a, la, _) = mic_pick(list, "en", "auto", ["en"], false)
+    let (b, lb, _) = mic_pick(list, "en", "auto", ["de", "en"], false)
+    let (c, _, _) = mic_pick(list, "en", "de", ["en"], false)
+    let (d, _, _) = mic_pick(list, "en", "auto", ["xx"], false)
+    assert json_text(a, "id") == "en" && la == "en" && json_text(b, "id") == "all" && lb == "de" && json_text(c, "id") == "two" && d.is_empty()
+}
+
+test "a missing model comes by itself on this computer and asks elsewhere" {
+    let s = mic_on()?
+    s.event("menus-mic-can", "", "mic near")
+    s.event("menus-mic", "", "")
+    s.event("menus-mic-none", "", "{\"supported\":true,\"state\":\"missing-model\",\"modelId\":\"en\"}")
+    s.event("menus-mic-models", "en", "[{\"id\":\"en\",\"name\":\"E\",\"size\":1000,\"languages\":[\"en\"]}]")
+    s.event("menus-mic-got", "downloading", "{\"downloaded\":500,\"size\":1000}")
+    assert s.menus.mic.setup.busy && s.v_mic().contains("Downloading model 50%") && s.kit.layer.is_empty()
+    s.event("menus-mic-ready", "", "The disk is full.")
+    assert s.kit.layer == "menus:mic" && s.v_mic_ask().contains("The disk is full.") && s.v_mic_ask().contains("Try again")
+    s.event("menus-mic-get", "", "")
+    s.event("menus-mic-ready", "", "")
+    assert s.v_mic_ask().contains("Start dictating")
+}

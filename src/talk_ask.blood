@@ -1,0 +1,142 @@
+/// Questions from an agent: the panel on top of the message box, and the answers.
+namespace hemo
+
+/// `look` is Markdown shown under the choice.
+pub struct Offer { label: str, about: str, value: str, look: str }
+
+/// `must` and `optional` are both false when the agent did not say. `counted` when it said how many choices it wants, `custom`
+/// when a typed answer counts, `seeded` when the box starts with `seed`.
+pub struct Question { id: str, head: str, text: str, many: bool, optional: bool, must: bool, least: i64, counted: bool, custom: bool, seed: str, seeded: bool, choices: Vec<Offer> }
+
+/// The question being answered. Answers are kept by question until all of them are sent together. `sent` until the server
+/// took them, `leaving` when that is a dismissal.
+pub struct Asking { request: str, item: str, list: Vec<Question>, at: u64, shut: bool, picks: Map<str, Vec<str>>, words: Map<str, str>, sent: bool, leaving: bool, dismiss: bool, focus: bool }
+
+pub fn Asking.new() -> Asking { Asking { request: "", item: "", list: [], at: 0, shut: false, picks: Map.new(), words: Map.new(), sent: false, leaving: false, dismiss: false, focus: true } }
+
+pub fn App.asking(s: App) -> bool { !s.talk.ask.request.is_empty() && !s.talk.ask.list.is_empty() }
+
+pub fn read_questions(raw: str) -> Vec<Question> {
+    let out: Vec<Question> = []
+    for q in members(inner(raw, "questions")) {
+        let choices: Vec<Offer> = []
+        for o in members(inner(q, "options")) {
+            let label = field(o, "label")
+            let value = field(o, "value")
+            choices.push(Offer { label: label.clone(), about: field(o, "description"), value: if value.is_empty() { label } else { value }, look: field(o, "preview") })
+        }
+        out.push(Question { id: field(q, "id"), head: field(q, "header"), text: field(q, "question"), many: inner(q, "multiSelect") == "true", optional: inner(q, "required") == "false", must: inner(q, "required") == "true", least: number(q, "minSelections"), counted: !json_at(q, "minSelections").is_empty(), custom: inner(q, "allowCustomAnswer") != "false", seed: field(q, "initialAnswer"), seeded: !json_at(q, "initialAnswer").is_empty(), choices })
+    }
+    out
+}
+
+/// Finds the question the thread waits on, and gives the message box to it.
+pub fn App.ask_paint(mut s: App) {
+    let found = ""
+    for i in s.items { if i.kind == "user_input_request" && (i.status == "waiting" || i.status == "pending") { found = i.id.clone(); break } }
+    if found != s.talk.ask.item {
+        if !s.talk.ask.item.is_empty() { s.ask_close() }
+        if !found.is_empty() { s.ask_open(found) }
+    } else if s.asking() {
+        if s.talk.ask.sent && s.lost { let how = if s.talk.ask.leaving { "comp:shoo:" } else { "comp:answer:" }; let request = s.talk.ask.request.clone(); s.ask_refused("$how$request", "") }
+        // Typing takes the place of what was picked.
+        let q = s.talk.ask.list[s.talk.ask.at].clone()
+        let had = s.talk.ask.words.lookup(q.id) ?? ""
+        if q.custom && s.draft != had {
+            if !s.draft.trim().is_empty() || q.seeded { s.talk.ask.picks.insert(q.id.clone(), []) }
+            s.talk.ask.words.insert(q.id, s.draft.clone())
+        }
+    }
+    s.ask_look()
+    let still = if s.asking() && !s.talk.ask.list[s.talk.ask.at].custom { "2" } else if s.asking() && s.ask_still() { "1" } else { "" }
+    if still != s.comp.still { s.comp.still = still.clone(); s.dom.tell('J', "comp-still", still) }
+}
+
+priv fn Asking.picked(a: Asking, id: str) -> Vec<str> { let none: Vec<str> = []; a.picks.lookup(id) ?? none }
+
+priv fn App.ask_pick(mut s: App, value: str) {
+    if s.ask_still() || !s.ask_aside() { return }
+    let q = s.talk.ask.list[s.talk.ask.at].clone()
+    let picks = s.talk.ask.picked(q.id)
+    if q.many {
+        let had = picks.len()
+        picks.retain { p => p != value }
+        if picks.len() == had { picks.push(value.clone()) }
+        // The server gets them in the order they were offered.
+        let sorted: Vec<str> = []
+        for c in q.choices { if picks.contains(c.value) { sorted.push(c.value.clone()) } }
+        picks = sorted
+    } else { picks = [value.clone()]; s.dom.tell('J', "talk-later", q.id) }
+    s.talk.ask.picks.insert(q.id.clone(), picks)
+    s.talk.ask.words.insert(q.id.clone(), "")
+    if !s.draft.is_empty() { s.type_in("") }
+}
+
+pub fn App.ask_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "talk-box" => { s.talk.ask.focus = value == "1"; true },
+        "talk-ask-fold" => { s.talk.ask.shut = !s.talk.ask.shut; true },
+        "talk-ask-previous" => { if s.asking() && !s.talk.ask.sent && s.talk.ask.at > 0 { s.ask_turn(s.talk.ask.at - 1) }; true },
+        "talk-ask-dismiss" => { s.ask_dismiss(); true },
+        "talk-pick" => { if s.asking() { s.ask_pick(id) }; true },
+        "talk-digit" => {
+            if !s.asking() || s.talk.ask.shut { return true }
+            let n = value.parse_i64() ?? 0
+            let q: view Question = s.talk.ask.list[s.talk.ask.at]
+            if n > 0 && n.to_u64() <= q.choices.len() { let v = q.choices[n.to_u64() - 1].value.clone(); s.ask_pick(v) }
+            true
+        },
+        // A single choice moves on by itself, a moment later so the reader sees what was picked.
+        "talk-later" => { if s.asking() && s.talk.ask.list[s.talk.ask.at].id == value && !s.talk.ask.picked(value).is_empty() { s.ask_next() }; true },
+        _ => false,
+    }
+}
+
+priv const DOT_OFF: str = "<span aria-hidden=\"true\" class=\"relative inline-flex size-4.5 shrink-0 items-center justify-center rounded-full border border-foreground/55 bg-background not-dark:bg-clip-padding sm:size-4 dark:bg-input/32 shadow-xs/5\"></span>"
+priv const DOT_ON: str = "<span aria-hidden=\"true\" class=\"relative inline-flex size-4.5 shrink-0 items-center justify-center rounded-full border border-foreground/55 bg-background not-dark:bg-clip-padding sm:size-4 dark:bg-input/32 shadow-none\"><span class=\"-inset-px absolute flex items-center justify-center rounded-full bg-primary before:size-2 before:rounded-full before:bg-primary-foreground sm:before:size-1.5 forced-colors:bg-[Highlight]\"></span></span>"
+
+pub fn App.v_ask(s: App) -> str {
+    if !s.asking() { return "" }
+    let a: view Asking = s.talk.ask
+    let q: view Question = a.list[a.at]
+    let title = if q.head.is_empty() { "Question" } else { q.head }
+    let head = if a.shut { "<span class=\"min-w-0 text-muted-foreground max-w-1/2 truncate\" dir=\"ltr\">${esc(title)}</span><span aria-hidden=\"true\" data-slot=\"composer-banner-separator\" class=\"mx-1 inline-block flex-none text-muted-foreground/40\">·</span><span class=\"min-w-0 flex-1 truncate text-secondary-label text-left\" dir=\"ltr\">${esc(q.text)}</span>" } else { "<span class=\"min-w-0 text-muted-foreground wrap-anywhere\" dir=\"ltr\">${esc(title)}</span>" }
+    let still = s.ask_still()
+    let drop = if a.dismiss { "<span role=\"button\" tabindex=\"0\" data-slot=\"button\" class=\"[--control-icon-color:currentColor] relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:size-6${if a.sent { " pointer-events-none opacity-64" } else { "" }}\" aria-label=\"Dismiss question without answering\" title=\"Dismiss question without answering\" data-act=\"talk-ask-dismiss\" data-pending-user-input-dismiss=\"true\">${icon("x", "size-3.5")}</span>" } else { "" }
+    let actions = "${if a.list.len() > 1 { p_talk_ask_count("${a.at + 1}/${a.list.len()}") } else { "" }}${p_talk_ask_toggle(icon("chevron-down", if a.shut { "size-3.5 rotate-180" } else { "size-3.5" }))}$drop"
+    let panel = ""
+    if !a.shut {
+        let picks = a.picked(q.id)
+        let options = ""
+        for i in 0..q.choices.len() {
+            let c: view Offer = q.choices[i]
+            let on = picks.contains(c.value)
+            let words = "<span class=\"text-sm font-medium\">${esc(c.label)}</span>${if c.about.is_empty() || c.about == c.label { "" } else { "<span class=\"text-secondary-label text-2xs\">${esc(c.about)}</span>" }}"
+            let badge = if i > 8 { "" } else { p_talk_kbd(if a.focus { "⌥${i + 1}" } else { "${i + 1}" }) }
+            let tone = if on { "text-foreground" } else { "text-foreground/70 hover:bg-muted/30" }
+            if still { tone = "$tone opacity-50 cursor-not-allowed" }
+            let row = if q.many { p_talk_check(c.value, yes(on), tone, if on { p_talk_check_on() } else { p_talk_check_off() }, words, badge) } else { p_talk_radio(c.value, yes(on), tone, if on { DOT_ON } else { DOT_OFF }, words, badge) }
+            if still { row = row.replace("<button type=\"button\"", "<button type=\"button\" disabled=\"\"") }
+            // Under the button, as it can hold links.
+            if !c.look.is_empty() { row = "${row[0..row.len() - 6]}<div class=\"ps-9 pe-2 pb-1.5 text-xs text-foreground/70 sm:ps-8\">${render_markdown(c.look)}</div></div>" }
+            options.push(row)
+        }
+        panel = p_talk_ask_panel(render_markdown(q.text), options)
+    }
+    p_talk_ask(if a.shut { "Show the question and its options" } else { "Hide the question and its options" }, yes(!a.shut), head, actions, panel)
+}
+
+/// The buttons at the end of the message box while a question waits.
+pub fn App.v_ask_send(s: App) -> str {
+    let a: view Asking = s.talk.ask
+    let last = a.at + 1 == a.list.len()
+    let off = s.lost || s.ask_still() || s.mic_beside() || (if s.mic_here() { s.menus.mic.state == "open" } else { !(if last { s.ask_whole() } else { s.ask_may(a.at) }) })
+    let long = if a.sent { "Submitting..." } else if !last { "Next question" } else if a.at > 0 { "Submit answers" } else { "Submit answer" }
+    let short = if a.sent { "Submitting..." } else if last { "Submit" } else { "Next" }
+    let next = p_talk_next("@off@", "@words@").replace("aria-disabled=\"@off@\"", if off { "disabled=\"\"" } else { "" }).replace("px-3\"", "px-3 sm:px-4\"").replace("@words@", if long == short { long } else { "<span class=\"max-sm:hidden\">$long</span><span class=\"sm:hidden\">$short</span>" })
+    let back = if a.at == 0 { "" } else { p_talk_previous().replace("data-act=\"talk-ask-previous\"", "title=\"Previous question\" data-act=\"talk-ask-previous\"${if a.sent { " disabled=\"\"" } else { "" }}") }
+    "<span class=\"flex items-center justify-end gap-1.5\" style=\"margin-left:-2px\">$back$next${s.v_stop_small()}</span>"
+}
+
+/// True when the question in front takes files with its answer.
+pub fn App.ask_takes_files(s: App) -> bool { s.asking() && !s.ask_still() && s.talk.ask.list[s.talk.ask.at].custom }

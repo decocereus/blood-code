@@ -1,0 +1,103 @@
+/// The answer a message replies to. It waits above the message box and goes out as the first link of the message.
+/// Its record sits with the draft's other records, so it follows the draft to other threads, the stash and back.
+namespace hemo
+
+priv const REPLY_AT: str = "](t3-context://v1/response/"
+
+pub fn App.reply_record(s: App) -> str { for r in s.menus.fill.refs { if field(r, "kind") == "response" { return r.clone() } }; "" }
+
+pub fn App.reply_drop(mut s: App) { s.menus.fill.refs.retain { r => field(r, "kind") != "response" } }
+
+/// A label that can stand between the brackets of a link.
+priv fn reply_label(t: str) -> str {
+    let flat = ""
+    for w in t.replace("[", " ").replace("]", " ").replace("\\", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") { if !w.is_empty() { flat = if flat.is_empty() { w.clone() } else { "$flat $w" } } }
+    let out = ""
+    let k: i64 = 0
+    for c in flat.chars() { if k == 64 { break }; out.push(std.text.from_scalar(c)); k += 1 }
+    if out.trim().is_empty() { "response" } else { out.trim().clone() }
+}
+
+priv fn reply_news(kind: str) -> bool { kind == "user_message" || kind == "notification" }
+
+/// The helpers whose results an answer spoke about: (thread, title). They are named by the notes right before it.
+priv fn App.reply_kin(s: App, item: str) -> Vec<(str, str)> {
+    let at = s.item_of(item)
+    let out: Vec<(str, str)> = []
+    if at == std.u64.MAX { return out }
+    while at > 0 && !reply_news(s.items[at].kind) { at -= 1 }
+    while reply_news(s.items[at].kind) {
+        if s.talk.facts.get_view(s.items[at].id) is .Some(f) {
+            let child = inner(f.raw, "source.childThreadId")
+            if child.is_empty() { child = inner(inner(f.raw, "source"), "childThreadId") }
+            let who = unquoted(child)
+            if who.is_empty() || who == "null" { who = field(f.raw, "senderThreadId") }
+            let k = s.thread_at(who)
+            if k != std.u64.MAX && s.threads[k].parent == s.open && !out.any({ x => x.0 == who }) { out.push((who, s.threads[k].title.clone())) }
+        }
+        if at == 0 { break }
+        at -= 1
+    }
+    out
+}
+
+priv fn App.item_of(s: App, id: str) -> u64 { for i in 0..s.items.len() { if s.items[i].id == id { return i } }; std.u64.MAX }
+
+/// `about` is what the page read there: {text, start, end, prefix, suffix}.
+pub fn App.reply_to(mut s: App, item: str, about: str) {
+    if s.asking() || s.lost { s.work_tell("The composer is not ready\nTry replying after the connection or pending input is resolved.", "warning"); return }
+    let at = s.item_of(item)
+    if at == std.u64.MAX { return }
+    let text = json_text(about, "text")
+    if text.trim().is_empty() { text = one_line(s.items[at].text) }
+    if text.trim().is_empty() { return }
+    let message = if s.talk.facts.get_view(item) is .Some(f) { field(f.raw, "messageId") } else { "" }
+    // An answer's row is named after its message.
+    if message.is_empty() { message = if item.starts_with("turn-item:message:") { item[10..item.len()].clone() } else if item.starts_with("turn-item:") { "message:${item[10..item.len()]}" } else { item.clone() } }
+    let cite = "{\"version\":1,\"environmentId\":${quote(s.menus.place)},\"threadId\":${quote(s.open)},\"messageId\":${quote(message)},\"text\":${quote(text)},\"start\":${json_text(about, "start")},\"end\":${json_text(about, "end")},\"prefix\":\"\",\"suffix\":${quote(json_text(about, "suffix"))}}"
+    let kin = ""
+    for (id, title) in s.reply_kin(item) { kin.push("${if kin.is_empty() { "" } else { "," }}{\"threadId\":${quote(id)},\"title\":${quote(reply_label(title))}}") }
+    s.reply_drop()
+    s.menus.fill.refs.push("{\"version\":1,\"kind\":\"response\",\"contextId\":${quote(reply_id(message))},\"label\":${quote(reply_label(text))},\"citation\":$cite,\"itemId\":${quote(item)}${if kin.is_empty() { "" } else { ",\"subagents\":[$kin]" }}}")
+    s.dom.tell('F', "", "")
+}
+
+/// T3 Code's name for the record of a message: itself when it only has letters it may have.
+priv fn reply_id(message: str) -> str {
+    let id = "response_$message"
+    let plain = id.len() <= 128
+    for i in 0..id.len() { let c = id.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { plain = false } }
+    if plain { id } else { context_id(id) }
+}
+
+/// The words as they go out, with the link in front that says what they reply to.
+pub fn App.reply_put(s: App, text: str) -> str {
+    let r = s.reply_record()
+    if r.is_empty() || text.contains("/${field(r, "contextId")})") { return text.clone() }
+    "[${field(r, "label")}$REPLY_AT${field(r, "contextId")}) $text"
+}
+
+/// The words of a message without that link, as they were typed.
+pub fn reply_off(text: str) -> str {
+    if !text.starts_with("[") { return text.clone() }
+    let mid = text.find(REPLY_AT) ?? return text.clone()
+    if text[1..mid].contains("]") { return text.clone() }
+    let end = text.find_from(")", mid + REPLY_AT.len()) ?? return text.clone()
+    let from = end + 1
+    if from < text.len() && text.byte(from) == ' ' { from += 1 }
+    text[from..text.len()].clone()
+}
+
+pub fn App.reply_notice(s: App) -> Option<Notice> {
+    let r = s.reply_record()
+    if r.is_empty() { return .None }
+    let c = inner(r, "citation")
+    let names = ""
+    for a in members(inner(r, "subagents")) { names.push("${if names.is_empty() { "" } else { ", " }}${field(a, "title")}") }
+    let said = one_line(field(c, "text"))
+    let short = ""
+    let k: i64 = 0
+    for x in said.chars() { if k == 64 { short.push("…"); break }; short.push(std.text.from_scalar(x)); k += 1 }
+    let more = "<button type=\"button\" class=\"cursor-pointer hover:text-foreground\" data-act=\"talk-cite\" data-id=\"${esc("${field(c, "threadId")}\t${field(c, "messageId")}")}\">${esc(short)}</button>"
+    .Some(Notice { key: "reply-to", kind: "default", icon: icon("reply", ""), title: if names.is_empty() { "Replying to" } else { "Replying to ${esc(names)}" }, more, acts: "", off: "comp-unreply", off_said: "Cancel reply" })
+}

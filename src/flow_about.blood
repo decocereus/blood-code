@@ -1,0 +1,83 @@
+/// The workflow runs about an issue or a pull request, or that touched it, in its own view: read from every machine with workflows on when that view opens.
+namespace hemo
+
+/// `asked` is the item they were read for, per kind: its web address. `told` is what each machine said, by "kind\tmachine".
+/// `wide` is the window, 0 while not told. `on` is the machine's own say on what it has turned on, known from the start.
+pub struct FlowAbout { asked: Map<str, str>, told: Map<str, str>, on: Map<str, str>, wide: i64, homes: Map<str, str>, asking: str }
+
+pub fn FlowAbout.new() -> FlowAbout { FlowAbout { asked: Map.new(), told: Map.new(), on: Map.new(), wide: 0, homes: Map.new(), asking: "" } }
+
+/// Settings of the machine in use, whole or what changed in them.
+pub fn App.near_settings(mut s: App, raw: str) { for k in ["workflowsEnabled", "mcpGatewayEnabled"] { let v = json_at(raw, k); if !v.is_empty() { s.pages.near.on.insert(k.clone(), v.clone()); s.pages.flow.dirty = true } } }
+
+pub fn App.near_on(s: App, key: str) -> str { s.pages.near.on.lookup(key) ?? "" }
+
+fn about_host(url: str) -> str { let at = url.find("://") ?? return ""; let rest = url[at + 3..url.len()]; rest[0..rest.find("/") ?? rest.len()].clone() }
+
+/// Called on every render: asks once for the pull request and the issue in front.
+pub fn App.flow_about_want(mut s: App) {
+    let seats = s.flow_seats()
+    if seats.is_empty() { return }
+    if s.pages.work.one.d is .Some(d) {
+        if (s.pages.near.asked.lookup("pull") ?? "") != d.url {
+            let host = if s.pages.work.one.host.is_empty() { about_host(d.url) } else { s.pages.work.one.host.clone() }
+            s.about_ask(seats, "pull", d.url, "{\"subject\":${quote(d.url)},\"pullRequest\":{\"projectId\":${quote(d.projectId)},\"repository\":${quote(d.repository)},\"number\":${d.number}${if host.is_empty() { "" } else { ",\"host\":${quote(host)}" }}}}")
+        }
+    } else { let _ = s.pages.near.asked.remove("pull") }
+    if s.pages.work.case.d is .Some(d) {
+        if (s.pages.near.asked.lookup("issue") ?? "") != d.url {
+            s.about_ask(seats, "issue", d.url, "{\"subject\":${quote(d.url)},\"issue\":{\"projectId\":${quote(d.projectId)},\"tracker\":${quote(d.tracker)},\"scope\":${quote(d.scope)},\"key\":${quote(d.key)}${if d.host.is_empty() { "" } else { ",\"host\":${quote(d.host)}" }}}}")
+        }
+    } else { let _ = s.pages.near.asked.remove("issue") }
+}
+
+priv fn App.about_ask(mut s: App, seats: Vec<str>, kind: str, url: str, body: str) {
+    s.pages.near.asked.insert(kind.clone(), url.clone())
+    let gone = [k.clone() for k in s.pages.near.told.keys() if k.starts_with("$kind\t")]
+    for k in gone { let _ = s.pages.near.told.remove(k) }
+    for host in seats {
+        if host.is_empty() { let _ = s.ask("flow:about:$kind\t$url", "workflows.about", body) }
+        else { let k = s.link_of(host); if k != std.u64.MAX { s.fleet_ask(k, "flow:about:$kind\t$url\u{1}$host", "workflows.about", body) } }
+    }
+}
+
+/// `what` is the kind and the address it was asked for; an answer for an item that is not in front any more is dropped.
+pub fn App.flow_about_told(mut s: App, what: str, from: str, raw: str) {
+    let cut = what.find("\t") ?? return
+    let kind: str = what[0..cut].clone()
+    if (s.pages.near.asked.lookup(kind) ?? "") != what[cut + 1..what.len()] { return }
+    s.pages.near.told.insert("$kind\t$from", raw.clone())
+    s.pages.work.dirty = true
+}
+
+/// Every run of an answer in the order it is listed: what waits on a person, then each workflow's active and finished ones, each run before those it invoked.
+pub fn FlowPage.in_order(f: FlowPage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let flows: Vec<str> = []
+    let tops = [i for i in 0..f.runs.len() if f.runs[i].parent.is_empty() || !f.at.contains(f.runs[i].parent)]
+    for i in tops { if f.needs(i) { f.with_kids(i, mut out) } else if !flows.contains(f.runs[i].flow) { flows.push(f.runs[i].flow.clone()) } }
+    for name in flows { for ended in [false, true] { for i in tops { if f.runs[i].flow == name && !f.needs(i) && (f.runs[i].ended > 0) == ended { f.with_kids(i, mut out) } } } }
+    out
+}
+
+priv fn FlowPage.with_kids(f: FlowPage, i: u64, mut out: Vec<u64>) {
+    out.push(i)
+    if f.kids.lookup(f.runs[i].id) is .Some(list) { for k in list.clone() { f.with_kids(k, mut out) } }
+}
+
+/// `kind` is `pull` or `issue`. Nothing when no run is about it.
+pub fn App.v_flow_about(s: App, kind: str) -> str {
+    let rows = ""
+    for host in s.flow_seats() {
+        let raw = s.pages.near.told.lookup("$kind\t$host") ?? continue
+        let f = FlowPage.new()
+        f.take(raw)
+        for i in f.in_order() {
+            let r: view FlowRun = f.runs[i]
+            let ask = ""
+            for a in f.asks { if a.run == r.id { ask = "<span dir=\"auto\" class=\"min-w-0 max-w-1/2 truncate text-muted-foreground\">${esc(a.title)}</span>"; break } }
+            rows.push("<li><button type=\"button\" data-act=\"flow-from\" data-id=\"${esc(host)}\u{1}${esc(r.id)}\" class=\"flex w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring/70 focus-visible:ring-inset focus-visible:outline-none\">${v_flow_chip(r.flow)}<span dir=\"auto\" class=\"min-w-0 flex-1 truncate text-foreground\">${esc(r.title)}</span>$ask${f.v_state(i)}</button></li>")
+        }
+    }
+    if rows.is_empty() { "" } else { "<section class=\"mt-3 space-y-1\"><h3 class=\"text-xs font-medium text-muted-foreground\">Workflow runs</h3><ul class=\"space-y-0.5\">$rows</ul></section>" }
+}

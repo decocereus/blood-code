@@ -1,0 +1,545 @@
+/// The limits of the agents' plans, as T3 counts them: the same account on several machines or in a hub once,
+/// accounts of one agent side by side, and each window's share weighed by the plan.
+/// Percent is whole billionths of one percent here, so nothing is lost before the last rounding.
+namespace hemo
+
+/// What one machine says about limits: its agents and the hubs it asks.
+pub struct LimPlace { id: str, label: str, agents: str, hubs: str }
+
+/// One window of an account. `ends` is 0 without a clock, `long` -1 without a length in minutes.
+pub struct LimSpan { id: str, kind: str, label: str, used: i64, ends: i64, long: i64, raw: str }
+
+/// An account. `named_place` and `named_id` say which agent gave it its name. `redeem_place` is where a reset can be used, with what `redeem` says.
+pub struct LimAccount {
+    key: str, driver: str, name: str, named_place: str, named_id: str, email: str, plan: str, tint: str
+    places: Vec<str>, labels: Vec<str>, source: str
+    redeem_place: str, redeem: str
+    checked: i64, spans: Vec<LimSpan>, zero: bool, credits: str
+    /// When the plan, the credits and a hub's credit were last told. -1 for never.
+    plan_at: i64, credit_at: i64, credit_place: str, credit_redeem: str, hub_at: i64, hub_place: str, hub_redeem: str
+}
+
+/// `who` is the account's place in its pool, `refill` how much comes back when the window starts again.
+pub struct LimMember { who: u64, span: LimSpan, refill: i64 }
+
+@derive(Copy)
+pub struct LimReset { member: u64, at: i64, restores: i64 }
+
+/// A window of all accounts of an agent. `columns` has a member for each account, or `MAX` for one without this window.
+/// `pace` is "ahead", "on", "under" or empty; `time_left` is -1 without a clock.
+pub struct LimWindow { id: str, kind: str, label: str, members: Vec<LimMember>, columns: Vec<u64>, used: i64, left: i64, pace: str, time_left: i64, resets: Vec<LimReset> }
+
+pub struct LimPool { driver: str, accounts: Vec<LimAccount>, windows: Vec<LimWindow> }
+
+/// A page elsewhere that shows the use of an account.
+pub struct LimLink { driver: str, label: str, url: str, message: str, accounts: Vec<str> }
+
+priv const WHOLE: i64 = 100000000000
+
+priv fn clamp_used(n: i64) -> i64 { if n < 0 { 0 } else if n > WHOLE { WHOLE } else { n } }
+
+/// To the next whole percent, halves up.
+priv fn whole_percent(n: i64) -> i64 { (n + 500000000) / 1000000000 }
+
+pub fn LimSpan.left(w: LimSpan) -> i64 { whole_percent(WHOLE - clamp_used(w.used)) }
+
+/// The part of a window that has passed, in hundred-millionths. -1 without a clock.
+pub fn LimSpan.gone(w: LimSpan, now: i64) -> i64 {
+    if w.ends == 0 || w.long <= 0 { return -1 }
+    let length = w.long * 60000
+    let gone = (length - (w.ends - now)) * 100000000 / length
+    if gone < 0 { 0 } else if gone > 100000000 { 100000000 } else { gone }
+}
+
+pub fn LimSpan.time_left(w: LimSpan, now: i64) -> i64 { let g = w.gone(now); if g < 0 { -1 } else { (100000000 - g + 500000) / 1000000 } }
+
+priv fn lim_pace(used: i64, gone: i64) -> str { let gap = used - gone * 1000; if gap > 5000000000 { "ahead" } else if gap < -5000000000 { "under" } else { "on" } }
+
+pub fn lim_spans(limits: str) -> Vec<LimSpan> {
+    let out: Vec<LimSpan> = []
+    for (_, w) in json_each(json_at(limits, "windows")) {
+        let long = json_at(w, "windowDurationMins")
+        out.push(LimSpan { id: json_text(w, "id"), kind: json_text(w, "kind"), label: json_text(w, "label"), used: nano(json_at(w, "usedPercent")), ends: iso_ms(json_text(w, "resetsAt")), long: if long.is_empty() || long == "null" { -1 } else { json_i64(w, "windowDurationMins") }, raw: w.clone() })
+    }
+    out
+}
+
+/// Why something about limits is missing. Empty when nothing is.
+pub fn lim_notice(limits: str) -> str { if json_at(limits, "needsUsageAccess") == "true" { "Allow usage access to show this agent's limits." } else { lim_missing(limits) } }
+
+/// Why an account has no windows to show. Empty when it has.
+pub fn lim_missing(limits: str) -> str {
+    let told = json_text(limits, "unavailable.message")
+    match json_text(limits, "unavailable.reason") {
+        "unsupported" => if told.is_empty() { "This account has no subscription limits." } else { told },
+        "probeFailed" => if told.is_empty() { "Could not read limits." } else { told },
+        _ => if json_each(json_at(limits, "windows")).is_empty() { "No limits reported." } else { "" },
+    }
+}
+
+/// The agents of a machine that say something about limits.
+priv fn lim_agents(agents: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, p) in json_each(agents) {
+        let limits = json_at(p, "usageLimits")
+        if json_at(p, "enabled") == "false" || json_at(p, "installed") == "false" || json_text(p, "availability") == "unavailable" || !limits.starts_with("{") { continue }
+        out.push(p.clone())
+    }
+    out
+}
+
+// Which reports are about the same account
+
+priv fn lim_account_key(driver: str, email: str, limits: str) -> str {
+    let mail = lower(email.trim())
+    if !mail.is_empty() { return "$driver:$mail" }
+    let print = json_text(limits, "credentialFingerprint")
+    if print.is_empty() { "" } else { "$driver:credential:$print" }
+}
+
+/// The workspaces each account was seen in, as "key\tworkspace" lines.
+priv fn lim_workspaces(places: Vec<LimPlace>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in places {
+        for (_, a) in json_each(p.agents) { if json_at(a, "enabled") != "false" { lim_seen(json_text(a, "driver"), json_text(a, "auth.email"), json_text(a, "auth.workspaceId"), json_at(a, "usageLimits"), mut out) } }
+        for (_, h) in json_each(p.hubs) { for (_, a) in json_each(json_at(h, "accounts")) { lim_seen(json_text(a, "driver"), json_text(a, "email"), json_text(a, "workspaceId"), json_at(a, "usageLimits"), mut out) } }
+    }
+    out
+}
+
+priv fn lim_seen(driver: str, email: str, space: str, limits: str, mut out: Vec<str>) {
+    let key = lim_account_key(driver, email, limits)
+    if key.is_empty() || space.is_empty() || out.contains("$key\t$space") { return }
+    out.push("$key\t$space")
+}
+
+/// The name of an account that is the same everywhere, or nothing when it cannot be told from others.
+priv fn lim_same(spaces: Vec<str>, driver: str, email: str, space: str, limits: str) -> str {
+    let key = lim_account_key(driver, email, limits)
+    if key.is_empty() { return "" }
+    if !space.is_empty() { return "$key:$space" }
+    let n: u64 = 0
+    let only = ""
+    for s in spaces { if s.starts_with("$key\t") { n += 1; only = s[key.len() + 1..s.len()].clone() } }
+    if n == 0 { key } else if n == 1 { "$key:$only" } else { "" }
+}
+
+/// The host of a web address, with its brackets when it is one of numbers.
+priv fn lim_host(url: str) -> str {
+    let from = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7u64 } else { return "" }
+    let i = from
+    if i < url.len() && url.byte(i) == '[' { let end = url.find_from("]", i) ?? return ""; return url[from..end + 1].clone() }
+    while i < url.len() && url.byte(i) != ':' && url.byte(i) != '/' { if url.byte(i) == '?' || url.byte(i) == '#' || url.byte(i) == '@' { return "" }; i += 1 }
+    url[from..i].clone()
+}
+
+/// True for an address each machine takes for itself.
+priv fn lim_own_host(host: str) -> bool {
+    let h = lower(host).replace("[", "").replace("]", "")
+    while h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.starts_with("127.") || h == "0.0.0.0" || h == "::" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" || h.starts_with("::ffff:127.") || h.starts_with("::ffff:7f")
+}
+
+/// Which hub this is. Only one at an address of its own is the same for several machines.
+priv fn lim_hub(place: str, hub: str) -> str {
+    let at = json_text(hub, "endpoint")
+    if at.is_empty() || lim_own_host(lim_host(at)) { "$place:${json_text(hub, "id")}" } else { at }
+}
+
+priv fn lim_native_row(spaces: Vec<str>, place: str, a: str) -> str {
+    let same = lim_same(spaces, json_text(a, "driver"), json_text(a, "auth.email"), json_text(a, "auth.workspaceId"), json_at(a, "usageLimits"))
+    if same.is_empty() { "$place:${json_text(a, "instanceId")}" } else { same }
+}
+
+priv fn lim_space_tail(a: str) -> str { let w = json_text(a, "workspaceId"); if w.is_empty() { "" } else { ":$w" } }
+
+priv fn lim_hub_same(spaces: Vec<str>, a: str) -> str { lim_same(spaces, json_text(a, "driver"), json_text(a, "email"), json_text(a, "workspaceId"), json_at(a, "usageLimits")) }
+
+priv fn lim_hub_row(spaces: Vec<str>, place: str, hub: str, a: str) -> str {
+    let same = lim_hub_same(spaces, a)
+    if same.is_empty() { "${lim_hub(place, hub)}:${json_text(a, "id")}${lim_space_tail(a)}" } else { same }
+}
+
+priv fn lim_hub_name(a: str) -> str { let id = json_text(a, "id"); if lower(id).ends_with(".json") { id[0..id.len() - 5].clone() } else { id } }
+
+// Accounts
+
+/// The name T3 gives an agent when nobody named it.
+pub fn lim_driver_name(driver: str) -> str { match driver { "claudeAgent" => "Claude", "cursor" => "Grok Build", "grok" => "Grok Build (legacy ACP)", "muse" => "Muse Code", "opencode" => "OpenCode", _ => driver_name(driver) } }
+
+priv fn lim_plain_name(driver: str, name: str) -> bool { lower(name) == lower(lim_driver_name(driver)) }
+
+/// Two reports about one account become one: what was read last counts, and the better name stays.
+priv fn LimAccount.merge(mut a: LimAccount, next: LimAccount) {
+    let fresher = next.checked > a.checked
+    if next.hub_at >= 0 && (a.hub_at < 0 || next.checked > a.hub_at) { a.hub_at = next.checked; a.hub_place = next.hub_place.clone(); a.hub_redeem = next.hub_redeem.clone() }
+    if next.credit_at >= 0 && (a.credit_at < 0 || next.checked > a.credit_at) { a.credit_at = next.checked; a.credits = next.credits.clone(); a.credit_place = next.credit_place.clone(); a.credit_redeem = next.credit_redeem.clone() }
+    if next.plan_at >= 0 && (a.plan_at < 0 || next.checked > a.plan_at) { a.plan_at = next.checked; a.plan = next.plan.clone() }
+    let hub_mail = (a.places.is_empty() && !a.email.is_empty()) || (next.places.is_empty() && !next.email.is_empty())
+    let better = if !a.name.is_empty() && !lim_plain_name(a.driver, a.name) { false } else if !next.name.is_empty() && !lim_plain_name(a.driver, next.name) { true } else { a.name.is_empty() }
+    if better { a.name = next.name.clone(); a.named_place = next.named_place.clone(); a.named_id = next.named_id.clone() }
+    if hub_mail && lim_plain_name(a.driver, a.name) { a.name = "" }
+    if a.tint.is_empty() { a.tint = next.tint.clone() }
+    for i in 0..next.places.len() { if !a.places.contains(next.places[i]) { a.places.push(next.places[i].clone()); a.labels.push(next.labels[i].clone()) } }
+    if !a.places.is_empty() { a.source = "" } else if a.source.is_empty() { a.source = next.source.clone() }
+    if a.hub_at >= 0 { a.redeem_place = a.hub_place.clone(); a.redeem = a.hub_redeem.clone() }
+    else if a.credit_at >= 0 { a.redeem_place = a.credit_place.clone(); a.redeem = a.credit_redeem.clone() }
+    else if a.redeem.is_empty() || (fresher && !next.redeem.is_empty()) { a.redeem_place = next.redeem_place.clone(); a.redeem = next.redeem.clone() }
+    if fresher { a.checked = next.checked; a.spans = next.spans.clone(); a.zero = next.zero }
+}
+
+priv fn lim_put(mut keys: Vec<str>, mut out: Vec<LimAccount>, key: str, next: LimAccount) {
+    for i in 0..keys.len() { if keys[i] == key { out[i].merge(next); return } }
+    keys.push(key.clone())
+    out.push(next.clone())
+}
+
+priv fn lim_account(driver: str, limits: str) -> LimAccount {
+    let checked = iso_ms(json_text(limits, "checkedAt"))
+    let credits = json_at(limits, "resetCredits")
+    let told = credits.starts_with("{")
+    LimAccount { key: "", driver: driver.clone(), name: "", named_place: "", named_id: "", email: "", plan: "", tint: "", places: [], labels: [], source: "", redeem_place: "", redeem: "", checked, spans: lim_spans(limits), zero: json_at(limits, "zeroSpendCap") == "true", credits: if told { credits } else { "" }, plan_at: -1, credit_at: if told { checked } else { -1 }, credit_place: "", credit_redeem: "", hub_at: -1, hub_place: "", hub_redeem: "" }
+}
+
+pub fn lim_accounts(places: Vec<LimPlace>) -> Vec<LimAccount> {
+    let spaces = lim_workspaces(places)
+    let keys: Vec<str> = []
+    let out: Vec<LimAccount> = []
+    for p in places {
+        for a in lim_agents(p.agents) {
+            let limits = json_at(a, "usageLimits")
+            if !lim_missing(limits).is_empty() { continue }
+            let n = lim_account(json_text(a, "driver"), limits)
+            let id = json_text(a, "instanceId")
+            n.key = "${p.id}:$id"
+            n.name = json_text(a, "displayName").trim().clone()
+            n.named_place = p.id.clone()
+            n.named_id = id.clone()
+            n.email = json_text(a, "auth.email")
+            n.plan = json_text(a, "auth.label")
+            if !n.plan.is_empty() { n.plan_at = n.checked }
+            n.tint = json_text(a, "accentColor")
+            n.places.push(p.id.clone())
+            n.labels.push(p.label.clone())
+            n.redeem_place = p.id.clone()
+            n.redeem = "{\"instanceId\":${quote(id)}}"
+            n.credit_place = n.redeem_place.clone()
+            n.credit_redeem = n.redeem.clone()
+            lim_put(mut keys, mut out, lim_native_row(spaces, p.id, a), n)
+        }
+    }
+    for p in places {
+        for (_, h) in json_each(p.hubs) {
+            let hub = json_text(h, "id")
+            let label = if places.len() > 1 { "${p.label} · ${json_text(h, "label")}" } else { json_text(h, "label") }
+            for (_, a) in json_each(json_at(h, "accounts")) {
+                let limits = json_at(a, "usageLimits")
+                if !lim_missing(limits).is_empty() { continue }
+                let n = lim_account(json_text(a, "driver"), limits)
+                let id = json_text(a, "id")
+                n.key = "${if lim_hub_same(spaces, a).is_empty() { lim_hub(p.id, h) } else { "${p.id}:$hub" }}:$id${lim_space_tail(a)}"
+                n.email = json_text(a, "email")
+                if n.email.is_empty() { n.name = lim_hub_name(a) }
+                n.plan = json_text(a, "plan")
+                if !n.plan.is_empty() { n.plan_at = n.checked }
+                n.source = label.clone()
+                let credit = json_text(limits, "resetCredits.nextCreditId")
+                if !credit.is_empty() {
+                    n.redeem_place = p.id.clone()
+                    n.redeem = "{\"sourceId\":${quote(hub)},\"accountId\":${quote(id)},\"creditId\":${quote(credit)}}"
+                    n.hub_at = n.checked
+                    n.hub_place = n.redeem_place.clone()
+                    n.hub_redeem = n.redeem.clone()
+                    n.credit_place = n.redeem_place.clone()
+                    n.credit_redeem = n.redeem.clone()
+                }
+                lim_put(mut keys, mut out, lim_hub_row(spaces, p.id, h, a), n)
+            }
+        }
+    }
+    out
+}
+
+// Windows
+
+priv fn lim_rank(kind: str) -> i64 { match kind { "session" => 0, "weekly" => 1, "monthly" => 2, _ => 3 } }
+
+/// Antigravity counts its own models and the others apart, so they stand in groups.
+priv fn lim_group(id: str, label: str) -> str {
+    let name = lower(label.trim())
+    let group = ""
+    for tail in [" session", " weekly"] { if group.is_empty() && name.ends_with(tail) { group = name[0..name.len() - tail.len()].trim().clone() } }
+    let dot = name.find(" · ") ?? name.len()
+    if dot > 0 && dot < name.len() { group = name[0..dot].trim().clone() }
+    let low = lower(id)
+    let cut = low.len()
+    while cut > 0 && low.byte(cut - 1) != '-' { cut -= 1 }
+    let front: str = if cut > 1 && cut < low.len() { low[0..cut - 1].clone() } else { "" }
+    let own = if !front.is_empty() { front.clone() } else if !group.is_empty() && group != "antigravity" { group.clone() } else { low }
+    if front == "gemini" || front.starts_with("gemini-") || name == "session" || name == "weekly" || name.starts_with("gemini ") || group.starts_with("gemini") { return "0${if front.is_empty() { "gemini" } else { front }}" }
+    if front == "3p" || front.starts_with("3p-") || name.starts_with("claude and gpt ") || group.contains("claude") || group.contains("gpt") { return "1${if front.is_empty() { "3p" } else { front }}" }
+    "2$own"
+}
+
+/// Where a window stands among those of its agent.
+priv fn lim_place_of(driver: str, id: str, kind: str, label: str) -> str { if driver == "antigravity" { "${lim_group(id, label)}\t${lim_rank(kind)}\t$id" } else { "${lim_rank(kind)}" } }
+
+/// Codex names its windows by their slot, so its kind says which belong together; its own credit cap is a window apart.
+priv fn lim_window_key(driver: str, w: LimSpan) -> str { if driver == "codex" && w.id != "individual" { w.kind.clone() } else { "${w.kind}:${w.id}" } }
+
+/// How much a plan holds next to the others. 0 when that is not known.
+priv fn lim_weight(a: LimAccount, kind: str) -> i64 {
+    if a.driver == "codex" && (kind == "session" || kind == "weekly") { return match a.plan { "ChatGPT Plus Subscription" => 1, "ChatGPT Pro 100 Subscription" => 5, "ChatGPT Pro 200 Subscription" => 20, _ => 0 } }
+    if a.driver == "claudeAgent" && kind == "session" { return match a.plan { "Pro" => 1, "Max" => 5, "Ultra" => 20, _ => 0 } }
+    0
+}
+
+/// A window as it can be used: with the week spent, nothing of the session is left either.
+priv fn lim_member(a: LimAccount, who: u64, w: LimSpan, now: i64) -> LimMember {
+    let week: Option<LimSpan> = .None
+    if w.kind == "session" { for x in a.spans { if week is .None && x.used >= WHOLE && (if a.driver == "claudeAgent" { x.id == "seven_day" } else { a.driver == "codex" && x.kind == "weekly" }) { week = .Some(x.clone()) } } }
+    let .Some(spent) = week else { return LimMember { who, span: w.clone(), refill: w.used } }
+    let cutoff = if now > a.checked { now } else { a.checked }
+    let ends: i64 = 0
+    let refill: i64 = 0
+    // A clock that ran out, or none, cannot tell when what is held back can be used.
+    if spent.ends > cutoff && w.ends > cutoff {
+        if w.ends <= spent.ends { ends = spent.ends; refill = WHOLE } else if w.used >= WHOLE { ends = w.ends; refill = WHOLE } else { ends = spent.ends; refill = WHOLE - clamp_used(w.used) }
+    }
+    let raw = json_put(json_put(json_put(w.raw, "usedPercent", "100"), "resetsAt", if ends == 0 { "null" } else { quote(iso(ends)) }), "windowDurationMins", "null")
+    LimMember { who, span: LimSpan { id: w.id.clone(), kind: w.kind.clone(), label: w.label.clone(), used: WHOLE, ends, long: -1, raw }, refill }
+}
+
+priv fn lim_window(key: str, members: Vec<LimMember>, accounts: Vec<LimAccount>, now: i64) -> LimWindow {
+    let kind = members[0].span.kind.clone()
+    let weights: Vec<i64> = [lim_weight(accounts[m.who], kind) for m in members]
+    // With one plan unknown they cannot be weighed, so every account counts the same.
+    if weights.contains(0) { weights = [1i64 for _ in members] }
+    let total: i64 = 0
+    let used: i64 = 0
+    let (timed, timed_used, gone) = (0i64, 0i64, 0i64)
+    let resets: Vec<LimReset> = []
+    for i in 0..members.len() { total += weights[i] }
+    for i in 0..members.len() {
+        let w: view LimSpan = members[i].span
+        used += w.used * weights[i]
+        let g = w.gone(now)
+        if g >= 0 { timed += weights[i]; timed_used += w.used * weights[i]; gone += g * weights[i] }
+        if w.ends > 0 { resets.push(LimReset { member: i, at: w.ends, restores: whole_percent(members[i].refill * weights[i] / total) }) }
+    }
+    resets.sort_by { a, b => match a.at.cmp(b.at) { .Equal => a.member.cmp(b.member), x => x } }
+    used = clamp_used(used / total)
+    let columns: Vec<u64> = []
+    for a in 0..accounts.len() { let at = std.u64.MAX; for i in 0..members.len() { if members[i].who == a { at = i } }; columns.push(at) }
+    LimWindow { id: if accounts[members[0].who].driver == "codex" { key.clone() } else { members[0].span.id.clone() }, kind, label: members[0].span.label.clone(), columns, used: whole_percent(used), left: whole_percent(WHOLE - used), pace: if timed == 0 { "" } else { lim_pace(timed_used / timed, gone / timed) }, time_left: if timed == 0 { -1 } else { (100000000 - gone / timed + 500000) / 1000000 }, resets, members: members.clone() }
+}
+
+priv fn lim_windows(accounts: Vec<LimAccount>, now: i64) -> Vec<LimWindow> {
+    let keys: Vec<str> = []
+    let lists: Vec<Vec<LimMember>> = []
+    for who in 0..accounts.len() {
+        for w in accounts[who].spans {
+            let m = lim_member(accounts[who], who, w, now)
+            let key = lim_window_key(accounts[who].driver, w)
+            for i in 0..keys.len() { if keys[i] == key { for x in lists[i] { if x.who == who { key = "${w.kind}:${w.id}"; break } }; break } }
+            let at = std.u64.MAX
+            for i in 0..keys.len() { if keys[i] == key { at = i } }
+            if at == std.u64.MAX { keys.push(key.clone()); lists.push([m]) } else { lists[at].push(m) }
+        }
+    }
+    let out: Vec<LimWindow> = []
+    for i in 0..keys.len() { out.push(lim_window(keys[i], lists[i], accounts, now)) }
+    let order: Vec<(str, u64)> = []
+    for i in 0..out.len() { order.push((lim_place_of(accounts[0].driver, out[i].id, out[i].kind, out[i].label), i)) }
+    order.sort_by { a, b => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), x => x } }
+    [out[i].clone() for (_, i) in order]
+}
+
+/// The accounts by agent, the one that starts again first in front.
+pub fn lim_pools(accounts: Vec<LimAccount>, now: i64) -> Vec<LimPool> {
+    let drivers: Vec<str> = []
+    for a in accounts { if !drivers.contains(a.driver) { drivers.push(a.driver.clone()) } }
+    let out: Vec<LimPool> = []
+    for d in drivers {
+        let mine: Vec<LimAccount> = []
+        for a in accounts { if a.driver == d { mine.push(a.clone()) } }
+        // The window that stands first is the one they are put in order by.
+        let first = ""
+        let key = ""
+        for a in mine { for w in a.spans { let p = lim_place_of(d, w.id, w.kind, w.label); if key.is_empty() || p < first { first = p; key = lim_window_key(d, w) } } }
+        let order: Vec<(i64, str, str, u64)> = []
+        for i in 0..mine.len() {
+            let ends: i64 = 0
+            for w in mine[i].spans { if lim_window_key(d, w) == key { ends = lim_member(mine[i], i, w, now).span.ends; break } }
+            let name = if !mine[i].name.is_empty() { mine[i].name.clone() } else if !mine[i].email.is_empty() { mine[i].email.clone() } else { mine[i].key.clone() }
+            order.push((if ends == 0 { std.i64.MAX } else { ends }, lower(name), mine[i].key.clone(), i))
+        }
+        order.sort_by { a, b => match a.0.cmp(b.0) { .Equal => match a.1.cmp(b.1) { .Equal => a.2.cmp(b.2), x => x }, x => x } }
+        let sorted: Vec<LimAccount> = [mine[i].clone() for (_, _, _, i) in order]
+        let windows = lim_windows(sorted, now)
+        out.push(LimPool { driver: d.clone(), accounts: sorted, windows })
+    }
+    out
+}
+
+// Cursor
+
+/// The whole plan and its own models say the same, so one of them is enough.
+priv fn LimPool.cursor_twice(p: LimPool) -> bool {
+    if p.windows.len() != 2 { return false }
+    let total = std.u64.MAX
+    let auto = std.u64.MAX
+    for i in 0u64..2u64 { if p.windows[i].id == "totalPercentUsed" { total = i }; if p.windows[i].id == "autoPercentUsed" { auto = i } }
+    if total == std.u64.MAX || auto == std.u64.MAX || p.windows[total].members.len() != p.windows[auto].members.len() { return false }
+    for m in p.windows[total].members {
+        let same = false
+        for w in p.accounts[m.who].spans { if w.id == "autoPercentUsed" && w.kind == p.windows[auto].kind && w.used == m.span.used && w.ends == m.span.ends { same = true } }
+        if !same { return false }
+    }
+    true
+}
+
+/// The windows as they are shown.
+pub fn LimPool.shown(p: LimPool) -> Vec<LimWindow> {
+    if p.driver != "cursor" { return p.windows.clone() }
+    let auto = false
+    let api = false
+    for w in p.windows { if w.id == "autoPercentUsed" { auto = true }; if w.id == "apiPercentUsed" { api = true } }
+    let hide = (auto && api) || p.cursor_twice()
+    let out: Vec<LimWindow> = []
+    for id in ["totalPercentUsed", "autoPercentUsed", "apiPercentUsed", ""] {
+        for w in p.windows { let known = one_of("totalPercentUsed autoPercentUsed apiPercentUsed", w.id); if (if id.is_empty() { !known } else { w.id == id }) && !(hide && w.id == "totalPercentUsed") { out.push(w.clone()) } }
+    }
+    out
+}
+
+/// What a window is called and what it counts. The name is "-" when it needs none.
+pub fn LimPool.words(p: LimPool, w: LimWindow) -> (str, str) {
+    if p.driver != "cursor" { return (w.label.clone(), "") }
+    let (name, about) = match w.id { "totalPercentUsed" => ("Overall", "All usage on your plan this billing cycle."), "autoPercentUsed" => ("Cursor Models", "Grok, Composer, and Auto use this allowance."), "apiPercentUsed" => ("Other Models", "Usage allowance for third-party models such as Claude, GPT, and Gemini."), _ => return (w.label.clone(), "") }
+    if (p.windows.len() == 1 && w.id == "totalPercentUsed") || p.cursor_twice() { return ("-", "") }
+    (name, about)
+}
+
+// What stands beside the limits
+
+pub fn lim_links(places: Vec<LimPlace>) -> Vec<LimLink> {
+    let out: Vec<LimLink> = []
+    for p in places {
+        for a in lim_agents(p.agents) {
+            let url = json_text(a, "usageLimits.externalUsage.url")
+            if url.is_empty() || json_text(a, "auth.status") != "authenticated" { continue }
+            let name = json_text(a, "displayName")
+            let who = "${if name.is_empty() { json_text(a, "instanceId") } else { name }} on ${p.label}"
+            let driver = json_text(a, "driver")
+            let at = std.u64.MAX
+            for i in 0..out.len() { if out[i].driver == driver && out[i].url == url { at = i } }
+            let said = json_text(a, "usageLimits.unavailable.message")
+            let label = json_text(a, "usageLimits.externalUsage.label")
+            if at == std.u64.MAX { out.push(LimLink { driver, label, url, message: said, accounts: [who] }); continue }
+            out[at].label = label
+            if out[at].message.is_empty() { out[at].message = said }
+            if !out[at].accounts.contains(who) { out[at].accounts.push(who) }
+        }
+    }
+    out
+}
+
+/// Quotas read from an address of the reader's own: a heading and the answer of the newest reading, by hub.
+pub fn lim_quotas(places: Vec<LimPlace>) -> Vec<(str, str)> {
+    let keys: Vec<str> = []
+    let hubs: Vec<str> = []
+    let labels: Vec<Vec<str>> = []
+    for p in places {
+        for (_, h) in json_each(p.hubs) {
+            if json_text(h, "kind") != "http" || json_each(json_at(h, "quotaAccounts")).is_empty() { continue }
+            let key = lim_hub(p.id, h)
+            let at = std.u64.MAX
+            for i in 0..keys.len() { if keys[i] == key { at = i } }
+            if at == std.u64.MAX { keys.push(key); hubs.push(h.clone()); labels.push([p.label.clone()]); continue }
+            if !labels[at].contains(p.label) { labels[at].push(p.label.clone()) }
+            if iso_ms(json_text(h, "checkedAt")) > iso_ms(json_text(hubs[at], "checkedAt")) { hubs[at] = h.clone() }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() { let name = json_text(hubs[i], "label"); out.push((if places.len() > 1 && labels[i].len() == 1 { "${labels[i][0]} · $name" } else { name }, hubs[i].clone())) }
+    out
+}
+
+/// Why something is not shown, a line each.
+pub fn lim_notices(places: Vec<LimPlace>) -> Vec<str> {
+    let out: Vec<str> = []
+    let spaces = lim_workspaces(places)
+    let rows: Vec<str> = []
+    for p in places {
+        for a in lim_agents(p.agents) { if lim_missing(json_at(a, "usageLimits")).is_empty() { rows.push(lim_native_row(spaces, p.id, a)) } }
+        for (_, h) in json_each(p.hubs) { for (_, a) in json_each(json_at(h, "accounts")) { if lim_missing(json_at(a, "usageLimits")).is_empty() { rows.push(lim_hub_row(spaces, p.id, h, a)) } } }
+    }
+    for p in places {
+        let lead = if places.len() > 1 { "${p.label} · " } else { "" }
+        for a in lim_agents(p.agents) {
+            let limits = json_at(a, "usageLimits")
+            if json_text(limits, "unavailable.reason") == "unsupported" && (json_text(limits, "unavailable.message").is_empty() || json_at(limits, "externalUsage").starts_with("{")) { continue }
+            let why = lim_notice(limits)
+            let name = json_text(a, "displayName").trim().clone()
+            if !why.is_empty() { lim_say(mut out, "$lead${if name.is_empty() { json_text(a, "driver") } else { name }}: $why") }
+        }
+        for (_, h) in json_each(p.hubs) {
+            let name = "$lead${json_text(h, "label")}"
+            let bad = json_text(h, "error")
+            let accounts = json_each(json_at(h, "accounts"))
+            let unread: Vec<str> = [unquoted(v) for (_, v) in json_each(json_at(h, "unreadProviders"))]
+            let count = if json_text(h, "kind") == "http" { json_each(json_at(h, "quotaAccounts")).len() } else { accounts.len() }
+            if !bad.is_empty() { lim_say(mut out, "$name: $bad") }
+            else if accounts.is_empty() && !unread.is_empty() { lim_say(mut out, "$name: No Codex, Claude, or Grok accounts. Skipped ${joined(unread, ", ")}.") }
+            else if count == 0 { lim_say(mut out, "$name: No accounts reported.") }
+            for (_, a) in accounts {
+                if json_text(a, "usageLimits.unavailable.reason") != "probeFailed" { continue }
+                let row = lim_hub_row(spaces, p.id, h, a)
+                if rows.contains(row) { continue }
+                rows.push(row)
+                let mail = json_text(a, "email")
+                lim_say(mut out, "$name · ${if mail.is_empty() { lim_hub_name(a) } else { mail }}: ${lim_notice(json_at(a, "usageLimits"))}")
+            }
+        }
+    }
+    out
+}
+
+priv fn lim_say(mut out: Vec<str>, line: str) { if !out.contains(line) { out.push(line.clone()) } }
+
+/// The hidden agents taken out of a machine's answer. A hub that only has those is left out too.
+pub fn LimPlace.without(p: LimPlace, drivers: Vec<str>) -> LimPlace {
+    if drivers.is_empty() { return p.clone() }
+    let agents: Vec<str> = []
+    for (_, a) in json_each(p.agents) { if !drivers.contains(json_text(a, "driver")) { agents.push(a.clone()) } }
+    let hubs: Vec<str> = []
+    for (_, h) in json_each(p.hubs) {
+        let all = json_each(json_at(h, "accounts"))
+        let kept: Vec<str> = []
+        for (_, a) in all { if !drivers.contains(json_text(a, "driver")) { kept.push(a.clone()) } }
+        if kept.is_empty() && !all.is_empty() { continue }
+        hubs.push(json_put(h, "accounts", "[${joined(kept, ",")}]"))
+    }
+    LimPlace { id: p.id.clone(), label: p.label.clone(), agents: "[${joined(agents, ",")}]", hubs: "[${joined(hubs, ",")}]" }
+}
+
+// Resets that can be used
+
+/// What can be used: the line about it, the button, the question's text, how many, and what is sent.
+pub fn lim_choices(a: LimAccount, now: i64) -> Vec<(str, str, str, i64, str)> {
+    let out: Vec<(str, str, str, i64, str)> = []
+    if a.redeem.is_empty() || json_i64(a.credits, "availableCount") == 0 { return out }
+    let list = json_at(a.credits, "options")
+    if list.starts_with("[") && !json_at(a.redeem, "instanceId").is_empty() {
+        for (_, o) in json_each(list) {
+            let ends = iso_ms(json_text(o, "expiresAt"))
+            let n = json_i64(o, "availableCount")
+            out.push(("${json_text(o, "label")} · $n left${if ends == 0 { "" } else { " · expires in ${left_said(ends - now)}" }}", "Use", "${json_text(o, "label")}: ${json_text(o, "description")} This cannot be undone.", n, json_put(a.redeem, "creditId", quote(json_text(o, "creditId")))))
+        }
+        return out
+    }
+    let n = json_i64(a.credits, "availableCount")
+    let ends = iso_ms(json_text(a.credits, "nextExpiresAt"))
+    [("$n banked${if ends == 0 { "" } else { " · expires in ${left_said(ends - now)}" }}", "Use reset", "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.", n, a.redeem.clone())]
+}

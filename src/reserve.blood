@@ -1,0 +1,268 @@
+/// The plans the agents run on, one row each: can I keep working, and until when.
+/// `settings_limits` counts what is left; here it is decided which limit of a plan speaks for it, when it runs out,
+/// in which order the plans stand, and in which words. `reserve_view` draws them, `reserve_tube` moves the levels.
+namespace hemo
+
+/// One limit of a plan. `used` is in billionths of a percent, `ends` 0 without a clock, `long` minutes or less than 1.
+/// `whole` limits hold back all of the plan, others only some of its models. `out` is when it runs out at today's pace, 0 when it lasts.
+/// `rank` is how urgent it is: 0 used up, 1 runs out within a day, 2 nearly empty, 3 runs out later, 4 fine.
+pub struct PlanLimit { id: str, label: str, used: i64, ends: i64, long: i64, whole: bool, out: i64, rank: i64 }
+
+/// `lead` is the limit that ends the work first. `more` tells it from another of the same name.
+/// `extras` are lines for its details: the words, and a button's name, act and id where there is something to do. `about` and `mail` say whose it is.
+pub struct Plan {
+    key: str, driver: str, name: str, more: str, limits: Vec<PlanLimit>, lead: u64, credits: i64
+    account: str, extras: Vec<Extra>, about: Vec<str>, mail: str
+}
+
+pub struct Extra { line: str, button: str, act: str, id: str }
+
+/// What was read earlier about one limit: when, and how much was used.
+@derive(Copy)
+pub struct Reading { at: i64, used: i64 }
+
+/// The readings of one limit, by plan and limit.
+pub struct Watch { key: str, list: Vec<Reading> }
+
+priv const FULL: i64 = 100000000000
+
+pub fn PlanLimit.spent(w: PlanLimit) -> bool { w.used >= FULL }
+
+/// Whole percent left.
+pub fn PlanLimit.left(w: PlanLimit) -> i64 { (FULL - w.used + 500000000) / 1000000000 }
+
+/// Less than this many percent left is nearly empty.
+priv const LOW: i64 = 15
+
+pub fn PlanLimit.ranked(move w: PlanLimit, now: i64) -> PlanLimit {
+    w.rank = if w.spent() { 0 } else if w.out > 0 && w.out - now < 86400000 { 1 } else if w.left() < LOW { 2 } else if w.out > 0 { 3 } else { 4 }
+    w
+}
+
+pub fn Plan.first(p: Plan) -> PlanLimit { p.limits[p.lead].clone() }
+
+// When it runs out
+
+/// When a limit is used up if the work goes on as it did, or 0 when it lasts until its reset or nobody can tell.
+/// The pace is that of the last tenth of the window when it was watched for so long, and else that of the window so far.
+pub fn run_out(used: i64, ends: i64, long: i64, at: i64, seen: Vec<Reading>) -> i64 {
+    let length = long * 60000
+    if long <= 0 || ends <= at || used <= 0 || used >= FULL { return 0 }
+    let gone = at - (ends - length)
+    let pace: f64 = if gone * 10 >= length { used.to_f64() / gone.to_f64() } else { 0.0 }
+    for r in seen { if (at - r.at) * 10 >= length { pace = if used > r.used { (used - r.used).to_f64() / (at - r.at).to_f64() } else { 0.0 } } }
+    if pace <= 0.0 { return 0 }
+    let more = (FULL - used).to_f64() / pace
+    // So near its reset the difference is less than the guess is good for.
+    if more >= (ends - at - length / 50).to_f64() { return 0 }
+    at + (more + 0.5).to_i64()
+}
+
+/// Keeps what was just read. A limit that has less used than before began again, so what was seen of it says nothing any more.
+pub fn note_reading(mut seen: Vec<Reading>, now: Reading, long: i64) {
+    let n = seen.len()
+    if n > 0 && now.at <= seen[n - 1].at { return }
+    if n > 0 && now.used < seen[n - 1].used { seen.clear(); n = 0 }
+    let length = if long > 0 { long * 60000 } else { 0i64 }
+    // A hundredth of the window apart is close enough, and a quarter of it back is far enough.
+    if n > 1 && now.at - seen[n - 2].at < length / 100 { seen[n - 1] = now } else { seen.push(now) }
+    while seen.len() > 1 && now.at - seen[1].at > length / 4 { let _ = seen.remove(0) ?? now }
+}
+
+// Which limit speaks for a plan
+
+/// Limits every model counts against have a plain name; the others name the models they are for.
+priv fn holds_all(driver: str, id: str, label: str) -> bool { one_of("session daily weekly monthly overall", lower(label.trim())) || (driver == "cursor" && id == "totalPercentUsed") }
+
+/// The limit that ends the work first: a spent one that comes back last, else the first to run out today, else one that is nearly empty, else the first to run out later, else the one with least left.
+pub fn lead_limit(limits: Vec<PlanLimit>) -> u64 {
+    let any = false
+    for w in limits { if w.whole { any = true } }
+    let at = std.u64.MAX
+    for i in 0..limits.len() {
+        if any && !limits[i].whole { continue }
+        if at == std.u64.MAX || first_out(limits[i], limits[at], any) { at = i }
+    }
+    if at == std.u64.MAX { 0 } else { at }
+}
+
+priv fn first_out(a: PlanLimit, b: PlanLimit, all: bool) -> bool {
+    if a.spent() != b.spent() { return a.spent() == all }
+    if a.spent() {
+        // All that holds the plan back must be over. Of limits for some models each, the first to come back is enough.
+        if a.ends != b.ends { return if all { a.ends > b.ends } else { a.ends > 0 && (b.ends == 0 || a.ends < b.ends) } }
+        return a.long > b.long
+    }
+    if a.rank != b.rank { return a.rank < b.rank }
+    if a.rank == 1 || a.rank == 3 { a.out < b.out } else { a.used > b.used }
+}
+
+// The plans
+
+/// Every account of these machines once, the most urgent in front. `seen` keeps the readings between calls.
+pub fn plans_of(places: Vec<LimPlace>, now: i64, mut seen: Vec<Watch>) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    let links = lim_links(places)
+    for a in lim_accounts(places) {
+        for pool in lim_pools([a.clone()], now) {
+            let key = if a.email.is_empty() { a.key.clone() } else { "${a.driver}:${lower(a.email)}" }
+            for p in out { if p.key == key { key = "$key:${a.key}"; break } }
+            let limits: Vec<PlanLimit> = []
+            for w in pool.shown() {
+                let s: view LimSpan = w.members[0].span
+                let (said, _) = pool.words(w)
+                let used = if s.used < 0 { 0i64 } else if s.used > FULL { FULL } else { s.used }
+                let at = "$key\t${w.id}"
+                let k: u64 = 0
+                while k < seen.len() && seen[k].key != at { k += 1 }
+                if k == seen.len() { seen.push(Watch { key: at, list: [] }) }
+                note_reading(mut seen[k].list, Reading { at: a.checked, used }, s.long)
+                limits.push(PlanLimit { id: w.id.clone(), label: if said == "-" { "" } else { said.clone() }, used, ends: s.ends, long: s.long, whole: said == "-" || holds_all(a.driver, w.id, said), out: run_out(used, s.ends, s.long, a.checked, seen[k].list), rank: 4 }.ranked(now))
+            }
+            if limits.is_empty() { continue }
+            let about: Vec<str> = if a.plan.is_empty() { [] } else { [a.plan.clone()] }
+            if places.len() > 1 { for l in a.labels { about.push(l.clone()) } }
+            if !a.source.is_empty() { about.push("via ${a.source}") }
+            let place = if a.redeem_place == "here" { "" } else { a.redeem_place.clone() }
+            let extras: Vec<Extra> = [Extra { line: "Reset credits: $line", button: if n > 0 { act.clone() } else { "" }, act: "menu-set-use-reset", id: "${a.key}\t$place\t$send\t$ask" } for (line, act, ask, n, send) in lim_choices(a, now)]
+            let credits = if extras.is_empty() { 0i64 } else { json_i64(a.credits, "availableCount") }
+            for l in links { if l.driver == a.driver { extras.push(Extra { line: l.label.clone(), button: "Manage usage", act: "set-use-open", id: l.url.clone() }) } }
+            let lead = lead_limit(limits)
+            out.push(Plan { key, driver: a.driver.clone(), name: if a.name.is_empty() { lim_driver_name(a.driver) } else { a.name.clone() }, more: "", limits, lead, credits, account: a.key.clone(), extras, about, mail: a.email.clone() })
+        }
+    }
+    // A service of the reader's own can report quotas too, a plan for each of its accounts.
+    for (hub, raw) in lim_quotas(places) {
+        for (_, a) in json_each(json_at(raw, "quotaAccounts")) {
+            let limits: Vec<PlanLimit> = []
+            for w in lim_spans("{\"windows\":${json_at(a, "windows")}}") { limits.push(PlanLimit { id: w.id.clone(), label: w.label.clone(), used: if w.used < 0 { 0 } else if w.used > FULL { FULL } else { w.used }, ends: w.ends, long: w.long, whole: true, out: 0, rank: 4 }.ranked(now)) }
+            if limits.is_empty() { continue }
+            let name = json_text(a, "label")
+            let lead = lead_limit(limits)
+            out.push(Plan { key: "quota:$hub:$name", driver: "", name, more: "", limits, lead, credits: 0, account: "", extras: [], about: [hub.clone()], mail: "" })
+        }
+    }
+    out = keep_order(out, [])
+    // Two of one name are told apart by their plan, else by where they are signed in, else by two letters of who they belong to.
+    for i in 0..out.len() {
+        let same: Vec<u64> = [k for k in 0..out.len() if k != i && lower(out[k].name) == lower(out[i].name)]
+        if same.is_empty() { continue }
+        for at in 0u64..3u64 {
+            let mine = if at < out[i].about.len() { out[i].about[at].clone() } else { "" }
+            let alone = !mine.is_empty()
+            for k in same { if out[k].about.contains(mine) { alone = false } }
+            if alone { out[i].more = mine; break }
+        }
+        if out[i].more.is_empty() && !out[i].mail.is_empty() { out[i].more = "Account ${chip_letters(out[i].mail)}" }
+    }
+    out
+}
+
+/// By rank; among those alike what comes back, runs out or is empty first.
+priv fn plan_order(a: Plan, b: Plan) -> std.Ordering {
+    let (x, y) = (a.rank(), b.rank())
+    match x.0.cmp(y.0) { .Equal => match x.1.cmp(y.1) { .Equal => a.key.cmp(b.key), o => o }, o => o }
+}
+
+priv fn Plan.rank(p: Plan) -> (i64, i64) {
+    let w: view PlanLimit = p.limits[p.lead]
+    (w.rank, if w.rank == 0 { if w.ends == 0 { std.i64.MAX } else { w.ends } } else if w.rank == 1 || w.rank == 3 { w.out } else { FULL - w.used })
+}
+
+/// The plans in the order the reader already sees them. One that is new goes in front of the first that is less urgent.
+pub fn keep_order(plans: Vec<Plan>, keys: Vec<str>) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    for k in keys { for p in plans { if p.key == k { out.push(p.clone()) } } }
+    for p in plans {
+        if keys.contains(p.key) { continue }
+        let at = out.len()
+        for i in 0..out.len() { if plan_order(p, out[i]) == .Less { at = i; break } }
+        let next: Vec<Plan> = [out[i].clone() for i in 0..at]
+        next.push(p.clone())
+        for i in at..out.len() { next.push(out[i].clone()) }
+        out = next
+    }
+    out
+}
+
+/// The one plan whose limit deserves a line where the agents work: used up, about to run out before its reset, or nearly empty; of several
+/// the most urgent, and none when all is well. A limit past its reset is about to be read again, and says nothing.
+pub fn urgent_plan(plans: Vec<Plan>, now: i64) -> Option<Plan> {
+    let best: Option<Plan> = .None
+    for p in plans {
+        let w: view PlanLimit = p.limits[p.lead]
+        if (w.ends > 0 && w.ends <= now) || w.rank == 4 { continue }
+        let first = if best is .Some(b) { plan_order(p, b) == .Less } else { true }
+        if first { best = .Some(p.clone()) }
+    }
+    best
+}
+
+// Words
+
+priv const DAYS: [str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+
+/// A coming time: "14:00" today, "tomorrow 14:00", "Friday 14:00" within the week, then "Jan 1".
+pub fn App.back_at(s: App, ms: i64) -> str {
+    let day: i64 = 86400000
+    let there = (ms + s.zone * 60000) / day
+    let ahead = there - (s.now + s.zone * 60000) / day
+    if ahead <= 0 { return s.hour_at(ms) }
+    if ahead == 1 { return "tomorrow ${s.hour_at(ms)}" }
+    if ahead < 7 { return "${DAYS[(there % 7).to_u64()]} ${s.hour_at(ms)}" }
+    day_said(ms + s.zone * 60000)
+}
+
+/// A guess is not said to the minute: to ten of them today, to the hour later on.
+pub fn App.about_at(s: App, ms: i64) -> str {
+    let step: i64 = if ms - s.now < 43200000 { 600000 } else { 3600000 }
+    let zone = s.zone * 60000
+    let t = (ms + zone + step / 2) / step * step - zone
+    s.back_at(if t <= s.now { t + step } else { t })
+}
+
+/// "Session resets 16:40". A long name is left to the list of all limits.
+pub fn App.resets_said(s: App, w: PlanLimit) -> str {
+    if w.ends == 0 { return "" }
+    if w.ends <= s.now { return "Resetting now" }
+    if w.label.is_empty() || w.label.len() > 18 { "Resets ${s.back_at(w.ends)}" } else { "${w.label} resets ${s.back_at(w.ends)}" }
+}
+
+pub fn left_words(w: PlanLimit, used: bool) -> str {
+    let left = w.left()
+    if w.spent() { "Used up" } else if left == 0 { "Under 1% left" } else if used { "${100 - left}% used" } else { "$left% left" }
+}
+
+pub fn credits_said(n: i64) -> str { "$n reset credit${if n == 1 { "" } else { "s" }} left" }
+
+/// What a row says about time: the first line, whether that is a warning (it runs out within a day), and a second line when it is needed.
+pub fn App.plan_said(s: App, p: Plan) -> (str, bool, str) {
+    let w: view PlanLimit = p.limits[p.lead]
+    let past = w.ends > 0 && w.ends <= s.now
+    if w.spent() { return (if past { "Resetting now" } else if w.ends == 0 { "" } else { "Back ${s.back_at(w.ends)}" }, false, if p.credits > 0 && !past { credits_said(p.credits) } else { "" }) }
+    if w.out > 0 && !past { return ("Runs out about ${s.about_at(w.out)}", w.rank == 1, s.resets_said(w)) }
+    (s.resets_said(w), false, s.part_said(p))
+}
+
+/// Some models of a plan can be used up while the rest goes on: "Claude and GPT back Saturday 03:50".
+priv fn App.part_said(s: App, p: Plan) -> str {
+    for i in 0..p.limits.len() {
+        let w: view PlanLimit = p.limits[i]
+        if i == p.lead || !w.spent() || (w.ends > 0 && w.ends <= s.now) { continue }
+        let who = w.label.clone()
+        for tail in [" session", " daily", " weekly", " monthly"] { if lower(who).ends_with(tail) { who = who[0..who.len() - tail.len()].clone() } }
+        return if w.ends == 0 { "$who used up" } else { "$who back ${s.back_at(w.ends)}" }
+    }
+    ""
+}
+
+/// The one sentence about limits for the page of all agents, or nothing when no limit deserves the reader's attention.
+pub fn App.limit_notice(s: App) -> str {
+    let .Some(p) = urgent_plan(s.reserve.plans, s.now) else { return "" }
+    let w: view PlanLimit = p.limits[p.lead]
+    let what = if w.label.is_empty() || w.label.len() > 18 { p.name.clone() } else { "${p.name} ${lower(w.label)}" }
+    let who = if p.more.is_empty() { what } else { "$what (${p.more})" }
+    if w.spent() { return "$who is used up.${if w.ends == 0 { "" } else { " Back ${s.back_at(w.ends)}." }}" }
+    let end = if w.ends == 0 { "" } else { " Resets ${s.back_at(w.ends)}." }
+    if w.out > 0 { "$who runs out about ${s.about_at(w.out)}.$end" } else { "$who has ${if w.left() == 0 { "under 1" } else { "${w.left()}" }}% left.$end" }
+}

@@ -1,0 +1,250 @@
+/// Files that are more than text: PDF, web pages, tables, archives, databases, office files, books, notebooks and fonts. The shell brings their bytes (shell/panel_look.js), this draws them.
+namespace hemo
+
+pub struct Look {
+    key: str, path: str, kind: str, wants: str, asked: bool, url: str
+    /// `loading`, `ready`, `failed` or `locked`.
+    stage: str, code: str, size: i64, big: bool, wrong: bool
+    packed: Vec<Packed>, folder: str, entry: i64, look: str, text: str
+    tables: Vec<(str, i64)>, table: str, columns: Vec<str>, cells: Vec<Vec<str>>, busy: bool
+    paper: Paper, page: i64, shown: u64, percent: i64
+    /// Of a PDF: how many pages, its size in percent, whether it fits, and the search in it.
+    pages: i64, fits: bool, seek: bool, find: str, hit: i64, hits: i64, seeking: bool, note: str
+    /// What the shell is to be told, in order.
+    tells: Vec<(str, str)>
+}
+
+pub struct Looks { list: Vec<Look>, native: bool, word: str }
+pub fn Looks.new() -> Looks { Looks { list: [], native: false, word: "" } }
+
+pub fn Look.new(key: str, path: str, wants: str) -> Look {
+    Look {
+        key: key.clone(), path: path.clone(), kind: look_kind(path), wants: wants.clone(), asked: false, url: "", stage: "loading", code: "", size: 0, big: false, wrong: false
+        packed: [], folder: "", entry: -1, look: "", text: "", tables: [], table: "", columns: [], cells: [], busy: false, paper: Paper.new(), page: 0, shown: 200, percent: 100
+        pages: 0, fits: true, seek: false, find: "", hit: 0, hits: 0, seeking: false, note: "", tells: []
+    }
+}
+
+/// Files this file draws instead of their text.
+pub fn looks_at(path: str, source: bool) -> bool { let k = look_kind(path); is_bytes(k) || (k == "html" && !source) }
+
+pub fn App.look_index(s: App, key: str) -> u64 { for i in 0..s.panel.looks.list.len() { if s.panel.looks.list[i].key == key { return i } }; std.u64.MAX }
+
+/// The view of a file of the open project, made when there is none.
+pub fn App.look_file(mut s: App, path: str) -> u64 {
+    let key = "${s.panel.files.cwd}\t$path"
+    let i = s.look_index(key)
+    if i != std.u64.MAX { return i }
+    let wants = if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(s.panel.files.cwd)},\"path\":${quote(path)}}" } else { "{\"_tag\":\"${if look_kind(path) == "html" { "workspace-file" } else { "media-file" }}\",\"threadId\":${quote(s.open)},\"path\":${quote(if look_kind(path) == "html" { path.clone() } else { "${s.panel.files.cwd}/$path" })}}" }
+    let plain = look_reader(look_kind(path)) == "text" && look_kind(path) != "notebook"
+    if plain { wants = s.whole_file(path) }
+    if is_given(path) { wants = given_wants(path) }
+    s.panel.looks.list.push(Look.new(key, path, wants))
+    s.panel.looks.list.len() - 1
+}
+
+/// Asks for the file's address once.
+pub fn App.look_ask(mut s: App, i: u64) {
+    if s.panel.looks.list[i].asked || s.lost { return }
+    s.panel.looks.list[i].asked = true
+    let kind = s.panel.looks.list[i].kind.clone()
+    if kind == "none" || kind == "video" { s.panel.looks.list[i].stage = "ready" }
+    if kind == "video" && !is_given(s.panel.looks.list[i].path) { return }
+    let _ = s.ask("panel:file-look:${s.panel.looks.list[i].key}", "assets.createUrl", "{\"resource\":${s.panel.looks.list[i].wants}}")
+}
+
+/// Which reader of the shell a kind needs, or nothing when its address is enough.
+priv fn look_reader(kind: str) -> str { match kind { "archive" | "sqlite" | "office" | "font" => kind.clone(), "rtf" => "latin", "notebook" | "text" | "markdown" | "mermaid" | "table" => "text", _ => "" } }
+
+pub fn App.look_answer(mut s: App, key: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let i = s.look_index(key)
+    if i == std.u64.MAX { return }
+    s.panel.looks.list[i].url = "${s.panel.files.server}${v.str_or("relativeUrl", "")?}"
+    s.look_read(i)
+}
+
+pub fn App.look_read(mut s: App, i: u64) {
+    let kind = s.panel.looks.list[i].kind.clone()
+    let how = look_reader(kind)
+    if how.is_empty() { s.panel.looks.list[i].stage = if kind == "pdf" && !s.panel.looks.native { "loading" } else { "ready" }; return }
+    let most = if s.panel.looks.list[i].big { 0 } else { look_limit(kind) }
+    let ask = "{\"key\":${quote(s.panel.looks.list[i].key)},\"url\":${quote(s.panel.looks.list[i].url)},\"name\":${quote(base_of(s.panel.looks.list[i].path))},\"how\":\"$how\",\"limit\":$most,\"part\":${given_part(s.panel.looks.list[i].path)}}"
+    s.dom.tell('J', "look-open", ask)
+}
+
+/// A request for the address of a file was refused.
+pub fn App.look_refused(mut s: App, key: str) { let i = s.look_index(key); if i != std.u64.MAX { s.panel.looks.list[i].stage = "failed"; s.panel.looks.list[i].code = "document-unavailable"; s.panel.files.version += 1 } }
+
+/// A file whose tab was closed lets go of what it held.
+pub fn App.look_gone(mut s: App, path: str) {
+    let i = s.look_index("${s.panel.files.cwd}\t$path")
+    if i == std.u64.MAX { return }
+    s.dom.tell('J', "look-drop", s.panel.looks.list[i].key)
+    let _ = s.panel.looks.list.remove(i) ?? return
+}
+
+/// Reads a file again: it was opened anew, or the reader asked.
+pub fn App.look_again(mut s: App, i: u64) { s.panel.looks.list[i].asked = false; if s.panel.looks.list[i].stage != "ready" { s.panel.looks.list[i].stage = "loading" }; s.panel.files.version += 1 }
+
+// What the shell says
+
+/// `value` is one word, a line break and what belongs to it.
+pub fn App.look_said(mut s: App, key: str, value: str) {
+    let i = s.look_index(key)
+    if i == std.u64.MAX { return }
+    let cut = value.find("\n") ?? return
+    let kind = s.panel.looks.list[i].kind.clone()
+    if is_given(s.panel.looks.list[i].path) && (value[0..cut] == "text" || value[0..cut] == "part") && kind != "rtf" && kind != "notebook" { let path = s.panel.looks.list[i].path.clone(); s.look_whole(i, value[cut + 1..value.len()].clone()); s.given_said(path, value[0..cut] == "part"); return }
+    if value[0..cut] == "text" && kind != "rtf" && kind != "notebook" { if s.peek_text(i, value[cut + 1..value.len()].clone()) { return }; s.look_whole(i, value[cut + 1..value.len()].clone()); return }
+    s.panel.looks.list[i].hear(value[0..cut].clone(), value[cut + 1..value.len()].clone())
+    s.look_tell(i)
+    s.panel.files.version += 1
+}
+
+/// A long text of which the server only gave the start has arrived in full. It is only read, never edited.
+priv fn App.look_whole(mut s: App, i: u64, t: str) {
+    let path = s.panel.looks.list[i].path.clone()
+    let at = s.sheet_at(path)
+    s.pen_read(at, t)
+    s.panel.files.sheets[at].whole = true
+    s.panel.files.version += 1
+    s.dom.tell('J', "look-drop", s.panel.looks.list[i].key)
+}
+
+priv fn App.look_tell(mut s: App, i: u64) {
+    let all = std.mem.replace(mut s.panel.looks.list[i].tells, [])
+    for (name, value) in all { s.dom.tell('J', name, value) }
+}
+
+pub fn Look.hear(mut l: Look, what: str, rest: str) {
+    match what {
+        "size" => { l.size = rest.parse_i64() ?? 0; },
+        "fail" => { let n = rest.split(" "); l.code = n[0].clone(); if n.len() > 1 { l.size = n[1].parse_i64() ?? 0 }; if l.code == "table-unavailable" { l.busy = false; l.note = look_why(l.code) } else { l.stage = "failed" } },
+        "list" => { l.packed = read_packed(rest); l.stage = "ready"; l.entry = -1 },
+        "entry" => {
+            let end = rest.find("\n") ?? rest.len()
+            let head: str = rest[0..end].clone()
+            let n = head.split(" ")
+            if (n[0].parse_i64() ?? -1) != l.entry || n.len() < 2 { return }
+            l.look = n[1].clone()
+            l.text = rest[end + 1..rest.len()].clone()
+        },
+        "tables" => {
+            l.tables = []
+            for t in members(rest) { l.tables.push((field(t, "name"), number(t, "count"))) }
+            l.stage = "ready"
+            let first = if l.tables.is_empty() { "" } else { let (n, _) = l.tables[0]; n.clone() }
+            let known = false
+            for (n, _) in l.tables { if n == l.table { known = true } }
+            if !known { l.table = first; l.page = 0 }
+            if !l.table.is_empty() { l.ask_rows() }
+        },
+        "rows" => {
+            if field(rest, "table") != l.table || number(rest, "page") != l.page { return }
+            let (names, rows) = read_rows(rest)
+            l.columns = move names
+            l.cells = move rows
+            l.busy = false
+        },
+        "parts" => { l.paper = read_paper(lang_of(l.path), read_parts(rest)); l.opened() },
+        "text" => { l.paper = if l.kind == "rtf" { read_rtf(rest) } else { read_notebook(rest) }; l.shown = 20; l.opened() },
+        "font" => { l.text = rest.clone(); l.stage = "ready" },
+        "ready" => { l.stage = "ready"; l.wrong = false },
+        "password" => { l.stage = "locked"; l.wrong = rest == "1" },
+        "page" => { let n = rest.split(" "); if n.len() < 4 { return }; l.page = (n[0].parse_i64() ?? 1) - 1; l.pages = n[1].parse_i64() ?? 1; l.percent = n[2].parse_i64() ?? 100; l.fits = n[3] == "1" },
+        "found" => { l.seeking = false; let n = rest.split(" "); if n.len() > 1 { l.hit = n[0].parse_i64() ?? 0; l.hits = n[1].parse_i64() ?? 0; l.note = "" } else { l.note = if rest == "big" { "This PDF has too much text to search. Save it to search in another app." } else { "Could not search this PDF." } } },
+        _ => { return },
+    }
+}
+
+priv fn Look.opened(mut l: Look) {
+    if !l.paper.why.is_empty() { l.stage = "failed"; l.code = l.paper.why.clone(); return }
+    l.stage = "ready"
+    let most = if l.paper.grids.is_empty() { l.paper.pages.len() } else { l.paper.grids.len() }
+    if l.page < 0 || l.page.to_u64() >= most { l.page = 0 }
+}
+
+priv fn Look.tell(mut l: Look, name: str, value: str) { l.tells.push((name.clone(), value.clone())) }
+
+priv fn Look.ask_rows(mut l: Look) {
+    l.busy = true
+    l.note = ""
+    l.tell("look-ask", "{\"key\":${quote(l.key)},\"what\":\"rows\",\"table\":${quote(l.table)},\"page\":${l.page}}")
+}
+
+/// Tells the PDF on the page what to do: one word, a number and a text.
+priv fn Look.tell_pdf(mut l: Look, what: str, n: i64, text: str) { l.tell("look-pdf", "{\"key\":${quote(l.key)},\"do\":\"$what\",\"n\":$n,\"text\":${quote(text)}}") }
+
+/// The names of the columns and the cells, all as text.
+pub fn read_rows(raw: str) -> (Vec<str>, Vec<Vec<str>>) {
+    let names: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        if c.opt_field("columns")? is .Some(all) { while all.next_elem()? is .Some(n) { names.push(n.as_str()?) } }
+        if c.opt_field("rows")? is .Some(all) { while all.next_elem()? is .Some(r) { let row: Vec<str> = []; while r.next_elem()? is .Some(x) { row.push(x.as_str()?) }; rows.push(move row) } }
+        true
+    } catch { std.json.Bad { .. } => false }
+    (names, rows)
+}
+
+/// The view in front, when the tab in front shows one.
+pub fn App.look_now(s: App) -> u64 {
+    if s.peek_look() != std.u64.MAX { return s.peek_look() }
+    let i = s.sheet_now()
+    if i == std.u64.MAX { return i }
+    if !looks_at(s.panel.files.sheets[i].path, s.panel.files.sheets[i].plain) { return std.u64.MAX }
+    s.look_index("${s.panel.files.cwd}\t${s.panel.files.sheets[i].path}")
+}
+
+pub fn App.view_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "panel-look" => { s.look_said(id, value); return true },
+        "panel-look-native" => { s.panel.looks.native = value == "1"; return true },
+        "panel-look-typed" => { s.panel.looks.word = value.clone(); return true },
+        "panel-scroll" => { if id != "panel-look" { return false } },
+        "panel-room" => { return id == "panel-look" },
+        "panel-file-save" => { let i = s.look_now(); if i == std.u64.MAX { return false }; if !s.panel.looks.list[i].url.is_empty() { s.dom.tell('J', "panel-fetch", "${base_of(s.panel.looks.list[i].path)}\n${s.panel.looks.list[i].url}") } else { let path = s.panel.looks.list[i].path.clone(); s.save_file(path) }; return true },
+        _ => { if !name.starts_with("panel-look-") && name != "menu-panel-look" { return false } },
+    }
+    if name == "panel-scroll" {
+        if s.peek_look() != std.u64.MAX { return true }
+        let at = s.sheet_now()
+        if at == std.u64.MAX { return true }
+        let i = s.look_file(s.panel.files.sheets[at].path)
+        if s.panel.looks.list[i].shown < 5000000 { s.panel.looks.list[i].shown += 300 }
+        s.panel.files.version += 1
+        return true
+    }
+    if name == "menu-panel-look" { s.show_layer("menu:panel-look", ""); return true }
+    let i = s.look_now()
+    if i == std.u64.MAX { return true }
+    s.panel.files.version += 1
+    if name == "panel-look-big" { s.panel.looks.list[i].big = true; s.panel.looks.list[i].stage = "loading"; s.look_read(i); return true }
+    if name == "panel-look-pick" { s.close_layer() }
+    if name == "panel-look-word" { let t = std.mem.replace(mut s.panel.looks.word, ""); if !t.is_empty() { s.panel.looks.list[i].stage = "loading"; if s.panel.looks.list[i].kind == "pdf" { s.panel.looks.list[i].tell_pdf("word", 0, t) } else { let key = quote(s.panel.looks.list[i].key); s.dom.tell('J', "look-word", "{\"key\":$key,\"text\":${quote(t)}}") } } } else { s.panel.looks.list[i].press(name, id, value) }
+    s.look_tell(i)
+    true
+}
+
+pub fn Look.press(mut l: Look, name: str, id: str, value: str) {
+    match name {
+        "panel-look-again" => { l.stage = "loading"; l.asked = false },
+        "panel-look-up" => { if l.entry >= 0 { l.entry = -1; l.look = ""; l.text = "" } else { let f: str = if l.folder.ends_with("/") { l.folder[0..l.folder.len() - 1].clone() } else { "" }; let up = parent_of(f); l.folder = if up.is_empty() { "" } else { "$up/" } } },
+        "panel-look-in" => { l.folder = "$id/" },
+        "panel-look-entry" => { l.entry = id.parse_i64() ?? -1; l.look = ""; l.tell("look-ask", "{\"key\":${quote(l.key)},\"what\":\"entry\",\"at\":${l.entry}}") },
+        "panel-look-step" => {
+            let n = id.parse_i64() ?? 1
+            if l.kind == "pdf" { l.tell_pdf("step", n, "") }
+            else if l.kind == "sqlite" { if !l.busy { l.page += n; if l.page < 0 { l.page = 0 }; l.ask_rows() } }
+            else { let most = (if l.paper.grids.is_empty() { l.paper.pages.len() } else { l.paper.grids.len() }).to_i64(); let to = l.page + n; if to >= 0 && to < most { l.page = to; l.shown = 200; l.tell("panel-top", "panel-look 0") } }
+        },
+        "panel-look-pick" => { if l.kind == "sqlite" { if !l.busy { l.table = id.clone(); l.page = 0; l.cells = []; l.columns = []; l.ask_rows() } } else { l.page = id.parse_i64() ?? 0; l.shown = 200 }; l.tell("panel-top", "panel-look 0") },
+        "panel-look-zoom" => { let n = id.parse_i64() ?? 0; if l.kind == "pdf" { l.tell_pdf("zoom", n, "") } else { l.percent = if n == 0 { 100 } else { std.num.clamp(l.percent + n * 25, 50, 200) } } },
+        "panel-look-more" => { l.shown += 20 },
+        "panel-look-seek" => { l.seek = id != "off"; if !l.seek { l.find = ""; l.hits = 0; l.note = ""; l.tell_pdf("find", 0, "") } else { l.tell("panel-focus", "[data-input=panel-look-find]") } },
+        "panel-look-find" => { l.find = value.clone(); l.hits = 0; l.note = ""; l.seeking = !value.is_empty(); l.tell_pdf("find", 0, value) },
+        "panel-look-next" => l.tell_pdf("next", if id == "-1" { -1 } else { 1 }, ""),
+        _ => { },
+    }
+}

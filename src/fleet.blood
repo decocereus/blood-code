@@ -1,0 +1,588 @@
+/// What goes on in the reader's T3 Code: every open thread in its group, on every connected machine, and the helpers it has at work.
+/// The list and what the reader does with it are here. fleet_wire keeps the other machines, fleet_flow moves the picture, fleet_view draws the words.
+namespace hemo
+
+/// What a waiting agent asks, read from its thread once.
+pub struct Wish { request: str, prompt: str, reason: str, questions: Vec<Question>, missing: bool }
+
+/// The last thing an agent said, read from its thread. `stamp` is how far the thread was then.
+pub struct Tale { stamp: str, at: i64, said: str }
+
+/// One agent on the page. `link` is `MAX` for the machine in use. `set` is where it stands: 0 needs the reader, 1 works, 2 finished unseen, 3 rests.
+/// `nest` is the group it belongs to, `host` the thread a helper works for.
+pub struct Soul { key: str, link: u64, at: u64, set: u64, first: i64, since: i64, nest: str, host: str }
+
+/// A group of threads on the page: one of the reader's own, or the threads of a project that are in none. `cold` when nothing happened in it for two weeks.
+pub struct Nest { key: str, name: str, mark: Icon, link: u64, asks: bool, need: u64, busy: u64, help: u64, fresh: u64, all: u64, late: i64, cold: bool }
+
+pub struct Fleet {
+    /// True once shell/fleet.js is there to open sockets.
+    ready: bool, links: Vec<Tether>
+    souls: Vec<Soul>, nests: Vec<Nest>, need: u64, html: str, side: str, shown: bool, rest: bool, wide: Vec<str>
+    wishes: Map<str, Wish>, tales: Map<str, Tale>, picks: Map<str, Asking>
+    /// What was just sent for an agent and when, and what the server said against it.
+    sent: Map<str, str>, sent_at: Map<str, i64>, wrong: Map<str, str>
+    writing: str, words: Map<str, str>
+    /// Drafts left behind on a machine, by machine and thread. `led` is the thread last checked for one.
+    left: Map<str, str>, led: str
+    flow: Flow
+    burn: Ledger, fold: Fold
+    /// When the picture last heard what goes on.
+    told: i64,
+    /// An answer about tokens came in: its figures wait for the next second, so many answers are painted at once.
+    hush: bool
+}
+
+pub fn Fleet.new() -> Fleet {
+    Fleet { ready: false, links: [], souls: [], nests: [], need: 0, html: "", side: "", shown: false, rest: false, wide: [], wishes: Map.new(), tales: Map.new(), picks: Map.new(), sent: Map.new(), sent_at: Map.new(), wrong: Map.new(), writing: "", words: Map.new(), left: Map.new(), led: "?", flow: Flow.new(), burn: Ledger.new(), fold: Fold.new(), told: 0, hush: false }
+}
+
+pub const FLEET_PAGE: str = "agents"
+
+/// How long a failure or a plan nobody looked at still counts as news.
+priv const FLEET_NEWS: i64 = 86400000
+/// After this long without a sign of life a group moves to the end of the page.
+/// How many resting threads of a group are listed before the rest is only counted.
+pub const FLEET_STILL: u64 = 0
+
+/// Where a thread stands on the page, or 9 when it has no place there. Only what really waits for the reader needs them:
+/// an open request, or a failure or a plan of the last day. What is older rests in its group like any other thread.
+pub fn stand(t: Thread, now: i64) -> u64 {
+    let shelf = t.shelf(now)
+    if shelf is .Hidden || shelf is .Snoozed { return 9 }
+    let calm: u64 = if shelf is .Settled { 9 } else { 3 }
+    match t.mood() {
+        .Approval => 0, .Question => 0,
+        .Plan => if calm == 3 && now - t.active_at() < FLEET_NEWS { 0 } else { calm },
+        .Failed => if calm == 3 && now - t.finished < FLEET_NEWS { 0 } else { calm },
+        .Working => 1, .Connecting => 1, .Waiting => 1,
+        .Done => if calm == 9 { 9 } else { 2 },
+        .Quiet => calm,
+    }
+}
+
+/// The order inside a set, and since when it has been so. What waits longest and what runs longest come first, so new ones never push others away.
+priv fn soul_of(t: Thread, set: u64, link: u64, at: u64, place: str) -> Soul {
+    let began = if t.started > 0 { t.started } else { t.asked }
+    let since = match set { 0 => if t.word.asked > 0 { t.word.asked } else if t.finished > 0 { t.finished } else { t.updated }, 1 => began, 2 => t.finished, _ => t.active_at() }
+    let late: i64 = if set == 0 && t.request.is_empty() { 1000000000000000 } else { 0 }
+    Soul { key: "$place/${t.id}", link, at, set, first: if set == 2 || set == 3 { 0 - since } else { since + late }, since, nest: if t.group.is_empty() { "#$place/p:${t.project}" } else { "#$place/g:${t.group}" }, host: "" }
+}
+
+/// A request is open: it cannot go on by itself.
+priv fn asks_now(t: Thread) -> bool { !t.archived && (t.mood() is .Approval || t.mood() is .Question) }
+
+/// A helper asked, and then the thread it works for was put away: nobody waits for that answer any more.
+priv fn let_go(threads: Vec<Thread>, t: Thread) -> bool {
+    let up = t.parent.clone()
+    for _turn in 0..6 {
+        if up.is_empty() { return false }
+        let next = ""
+        for k in threads { if k.id == up { if k.settled && k.settled_at >= t.word.asked { return true }; next = k.parent.clone(); break } }
+        up = next
+    }
+    false
+}
+
+/// A helper whose question still matters.
+priv fn helper_asks(threads: Vec<Thread>, t: Thread) -> bool { t.relation == "subagent" && asks_now(t) && !let_go(threads, t) }
+
+/// The threads of one machine that have a place, and the helpers at work for them. A thread whose helpers work is at work itself.
+priv fn gather_from(threads: Vec<Thread>, link: u64, place: str, now: i64, mut out: Vec<Soul>, mut help: Vec<Soul>) {
+    let hosts: Map<str, i64> = Map.new()
+    for i in 0..threads.len() {
+        let t: view Thread = threads[i]
+        if (link == std.u64.MAX && !t.host.is_empty()) || t.relation != "subagent" || t.archived || t.parent.is_empty() || !(helper_asks(threads, t) || t.mood() is .Working || t.mood() is .Connecting || t.mood() is .Waiting) { continue }
+        // A helper of a helper stands with the thread that began it all.
+        let up = t.parent.clone()
+        let host = ""
+        for _turn in 0..6 {
+            let found = false
+            for k in threads { if k.id == up { found = true; if k.relation == "subagent" && !k.parent.is_empty() { up = k.parent.clone() } else { host = k.id.clone() }; break } }
+            if !found || !host.is_empty() { break }
+        }
+        if host.is_empty() { continue }
+        let o = soul_of(t, if asks_now(t) { 0 } else { 1 }, link, i, place)
+        o.host = "$place/$host"
+        let first = hosts.lookup(host) ?? o.since
+        hosts.insert(host, if o.since < first { o.since } else { first })
+        help.push(move o)
+    }
+    for i in 0..threads.len() {
+        if link == std.u64.MAX && !threads[i].host.is_empty() { continue }
+        let set = stand(threads[i], now)
+        let runs = hosts.lookup(threads[i].id)
+        if set == 9 && (runs is .None || !(threads[i].shelf(now) is .Settled)) { continue }
+        let lifted = set > 1 && !(runs is .None)
+        let o = soul_of(threads[i], if lifted { 1 } else { set }, link, i, place)
+        if lifted { o.since = runs ?? o.since; o.first = o.since }
+        out.push(move o)
+    }
+}
+
+
+/// Everything on the page in its order: the groups with someone who needs the reader, those at work, then the latest. A helper follows its thread.
+/// A machine that does not answer keeps its agents out of it.
+pub fn App.gather(mut s: App) -> Vec<Soul> {
+    let out: Vec<Soul> = []
+    let help: Vec<Soul> = []
+    let mine = s.machine_id()
+    gather_from(s.threads, std.u64.MAX, mine, s.now, mut out, mut help)
+    for k in 0..s.fleet.links.len() { let l: view Tether = s.fleet.links[k]; if l.tie == .Up || (l.known && l.tries == 0) { gather_from(l.threads, k, l.id, s.now, mut out, mut help) } }
+    let nests: Vec<Nest> = []
+    let at: Map<str, u64> = Map.new()
+    for o in out {
+        let t = s.soul_thread(o)
+        let n = at.lookup(o.nest) ?? nests.len()
+        if n == nests.len() {
+            at.insert(o.nest.clone(), n)
+            let name = t.group_name.clone()
+            let mark = Icon.none()
+            if t.group.is_empty() {
+                name = "No project"
+                for p in if o.link == std.u64.MAX { s.projects } else { s.fleet.links[o.link].projects } { if p.id == t.project { name = p.title.clone(); mark = p.icon.clone() } }
+            }
+            nests.push(Nest { key: o.nest.clone(), name, mark, link: o.link, asks: false, need: 0, busy: 0, help: 0, fresh: 0, all: 0, late: 0, cold: false })
+        }
+        if !t.group_icon.kind.is_empty() { nests[n].mark = t.group_icon.clone() }
+        nests[n].all += 1
+        match o.set { 0 => { nests[n].need += 1; if !t.request.is_empty() { nests[n].asks = true } }, 1 => { nests[n].busy += 1 }, 2 => { nests[n].fresh += 1 }, _ => {} }
+        let late = t.active_at()
+        if late > nests[n].late { nests[n].late = late }
+    }
+    for h in help { for o in out { if o.key == h.host { let n = at.lookup(o.nest) ?? 0; if h.set == 0 { nests[n].need += 1; nests[n].asks = true } else { nests[n].help += 1 }; break } } }
+    for n in 0..nests.len() { nests[n].cold = nests[n].need + nests[n].busy + nests[n].fresh == 0 }
+    nests.sort_by { a, b => match nest_rank(a).cmp(nest_rank(b)) { .Equal => match b.late.cmp(a.late) { .Equal => a.key.cmp(b.key), x => x }, x => x } }
+    out.sort_by { a, b => match soul_rank(a.set).cmp(soul_rank(b.set)) { .Equal => match a.first.cmp(b.first) { .Equal => a.key.cmp(b.key), x => x }, x => x } }
+    help.sort_by { a, b => match a.since.cmp(b.since) { .Equal => a.key.cmp(b.key), x => x } }
+    let all: Vec<Soul> = []
+    for n in nests { for o in out { if o.nest != n.key { continue }; let key = o.key.clone(); all.push(o.clone()); for h in help { if h.host == key { let x = h.clone(); x.nest = n.key.clone(); all.push(move x) } } } }
+    s.fleet.nests = move nests
+    all
+}
+
+/// What asks comes first, then what ended unseen, as both wait for the reader. Then what works by itself.
+priv fn soul_rank(set: u64) -> u64 { match set { 1 => 2, 2 => 1, x => x } }
+
+priv fn nest_rank(n: Nest) -> u64 { if n.asks { 0 } else if n.need > 0 { 1 } else if n.fresh > 0 { 2 } else if n.busy > 0 { 3 } else { 4 } }
+
+/// How many agents wait for the reader, on every machine that answers.
+pub fn App.needs(s: App) -> u64 {
+    let n: u64 = 0
+    for t in s.threads { if t.host.is_empty() && (stand(t, s.now) == 0 || helper_asks(s.threads, t)) { n += 1 } }
+    for l in s.fleet.links { if l.tie == .Up { for t in l.threads { if stand(t, s.now) == 0 || helper_asks(l.threads, t) { n += 1 } } } }
+    n
+}
+
+pub fn App.soul(s: App, key: str) -> Option<Soul> {
+    let cut = key.find("/") ?? key.len()
+    if cut >= key.len() { return .None }
+    let id = key[cut + 1..key.len()].clone()
+    if cut == 0 || key[0..cut] == s.machine_id() { let at = s.thread_at(id); if at == std.u64.MAX { return .None }; return .Some(Soul { key: key.clone(), link: std.u64.MAX, at, set: 0, first: 0, since: 0, nest: "", host: "" }) }
+    for k in 0..s.fleet.links.len() { if s.fleet.links[k].id == key[0..cut] { let at = s.fleet.links[k].thread_at(id); if at == std.u64.MAX { return .None }; return .Some(Soul { key: key.clone(), link: k, at, set: 0, first: 0, since: 0, nest: "", host: "" }) } }
+    .None
+}
+
+pub fn App.soul_thread(s: App, o: Soul) -> Thread { if o.link == std.u64.MAX { s.threads[o.at].clone() } else { s.fleet.links[o.link].threads[o.at].clone() } }
+
+pub fn ask_picks(a: Asking, id: str) -> Vec<str> { let none: Vec<str> = []; a.picks.lookup(id) ?? none }
+
+/// True when this question has an answer that may be sent.
+pub fn ask_ready(a: Asking, at: u64) -> bool {
+    let q: view Question = a.list[at]
+    if !(a.words.lookup(q.id) ?? "").trim().is_empty() { return true }
+    let n = ask_picks(a, q.id).len().to_i64()
+    if q.many { if n == 0 { q.optional } else { n >= q.least } } else { n > 0 || q.optional }
+}
+
+// Talking to the machines
+
+priv fn App.link_send(mut s: App, k: u64, frame: str) { let id = s.fleet.links[k].id.clone(); s.dom.tell('J', "fleetSend", "$id\n$frame") }
+
+/// Asks the machine an agent is on. The answer comes back as `what` in `fleet_told`.
+pub fn App.fleet_ask(mut s: App, link: u64, what: str, tag: str, payload: str) {
+    if link == std.u64.MAX { let _ = s.ask("fleet:$what", tag, payload); return }
+    if s.fleet.links[link].tie != .Up { return }
+    let frame = s.fleet.links[link].request(what, tag, payload)
+    s.link_send(link, frame)
+}
+
+/// One command about one agent. `note` is what the page says until the machine shows the change.
+priv fn App.fleet_do(mut s: App, key: str, kind: str, more: str, note: str) {
+    let .Some(o) = s.soul(key) else { return }
+    let t = s.soul_thread(o)
+    let n = if o.link == std.u64.MAX { s.next } else { s.fleet.links[o.link].next }
+    let id = "hemo-${s.nonce}-fleet${if o.link == std.u64.MAX { "" } else { "${o.link}" }}-$n"
+    s.fleet_ask(o.link, "do:$key", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${quote(t.id)}$more}")
+    let _ = s.fleet.wrong.remove(key)
+    if !note.is_empty() { s.fleet.sent.insert(key.clone(), note.clone()); s.fleet.sent_at.insert(key.clone(), s.now) }
+}
+
+/// An answer to something asked with `fleet_ask`.
+priv fn App.fleet_told(mut s: App, what: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if what.starts_with("flow:") { s.flow_heard(what, std.text.from_utf8_lossy(v.raw()?)); return }
+    if what.starts_with("tale:burn:") { s.fleet.hush = true; return s.burn_came(what[10..what.len()].clone(), v)? }
+    if what.starts_with("tale:today:") { s.fleet.hush = true; s.today_came(what[11..what.len()].clone(), std.text.from_utf8_lossy(v.raw()?)); return }
+    if what.starts_with("home:") { return s.home_answer(what, v)? }
+    if what.starts_with("up:") { return s.up_told(what[3..what.len()].clone(), v)? }
+    if what.starts_with("tale:plans:") { return s.plans_told(what[11..what.len()].clone(), v)? }
+    if what.starts_with("set:") { s.set_far(what[4..what.len()].clone(), std.text.from_utf8_lossy(v.raw()?)); return }
+    if what == "tale:limits" { s.aid_answer("menus:limits", v)?; return }
+    if what.starts_with("window:") { return s.window_far(what[7..what.len()].clone(), v)? }
+    if what.starts_with("said:") { let at = what.find("\n") ?? what.len(); return s.seek_heard(what[at + 1..what.len()].clone(), what[5..at].clone(), v)? }
+    if what.starts_with("tale:") { return s.fleet_tale(what[5..what.len()].clone(), v)? }
+    if !what.starts_with("wish:") { return }
+    let key = what[5..what.len()].clone()
+    let .Some(o) = s.soul(key) else { return }
+    let t = s.soul_thread(o)
+    let wish = Wish { request: t.word.ask.clone(), prompt: "", reason: "", questions: [], missing: true }
+    if v.opt_field("turnItems")? is .Some(list) {
+        while list.next_elem()? is .Some(i) {
+            if i.str_or("requestId", "")? != wish.request { continue }
+            let raw = std.text.from_utf8_lossy(i.raw()?)
+            wish.prompt = field(raw, "prompt")
+            wish.reason = field(raw, "reason")
+            wish.questions = read_questions(raw)
+            wish.missing = wish.prompt.is_empty() && wish.reason.is_empty() && wish.questions.is_empty()
+            if !wish.questions.is_empty() {
+                let a = Asking.new()
+                a.request = wish.request.clone()
+                a.list = read_questions(raw)
+                a.dismiss = field(raw, "responseMode") == "message"
+                s.fleet.picks.insert(key.clone(), move a)
+            }
+        }
+    }
+    s.fleet.wishes.insert(key, move wish)
+}
+
+priv fn App.fleet_tale(mut s: App, key: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(t) = s.fleet.tales.remove(key) else { return }
+    // The message list falls behind while an agent works, so a working one is read from its steps.
+    if v.opt_field("turnItems")? is .Some(list) { while list.next_elem()? is .Some(m) { if m.str_or("type", "")? == "assistant_message" { let said = m.str_or("text", "")?; if !said.trim().is_empty() { t.said = said } } } }
+    if v.opt_field("messages")? is .Some(list) { while list.next_elem()? is .Some(m) { if m.str_or("role", "")? == "assistant" { let said = m.str_or("text", "")?; if !said.trim().is_empty() { t.said = said } } } }
+    s.fleet.tales.insert(key.clone(), move t)
+}
+
+pub fn App.fleet_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } { s.fleet_told(kind[6..kind.len()].clone(), v)? }
+
+/// What another machine sent. `data` is its id, a new line and the frame.
+pub fn App.far(mut s: App, data: [u8]) fails { std.json.Bad } {
+    let cut: u64 = 0
+    while cut < data.len() && data[cut] != '\n' { cut += 1 }
+    if cut >= data.len() { return }
+    let id = std.text.from_utf8_lossy(data[0..cut])
+    let k = std.u64.MAX
+    for i in 0..s.fleet.links.len() { if s.fleet.links[i].id == id { k = i } }
+    if k == std.u64.MAX { return }
+    s.fleet.links[k].heard = s.now
+    let c = std.json.Cursor.new(data[cut + 1..data.len()])
+    if c.kind()? is .Array { while c.next_elem()? is .Some(m) { s.far_message(k, m)? } } else { s.far_message(k, c)? }
+    s.fleet_paint()
+}
+
+priv fn App.far_message(mut s: App, k: u64, m: std.json.Cursor) fails { std.json.Bad } {
+    let tag = m.str_or("_tag", "")?
+    let of = m.str_or("requestId", "")?
+    let list = of == "${s.fleet.links[k].shell}"
+    if tag == "Chunk" {
+        s.link_send(k, "{\"_tag\":\"Ack\",\"requestId\":\"$of\"}")
+        let values = m.field("values")?
+        while values.next_elem()? is .Some(v) { if list { s.live_far(k, v)? } else { let what = s.fleet.links[k].asks.get(of) ?? ""; if what.starts_with("tale:plans:") || what.starts_with("set:tasks\t") || what.starts_with("set:conf\t") || what.starts_with("up:") || what.starts_with("flow:live") { s.fleet_told(what, v)? } } }
+    } else if tag == "Exit" {
+        // Without its list the connection is of no use, so it starts over.
+        if list { s.fleet.links[k].down(s.now); let id = s.fleet.links[k].id.clone(); s.dom.tell('J', "fleetHang", id); return }
+        let what = s.fleet.links[k].asks.get(of) ?? ""
+        let _ = s.fleet.links[k].asks.remove(of)
+        let exit = m.field("exit")?
+        if what.starts_with("flow:") { let _ = s.flow_ended(what, exit)?; if exit.opt_field("value")? is .Some(v) { s.fleet_told(what, v)? }; return }
+        if exit.str_or("_tag", "")? == "Failure" {
+            if what.starts_with("graft:") { let _ = s.graft_ended(what, true, link_refusal(exit)?); s.graft_paint(); return }
+            if what.starts_with("up:") { let _ = s.up_ended(what, link_refusal(exit)?); return }
+            if what.starts_with("set:") { s.set_far_not(what[4..what.len()].clone(), link_refusal(exit)?); return }
+            if what.starts_with("said:") { let at = what.find("\n") ?? what.len(); s.seek_missed(what[at + 1..what.len()].clone(), what[5..at].clone()); return }
+            if what.starts_with("window:") { s.fleet.links[k].window.busy = false; s.fleet.links[k].window.last = true; return }
+            if what.starts_with("row:") { s.say(link_refusal(exit)?); return }
+            if what.starts_with("do:") { let key = what[3..what.len()].clone(); let _ = s.fleet.sent.remove(key); s.fleet.wrong.insert(key, link_refusal(exit)?) }
+            if what.starts_with("wish:") { let key = what[5..what.len()].clone(); if s.fleet.wishes.get_view(key) is .Some(w) { let r = w.request.clone(); s.fleet.wishes.insert(key, Wish { request: r, prompt: "", reason: "", questions: [], missing: true }) } }
+        } else if exit.opt_field("value")? is .Some(v) { if what.starts_with("graft:") { s.graft_answer(what, v)?; s.graft_paint() } else { s.fleet_told(what, v)? } }
+    }
+}
+
+priv fn link_refusal(exit: std.json.Cursor) -> str fails { std.json.Bad } {
+    if std.text.from_utf8_lossy(exit.raw()?).contains("\"EnvironmentAuthorizationError\"") { return "This sign-in may not do that. Connect the machine again with a new link." }
+    let plain = "The machine refused that."
+    let .Some(causes) = exit.opt_field("cause")? else { return plain }
+    if !(causes.kind()? is .Array) { return plain }
+    let .Some(first) = causes.next_elem()? else { return plain }
+    let .Some(e) = first.opt_field("error")? else { return plain }
+    if !(e.kind()? is .Object) { return plain }
+    let said = e.str_or("message", "")?
+    if said.is_empty() { plain } else { said }
+}
+
+/// Once a second: opens, checks and gives up connections. With one machine there is nothing to do.
+pub fn App.fleet_tick(mut s: App) {
+    if !s.fleet.ready { return }
+    for m in s.machines.list { if !m.on && !m.off { let had = false; for l in s.fleet.links { if l.id == m.id { had = true } }; if !had { s.fleet.links.push(Tether.new(m.id, m.label)) } } }
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        match s.fleet.links[k].turn(s.now) {
+            .Dial => s.dom.tell('J', "fleetDial", id),
+            .Ping => s.link_send(k, "{\"_tag\":\"Ping\"}"),
+            .Drop => s.dom.tell('J', "fleetHang", id),
+            .Nothing => {},
+        }
+    }
+    let late: Vec<str> = []
+    for (key, at) in s.fleet.sent_at.entries() { if s.now - at > (if (s.fleet.sent.lookup(key) ?? "") == "Sent" { 2500 } else { 9000 }) { late.push(key.clone()) } }
+    for key in late { let _ = s.fleet.sent_at.remove(key); let _ = s.fleet.sent.remove(key) }
+}
+
+/// The list of machines changed: those that were dropped, or are now in use, lose their second connection.
+pub fn App.fleet_machines(mut s: App) {
+    let k: u64 = 0
+    while k < s.fleet.links.len() {
+        let keep = false
+        for m in s.machines.list { if m.id == s.fleet.links[k].id && !m.on && !m.off { keep = true } }
+        if keep { k += 1; continue }
+        let id = s.fleet.links[k].id.clone()
+        s.dom.tell('J', "fleetHang", id)
+        let _ = s.fleet.links.remove(k) ?? Tether.new("", "")
+        let used = false
+        for m in s.machines.list { if m.id == id && m.on { used = true } }
+        if !used { s.far_drop(id) }
+    }
+}
+
+pub fn App.machine_id(s: App) -> str { for m in s.machines.list { if m.on { return m.id.clone() } }; "" }
+
+// What the reader does
+
+priv fn App.fleet_reply(mut s: App, key: str) {
+    let text = (s.fleet.words.lookup(key) ?? "").trim().clone()
+    let .Some(o) = s.soul(key) else { return }
+    if text.is_empty() { return }
+    let n = if o.link == std.u64.MAX { s.next } else { s.fleet.links[o.link].next }
+    s.fleet_do(key, "message.dispatch", ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-hemo-${s.nonce}-fleet${if o.link == std.u64.MAX { "" } else { "${o.link}" }}-$n\",\"text\":${quote(text)},\"attachments\":[],\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}", "Sent")
+    let _ = s.fleet.words.remove(key)
+    s.fleet.writing = ""
+    s.fleet_keep()
+}
+
+priv fn App.fleet_respond(mut s: App, key: str, more: str, note: str) {
+    let .Some(o) = s.soul(key) else { return }
+    let ask = s.soul_thread(o).word.ask.clone()
+    // An answer goes only to the request the page shows, and not before it shows it.
+    let .Some(w) = s.fleet.wishes.get_view(key) else { return }
+    if ask.is_empty() || w.request != ask || (w.prompt.is_empty() && w.reason.is_empty() && w.questions.is_empty()) { return }
+    s.fleet_do(key, "runtime-request.respond", ",\"requestId\":${quote(ask)}$more", note)
+    s.fleet.flow.release(key)
+    // The button that had the focus is gone, so the agent itself takes it.
+    s.dom.tell('J', "fleetFocus", key)
+}
+
+priv fn App.fleet_answers(mut s: App, key: str) {
+    let .Some(a) = s.fleet.picks.get_view(key) else { return }
+    for i in 0..a.list.len() { if !ask_ready(a, i) { return } }
+    let json = a.json()
+    s.fleet_respond(key, ",\"answers\":$json", "Answered")
+}
+
+/// `id` is the agent, the number of the question and the number of the choice, with bars between them.
+priv fn App.fleet_pick(mut s: App, id: str) {
+    let p: Vec<str> = id.split("|")
+    if p.len() < 3 { return }
+    let at = p[1].parse_u64() ?? 99
+    let n = p[2].parse_u64() ?? 99
+    let .Some(a) = s.fleet.picks.remove(p[0]) else { return }
+    let single = false
+    if at < a.list.len() { if n < a.list[at].choices.len() {
+        let q = a.list[at].id.clone()
+        let v = a.list[at].choices[n].value.clone()
+        let picks = ask_picks(a, q)
+        if a.list[at].many { let had = picks.len(); picks.retain { x => x != v }; if picks.len() == had { picks.push(move v) } } else { picks = [move v]; single = a.list.len() == 1 }
+        a.picks.insert(q.clone(), picks)
+        a.words.insert(q, "")
+    } }
+    s.fleet.picks.insert(p[0].clone(), move a)
+    if single { s.fleet_answers(p[0]) }
+}
+
+/// The reader typed an answer of their own. `at` is the agent, a bar and the number of the question.
+priv fn App.fleet_word(mut s: App, at: str, value: str) {
+    let p: Vec<str> = at.split("|")
+    if p.len() < 2 { return }
+    let n = p[1].parse_u64() ?? 99
+    let .Some(a) = s.fleet.picks.remove(p[0]) else { return }
+    if n < a.list.len() { let q = a.list[n].id.clone(); if !value.trim().is_empty() { a.picks.insert(q.clone(), []) }; a.words.insert(q, value.clone()) }
+    s.fleet.picks.insert(p[0].clone(), move a)
+}
+
+/// Goes to the thread, on whichever machine it is.
+priv fn App.fleet_open(mut s: App, key: str) {
+    let .Some(o) = s.soul(key) else { return }
+    let t = s.soul_thread(o)
+    if s.open == t.id { s.page_off() } else { s.select(t.id) }
+}
+
+/// Keeps drafts and unsent replies where a new page finds them.
+priv fn App.fleet_keep(mut s: App) {
+    let out = "{"
+    for (k, v) in s.fleet.left.entries() { out.push("${if out.len() > 1 { "," } else { "" }}${quote("draft:$k")}:${quote(v)}") }
+    let here = s.machine_id()
+    for (k, v) in s.fleet.words.entries() { if !v.trim().is_empty() { out.push("${if out.len() > 1 { "," } else { "" }}${quote("reply:${if k.starts_with("/") { here.clone() } else { "" }}$k")}:${quote(v)}") } }
+    s.dom.tell('J', "fleetKeep", "$out}")
+}
+
+priv fn App.fleet_kept(mut s: App, raw: str) fails { std.json.Bad } {
+    if raw.is_empty() { return }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    while c.next_field()? is .Some(e) {
+        let key = std.json.decode<str>("\"${std.text.from_utf8_lossy(e.key_raw)}\"")?
+        let v = e.value.as_str()?
+        if key.starts_with("draft:") { s.fleet.left.insert(key[6..key.len()].clone(), v) } else if key.starts_with("reply:") { s.fleet.words.insert(key[6..key.len()].clone(), v) }
+    }
+}
+
+/// Puts a draft back once its thread is open again.
+priv fn App.fleet_draft(mut s: App) {
+    let here = "${s.machine_id()}/${s.open}"
+    if here == s.fleet.led || here.starts_with("/") { return }
+    s.fleet.led = here.clone()
+    if s.fleet.left.lookup(here) is .Some(v) { if s.draft.is_empty() { let _ = s.fleet.left.remove(here); s.type_in(v); s.fleet_keep() } }
+}
+
+pub fn App.fleet_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("fleet") { return false }
+    if s.fold_event(name, id, value) { return true }
+    let link = std.u64.MAX
+    for i in 0..s.fleet.links.len() { if s.fleet.links[i].id == id { link = i } }
+    match name {
+        "fleet-ready" => { s.fleet.ready = true; let _ = try { s.fleet_kept(value)?; true } catch { std.json.Bad { .. } => false } },
+        "fleet-try" => s.conn_far(id, "try", ""),
+        "fleet-up" => { if link != std.u64.MAX { s.conn_far(id, "up", ""); let f = s.fleet.links[link].up(s.now); s.link_send(link, f) } },
+        "fleet-gone" => { if link != std.u64.MAX && s.fleet.links[link].tie != .Off { s.fleet.links[link].down(s.now); s.conn_far(id, "gone", value); s.conn_next(id, s.fleet.links[link].again); if (s.connect.all.get(id) ?? Conn.default()).phase == "blocked" { s.fleet.links[link].again = s.now + 300000 } } },
+        "fleet-toggle" => { if s.place() == FLEET_PAGE && !is_window(s.kit.page) { s.page_off() } else { s.page_to(FLEET_PAGE) } },
+        "fleet-open" => s.fleet_open(id),
+        "fleet-yes" => s.fleet_respond(id, ",\"decision\":\"accept\"", "Allowed"),
+        "fleet-always" => s.fleet_respond(id, ",\"decision\":\"acceptForSession\"", "Allowed for this session"),
+        "fleet-no" => s.fleet_respond(id, ",\"decision\":\"decline\"", "Declined"),
+        "fleet-stop" => { if s.soul(id) is .Some(o) { let run = s.soul_thread(o).run.clone(); if !run.is_empty() { s.fleet_do(id, "run.interrupt", ",\"runId\":${quote(run)}", "Stopping") } } },
+        "fleet-reply" => { if s.fleet.writing == id { s.fleet.writing = "" } else { s.fleet.writing = id.clone(); s.dom.tell('J', "fleetFocus", id) } },
+        "fleet-escape" => { if s.fleet.writing.is_empty() { s.page_off() } else { let at = s.fleet.writing.clone(); s.fleet.writing = ""; s.dom.tell('J', "fleetFocus", at) } },
+        "fleet-send" => { let key = s.fleet.writing.clone(); s.fleet_reply(key) },
+        "fleet-pick" => s.fleet_pick(id),
+        "fleet-dismiss" => { if s.soul(id) is .Some(o) { let ask = quote(s.soul_thread(o).word.ask); s.fleet_do(id, "thread.user-input.dismiss", ",\"requestId\":$ask", "Dismissed") } },
+        "fleet-seen" => s.fleet_see(id),
+        "fleet-seen-all" => { let all: Vec<str> = [o.key.clone() for o in s.fleet.souls if o.set == 2]; for k in all { s.fleet_see(k) } },
+        "fleet-rest" => { s.fleet.rest = !s.fleet.rest },
+        "fleet-more" => { if s.fleet.wide.contains(id) { s.fleet.wide.retain { k => k != id }; s.fleet.wide.push("-$id") } else { s.fleet.wide.retain { k => k != "-$id" }; s.fleet.wide.push(id.clone()) } },
+        "fleet-new" => s.fleet_new(id),
+        "fleet-over" => { s.fleet.flow.hot = id.clone(); s.dom.tell('J', "fleetWake", "") },
+        _ => {
+            if name.starts_with("fleet-say:") { s.fleet.words.insert(name[10..name.len()].clone(), value.clone()) }
+            else if name.starts_with("fleet-answer:") { s.fleet_answers(name[13..name.len()].clone()) }
+            else if name.starts_with("fleet-word:") { s.fleet_word(name[11..name.len()].clone(), value) }
+        },
+    }
+    true
+}
+
+/// A new thread in a group of the machine in use, in the project its latest thread is in.
+priv fn App.fleet_new(mut s: App, key: str) {
+    for i in 0..s.fleet.souls.len() {
+        let o: view Soul = s.fleet.souls[i]
+        if o.nest != key || o.link != std.u64.MAX { continue }
+        let t = s.threads[o.at].clone()
+        let mark = s.fleet.nests[0].mark.clone()
+        for n in s.fleet.nests { if n.key == key { mark = n.mark.clone() } }
+        s.start_in(t.project)
+        if !t.group.is_empty() { s.menus.grp.join = "{\"id\":${quote(t.group)},\"name\":${quote(t.group_name)}${icon_json(mark)}}" }
+        return
+    }
+}
+
+/// Says the reader has seen how it ended, on every client.
+priv fn App.fleet_see(mut s: App, key: str) {
+    let .Some(o) = s.soul(key) else { return }
+    let t = s.soul_thread(o)
+    let at = if t.finished > s.now { t.finished } else { s.now }
+    s.fleet_do(key, "thread.visit", ",\"visitedAt\":\"${iso(at)}\"", "")
+    if o.link == std.u64.MAX { s.threads[o.at].visited = at; s.list_old = true } else { s.fleet.links[o.link].threads[o.at].visited = at }
+}
+
+/// Called on every render and after every frame of another machine. Away from the page it only counts.
+pub fn App.fleet_paint(mut s: App) {
+    let on = s.place() == FLEET_PAGE
+    let need = s.needs()
+    s.fleet.need = need
+    let side = v_fleet_count(need)
+    if side != s.fleet.side || s.dom.is_blank("fleet-count") { s.dom.paint("fleet-count", side); s.fleet.side = side }
+    if s.fleet.ready { s.fleet_draft() }
+    if !on { if s.fleet.shown { s.fleet.shown = false; s.fleet.html = ""; s.fleet.souls = []; s.fleet.nests = []; s.fleet.fold.order = []; s.fleet.flow = Flow.new() }; return }
+    s.fleet.souls = s.gather()
+    s.fleet_hold()
+    s.fleet_wishes()
+    s.fleet_tales()
+    s.fleet_burns()
+    s.fleet_today()
+    s.fleet_note()
+    let html = s.v_fleet()
+    let new_ = !s.fleet.shown || html != s.fleet.html
+    if new_ {
+        s.fleet.shown = true
+        s.dom.paint("fleet", html)
+        s.fleet.html = html
+    }
+    // What changes every second has regions of its own, so the lines themselves are left alone.
+    let hush = s.fleet.hush
+    s.fleet.hush = false
+    if new_ || !hush || s.now - s.fleet.told >= 1000 { s.fleet_figures() }
+    if new_ || s.now - s.fleet.told >= 1000 {
+        s.fleet.told = s.now
+        s.fleet_flow()
+        if new_ { s.dom.tell('J', "fleetWake", "lay") } else if s.fleet.flow.busy > 0 || s.fleet.flow.awake > 0.0 { s.dom.tell('J', "fleetWake", "") }
+    }
+}
+
+/// Asks what each waiting agent wants, once per request, and forgets what is answered.
+priv fn App.fleet_wishes(mut s: App) {
+    for i in 0..s.fleet.souls.len() {
+        if s.fleet.souls[i].set > 1 { continue }
+        let key = s.fleet.souls[i].key.clone()
+        let link = s.fleet.souls[i].link
+        let t = s.soul_thread(s.fleet.souls[i])
+        let known = if s.fleet.wishes.get_view(key) is .Some(w) { w.request.clone() } else { "" }
+        if known == t.word.ask { continue }
+        let _ = s.fleet.sent.remove(key)
+        let _ = s.fleet.picks.remove(key)
+        if t.word.ask.is_empty() { let _ = s.fleet.wishes.remove(key); continue }
+        s.fleet.wishes.insert(key.clone(), Wish { request: t.word.ask.clone(), prompt: "", reason: "", questions: [], missing: false })
+        s.fleet_ask(link, "wish:$key", "orchestration.getThreadProjection", "{\"threadId\":${quote(t.id)}}")
+    }
+}
+
+/// How far a thread is, as far as its last words go: a run by what happened in it, anything else by its end.
+pub fn tale_stamp(t: Thread, set: u64) -> str { if set == 1 { "run ${t.word.count}" } else { "end ${t.finished}" } }
+
+/// Reads what agents last said, once for each that ended and at most every ten seconds for one that works. A few at a time, only the latest part.
+priv fn App.fleet_tales(mut s: App) {
+    let asked: u64 = 0
+    for i in 0..s.fleet.souls.len() {
+        let set = s.fleet.souls[i].set
+        if set == 3 || asked >= 4 { continue }
+        let t = s.soul_thread(s.fleet.souls[i])
+        if (set == 0 && !t.request.is_empty()) || t.word.count == 0 { continue }
+        let key = s.fleet.souls[i].key.clone()
+        let stamp = tale_stamp(t, set)
+        let old = Tale { stamp: "", at: 0, said: "" }
+        if s.fleet.tales.get_view(key) is .Some(o) { if o.stamp == stamp || (set == 1 && s.now - o.at < 10000) { continue }; old.said = o.said.clone() }
+        old.stamp = stamp
+        old.at = s.now
+        s.fleet.tales.insert(key.clone(), move old)
+        let part = if set == 1 { "turnItems" } else { "messages" }
+        s.fleet_ask(s.fleet.souls[i].link, "tale:$key", "orchestration.getThreadProjection", "{\"threadId\":${quote(t.id)},\"fields\":[\"$part\"]}")
+        asked += 1
+    }
+}

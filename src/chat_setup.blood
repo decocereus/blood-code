@@ -1,0 +1,276 @@
+/// A thread that works in a checkout of its own: how far that checkout is, where it stands in the conversation, and trying again.
+namespace hemo
+
+/// `raw` is the last state the server told, kept after it forgot. `on` is the thread it is asked for.
+/// `runs` holds each turn's kind of preparation and whether it started, `busy` the turns tried again right now.
+pub struct Setup { on: str, ask: u64, raw: str, free: bool, runs: Map<str, (str, bool)>, busy: Vec<str>, open: bool }
+
+pub fn Setup.new() -> Setup { Setup { on: "", ask: 0, raw: "", free: false, runs: Map.new(), busy: [], open: false } }
+
+pub struct Stage { id: str, status: str, from: i64, to: i64, percent: str, detail: str, tail: Vec<str> }
+
+priv fn stages_of(raw: str) -> Vec<Stage> {
+    [Stage { id: field(x, "id"), status: field(x, "status"), from: iso_ms(field(x, "startedAt")), to: iso_ms(field(x, "endedAt")), percent: inner(x, "percent"), detail: field(x, "detail"), tail: members(inner(x, "tail")) } for x in members(inner(raw, "stages"))]
+}
+
+/// The agent took over; what is left of the setup goes on behind it.
+priv fn setup_handed(raw: str) -> bool { for x in stages_of(raw) { if x.id == "agent" && x.status == "done" { return true } }; false }
+
+priv fn setup_broke(raw: str) -> bool { for x in stages_of(raw) { if x.status == "failed" { return true } }; false }
+
+/// What to keep of two states: sequences only order those of one attempt, and nothing means the server dropped it.
+pub fn setup_keep(had: str, free: bool, now: str) -> (str, bool) {
+    if now.is_empty() || now == "null" { return if had.is_empty() || field(had, "phase") == "running" { ("", false) } else { (had.clone(), true) } }
+    if !had.is_empty() && !free && field(had, "attemptId") == field(now, "attemptId") && number(had, "sequence") > number(now, "sequence") { return (had.clone(), false) }
+    (now.clone(), false)
+}
+
+// Listening
+
+pub fn App.setup_run(mut s: App, raw: str) { s.talk.setup.runs.insert(field(raw, "id"), (field(inner(raw, "workspacePreparation"), "type"), !field(raw, "startedAt").is_empty())) }
+
+priv fn App.setup_begun(s: App, run: str) -> bool { let (_, on) = s.talk.setup.runs.get(run) ?? ("", false); on }
+
+/// A turn whose workspace could not be made, or was stopped before it was, can be tried again.
+pub fn App.setup_retries(s: App, run: str) -> bool {
+    let (kind, begun) = s.talk.setup.runs.get(run) ?? ("", false)
+    let at = s.run_at(run)
+    if kind.is_empty() || at == std.u64.MAX { return false }
+    let status: view str = s.runs[at].status
+    if status != "failed" && !(status == "interrupted" && !begun && kind == "worktree") { return false }
+    for i in s.items {
+        if i.run != run { continue }
+        if status == "failed" && i.kind == "error" && i.status == "failed" { if field(inner(s.fact_raw(i.id), "failure"), "code") == "workspace_preparation_failed" { return true } }
+        if status == "interrupted" && i.input == "Preparing workspace" && i.status == "interrupted" { return true }
+    }
+    false
+}
+
+pub fn App.fact_raw(s: App, id: str) -> str { if s.talk.facts.get_view(id) is .Some(f) { f.raw.clone() } else { "" } }
+
+pub fn App.setup_again(mut s: App) { s.talk.setup.ask = 0; s.talk.setup.on = "" }
+
+pub fn App.setup_paint(mut s: App) {
+    if s.talk.setup.on != s.open && !s.talk.setup.raw.is_empty() && field(s.talk.setup.raw, "threadId") != s.open { s.talk.setup.raw = ""; s.talk.setup.free = false; s.talk.setup.open = false }
+    let at = s.thread_at(s.open)
+    let need = !s.open.is_empty() && at != std.u64.MAX && (!s.threads[at].worktree.is_empty() || field(s.talk.setup.raw, "phase") == "running")
+    if !need && !s.open.is_empty() { for r in s.runs { if r.status == "preparing" || s.setup_retries(r.id) { need = true; break } } }
+    let want = if need { s.open.clone() } else { "" }
+    if want == s.talk.setup.on { return }
+    if s.talk.setup.ask > 0 { s.hang_up(s.talk.setup.ask) }
+    s.talk.setup.ask = 0
+    s.talk.setup.on = want.clone()
+    if !want.is_empty() { s.talk.setup.ask = s.ask("talk:setup:$want", "subscribeWorktreeSetup", "{\"threadId\":${quote(want)},\"includeProjectCheck\":true}") }
+}
+
+pub fn App.setup_heard(mut s: App, thread: str, raw: str) {
+    if thread != s.open || thread != s.talk.setup.on { return }
+    let (kept, free) = setup_keep(s.talk.setup.raw, s.talk.setup.free, raw)
+    s.talk.setup.raw = kept
+    s.talk.setup.free = free
+    s.setup_redraw()
+}
+
+priv fn App.setup_redraw(mut s: App) { s.stale.push("setup:"); for r in s.runs { if r.finished == 0 { s.stale.push("working:${r.id}") } } }
+
+pub fn App.setup_ended(mut s: App, kind: str, why: str) {
+    if kind == "cancel" { if !why.is_empty() { s.work_tell("Could not cancel worktree setup\n$why", "error") }; return }
+    if kind.starts_with("retry:") { let run: str = kind[6..kind.len()].clone(); s.talk.setup.busy.retain { b => b != run }; if !why.is_empty() { s.work_tell("Could not retry\n$why", "error") } }
+}
+
+// Where it stands
+
+priv fn App.setup_sent(s: App) -> Vec<i64> { let out = [i.at for i in s.items if i.kind == "user_message"]; for q in s.talk.queue { out.push(q.at) }; out }
+
+/// The state to show: a setup that went well is gone once the agent works, and a later message puts an old one away.
+pub fn App.setup_shown(s: App) -> str {
+    let raw = s.talk.setup.raw.clone()
+    if raw.is_empty() || field(raw, "threadId") != s.open { return "" }
+    let phase = field(raw, "phase")
+    if phase == "running" { return raw.clone() }
+    let end = iso_ms(field(raw, "endedAt"))
+    let sent = s.setup_sent()
+    let last: i64 = 0
+    for t in sent { if t > last { last = t } }
+    if sent.len() > 1 && end <= last { return "" }
+    if phase != "done" { return raw.clone() }
+    let any = false
+    for r in s.runs { if s.setup_begun(r.id) { any = true } }
+    if !any || setup_broke(raw) { raw.clone() } else { "" }
+}
+
+priv fn App.setup_took_over(s: App, raw: str) -> bool { setup_handed(raw) && !s.runs.is_empty() && s.setup_begun(s.runs[s.runs.len() - 1].id) }
+
+/// The workspace is still being made, so the agent did not start.
+pub fn App.setup_waits(s: App, run: str) -> bool {
+    let at = s.run_at(run)
+    if at != std.u64.MAX && s.runs[at].status == "preparing" { return true }
+    let raw = s.setup_shown()
+    !raw.is_empty() && field(raw, "phase") == "running" && !setup_handed(raw)
+}
+
+/// Puts the card among the rows: under the working line, after the first message, or at the end of the turn it ended in.
+pub fn App.setup_rows(s: App, mut out: Vec<Row>) {
+    let raw = s.setup_shown()
+    if raw.is_empty() { return }
+    let handed = s.setup_took_over(raw)
+    let phase = field(raw, "phase")
+    let working = std.u64.MAX
+    let asked: Vec<u64> = []
+    for i in 0..out.len() { if out[i].kind is .Working && working == std.u64.MAX { working = i }; if out[i].kind is .User { asked.push(i) } }
+    if handed && phase == "running" && working != std.u64.MAX { return }
+    let row = Row { id: "setup:", kind: .Tool, at: 0 }
+    let end = iso_ms(field(raw, "endedAt"))
+    if handed && end > 0 {
+        let k = asked.len()
+        while k > 1 { k -= 1; if end > s.items[out[asked[k]].at].at { let _ = out.insert(if k + 1 < asked.len() { asked[k + 1] } else { out.len() }, move row) ?? {}; return } }
+    }
+    let at = if !handed && (phase == "running" || phase == "done") && working != std.u64.MAX { working + 1 } else if asked.is_empty() { out.len() } else { asked[0] + 1 }
+    let _ = out.insert(at, move row) ?? {}
+}
+
+// Drawing
+
+priv const SETUP_CHIP: str = "[&_svg]:-mx-0.5 relative inline-flex ml-auto min-w-0 shrink-0 cursor-pointer items-center justify-center whitespace-nowrap border font-medium outline-none transition-[box-shadow,scale] [&:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:will-change-[scale] [&:active:not([aria-haspopup])]:scale-[0.97] before:pointer-events-none before:absolute before:inset-0 pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 aria-disabled:cursor-not-allowed aria-disabled:opacity-64 [&_svg:not([class*='text-'])]:text-[var(--control-icon-color)] [&_svg]:pointer-events-none [&_svg]:shrink-0 h-5 gap-1.5 rounded-sm px-[calc(--spacing(1.5)-1px)] text-[11px] before:rounded-[calc(var(--radius-sm)-1px)] sm:text-[11px] [&_svg:not([class*='size-'])]:size-3 sm:[&_svg:not([class*='size-'])]:size-3 [--control-icon-color:currentColor] border-transparent text-muted-foreground data-pressed:bg-accent [:hover,[data-pressed]]:bg-accent [:hover,[data-pressed]]:text-foreground"
+
+priv fn stage_icon(status: str) -> str {
+    let look = "size-4 shrink-0 stroke-2"
+    match status { "done" => icon("check", look), "running" => icon("loader-circle", "motion-safe:animate-spin size-4 shrink-0"), "failed" => icon("x", look), "warning" => icon("circle-alert", look), "skipped" => icon("minus", look), _ => icon("circle", look) }
+}
+
+priv fn stage_tone(status: str) -> str { match status { "failed" => "text-destructive-foreground", "warning" => "text-warning-foreground", "pending" => "text-secondary-label opacity-40", _ => "text-secondary-label" } }
+
+pub fn v_shine(body: str) -> str { "<span aria-hidden=\"true\" class=\"live-activity-focus pointer-events-none absolute inset-y-0 select-none\"><span class=\"live-activity-focus-counter block\"><span class=\"live-activity-focus-aligned block text-foreground\">$body</span></span></span>" }
+
+/// How long something took, or a clock that the page moves on.
+pub fn App.v_lasts(s: App, from: i64, to: i64, live: bool) -> str {
+    if from <= 0 { return "" }
+    if to > 0 { return took(if to > from { to - from } else { 0 }) }
+    if !live { return "" }
+    let ms = if s.now > from { s.now - from } else { 0 }
+    "<span data-since=\"$from\">${if ms >= 10000 { took(ms) } else { "${ms / 1000}.${ms / 100 % 10}s" }}</span>"
+}
+
+priv fn setup_said(raw: str) -> str { match field(raw, "phase") { "running" => "Setting up worktree…", "done" => if setup_broke(raw) { "Worktree ready, setup script failed" } else { "Worktree ready" }, "failed" => "Worktree setup failed", _ => "Worktree setup cancelled" } }
+
+priv fn setup_line(id: str, status: str, mark: str, label: str, tail: str) -> str {
+    "<div data-worktree-setup-stage=\"${esc(id)}\" data-worktree-setup-status=\"${esc(status)}\" class=\"$LINE rounded-md py-0.5\">${bar("<span class=\"text-icon-muted${if status == "pending" { " opacity-40" } else { "" }}\">$mark</span>", label, tail, false, "")}</div>"
+}
+
+priv fn setup_tail(lines: Vec<str>, bad: bool) -> str {
+    let h = "<pre class=\"mb-1 ml-8 overflow-hidden rounded-md border px-2.5 py-1.5 font-mono text-2xs leading-relaxed select-text ${if bad { "border-destructive/20 bg-error-surface text-destructive-foreground" } else { "border-border bg-code text-muted-foreground" }}\">"
+    for k in 0..4 { let i = lines.len().to_i64() - 4 + k.to_i64(); let line = if i >= 0 { lines[i.to_u64()].clone() } else { "" }; h.push("<div class=\"truncate whitespace-pre\">${if line.is_empty() { "&nbsp;" } else { esc(line) }}</div>") }
+    "$h</pre>"
+}
+
+/// `set` is true under a turn the agent already runs: one line when it is over, and nothing to stop.
+pub fn App.v_setup(s: App, raw: str, set: bool) -> str {
+    let phase = field(raw, "phase")
+    let running = phase == "running"
+    let all = stages_of(raw)
+    let script = inner(raw, "setupScript")
+    let end = iso_ms(field(raw, "endedAt"))
+    let head = !set && !running && phase != "done"
+    let brief = set && !running
+    let checks = false
+    let own: Option<Stage> = .None
+    for x in all { if x.id == "check-project" && x.status == "running" { checks = true }; if x.id == "setup-script" { own = .Some(x.clone()) } }
+    let h = "<section aria-label=\"Worktree setup\" data-worktree-setup-phase=\"${esc(phase)}\">"
+    let quiet = "text-xs text-muted-foreground"
+    if head {
+        h.push("<div class=\"border-b border-border/60 pb-2 pt-1\"><div class=\"flex h-6 min-w-0 items-baseline gap-2 px-1 text-sm leading-relaxed tabular-nums ${if phase == "failed" { "text-destructive-foreground" } else { "text-muted-foreground" }}\"><span class=\"relative min-w-0 shrink overflow-hidden whitespace-nowrap\"><span class=\"block truncate\">${setup_said(raw)}</span></span><span class=\"ml-auto shrink-0 $quiet empty:hidden\">${s.v_lasts(iso_ms(field(raw, "startedAt")), end, running)}</span></div></div>")
+    }
+    if brief {
+        let bad = phase == "failed" || phase == "cancelled"
+        if own is .Some(x) { if x.status == "failed" { bad = true } }
+        let how = if bad { "failed" } else { "done" }
+        h.push(setup_line("summary", how, stage_icon(how), "<span class=\"${stage_tone(how)}\">${setup_said(raw)}</span>", "<span class=\"shrink-0 $quiet tabular-nums empty:hidden\">${s.v_lasts(iso_ms(field(raw, "startedAt")), end, false)}</span>"))
+    } else {
+        h.push(if head { "<div class=\"pt-1.5\">" } else { "<div>" })
+        for x in all {
+            let name = if x.id == "setup-script" && !field(script, "name").is_empty() { field(script, "name") } else { match x.id { "check-project" => "Check project and base branch", "fetch" => "Fetch base branch", "checkout" => "Check out files", "submodules" => "Init submodules", "setup-script" => "Run setup script", _ => "Start agent" } }
+            let on = x.status == "running"
+            let note = if x.status == "pending" { "" } else if x.status == "skipped" { if x.detail.is_empty() { "skipped" } else { x.detail.clone() } } else if x.id == "checkout" && on && !x.percent.is_empty() && x.percent != "null" { "${x.percent}%" } else { x.detail.clone() }
+            let tail = if note.is_empty() { "" } else { "<span dir=\"ltr\" class=\"max-w-1/2 min-w-0 truncate $quiet tabular-nums\">${esc(note)}</span>" }
+            if x.status != "skipped" && x.status != "pending" { tail.push("<span class=\"shrink-0 $quiet tabular-nums empty:hidden\">${s.v_lasts(x.from, if x.to > 0 { x.to } else { end }, running)}</span>") }
+            h.push("<div>${setup_line(x.id, x.status, stage_icon(x.status), "<span class=\"relative block truncate ${stage_tone(x.status)}\">${esc(name)}${if on { v_shine(esc(name)) } else { "" }}</span>", tail)}")
+            if x.id == "setup-script" && (x.status == "failed" || (on && !x.tail.is_empty())) { h.push(setup_tail(x.tail, x.status == "failed")) }
+            h.push("</div>")
+        }
+        h.push("</div>")
+    }
+    let wrong = field(raw, "error")
+    if phase == "failed" && !wrong.is_empty() { h.push("<p class=\"mt-1 ml-8 $quiet\">${esc(wrong)}</p>") }
+    let open = s.talk.setup.open
+    h.push("<div class=\"mt-0.5 ml-[calc(--spacing(6)+2px-(--spacing(2)-1px))] flex flex-wrap items-center gap-0.5\">${v_button("ghost-muted:xs", "talk-setup-more", "", "aria-expanded=\"${yes(open)}\"", "${icon(if open { "chevron-down" } else { "chevron-right" }, "")}Details")}")
+    if own is .Some(x) { if x.status != "pending" && !field(script, "terminalId").is_empty() { h.push(v_button("ghost-muted:xs", "talk-setup-term", field(script, "terminalId"), "", "${icon("terminal", "")}Open terminal")) } }
+    if running && !set && !checks { h.push(v_button("ghost-muted:xs", "talk-setup-cancel", "", "", "${icon("x", "")}Cancel")) }
+    h.push("</div>")
+    if open {
+        h.push("<dl class=\"mt-1 mb-1.5 ml-8 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 $quiet\">")
+        for (what, key) in [("Branch", "branch"), ("Base", "baseRef"), ("Path", "worktreePath")] { let v = field(raw, key); if !v.is_empty() { h.push("<dt class=\"text-foreground/80\">$what</dt><dd class=\"min-w-0 font-mono\">${w_middle(v, "").replace("inline-flex min-w-0 max-w-full", "min-w-0 max-w-full").replace("whitespace-nowrap ", "whitespace-nowrap flex")}</dd>") } }
+        if !script.is_empty() { h.push("<dt class=\"text-foreground/80\">Setup</dt><dd class=\"truncate font-mono\">${esc(field(script, "command"))}</dd>") }
+        h.push("</dl>")
+        if brief { if own is .Some(x) { if x.status == "failed" {
+            if !x.detail.is_empty() { h.push("<p class=\"mb-1 ml-8 wrap-anywhere $quiet tabular-nums\">${esc(x.detail)}</p>") }
+            if !x.tail.is_empty() { h.push(setup_tail(x.tail, true)) }
+        } } }
+    }
+    "$h</section>"
+}
+
+pub fn App.v_setup_row(s: App) -> str { let raw = s.setup_shown(); if raw.is_empty() { "" } else { "<div class=\"pb-2\" data-timeline-row-kind=\"worktree-setup\">${s.v_setup(raw, s.setup_took_over(raw))}</div>" } }
+
+/// The rest of a setup that goes on while the agent works, on the working line.
+pub fn App.v_setup_chip(s: App) -> str {
+    let raw = s.setup_shown()
+    if raw.is_empty() || field(raw, "phase") != "running" || !s.setup_took_over(raw) { return "" }
+    let name = field(inner(raw, "setupScript"), "name")
+    let on = s.kit.layer == "menus:setup"
+    "<button type=\"button\" class=\"${esc(SETUP_CHIP)}\" data-slot=\"popover-trigger\" data-act=\"menus-setup\" data-id=\"\" aria-haspopup=\"dialog\" aria-expanded=\"${yes(on)}\"${if on { " data-popup-open=\"\" data-pressed=\"\"" } else { "" }} aria-label=\"Background setup is still running: ${esc(if name.is_empty() { "Setup script" } else { name })}. Show setup progress.\">${icon("loader-circle", "motion-safe:animate-spin size-3 shrink-0")}<span class=\"truncate\">Background setup</span></button>"
+}
+
+pub fn App.v_setup_layer(s: App) -> str {
+    let raw = s.setup_shown()
+    if raw.is_empty() { return "" }
+    "<div class=\"z-[130]\" style=\"${s.near(200, .Below, true)}\"><div data-open=\"\" role=\"dialog\" tabindex=\"-1\" data-slot=\"popover-popup\" class=\"dropdown-glass relative flex rounded-lg text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)] outline-none dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)] w-96 max-w-[calc(100vw-2rem)]\"><div class=\"relative size-full max-h-(--available-height) overflow-y-auto px-3 py-2\" data-slot=\"popover-viewport\">${s.v_setup(raw, true)}</div></div></div>"
+}
+
+/// The button that makes the workspace once more, on the line that says why there is none.
+pub fn App.v_setup_retry(s: App, run: str, mark: bool) -> str {
+    if !s.setup_retries(run) { return "" }
+    v_button("outline:xs", "talk-setup-retry", run, if s.talk.setup.busy.contains(run) { "disabled=\"\"" } else { "" }, "${if mark { icon("rotate-ccw", "") } else { "" }}Retry")
+}
+
+// What the reader did
+
+/// True when the event was one of these.
+pub fn App.setup_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "talk-setup-more" => { s.talk.setup.open = !s.talk.setup.open; s.setup_redraw() },
+        "menus-setup" => { s.menus_open("menus:setup", ""); s.menus.focus = ""; s.setup_redraw() },
+        "talk-setup-cancel" => { let _ = s.ask("talk:setup-cancel", "worktreeSetup.cancel", "{\"threadId\":${quote(s.open)}}") },
+        "talk-setup-term" => { if s.kit.layer == "menus:setup" { s.menus_close(); s.menus.focus = "" }; s.term_show(id) },
+        "talk-setup-retry" => {
+            if s.talk.setup.busy.contains(id) { return true }
+            s.talk.setup.busy.push(id.clone())
+            let cmd = s.new_id("hemo-retry")
+            let _ = s.ask("talk:setup-retry:$id", "orchestration.dispatchCommand", "{\"type\":\"prepared-run.retry\",\"commandId\":${quote(cmd)},\"threadId\":${quote(s.open)},\"runId\":${quote(id)}}")
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// A terminal the server started, in the drawer and with the keys.
+pub fn App.term_show(mut s: App, id: str) {
+    let i = s.side()
+    let at = s.group_at(id)
+    if at == std.u64.MAX { s.panel.sides[i].groups.push(Group { name: id.clone(), down: false, drawer: true, ids: [id.clone()] }) }
+    else if !s.panel.sides[i].groups[at].drawer { let tab = "term:${s.panel.sides[i].groups[at].name}"; s.panel_show(tab); s.term_focus(tab); return }
+    s.panel.sides[i].drawer = true
+    s.panel.sides[i].front = id.clone()
+    s.panel_keep()
+    let name = s.panel.sides[i].groups[s.group_at(id)].name.clone()
+    s.term_focus("term:$name")
+}

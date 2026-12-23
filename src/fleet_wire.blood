@@ -1,0 +1,142 @@
+/// A light second connection to every machine that is not in use: only its list of threads and projects.
+/// The socket is opened in shell/fleet.js; what is sent, when it is given up and when it is tried again is decided here.
+namespace hemo
+
+/// What the list of a server says about a thread beyond its state: what waits, the last words, how much happened.
+@derive(Default)
+pub struct Word { ask: str, asked: i64, said: str, by: str, count: i64, error: str }
+
+pub fn Word.none() -> Word { Word { ask: "", asked: 0, said: "", by: "", count: 0, error: "" } }
+
+/// Reads the fields that are there, from a whole thread or a patch.
+pub fn Word.read(mut w: Word, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.get_field("pendingRuntimeRequest")? is .Some(r) {
+        w.ask = ""
+        w.asked = 0
+        if r.kind()? is .Object { w.ask = r.str_or("id", "")?; w.asked = iso_ms(r.str_or("createdAt", "")?) }
+    }
+    if c.get_field("latestVisibleMessage")? is .Some(m) {
+        w.said = ""
+        w.by = ""
+        if m.kind()? is .Object { w.said = m.str_or("text", "")?; w.by = m.str_or("role", "")? }
+    }
+    text(c, "lastError", mut w.error)?
+    w.count = c.i64_or("itemCount", w.count)?
+}
+
+@derive(Copy, Eq)
+pub enum Tie { Off, Dialling, Up }
+
+/// One machine that is connected but not in use.
+pub struct Tether {
+    id: str, label: str, tie: Tie
+    next: u64, shell: u64, asks: Map<str, str>
+    /// When something last arrived, when it was last asked for a sign of life, and when to try again.
+    heard: i64, pinged: i64, again: i64, tries: i64
+    projects: Vec<Project>, threads: Vec<Thread>
+    /// True once its list arrived, so an empty machine is told from one never reached.
+    known: bool
+    /// Its threads settled long ago that are not here yet.
+    window: Window
+}
+
+pub fn Tether.new(id: str, label: str) -> Tether { Tether { id: id.clone(), label: label.clone(), tie: .Off, next: 0, shell: 0, asks: Map.new(), heard: 0, pinged: 0, again: 0, tries: 0, projects: [], threads: [], known: false, window: Window.new() } }
+
+pub fn Tether.thread_at(l: Tether, id: str) -> u64 {
+    for i in 0..l.threads.len() { if l.threads[i].id == id { return i } }
+    std.u64.MAX
+}
+
+/// One command to the machine a thread is on. The answer is only told when it is a refusal.
+pub fn App.far_command(mut s: App, host: str, kind: str, thread: str, more: str) {
+    let k = s.link_of(host)
+    if k == std.u64.MAX || s.fleet.links[k].tie != .Up { let name = s.machine_name(host); s.say("$name does not answer. Nothing was changed."); return }
+    let id = "hemo-${s.nonce}-far-$host-${s.fleet.links[k].next}-${s.now}"
+    s.fleet_ask(k, "row:$thread", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":${quote(id)},\"threadId\":${quote(thread)}$more}")
+}
+
+/// How long to wait before the next try: two seconds, then twice as long each time, at most a minute.
+pub fn link_wait(tries: i64) -> i64 {
+    let wait: i64 = 2000
+    for _i in 0..(if tries > 5 { 5 } else { tries }) { wait = wait * 2 }
+    if wait > 60000 { 60000 } else { wait }
+}
+
+/// The frame of one request. `what` finds its answer again; empty for the list itself.
+pub fn Tether.request(mut l: Tether, what: str, tag: str, payload: str) -> str {
+    l.next += 1
+    if !what.is_empty() { l.asks.insert("${l.next}", what.clone()) }
+    "{\"_tag\":\"Request\",\"id\":\"${l.next}\",\"tag\":\"$tag\",\"payload\":$payload,\"headers\":[]}"
+}
+
+/// The socket is open: ask for the list, without what nobody looks at here.
+pub fn Tether.up(mut l: Tether, now: i64) -> str {
+    l.tie = .Up
+    l.heard = now
+    l.pinged = now
+    l.next = 0
+    l.asks = Map.new()
+    let frame = l.request("", "orchestration.subscribeShell", "{\"omitIdleSubagents\":true,\"omitOlderSettled\":true}")
+    l.shell = l.next
+    frame
+}
+
+/// The socket is gone. What was known stays, and the next try comes later than the last one did.
+pub fn Tether.down(mut l: Tether, now: i64) {
+    l.tie = .Off
+    l.again = now + link_wait(l.tries)
+    l.tries += 1
+}
+
+@derive(Copy, Eq)
+pub enum Turn { Nothing, Dial, Ping, Drop }
+
+/// What this machine's connection needs, asked once a second.
+pub fn Tether.turn(mut l: Tether, now: i64) -> Turn {
+    match l.tie {
+        .Off => if now >= l.again { l.tie = .Dialling; l.heard = now; .Dial } else { .Nothing },
+        .Dialling => if now - l.heard > 20000 { l.down(now); .Drop } else { .Nothing },
+        .Up => if now - l.heard > 25000 { l.down(now); .Drop } else if now - l.heard >= 10000 && now - l.pinged >= 10000 { l.pinged = now; .Ping } else { .Nothing },
+    }
+}
+
+pub fn Tether.put_thread(mut l: Tether, id: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let at = l.thread_at(id)
+    if at == std.u64.MAX { at = l.threads.len(); l.threads.push(Thread { id: id.clone(), ..Thread.default() }) }
+    l.threads[at].read(c)?
+}
+
+/// One thing the list says.
+pub fn Tether.hear(mut l: Tether, v: std.json.Cursor) fails { std.json.Bad } {
+    match v.str_or("kind", "")? {
+        "snapshot" => {
+            // The second one only adds which repository each project is.
+            if v.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { return }
+            let snap = v.field("snapshot")?
+            l.window = Window.new()
+            l.window.list(snap)?
+            l.projects = []
+            l.threads = []
+            let projects = snap.field("projects")?
+            while projects.next_elem()? is .Some(p) { l.projects.push(read_project(p)?) }
+            let threads = snap.field("threads")?
+            while threads.next_elem()? is .Some(t) { l.put_thread(t.str_or("id", "")?, t)? }
+            l.known = true
+            l.tries = 0
+        },
+        "project.updated" => {
+            let p = read_project(v.field("project")?)?
+            for i in 0..l.projects.len() { if l.projects[i].id == p.id { l.projects[i] = move p; return } }
+            l.projects.push(move p)
+        },
+        "project.removed" => { let id = v.str_or("projectId", "")?; l.projects.retain { p => p.id != id } },
+        "thread.updated" => {
+            let t = v.field("thread")?
+            let id = t.str_or("id", "")?
+            if v.str_or("location", "active")? == "archive" { l.threads.retain { t => t.id != id } } else { l.put_thread(id, t)? }
+        },
+        "thread.patched" => { let id = v.str_or("threadId", "")?; if l.thread_at(id) != std.u64.MAX { l.put_thread(id, v.field("patch")?)? } },
+        "thread.removed" => { let id = v.str_or("threadId", "")?; l.threads.retain { t => t.id != id } },
+        _ => {},
+    }
+}

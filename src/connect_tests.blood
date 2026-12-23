@@ -1,0 +1,99 @@
+namespace hemo
+
+priv fn told_why(raw: str, name: str) -> Diagnosis {
+    let c = Conn.default()
+    c.trying(1000)
+    let _ = c.missed(miss_of(raw, name), 2000)
+    diagnose(c, false, name) ?? Diagnosis { headline: "none", retry: 0, hops: [], steps: [], facts: [], more: "" }
+}
+
+test "a machine that does not answer over its own address" {
+    let d = told_why("{\"step\":\"host\",\"via\":\"direct\",\"kind\":\"network\"}", "Mac mini")
+    assert d.headline == "T3 Code on Mac mini did not answer"
+    assert d.hops.len() == 2 && d.hops[0].state == "ok" && d.hops[1].state == "failed"
+    assert d.steps[0] == "Make sure T3 Code is running on Mac mini."
+    assert d.more.is_empty() && d.retry == 1
+}
+
+test "the same over T3 Connect blames the tunnel, and what lies behind it was not checked" {
+    let d = told_why("{\"step\":\"host\",\"via\":\"relay\",\"kind\":\"timeout\"}", "Mac mini")
+    assert d.headline == "This device can't reach Mac mini's tunnel"
+    assert [h.state.clone() for h in d.hops] == ["ok", "ok", "failed", "unchecked"]
+    assert d.more.ends_with("#this-device-cant-reach-t3-connect")
+}
+
+test "a refused sign-in waits for the reader and says what to do" {
+    let c = Conn.default()
+    c.trying(0)
+    let m = miss_of("{\"step\":\"host\",\"via\":\"direct\",\"status\":401,\"body\":{\"_tag\":\"EnvironmentAuthInvalidError\",\"reason\":\"invalid_credential\",\"credentialFailureReason\":\"session_revoked\",\"traceId\":\"abc\"}}", "Mini")
+    assert c.missed(m, 10) == -1
+    assert c.phase == "blocked"
+    let .Some(d) = diagnose(c, false, "Mini") else { assert false; return }
+    assert d.headline == "This device's access to Mini was revoked"
+    assert d.steps[0].contains("Pair it again with a new pairing link from Mini.")
+    assert diagnosis_text("Mini", d).contains("Trace ID: abc")
+    assert conn_status(c, false) == "Connection failed. Reason: The environment session was revoked."
+}
+
+test "waiting for approval is asked again soon and shows the code" {
+    let c = Conn.default()
+    c.trying(0)
+    let m = miss_of("{\"step\":\"host\",\"via\":\"relay\",\"status\":403,\"body\":{\"_tag\":\"EnvironmentConnectApprovalPendingError\",\"verificationCode\":\"AB12\"}}", "Mini")
+    assert c.missed(m, 10) == 4000
+    let .Some(d) = diagnose(c, false, "Mini") else { assert false; return }
+    assert d.headline == "Mini is waiting for someone to approve this device" && d.steps[0].contains("AB12")
+}
+
+test "an older and a newer server are told apart" {
+    let old = miss_of("{\"step\":\"version\",\"body\":{\"orchestrationProtocolVersion\":1,\"capabilities\":{\"serverSelfUpdate\":\"npm\"}}}", "Mini")
+    assert old.update && old.held && old.detail.contains("requires a newer server")
+    let new = miss_of("{\"step\":\"version\",\"body\":{\"orchestrationProtocolVersion\":3}}", "Mini")
+    assert !new.update && new.detail.contains("not supported by this server")
+    let c = Conn.default()
+    let _ = c.missed(new, 0)
+    assert conn_status(c, false) == "Client not supported"
+}
+
+test "T3 Connect's refusals keep their reason" {
+    assert told_why("{\"step\":\"relay\",\"via\":\"relay\",\"status\":403,\"body\":{\"_tag\":\"RelayEnvironmentConnectNotAuthorizedError\",\"reason\":\"environment_link_not_found\"}}", "Mini").headline == "Mini is not linked to your T3 Connect account"
+    assert told_why("{\"step\":\"relay\",\"via\":\"relay\",\"status\":401,\"body\":{\"_tag\":\"RelayAuthInvalidError\",\"reason\":\"invalid_dpop\",\"dpopFailureReason\":\"time_window\"}}", "Mini").headline == "This device's clock is off"
+    assert told_why("{\"step\":\"relay\",\"via\":\"relay\",\"status\":503,\"body\":{\"_tag\":\"RelayEnvironmentEndpointUnavailableError\",\"reason\":\"x\",\"endpointFailure\":\"origin_unreachable\"}}", "Mini").headline == "Tunnel works, but T3 Code on Mini did not answer"
+}
+
+test "waits grow, spread, and end at five minutes" {
+    assert retry_wait(1, 0) == 1000 && retry_wait(1, 999) == 1999
+    assert retry_wait(20, 0) == 150000
+    let c = Conn.default()
+    c.trying(0)
+    c.opened(0)
+    assert c.ended(100000) == 200
+    c.trying(100200)
+    assert c.missed(miss_of("{\"step\":\"socket\"}", "M"), 101000) == 2000
+}
+
+test "a short break shows nothing, a longer one says so and offers to try again" {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.event("machines", "", "[{\"id\":\"m\",\"label\":\"Mini\",\"about\":\"\",\"on\":true}]")
+    s.event("conn-try", "m", "")
+    s.event("conn-up", "m", "")
+    assert s.v_conn().is_empty()
+    s.event("conn-lost", "m", "")
+    assert s.lost && s.v_conn().is_empty()
+    s.event("conn-try", "m", "")
+    s.event("conn-miss", "m", "{\"step\":\"host\",\"via\":\"direct\",\"kind\":\"network\"}")
+    s.tick(s.now + 3000, 0)
+    assert s.v_conn().contains("Mini is reconnecting") && s.v_conn().contains("Retry now") && !s.v_conn().contains("Disconnect server")
+    s.tick(s.now + 20000, 0)
+    assert s.v_conn().contains("Disconnect server")
+    s.event("conn-net", "", "off")
+    assert s.v_conn().contains("Mini is offline") && s.v_conn().contains("This device is offline")
+    s.event("conn-up", "m", "")
+    assert s.v_conn().is_empty()
+}
+
+test "the first notice of a freeze names the machine" {
+    let s = App.new()
+    s.on_config(std.json.Cursor.new(std.bytes.of_str("{\"environment\":{\"label\":\"Mini\"},\"lastEventLoopStall\":{\"detectedAt\":\"2026-12-23T08:00:00.000Z\",\"durationMs\":6000,\"loadAverage\":84,\"cpuCount\":12}}")))?
+    assert s.notice.starts_with("Mini froze for 6s.")
+}

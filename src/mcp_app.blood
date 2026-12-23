@@ -1,0 +1,218 @@
+/// MCP apps: a page a tool brings along, shown in the thread under the call that made it. shell/mcp_app.js holds the frame and the protocol;
+/// what goes to the server, and what the reader is asked first, is here. Also the subagents a provider started by itself.
+namespace hemo
+
+/// A question an app waits for. `n` is what its page knows it by.
+pub struct AppAsk { n: str, title: str, about: str }
+
+/// `work` is what the provider's own subagents did, as JSON, "" while asked, and `work_bad` why it could not be read.
+pub struct McpApps { asks: Vec<AppAsk>, work: str, work_bad: str }
+
+pub fn McpApps.new() -> McpApps { McpApps { asks: [], work: "", work_bad: "" } }
+
+/// The app a tool call brought, as JSON, or nothing. Its name has to be the tool's own.
+pub fn mcp_app_of(raw: str) -> str {
+    if !raw.contains("\"t3McpApp\"") { return "" }
+    let name = json_text(raw, "toolName")
+    let app = json_at(json_at(raw, "output"), "t3McpApp")
+    let (server, tool) = (json_text(app, "server"), json_text(app, "tool"))
+    for k in ["attachmentId", "server", "tool"] { let v = json_text(app, k); if v.trim().is_empty() || v.len() > 256 { return "" } }
+    let from = json_text(app, "resourceUri")
+    if !from.starts_with("ui://") || from.len() > 4096 { return "" }
+    if name == "$server.$tool" || name == "${claude_prefix(server)}${claude_part(tool)}" { app } else { "" }
+}
+
+/// A widget for the phone's Home Screen that an agent saved. Only the phone app can place it.
+pub fn home_widget_in(raw: str) -> bool {
+    if !raw.contains("homeWidgetId") { return false }
+    let name = json_text(raw, "toolName")
+    if name != "execute" && !(lower(name).replace("-", "_").contains("t3") && name.ends_with("t3_widget_set")) && name != "t3_widget_set" { return false }
+    let out = json_at(raw, "output")
+    json_at(out, "isError") != "true" && !json_text(out, "homeWidgetId").is_empty()
+}
+
+pub fn v_home_widget() -> str { "<div class=\"mx-1 flex items-center gap-3 rounded-xl border border-border bg-card px-3 py-2.5 text-sm\">${icon("layout-grid", "size-4 shrink-0 text-muted-foreground")}<div class=\"min-w-0\"><p class=\"font-medium\">Home Screen widget</p><p class=\"text-muted-foreground text-xs\">Home Screen widgets aren't supported on this platform. The next version of the T3 Code phone app can add this widget.</p></div></div>" }
+
+fn claude_part(t: str) -> str { let out = ""; for c in t.chars() { let n = c.to_u64(); if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95 || n == 45 { out.push_char(c) } else { out.push("_") } }; out }
+
+/// Claude Code's own way to write a server's name before a tool's.
+fn claude_prefix(server: str) -> str {
+    let part = claude_part(server)
+    if server.starts_with("claude.ai ") {
+        while part.contains("__") { part = part.replace("__", "_") }
+        if part.starts_with("_") { part = part[1..part.len()].clone() }
+        if part.ends_with("_") { part = part[0..part.len() - 1].clone() }
+    }
+    "mcp__${part}__"
+}
+
+/// True when the call at `i` brought an app.
+pub fn App.brings_app(s: App, i: u64) -> bool {
+    if s.items[i].kind != "dynamic_tool" { return false }
+    let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return false }
+    !mcp_app_of(f.raw).is_empty()
+}
+
+/// A fork shows items of the thread it came from, and only that thread can answer for them.
+pub fn App.app_from(mut s: App, id: str, thread: str, item: str) { if !thread.is_empty() && !item.is_empty() { s.pages.near.homes.insert(id.clone(), "$thread\t$item") } }
+
+/// The row under the call. `stamp` changes when the call has more to say, `aside` while the agent asks the reader something.
+pub fn App.v_mcp_app(s: App, i: u64) -> str {
+    let it: view Item = s.items[i]
+    let .Some(f) = s.talk.facts.get_view(it.id) else { return "" }
+    let app = mcp_app_of(f.raw)
+    if app.is_empty() { return "" }
+    "<div class=\"min-w-0 px-1 pb-2\"><x-mcp-app class=\"block\" data-k=\"mcp:${esc(json_text(app, "attachmentId"))}\" data-item=\"${esc(it.id)}\" data-app=\"${esc(app)}\" data-stamp=\"${esc(it.status)}\" data-aside=\"${yes(s.waiting_on() is .Some(_))}\" data-button=\"${flow_look("ghost:xs")}\"></x-mcp-app></div>"
+}
+
+priv fn App.app_said(mut s: App, n: str, value: str) { s.dom.tell('J', "mcpAppSaid", "{\"n\":${quote(n)},\"value\":${if value.is_empty() { "null" } else { value }}}") }
+
+priv fn App.app_refused(mut s: App, n: str, why: str) { s.dom.tell('J', "mcpAppSaid", "{\"n\":${quote(n)},\"why\":${quote(if why.trim().is_empty() { "Request failed." } else { why })}}") }
+
+/// What the page of an app asks for.
+pub fn App.mcp_app_event(mut s: App, n: str, raw: str) {
+    let item = json_text(raw, "item")
+    let what = json_text(raw, "what")
+    let (at, id) = s.app_home(item)
+    let where = "\"threadId\":${quote(at)},\"itemId\":${quote(id)}"
+    if s.lost { s.app_refused(n, "The connection to the environment was lost."); return }
+    match what {
+        "open" => {
+            let app = ""
+            if s.talk.facts.get_view(item) is .Some(f) { app = mcp_app_of(f.raw) }
+            if app.is_empty() { s.app_refused(n, "This tool call has no MCP app."); return }
+            let _ = s.ask("flow:app:open:$n", "assets.createUrl", "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":${quote(json_text(app, "attachmentId"))},\"fileName\":${quote(app_file(json_text(app, "tool")))},\"mimeType\":\"text/html\",\"disposition\":\"inline\",\"renderIntent\":\"mcp-app\",\"mcpAppDocumentId\":${quote(json_text(raw, "document"))}}}")
+        },
+        "item" => { let _ = s.ask("flow:app:item:$n", "orchestration.getTurnItem", "{$where}") },
+        "tool" | "may" => { let _ = s.ask("flow:app:$what:$n", "mcpApps.toolInfo", "{$where,\"name\":${json_at(raw, "name")}}") },
+        "run" => { let _ = s.ask("flow:app:run:$n", "mcpApps.callTool", "{$where,\"name\":${json_at(raw, "name")},\"arguments\":${json_at(raw, "args")}}") },
+        "read" => { let _ = s.ask("flow:app:read:$n", "mcpApps.readResource", "{$where,\"uri\":${json_at(raw, "uri")}}") },
+        "tell" => { let more = json_at(raw, "more"); let inside = more[1..more.len() - 1].trim(); let _ = s.ask("flow:app:tell:$n", "mcpApps.updateModelContext", "{$where,\"conversationThreadId\":${quote(s.open)}${if inside.is_empty() { "" } else { ",$inside" }}}") },
+        "allow" | "send" | "save" => {
+            let app = ""
+            if s.talk.facts.get_view(item) is .Some(f) { app = mcp_app_of(f.raw) }
+            let server = json_text(app, "server")
+            let (title, about) = match what {
+                "allow" => ("Allow $server to run ${json_text(raw, "name")}?", json_text(raw, "args")),
+                "send" => ("Send this message from $server?", json_text(raw, "text")),
+                _ => ("Save ${json_text(raw, "names")} from $server?", ""),
+            }
+            s.pages.apps.asks.push(AppAsk { n: n.clone(), title, about })
+        },
+        "say" => {
+            let i = s.thread_at(s.open)
+            if s.open.is_empty() || i == std.u64.MAX { s.app_refused(n, "Messages from apps need a started thread."); return }
+            let how = if s.threads[i].run.is_empty() { ",\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}" } else { ",\"dispatchMode\":{\"type\":\"queue_after_active\"}" }
+            let m = s.fresh()
+            s.command("message.dispatch", s.open.clone(), ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$m\",\"text\":${json_at(raw, "text")},\"attachments\":[]$how")
+            s.app_said(n, "{}")
+        },
+        "link" => {
+            let url = json_text(raw, "url")
+            let id = hosted_thread(url)
+            if !id.is_empty() && s.thread_at(id) != std.u64.MAX { s.select(id) } else { s.dom.tell('J', "panel-url", url) }
+            s.app_said(n, "{}")
+        },
+        _ => s.app_refused(n, "Request failed."),
+    }
+}
+
+/// The thread and the item an app's requests are about: a fork shows those of the thread it came from.
+priv fn App.app_home(s: App, item: str) -> (str, str) { let home = s.pages.near.homes.lookup(item) ?? return (s.open.clone(), item.clone()); (field_of(home, 0), field_of(home, 1)) }
+
+/// The thread a link of T3 Code's own site names.
+pub fn hosted_thread(url: str) -> str {
+    let mark = "https://app.t3.codes/threads/"
+    if !url.starts_with(mark) { return "" }
+    let rest: str = url[mark.len()..url.len()].clone()
+    let cut = rest.find("/") ?? return ""
+    let id: str = rest[cut + 1..rest.len()].clone()
+    for c in ["?", "#", "/"] { id = id[0..id.find(c) ?? id.len()].clone() }
+    id
+}
+
+fn app_file(tool: str) -> str {
+    let out = ""
+    let gap = false
+    for c in tool.chars() { let n = c.to_u64(); if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95 || n == 45 || n == 46 { out.push_char(c); gap = false } else if !gap { out.push("-"); gap = true } }
+    if out.len() > 80 { out = out[0..80].clone() }
+    "${if out.is_empty() { "app" } else { out }}.html"
+}
+
+/// `what` is what was asked and the number of the question.
+pub fn App.mcp_app_heard(mut s: App, what: str, raw: str) {
+    let cut = what.find(":") ?? return
+    let n: str = what[cut + 1..what.len()].clone()
+    match what[0..cut] {
+        "open" => { let proof = json_at(raw, "mcpAppDocumentProof"); s.app_said(n, "{\"url\":${json_at(raw, "relativeUrl")},\"proof\":${if proof.is_empty() { "null" } else { proof }}}") },
+        "item" => {
+            let item = { let own = json_at(raw, "item"); if own.is_empty() { raw.clone() } else { own } }
+            let given = json_at(item, "input")
+            let made = json_at(json_at(item, "output"), "result")
+            s.app_said(n, "{\"arguments\":${if given.is_empty() { "{}" } else { given }}${if made.is_empty() || made == "null" { "" } else { ",\"result\":$made" }}}")
+        },
+        _ => s.app_said(n, raw),
+    }
+}
+
+pub fn App.mcp_app_not(mut s: App, what: str, why: str) { let cut = what.find(":") ?? return; s.app_refused(what[cut + 1..what.len()].clone(), why) }
+
+/// One question at a time, in its own window. A window that closed without a yes is a no.
+pub fn App.mcp_app_paint(mut s: App) {
+    if s.pages.apps.asks.is_empty() { return }
+    let n = s.pages.apps.asks[0].n.clone()
+    if s.kit.layer == "menu:mcp-app" && s.kit.about == n { return }
+    if s.pages.near.asking == n { s.pages.near.asking = ""; s.pages.apps.asks = [s.pages.apps.asks[k].clone() for k in 1..s.pages.apps.asks.len()]; s.app_refused(n, "Declined by the user."); return }
+    if !s.kit.layer.is_empty() { return }
+    s.pages.near.asking = n.clone()
+    s.show_layer("menu:mcp-app", n)
+}
+
+pub fn App.mcp_app_yes(mut s: App) {
+    if s.pages.apps.asks.is_empty() { return }
+    let n = s.pages.apps.asks[0].n.clone()
+    s.pages.apps.asks = [s.pages.apps.asks[k].clone() for k in 1..s.pages.apps.asks.len()]
+    s.pages.near.asking = ""
+    s.close_layer()
+    s.app_said(n, "true")
+}
+
+pub fn App.mcp_app_layer(s: App) -> str {
+    if s.kit.layer == "menu:mcp-app" && !s.pages.apps.asks.is_empty() { let a: view AppAsk = s.pages.apps.asks[0]; return v_ask(a.title, a.about, "Confirm", "mcp-app-yes", "", false) }
+    if s.kit.layer == "menu:child-work" { return s.v_child_work() }
+    ""
+}
+
+// What a provider's own subagents did
+
+pub fn App.child_work_open(mut s: App) { s.pages.apps.work = ""; s.show_layer("menu:child-work", ""); s.child_work_ask() }
+
+pub fn App.child_work_ask(mut s: App) { s.pages.apps.work_bad = ""; let _ = s.ask("flow:child:${s.open}", "orchestration.getNativeChildWork", "{\"threadId\":${quote(s.open)}}") }
+
+fn step_words(t: str) -> str { first_upper(lower(t).replace("_", " ")) }
+
+fn v_child_step(x: str) -> str {
+    let state = json_text(x, "status")
+    let calls = ["${json_text(c, "name")} ${json_text(c, "input")}" for (_, c) in json_each(json_at(x, "toolCalls"))]
+    let said = json_at(x, "text")
+    "<li class=\"flex min-w-0 flex-col gap-1\"><span class=\"text-xs font-medium text-muted-foreground\">${esc(step_words(json_text(x, "type")))}${if state.is_empty() || state == "DONE" { "" } else { " · ${esc(step_words(state))}" }}</span>${if calls.is_empty() { "" } else { "<code class=\"whitespace-pre-wrap break-all text-xs text-foreground\">${esc(joined(calls, "\n"))}</code>" }}${if said.is_empty() || said == "null" { "" } else { "<pre class=\"max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground\">${esc(unquoted(said))}</pre>" }}</li>"
+}
+
+pub fn v_child(c: str) -> str {
+    let role = { let r = json_text(c, "role"); if r.is_empty() { "Subagent" } else { r } }
+    let steps = json_at(c, "steps")
+    let list = ""
+    if steps.starts_with("[") { for (_, x) in json_each(steps) { list.push(v_child_step(x)) } }
+    "<section aria-label=\"${esc(role)}\" class=\"flex min-w-0 flex-col gap-2\"><h3 class=\"text-sm font-medium text-foreground\">${esc(role)}</h3><p class=\"whitespace-pre-wrap break-words text-sm text-muted-foreground\">${esc(json_text(c, "prompt"))}</p>${if json_at(c, "truncated") == "true" { "<p class=\"text-xs text-muted-foreground\">Earlier steps are not shown.</p>" } else { "" }}${if steps.starts_with("[") { "<ol class=\"m-0 flex list-none flex-col gap-2 border-s ps-3\">$list</ol>" } else { "<p class=\"text-xs text-muted-foreground\">No transcript yet.</p>" }}</section>"
+}
+
+priv fn App.v_child_work(s: App) -> str {
+    let p: view McpApps = s.pages.apps
+    let all = [c.clone() for (_, c) in json_each(json_at(p.work, "children"))]
+    let body = ""
+    if !p.work_bad.is_empty() { body = "<p class=\"text-sm text-destructive-foreground\">${esc(p.work_bad)}</p>" }
+    else if p.work.is_empty() { body = "<p class=\"text-sm text-muted-foreground\" role=\"status\">Loading…</p>" }
+    else if all.is_empty() { body = "<p class=\"text-sm text-muted-foreground\">The provider has no record of which subagents this call started.</p>" }
+    else { for c in all { body.push(v_child(c)) } }
+    v_form("Subagent work", "Read only. These subagents cannot take messages.", body, v_button("outline:sm", "child-work-again", "", if p.work.is_empty() && p.work_bad.is_empty() { "disabled" } else { "" }, "Refresh"))
+}

@@ -1,0 +1,10 @@
+// The Changes tab under the mouse and the keys: a file's name opens it, the rest of its header folds it, a right click opens its menu. What happens then is decided in src/panel_review.blood.
+import { extra } from './main.js'
+const app = window.hemo, head = e => { const p = e.composedPath(), host = p.find(n => n.localName === 'diffs-container'); if (!host?.closest('[data-watch=panel-diff]')) return; return { p, host, title: p.find(n => n.dataset && 'title' in n.dataset), bar: p.find(n => n.dataset && 'diffsHeader' in n.dataset) } }
+document.addEventListener('click', e => { const h = head(e); if (!h || h.p.some(n => n.localName === 'button' || n.localName === 'a')) return; if (h.title) app.event('panel-diff-open', h.host.dataset.noteFile); else if (h.bar) app.event('panel-fold', h.host.dataset.noteFile) })
+document.addEventListener('contextmenu', e => { const h = head(e); if (!h?.title) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('panel-diff-menu', h.host.dataset.noteFile) }, true)
+// Resting on a row with a menu of its own opens it; its button keeps the place both hang from.
+let rest; document.addEventListener('pointerover', e => { const row = e.target.closest?.('[data-hover-act]'); clearTimeout(rest); if (row && row.getAttribute('aria-expanded') !== 'true') rest = setTimeout(() => row.isConnected && app.event(row.dataset.hoverAct), 90) })
+document.addEventListener('click', e => { const row = e.target.closest?.('[data-hover-act]'); if (!row) return; e.preventDefault(); e.stopImmediatePropagation(); clearTimeout(rest); app.event(row.dataset.hoverAct) }, true)
+document.addEventListener('keydown', e => { if (e.target.dataset?.input !== 'panel-find-ref' || !['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-ref-key', '', e.key) }, true)
+extra['panel-near'] = q => requestAnimationFrame(() => document.querySelector(q)?.scrollIntoView({ block: 'nearest' }))

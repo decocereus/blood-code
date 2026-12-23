@@ -1,0 +1,59 @@
+namespace hemo
+
+// The expected numbers come from T3 Code's own usageLimits.ts, run on the same made-up accounts.
+
+priv const LIM_NOON: str = "2026-12-23T12:00:00.000Z"
+
+priv fn lim_place(id: str, agents: str, hubs: str) -> LimPlace { LimPlace { id: id.clone(), label: "Box $id", agents: "[$agents]", hubs: "[$hubs]" } }
+
+priv fn lim_agent(id: str, driver: str, more: str, windows: str, checked: str) -> str { "{\"instanceId\":\"$id\",\"driver\":\"$driver\",\"enabled\":true,\"installed\":true,$more,\"usageLimits\":{\"checkedAt\":\"$checked\",\"windows\":[$windows]}}" }
+
+priv fn lim_span(id: str, kind: str, used: str, ends: str, long: i64) -> str { "{\"id\":\"$id\",\"kind\":\"$kind\",\"label\":\"$kind\",\"usedPercent\":$used,\"resetsAt\":\"$ends\",\"windowDurationMins\":$long}" }
+
+test "one account on two machines counts once, with what was read last" {
+    let old = lim_agent("claudeAgent", "claudeAgent", "\"auth\":{\"email\":\"me@example.com\"}", lim_span("five_hour", "session", "20", "2026-12-23T14:00:00.000Z", 300), "2026-12-23T10:00:00.000Z")
+    let late = lim_agent("work", "claudeAgent", "\"displayName\":\"Work\",\"auth\":{\"email\":\"Me@Example.com\",\"label\":\"Max\"}", lim_span("five_hour", "session", "40", "2026-12-23T14:00:00.000Z", 300), "2026-12-23T11:00:00.000Z")
+    let all = lim_accounts([lim_place("a", old, ""), lim_place("b", late, "")])
+    assert all.len() == 1
+    assert all[0].name == "Work" && all[0].plan == "Max" && all[0].places.len() == 2
+    let pools = lim_pools(all, iso_ms(LIM_NOON))
+    assert pools[0].windows[0].left == 60 && pools[0].windows[0].used == 40
+    // Three of five hours are gone, so even spending would have used 60.
+    assert pools[0].windows[0].pace == "under" && pools[0].windows[0].time_left == 40
+}
+
+test "a bigger plan weighs more, unless one plan is not known" {
+    let w = lim_span("primary", "session", "100", "2026-12-23T14:00:00.000Z", 300)
+    let free = lim_span("primary", "session", "0", "2026-12-23T15:00:00.000Z", 300)
+    let small = lim_agent("one", "codex", "\"auth\":{\"label\":\"ChatGPT Plus Subscription\"}", w, LIM_NOON)
+    let large = lim_agent("two", "codex", "\"auth\":{\"label\":\"ChatGPT Pro 200 Subscription\"}", free, LIM_NOON)
+    let other = lim_agent("two", "codex", "\"auth\":{\"label\":\"Team\"}", free, LIM_NOON)
+    let known = lim_pools(lim_accounts([lim_place("a", "$small,$large", "")]), iso_ms(LIM_NOON))
+    assert known[0].windows[0].left == 95 && known[0].windows[0].resets[0].restores == 5
+    let unknown = lim_pools(lim_accounts([lim_place("a", "$small,$other", "")]), iso_ms(LIM_NOON))
+    assert unknown[0].windows[0].left == 50
+}
+
+test "a spent week leaves nothing of the session" {
+    let both = "${lim_span("five_hour", "session", "10", "2026-12-23T14:00:00.000Z", 300)},${lim_span("seven_day", "weekly", "100", "2026-12-25T12:00:00.000Z", 10080)}"
+    let p = lim_pools(lim_accounts([lim_place("a", lim_agent("claudeAgent", "claudeAgent", "\"auth\":{}", both, LIM_NOON), "")]), iso_ms(LIM_NOON))
+    let w: view LimWindow = p[0].windows[0]
+    assert w.left == 0 && w.pace.is_empty()
+    assert w.resets[0].at == iso_ms("2026-12-25T12:00:00.000Z") && w.resets[0].restores == 100
+}
+
+test "a hub's account joins the one signed in, and its reset is used first" {
+    let own = lim_agent("codex", "codex", "\"auth\":{\"email\":\"me@example.com\"}", lim_span("primary", "session", "50", "2026-12-23T14:00:00.000Z", 300), LIM_NOON)
+    let hub = "{\"id\":\"hub\",\"kind\":\"cliproxy\",\"label\":\"Proxy\",\"accounts\":[{\"id\":\"me.json\",\"driver\":\"codex\",\"email\":\"me@example.com\",\"usageLimits\":{\"checkedAt\":\"2026-12-23T11:00:00.000Z\",\"windows\":[${lim_span("primary", "session", "60", "2026-12-23T14:00:00.000Z", 300)}],\"resetCredits\":{\"availableCount\":2,\"nextCreditId\":\"c1\"}}}]}"
+    let all = lim_accounts([lim_place("a", own, hub)])
+    assert all.len() == 1 && all[0].spans[0].left() == 50
+    assert all[0].redeem == "{\"sourceId\":\"hub\",\"accountId\":\"me.json\",\"creditId\":\"c1\"}"
+    let uses = lim_choices(all[0], iso_ms(LIM_NOON))
+    assert uses.len() == 1 && uses[0].0 == "2 banked"
+}
+
+test "a notice names the machine when there are several" {
+    let bad = "{\"instanceId\":\"grok\",\"driver\":\"grok\",\"displayName\":\"Grok\",\"enabled\":true,\"installed\":true,\"usageLimits\":{\"windows\":[],\"unavailable\":{\"reason\":\"probeFailed\"}}}"
+    assert lim_notices([lim_place("a", bad, "")]) == ["Grok: Could not read limits."]
+    assert lim_notices([lim_place("a", bad, ""), lim_place("b", "", "")]) == ["Box a · Grok: Could not read limits."]
+}

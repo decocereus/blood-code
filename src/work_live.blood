@@ -1,0 +1,182 @@
+/// What changes while the reader looks: news from the server, and what is read again every so often.
+namespace hemo
+
+@derive(std.Json)
+pub struct NewsRepo { host: str, repository: str }
+
+@derive(std.Json)
+pub struct NewsPull { projectId: Option<str>, host: Option<str>, repository: str, number: i64 }
+
+/// What news is about. A part left out says nothing; without any of them everything may have changed.
+@derive(std.Json)
+pub struct NewsScope { projectId: Option<str>, projectIds: Option<Vec<str>>, repositories: Option<Vec<NewsRepo>>, reference: Option<NewsPull> }
+
+@derive(std.Json)
+pub struct News { revision: i64, streamId: Option<str>, scope: Option<NewsScope>, reason: Option<str> }
+
+/// A pull request as news is held against it. `served` is the project the host read it through, once that is known.
+pub struct NewsMark { project: str, host: str, repository: str, number: i64, served: str }
+
+/// The news as it should be taken, with how it came kept in `last`: nothing when it was heard before, everything when some was missed.
+pub fn news_of(raw: str, last: str) -> Option<News> {
+    let now = read_news(raw) ?? return .None
+    if last == raw { return .None }
+    if last.is_empty() {
+        if now.revision == 0 { return .None }
+        if now.revision > 1 { now.scope = .None; now.reason = .None }
+        return .Some(now)
+    }
+    let was = read_news(last) ?? return .Some(now)
+    if (was.streamId ?? "") != (now.streamId ?? "") || now.revision != was.revision + 1 { now.scope = .None; now.reason = .None }
+    .Some(now)
+}
+
+/// An older server sends only the number.
+priv fn read_news(raw: str) -> Option<News> {
+    if !raw.starts_with("{") { let n = raw.trim().parse_i64() ?? return .None; return .Some(News { revision: n, streamId: .None, scope: .None, reason: .None }) }
+    try { .Some(std.json.decode<News>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn same_repo(host: str, repository: str, m: NewsMark) -> bool { lower(repository) == lower(m.repository) && (host.is_empty() || lower(host) == lower(m.host)) }
+
+priv fn NewsScope.has_repo(c: NewsScope, m: NewsMark) -> bool { if c.repositories is .Some(l) { for r in l { if same_repo(r.host, r.repository, m) { return true } } }; false }
+
+/// Whether the news may have changed this pull request. For its stack, any other one of the same repository counts too.
+pub fn News.about(n: News, m: NewsMark, stack: bool) -> bool {
+    let .Some(c) = n.scope else { return true }
+    if c.reference is .Some(r) {
+        if !stack && r.number != m.number { return false }
+        if same_repo(r.host ?? "", r.repository, m) || c.has_repo(m) { return true }
+        if !stack { return false }
+        if c.projectIds is .Some(l) { return l.contains(m.project) || l.contains(m.served) }
+        let p = r.projectId ?? ""
+        return p == m.project || (!m.served.is_empty() && p == m.served)
+    }
+    if c.has_repo(m) { return true }
+    let named = false
+    let hit = false
+    if c.projectIds is .Some(l) { named = true; hit = l.contains(m.project) || (!m.served.is_empty() && l.contains(m.served)) }
+    else if c.projectId is .Some(p) { named = true; hit = p == m.project || (!m.served.is_empty() && p == m.served) }
+    if !named || hit { return true }
+    if !m.served.is_empty() { return false }
+    // Who read it is not known yet: any repository of the same host could have.
+    let .Some(l) = c.repositories else { return true }
+    if l.is_empty() { return true }
+    for r in l { if lower(r.host) == lower(m.host) { return true } }
+    false
+}
+
+/// Whether the news may have changed a list that is narrowed to a project or a host.
+pub fn News.lists(n: News, project: str, host: str) -> bool {
+    if (n.reason ?? "") == "turn" { return false }
+    let .Some(c) = n.scope else { return true }
+    if !host.is_empty() {
+        let some = false
+        if c.repositories is .Some(l) { if !l.is_empty() { some = true; let hit = false; for r in l { if lower(r.host) == lower(host) { hit = true } }; if !hit { return false } } }
+        if !some { if c.reference is .Some(r) { let h = r.host ?? ""; if !h.is_empty() && lower(h) != lower(host) { return false } } }
+    }
+    if c.projectIds is .Some(l) { return project.is_empty() || l.contains(project) }
+    if c.reference is .Some(_) { return true }
+    let p = c.projectId ?? return true
+    project.is_empty() || p == project
+}
+
+pub fn One.mark(o: One) -> NewsMark { NewsMark { project: o.project.clone(), host: o.host.clone(), repository: o.repository.clone(), number: o.number, served: if o.d is .Some(d) { d.projectId.clone() } else { "" } } }
+
+/// Something changed on a host: what is on screen and may be older is read again.
+pub fn App.news_told(mut s: App, raw: str) {
+    let last = s.pages.work.news.clone()
+    let got = news_of(raw, last)
+    s.pages.work.news = raw.clone()
+    let .Some(n) = got else { return }
+    let key = s.pages.work.one.key.clone()
+    if !key.is_empty() {
+        let m = s.pages.work.one.mark()
+        if n.about(m, false) { s.one_ask(); s.code_soft() }
+        if n.about(m, true) { if s.stacked(key) is .Some(_) { let at = s.pages.work.one.where(); s.stack_ask(key, at) } }
+    }
+    let late: Vec<str> = []
+    for o in s.pages.work.seen { if n.about(o.mark(), false) { late.push(o.key.clone()) } }
+    let gone: Vec<str> = [k.clone() for k in late if !s.ties_hold(k)]
+    s.pages.work.eager.retain { k => !gone.contains(k) }
+    if !is_work(s.place()) { for k in late { if s.ties_hold(k) { s.card_ask(k, true); s.card_ask(k, false) } } }
+    let project = s.pages.work.pulls.prefs.projectId.clone() ?? ""
+    let host = s.pages.work.pulls.prefs.host.clone() ?? ""
+    if n.lists(project, host) { for i in 0..s.pages.work.pulls.asked.len() { s.pages.work.pulls.asked[i].id = 0 } }
+    s.sizes_again(n)
+}
+
+/// A thread was linked or let go somewhere.
+pub fn App.links_told(mut s: App, raw: str) {
+    if raw == s.pages.work.links_at { return }
+    let first = s.pages.work.links_at.is_empty()
+    s.pages.work.links_at = raw.clone()
+    if first { return }
+    let key = s.pages.work.one.key.clone()
+    if !key.is_empty() { let at = s.pages.work.one.where(); let _ = s.ask("work:one:linked:$key", "pullRequests.linkedThreads", "{$at}") }
+    let id = s.pages.work.case.id.clone()
+    if !id.is_empty() { let at = s.pages.work.case.where(); let from = at.find("\"tracker\"") ?? 0; let _ = s.ask("work:case:linked:$id", "issues.linkedThreads", "{${at[from..at.len()]}}") }
+}
+
+priv fn App.ties_hold(s: App, key: str) -> bool { for t in s.ties_of(s.open).pulls { if t.key() == key { return true } }; false }
+
+/// Reads a pull request of the open thread's details again: how it stands, or only its checks.
+priv fn App.card_ask(mut s: App, key: str, all: bool) {
+    let at = s.tie_where(key)
+    if at.is_empty() { return }
+    let _ = if all { s.ask("work:one:early:$key", "pullRequests.detail", "{$at,\"allowStale\":false}") } else { s.ask("work:one:early-checks:$key", "pullRequests.checks", "{$at}") }
+}
+
+/// Reads the changes again and keeps what is drawn when nothing about them is new.
+pub fn App.code_soft(mut s: App) {
+    if s.pages.work.one.code.asked.is_empty() { return }
+    if s.pages.work.one.tab != "code" { s.pages.work.one.code.asked = ""; return }
+    if s.pages.work.one.code.waiting { return }
+    s.pages.work.one.code.soft = true
+    s.code_read("")
+    let at = s.pages.work.one.where()
+    let key = s.pages.work.one.key.clone()
+    let _ = s.ask("work:one:viewed:$key", "pullRequests.filesViewed", "{$at}")
+}
+
+/// How often the checks are read: sooner while any of them runs.
+pub fn checks_pace(l: Vec<Check>) -> i64 { let fast = l.is_empty(); for c in l { if c.status == "pending" || c.status == "action-required" { fast = true } }; if fast { 45000 } else { 60000 } }
+
+/// What the page's script keeps fresh while this is on screen: names with how many milliseconds lie between two reads. A `!` reads on even when nobody looks.
+pub fn One.live(o: One) -> str {
+    let checks = if o.d is .Some(d) { if d.state == "open" { ";checks:${o.key} ${checks_pace(d.checks)}" } else { "" } } else { "" }
+    "pull:${o.key} 65000!$checks"
+}
+
+/// The same for a pull request in a thread's details.
+pub fn card_live(key: str, d: Detail) -> str { if d.state != "open" { "all:$key 65000!" } else { "all:$key 65000!;card:$key 600000;checks:$key ${checks_pace(d.checks)}" } }
+
+pub fn App.work_live(mut s: App, id: str) {
+    if s.shell == 0 || s.lost { return }
+    if id == "pulls" { for a in s.pages.work.pulls.asked { if a.waiting { return } }; s.pulls_reload(); return }
+    if id == "cases" { for a in s.pages.work.tickets.asked { if a.waiting { return } }; s.tickets_reload(); return }
+    let at = id.find(":") ?? return
+    let what = id[0..at].clone()
+    let key = id[at + 1..id.len()].clone()
+    if key == s.pages.work.one.key {
+        if s.pages.work.one.d_busy { return }
+        if what != "checks" { s.one_detail(); return }
+        let at = s.pages.work.one.where()
+        let _ = s.ask("work:one:checks:$key", "pullRequests.checks", "{$at}")
+        return
+    }
+    s.card_ask(key, what != "checks")
+}
+
+/// Checks that came on their own: they also say how the pull request stands now, and that nothing waits for approval.
+pub fn Detail.checked(d: Detail, v: std.json.Cursor) -> Detail fails { std.json.Bad } {
+    let n = d.clone()
+    let .Some(list) = v.opt_field("checks")? else { return n }
+    n.checks = std.json.decode<Vec<Check>>(std.text.from_utf8_lossy(list.raw()?))?
+    if d.state != "merged" { n.state = v.str_or("state", d.state)? }
+    let waits = false
+    for c in n.checks { if c.status == "action-required" { waits = true } }
+    if v.opt_field("workflowApprovalsRequired")? is .Some(w) { n.workflowApprovalsRequired = .Some(std.text.from_utf8_lossy(w.raw()?).parse_i64() ?? 0) }
+    else if !waits && d.workflowApprovalsRequired is .Some(_) { n.workflowApprovalsRequired = .Some(0) }
+    n
+}

@@ -1,0 +1,435 @@
+/// Makes the HTML of a message fit for the page: only tags and attributes a message may use, every tag closed,
+/// pictures as places. Text in a thread is not trusted, so what is not named here does not get through.
+namespace hemo
+
+priv struct OpenTag { tag: str, bare: bool, shows: bool, dark: str, light: str }
+
+priv const TAGS: str = " a b blockquote br code dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img input ins kbd li ol p picture pre q rp rt ruby s samp section source span strike strong sub summary sup table tbody td tfoot th thead tr tt ul var "
+/// Attributes every tag may have. None of them can press a button of ours, run code or dress the page.
+priv const TRAITS: str = " abbr align alt cite colspan datetime dir height headers lang open rowspan start summary title type valign value width "
+priv const HOLDERS: str = " p div li td th figure center blockquote "
+priv const BLOCKS: str = " address article aside blockquote center details div dl fieldset figure footer form h1 h2 h3 h4 h5 h6 header hr main nav ol p pre section table ul "
+
+priv fn word_in(list: str, t: str) -> bool { list.contains(" $t ") }
+
+/// An address a link may go to: the web, mail, a file, a place in the page, or a path.
+pub fn may_link(to: str) -> bool {
+    let scheme = scheme_of(to.trim())
+    if scheme.is_empty() || word_in(" http https irc ircs mailto xmpp file sandbox t3-citation t3-context t3-thread vscode vscode-insiders cursor zed ", scheme) { return !lower(to).contains("javascript:") || scheme == "http" || scheme == "https" }
+    // `README.md:3` is a file and a line, not a scheme.
+    let rest = to.trim()[scheme.len() + 1..to.trim().len()].clone()
+    (scheme.contains(".") || scheme.len() == 1) && !rest.is_empty() && (scheme.len() == 1 || (rest.byte(0) >= '0' && rest.byte(0) <= '9'))
+}
+
+/// The source of a picture in a message, or nothing when its kind may not load: T3 lets the web and files through.
+/// A picture written into the text as data does not load there, so it does not here.
+pub fn may_show(src: str) -> str { let k = scheme_of(src.trim()); if k.is_empty() || k == "http" || k == "https" || k == "file" || k.len() == 1 { src.clone() } else { "" } }
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12u8 }
+
+/// The attributes of the tag that starts at `at`, and where the tag ends.
+priv fn read_traits(raw: str, at: u64, mut out: Vec<Attr>) -> u64 {
+    let i = at
+    let n = raw.len()
+    while i < n && raw.byte(i) != '>' {
+        if space(raw.byte(i)) || raw.byte(i) == '/' { i += 1; continue }
+        let from = i
+        while i < n && !space(raw.byte(i)) && raw.byte(i) != '=' && raw.byte(i) != '>' && (raw.byte(i) != '/' || i == from) { i += 1 }
+        if i == from { i += 1; continue }
+        let name = lower(raw[from..i])
+        while i < n && space(raw.byte(i)) { i += 1 }
+        let value = ""
+        if i < n && raw.byte(i) == '=' {
+            i += 1
+            while i < n && space(raw.byte(i)) { i += 1 }
+            if i < n && (raw.byte(i) == '"' || raw.byte(i) == 39u8) {
+                let q = if raw.byte(i) == '"' { "\"" } else { "'" }
+                let end = raw.find_from(q, i + 1) ?? n
+                value = unescape(raw[i + 1..end].clone())
+                i = if end < n { end + 1 } else { n }
+            } else {
+                let start = i
+                while i < n && !space(raw.byte(i)) && raw.byte(i) != '>' { i += 1 }
+                value = unescape(raw[start..i].clone())
+            }
+        }
+        let seen = false
+        for a in out { if a.name == name { seen = true } }
+        if !seen { out.push(Attr { name, value }) }
+    }
+    if i < n { i + 1 } else { n }
+}
+
+priv fn trait_of(all: Vec<Attr>, name: str) -> str { for a in all { if a.name == name { return a.value.clone() } }; "" }
+
+priv fn has_trait(all: Vec<Attr>, name: str) -> bool { for a in all { if a.name == name { return true } }; false }
+
+/// The words between tags.
+priv fn words_between(t: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < t.len() {
+        let a = t.find_from("<", at) ?? t.len()
+        out.push(t[at..a])
+        if a == t.len() { break }
+        at = (t.find_from(">", a) ?? t.len() - 1) + 1
+    }
+    out
+}
+
+priv fn class_ok(tag: str, class: str) -> bool {
+    match tag { "code" => class.starts_with("language-"), "sup" => class == "footnote-ref", "section" => class == "footnotes", "a" => class == "footnote-backref" || class == "data-footnote-backref", "h2" => class == "sr-only", _ => false }
+}
+
+/// Nothing but closing tags stands between the picture and the end of what holds it.
+priv fn ends_alone(raw: str, from: u64, holder: str) -> bool {
+    let i = from
+    loop {
+        while i < raw.len() && space(raw.byte(i)) { i += 1 }
+        if i >= raw.len() { return true }
+        let rest: view str = raw[i..raw.len()]
+        let end = raw.find_from(">", i) ?? return false
+        if rest.starts_with("</") {
+            let tag = lower(raw[i + 2..end].trim())
+            if tag == holder { return true }
+            if !word_in(" a strong em picture ", tag) { return false }
+        } else if holder.is_empty() {
+            let k = i + 1
+            while k < raw.len() && !space(raw.byte(k)) && raw.byte(k) != '>' && raw.byte(k) != '/' { k += 1 }
+            return raw.byte(i) == '<' && word_in(BLOCKS, lower(raw[i + 1..k]))
+        } else if !lower(rest[0..if rest.len() > 7 { 7 } else { rest.len() }]).starts_with("<source") { return false }
+        i = end + 1
+    }
+}
+
+/// The first address of a `srcset`.
+priv fn first_of(set: str) -> str {
+    let t = set.trim()
+    let end: u64 = 0
+    while end < t.len() && !space(t.byte(end)) { end += 1 }
+    let out: str = t[0..end].clone()
+    while out.ends_with(",") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// Rewrites what the markdown renderer made.
+pub fn tidy(raw: str) -> str { tidy_lines(raw, false) }
+
+/// `breaks` keeps every line a person typed on a line of its own.
+pub fn tidy_lines(raw: str, breaks: bool) -> str {
+    let h = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    let open: Vec<OpenTag> = []
+    let at: u64 = 0
+    let root_bare = true
+    while at < raw.len() {
+        let lt = raw.find_from("<", at) ?? raw.len()
+        if lt > at {
+            let t: view str = raw[at..lt]
+            let quiet = false
+            for m in open { if m.tag == "a" || m.tag == "code" || m.tag == "pre" || m.tag == "samp" || m.tag == "kbd" { quiet = true } }
+            let words = if quiet { raw[at..lt].clone() } else { paths_in(raw[at..lt].clone()) }
+            if breaks && words.contains("\n") { words = soft_breaks(words, in_line(tag_before(raw, at)), in_line(tag_at(raw, lt))) }
+            h.push_str(words)
+            if !t.trim_view().is_empty() { for i in 0..open.len() { open[i].bare = false }; root_bare = false }
+        }
+        if lt >= raw.len() { break }
+        let rest: view str = raw[lt..raw.len()]
+        if rest.starts_with("<pre><code") {
+            let head_end = raw.find_from(">", lt + 6) ?? raw.len()
+            let end = raw.find_from("</code></pre>", lt) ?? raw.len()
+            if head_end < end && end < raw.len() {
+                let head: view str = raw[lt + 5..head_end]
+                let from = head.find("language-") ?? head.len()
+                let lang = if from < head.len() { unescape(head[from + 9..head.len() - 1].clone()) } else { "text" }
+                h.push_str(code_block(lang, unescape(raw[head_end + 1..end].clone())))
+                for i in 0..open.len() { open[i].bare = false }
+                root_bare = true
+                at = end + 13
+                continue
+            }
+        }
+        if rest.starts_with("<!--") { at = (raw.find_from("-->", lt + 4) ?? raw.len() - 3) + 3; continue }
+        if rest.starts_with("<!") || rest.starts_with("<?") { at = (raw.find_from(">", lt) ?? raw.len() - 1) + 1; continue }
+        let shuts = rest.starts_with("</")
+        let from = if shuts { lt + 2 } else { lt + 1 }
+        let i = from
+        while i < raw.len() && ((raw.byte(i) >= 'a' && raw.byte(i) <= 'z') || (raw.byte(i) >= 'A' && raw.byte(i) <= 'Z') || (i > from && ((raw.byte(i) >= '0' && raw.byte(i) <= '9') || raw.byte(i) == '-'))) { i += 1 }
+        if i == from { h.push_str("&lt;"); at = lt + 1; for k in 0..open.len() { open[k].bare = false }; root_bare = false; continue }
+        let tag = lower(raw[from..i])
+        if shuts {
+            at = (raw.find_from(">", i) ?? raw.len() - 1) + 1
+            let has = false
+            for m in open { if m.tag == tag { has = true } }
+            if !has { continue }
+            loop {
+                let m = open.pop() ?? break
+                if m.shows { h.push_str(tag_end(m.tag, m.dark)) }
+                if m.tag == tag { break }
+            }
+            if open.is_empty() { root_bare = word_in(BLOCKS, tag) }
+            continue
+        }
+        let traits: Vec<Attr> = []
+        at = read_traits(raw, i, mut traits)
+        if tag == "script" || tag == "style" || tag == "title" || tag == "textarea" || tag == "iframe" || tag == "svg" || tag == "math" {
+            let end = "</$tag"
+            let low = lower(raw[at..raw.len()])
+            let k = low.find(end) ?? low.len()
+            at = if k == low.len() { raw.len() } else { (raw.find_from(">", at + k) ?? raw.len() - 1) + 1 }
+            continue
+        }
+        if !word_in(TAGS, tag) { continue }
+        if tag == "source" {
+            let when = lower(trait_of(traits, "media")).replace(" ", "")
+            let to = first_of(trait_of(traits, "srcset"))
+            let k = open.len()
+            while k > 0 { k -= 1; if open[k].tag == "picture" { if when == "(prefers-color-scheme:dark)" && open[k].dark.is_empty() { open[k].dark = to.clone() } else if when == "(prefers-color-scheme:light)" && open[k].light.is_empty() { open[k].light = to.clone() }; break } }
+            continue
+        }
+        if tag == "img" {
+            let x = Shot.of(may_show(trait_of(traits, "src")), trait_of(traits, "alt"))
+            x.wide = trait_of(traits, "width")
+            x.tall = trait_of(traits, "height")
+            let k = open.len()
+            let through = true
+            let holder = ""
+            let bare = root_bare
+            while k > 0 {
+                k -= 1
+                if open[k].tag == "a" { x.linked = true }
+                if open[k].tag == "picture" { x.dark = may_show(open[k].dark); x.light = may_show(open[k].light) }
+                if through && !word_in(" a strong em picture ", open[k].tag) { through = false; holder = open[k].tag.clone(); bare = open[k].bare && word_in(HOLDERS, holder) }
+            }
+            x.alone = bare && ends_alone(raw, at, holder)
+            // One that ends a caption, or has its line to itself, stands on a line of its own.
+            let (over, under) = if holder == "p" || holder == "li" { picture_lines(raw, lt, at, breaks) } else { (false, false) }
+            if over { h.push_str("<br>") }
+            h.push_str(x.place())
+            if under { h.push_str("<br>") }
+            for m in 0..open.len() { open[m].bare = false }
+            root_bare = false
+            continue
+        }
+        if tag == "input" {
+            h.push_str("<input type=\"checkbox\" disabled=\"\"")
+            for a in traits { if a.name == "checked" { h.push_str(" checked=\"\"") } }
+            h.push_str(">")
+            continue
+        }
+        // A block ends the paragraph it stands in, and a list item, cell or row the one before it.
+        if word_in(BLOCKS, tag) && !open.is_empty() && open[open.len() - 1].tag == "p" { open.truncate(open.len() - 1); h.push_str("</p>") }
+        if (tag == "li" || tag == "td" || tag == "th" || tag == "tr" || tag == "dt" || tag == "dd") && !open.is_empty() && open[open.len() - 1].tag == tag { open.truncate(open.len() - 1); h.push_str("</$tag>") }
+        if tag == "a" { let inside = false; for m in open { if m.tag == "a" { inside = true } }; if inside { open.push(OpenTag { tag, bare: true, shows: false, dark: "", light: "" }); continue } }
+        let inside_link = false
+        for m in open { if m.tag == "a" { inside_link = true } }
+        if tag == "code" && !inside_link {
+            let end = raw.find_from("</code>", at) ?? raw.len()
+            let words = unescape(raw[at..end].clone())
+            if end < raw.len() && !raw[at..end].contains("<") { if code_file(words) is .Some(spot) { h.push_str(file_chip(spot, "`$words`")); at = end + 7; for i in 0..open.len() { open[i].bare = false }; root_bare = false; continue } }
+        }
+        let to = if tag == "a" { trait_of(traits, "href") } else { "" }
+        if link_file(to) is .Some(spot) {
+            let end = raw.find_from("</a>", at) ?? raw.len()
+            let words = unescape(words_between(raw[at..end]))
+            for i in 0..open.len() { open[i].bare = false }
+            root_bare = false
+            if says_file(words, spot) && end < raw.len() { h.push_str(file_chip(spot, "[$words]($to)")); at = end + 4; continue }
+            h.push_str("<a href=\"${esc(spot_id(spot))}\" title=\"${esc(spot_id(spot))}\" class=\"select-text\" data-act=\"media-link\" data-id=\"${esc(spot_id(spot))}\" data-menu=\"menu-media-link\">")
+            open.push(OpenTag { tag, bare: true, shows: true, dark: "", light: "" })
+            continue
+        }
+        if tag == "details" || tag == "summary" {
+            for i in 0..open.len() { open[i].bare = false }
+            if tag == "details" { h.push_str("<details class=\"my-2 border-y border-border/60\"${if has_trait(traits, "open") { " open=\"\"" } else { "" }}>") }
+            else { h.push_str("<summary class=\"flex w-full cursor-pointer items-center gap-2 py-2 text-start text-sm font-medium text-foreground\">${icon("chevron-right", "size-4 shrink-0 text-muted-foreground transition-transform")}<span>") }
+            open.push(OpenTag { tag, bare: true, shows: true, dark: "", light: "" })
+            continue
+        }
+        if tag == "blockquote" {
+            let (kind, skip) = alert_of(raw[at..raw.len()].clone())
+            if !kind.is_empty() {
+                for i in 0..open.len() { open[i].bare = false }
+                h.push_str(alert_start(kind))
+                h.push_str("<p>")
+                at += skip
+                open.push(OpenTag { tag, bare: false, shows: true, dark: "alert", light: "" })
+                if raw[at..raw.len()].starts_with("</p>") { h.push_str("</p>"); at += 4 } else { open.push(OpenTag { tag: "p", bare: false, shows: true, dark: "", light: "" }) }
+                continue
+            }
+        }
+        let shows = tag != "picture"
+        if tag == "table" { h.push_str(table_start()) }
+        if shows {
+            h.push_str("<"); h.push_str(tag)
+            if tag == "code" { h.push_str(" data-inline-code=\"\"") }
+            if tag == "a" { h.push_str(" target=\"_blank\" rel=\"noreferrer\"") }
+            if tag == "li" && raw[at..raw.len()].trim_start_view().starts_with("<input") { h.push_str(" class=\"task-list-item\"") }
+            if tag == "ul" { let first = raw.find_from("<li>", at) ?? raw.len(); if first < raw.len() && raw[at..first].trim_view().is_empty() && raw[first + 4..raw.len()].starts_with("<input") { h.push_str(" class=\"contains-task-list\"") } }
+            if tag == "ol" { let wide = digits_in(raw, at, std.num.parse_i64(trait_of(traits, "start")) ?? 1); if wide > 1 { h.push_str(" style=\"--list-gutter:${wide + 2}ch\"") } }
+            if tag == "td" || tag == "th" { let side = side_of(traits); if !side.is_empty() { h.push_str(" style=\"text-align:$side\"") } }
+            for a in traits {
+                if a.name == "align" && (tag == "td" || tag == "th") { continue }
+                if a.name.starts_with("data-") && !a.name.starts_with("data-footnote") { continue }
+                let good = word_in(TRAITS, a.name) || (tag == "a" && a.name == "href" && may_link(a.value)) || (a.name == "class" && class_ok(tag, a.value)) || (a.name == "id" && a.value.starts_with("fn")) || a.name.starts_with("data-footnote")
+                if !good { continue }
+                h.push_str(" "); h.push_str(a.name); h.push_str("=\""); esc_into(mut h, a.value); h.push_str("\"")
+            }
+            // A web address a press shows here instead: a picture or a clip.
+            let web = tag == "a" && (lower(to).starts_with("http://") || lower(to).starts_with("https://"))
+            if web { if medium_of(to) is .Some(k) { if k is .Sound {} else { h.push_str(" data-act=\"media-web\" data-id=\""); esc_into(mut h, to); h.push_str("\"") } } }
+            h.push_str(">")
+            if web {
+                let end = raw.find_from("</a>", at) ?? raw.len()
+                if !words_between(raw[at..end]).trim().is_empty() {
+                    if raw.byte(at) == '<' { h.push_str("<span class=\"[overflow-wrap:anywhere]\">${site_mark(to)}</span>") }
+                    else { let n = lead_of(raw[at..end].clone()); h.push_str("<span class=\"whitespace-nowrap\">${site_mark(to)}${raw[at..at + n]}</span>"); at += n }
+                }
+            }
+        }
+        if tag == "br" || tag == "hr" { if tag == "hr" { root_bare = true }; continue }
+        open.push(OpenTag { tag, bare: true, shows, dark: "", light: "" })
+    }
+    loop { let m = open.pop() ?? break; if m.shows { h.push_str(tag_end(m.tag, m.dark)) } }
+    name_apart(h.to_str() ?? "")
+}
+
+/// The frame of a table before and after it.
+priv fn table_start() -> str { let t = p_table_open("\u{1e}"); let k = t.find("\u{1e}") ?? 0; t[0..k].clone() }
+
+priv fn table_end() -> str { let t = p_table_open("\u{1e}"); let k = t.find("\u{1e}") ?? 0; "</table>${t[k + 1..t.len()]}" }
+
+/// What ends a tag that was opened.
+priv fn tag_end(tag: str, how: str) -> str {
+    if how == "alert" { "</div>" } else if tag == "table" { table_end() } else if tag == "summary" { "</span></summary><div class=\"pb-3 ps-6 text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]\">" } else if tag == "details" { "</div></details>" } else { "</$tag>" }
+}
+
+priv fn side_of(all: Vec<Attr>) -> str {
+    let t = lower("${trait_of(all, "align")} ${trait_of(all, "style").replace(" ", "").replace("text-align:", " ").replace(";", " ")} ")
+    for side in ["left", "right", "center"] { if t.contains("$side ") { return side.clone() } }
+    ""
+}
+
+/// How many digits the longest number of a list has. `at` stands behind its tag.
+priv fn digits_in(raw: str, at: u64, start: i64) -> u64 {
+    let deep: i64 = 0
+    let n = start - 1
+    let i = at
+    loop {
+        i = raw.find_from("<", i) ?? break
+        let t: view str = raw[i..raw.len()]
+        if t.starts_with("<ol") || t.starts_with("<ul") { deep += 1 }
+        else if t.starts_with("</ol") || t.starts_with("</ul") { deep -= 1; if deep < 0 { break } }
+        else if deep == 0 && (t.starts_with("<li>") || t.starts_with("<li ")) { n += 1 }
+        i += 1
+    }
+    if n < start { n = start }
+    let (a, b) = ("$start".len(), "$n".len())
+    if a > b { a } else { b }
+}
+
+priv const ALERTS: str = "\nnote\tNote\tinfo\tborder-blue-500/70\ttext-blue-600 dark:text-blue-400\ntip\tTip\tlightbulb\tborder-emerald-500/70\ttext-emerald-600 dark:text-emerald-400\nimportant\tImportant\tmessage-square-warning\tborder-purple-500/70\ttext-purple-600 dark:text-purple-400\nwarning\tWarning\ttriangle-alert\tborder-amber-500/70\ttext-amber-600 dark:text-amber-500\ncaution\tCaution\toctagon-alert\tborder-red-500/70\ttext-red-600 dark:text-red-400\n\u{E009}\tInsight\tstar\tborder-info\ttext-info\n"
+
+/// The kind an insight has as a quote.
+const INSIGHT: str = "\u{E009}"
+
+/// A quote that starts with `[!NOTE]` on a line of its own: which one, and how much of the page's text that takes.
+priv fn alert_of(rest: str) -> (str, u64) {
+    let from = rest.find("<p>[!") ?? return ("", 0)
+    if !rest[0..from].trim_view().is_empty() { return ("", 0) }
+    let end = rest.find_from("]", from) ?? return ("", 0)
+    let kind = lower(rest[from + 5..end].clone())
+    if kind.is_empty() || kind.contains("\t") || kind.contains("\n") || !ALERTS.contains("\n$kind\t") { return ("", 0) }
+    let at = end + 1
+    while at < rest.len() && rest.byte(at) == ' ' { at += 1 }
+    if at < rest.len() && rest.byte(at) == '\n' { return (kind, at + 1) }
+    if !rest[at..rest.len()].starts_with("</p>") { return ("", 0) }
+    // The words come in a paragraph of their own: that one is used.
+    let next = rest.find_from("<p>", at) ?? return (kind, at)
+    if rest[at + 4..next].trim_view().is_empty() { (kind, next + 3) } else { (kind, at) }
+}
+
+priv fn alert_start(kind: str) -> str {
+    let at = ALERTS.find("\n$kind\t") ?? 0
+    let row = ALERTS[at + 1..ALERTS.find_from("\n", at + 1) ?? ALERTS.len()].split("\t")
+    "<div role=\"note\" data-markdown-alert=\"${if kind == INSIGHT { "insight" } else { kind.clone() }}\" dir=\"ltr\" class=\"my-1 border-s-2 ps-3 ${row[3]}\"><p data-thread-find-ignore=\"true\" data-markdown-alert-label=\"\" class=\"flex items-center gap-1.5 font-medium ${row[4]}\">${icon(row[2].clone(), "size-3.5 shrink-0")}${row[1]}</p>"
+}
+
+// Lines
+
+/// The name of the tag that starts at `at`, with its slash when it closes: `/p`.
+priv fn tag_at(raw: str, at: u64) -> str {
+    if at + 1 >= raw.len() || raw.byte(at) != '<' { return "" }
+    let k = at + 1
+    if raw.byte(k) == '/' { k += 1 }
+    while k < raw.len() && !space(raw.byte(k)) && raw.byte(k) != '>' && raw.byte(k) != '/' { k += 1 }
+    lower(raw[at + 1..k])
+}
+
+/// The tag that ends right before `at`.
+priv fn tag_before(raw: str, at: u64) -> str { if at == 0 || raw.byte(at - 1) != '>' { return "" }; let i = at - 1; while i > 0 && raw.byte(i) != '<' { i -= 1 }; tag_at(raw, i) }
+
+/// Whether the words beside this tag run on. A line's end beside any other tag only stands between blocks.
+priv fn in_line(tag: str) -> bool { word_in(" a em strong del s code img span sup sub kbd b i u mark small q ", if tag.starts_with("/") { tag[1..tag.len()].clone() } else { tag.clone() }) }
+
+priv fn soft_breaks(t: str, before: bool, after: bool) -> str {
+    let out = ""
+    let lines = t.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 {
+            let first = i == 1 && lines[0].trim().is_empty() && !before
+            let last = i + 1 == lines.len() && lines[i].trim().is_empty() && !after
+            out.push(if first || last { "\n" } else { "<br>\n" })
+        }
+        out.push(lines[i])
+    }
+    out
+}
+
+/// Whether nothing but pictures and space follows up to the end of the paragraph.
+priv fn pictures_only(raw: str, from: u64) -> bool {
+    let i = from
+    loop {
+        while i < raw.len() && space(raw.byte(i)) { i += 1 }
+        if i >= raw.len() { return true }
+        let tag = tag_at(raw, i)
+        if tag == "/p" || tag == "/li" { return true }
+        if tag != "img" && tag != "br" { return false }
+        i = (raw.find_from(">", i) ?? return true) + 1
+    }
+    false
+}
+
+/// Whether a line starts at `at`: 2 behind a line's end, 1 where the paragraph starts or a break stands, 0 when it does not.
+priv fn line_start(raw: str, at: u64) -> u64 {
+    let i = at
+    let fresh = false
+    while i > 0 && space(raw.byte(i - 1)) { i -= 1; if raw.byte(i) == '\n' { fresh = true } }
+    let tag = tag_before(raw, i)
+    if tag == "p" || tag == "li" || tag == "br" || i == 0 { 1 } else if fresh { 2 } else { 0 }
+}
+
+/// Whether a line ends at `at`: 2 when words follow on the next one, 1 at the paragraph's end, 0 when it does not.
+priv fn line_end(raw: str, at: u64) -> u64 {
+    let i = at
+    let fresh = false
+    while i < raw.len() && space(raw.byte(i)) { if raw.byte(i) == '\n' { fresh = true }; i += 1 }
+    let tag = tag_at(raw, i)
+    if i >= raw.len() || tag == "/p" || tag == "/li" { 1 } else if fresh { 2 } else { 0 }
+}
+
+/// Whether the picture written from `at` to `end` needs a break over it and under it.
+priv fn picture_lines(raw: str, at: u64, end: u64, breaks: bool) -> (bool, bool) {
+    let (start, stop) = (line_start(raw, at), line_end(raw, end))
+    let owns = start > 0 && stop > 0
+    let i = at
+    while i > 0 && space(raw.byte(i - 1)) { i -= 1 }
+    let behind = tag_before(raw, i) == "img"
+    let ends = !behind && pictures_only(raw, end)
+    if breaks { return (start == 0 && ends, false) }
+    let over = (start == 0 && ends) || (start == 2 && (owns || ends))
+    let next = end
+    while next < raw.len() && space(raw.byte(next)) { next += 1 }
+    // Between two pictures the lower one brings the break, unless only this one has its line to itself.
+    let under = owns && stop == 2 && (tag_at(raw, next) != "img" || line_end(raw, (raw.find_from(">", next) ?? next) + 1) == 0)
+    (over, under && tag_at(raw, next) != "br")
+}

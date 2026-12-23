@@ -1,0 +1,320 @@
+/// What stands above the message box about the thread itself: a usage limit, a checkout on another branch, a move to
+/// another machine, a project still being cloned. And the notice on top for a turn that failed.
+namespace hemo
+
+/// What a thread says about being stopped or moved. Pieces that are lists of fields stay JSON.
+@derive(Default)
+pub struct Woe { class: str, code: str, reset: str, recovery: str, handoff: str, origin: str, from: str, latest: str }
+
+priv fn woe_object(c: std.json.Cursor, key: str, mut into: str) fails { std.json.Bad } {
+    if c.get_field(key)? is .Some(v) { into = if v.kind()? is .Object { std.text.from_utf8_lossy(v.raw()?) } else { "" } }
+}
+
+/// Reads the fields that are there, from a whole thread or a patch.
+pub fn Woe.read(mut w: Woe, c: std.json.Cursor) fails { std.json.Bad } {
+    text(c, "lastErrorClass", mut w.class)?
+    text(c, "lastErrorCode", mut w.code)?
+    text(c, "usageLimitResetAt", mut w.reset)?
+    text(c, "latestRunId", mut w.latest)?
+    woe_object(c, "limitRecovery", mut w.recovery)?
+    woe_object(c, "handoff", mut w.handoff)?
+    woe_object(c, "linkOrigin", mut w.origin)?
+    woe_object(c, "delegatedFrom", mut w.from)?
+}
+
+/// Notices put away, the branch notice shown once, what is being saved, and the clones the server works on.
+pub struct ThreadNews { away: Vec<str>, seen: str, busy: str, clones: Map<str, str> }
+
+pub fn ThreadNews.new() -> ThreadNews { ThreadNews { away: [], seen: "", busy: "", clones: Map.new() } }
+
+priv const LIMIT_PLAN: str = "subscription_sharing_usage_limit_exceeded"
+priv const LIMIT_TEAM: str = "subscription_sharing_workplace_individual_usage_limit_exceeded"
+priv const LIMIT_PLEA: str = "I've reached the limit for using my ChatGPT plan in T3 Code. Could you increase our workspace's usage limits so I can continue?\n\nGo to admin.openai.com → Workspace → Usage limits. Thank you!"
+
+// A usage limit
+
+/// How a stopped thread goes on. `reset` is when the limit ends, or the next try when that is later.
+pub struct Halt { run: str, reset: str, retry: bool, can: bool, resumes: bool, snoozed: bool, shown: i64 }
+
+/// None when the last turn did not run into a limit.
+pub fn Thread.halt(t: Thread, asks: bool, now: i64) -> Option<Halt> {
+    if t.status != "failed" || t.woe.class != "usage_limit" || t.woe.latest.is_empty() { return .None }
+    let stopped = if t.finished > 0 { t.finished } else if t.asked > 0 { t.asked } else { t.updated }
+    let run = t.woe.latest.clone()
+    let mine = field(t.woe.recovery, "runId") == run
+    let again = field(t.woe.recovery, "resetAt")
+    let auto = inner(t.woe.recovery, "autoResume") == "true"
+    let naps = inner(t.woe.recovery, "snooze") == "true"
+    let reset = t.woe.reset.clone()
+    if !(!reset.is_empty() && iso_ms(reset) > stopped) && mine {
+        let at = iso_ms(again)
+        if (auto || (naps && t.snoozed_until == at && at > now)) && at > stopped { reset = again.clone() }
+    }
+    let at = if reset.is_empty() { 0 } else { iso_ms(reset) }
+    // The server refuses changes while it waits for an answer.
+    let can = !t.settled && !asks && at > stopped
+    let same = mine && again == reset
+    let resumes = can && same && auto
+    let shown = if resumes && t.snoozed_until > at { t.snoozed_until } else { at }
+    .Some(Halt { run, reset: reset.clone(), retry: reset != t.woe.reset, can, resumes, snoozed: naps && same && at > now && t.snoozed_until == at, shown })
+}
+
+priv fn App.v_halt(s: App, t: Thread, h: Halt) -> str {
+    let team = t.woe.code == LIMIT_TEAM
+    let plan = team || t.woe.code == LIMIT_PLAN
+    let at = if h.reset.is_empty() { 0 } else { iso_ms(h.reset) }
+    let past = h.shown > 0 && h.shown <= s.now
+    let soon = h.resumes && !past
+    let when = if at == 0 { "" } else { s.comes_at(if soon { h.shown } else { at }) }
+    let about = if h.retry && past { "Waiting to retry" } else if when.is_empty() { "Reset time unavailable; retry manually" } else if soon { "Resumes $when" } else if at <= s.now { "Reset $when" } else { "Resets $when" }
+    let acts = ""
+    if h.can {
+        let busy = s.talk.news.busy.starts_with("limit")
+        let off = if busy { " disabled=\"\"" } else { "" }
+        let over = at <= s.now
+        let resume = if s.talk.news.busy == "limit-resume" { "Saving..." } else if h.resumes { "Cancel auto-resume" } else if over { "Resume now" } else { "Resume at reset" }
+        let nap = if s.talk.news.busy == "limit-snooze" { "Saving..." } else if h.snoozed { "Wake now" } else { "Snooze until reset" }
+        acts = "<span class=\"flex flex-wrap items-center gap-x-3 gap-y-1 px-1\">${now_btn("talk-note-limit", "resume", resume, off)}${now_btn("talk-note-limit", "snooze", nap, if busy || (!h.snoozed && over) { " disabled=\"\"" } else { "" })}</span>"
+    }
+    if !plan { return v_banner("warning", icon("gauge", ""), "Usage limit reached", about, acts) }
+    if team && h.retry && h.resumes { acts = "<span class=\"text-muted-foreground\">${esc(about)}</span>$acts" }
+    acts.push(if team { v_button("ghost:xs", "talk-note-plea", "", "", "Copy request for admin") } else { v_button("ghost:xs", "talk-note-usage", "", "", "Manage usage${icon("external-link", "size-3.5")}") })
+    v_banner("warning", p_openai_mark(), "ChatGPT usage limit reached", if team { "You've reached your workspace's limit for using your ChatGPT plan in other apps." } else { about }, acts)
+}
+
+// A checkout on another branch
+
+/// The branch the thread last ran on, when its folder is on another one now.
+pub fn App.strayed(s: App) -> str {
+    let at = s.thread_at(s.open)
+    if at == std.u64.MAX { return "" }
+    let t: view Thread = s.threads[at]
+    if !t.host.is_empty() || !t.worktree.is_empty() || t.branch.is_empty() || s.branch.is_empty() || t.branch == s.branch { "" } else { t.branch.clone() }
+}
+
+/// It stays quiet until something is typed, and then stays until it is put away.
+priv fn App.news_stray(mut s: App) {
+    let was = s.strayed()
+    let key = if was.is_empty() { "" } else { "stray:${s.open}:$was:${s.branch}" }
+    if key.is_empty() || (s.talk.news.seen != key && s.nothing()) { s.talk.news.seen = ""; return }
+    s.talk.news.seen = key
+}
+
+priv fn App.v_stray(s: App) -> str {
+    let was = s.strayed()
+    let key = s.talk.news.seen.clone()
+    if was.is_empty() || key.is_empty() || s.talk.news.away.contains(key) { return "" }
+    let busy = s.talk.news.busy == "stray"
+    let tip = "This thread last ran on $was. Sending will continue on ${s.branch}."
+    let title = "<span class=\"flex min-w-0 items-baseline gap-1.5\"><span class=\"shrink-0 font-normal text-muted-foreground\">Branch changed from</span><code title=\"${esc(tip)}\" class=\"min-w-0 truncate font-medium text-foreground\">${esc(was)}</code></span>"
+    v_banner("info", icon("git-branch", ""), title, "", "${v_button("ghost:xs", "talk-note-branch", was, if busy { "disabled=\"\"" } else { "" }, if busy { "Restoring..." } else { "Restore branch" })}${note_close(key, "Dismiss branch change notice")}")
+}
+
+priv fn note_close(key: str, name: str) -> str { v_button("ghost:icon-xs", "talk-note-close", key, "aria-label=\"$name\"", icon("x", "size-3.5")) }
+
+// A thread on its way to another machine
+
+priv fn App.v_news_move(s: App, t: Thread) -> str {
+    let h: view str = t.woe.handoff
+    let look = icon("monitor-up", "")
+    if h.is_empty() {
+        let o: view str = t.woe.origin
+        if !t.id.starts_with("thread:import:") || o.is_empty() || field(o, "access") == "full-access" || inner(o, "adopted") == "true" { return "" }
+        let busy = s.talk.news.busy == "adopt"
+        return v_banner("info", look, "This thread was moved here over a limited link", "Its agent can change only what ${field(o, "label")} started here and cannot use this machine's links, until you make it a normal thread.", v_button("ghost:xs", "talk-note-adopt", t.id, if busy { "disabled=\"\"" } else { "" }, "Make it a normal thread"))
+    }
+    let to = field(h, "label")
+    let name = esc(to)
+    match field(h, "state") {
+        "pending" => v_banner("info", look, "Moving to $name when this turn ends", "Sending a message keeps it here instead.", v_button("ghost:xs", "talk-note-keep", t.id, if s.talk.news.busy == "keep" { "disabled=\"\"" } else { "" }, "Keep it here")),
+        "departing" => v_banner("info", look, "Moving to $name…", "", ""),
+        "departed" => v_banner("info", look, "This thread continues on $name", "This copy is read-only.", v_button("ghost:xs", "talk-note-there", field(h, "threadId"), "", "Open on $name${icon("arrow-up-right", "")}")),
+        "failed" => if s.talk.news.away.contains(field(h, "handoffId")) { "" } else { v_banner("error", icon("triangle-alert", ""), "Could not move to $name", field(h, "lastError"), "${v_button("ghost:xs", "talk-note-again", t.id, "", "Try again")}${note_close(field(h, "handoffId"), "Dismiss")}") },
+        _ => "",
+    }
+}
+
+// A project being cloned
+
+pub fn clone_name(c: str) -> str {
+    let known = field(inner(c, "repository"), "nameWithOwner")
+    if known.is_empty() { base_name(field(c, "destinationPath")) } else { known }
+}
+
+pub fn clone_step(c: str) -> str {
+    let out = match field(c, "stage") { "connecting" => "Connecting", "counting" => "Counting objects", "receiving" => "Receiving objects", "resolving" => "Resolving deltas", _ => "Checking out files" }
+    let part = inner(c, "percent")
+    if !part.is_empty() && part != "null" { out.push(" · $part%") }
+    // The detail has git's last speed, which is not true once it stalls.
+    if inner(c, "stalled") == "true" { out.push(" · Stalled") } else if !field(c, "detail").is_empty() { out.push(" · ${field(c, "detail")}") }
+    out
+}
+
+priv fn App.v_clone(s: App) -> str {
+    let id = s.project_open()
+    let c = s.talk.news.clones.get(id) ?? return ""
+    let phase = field(c, "phase")
+    let name = esc(clone_name(c))
+    if phase == "done" { return "" }
+    if phase == "running" { return v_banner("info", icon("download", ""), "Cloning $name", clone_step(c), v_button("ghost:xs", "talk-note-clone-cancel", id, "", "Cancel")) }
+    let off = phase == "cancelled"
+    v_banner(if off { "warning" } else { "error" }, icon("download", ""), if off { "Cancelled cloning $name" } else { "Failed to clone $name" }, if off { "Retry to bring in the repository." } else { field(c, "error") }, "${v_button("ghost:xs", "menu-set-ask", "project\t$id", "", "Remove project")}${v_button("ghost:xs", "talk-note-clone-retry", id, "", "Retry")}")
+}
+
+// The turn that failed
+
+/// A provider's error may be JSON with the words inside.
+pub fn error_said(t: str) -> str {
+    if !t.trim().starts_with("{") { return t.clone() }
+    let said = field(inner(t.trim().clone(), "error"), "message")
+    if said.trim().is_empty() { t.clone() } else { said }
+}
+
+pub fn App.v_alert(s: App) -> str {
+    let run = s.last_run()
+    let at = s.run_at(run)
+    if at == std.u64.MAX || s.runs[at].status != "failed" || s.talk.away.contains(run) { return "" }
+    let me = s.thread_at(s.open)
+    let code = if me == std.u64.MAX { "" } else { s.threads[me].woe.code.clone() }
+    // The notice above the message box says it, with what can be done about it.
+    if me != std.u64.MAX && s.threads[me].halt(false, s.now) is .Some(_) { return "" }
+    let why = ""
+    let limit = false
+    let i = s.items.len()
+    while i > 0 {
+        i -= 1
+        let it: view Item = s.items[i]
+        if it.run != run || it.kind != "error" { continue }
+        let .Some(f) = s.talk.facts.get_view(it.id) else { continue }
+        let fail = inner(f.raw, "failure")
+        why = field(fail, "message")
+        if why.is_empty() { why = f.label.clone() }
+        limit = field(fail, "class") == "usage_limit"
+        if code.is_empty() { code = field(fail, "code") }
+        break
+    }
+    if why.is_empty() { return "" }
+    v_alert_box(why, limit, code, s.unfolded.contains("alert:$run"), run)
+}
+
+pub fn v_alert_box(why: str, limit: bool, code: str, open: bool, run: str) -> str {
+    let team = code == LIMIT_TEAM
+    let plan = team || code == LIMIT_PLAN
+    let warn = limit || plan
+    let look = if warn { "border-warning/32 bg-warning-surface text-warning-foreground [&amp;_[data-slot=alert-description]]:text-warning-foreground/80 [&amp;_svg]:text-warning" } else { "border-error/32 bg-error-surface text-error-foreground [&amp;_[data-slot=alert-description]]:text-error-foreground/80 [&amp;_svg]:text-error" }
+    let mark = if plan { p_openai_mark().replace("<svg ", "<svg class=\"size-4 text-foreground!\" ") } else { icon("circle-alert", "") }
+    let body = ""
+    if plan {
+        body = "<div class=\"space-y-1\"><p class=\"font-medium\">ChatGPT usage limit reached</p>${if team { "<p>You've reached your workspace's limit for using your ChatGPT plan in other apps. Copy a request to ask your workspace admin for increased usage limits.</p>" } else { "" }}</div>"
+    } else {
+        let short = error_said(why)
+        let long = short != why || why.len() > 180 || why.contains("\n")
+        let more = if long { "<button type=\"button\" data-slot=\"inline-button\" class=\"$NOW_BTN text-muted-foreground mt-1\" aria-expanded=\"$open\" data-act=\"talk-note-more\" data-id=\"${esc(run)}\">${if open { "Show less" } else { "Show full error" }}</button>" } else { "" }
+        body = "<div class=\"min-w-0\"><div class=\"whitespace-pre-wrap break-words${if long && !open { " line-clamp-3" } else { "" }}\">${esc(if open { why } else { short })}</div>$more</div>"
+    }
+    let act = if team { v_button("default:sm", "talk-note-plea", "", "", "Copy request for admin") } else if plan { v_button("default:sm", "talk-note-usage", "", "", "Manage usage${icon("external-link", "size-3.5")}") } else { "" }
+    "<div class=\"pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3\"><div class=\"relative rounded-xl border px-3.5 py-3 text-sm alert-glass $look\" data-slot=\"alert\" data-variant=\"${if warn { "warning" } else { "error" }}\" role=\"alert\"><div class=\"flex flex-wrap gap-2 items-start min-h-7 pt-1 sm:min-h-6 sm:pt-0.5\"><div class=\"flex shrink-0 items-center justify-center h-lh w-4 [&amp;&gt;svg]:size-4\">$mark</div><div class=\"flex min-w-0 max-w-max grow basis-[min(10rem,calc(100%-1.5rem))] flex-col gap-0.5\"><div class=\"flex flex-col gap-2.5 text-muted-foreground\" data-slot=\"alert-description\">$body</div></div><div class=\"ml-auto flex shrink-0 items-center h-lh self-start\"><div class=\"flex gap-1\" data-slot=\"alert-action\">$act${v_button("ghost:icon-xs", "talk-alert-close", "", "aria-label=\"Dismiss error\"", icon("x", ""))}</div></div></div></div></div>"
+}
+
+// All of them
+
+pub fn App.v_news(s: App) -> str {
+    let out = ""
+    let at = s.thread_at(s.open)
+    if at != std.u64.MAX {
+        let t: view Thread = s.threads[at]
+        if t.halt(!t.request.is_empty(), s.now) is .Some(h) { out.push(s.v_halt(t, h)) }
+    }
+    out.push(s.v_clone())
+    out
+}
+
+/// Those that stand nearest to the message box.
+pub fn App.v_news_near(s: App) -> str {
+    let at = s.thread_at(s.open)
+    if at == std.u64.MAX { "" } else { "${s.v_news_move(s.threads[at])}${s.v_stray()}" }
+}
+
+/// src/comp.blood draws them among the other notices.
+pub fn App.news_paint(mut s: App) { s.news_stray() }
+
+/// Asked on every connection: which projects are still being cloned.
+pub fn App.news_start(mut s: App) { s.talk.news.busy = ""; let _ = s.ask("talk:note:clones", "subscribeProjectClones", "{}") }
+
+pub fn App.news_event(mut s: App, name: str, id: str) -> bool {
+    if !name.starts_with("talk-note-") { return false }
+    let at = s.thread_at(s.open)
+    match name[10..name.len()].clone() {
+        "limit" => {
+            if at == std.u64.MAX || !s.talk.news.busy.is_empty() { return true }
+            let t: view Thread = s.threads[at]
+            let .Some(h) = t.halt(!t.request.is_empty(), s.now) else { return true }
+            if id == "snooze" && !h.snoozed && iso_ms(h.reset) <= s.now { s.work_tell("Could not snooze thread\nThe reset time has passed. Retry the thread manually.", "error"); return true }
+            let what = if id == "resume" { "\"autoResume\":${!h.resumes}" } else { "\"snooze\":${!h.snoozed}" }
+            s.talk.news.busy = "limit-$id"
+            s.news_send("limit-$id", ",\"limitRecovery\":{\"runId\":${quote(h.run)},\"resetAt\":${quote(h.reset)},$what}")
+        },
+        "plea" => { s.dom.tell('Y', LIMIT_PLEA, ""); s.work_tell("Request copied\nSend it to your workspace admin.", "success") },
+        "usage" => s.dom.tell('J', "talk-open", "https://chatgpt.com/#settings/Usage"),
+        "more" => { let key = "alert:$id"; if s.unfolded.contains(key) { s.unfolded.retain { k => k != key } } else { s.unfolded.push(key) } },
+        "close" => {
+            s.talk.news.away.push(id.clone())
+            // Taken away on the server too, so it goes on every screen.
+            if at != std.u64.MAX && field(s.threads[at].woe.handoff, "handoffId") == id { let _ = s.ask("talk:note:gone", "threadHandoff.cancel", "{\"threadId\":${quote(s.open)},\"handoffId\":${quote(id)}}") }
+        },
+        "branch" => { if s.talk.news.busy.is_empty() { s.talk.news.busy = "stray"; let _ = s.ask("talk:note:stray", "vcs.switchRef", "{\"cwd\":${quote(s.root())},\"refName\":${quote(id)}}") } },
+        "adopt" => { s.talk.news.busy = "adopt"; let _ = s.ask("talk:note:adopt", "threadHandoff.adopt", "{\"threadId\":${quote(id)}}") },
+        "keep" => { s.talk.news.busy = "keep"; let _ = s.ask("talk:note:keep", "threadHandoff.cancel", "{\"threadId\":${quote(id)}}") },
+        "again" => s.away_open(id),
+        "there" => { if s.thread_at(id) != std.u64.MAX { s.select(id) } else { s.say("This app is not connected to that machine. Add it in Settings, Environments.") } },
+        "clone-cancel" => { let _ = s.ask("talk:note:clone-cancel", "projectClone.cancel", "{\"projectId\":${quote(id)}}") },
+        "clone-retry" => { let _ = s.ask("talk:note:clone-retry", "projectClone.retry", "{\"projectId\":${quote(id)}}") },
+        _ => { return false },
+    }
+    true
+}
+
+/// Changes one thing about the open thread, and hears whether that worked.
+priv fn App.news_send(mut s: App, kind: str, more: str) {
+    let id = "blood-note-${s.nonce}-${s.next}"
+    let _ = s.ask("talk:note:$kind", "orchestration.dispatchCommand", "{\"type\":\"thread.metadata.update\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)}$more}")
+}
+
+pub fn App.news_heard(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if kind == "clones" {
+        s.talk.news.clones = Map.new()
+        let list = v.clone()
+        if list.kind()? is .Array { while list.next_elem()? is .Some(c) { let raw = std.text.from_utf8_lossy(c.raw()?); s.talk.news.clones.insert(field(raw, "projectId"), raw) } }
+    } else if kind == "stray" {
+        let on = v.str_or("refName", s.strayed())?
+        let at = s.thread_at(s.open)
+        if at != std.u64.MAX && !on.is_empty() && s.threads[at].branch != on { s.command("thread.metadata.update", s.open.clone(), ",\"branch\":${quote(on)},\"worktreePath\":null") }
+        s.watch_branch()
+        s.menus.focus = "draft"
+    }
+}
+
+/// A request of this file is over. `why` is empty when it went well.
+pub fn App.news_ended(mut s: App, kind: str, why: str) {
+    if kind != "clones" && kind != "gone" { s.talk.news.busy = "" }
+    if why.is_empty() { return }
+    let title = match kind { "limit-resume" => "Could not change auto-resume", "limit-snooze" => "Could not snooze thread", "stray" => "Failed to switch checkout", "adopt" => "Could not make it a normal thread", "keep" => "Could not cancel the move", "clone-cancel" => "Failed to cancel clone", "clone-retry" => "Failed to retry clone", _ => "" }
+    if !title.is_empty() { s.work_tell("$title\n$why", "error") }
+}
+
+/// The end of a request this area asked. True when it was one of its own.
+pub fn App.chat_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if kind.starts_with("talk:echo:") { let id: str = kind[10..kind.len()].clone(); s.echo_ended(id, exit_said(exit)?); return true }
+    if kind.starts_with("talk:setup-") { let what: str = kind[11..kind.len()].clone(); s.setup_ended(what, exit_said(exit)?); return true }
+    if kind.starts_with("talk:mcp:") { let what: str = kind[9..kind.len()].clone(); let why = exit_said(exit)?; let gave = if exit.opt_field("value")? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "" }; s.mcp_ended(what, why, gave); return true }
+    if kind.starts_with("talk:plan:") { let why = exit_said(exit)?; let gave = if exit.opt_field("value")? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "" }; s.plan_ended(why, gave); return true }
+    if kind.starts_with("talk:allow:") { let id: str = kind[11..kind.len()].clone(); s.allow_ended(id, exit_said(exit)?); return true }
+    if kind.starts_with("talk:note:") {
+        let what: str = kind[10..kind.len()].clone()
+        let why = exit_said(exit)?
+        if why.is_empty() && what != "clones" { if exit.opt_field("value")? is .Some(v) { if v.kind()? is .Object { s.news_heard(what, v)? } } }
+        s.news_ended(what, why)
+        return true
+    }
+    false
+}

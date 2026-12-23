@@ -1,0 +1,223 @@
+/// What can be done with a folder's git right now: its status as the server tells it, and the rules T3 Code offers actions by. No views here.
+namespace hemo
+
+@derive(std.Json)
+pub struct GitFile { path: str, insertions: i64, deletions: i64 }
+
+@derive(std.Json)
+pub struct GitTree { rootPath: Option<str>, files: Vec<GitFile>, filesOmitted: Option<bool>, insertions: i64, deletions: i64 }
+
+@derive(std.Json)
+pub struct GitHost { kind: str, name: Option<str> }
+
+@derive(std.Json)
+pub struct GitSpan { baseRef: Option<str>, insertions: i64, deletions: i64 }
+
+@derive(std.Json)
+pub struct GitLocal { isRepo: bool, sourceControlProvider: Option<GitHost>, hasPrimaryRemote: bool, isDefaultRef: bool, refName: Option<str>, headSha: Option<str>, hasWorkingTreeChanges: bool, workingTree: GitTree, branchChanges: Option<GitSpan> }
+
+@derive(std.Json)
+pub struct GitPull { number: i64, title: str, url: str, state: str }
+
+@derive(std.Json)
+pub struct GitRemote { hasUpstream: bool, aheadCount: i64, behindCount: i64, aheadOfDefaultCount: Option<i64>, pr: Option<GitPull> }
+
+pub fn GitLocal.new() -> GitLocal { GitLocal { isRepo: true, sourceControlProvider: .None, hasPrimaryRemote: false, isDefaultRef: false, refName: .None, headSha: .None, hasWorkingTreeChanges: false, workingTree: GitTree { rootPath: .None, files: [], filesOmitted: .None, insertions: 0, deletions: 0 }, branchChanges: .None } }
+
+pub fn GitRemote.new() -> GitRemote { GitRemote { hasUpstream: false, aheadCount: 0, behindCount: 0, aheadOfDefaultCount: .None, pr: .None } }
+
+/// The status of one folder. Until `known`, nothing has been said about it. `bad` is why it could not be read.
+pub struct GitState { at: str, known: bool, local: GitLocal, remote: GitRemote, bad: str }
+
+pub fn GitState.new(at: str) -> GitState { GitState { at: at.clone(), known: false, local: GitLocal.new(), remote: GitRemote.new(), bad: "" } }
+
+/// One message of the status stream: all of it, or only what is in the folder or on the host.
+pub fn GitState.hear(mut g: GitState, v: std.json.Cursor) fails { std.json.Bad } {
+    let kind = v.str_or("_tag", "")?
+    if v.opt_field("local")? is .Some(l) { let raw = std.text.from_utf8_lossy(l.raw()?); g.local = std.json.decode<GitLocal>(raw)?; g.known = true; g.bad = "" }
+    if v.opt_field("remote")? is .Some(r) { let raw = std.text.from_utf8_lossy(r.raw()?); g.remote = if raw.starts_with("{") { std.json.decode<GitRemote>(raw)? } else { GitRemote.new() } }
+    else if kind != "localUpdated" { g.remote = GitRemote.new() }
+}
+
+pub fn GitState.branch(g: GitState) -> str { g.local.refName.clone() ?? "" }
+
+pub fn GitState.provider(g: GitState) -> str { if g.local.sourceControlProvider is .Some(h) { h.kind.clone() } else { "github" } }
+
+pub fn GitState.whole(g: GitState) -> bool { g.known && !(g.local.workingTree.filesOmitted ?? false) }
+
+priv fn GitState.open_pull(g: GitState) -> bool { if g.remote.pr is .Some(p) { p.state == "open" } else { false } }
+
+/// Commits a pull request would hold.
+priv fn GitState.beyond(g: GitState) -> i64 { g.remote.aheadOfDefaultCount ?? g.remote.aheadCount }
+
+/// What a host calls a pull request, in short and in full.
+pub fn ask_short(kind: str) -> str { match kind { "gitlab" => "MR", "unknown" => "change request", _ => "PR" } }
+
+pub fn ask_long(kind: str) -> str { match kind { "gitlab" => "merge request", "unknown" => "change request", _ => "pull request" } }
+
+/// The one step that comes next. `kind` is run, pull, publish or hint; a hint says why there is nothing to do.
+pub struct Quick { label: str, off: bool, kind: str, action: str, hint: str }
+
+priv fn step_hint(label: str, hint: str) -> Quick { Quick { label: label.clone(), off: true, kind: "hint", action: "", hint: hint.clone() } }
+
+priv fn step_run(label: str, action: str) -> Quick { Quick { label: label.clone(), off: false, kind: "run", action: action.clone(), hint: "" } }
+
+pub fn GitState.quick(g: GitState, busy: bool) -> Quick {
+    if busy { return step_hint("Commit", "Git action in progress.") }
+    if !g.known { return step_hint("Commit", "Git status is unavailable.") }
+    let kind = g.provider()
+    let home = g.local.hasPrimaryRemote
+    let open = g.open_pull()
+    let ahead = g.remote.aheadCount > 0
+    let behind = g.remote.behindCount > 0
+    if g.local.refName is .None { return step_hint("Commit", "Create and checkout a ref before pushing or opening a ${ask_long(kind)}.") }
+    if g.local.hasWorkingTreeChanges {
+        if behind || !home { return step_run("Commit", "commit") }
+        if open || g.local.isDefaultRef { return step_run("Commit & push", "commit_push") }
+        return step_run("Commit, push & ${ask_short(kind)}", "commit_push_pr")
+    }
+    let publish = Quick { label: "Publish repository", off: false, kind: "publish", action: "", hint: "" }
+    let done = "Branch is up to date. No action needed."
+    let send = if open || g.local.isDefaultRef { step_run("Push", "push") } else { step_run("Push & create ${ask_short(kind)}", "create_pr") }
+    if !g.remote.hasUpstream {
+        if !home { return publish }
+        if ahead { return send }
+        return if open { step_hint("Commit", done) } else { step_hint("Push", "No local commits to push.") }
+    }
+    if ahead && behind { return step_hint("Sync ref", "Branch has diverged from upstream. Rebase/merge first.") }
+    if behind { return Quick { label: "Pull", off: false, kind: "pull", action: "", hint: "" } }
+    if ahead { return if home { send } else { publish } }
+    if open { return step_hint("Commit", done) }
+    if g.beyond() > 0 && !g.local.isDefaultRef { return if home { step_run("Create ${ask_short(kind)}", "create_pr") } else { publish } }
+    step_hint("Commit", done)
+}
+
+/// A row of the options: what it does, and why it cannot now.
+pub struct GitRow { id: str, label: str, why: str }
+
+pub fn GitState.rows(g: GitState, busy: bool) -> Vec<GitRow> {
+    let out: Vec<GitRow> = []
+    if !g.known { return out }
+    let kind = g.provider()
+    let long = ask_long(kind)
+    let home = g.local.hasPrimaryRemote
+    let on = g.local.refName is .Some(_)
+    let behind = g.remote.behindCount > 0
+    let wait = "Git action in progress."
+    out.push(GitRow { id: "commit", label: "Commit", why: if busy { wait.clone() } else if !g.local.hasWorkingTreeChanges { "Worktree is clean. Make changes before committing." } else { "" } })
+    if !home { return out }
+    out.push(GitRow { id: "push", label: "Push", why: if busy { wait.clone() } else if !on { "Detached HEAD: check out a branch before pushing." } else if behind { "Branch is behind upstream. Pull/rebase before pushing." } else if g.remote.aheadCount <= 0 { "No local commits to push." } else { "" } })
+    if g.open_pull() { return out }
+    out.push(GitRow { id: "create_pr", label: "Create ${ask_short(kind)}", why: if busy { wait.clone() } else if !on { "Detached HEAD: check out a branch before creating a $long." } else if g.beyond() <= 0 { "No local commits to include in a $long." } else if behind { "Branch is behind upstream. Pull/rebase before creating a $long." } else { "" } })
+    out
+}
+
+/// Under the rows: what stands in the way of all of them.
+pub fn GitState.notices(g: GitState) -> Vec<str> {
+    let out: Vec<str> = []
+    if !g.known { return out }
+    if g.local.refName is .None { out.push("Detached HEAD: create and check out a branch to enable push and ${ask_long(g.provider())} actions.") }
+    else if !g.local.hasWorkingTreeChanges && g.remote.behindCount > 0 && g.remote.aheadCount == 0 { out.push("Behind upstream. Pull/rebase first.") }
+    out
+}
+
+/// A repository without a remote can be put on a host.
+pub fn GitState.homeless(g: GitState) -> bool { g.known && g.local.isRepo && !g.local.hasPrimaryRemote }
+
+/// An action on the default branch that leaves this machine is asked about first.
+pub fn asks_first(action: str, usual: bool) -> bool { usual && action != "commit" }
+
+/// The question about the default branch: its title, what it says and the button that goes on.
+pub fn usual_words(action: str, branch: str, commits: bool, kind: str) -> (str, str, str) {
+    let rest = "on \"$branch\". You can continue on this ref or create a feature ref and run the same action there."
+    let short = ask_short(kind)
+    let long = ask_long(kind)
+    if action == "push" || action == "commit_push" {
+        return if commits { ("Commit & push to default ref?", "This action will commit and push changes $rest", "Commit & push to $branch") } else { ("Push to default ref?", "This action will push local commits $rest", "Push to $branch") }
+    }
+    if commits { ("Commit, push & create $short from default ref?", "This action will commit, push, and create a $long $rest", "Commit, push & create $short") } else { ("Push & create $short from default ref?", "This action will push local commits and create a $long $rest", "Push & create $short") }
+}
+
+/// The server names a new branch from the commit it makes, so there must be one to make.
+pub fn no_new_branch(action: str, branch: str, changes: bool) -> str {
+    let end = "so a feature branch can't be named. Create a branch yourself or continue on $branch."
+    if !changes { return "There are no changes to commit, $end" }
+    if action == "push" || action == "create_pr" { "This action doesn't commit your changes, $end" } else { "" }
+}
+
+/// How long something has been going on: "12s" or "1m 5s".
+pub fn went_on(from: i64, now: i64) -> str {
+    let n = if now > from { (now - from) / 1000 } else { 0 }
+    if n < 60 { "${n}s" } else { "${n / 60}m ${n % 60}s" }
+}
+
+/// Something running in a folder: a stacked action, a pull, a publish or an init.
+pub struct GitJob { at: str, what: str, action: str, id: u64, thread: str, label: str, phase: str, hook: str, line: str, since: i64, fresh: bool, made: str, over: str }
+
+pub fn GitJob.new(at: str, what: str, action: str, now: i64) -> GitJob { GitJob { at: at.clone(), what: what.clone(), action: action.clone(), id: 0, thread: "", label: "", phase: "", hook: "", line: "", since: now, fresh: false, made: "", over: "" } }
+
+/// The words of the row while it runs.
+pub fn GitJob.said(j: GitJob) -> str { if j.what == "pull" { "Pulling latest changes..." } else if !j.hook.is_empty() { "Running ${j.hook}..." } else if j.label.is_empty() { "Starting source control action..." } else { j.label.clone() } }
+
+/// Only what a push waits for can be stopped.
+pub fn GitJob.stops(j: GitJob) -> bool { j.what == "run" && j.over.is_empty() && (j.action == "push" || j.action == "commit_push") }
+
+@derive(std.Json)
+pub struct GitMade { status: str, name: Option<str>, number: Option<i64>, url: Option<str> }
+
+@derive(std.Json)
+pub struct GitWords { title: str, description: Option<str> }
+
+@derive(std.Json)
+pub struct GitResult { action: str, branch: GitMade, commit: GitMade, pr: GitMade, toast: GitWords }
+
+/// One message of a stacked action.
+pub fn GitJob.hear(mut j: GitJob, v: std.json.Cursor, now: i64) fails { std.json.Bad } {
+    let made = v.str_or("createdBranch", "")?
+    if !made.is_empty() { j.made = made }
+    match v.str_or("kind", "")? {
+        "action_started" => { j.since = now; j.hook = ""; j.line = "" },
+        "phase_started" => { j.label = v.str_or("label", "")?; j.phase = v.str_or("phase", "")?; j.since = now; j.hook = ""; j.line = "" },
+        "hook_started" => { j.hook = v.str_or("hookName", "")?; j.since = now; j.line = "" },
+        "hook_output" => { let t = v.str_or("text", "")?; j.line = t.trim().clone() },
+        "hook_finished" => { j.hook = ""; j.line = "" },
+        "action_finished" => { if v.opt_field("result")? is .Some(r) { j.over = std.text.from_utf8_lossy(r.raw()?) } },
+        "action_failed" => { j.over = "failed ${v.str_or("phase", "")?}" },
+        _ => {},
+    }
+}
+
+/// What went well, in the row for ten seconds.
+pub struct GitDone { at: str, title: str, about: str, until: i64 }
+
+pub fn done_words(r: GitResult, kind: str) -> (str, str) { if r.pr.status == "created" { ("Created ${ask_short(kind)}", "") } else { (r.toast.title.clone(), r.toast.description.clone() ?? "") } }
+
+/// How the changed lines split by what kind of file they are in.
+pub fn split_kinds(files: Vec<GitFile>) -> str {
+    let names: Vec<str> = ["code", "tests", "mocks", "generated", "docs"]
+    let sums: Vec<(i64, i64)> = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    for f in files {
+        let kind = file_kind(f.path)
+        if kind.is_empty() { kind = if is_prose(f.path) { "docs" } else { "code" } }
+        for i in 0..5 { if names[i] == kind { sums[i] = (sums[i].0 + f.insertions, sums[i].1 + f.deletions) } }
+    }
+    let out = ""
+    for i in 0..5 { out.push("${if i == 0 { "" } else { "," }}${quote(names[i])}:{\"additions\":${sums[i].0},\"deletions\":${sums[i].1}}") }
+    "{$out}"
+}
+
+/// Writing for people, by its name: a readme, a licence, Markdown or plain text that no tool reads.
+pub fn is_prose(path: str) -> bool {
+    let cut = path.rfind("/") ?? std.u64.MAX
+    let name = if cut == std.u64.MAX { path.clone() } else { path[cut + 1..path.len()].clone() }
+    let low = lower(name)
+    let head = name[0..name.find("-") ?? (name.find("_") ?? name.len())].clone()
+    let licence = head.len() < name.len() && one_of("LICENSE LICENCE License Licence COPYING", head)
+    if !licence && !one_of("readme changelog contributing authors contributors license licence copying notice", low) {
+        let dot = low.rfind(".") ?? return false
+        if !one_of("md mdx markdown rst adoc txt", low[dot + 1..low.len()].clone()) { return false }
+    }
+    if !low.ends_with(".txt") { return true }
+    let tool = low.starts_with("requirements") || low.starts_with("constraints") || one_of("dev-requirements.txt test-requirements.txt cmakelists.txt robots.txt llms.txt", low)
+    !tool && !"/${lower(path)}".contains("/requirements/")
+}

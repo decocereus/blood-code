@@ -1,0 +1,124 @@
+namespace hemo
+
+priv const LINKED: str = "{\"linked\":true,\"cloudUserId\":\"u1\",\"managedTunnelActive\":true,\"publishAgentActivity\":true,\"holdWebhooksWhileOffline\":false,\"linkRevoked\":false}"
+priv const LOOSE: str = "{\"linked\":false,\"managedTunnelActive\":false,\"publishAgentActivity\":false}"
+priv const ALL_CAN: str = "[\"relay:read\",\"relay:write\",\"relay:configure\",\"access:write\"]"
+
+priv fn at_link(raw: str, can: str) -> App {
+    let s = App.new()
+    s.connect.acct.state = "in"
+    s.connect.acct.id = "u1"
+    s.connect.link.env = s.machine_id()
+    s.connect.link.id = "m1"
+    s.connect.link.raw = raw.clone()
+    s.connect.link.can = can.clone()
+    s
+}
+
+test "a tunnel is on only when T3 Connect lists one too" {
+    assert tunnel_on(LINKED, "")
+    assert tunnel_on(LINKED, "cloudflare_tunnel")
+    assert !tunnel_on(LINKED, "manual")
+    assert !tunnel_on(LOOSE, "")
+    assert !tunnel_on("{\"linked\":true,\"linkRevoked\":true,\"managedTunnelActive\":true}", "")
+    // Older machines say only that they are linked.
+    assert tunnel_on("{\"linked\":true}", "")
+}
+
+test "a new link is made only when the present one does not do" {
+    assert !link_anew(LINKED, "cloudflare_tunnel", true, false)
+    assert link_anew(LINKED, "cloudflare_tunnel", false, true)
+    assert link_anew(LOOSE, "", true, true)
+    assert !link_anew(LOOSE, "", false, false)
+    assert link_anew(LINKED, "manual", true, true)
+}
+
+test "how the tunnel is reached, in words" {
+    assert reach_said("{\"readyConnections\":4,\"protocol\":\"quic\"}") == "Tunnel connected · 4 connections · QUIC"
+    assert reach_said("{\"readyConnections\":1,\"protocol\":\"http2\"}") == "Tunnel connected · 1 connection · HTTP2"
+    assert reach_said("{}") == "Tunnel connected"
+}
+
+test "a switch asks for the program first, and a refusal says why" {
+    let s = at_link(LOOSE, ALL_CAN)
+    s.link_want("tunnel", true, false, "")
+    assert s.connect.link.doing == "tunnel" && s.connect.link.step == "client"
+    s.link_answer("conn:relay-client", "{\"status\":\"missing\",\"version\":\"9\"}")
+    assert s.connect.link.step == "confirm" && s.kit.layer == "conn:relay-client"
+    // Closing the question is a no.
+    assert !s.link_holds()
+    assert s.connect.link.doing.is_empty() && s.connect.link.failed == "Relay client installation was cancelled."
+    let t = at_link(LOOSE, "[\"relay:read\",\"relay:write\"]")
+    t.link_want("tunnel", true, false, "")
+    assert t.connect.link.doing.is_empty() && t.connect.link.failed.contains("relay configuration permission")
+}
+
+test "an install may not be closed, and one that just stops is said" {
+    let s = at_link(LOOSE, ALL_CAN)
+    s.link_want("tunnel", true, false, "")
+    s.link_answer("conn:relay-client", "{\"status\":\"missing\",\"version\":\"9\"}")
+    let _ = s.link_event("link-install", "", "")
+    assert s.connect.link.step == "install" && s.link_holds()
+    let _ = s.link_ended("conn:relay-install", "")
+    assert s.connect.link.doing.is_empty() && s.connect.link.failed == "The relay client install completed without a final status."
+}
+
+test "turning everything off unlinks without asking for the program" {
+    let s = at_link(LINKED, ALL_CAN)
+    s.link_want("tunnel", false, false, "")
+    assert s.connect.link.step == "link" && !s.connect.link.managed
+}
+
+test "a device sent away is asked about only while it could sign straight back in" {
+    let raw = "{\"clientSessions\":[{\"sessionId\":\"a\",\"subject\":\"cloud-connect\",\"current\":false},{\"sessionId\":\"b\",\"subject\":\"browser\",\"current\":true}],\"connectDevices\":[]}"
+    assert through_connect(raw, "a") && !through_connect(raw, "b") && through_connect(raw, "")
+    assert !through_connect("{\"clientSessions\":[{\"sessionId\":\"a\",\"subject\":\"cloud-connect\",\"current\":true}]}", "")
+    let s = at_link(LINKED, ALL_CAN)
+    s.pages.settings.data.insert("access", raw.clone())
+    s.pages.settings.vals.insert("s:requireConnectDeviceApproval", "false")
+    let _ = s.link_event("link-client-off", "b", "")
+    assert s.kit.layer != "conn:revoke"
+    let _ = s.link_event("link-client-off", "a", "")
+    assert s.kit.layer == "conn:revoke" && s.connect.link.revoke == "session:a" && s.connect.link.stricter
+    let t = at_link(LINKED, ALL_CAN)
+    t.pages.settings.data.insert("access", raw)
+    t.pages.settings.vals.insert("s:requireConnectDeviceApproval", "true")
+    let _ = t.link_event("link-client-off", "a", "")
+    assert t.kit.layer != "conn:revoke"
+}
+
+test "approval that could not be saved changes nothing else" {
+    let s = at_link(LOOSE, ALL_CAN)
+    s.connect.link.setup = "publish"
+    s.approve_first("setup")
+    assert s.connect.link.doing == "approval"
+    s.approve_saved(false)
+    assert s.connect.link.doing.is_empty() && s.connect.link.setup == "publish" && s.connect.link.step.is_empty()
+}
+
+test "setup after a sign-in starts with what this sign-in may do" {
+    let s = at_link(LINKED, ALL_CAN)
+    s.connect.link.fresh = true
+    s.setup_begin()
+    assert s.connect.link.setup == "publish" && s.connect.link.expose && s.connect.link.tell
+    let t = at_link(LINKED, "[\"relay:read\"]")
+    t.connect.link.fresh = true
+    t.setup_begin()
+    assert t.connect.link.setup == "devices"
+    // Whoever said "don't show this again" is left alone.
+    let u = at_link(LINKED, ALL_CAN)
+    u.connect.acct.skip = true
+    u.connect.link.fresh = true
+    u.setup_begin()
+    assert u.connect.link.setup.is_empty()
+}
+
+test "a machine of the account, in words" {
+    assert cloud_said("", false).2 == "T3 Connect · Not added · Checking relay status…"
+    assert cloud_said("{\"status\":\"online\"}", true).2 == "T3 Connect · Saved without T3 Connect · Relay online"
+    assert cloud_said("{\"status\":\"offline\",\"offlineReason\":\"tunnel_released\"}", false).2.starts_with("Offline for a while")
+    assert cloud_said("!No answer", false) == ("bg-destructive", false, "No answer")
+    assert cloud_unfit("{\"descriptor\":{\"orchestrationProtocolVersion\":1}}", "Attic") == "This client requires a newer server. Update T3 Code on Attic to connect."
+    assert cloud_unfit("{\"descriptor\":{\"orchestrationProtocolVersion\":2}}", "Attic").is_empty()
+    assert client_step("verifying") == (4, "Verifying download")
+}

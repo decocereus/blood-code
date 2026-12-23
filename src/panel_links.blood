@@ -1,0 +1,309 @@
+/// Links in a terminal: the ones a program marks (OSC 8), web addresses, and paths of files.
+namespace hemo
+
+/// A link under the mouse. Rows count from the first one that is kept. `sure` once its file is known to exist.
+pub struct Link { to: str, row: u64, col: u64, last: u64, end: u64, sure: bool }
+
+pub fn Link.none() -> Link { Link { to: "", row: 0, col: 0, last: 0, end: 0, sure: false } }
+
+/// Rows count from the first one that is kept.
+pub fn Screen.carries(s: Screen, r: u64) -> bool { if s.alt { s.grid[r].on } else if r < s.back.len() { s.back[r].on } else { s.grid[r - s.back.len()].on } }
+pub fn Screen.cell(s: Screen, r: u64, c: u64) -> Cell { if s.alt { s.grid[r].cells[c] } else if r < s.back.len() { s.back[r].cells[c] } else { s.grid[r - s.back.len()].cells[c] } }
+
+pub fn is_web(t: str) -> bool { let l = lower(t); l.starts_with("http://") || l.starts_with("https://") }
+
+priv fn is_wordy(t: str) -> bool { !t.is_empty() && (t.byte(0) >= 128u8 || (t.byte(0) >= '0' && t.byte(0) <= '9') || (lower(t).byte(0) >= 'a' && lower(t).byte(0) <= 'z') || t == "_") }
+priv fn in_path(t: str) -> bool { is_wordy(t) || (!t.is_empty() && ".~@$$+-/\\#=%:".contains(t)) }
+priv fn in_url(t: str) -> bool { is_wordy(t) || (!t.is_empty() && "-.~:/?#@!$$&*+,;=%()[]".contains(t)) }
+
+/// A stretch of a line that may be a link, and what it means: a path can have its line number behind it in other words.
+pub struct Maybe { from: u64, to: u64, text: str }
+
+priv fn at_of(l: Vec<str>, i: u64) -> str { if i < l.len() { l[i].clone() } else { "" } }
+priv fn is_slash(t: str) -> bool { t == "/" || t == "\\" }
+priv fn is_digit(t: str) -> bool { t.len() == 1 && t.byte(0) >= '0' && t.byte(0) <= '9' }
+priv fn is_first(t: str) -> bool { is_wordy(t) || (!t.is_empty() && ".~@$$+-".contains(t)) }
+priv fn cut_of(l: Vec<str>, a: u64, b: u64) -> str { let t = ""; for j in a..b { if j < l.len() { t.push(l[j]) } }; t }
+/// A path starts here only when nothing of one stands before it.
+priv fn fresh_at(l: Vec<str>, i: u64) -> bool { i == 0 || !(is_first(l[i - 1]) || is_slash(l[i - 1])) }
+
+/// Folders such as `[id]` and `(home)` belong to a path; `a.ts[4]` and `a.ts(3,7)` do not. Gives the end, or `i`.
+priv fn route_end(l: Vec<str>, i: u64) -> u64 {
+    let square = at_of(l, i) == "["
+    if !square && at_of(l, i) != "(" { return i }
+    let k = i + 1
+    if square && at_of(l, k) == "[" { k += 1 }
+    let from = k
+    while is_wordy(at_of(l, k)) || (!at_of(l, k).is_empty() && ".-".contains(at_of(l, k))) { k += 1 }
+    if k == from || at_of(l, k) != (if square { "]" } else { ")" }) { return i }
+    k += 1
+    if square && at_of(l, k) == "]" { k += 1 }
+    let next = at_of(l, k)
+    if is_slash(next) || (square && (is_wordy(next) || next == "." || next == "-")) { k } else { i }
+}
+
+priv fn path_step(l: Vec<str>, i: u64) -> u64 { let t = at_of(l, i); if is_first(t) || (!t.is_empty() && "#=%".contains(t)) { i + 1 } else { route_end(l, i) } }
+
+/// `:12:3` behind a path.
+priv fn colons_end(l: Vec<str>, i: u64) -> u64 {
+    let k = i
+    for _ in 0..2 { if at_of(l, k) == ":" && is_digit(at_of(l, k + 1)) { k += 1; while is_digit(at_of(l, k)) { k += 1 } } else { break } }
+    k
+}
+
+/// `(3,7)`, `(3:7)`, `(3)`, `, line 3`, ` on line 3` or `: line 3` behind a path, as `:3:7`.
+priv fn place_after(l: Vec<str>, i: u64) -> str {
+    let k = i
+    let (a, b) = ("", "")
+    if at_of(l, k) == "(" {
+        k += 1
+        while is_digit(at_of(l, k)) { a.push(l[k]); k += 1 }
+        if (at_of(l, k) == "," || at_of(l, k) == ":") && !a.is_empty() { k += 1; if at_of(l, k) == " " { k += 1 }; while is_digit(at_of(l, k)) { b.push(l[k]); k += 1 }; if b.is_empty() { return "" } }
+        if at_of(l, k) != ")" || a.is_empty() { return "" }
+        return if b.is_empty() { ":$a" } else { ":$a:$b" }
+    }
+    if "\"'`".contains(at_of(l, k)) && !at_of(l, k).is_empty() { k += 1 }
+    if at_of(l, k) == "," || at_of(l, k) == ":" { k += 1 }
+    if cut_of(l, k, k + 3) == " on" { k += 3 }
+    if cut_of(l, k, k + 6) != " line " { return "" }
+    k += 6
+    while is_digit(at_of(l, k)) { a.push(l[k]); k += 1 }
+    if a.is_empty() || is_wordy(at_of(l, k)) { "" } else { ":$a" }
+}
+
+/// `.ext` at `i`: its end, or `i`.
+priv fn ending(l: Vec<str>, i: u64) -> u64 { if at_of(l, i) != "." || !is_wordy(at_of(l, i + 1)) || is_digit(at_of(l, i + 1)) || at_of(l, i + 1) == "_" { return i }; let k = i + 2; while is_wordy(at_of(l, k)) { k += 1 }; k }
+
+/// `dir/file`, `/dir`, `~/dir` or `C:\dir`, or a lone `file.ext` that a line number follows. Gives the end, or `i`.
+priv fn path_end(l: Vec<str>, i: u64) -> u64 {
+    let start = route_end(l, i)
+    let q = start
+    if at_of(l, q + 1) == ":" && is_slash(at_of(l, q + 2)) && is_wordy(at_of(l, q)) && !is_digit(at_of(l, q)) { q += 2 } else { while is_first(at_of(l, q)) { q += 1 } }
+    if is_slash(at_of(l, q)) && path_step(l, q + 1) > q + 1 {
+        while is_slash(at_of(l, q)) && path_step(l, q + 1) > q + 1 { q += 1; loop { let n = path_step(l, q); if n == q { break }; q = n } }
+        while at_of(l, q - 1) == "." && !is_slash(at_of(l, q - 2)) && !(at_of(l, q - 2) == "." && is_slash(at_of(l, q - 3))) { q -= 1 }
+        return colons_end(l, q)
+    }
+    let k = q
+    while k > start {
+        k -= 1
+        let e = ending(l, k)
+        if e == k { continue }
+        let p = place_after(l, e)
+        if (at_of(l, e) == ":" && is_digit(at_of(l, e + 1))) || !p.is_empty() { return colons_end(l, e) }
+    }
+    i
+}
+
+/// An unquoted path from a root may hold spaces, up to its ending. Gives the end, or `i`.
+priv fn spaced_end(l: Vec<str>, i: u64) -> u64 {
+    let k = i
+    if at_of(l, k + 1) == ":" && is_wordy(at_of(l, k)) && !is_digit(at_of(l, k)) { k += 2 } else if at_of(l, k) == "~" { k += 1 } else if at_of(l, k) == "." { k += 1; if at_of(l, k) == "." { k += 1 } }
+    if !is_slash(at_of(l, k)) { return i }
+    k += 1
+    let from = k
+    while k < l.len() {
+        let t = l[k].clone()
+        if t == " " { let n = at_of(l, k + 1); if !(is_wordy(n) && n != "_") && n != "(" && n != "[" { return i } }
+        else if t.is_empty() || ":\"'`<>|".contains(t) { return i }
+        k += 1
+        if k == from { continue }
+        let e = ending(l, k)
+        if e == k { continue }
+        let n = at_of(l, if at_of(l, e) == "." { e + 1 } else { e })
+        if n.is_empty() || " :,;()]".contains(n) { return colons_end(l, e) }
+    }
+    i
+}
+
+/// What the cell `at` may be a link to, the likeliest first. Which one it is depends on which file is there.
+pub fn links_at(line: Vec<str>, at: u64) -> Vec<Maybe> {
+    let n = line.len()
+    let out: Vec<Maybe> = []
+    if at >= n { return out }
+    // A web address starts at its scheme, wherever the mouse is in it.
+    if in_url(line[at]) {
+        let a = at
+        while a > 0 && in_url(line[a - 1]) { a -= 1 }
+        let b = at + 1
+        while b < n && in_url(line[b]) { b += 1 }
+        for k in a..at + 1 {
+            if !is_web(cut_of(line, k, k + 8)) { continue }
+            let end = b
+            let open: i64 = 0
+            for j in k..b { if line[j] == "(" { open += 1 } else if line[j] == ")" { open -= 1; if open < 0 { end = j; break } } }
+            while end > k && ".,:;!?*".contains(line[end - 1]) { end -= 1 }
+            if at < end { out.push(Maybe { from: k, to: end, text: cut_of(line, k, end) }); return out }
+        }
+    }
+    for k in 0..at + 1 {
+        if lower(at_of(line, k)) != "f" || lower(cut_of(line, k, k + 7)) != "file://" { continue }
+        let e = k + 7
+        while e < n && !line[e].is_empty() && !" \t\"'`<>()".contains(line[e]) { e += 1 }
+        while e > k && ".,:;!?*".contains(line[e - 1]) { e -= 1 }
+        if at >= e { continue }
+        let t = cut_of(line, k, e)
+        let p = bare_path(t)
+        let tail: str = if p.len() < t.len() && t.byte(p.len()) == ':' { t[p.len() + 1..t.len()].clone() } else { "" }
+        out.push(Maybe { from: k, to: e, text: if tail.is_empty() { t.clone() } else { "$p#L${tail.replace(":", "C")}" } })
+        return out
+    }
+    // Between quotes: with a space, a comma or a quote in it, or a lone file. The rest is found without them.
+    let i: u64 = 0
+    while i < n && i < at {
+        let q = line[i].clone()
+        i += 1
+        if (q != "\"" && q != "'" && q != "`") || (i > 1 && is_wordy(line[i - 2])) { continue }
+        let e = i
+        while e < n && line[e] != q { e += 1 }
+        if e >= n || is_wordy(at_of(line, e + 1)) { continue }
+        let t = cut_of(line, i, e)
+        let slashed = t.contains("/") || t.contains("\\")
+        let lone = false
+        if !slashed { for k in i..e { let z = ending(line, k); if z > k && colons_end(line, z) == e { lone = true } } }
+        if !slashed && !lone { continue }
+        if at >= i && at < e && (t.contains(" ") || t.contains(",") || t.contains("'") || !slashed) { out.push(Maybe { from: i, to: e, text: "$t${if bare_path(t).len() < t.len() { "" } else { place_after(line, e) }}" }) }
+        i = e + 1
+    }
+    i = 0
+    while i < n && i <= at {
+        if fresh_at(line, i) { let e = spaced_end(line, i); if e > i { let t = cut_of(line, i, e); if at < e && t.contains(" ") { out.push(Maybe { from: i, to: e, text: "$t${if bare_path(t).len() < t.len() { "" } else { place_after(line, e) }}" }) }; i = e; continue } }
+        i += 1
+    }
+    i = 0
+    while i < n && i <= at {
+        if fresh_at(line, i) {
+            let e = path_end(line, i)
+            if e > i {
+                if at < e {
+                    let t = cut_of(line, i, e)
+                    let place = if bare_path(t).len() < t.len() { "" } else { place_after(line, e) }
+                    out.push(Maybe { from: i, to: e, text: "$t$place" })
+                    // It may be a tag instead, as in `[ERROR]src/a.ts`.
+                    let r = route_end(line, i)
+                    if r > i && at >= r { out.push(Maybe { from: r, to: e, text: "${cut_of(line, r, e)}$place" }) }
+                }
+                i = e
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The first of them, as the stretch it covers.
+pub fn link_in(line: Vec<str>, at: u64) -> (u64, u64) { let all = links_at(line, at); if all.is_empty() { (0, 0) } else { (all[0].from, all[0].to) } }
+
+pub fn Screen.link_at(s: Screen, row: u64, col: u64) -> Link { let all = s.may_link(row, col); if all.is_empty() { Link.none() } else { all[0].clone() } }
+
+pub fn Screen.may_link(s: Screen, row: u64, col: u64) -> Vec<Link> {
+    let total = s.grid.len() + if s.alt { 0 } else { s.back.len() }
+    if row >= total || col >= s.cols { return [] }
+    let first = row
+    while first > 0 && s.carries(first) { first -= 1 }
+    let last = row
+    while last + 1 < total && s.carries(last + 1) { last += 1 }
+    let id = s.cell(row, col).link
+    let at = (row - first) * s.cols + col
+    if id > 0u32 && id.to_u64() <= s.links.len() {
+        // One link may run on over lines that are not joined.
+        let (r0, c0, r1, c1) = (row, col, row, col)
+        while (c0 > 0 && s.cell(r0, c0 - 1).link == id) || (c0 == 0 && r0 > 0 && s.cell(r0 - 1, s.cols - 1).link == id) { if c0 > 0 { c0 -= 1 } else { r0 -= 1; c0 = s.cols - 1 } }
+        while (c1 + 1 < s.cols && s.cell(r1, c1 + 1).link == id) || (c1 + 1 == s.cols && r1 + 1 < total && s.cell(r1 + 1, 0).link == id) { if c1 + 1 < s.cols { c1 += 1 } else { r1 += 1; c1 = 0 } }
+        return [Link { to: s.links[id.to_u64() - 1].clone(), row: r0, col: c0, last: r1, end: c1 + 1, sure: false }]
+    }
+    let line: Vec<str> = []
+    for r in first..last + 1 { for k in 0..s.cols { let c = s.cell(r, k); let h = std.bytes.Bytes.new(); if c.attr & TAIL == 0u32 { put_char(mut h, c.ch, s.odd) }; line.push(h.to_str() ?? "") } }
+    // Trailing blanks are not text, so a path may end where the line does.
+    while !line.is_empty() && line[line.len() - 1] == " " { let _ = line.pop() ?? break }
+    let out: Vec<Link> = []
+    for m in links_at(line, at) { out.push(Link { to: m.text.clone(), row: first + m.from / s.cols, col: m.from % s.cols, last: first + (m.to - 1) / s.cols, end: (m.to - 1) % s.cols + 1, sure: false }) }
+    out
+}
+
+/// The path a link means, without its line: from `cwd` when it does not start at a root.
+priv fn App.link_path(s: App, to: str) -> str {
+    let t = to.clone()
+    if t.starts_with("file://") { t = t[7..t.len()].clone(); let k = t.find("/") ?? return ""; let rest: str = t[k..t.len()].clone(); t = decoded(rest) }
+    if t.starts_with("/") || t.starts_with("~") { t } else { "${s.panel_cwd()}/${if t.starts_with("./") { t[2..t.len()].clone() } else { t }}" }
+}
+
+priv fn bare_path(t: str) -> str {
+    let end = t.find("#L") ?? t.len()
+    let p = t[0..end].clone()
+    for _ in 0..2 {
+        let k = p.rfind(":") ?? break
+        if k + 1 >= p.len() || p.byte(k + 1) < '0' || p.byte(k + 1) > '9' { break }
+        p = p[0..k].clone()
+    }
+    p
+}
+
+priv fn hex_of(c: u8) -> u8 { if c >= '0' && c <= '9' { c - 48u8 } else if c >= 'a' && c <= 'f' { c - 87u8 } else if c >= 'A' && c <= 'F' { c - 55u8 } else { 0u8 } }
+
+priv fn decoded(t: str) -> str {
+    let h = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '%' && i + 2 < t.len() { let v = hex_of(t.byte(i + 1)) * 16u8 + hex_of(t.byte(i + 2)); h.push_byte(v); i += 3 } else { h.push_byte(t.byte(i)); i += 1 }
+    }
+    h.to_str() ?? t.clone()
+}
+
+/// The mouse rests on a cell. A path counts only once the server knows a file there.
+pub fn App.link_over(mut s: App, i: u64, row: u64, col: u64) {
+    let all = s.panel.terms.list[i].screen.may_link(row, col)
+    let was: view Vec<Link> = s.panel.terms.list[i].hand.maybe
+    if all.len() == was.len() && (all.is_empty() || (all[0].to == was[0].to && all[0].row == was[0].row && all[0].col == was[0].col && all[all.len() - 1].to == was[was.len() - 1].to)) { return }
+    let first = if all.is_empty() { Link.none() } else { all[0].clone() }
+    if is_web(first.to) { first.sure = true }
+    if !all.is_empty() && !first.sure {
+        let paths: Vec<str> = []
+        for l in all { paths.push(quote(s.link_path(bare_path(l.to)))) }
+        let _ = s.ask("panel:term-link:${s.panel.terms.list[i].key()} ${first.row} ${first.col} ${first.to}", "filesystem.getMetadata", "{\"paths\":[${keep_list(paths)}]}")
+    }
+    s.panel.terms.list[i].hand.maybe = move all
+    s.panel.terms.list[i].hot = move first
+}
+
+pub fn App.link_known(mut s: App, what: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let real: u64 = std.u64.MAX
+    let k: u64 = 0
+    if v.opt_field("entries")? is .Some(all) { while all.next_elem()? is .Some(e) { if real == std.u64.MAX && e.kind()? is .Object { let kind: str = e.str_or("kind", "")?; if kind == "file" || kind == "directory" { real = k } }; k += 1 } }
+    for t in mut s.panel.terms.list {
+        if t.hand.maybe.is_empty() || what != "${t.key()} ${t.hand.maybe[0].row} ${t.hand.maybe[0].col} ${t.hand.maybe[0].to}" { continue }
+        if real < t.hand.maybe.len() { t.hot = t.hand.maybe[real].clone(); t.hot.sure = true } else { t.hot.sure = false }
+        t.version += 1
+    }
+}
+
+pub fn App.link_open(mut s: App, i: u64) {
+    let l: view Link = s.panel.terms.list[i].hot
+    if !l.sure { return }
+    let to = l.to.clone()
+    if is_web(to) { s.dom.tell('J', "panel-url", to); return }
+    if s.editor.is_empty() { s.say("Choose an editor for this project first."); return }
+    // The server reads a line number off the end of a path. An address of a file has it apart, after its `#`.
+    let place = ""
+    if to.starts_with("file://") {
+        let hash = to.find("#L") ?? to.len()
+        let at: str = if hash < to.len() { to[hash + 2..to.len()].clone() } else { "" }
+        let c = at.find("C") ?? at.len()
+        place = ",\"position\":{${if at.is_empty() { "" } else { "\"line\":${number_at(at, 0)}${if c < at.len() { ",\"column\":${number_at(at, c + 1)}" } else { "" }}" }}}"
+        to = to[0..hash].clone()
+    }
+    let _ = s.ask("panel:term-said:${s.panel.terms.list[i].key()}\tUnable to open path", "shell.openInEditor", "{\"cwd\":${quote(s.link_path(to))}$place,\"editor\":${quote(s.editor)},\"projectRoot\":${quote(s.panel_cwd())}}")
+}
+
+/// The line under a link the mouse is on.
+pub fn v_hot(l: Link, cols: u64) -> str {
+    if !l.sure || l.to.is_empty() { return "" }
+    let out = ""
+    for r in l.row..l.last + 1 {
+        let a = if r == l.row { l.col } else { 0 }
+        let b = if r == l.last { l.end } else { cols }
+        out.push("<div data-k=\"hot$r\" aria-hidden=\"true\" style=\"position:absolute;pointer-events:none;left:${a}ch;top:${r * 18 + 16}px;width:${b - a}ch;height:1px;background:var(--terminal-foreground)\"></div>")
+    }
+    out
+}

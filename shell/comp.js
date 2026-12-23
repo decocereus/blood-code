@@ -1,0 +1,91 @@
+// What the message box needs from the browser: ⌘ held or not, the stash in localStorage, the arrows at the edge of the draft, long pastes. Decisions are in src/comp*.blood.
+import { extra, hello } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'
+const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
+// Send shows what a click would do while ⌘ is held, over it or on the keyboard.
+let other = false; const mod = on => { if (on !== other) { other = on; app.event('comp-other', '', on ? '1' : '') } }
+for (const n of ['keydown', 'keyup']) addEventListener(n, e => mod(e[key] && !/^(c|v|x|a|z|s)$/i.test(e.key)), true)
+addEventListener('blur', () => mod(false)); addEventListener('paste', () => mod(false), true)
+document.addEventListener('pointermove', e => { if (e.target.closest?.('[data-r=send]')) mod(e[key]) })
+let landed = 0
+document.addEventListener('click', e => {
+  const b = e.target.closest?.('[data-r=send] button'); if (!b) return
+  if (Date.now() - landed < 500) { e.preventDefault(); e.stopImmediatePropagation(); return }
+  if (b.type === 'submit' && e[key]) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-other') }
+}, true)
+// Buttons above and in the message box leave the caret where it is.
+document.addEventListener('pointerdown', e => { if (e.target.closest?.('[data-r=send] button, [data-r=stack] button') && document.activeElement === box()) e.preventDefault() })
+document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-r=send] button, [data-r=stack] button') && document.activeElement === box()) e.preventDefault() })
+
+// The stash. T3 Code writes the same list, so every change starts from what is stored now.
+const KEY = 't3code:prompt-stash:v2', MOST = 2_700_000; let memory
+const read = () => { try { const raw = localStorage.getItem(KEY); return raw ? JSON.parse(raw).state?.entries ?? [] : memory ?? [] } catch { return memory ?? [] } }
+const write = entries => { try { localStorage.setItem(KEY, JSON.stringify({ version: 2, state: { entries } })); memory = undefined; return 'ok' } catch { try { localStorage.length; return 'bad' } catch { memory = entries; return 'memory' } } }
+const tell = () => app.event('comp-stash', '', JSON.stringify(read().map(e => ({ ...e, attachments: undefined, shots: (e.attachments ?? []).map(a => a.dataUrl) }))))
+const url = f => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(f) })
+const small = async f => { const b = await createImageBitmap(f); try { for (const [edge, q] of [[2000, .85], [1600, .78], [1200, .7]]) { const k = Math.min(1, edge / Math.max(b.width, b.height)), c = new OffscreenCanvas(Math.max(1, b.width * k | 0), Math.max(1, b.height * k | 0)); c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); const w = await c.convertToBlob({ type: 'image/webp', quality: q }); if (w.size * 1.4 < MOST / 2) return w } } finally { b.close() } return null }
+const blob = u => { const [head, body] = u.split(','), raw = atob(body), b = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) b[i] = raw.charCodeAt(i); return new Blob([b], { type: /^data:([^;,]+)/.exec(head)?.[1] ?? '' }) }
+let took = false, paste = ''
+Object.assign(extra, {
+  'comp-landed': () => { landed = Date.now(); setTimeout(() => app.event('comp-landed'), 500) },
+  // What a machine's notices leave behind in this browser, by name.
+  'comp-recall': k => { let v = ''; try { v = localStorage.getItem(k) ?? '' } catch { } setTimeout(() => app.event('comp-recalled', k, v)) },
+  'comp-keep': v => { const n = v.indexOf('\n'); try { localStorage.setItem(v.slice(0, n), v.slice(n + 1)) } catch { } },
+  'comp-took': () => { took = true },
+  'comp-paste-is': v => { paste = v },
+  'stash-put': async v => {
+    const e = JSON.parse(v), kept = []; let used = 0
+    for (const a of e.attachments) {
+      try { let f = held.get(a.id); if (!f) throw 0; if (f.size > 400_000) f = await small(f).catch(() => f) ?? f; const dataUrl = await url(f); if (used + dataUrl.length > MOST) { e.droppedImageNames.push(a.name); e.prompt = cut(e.prompt, a.id); continue } used += dataUrl.length; kept.push({ ...a, mimeType: f.type || a.mimeType, sizeBytes: f.size, dataUrl }) } catch { e.unreadableImageNames.push(a.name); e.prompt = cut(e.prompt, a.id) }
+    }
+    e.attachments = kept; const now = read(); if (now.length >= 100) return app.event('comp-stash-kept', 'full')
+    const how = write([e, ...now]); if (how !== 'bad') tell(); app.event('comp-stash-kept', how, [e.droppedImageNames.length && `${e.droppedImageNames.join(', ')} exceeded the stash size limit.`, e.unreadableImageNames.length && `${e.unreadableImageNames.join(', ')} could not be read.`].filter(Boolean).join(' '))
+  },
+  'stash-take': id => {
+    const now = read(), e = now.find(x => x.id === id); if (!e) return tell(); const how = write(now.filter(x => x.id !== id)); tell()
+    const attachments = e.attachments.map(a => { const b = blob(a.dataUrl), f = new File([b], a.name, { type: b.type || a.mimeType }); held.set(a.id, f); stow(a.id, f); return { ...a, dataUrl: undefined, sizeBytes: f.size, url: URL.createObjectURL(f) } })
+    app.event('comp-stash-came', how, JSON.stringify({ ...e, attachments }))
+  },
+  'stash-drop': id => { const how = write(read().filter(x => x.id !== id)); tell(); if (how === 'bad') app.event('comp-stash-stuck') },
+  'stash-reveal': () => requestAnimationFrame(() => find('[data-stash-entry][data-highlighted]')?.scrollIntoView({ block: 'nearest' })),
+})
+const cut = (t, id) => t.replace(new RegExp(`!?\\[[^\\]]*\\]\\(t3-context://v1/image/image_${id}\\) ?`, 'g'), '')
+addEventListener('storage', e => { if (e.key === KEY || e.key === null) tell() }); hello.push(tell); tell()
+
+// The open stash hears the keys before the message box does.
+const drawer = () => find('[data-composer-stash-drawer]')
+addEventListener('keydown', e => {
+  const d = drawer(); if (!d || e.isComposing || !(e.target === document.body || d.contains(e.target) || box()?.contains(e.target) || e.target.closest?.('[data-prompt-stash-badge]') || (e.key === 'Escape' && e.target.closest?.('form')))) return
+  const bare = !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
+  if (e.key === 'Escape' || (bare && /^Arrow(Up|Down)$/.test(e.key)) || (bare && e.key === 'Enter' && !e.target.closest?.('button[aria-label]:not([data-stash-restore])')) || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey)) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat || /^Arrow/.test(e.key)) app.event('comp-stash-press', e.key) }
+}, true)
+document.addEventListener('pointerdown', e => { if (drawer() && !drawer().contains(e.target) && !e.target.closest('[data-prompt-stash-badge]')) app.event('comp-stash-open') }, true)
+document.addEventListener('mousemove', e => { const r = e.target.closest?.('[data-stash-entry]:not([data-highlighted])'); if (r) app.event('comp-stash-hot', r.dataset.stashEntry) })
+
+// ↑ on the first line and ↓ on the last bring back what was sent before.
+const edge = up => {
+  const e = box(), s = getSelection(); if (!e || !s.isCollapsed || !e.contains(s.anchorNode)) return false; if (!e.textContent) return true
+  const r = document.createRange(); r.selectNodeContents(e); up ? r.setEnd(s.anchorNode, s.anchorOffset) : r.setStart(s.anchorNode, s.anchorOffset); if (!r.toString()) return true
+  const c = s.getRangeAt(0).getClientRects()[0], all = document.createRange(); if (!c) return false; all.selectNodeContents(e); const lines = [...all.getClientRects()].filter(x => x.height); return up ? c.top < Math.min(...lines.map(x => x.top)) + c.height / 2 : c.bottom > Math.max(...lines.map(x => x.bottom)) - c.height / 2
+}
+addEventListener('keydown', e => {
+  if (e.target !== box() || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || find('[data-r=layer]')?.firstElementChild) return
+  if (e.key === 'Escape' && find('[data-act=comp-unhold]')) { e.preventDefault(); e.stopImmediatePropagation(); return app.event('comp-unhold') }
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
+  took = false; app.event('comp-past', e.key === 'ArrowUp' ? 'up' : 'down', edge(e.key === 'ArrowUp') ? '1' : ''); if (took) { e.preventDefault(); e.stopImmediatePropagation(); setTimeout(() => app.event('comp-past-drawn')) }
+})
+
+// The first words of an answer as the reader sees them, for a reply to it.
+// A question that only takes its choices, or an answer on its way: the box takes no typing.
+extra['comp-still'] = on => { const e = box(); if (!e) return; e.contentEditable = on ? 'false' : 'plaintext-only'; e.toggleAttribute('aria-disabled', !!on); if (on) e.setAttribute('aria-disabled', 'true'); e.classList.toggle('cursor-not-allowed', !!on); e.classList.toggle('opacity-60', !!on); const add = find('[data-act=menu-attach]'); if (add) (add.closest('.me-2') ?? add).hidden = on === '2' }
+extra['comp-opening'] = id => { const all = (find(`[data-r="text:${CSS.escape(id)}"]`)?.innerText ?? '').replace(/\s+/g, ' ').trim(), text = all.slice(0, 300).replace(/[\ud800-\udbff]$/, '').trimEnd(); app.event('comp-reply', id, JSON.stringify({ text, start: 0, end: text.length, suffix: all.slice(text.length, text.length + 32).trimEnd() })) }
+
+// A long paste becomes a file unless ⇧ is held.
+let plain = 0
+addEventListener('keydown', e => { if (e.shiftKey && e[key] && !e.altKey && e.code === 'KeyV') plain = Date.now() }, true)
+document.addEventListener('paste', e => {
+  if (!e.target.closest?.('[data-input=draft]') || e.clipboardData.files.length) return
+  const t = e.clipboardData.getData('text/plain'); if (!t) return
+  paste = ''; app.event('comp-paste', `${t.length} ${getSelection().toString().length} ${Date.now() - plain < 1000 ? 1 : 0}`, String(t.length < 8000 ? t.length : new Blob([t]).size)); if (!paste) return
+  e.preventDefault(); e.stopImmediatePropagation(); if (paste === 'no') return
+  const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); extra.hold([f]).then(() => app.event('comp-pasted', f.name, String(f.size)))
+}, true)

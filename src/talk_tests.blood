@@ -1,0 +1,200 @@
+namespace hemo
+
+priv fn say_to(mut s: App, v: str) fails { std.json.Bad } {
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"${s.sub}\",\"values\":[$v]}"))?
+}
+
+/// A client on a thread that holds these runs and items.
+priv fn holding(runs: str, items: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\",\"workspaceRoot\":\"/tmp/boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"T\",\"status\":\"idle\",\"createdAt\":\"2026-12-23T07:00:00.000Z\"}]}}]}"))?
+    s.event("open", "t", "")
+    say_to(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[$runs],\"turnItems\":[$items]}}")?
+    s
+}
+
+priv fn sent(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv const LIVE: str = "{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:00.000Z\"}"
+priv const OVER: str = "{\"id\":\"r\",\"status\":\"completed\",\"startedAt\":\"2026-12-23T07:58:00.000Z\",\"completedAt\":\"2026-12-23T07:59:00.000Z\"}"
+priv const HELLO: str = "{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"}"
+
+priv fn item(id: str, n: i64, kind: str, more: str) -> str { ",{\"id\":\"$id\",\"runId\":\"r\",\"type\":\"$kind\",\"ordinal\":$n,\"status\":\"completed\"$more}" }
+
+priv fn ids(s: App) -> Vec<str> { [r.id.clone() for r in s.rows()] }
+
+test "answers go out together, typed words before picks" {
+    let ask = "{\"id\":\"q\",\"runId\":\"r\",\"type\":\"user_input_request\",\"ordinal\":2,\"status\":\"waiting\",\"requestId\":\"rq\",\"questions\":[{\"id\":\"a\",\"header\":\"A\",\"question\":\"Which?\",\"multiSelect\":true,\"options\":[{\"label\":\"One\"},{\"label\":\"Two\"},{\"label\":\"Three\"}]},{\"id\":\"b\",\"header\":\"B\",\"question\":\"Where?\",\"options\":[{\"label\":\"Here\"},{\"label\":\"There\"}]}]}"
+    let s = holding(LIVE, "$HELLO,$ask")?
+    assert s.asking()
+    s.event("talk-pick", "Three", "")
+    s.event("talk-digit", "", "1")
+    s.event("send", "", "")
+    assert s.talk.ask.at == 1
+    s.event("talk-pick", "Here", "")
+    s.event("draft", "", "On the \"moon\"")
+    let _ = sent(mut s)
+    s.event("send", "", "")
+    let out = sent(mut s)
+    assert out.contains("\"answers\":{\"a\":[\"One\",\"Three\"],\"b\":\"On the \\\"moon\\\"\"}")
+    assert out.contains("\"requestId\":\"rq\"")
+    assert s.talk.ask.sent && s.v_ask_send().contains("Submitting...")
+}
+
+test "an unanswered question does not go out" {
+    let ask = "{\"id\":\"q\",\"runId\":\"r\",\"type\":\"user_input_request\",\"ordinal\":2,\"status\":\"waiting\",\"requestId\":\"rq\",\"questions\":[{\"id\":\"b\",\"question\":\"Where?\",\"options\":[{\"label\":\"Here\"}]}]}"
+    let s = holding(LIVE, "$HELLO,$ask")?
+    let _ = sent(mut s)
+    s.event("send", "", "")
+    assert !sent(mut s).contains("runtime-request.respond")
+    assert s.asking()
+}
+
+test "tools in a row share one line that counts them" {
+    let s = holding(LIVE, "$HELLO${item("a", 2, "dynamic_tool", ",\"toolName\":\"Read\",\"input\":{\"file_path\":\"/x/a.md\"}")}${item("b", 3, "command_execution", ",\"input\":\"ls\"")}${item("c", 4, "command_execution", ",\"input\":\"rg x\"")}${item("d", 5, "file_search", ",\"pattern\":\"x\"")}${item("m", 6, "assistant_message", ",\"text\":\"Done.\"")}")?
+    assert ids(s) == ["u", "working:r", "work:a", "m", "think:r"]
+    assert summary(s.facts_of(s.stretch(1, true))) == "Read 1 file, ran 2 commands, and performed 1 other action"
+}
+
+test "a kind nobody knows still gets a row, and a finished turn keeps what matters" {
+    let live = holding(LIVE, "$HELLO${item("x", 2, "hologram", ",\"title\":\"Projected it\"")}${item("y", 3, "tea_break", "")}")?
+    assert ids(live) == ["u", "working:r", "x", "y", "think:r"]
+    assert live.talk_row(Row { id: "x", kind: .Tool, at: 1 }).contains("Projected it")
+    assert live.talk_row(Row { id: "y", kind: .Tool, at: 2 }).contains("Tea break")
+    let over = holding(OVER, "$HELLO${item("a", 2, "assistant_message", ",\"text\":\"Trying.\"")}${item("b", 3, "command_execution", ",\"input\":\"ls\"")}${item("e", 4, "error", ",\"failure\":{\"class\":\"provider_error\",\"message\":\"Gone\"}")}${item("m", 5, "assistant_message", ",\"text\":\"Done.\"")}")?
+    assert ids(over) == ["u", "turn:r", "e", "m"]
+}
+
+test "queued messages stand after the running turn and can be edited" {
+    let queued = "{\"id\":\"r2\",\"status\":\"queued\",\"queuePosition\":1,\"requestedAt\":\"2026-12-23T07:59:30.000Z\"}"
+    let s = holding("$LIVE,$queued", "$HELLO,{\"id\":\"u2\",\"runId\":\"r2\",\"type\":\"user_message\",\"ordinal\":9,\"text\":\"Then this\"}")?
+    assert ids(s) == ["u", "working:r", "think:r", "queue:"]
+    assert s.v_queue().contains("Then this")
+    s.event("draft", "", "half a thought")
+    s.event("talk-queue-edit", "r2", "")
+    assert s.draft == "Then this"
+    s.event("draft", "", "Then that")
+    let _ = sent(mut s)
+    s.event("send", "", "")
+    assert sent(mut s).contains("\"type\":\"queued-run.edit\"")
+    assert s.draft == "half a thought"
+}
+
+test "a removed message does not hide the running turn from Send now" {
+    let queued = "{\"id\":\"r2\",\"status\":\"queued\",\"queuePosition\":1,\"requestedAt\":\"2026-12-23T07:59:30.000Z\"},{\"id\":\"r3\",\"status\":\"cancelled\",\"requestedAt\":\"2026-12-23T07:59:31.000Z\",\"completedAt\":\"2026-12-23T07:59:35.000Z\"}"
+    let s = holding("$LIVE,$queued", HELLO)?
+    assert s.running() == "r"
+    s.talk.letters.insert("r2", "{\"text\":\"Then this\"}")
+    assert s.v_queue().contains("Then this") && !s.v_queue().contains("Send now")
+    s.talk.steers = true
+    assert s.v_queue().contains("Send now")
+    let _ = sent(mut s)
+    s.event("talk-queue-next", "", "")
+    let out = sent(mut s)
+    assert out.contains("queued-message.promote-to-steer") && out.contains("\"targetRunId\":\"r\"")
+}
+
+test "a stopped turn stays open and can go on" {
+    let s = holding(OVER.replace("completed\",\"started", "interrupted\",\"started"), "$HELLO${item("a", 2, "assistant_message", ",\"text\":\"Starting.\"")}${item("b", 3, "command_execution", ",\"input\":\"ls\"")}${item("i", 4, "run_interrupt_result", ",\"message\":\"Stopped by user\"")}")?
+    assert ids(s) == ["u", "a", "work:b", "i", "meta:a"]
+    let _ = sent(mut s)
+    s.event("talk-resume", "", "")
+    assert sent(mut s).contains("\"manualContinuationOfRunId\":\"r\"")
+}
+
+test "an answer is told once, and a turn says how long it took" {
+    let q = "{\"id\":\"turn-item:runtime-request:rq\",\"runId\":\"r\",\"type\":\"user_input_request\",\"ordinal\":2,\"status\":\"completed\",\"requestId\":\"rq\",\"questions\":[{\"id\":\"a\",\"question\":\"Which?\"},{\"id\":\"b\",\"question\":\"Where?\"}],\"questionAnswer\":{\"requestId\":\"rq\",\"answers\":{\"a\":[\"One\",\"Two\"],\"b\":\"Here\"}}}"
+    let s = holding(OVER, "$HELLO,$q,{\"id\":\"turn-item:message:async-answer%3Arq\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":3,\"text\":\"Which? One\"}${item("m", 4, "assistant_message", ",\"text\":\"Done.\"")}")?
+    assert ids(s) == ["u", "turn-item:runtime-request:rq", "m"]
+    assert took(840) == "840ms" && took(7506) == "7.5s" && took(9960) == "10s" && took(120000) == "2m 0s" && took(3605000) == "1h 5s"
+}
+
+test "a steer shows in the running turn and splits the finished one" {
+    let steer = ",{\"id\":\"s1\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":4,\"status\":\"pending\",\"inputIntent\":\"steer\",\"text\":\"And kiwi\"}"
+    let live = holding(LIVE, "$HELLO${item("a", 2, "command_execution", ",\"input\":\"ls\"")}$steer")?
+    assert ids(live) == ["u", "working:r", "work:a", "s1"]
+    assert live.v_user(2).contains("waiting to be read")
+    let over = holding(OVER, "$HELLO${item("a", 2, "command_execution", ",\"input\":\"ls\"")}$steer${item("b", 5, "command_execution", ",\"input\":\"rg\"")}${item("m", 6, "assistant_message", ",\"text\":\"Done.\"")}")?
+    assert ids(over) == ["u", "turn:r", "s1", "turn:r:steer:s1", "m"]
+    over.event("fold-turn", "turn:r:steer:s1", "")
+    assert ids(over) == ["u", "turn:r", "s1", "turn:r:steer:s1", "work:b", "m"]
+}
+
+/// What is left of some HTML without its tags.
+priv fn bare(html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < html.len() {
+        let open = html.find_from("<", at) ?? html.len()
+        out.push(html[at..open])
+        at = (html.find_from(">", open) ?? html.len()) + 1
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+test "a coloured command keeps every character" {
+    let some: Vec<str> = ["ls -la src/", "echo \"hi $$USER\" 'one' > out.txt 2>&1", "A=1 bun test --a=b; echo $$?", "for f in *.ts; do wc -l \"$$f\"; done", "cat <<EOF\nhello $$(date)\nEOF\nls", "echo $$ 'open", "head -5 $${a}", "$$", "echo \"open $$", "a|b&&c", "x \\\n  y", "a $${b", "'"]
+    for c in some { assert bare(shell_html(c)) == c }
+    assert shell_html("git status").starts_with("<span style=\"color:var(--sf,#9d6afb)\">git</span> <span style=\"color:var(--sv")
+}
+
+test "a message can be edited from where it was asked" {
+    let p = "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[$OVER],\"providerSessions\":[{\"capabilities\":{\"threads\":{\"canRollbackThread\":true},\"turns\":{}}}],\"checkpoints\":[{\"id\":\"c0\",\"scopeId\":\"sc\",\"runId\":null,\"status\":\"ready\",\"ordinalWithinScope\":0,\"appRunOrdinal\":null}],\"turnItems\":[$HELLO${item("m", 2, "assistant_message", ",\"text\":\"Done.\"")}]}}"
+    let s = holding(OVER, HELLO)?
+    assert !s.v_user(0).contains("Edit from here")
+    say_to(mut s, p)?
+    assert s.v_user(0).contains("Edit from here")
+    s.event("talk-back", "u", "")
+    assert s.talk_layer().contains("Revert and keep changes")
+    let _ = sent(mut s)
+    s.event("talk-back-chat", "u", "")
+    let out = sent(mut s)
+    assert out.contains("\"type\":\"checkpoint.rollback\",\"restoreFiles\":false") && out.contains("\"checkpointId\":\"c0\"")
+    s.went_back(s.open.clone())
+    assert s.draft == "Hi"
+    say_to(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"run.updated\",\"payload\":{\"id\":\"r\",\"status\":\"rolled_back\",\"completedAt\":\"2026-12-23T08:00:00.000Z\"}}}")?
+    assert ids(s).is_empty()
+}
+
+test "a turn that only compacts is one line" {
+    let u = "{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"/compact\"}"
+    assert ids(holding(LIVE, u)?) == ["squeeze:r"]
+    assert ids(holding(LIVE, "$u${item("c", 2, "compaction", ",\"driver\":\"claudeAgent\"")}")?) == ["c"]
+    // One the server does before it sends a message is what the working line counts.
+    let first = u.replace("\"text\"", "\"idleCompaction\":\"onReturn\",\"text\"")
+    let s = holding(LIVE, first)?
+    assert ids(s) == ["working:r"]
+    assert s.v_row(s.rows()[0]).contains("Compacting for")
+}
+
+test "a request is over when the server says so, and asks what it may" {
+    let ask = item("a", 2, "approval_request", ",\"requestId\":\"q\",\"requestKind\":\"command\",\"prompt\":\"rm x\",\"options\":[{\"decision\":\"accept\",\"label\":\"Go\"},{\"decision\":\"acceptForSession\",\"label\":\"All\",\"scope\":\"project\"}]").replace("\"completed\"", "\"waiting\"")
+    let s = holding(LIVE, "$HELLO$ask")?
+    assert ids(s) == ["u", "working:r", "a"]
+    let card = s.v_allow(s.items[1], false)
+    assert card.contains("Command approval") && card.contains(">Go<") && card.contains("More approval options") && !card.contains(">Decline<")
+    s.event("talk-allow-accept", "q", "")
+    s.event("talk-allow-accept", "q", "")
+    assert sent(mut s).split("runtime-request.respond").len() == 2
+    say_to(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"runtime-request.updated\",\"payload\":{\"id\":\"q\",\"status\":\"resolved\",\"responseCapability\":{\"type\":\"live\"}}}}")?
+    assert !ids(s).contains("a")
+}
+
+test "a checkout being made stands under the working line until the agent works" {
+    let run = "{\"id\":\"r\",\"status\":\"preparing\",\"startedAt\":null,\"requestedAt\":\"2026-12-23T07:59:00.000Z\",\"workspacePreparation\":{\"type\":\"worktree\"}}"
+    let s = holding(run, HELLO)?
+    assert sent(mut s).contains("subscribeWorktreeSetup")
+    let snap = "{\"threadId\":\"t\",\"phase\":\"running\",\"startedAt\":\"2026-12-23T07:59:00.000Z\",\"endedAt\":null,\"sequence\":1,\"stages\":[{\"id\":\"checkout\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:00.000Z\",\"endedAt\":null,\"percent\":40,\"detail\":null,\"tail\":[]}]}"
+    s.setup_heard("t", snap)
+    assert ids(s)[0..3] == ["u", "working:r", "setup:"]
+    assert s.v_setup_row().contains("40%") && s.v_setup_row().contains(">Cancel<")
+    s.setup_heard("t", snap.replace("\"running\"", "\"failed\"").replace("\"sequence\":1", "\"sequence\":2,\"error\":\"No room\""))
+    assert s.v_setup_row().contains("Worktree setup failed") && s.v_setup_row().contains("No room") && !s.v_setup_row().contains(">Cancel<")
+}

@@ -1,0 +1,485 @@
+/// Terminals: which ones are open where, what goes to and from the server, and their place on the page. The screen itself is in panel_vt.blood.
+namespace hemo
+
+/// Terminals drawn together. `name` is the id of the first one it had; the panel's tab is `term:<name>`.
+pub struct Group { name: str, down: bool, drawer: bool, ids: Vec<str> }
+
+pub struct Term {
+    id: str, thread: str, wait: u64, screen: Screen, exited: bool
+    room: i64, high: i64, top: i64, pin: bool, from: i64, to: i64
+    typed: str, hold: bool, heard: i64, sending: u64, live: bool, ready: bool, stop: bool, version: i64, drawn: i64, hot: Link, hand: TermHand
+}
+
+/// `known` is what the server runs: thread, id and the name to show. `busy` are the ones with a program in them.
+pub struct Terms { list: Vec<Term>, here: str, known: Vec<(str, str, str)>, busy: Vec<str>, wait: u64, rest: bool }
+pub fn Terms.new() -> Terms { Terms { list: [], here: "", known: [], busy: [], wait: 0, rest: false } }
+
+pub fn App.term_name(s: App, id: str) -> str {
+    for (thread, one, label) in s.panel.terms.known { if thread == s.open && one == id && !label.is_empty() { return label.clone() } }
+    let n = number_at(id, if id.starts_with("term-") { 5 } else { 0 }); if n > 0 { "Terminal $n" } else { "Terminal" }
+}
+
+pub fn Term.key(t: Term) -> str { "${t.thread}/${t.id}" }
+
+pub fn App.term_at(s: App, key: str) -> u64 {
+    let cut = key.find("/") ?? return std.u64.MAX
+    for i in 0..s.panel.terms.list.len() { if s.panel.terms.list[i].thread == key[0..cut] && s.panel.terms.list[i].id == key[cut + 1..key.len()] { return i } }
+    std.u64.MAX
+}
+
+/// The terminal's place in the list, made when it is new.
+priv fn App.term_here(mut s: App, id: str) -> u64 {
+    let i = s.term_at("${s.open}/$id")
+    if i != std.u64.MAX { return i }
+    s.panel.terms.list.push(Term { id: id.clone(), thread: s.open.clone(), wait: 0, screen: Screen.new(24, 80), exited: false, room: 0, high: 0, top: 0, pin: true, from: 0, to: 0, typed: "", hold: false, heard: 0, sending: 0, live: false, ready: false, stop: false, version: 1, drawn: 0, hot: Link.none(), hand: TermHand.new() })
+    s.panel.terms.list.len() - 1
+}
+
+priv fn App.free_id(s: App) -> str {
+    let n: i64 = 1
+    let i = s.side_at()
+    if i != std.u64.MAX {
+        loop {
+            let used = false
+            for g in s.panel.sides[i].groups { if g.ids.contains("term-$n") { used = true } }
+            for (thread, one, _) in s.panel.terms.known { if thread == s.open && one == "term-$n" { used = true } }
+            if !used { break }
+            n += 1
+        }
+    }
+    "term-$n"
+}
+
+pub fn App.group_at(s: App, id: str) -> u64 {
+    let i = s.side_at()
+    if i == std.u64.MAX { return i }
+    for k in 0..s.panel.sides[i].groups.len() { if s.panel.sides[i].groups[k].ids.contains(id) { return k } }
+    std.u64.MAX
+}
+
+priv fn App.focus_term(mut s: App, id: str) {
+    s.panel.terms.here = id.clone()
+    let i = s.side()
+    let k = s.group_at(id)
+    if k != std.u64.MAX && s.panel.sides[i].groups[k].drawer { s.panel.sides[i].front = id.clone() }
+    s.dom.tell('J', "panel-focus", "[data-term-input=\"${s.open}/$id\"]")
+}
+
+pub fn App.term_focus(mut s: App, tab: str) {
+    if !tab.starts_with("term:") { return }
+    let i = s.side()
+    for g in s.panel.sides[i].groups { if g.name == tab[5..tab.len()] && !g.ids.is_empty() { let id = g.ids[0].clone(); s.focus_term(id); return } }
+}
+
+/// Opens a terminal of its own, in the panel or in the drawer.
+pub fn App.term_open(mut s: App, place: str) {
+    if s.open.is_empty() { s.say("Open a thread to use a terminal."); return }
+    let id = if s.types_here() { s.free_id() } else { s.term_loose() }
+    if id.is_empty() { return }
+    let i = s.side()
+    s.panel.sides[i].groups.push(Group { name: id.clone(), down: false, drawer: place == "drawer", ids: [id.clone()] })
+    if place == "drawer" { s.panel.sides[i].front = id.clone(); s.panel_keep() } else { s.panel_show("term:$id") }
+    s.focus_term(id)
+}
+
+/// Runs a command in the drawer: in a terminal with nothing in it, or in a new one.
+pub fn App.term_run(mut s: App, text: str, own: bool) {
+    if s.open.is_empty() || !s.types_here() { return }
+    let i = s.side()
+    let id = ""
+    if !own {
+        let ours: Vec<str> = []
+        for g in s.panel.sides[i].groups { if g.drawer { for t in g.ids { ours.push(t.clone()) } } }
+        for (thread, t, _) in s.panel.terms.known { if thread == s.open && s.group_at(t) == std.u64.MAX { ours.push(t.clone()) } }
+        for t in ours { if t.starts_with("term-") && !s.panel.terms.busy.contains("${s.open}/$t") && (id.is_empty() || t == s.panel.sides[i].front) { id = t.clone() } }
+    }
+    if id.is_empty() { id = s.free_id() }
+    let fresh = true
+    for (thread, t, _) in s.panel.terms.known { if thread == s.open && t == id { fresh = false } }
+    if s.group_at(id) == std.u64.MAX { s.panel.sides[i].groups.push(Group { name: id.clone(), down: false, drawer: true, ids: [id.clone()] }) }
+    s.panel.sides[i].drawer = true
+    s.panel.sides[i].front = id.clone()
+    let k = s.term_here(id)
+    s.panel.terms.list[k].stop = own
+    if s.panel.terms.list[k].exited { s.panel.terms.list[k].exited = false; s.hang_up(s.panel.terms.list[k].wait); s.panel.terms.list[k].wait = 0; s.panel.terms.list[k].ready = false; fresh = true }
+    if fresh && !s.panel.terms.list[k].ready { s.term_hold(k) }
+    s.panel.terms.list[k].typed = "${s.panel.terms.list[k].typed}$text"
+    s.panel.terms.list[k].pin = true
+    s.panel_keep()
+    s.focus_term(id)
+}
+
+/// Keeps a command back until its new shell reads keys. A line written while a shell still starts is lost, or ends the shell:
+/// it reads the change from whole lines to single keys as the end of its input.
+priv fn App.term_hold(mut s: App, i: u64) {
+    s.panel.terms.list[i].hold = true
+    s.term_later(i, 30000, "end")
+}
+
+/// Asks to be told when `ms` have passed. `about` says what for.
+priv fn App.term_later(mut s: App, i: u64, ms: i64, about: str) { s.dom.tell('J', "panel-term-later", "$ms $about ${s.panel.terms.list[i].key()}") }
+
+/// Whether a held command can go. A line editor that is ready turns bracketed paste on; a shell without one says something and falls quiet.
+priv fn App.term_heard(mut s: App, i: u64, said: bool) {
+    if !s.panel.terms.list[i].hold { return }
+    if s.panel.terms.list[i].screen.bracket { s.panel.terms.list[i].hold = false; s.term_send(i) }
+    else if said { s.panel.terms.list[i].heard += 1; let n = s.panel.terms.list[i].heard; s.term_later(i, 1500, "$n") }
+}
+
+priv fn App.term_busy(mut s: App, t: std.json.Cursor) fails { std.json.Bad } {
+    let key = "${t.str_or("threadId", "")?}/${t.str_or("terminalId", "")?}"
+    s.panel.terms.busy.retain { k => k != key }
+    if t.bool_or("hasRunningSubprocess", false)? { s.panel.terms.busy.push(move key) }
+}
+
+pub fn App.drawer_opened(mut s: App) {
+    let i = s.side()
+    if !s.panel.sides[i].drawer { return }
+    // Terminals the server still runs for this thread belong here too.
+    let ours: Vec<str> = []
+    for (thread, id, _) in s.panel.terms.known { if thread == s.open && s.group_at(id) == std.u64.MAX { let at = ours.len(); while at > 0 && number_at(ours[at - 1], 5) > number_at(id, 5) { at -= 1 }; ours.insert(at, id.clone()) ?? {} } }
+    for id in ours { s.panel.sides[i].groups.push(Group { name: id.clone(), down: false, drawer: true, ids: [id.clone()] }) }
+    for g in s.panel.sides[i].groups { if g.drawer { let id = if s.panel.sides[i].front.is_empty() { g.ids[0].clone() } else { s.panel.sides[i].front.clone() }; s.focus_term(id); return } }
+    s.term_open("drawer")
+}
+
+/// Stops a terminal and everything it runs.
+pub fn App.term_close(mut s: App, id: str) {
+    let i = s.side()
+    let k = s.group_at(id)
+    if k != std.u64.MAX {
+        let left: Vec<str> = []
+        for t in s.panel.sides[i].groups[k].ids { if t != id { left.push(t.clone()) } }
+        let next = if left.is_empty() { "" } else { left[left.len() - 1].clone() }
+        let name = s.panel.sides[i].groups[k].name.clone()
+        let below = s.panel.sides[i].groups[k].drawer
+        s.panel.sides[i].groups[k].ids = move left
+        if next.is_empty() {
+            let _ = s.panel.sides[i].groups.remove(k) ?? return
+            if below {
+                for g in s.panel.sides[i].groups { if g.drawer { next = g.ids[0].clone() } }
+                if next.is_empty() { s.panel.sides[i].drawer = false; s.panel.sides[i].front = "" }
+            } else { s.panel_drop("term:$name") }
+        }
+        if !next.is_empty() { s.focus_term(next) }
+    }
+    s.end_term(id)
+    s.panel_keep()
+}
+
+priv fn App.end_term(mut s: App, id: str) {
+    if s.types_here() { let _ = s.ask("panel:term-end", "terminal.close", "{\"threadId\":${quote(s.open)},\"terminalId\":${quote(id)},\"deleteHistory\":true}") }
+    let at = s.term_at("${s.open}/$id")
+    if at != std.u64.MAX { s.hang_up(s.panel.terms.list[at].wait); let _ = s.panel.terms.list.remove(at) ?? return }
+}
+
+/// Closes a panel tab's terminals.
+pub fn App.group_close(mut s: App, name: str) {
+    let i = s.side()
+    let gone: Vec<str> = []
+    let left: Vec<Group> = []
+    for g in s.panel.sides[i].groups { if g.name == name && !g.drawer { for t in g.ids { gone.push(t.clone()) } } else { left.push(g.clone()) } }
+    s.panel.sides[i].groups = move left
+    for t in gone { s.end_term(t) }
+}
+
+priv fn App.split(mut s: App, id: str, down: bool) {
+    let i = s.side()
+    let k = s.group_at(id)
+    if k == std.u64.MAX || s.panel.sides[i].groups[k].ids.len() >= 4 || !s.types_here() { return }
+    let fresh = s.free_id()
+    s.panel.sides[i].groups[k].down = down
+    s.panel.sides[i].groups[k].ids.push(fresh.clone())
+    s.focus_term(fresh)
+    s.panel_keep()
+}
+
+// Talking to the server
+
+priv fn App.attach(mut s: App, i: u64) {
+    if !s.types_here() { s.term_observe(i); return }
+    let t: view Term = s.panel.terms.list[i]
+    let key = t.key()
+    let tree = s.thread_at(s.open)
+    let place = if tree != std.u64.MAX && !s.threads[tree].worktree.is_empty() { quote(s.threads[tree].worktree) } else { "null" }
+    let body = "{\"threadId\":${quote(t.thread)},\"terminalId\":${quote(t.id)},\"cwd\":${quote(s.panel_cwd())},\"worktreePath\":$place,\"cols\":${t.screen.cols},\"rows\":${t.screen.rows},\"restartIfNotRunning\":true${if t.stop { ",\"stopOnSettle\":true" } else { "" }}}"
+    s.panel.terms.list[i].wait = s.ask("panel:term-on:$key", "terminal.attach", body)
+}
+
+/// Sends what was typed. One message at a time, so letters arrive in order.
+pub fn App.term_send(mut s: App, i: u64) {
+    if s.panel.terms.list[i].thread == SIGN_IN { s.sign_send(i); return }
+    if s.panel.terms.list[i].typed.is_empty() || !s.panel.terms.list[i].ready || s.panel.terms.list[i].hold || s.lost || s.kit.asks.contains("${s.panel.terms.list[i].sending}") { return }
+    let t = s.panel.terms.list[i].typed.clone()
+    let cut = t.len()
+    if cut > 30000 { cut = 30000; while t.byte(cut) >= 128 && t.byte(cut) < 192 { cut -= 1 } }
+    s.panel.terms.list[i].typed = t[cut..t.len()].clone()
+    s.panel.terms.list[i].sending = s.ask("panel:term-said:${s.panel.terms.list[i].key()}", "terminal.write", "{\"threadId\":${quote(s.panel.terms.list[i].thread)},\"terminalId\":${quote(s.panel.terms.list[i].id)},\"data\":${quote(t[0..cut].clone())}}")
+}
+
+priv fn App.term_type(mut s: App, i: u64, text: str) {
+    if text.is_empty() || (s.panel.terms.list[i].thread != SIGN_IN && !s.types_here()) { return }
+    if s.panel.terms.list[i].exited { s.panel.terms.list[i].exited = false; s.panel.terms.list[i].screen = Screen.new(s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols); s.hang_up(s.panel.terms.list[i].wait); s.attach(i); return }
+    // Ctrl+C and Ctrl+D take a command back that still waits for its shell.
+    if s.panel.terms.list[i].hold && (text == "\u{3}" || text == "\u{4}") { s.panel.terms.list[i].hold = false; s.panel.terms.list[i].typed = "" }
+    s.panel.terms.list[i].typed = "${s.panel.terms.list[i].typed}$text"
+    s.term_send(i)
+}
+
+priv fn App.term_known(mut s: App, thread: str, id: str, label: str) {
+    let left: Vec<(str, str, str)> = []
+    for (a, b, c) in s.panel.terms.known { if a != thread || b != id { left.push((a.clone(), b.clone(), c.clone())) } }
+    left.push((thread.clone(), id.clone(), label.clone()))
+    s.panel.terms.known = move left
+}
+
+pub fn App.term_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if kind.starts_with("term-link:") { s.link_known(kind[10..kind.len()].clone(), v)?; return }
+    if kind == "term-known" {
+        let what = v.str_or("type", "")?
+        if what == "snapshot" {
+            s.panel.terms.known = []
+            s.panel.terms.busy = []
+            if v.opt_field("terminals")? is .Some(all) { while all.next_elem()? is .Some(t) { s.term_busy(t)?; s.term_known(t.str_or("threadId", "")?, t.str_or("terminalId", "")?, t.str_or("label", "")?) } }
+        } else if what == "upsert" { let t = v.field("terminal")?; s.term_busy(t)?; s.term_known(t.str_or("threadId", "")?, t.str_or("terminalId", "")?, t.str_or("label", "")?) }
+        else if what == "remove" {
+            let (thread, id) = (v.str_or("threadId", "")?, v.str_or("terminalId", "")?)
+            let left: Vec<(str, str, str)> = []
+            for (a, b, c) in s.panel.terms.known { if a != thread || b != id { left.push((a.clone(), b.clone(), c.clone())) } }
+            s.panel.terms.known = move left
+        }
+        s.term_found()
+        return
+    }
+    if !kind.starts_with("term-on:") { return }
+    let i = s.term_at(kind[8..kind.len()].clone())
+    if i == std.u64.MAX { return }
+    let what = v.str_or("type", "")?
+    if what == "snapshot" || what == "restarted" || what == "started" {
+        let snap = v.field("snapshot")?
+        let past = snap.str_or("history", "")?
+        let status = snap.str_or("status", "")?
+        let (rows, cols) = (s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols)
+        s.panel.terms.list[i].screen = Screen.new(rows, cols)
+        // Questions in the history were answered when they were asked.
+        s.panel.terms.list[i].screen.quiet = true
+        s.panel.terms.list[i].screen.feed(past)
+        s.panel.terms.list[i].screen.quiet = false
+        s.panel.terms.list[i].exited = status == "exited"
+        s.panel.terms.list[i].ready = true
+        s.panel.terms.list[i].pin = true
+        s.term_heard(i, !past.is_empty())
+    } else if what == "output" {
+        s.panel.terms.list[i].hear(v.str_or("data", "")?)
+        s.term_heard(i, true)
+        if !s.panel.terms.list[i].screen.replies.is_empty() {
+            let back = std.mem.replace(mut s.panel.terms.list[i].screen.replies, "")
+            if s.types_here() { let _ = s.ask("panel:term-said:${s.panel.terms.list[i].key()}", "terminal.write", "{\"threadId\":${quote(s.panel.terms.list[i].thread)},\"terminalId\":${quote(s.panel.terms.list[i].id)},\"data\":${quote(back)},\"reply\":true}") }
+        }
+    } else if what == "cleared" { s.panel.terms.list[i].screen = Screen.new(s.panel.terms.list[i].screen.rows, s.panel.terms.list[i].screen.cols) }
+    else if what == "exited" && s.panel.terms.list[i].thread == s.open { let id = s.panel.terms.list[i].id.clone(); s.term_close(id); return }
+    else if what == "exited" { s.panel.terms.list[i].exited = true; s.panel.terms.list[i].hold = false; s.panel.terms.list[i].typed = ""; s.panel.terms.list[i].screen.feed("\r\n\u{1b}[2m[process exited, press a key to start again]\u{1b}[0m\r\n") }
+    else if what == "error" { s.panel.terms.list[i].screen.feed("\r\n\u{1b}[31m${v.str_or("message", "The terminal failed.")?}\u{1b}[0m\r\n") }
+    s.panel.terms.list[i].version += 1
+}
+
+// The page
+
+/// A group's screens side by side or on top of each other.
+priv fn App.v_group(s: App, g: Group) -> str {
+    let h = std.bytes.Bytes.new()
+    let n = g.ids.len()
+    h.push_str("<div class=\"grid h-full w-full min-w-0 gap-0 overflow-hidden\" style=\"grid-template-${if g.down { "rows" } else { "columns" }}: repeat($n, minmax(0px, 1fr));\">")
+    for id in g.ids {
+        let key = "${s.open}/$id"
+        h.push_str("<div data-k=\"${esc(key)}\" class=\"min-h-0 min-w-0 ${if g.down { "border-t first:border-t-0" } else { "border-l first:border-l-0" }} border-border\"><div class=\"relative h-full\"><div class=\"relative h-full w-full overflow-hidden bg-(--terminal-background)\" data-term=\"${esc(key)}\"><div data-watch=\"panel-term:${esc(key)}\" class=\"absolute inset-0 cursor-text overflow-x-hidden overflow-y-auto overscroll-contain\"><div class=\"contents\" data-r=\"term-${esc(key)}\"></div></div><textarea data-term-input=\"${esc(key)}\" autocapitalize=\"off\" autocomplete=\"off\" autocorrect=\"off\" spellcheck=\"false\" aria-label=\"Terminal input\" ${if s.types_here() { "" } else { "readonly=\"\" " }}style=\"position:absolute;left:4px;bottom:4px;width:1px;height:18px;opacity:0;padding:0;border:0;resize:none;pointer-events:none;overflow:hidden;outline:none\"></textarea></div>${s.v_seek(key)}</div></div>")
+    }
+    h.push_str("</div>")
+    h.to_str() ?? ""
+}
+
+/// The list beside the screens when the drawer has more than one terminal.
+priv fn App.v_term_list(s: App, front: str) -> str {
+    let i = s.side_at()
+    let h = std.bytes.Bytes.new()
+    h.push_str("<aside class=\"flex w-36 min-w-36 flex-col border border-border/70 bg-muted/10\"><div class=\"flex h-[22px] items-stretch justify-end border-b border-border/70\"><div class=\"inline-flex h-full items-stretch\">${s.term_buttons(front, true, true, s.term_full(front))}</div></div><div class=\"min-h-0 flex-1 overflow-y-auto px-1 py-1\">")
+    for g in s.panel.sides[i].groups {
+        if !g.drawer { continue }
+        let on = g.ids.contains(front)
+        let n = g.ids.len()
+        h.push_str("<div class=\"pb-0.5\"><button type=\"button\" data-act=\"panel-term-go\" data-id=\"${g.ids[0]}\" class=\"flex h-[22px] w-full cursor-pointer items-center gap-1 rounded px-1.5 text-2xs ${if on { "bg-accent/50 text-foreground" } else { "text-muted-foreground hover:bg-accent/40 hover:text-foreground" }}\">${if n == 1 { BOX } else { "" }}${if n == 1 { "" } else { icon(if g.down { "square-split-vertical" } else { "square-split-horizontal" }, "size-3 shrink-0") }}<span class=\"min-w-0 flex-1 truncate text-left\">${if n == 1 { "Single" } else if g.down { "Stacked" } else { "Side by side" }}</span><span class=\"text-muted-foreground/70 text-3xs tabular-nums\">$n</span></button><div class=\"flex flex-col gap-0.5\">")
+        for id in g.ids {
+            let name = s.term_name(id)
+            h.push_str("<div class=\"group/tab flex h-6 w-full cursor-pointer items-center gap-0.5 rounded-md pl-1.5 text-xs ${if id == front { "bg-accent text-foreground" } else { "text-muted-foreground hover:bg-accent/60 hover:text-foreground" }}\">${if s.types_here() { "<button type=\"button\" class=\"cursor-pointer group/close relative flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted\" aria-label=\"Close $name\" data-act=\"panel-term-close\" data-id=\"$id\"><span class=\"relative flex size-3 items-center justify-center group-hover/tab:hidden group-focus-visible/close:hidden\">${icon("square-terminal", "size-3 shrink-0")}</span>${icon("x", "hidden size-3 group-hover/tab:block group-focus-visible/close:block")}</button>" } else { icon("square-terminal", "size-3 shrink-0") }}<button type=\"button\" class=\"flex min-w-0 flex-1 cursor-pointer items-center gap-1 self-stretch pr-2 text-left\" aria-pressed=\"${id == front}\" data-act=\"panel-term-go\" data-id=\"$id\"><span class=\"truncate\">$name</span></button></div>")
+        }
+        h.push_str("</div></div>")
+    }
+    h.push_str("</div></aside>")
+    h.to_str() ?? ""
+}
+
+priv fn App.v_drawer(s: App) -> str {
+    let i = s.side_at()
+    if i == std.u64.MAX || !s.panel.sides[i].drawer { return "" }
+    let count: u64 = 0
+    let front = s.panel.sides[i].front.clone()
+    let screens = ""
+    for g in s.panel.sides[i].groups {
+        if !g.drawer { continue }
+        count += g.ids.len()
+        if g.ids.contains(front) || front.is_empty() { screens = s.v_group(g); if front.is_empty() { front = g.ids[0].clone() } }
+    }
+    if count == 0 { return p_panel_drawer("height: ${s.panel.tall}px;", p_panel_term_buttons(p_panel_term_button("Hide Terminal${s.term_shortcut("terminal.toggle")}", "panel-drawer", "", icon("x", "size-3.25"))), s.v_no_terms()) }
+    p_panel_drawer("height: ${s.panel.tall}px;", if count > 1 { "" } else { p_panel_term_buttons(s.term_buttons(front, false, true, s.term_full(front))) }, if count > 1 { "<div class=\"flex h-full min-h-0 gap-1.5 bg-(--terminal-background)\"><div class=\"min-w-0 flex-1\">$screens</div>${s.v_term_list(front)}</div>" } else { "<div class=\"flex h-full min-h-0 bg-(--terminal-background)\"><div class=\"min-w-0 flex-1\">$screens</div></div>" })
+}
+
+priv const BOX: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" class=\"lucide lucide-square size-3 shrink-0\" aria-hidden=\"true\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect></svg>"
+
+priv const DRESS: str = "position:relative;margin:4px 0 4px 4px;font:13px/16px var(--font-mono);font-variant-ligatures:none;white-space:pre;color:var(--terminal-foreground);--a0:light-dark(#000,#000);--a1:#cd3131;--a2:light-dark(#107c10,#0dbc79);--a3:light-dark(#949800,#e5e510);--a4:light-dark(#0451a5,#2472c8);--a5:light-dark(#bc05bc,#bc3fbc);--a6:light-dark(#0598bc,#11a8cd);--a7:light-dark(#555555,#e5e5e5);--a8:#666666;--a9:light-dark(#cd3131,#f14c4c);--a10:light-dark(#14ce14,#23d18b);--a11:light-dark(#b5ba00,#f5f543);--a12:light-dark(#0451a5,#3b8eea);--a13:light-dark(#bc05bc,#d670d6);--a14:light-dark(#0598bc,#29b8db);--a15:light-dark(#a5a5a5,#e5e5e5);"
+
+priv fn put_strip(mut h: std.bytes.Bytes, mut r: Strip, odd: Vec<str>) {
+    if r.stale { r.html = row_html(r.cells, odd); r.stale = false }
+    h.push_str("<div data-k=\"")
+    h.push_u64(r.id)
+    h.push_str("\" style=\"height:18px;overflow:hidden\">")
+    h.push_str(r.html)
+    h.push_str("</div>")
+}
+
+/// The rows near the screen, and the cursor.
+pub fn App.v_screen(mut s: App, i: u64) -> str {
+    let past = if s.panel.terms.list[i].screen.alt { 0 } else { s.panel.terms.list[i].screen.back.len() }
+    let n = past + s.panel.terms.list[i].screen.rows
+    let total = n.to_i64() * 18
+    let high = s.panel.terms.list[i].high
+    let top = if s.panel.terms.list[i].pin { total - high } else { s.panel.terms.list[i].top }
+    let a = (top - 500) / 18
+    if a < 0 { a = 0 }
+    let b = (top + high + 500) / 18 + 1
+    if b > n.to_i64() { b = n.to_i64() }
+    if a > b { a = b }
+    s.panel.terms.list[i].from = if a == 0 { -100000 } else { a * 18 }
+    s.panel.terms.list[i].to = if b == n.to_i64() { total + 100000 } else { b * 18 }
+    let h = std.bytes.Bytes.with_capacity(32768)
+    h.push_str("<div data-span=\"${s.panel.terms.list[i].from} ${s.panel.terms.list[i].to}\" data-mouse=\"${s.panel.terms.list[i].screen.mouse}\" data-alt=\"${s.panel.terms.list[i].screen.alt}\" data-marked=\"${if s.panel.terms.list[i].hand.mark.on { "1" } else { "" }}\" style=\"isolation:isolate;user-select:none;-webkit-user-select:none;${DRESS}margin-top:${4 + if past > 0 { (high - 8) % 18 } else { 0 }}px;height:${total}px${if s.panel.terms.list[i].hot.sure { ";cursor:pointer" } else { "" }}\"><div style=\"height:${a * 18}px\"></div>")
+    let odd = s.panel.terms.list[i].screen.odd.clone()
+    for k in a.to_u64()..b.to_u64() {
+        let old = k < past
+        if old { put_strip(mut h, mut s.panel.terms.list[i].screen.back[k], odd) } else { put_strip(mut h, mut s.panel.terms.list[i].screen.grid[k - past], odd) }
+    }
+    h.push_str(v_mark(s.panel.terms.list[i].hand.mark, s.panel.terms.list[i].screen.cols, a.to_u64(), b.to_u64()))
+    h.push_str(v_hot(s.panel.terms.list[i].hot, s.panel.terms.list[i].screen.cols))
+    let c: view Screen = s.panel.terms.list[i].screen
+    if c.shown && !s.panel.terms.list[i].exited {
+        let look = if c.shape == 3 || c.shape == 4 { "height:2px;margin-top:16px;width:1ch" } else if c.shape == 5 || c.shape == 6 { "height:18px;width:2px" } else { "height:18px;width:1ch" }
+        let ink = if s.panel.terms.list[i].live { "background:var(--terminal-cursor);mix-blend-mode:difference" } else { "box-shadow:inset 0 0 0 1px var(--terminal-cursor)" }
+        h.push_str("<div data-k=\"cursor\" data-cursor aria-hidden=\"true\" style=\"position:absolute;pointer-events:none;left:${c.col}ch;top:${(past + c.row) * 18}px;$look;$ink\"></div>")
+    }
+    h.push_str("</div>")
+    h.to_str() ?? ""
+}
+
+pub fn App.term_paint(mut s: App, tab: str) {
+    if !s.lost && s.panel.terms.wait == 0 && !s.open.is_empty() && s.may_here("terminal:read") { s.panel.terms.wait = s.ask("panel:term-known", "subscribeTerminalMetadata", "{}") }
+    // What was typed while the last letters were on their way goes now.
+    for k in 0..s.panel.terms.list.len() { s.term_send(k) }
+    s.dom.paint("panel-drawer", s.v_drawer())
+    let i = s.side_at()
+    if i == std.u64.MAX { return }
+    let shown: Vec<str> = []
+    if tab.starts_with("term:") {
+        for g in s.panel.sides[i].groups {
+            if g.drawer || g.name != tab[5..tab.len()] { continue }
+            for id in g.ids { shown.push(id.clone()) }
+            let front = if g.ids.contains(s.panel.terms.here) { s.panel.terms.here.clone() } else { g.ids[0].clone() }
+            s.dom.paint("panel-body", "<aside data-thread-terminal-drawer=\"true\" data-terminal-owner=\"right-panel\" class=\"relative flex min-w-0 flex-col overflow-hidden bg-background h-full flex-1\">${p_panel_term_buttons(s.term_buttons(front, false, false, s.term_full(front)))}<div class=\"min-h-0 w-full flex-1\"><div class=\"flex h-full min-h-0 bg-(--terminal-background)\"><div class=\"min-w-0 flex-1\">${s.v_group(g)}</div></div></div></aside>")
+        }
+    }
+    if s.panel.sides[i].drawer { let front = s.panel.sides[i].front.clone(); for g in s.panel.sides[i].groups { if g.drawer && (g.ids.contains(front) || front.is_empty()) { for id in g.ids { shown.push(id.clone()) } } } }
+    let fresh = false
+    for id in shown {
+        let k = s.term_here(id)
+        let slot = "term-${s.panel.terms.list[k].key()}"
+        let blank = s.dom.is_blank(slot)
+        // The size is known once the empty screen is on the page; only then does the shell start.
+        if s.panel.terms.list[k].room > 0 && s.panel.terms.list[k].wait == 0 && !s.lost && !s.panel_cwd().is_empty() { s.attach(k) }
+        if blank || (!s.panel.terms.rest && s.panel.terms.list[k].drawn != s.panel.terms.list[k].version) {
+            fresh = true
+            s.panel.terms.list[k].drawn = s.panel.terms.list[k].version
+            let html = s.v_screen(k)
+            s.dom.paint(slot, html)
+            s.dom.tell('J', "panel-term-drawn", "${if s.panel.terms.list[k].pin { "+" } else { "-" }}${s.panel.terms.list[k].key()}")
+        }
+    }
+    // A flood of output is drawn once per frame.
+    if fresh { s.panel.terms.rest = true; s.dom.tell('J', "panel-term-next", "") }
+}
+
+pub fn App.term_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if (name == "panel-room" || name == "panel-scroll") && id.starts_with("panel-term:") {
+        let i = s.term_at(id[11..id.len()].clone())
+        if i == std.u64.MAX { return true }
+        let n = value.split(" ")
+        if name == "panel-scroll" {
+            s.panel.terms.list[i].top = number_at(value, 0)
+            s.panel.terms.list[i].pin = n.len() > 2 && n[2] == "1"
+        } else {
+            if n.len() < 3 { return true }
+            let (wide, high, letter) = (n[0].parse_i64() ?? 540, n[1].parse_i64() ?? 280, n[2].parse_i64() ?? 783)
+            let cols = (wide - 8) * 100 / letter
+            let rows = (high - 8) / 18
+            if cols < 2 { cols = 2 }
+            if rows < 1 { rows = 1 }
+            s.panel.terms.list[i].room = wide
+            s.panel.terms.list[i].high = high
+            if rows.to_u64() != s.panel.terms.list[i].screen.rows || cols.to_u64() != s.panel.terms.list[i].screen.cols {
+                s.panel.terms.list[i].screen.resize(rows.to_u64(), cols.to_u64())
+                if s.panel.terms.list[i].thread == SIGN_IN { s.sign_size(i, cols, rows) } else if s.panel.terms.list[i].wait > 0 && s.types_here() { let _ = s.ask("panel:term-end", "terminal.resize", "{\"threadId\":${quote(s.panel.terms.list[i].thread)},\"terminalId\":${quote(s.panel.terms.list[i].id)},\"cols\":$cols,\"rows\":$rows}") }
+            }
+        }
+        s.panel.terms.list[i].version += 1
+        return true
+    }
+    match name {
+        "panel-term-right" => { s.split(id, false); return true },
+        "panel-term-down" => { s.split(id, true); return true },
+        "panel-term-new" => { let k = s.group_at(id); let below = k == std.u64.MAX || s.panel.sides[s.side_at()].groups[k].drawer; s.term_open(if below { "drawer" } else { "panel" }); return true },
+        "panel-term-close" => { if s.live_close_asks(name, id) { return true }; s.term_close(id); return true },
+        "panel-term-tick" => { s.panel.terms.rest = false; return true },
+        "panel-term-go" => { s.focus_term(id); return true },
+        _ => {},
+    }
+    if !name.starts_with("panel-term-") { return false }
+    let i = s.term_at(id)
+    if i == std.u64.MAX { return true }
+    if s.hand_event(i, name, value) { return true }
+    match name {
+        "panel-term-here" => { let t = s.panel.terms.list[i].id.clone(); s.panel.terms.here = t.clone(); let d = s.side(); let k = s.group_at(t); if k != std.u64.MAX && s.panel.sides[d].groups[k].drawer { s.panel.sides[d].front = t } },
+        "panel-term-key" => { let cut = value.find(" ") ?? return true; let text = s.panel.terms.list[i].screen.key(value[cut + 1..value.len()].clone(), number_at(value, 0)); s.term_type(i, text) },
+        "panel-term-type" => s.term_type(i, value),
+        "panel-term-paste" => { let t = value.replace("\r\n", "\r").replace("\n", "\r").replace("\u{1b}", ""); s.term_type(i, if s.panel.terms.list[i].screen.bracket { "\u{1b}[200~$t\u{1b}[201~" } else { t }) },
+        "panel-term-over" => { let n = value.split(" "); if n.len() < 2 { return true }; let (row, col) = ((n[0].parse_i64() ?? 0).to_u64(), (n[1].parse_i64() ?? 0).to_u64()); s.link_over(i, row, col) },
+        "panel-term-link" => s.link_open(i),
+        "panel-term-clip-no" => s.term_clip_failed(i, value),
+        "panel-term-waited" => { if s.panel.terms.list[i].hold && (value == "end" || value == "${s.panel.terms.list[i].heard}") { s.panel.terms.list[i].hold = false; s.term_send(i) }; return true },
+        "panel-term-mouse" => {
+            let n = value.split(" ")
+            if n.len() < 4 { return true }
+            let text = s.panel.terms.list[i].screen.point(n[0].parse_i64() ?? 0, n[1].parse_i64() ?? 0, n[2].parse_i64() ?? 0, n[3] == "1")
+            s.term_type(i, text)
+        },
+        "panel-term-wheel" => {
+            // A full-screen program without the mouse gets arrow keys.
+            let up = value.starts_with("-")
+            let n = number_at(value, if up { 1 } else { 0 })
+            let one = s.panel.terms.list[i].screen.key(if up { "ArrowUp" } else { "ArrowDown" }, 0)
+            let all = ""
+            for _ in 0..n { all = "$all$one" }
+            s.term_type(i, all)
+        },
+        "panel-term-focused" => { s.panel.terms.list[i].live = value == "1"; if s.panel.terms.list[i].screen.focus { s.term_type(i, if value == "1" { "\u{1b}[I" } else { "\u{1b}[O" }) } },
+        _ => { return false },
+    }
+    s.panel.terms.list[i].version += 1
+    true
+}

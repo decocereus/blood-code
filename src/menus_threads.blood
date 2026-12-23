@@ -1,0 +1,477 @@
+/// What a thread's row offers: its menu, snooze, rename, delete and groups.
+namespace hemo
+
+const DAY: i64 = 86400000
+const FOREVER: str = "9999-12-31T23:59:59.000Z"
+const WEEK: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A snooze choice as the settings keep it: minutes from now, or a day and a time of it in minutes.
+pub struct Nap { after: i64, day: str, time: i64 }
+
+pub struct Wake { id: str, label: str, when: str, at: i64 }
+
+/// What the dialogs hold while they are open.
+pub struct Ask { name: str, long: bool, date: str, time: str, amount: str, unit: str, wrong: str }
+
+pub fn Ask.new() -> Ask { Ask { name: "", long: false, date: "", time: "", amount: "2", unit: "hours", wrong: "" } }
+
+/// One row of a menu. `line` draws a line above it.
+pub struct Entry { id: str, name: str, note: str, glyph: str, line: bool, danger: bool, off: bool, kids: Vec<Entry> }
+
+pub fn entry(id: str, name: str, note: str) -> Entry { Entry { id: id.clone(), name: name.clone(), note: note.clone(), glyph: "", line: false, danger: false, off: false, kids: [] } }
+
+pub fn read_nap(c: std.json.Cursor) -> Nap fails { std.json.Bad } {
+    let t = c.str_or("time", "00:00")?
+    let cut = t.find(":") ?? 0
+    Nap { after: c.i64_or("minutes", 0)?, day: c.str_or("day", "")?, time: (t[0..cut].parse_i64() ?? 0) * 60 + (t[cut + 1..t.len()].parse_i64() ?? 0) }
+}
+
+priv fn capital(t: str) -> str { "${upper(t[0..1].clone())}${t[1..t.len()]}" }
+
+priv fn counted(n: i64, unit: str) -> str { "In $n $unit${if n == 1 { "" } else { "s" }}" }
+
+/// "Dec 30" of a day counted from 1970, with the year when it is another one.
+priv fn date_name(day: i64, today: i64) -> str {
+    let d = iso(day * DAY)
+    let month = d[5..7].parse_i64() ?? 1
+    let year = if d[0..4] == iso(today * DAY)[0..4] { "" } else { ", ${d[0..4]}" }
+    "${MONTHS[(month - 1).to_u64()]} ${d[8..10].parse_i64() ?? 1}$year"
+}
+
+/// The snooze choices, soonest first and one for each minute. `zone` is minutes ahead of UTC.
+pub fn wakes(naps: Vec<Nap>, now: i64, zone: i64) -> Vec<Wake> {
+    let here = now + zone * 60000
+    let today = here / DAY
+    let weekday = (today + 4) % 7
+    let list: Vec<Wake> = []
+    for n in naps {
+        let at = now + n.after * 60000
+        let label = ""
+        let named = false
+        let id = "after:${n.after}"
+        if n.after > 0 {
+            label = if n.after % 1440 == 0 { counted(n.after / 1440, "day") } else if n.after % 60 == 0 { counted(n.after / 60, "hour") } else { counted(n.after, "minute") }
+        } else {
+            let ahead: i64 = 0
+            if n.day == "tomorrow" { ahead = 1 } else if n.day != "today" {
+                for i in 0..7 { if WEEK[i] == n.day { ahead = (i.to_i64() - weekday + 7) % 7; if ahead == 0 { ahead = 7 } } }
+            }
+            at = (today + ahead) * DAY + n.time * 60000 - zone * 60000
+            if at <= now { continue }
+            label = if ahead == 0 { if n.time < 720 { "This morning" } else if n.time < 1020 { "This afternoon" } else { "This evening" } }
+                else if ahead == 1 { "Tomorrow" } else if n.day == "monday" { "Next week" }
+                else if ahead == 7 { "Next ${capital(n.day)}" } else { capital(n.day) }
+            named = !(ahead > 1 && n.day == "monday")
+            id = "at:${n.day}:${n.time}"
+        }
+        let day = (at + zone * 60000) / DAY
+        let when = clock(at, zone)
+        if !named && day != today { when = "${if day < today + 7 { capital(WEEK[((day + 4) % 7).to_u64()][0..3].clone()) } else { date_name(day, today) }} $when" }
+        if (list.any { w => w.at / 60000 == at / 60000 }) { continue }
+        list.push(Wake { id, label, when, at })
+    }
+    list.sort_by { a, b => (a.at / 60000).cmp(b.at / 60000) }
+    list.push(Wake { id: "indefinite", label: "Indefinitely", when: "", at: 0 })
+    list
+}
+
+/// When a snooze set by hand ends, or nothing when that is not a time ahead.
+pub fn wake_of(a: Ask, now: i64, zone: i64) -> Option<i64> {
+    if a.long {
+        let t: str = a.amount.trim().replace(",", ".")
+        let cut = t.find(".") ?? t.len()
+        let unit: i64 = match a.unit { "minutes" => 60000, "hours" => 3600000, _ => DAY }
+        let whole = if cut == 0 { 0 } else { t[0..cut].parse_i64() ?? -1 }
+        let ms = whole * unit
+        let part = unit
+        for i in cut + 1..t.len() { let c = t.byte(i); if c < '0' || c > '9' { return .None }; part = part / 10; ms += (c - '0').to_i64() * part }
+        return if whole >= 0 && whole < 100000 && ms > 0 { .Some(now + ms) } else { .None }
+    }
+    if a.date.len() != 10 || a.time.len() < 5 { return .None }
+    let at = iso_ms("${a.date}T${a.time[0..5]}:00.000Z") - zone * 60000
+    if at > now { .Some(at) } else { .None }
+}
+
+/// The groups a thread can join: those with a thread that is not settled, by name.
+pub fn groups_for(threads: Vec<Thread>, mine: str) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0..threads.len() {
+        let t: view Thread = threads[i]
+        if t.group.is_empty() || t.group == mine || t.archived || t.settled || t.beside() { continue }
+        if !(list.any { k => threads[k].group == t.group }) { list.push(i) }
+    }
+    list.sort_by { a, b => lower(threads[a].group_name).cmp(lower(threads[b].group_name)) }
+    list
+}
+
+pub fn icon_json(i: Icon) -> str {
+    if i.kind.is_empty() { return "" }
+    let key = match i.kind { "emoji" => "emoji", "monogram" => "text", _ => "name" }
+    ",\"icon\":{\"kind\":${quote(i.kind)},${quote(key)}:${quote(i.name)}${if i.color.is_empty() { "" } else { ",\"color\":${quote(i.color)}" }}}"
+}
+
+// Events
+
+pub fn App.row_menu(s: App, id: str) -> Vec<Entry> {
+    let i = s.thread_at(id)
+    if i == std.u64.MAX { return [] }
+    let t: view Thread = s.threads[i]
+    let shelf = t.shelf(s.now)
+    let here = id == s.open
+    let busy = !t.run.is_empty()
+    let list: Vec<Entry> = [if t.pinned { entry("unpin", "Unpin", if here { "⇧⌘P" } else { "" }) } else { entry("pin", "Pin", if here { "⇧⌘P" } else { "" }) }]
+    if shelf is .Snoozed { list.push(entry("wake", "Wake", "")) } else {
+        let nap = entry("snooze", "Snooze", "")
+        for w in s.wakes_here(s.menus.naps) { nap.kids.push(entry("snooze:${w.id}", w.label, w.when)) }
+        let own = entry("snooze:custom", "Custom…", "")
+        own.line = true
+        nap.kids.push(own)
+        nap.off = !t.request.is_empty() && t.request != "user_input"
+        list.push(nap)
+    }
+    list.push(if t.settled { entry("unsettle", "Un-settle", if here { "⇧⌘S" } else { "" }) } else { entry("settle", "Settle", if here { "⇧⌘S" } else { "" }) })
+    if t.finished > 0 && !busy && (t.status == "completed" || t.status == "failed") { list.push(entry("unread", "Mark unread", "")) }
+    let rename = entry("rename", "Rename…", "")
+    rename.line = true
+    list.push(rename)
+    list.push(entry("retitle", "Regenerate title", ""))
+    let sort = entry("organize", "Organize", "")
+    if s.menus.grouping {
+        sort.kids.push(entry("group", if t.group.is_empty() { "Add to group…" } else { "Move to group…" }, ""))
+        if !t.group.is_empty() { sort.kids.push(entry("ungroup", "Remove from group", "")) }
+    }
+    let move_to = entry("move", "Move to project…", "")
+    move_to.off = busy
+    sort.kids.push(move_to)
+    list.push(if sort.kids.len() == 1 { sort.kids[0].clone() } else { sort })
+    let away = entry("elsewhere", "Continue on another machine…", "")
+    away.line = true
+    away.off = busy
+    list.push(away)
+    if t.host.is_empty() && s.guest_can() { list.push(entry("share-guest", "Share with guest…", "")) }
+    list.push(entry("link", "Copy link", ""))
+    let copy = entry("copies", "Copy other", "")
+    copy.kids.push(entry("copy:id", "Thread ID", ""))
+    if !t.branch.is_empty() { copy.kids.push(entry("copy:branch", "Branch", "")) }
+    let path = entry("copy:path", "Path", "")
+    copy.kids[copy.kids.len() - 1].line = copy.kids.len() > 1
+    path.line = t.branch.is_empty()
+    copy.kids.push(path)
+    list.push(copy)
+    let archive = entry("archive", "Archive", "")
+    archive.line = true
+    archive.off = busy
+    list.push(archive)
+    let gone = entry("delete", if s.menus.ask_delete { "Delete…" } else { "Delete" }, "")
+    gone.danger = true
+    list.push(gone)
+    list
+}
+
+/// Runs what was chosen for one thread.
+pub fn App.thread_do(mut s: App, what: str, id: str) {
+    let i = s.thread_at(id)
+    if i == std.u64.MAX { return }
+    s.menus_close()
+    s.menus.focus = ""
+    s.list_old = true
+    if what.starts_with("snooze:") {
+        let pick = what[7..what.len()].clone()
+        if pick == "custom" { s.menus.grp.many = []; s.open_custom(id); return }
+        if pick == "indefinite" { s.nap_until(id, FOREVER); return }
+        for w in s.wakes_here(s.menus.naps) { if w.id == pick { s.nap_until(id, iso(w.at)); return } }
+        s.say("That snooze time has passed. Choose another time.")
+        return
+    }
+    match what {
+        "pin" => { let top = s.pin_top(); s.command("thread.pin", id, top) },
+        "unpin" => { if !s.live_unpin_asks(id) { s.command("thread.unpin", id, "") } },
+        "settle" => s.command("thread.settle", id, ""),
+        "unsettle" => s.command("thread.unsettle", id, ",\"reason\":\"user\""),
+        "wake" => s.command("thread.unsnooze", id, ",\"reason\":\"user\""),
+        "unread" => s.command("thread.mark-unread", id, ""),
+        "retitle" => s.command("thread.metadata.update", id, ",\"regenerateTitle\":true"),
+        "rename" => { s.menus.rename = id.clone(); s.menus.title = s.threads[i].title.clone(); s.menus.focus = "menus-title" },
+        "group" => { s.menus.ask = Ask.new(); s.show_layer("menus:group", id); s.menus.focus = "menus-name" },
+        "ungroup" => { let was = s.group_was(id); s.command("thread.group.set", id, ",\"group\":null,\"expectedGroup\":$was") },
+        "archive" => { if s.menus.ask_archive { s.show_layer("menus:archive", id); s.menus.focus = "@first" } else { s.command("thread.archive", id, "") } },
+        "delete" => { if s.menus.ask_delete { s.show_layer("menus:delete", id); s.menus.focus = "@first" } else { s.tree_delete(id) } },
+        "link" => s.dom.tell('Y', "https://app.t3.codes/threads/${s.menus.place}/$id", ""),
+        "copy:id" => s.dom.tell('Y', id, ""),
+        "copy:branch" => { let b = s.threads[i].branch.clone(); s.dom.tell('Y', b, "") },
+        "copy:path" => {
+            let p = s.project(s.threads[i].project)
+            let path = if !s.threads[i].worktree.is_empty() { s.threads[i].worktree.clone() } else if p == std.u64.MAX { "" } else { s.projects[p].root.clone() }
+            if path.is_empty() { s.say("This thread does not have a workspace path to copy.") } else { s.dom.tell('Y', path, "") }
+        },
+        "move" => s.moveto_open(id),
+        "elsewhere" => s.away_open(id),
+        "share-guest" => s.guest_open(id),
+        _ => {},
+    }
+}
+
+/// Every thread of the group whose menu asked for the time, or the one thread.
+priv fn App.nap_until(mut s: App, id: str, until: str) {
+    let many = std.mem.replace(mut s.menus.grp.many, [])
+    if many.contains(id) { for t in many { s.command("thread.snooze", t, ",\"snoozedUntil\":\"$until\"") }; return }
+    s.command("thread.snooze", id, ",\"snoozedUntil\":\"$until\"")
+}
+
+pub fn App.open_custom(mut s: App, id: str) {
+    let start = iso(s.now + 3600000 + s.zone * 60000)
+    s.menus.ask = Ask.new()
+    s.menus.ask.date = start[0..10].clone()
+    s.menus.ask.time = start[11..16].clone()
+    s.show_layer("menus:custom", id)
+    s.menus.focus = "@first"
+}
+
+/// The main button of an open dialog.
+priv fn App.sure(mut s: App) {
+    let id = s.kit.about.clone()
+    match s.kit.layer {
+        "menus:delete" => { s.menus_close(); s.tree_delete(id) },
+        "menus:archive" => { s.menus_close(); s.command("thread.archive", id, "") },
+        "menus:unhold" => { s.menus_close(); s.let_go(id) },
+        "menus:custom" => {
+            if wake_of(s.menus.ask, s.now, s.zone) is .Some(at) { s.menus_close(); s.nap_until(id, iso(at)) }
+            else { s.menus.ask.wrong = if s.menus.ask.long { "Enter a positive duration." } else { "Choose a valid date and time in the future." } }
+        },
+        "menus:group" => {
+            let name: str = s.menus.ask.name.trim()
+            if name.is_empty() { return }
+            for k in groups_for(s.threads, "") { if lower(s.threads[k].group_name) == lower(name) { let g = s.threads[k].group.clone(); s.join(id, g); return } }
+            s.menus_close()
+            let was = s.group_was(id)
+            s.command("thread.group.set", id, ",\"expectedGroup\":$was,\"group\":{\"id\":\"g-${s.nonce}-${s.next}\",\"name\":${quote(name)}}")
+        },
+        _ => {},
+    }
+}
+
+priv fn App.join(mut s: App, id: str, group: str) { s.menus_close(); s.group_join(id, group) }
+
+pub fn App.threads_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menu-thread" => {
+            if s.thread_at(id) == std.u64.MAX { return true }
+            s.menus.sub = ""
+            s.menus.hover = ""
+            s.menus.px = s.kit.x
+            s.menus.py = s.kit.y
+            s.show_layer("menus:thread", id)
+        },
+        "menu-title" => {
+            let open = s.open.clone()
+            if s.kit.layer == "menus:thread" && s.kit.about == open { s.menus_close(); return true }
+            return s.threads_event("menu-thread", open, "")
+        },
+        "menu-snooze" => { s.menus_open("menus:snooze", id); s.menus.focus = ""; s.list_old = true },
+        "menus-do" => {
+            let about = s.kit.about.clone()
+            // A click on a row that has a list under it leaves the menu where it is.
+            for e in s.right_menu() { if e.id == id && !e.kids.is_empty() { s.kit.x = s.menus.px; s.kit.y = s.menus.py; s.menus.sub = id.clone(); s.menus.hover = e.kids[0].id.clone(); return true } }
+            if s.on_spot() { s.node_do(id, about) } else { s.thread_do(id, about) }
+        },
+        "menus-settings" => {
+            let _ = try {
+                let c = std.json.Cursor.new(std.bytes.of_str(value))
+                s.menus.ask_delete = c.bool_or("confirmThreadDelete", true)?
+                s.menus.ask_archive = c.bool_or("confirmThreadArchive", false)?
+                s.menus.follow = c.str_or("followUpBehavior", "")?; s.menus.send = c.str_or("sendShortcut", "")?
+                s.menus.fill.shown = c.bool_or("showSkillsInSlashMenu", true)?
+                true
+            } catch { std.json.Bad { .. } => false }
+        },
+        "menus-none" => {},
+        "menus-title" => { s.menus.title = value.clone() },
+        "menus-title-done" => {
+            let id = std.mem.replace(mut s.menus.rename, "")
+            let title: str = s.menus.title.trim()
+            let i = s.thread_at(id)
+            s.list_old = true
+            if i == std.u64.MAX || title == s.threads[i].title { return true }
+            if title.is_empty() { s.say("Thread title cannot be empty"); return true }
+            s.command("thread.metadata.update", id, ",\"title\":${quote(title)}")
+        },
+        "menus-title-stop" => { s.menus.rename = ""; s.list_old = true },
+        "menus-name" => { s.menus.ask.name = value.clone() },
+        "menus-group" => { let to = s.kit.about.clone(); s.join(to, id) },
+        "menus-sure" => s.sure(),
+        "menus-span" => { s.menus.ask.long = id == "1"; s.menus.ask.wrong = ""; s.menus.sub = "" },
+        "menus-date" => { s.menus.ask.date = value.clone(); s.menus.ask.wrong = "" },
+        "menus-time" => { s.menus.ask.time = value.clone(); s.menus.ask.wrong = "" },
+        "menus-amount" => { s.menus.ask.amount = value.clone(); s.menus.ask.wrong = "" },
+        "menus-less" => { let n = s.menus.ask.amount.parse_i64() ?? 1; s.menus.ask.amount = "${if n > 0 { n - 1 } else { 0 }}" },
+        "menus-plus" => { let n = s.menus.ask.amount.parse_i64() ?? 0; s.menus.ask.amount = "${n + 1}" },
+        "menus-unit" => { s.menus.sub = if s.menus.sub == "unit" { "" } else { "unit" } },
+        "menus-unit-is" => { s.menus.ask.unit = id.clone(); s.menus.sub = "" },
+        "menus-snooze-options" => { s.menus_close(); let _ = s.kit_event("page", "settings/threads", "") },
+        _ => { return false },
+    }
+    true
+}
+
+/// What a right click opened: the menu of a thread, or of a file in the tree.
+/// The menu of a file, or of a terminal: a right click that is not on a thread.
+pub fn App.on_spot(s: App) -> bool { s.kit.layer == "menus:node" || s.kit.layer == "menus:term" || s.kit.layer == "menus:tab" }
+
+pub fn App.on_right(s: App) -> bool { s.kit.layer == "menus:thread" || s.on_spot() }
+
+priv fn App.right_menu(s: App) -> Vec<Entry> { if s.on_spot() { s.node_menu(s.kit.about) } else { s.row_menu(s.kit.about) } }
+
+/// Resting on a row of the first level opens what is under it and closes what was open.
+pub fn App.threads_hover(mut s: App) {
+    if !s.on_right() || s.menus.hover.is_empty() { return }
+    for e in s.right_menu() { if e.id == s.menus.hover { s.menus.sub = if e.kids.is_empty() || e.off { "" } else { e.id.clone() }; return } }
+}
+
+/// Arrow keys, Enter and Tab in a thread's menus and dialogs.
+pub fn App.threads_key(mut s: App, key: str) {
+    let layer = s.kit.layer.clone()
+    if !s.on_right() && layer != "menus:snooze" { if key == "Enter" { s.sure() }; return }
+    if key == "Tab" { s.menus_close(); return }
+    let top = s.right_menu()
+    let list: Vec<Entry> = []
+    let deep = layer == "menus:snooze"
+    if deep { for e in top { if e.id == "snooze" { list = e.kids.clone() } } } else {
+        for e in top { if e.id == s.menus.sub { for k in e.kids { if k.id == s.menus.hover { deep = true; list = e.kids.clone(); break } } } }
+        if !deep { list = top.clone() }
+    }
+    let ids: Vec<str> = []
+    let at = std.u64.MAX
+    for e in list { if e.off { continue }; if e.id == s.menus.hover { at = ids.len() }; ids.push(e.id.clone()) }
+    if ids.is_empty() { return }
+    match key {
+        "ArrowDown" => { s.menus.hover = ids[if at == std.u64.MAX { 0 } else { (at + 1) % ids.len() }].clone() },
+        "ArrowUp" => { s.menus.hover = ids[if at == std.u64.MAX || at == 0 { ids.len() - 1 } else { at - 1 }].clone() },
+        "ArrowLeft" => { if deep && s.on_right() { s.menus.hover = std.mem.replace(mut s.menus.sub, "") }; return },
+        "ArrowRight" => {
+            for e in list { if e.id == s.menus.hover && !e.kids.is_empty() { s.menus.sub = e.id.clone(); s.menus.hover = e.kids[0].id.clone() } }
+            return
+        },
+        "Enter" => { if at != std.u64.MAX { let id = ids[at].clone(); let _ = s.threads_event("menus-do", id, "") }; return },
+        _ => { return },
+    }
+    if !deep { s.menus.sub = "" }
+}
+
+// Drawing
+
+priv fn height_of(list: Vec<Entry>) -> i64 {
+    let h: i64 = 10
+    for i in 0..list.len() { h += if list[i].line && i > 0 { 37 } else { 28 } }
+    h
+}
+
+priv fn v_entries(list: Vec<Entry>, hover: str, sub: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        let e: view Entry = list[i]
+        if e.line && i > 0 { out.push(p_menus_entry_line()) }
+        let body = "${if e.glyph.is_empty() { "" } else if e.glyph.starts_with("@") { editor_mark(e.glyph[1..e.glyph.len()]) } else { icon(e.glyph, "size-4.5 shrink-0 text-muted-foreground sm:size-4") }}${p_menus_entry_name(e.name)}"
+        if !e.note.is_empty() { body.push(p_menus_entry_key(e.note)) }
+        if !e.kids.is_empty() { body.push(p_menus_entry_more()) }
+        let on = !e.off && (e.id == hover || e.id == sub)
+        let color = if e.danger { "var(--destructive-foreground)" } else if e.off { "var(--contrast-muted-foreground)" } else if on { "var(--contrast-accent-foreground)" } else { "var(--contrast-foreground)" }
+        let fill = if !on { "none" } else if e.danger { "color-mix(in srgb, var(--destructive) 10%, transparent)" } else { "var(--accent)" }
+        let state = "${if e.off { "disabled=\"\"" } else { "" }}${if e.kids.is_empty() { "" } else { " aria-haspopup=\"menu\" aria-expanded=\"${yes(e.id == sub)}\"" }}"
+        let row = marked(p_menus_entry(e.id, "@", if e.note.is_empty() { e.name.clone() } else { "${e.name}, ${e.note}" }, body), state)
+        out.push(row.replace("background: none;", "background: $fill; color: $color;${if e.off { " opacity: 0.64; pointer-events: none;" } else { "" }}"))
+    }
+    out
+}
+
+priv fn App.v_thread_menu(s: App) -> str {
+    let k: view Kit = s.kit
+    let list = s.right_menu()
+    let tall = height_of(list)
+    let top = if k.y + tall + 4 > k.tall { k.tall - tall - 4 } else { k.y }
+    if top < 4 { top = 4 }
+    let inner = ""
+    let at: i64 = 5
+    for i in 0..list.len() {
+        let e: view Entry = list[i]
+        if e.line && i > 0 { at += 9 }
+        if e.id == s.menus.sub && !e.kids.is_empty() {
+            let h = height_of(e.kids)
+            let y = if top + at + h + 4 > k.tall { k.tall - h - 4 - top } else { at }
+            // A file's menu stands at the right edge, so what is under a row may only fit on its left.
+            let left = s.on_spot() && k.x + 300 > s.menus.wide / 100
+            inner = "<div style=\"position:absolute;width:max-content;${if left { "right" } else { "left" }}:calc(100% - 1px);top:${y}px\">${p_menus_context(v_entries(e.kids, s.menus.hover, ""), "1", "").replace("min(176px,", "min(8rem,")}</div>"
+        }
+        at += 28
+    }
+    "<div class=\"z-[130]\" style=\"position:fixed;width:max-content;left:${k.x}px;top:${top}px\">${if s.on_spot() { p_menus_context(v_entries(list, s.menus.hover, s.menus.sub), "0", "").replace("min(176px,", "min(8rem,") } else { p_menus_context(v_entries(list, s.menus.hover, s.menus.sub), "0", "") }}$inner</div>"
+}
+
+/// Rows of the menus that a button opens. They look a little different from a right click's.
+pub fn v_items(list: Vec<Entry>, hover: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        let e: view Entry = list[i]
+        if e.line && i > 0 { out.push(p_menus_item_line()) }
+        out.push(marked(p_menus_item(e.id, "@", "${esc(e.name)}${if e.note.is_empty() { "" } else { p_menus_item_note(e.note) }}"), if e.off { "data-disabled=\"\"" } else if e.id == hover { "data-highlighted=\"\"" } else { "" }))
+    }
+    out
+}
+
+priv fn v_dialog(head: str, body: str, foot: str) -> str { "<div>${p_menus_back()}${p_menus_dialog(head, body, foot)}</div>" }
+
+/// The layers this file owns, or nothing.
+pub fn App.threads_layer(s: App) -> str {
+    if s.on_spot() { return s.v_thread_menu() }
+    let i = s.thread_at(s.kit.about)
+    if i == std.u64.MAX { return "" }
+    let title = s.threads[i].title.clone()
+    let a: view Ask = s.menus.ask
+    match s.kit.layer {
+        "menus:thread" => s.v_thread_menu(),
+        "menus:snooze" => { for e in s.row_menu(s.kit.about) { if e.id == "snooze" { return "<div class=\"z-[130]\" style=\"${s.near(height_of(e.kids), .Below, s.menus.ax + s.menus.aw >= 20949)}\">${p_menus_popup(v_items(e.kids, s.menus.hover))}</div>" } }; "" },
+        "menus:delete" => "<div>${p_menus_back()}${p_menus_confirm("Delete thread \"$title\"?", "This permanently clears conversation history for this thread.")}</div>",
+        "menus:archive" => "<div>${p_menus_back()}${p_menus_confirm("Archive thread \"$title\"?", "")}</div>",
+        "menus:group" => {
+            let find = lower(a.name.trim())
+            let body = p_menus_group_name()
+            let rows = ""
+            let known = false
+            for k in groups_for(s.threads, "") { if lower(s.threads[k].group_name) == find { known = true } }
+            for k in groups_for(s.threads, s.threads[i].group) {
+                let g: view Thread = s.threads[k]
+                if !find.is_empty() && !lower(g.group_name).contains(find) { continue }
+                let mark = if g.group_icon.kind == "lucide" { "<span aria-hidden=\"true\" class=\"inline-flex items-center justify-center size-4 shrink-0 text-muted-foreground\">${icon(g.group_icon.name, "size-full ${tint(g.group_icon.color)}")}</span>" } else if g.group_icon.kind == "emoji" { "<span aria-hidden=\"true\" class=\"inline-flex items-center justify-center size-4 shrink-0\">${esc(g.group_icon.name)}</span>" } else { icon("folder", "size-4 shrink-0 text-muted-foreground") }
+                rows.push(p_menus_group_row(g.group, mark, g.group_name))
+            }
+            if !groups_for(s.threads, "").is_empty() { body.push("<div class=\"mt-3 flex flex-col\">$rows</div>") }
+            v_dialog(p_menus_group_heading(), body, "${p_menus_cancel()}${marked(p_menus_submit("@", if known { "Add to group" } else { "Create group" }), if find.is_empty() { "disabled=\"\"" } else { "" })}")
+        },
+        "menus:custom" => {
+            let body = if a.long { p_menus_long(a.amount, capital(a.unit)) } else { p_menus_when(a.date, a.time) }
+            body = body.replace("data-kind=\"0\"", "data-id=\"0\"").replace("data-kind=\"1\"", "data-id=\"1\"")
+            if !a.wrong.is_empty() { body.push("<p role=\"alert\" class=\"text-destructive\">${a.wrong}</p>") }
+            let menu = if s.menus.sub == "unit" { "<div class=\"z-[130]\" style=\"${s.near_sub(94, .Below, false)}\">${p_menus_popup(v_items([entry("minutes", "Minutes", ""), entry("hours", "Hours", ""), entry("days", "Days", "")], a.unit).replace("data-act=\"menus-do\"", "data-act=\"menus-unit-is\""))}</div>" } else { "" }
+            "${v_dialog("${p_menus_heading("Custom snooze")}${p_menus_about("Choose when snoozed threads return to your inbox.")}", body, "${p_menus_snooze_settings()}${p_menus_cancel()}${p_menus_submit("", "Snooze")}")}$menu"
+        },
+        _ => "",
+    }
+}
+
+/// A row of the sidebar with this area's state on it: the open snooze menu's button stays, and a rename puts a field over the title.
+pub fn App.menus_row(s: App, html: str, t: Thread) -> str {
+    let out = s.drag_row(html.replace("data-act=\"snooze\"", "data-act=\"menu-snooze\""), t)
+    // The line that ties a group's rows is clearer where the open thread is.
+    let here = s.thread_at(s.open)
+    if !t.group.is_empty() && here != std.u64.MAX && s.threads[here].group == t.group { out = out.replace("w-2 text-sidebar-foreground opacity-20", "w-2 text-sidebar-foreground opacity-40") }
+    if !t.group.is_empty() && !t.pinned && t.shelf(s.now) is .Active { out = out.replace("data-sidebar-section=\"pinned\"", "data-sidebar-section=\"active\"") }
+    if s.kit.layer == "menus:snooze" && s.kit.about == t.id {
+        out = out.replace("pointer-events-none absolute inset-y-0 right-0 flex items-stretch opacity-0 ", "flex items-stretch ").replace("aria-label=\"Snooze thread\"", "data-popup-open=\"\" aria-label=\"Snooze thread\"")
+    }
+    if s.menus.rename != t.id { return out }
+    let end = ">${esc(t.title)}</span>"
+    let to = out.find(end) ?? out.len()
+    if to == out.len() { return out }
+    let from = out[0..to].rfind("<span") ?? 0
+    "${out[0..from]}${p_menus_title(t.title)}${out[to + end.len()..out.len()]}"
+}

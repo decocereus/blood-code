@@ -1,0 +1,489 @@
+/// Notes on lines, in an open file and in the changes. A note leaves with the next message, as a chip that carries the lines; without words it is a quote.
+namespace hemo
+
+/// `from` and `to` are line numbers; `from_old` and `to_old` say which side they count on. `open` is the one being written.
+pub struct LineNote {
+    id: str, thread: str, section: str, title: str, path: str
+    from: i64, from_old: bool, to: i64, to_old: bool
+    text: str, open: bool, range: str, diff: str
+}
+
+/// The room a note takes under its line.
+@derive(Copy)
+pub struct Hung { old: bool, line: i64, tall: u32 }
+
+/// `talls` are the heights measured on the page, by path and place. `picked` are the lines the bar over a selection is about.
+pub struct Notes { list: Vec<LineNote>, text: str, talls: Map<str, u32>, picked: (i64, i64), count: i64 }
+
+pub fn Notes.new() -> Notes { Notes { list: [], text: "", talls: Map.new(), picked: (0, 0), count: 0 } }
+
+priv fn no_hung() -> Vec<Hung> { [] }
+
+/// Notes of a file belong to the file; those of the changes to the list they were made in.
+pub fn App.diff_section(s: App) -> (str, str) {
+    let scope: view str = s.panel.diff.scope
+    if scope == "tree" { return ("unstaged", "Uncommitted") }
+    if scope.starts_with("commit:") {
+        let sha = scope[7..scope.len()].clone()
+        let name = s.commit_name(sha)
+        if !name.is_empty() { return (scope.to_owned(), name) }
+        return (scope.to_owned(), "Commit ${sha[0..if sha.len() < 7 { sha.len() } else { 7 }]}")
+    }
+    if scope.starts_with("turn:") { return (scope.to_owned(), "Turn ${scope[5..scope.len()]}") }
+    if scope.starts_with("tool:") { return (scope.to_owned(), "Tool call") }
+    ("branch", "Changes")
+}
+
+/// A note stands under its line while it is being written, and after that for as long as its chip is in the message.
+priv fn App.note_shown(s: App, n: LineNote) -> bool { if n.open { n.thread == s.open } else { !n.text.is_empty() && s.draft.contains("/${n.id})") } }
+
+priv fn App.notes_of(s: App, section: str, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.panel.notes.list.len() { let n: view LineNote = s.panel.notes.list[i]; if n.section == section && n.path == path && s.note_shown(n) { out.push(i) } }
+    out
+}
+
+pub fn App.note_open(s: App, section: str, path: str) -> Option<u64> {
+    for i in s.notes_of(section, path) { if s.panel.notes.list[i].open { return .Some(i) } }
+    .None
+}
+
+/// The name of the place under a line.
+pub fn note_slot(section: str, old: bool, line: i64) -> str { if section.starts_with("file:") { "annotation-$line" } else if old { "annotation-deletions-$line" } else { "annotation-additions-$line" } }
+
+priv fn App.hung_want(s: App, section: str, path: str) -> Vec<Hung> {
+    let out: Vec<Hung> = []
+    for i in s.notes_of(section, path) {
+        let n: view LineNote = s.panel.notes.list[i]
+        let had = false
+        for h in out { if h.line == n.to && h.old == n.to_old { had = true } }
+        if had { continue }
+        out.push(Hung { old: n.to_old, line: n.to, tall: s.panel.notes.talls.lookup("$path|${note_slot(section, n.to_old, n.to)}") ?? if n.open { 150u32 } else { 48u32 } })
+    }
+    out
+}
+
+priv fn same_hung(a: Vec<Hung>, b: Vec<Hung>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].old != b[i].old || a[i].line != b[i].line || a[i].tall != b[i].tall { return false } }
+    true
+}
+
+pub fn hung_at(list: Vec<Hung>, old: bool, line: i64) -> u32 {
+    for h in list { if h.line == line && h.old == old { return h.tall } }
+    0u32
+}
+
+/// What hangs under a row of the changes. Side by side, both sides leave the same room.
+pub fn Changed.hung_tall(f: Changed, i: u64, two: bool) -> u32 {
+    if f.hung.is_empty() { return 0u32 }
+    if two {
+        if i >= f.pairs.len() { return 0u32 }
+        let p = f.pairs[i]
+        let a = if p.left.to_u64() < f.lines.len() && f.lines[p.left.to_u64()].kind != '@' { hung_at(f.hung, true, f.lines[p.left.to_u64()].old.to_i64()) } else { 0u32 }
+        let b = if p.right.to_u64() < f.lines.len() && f.lines[p.right.to_u64()].kind != '@' { hung_at(f.hung, false, f.lines[p.right.to_u64()].new.to_i64()) } else { 0u32 }
+        return if a > b { a } else { b }
+    }
+    if i >= f.lines.len() { return 0u32 }
+    let l = f.lines[i]
+    if l.kind == '@' { return 0u32 }
+    let a = if l.kind == '+' { 0u32 } else { hung_at(f.hung, true, l.old.to_i64()) }
+    let b = if l.kind == '-' { 0u32 } else { hung_at(f.hung, false, l.new.to_i64()) }
+    a + b
+}
+
+pub fn Changed.hang(mut f: Changed, want: Vec<Hung>, two: bool) -> bool {
+    if same_hung(f.hung, want) { return false }
+    let rows = f.tops.len() - 1
+    let was: Vec<u32> = []
+    for i in 0..rows { was.push(f.hung_tall(i, two)) }
+    f.hung = want.clone()
+    let less: u32 = 0u32
+    let plus: u32 = 0u32
+    for i in 0..rows { less += was[i]; plus += f.hung_tall(i, two); f.tops[i + 1] = f.tops[i + 1] + plus - less }
+    true
+}
+
+/// Makes room for the notes of an open file, or takes it back.
+pub fn App.sheet_hang(mut s: App, i: u64) {
+    let path = s.panel.files.sheets[i].path.clone()
+    let want = s.hung_want("file:$path", path)
+    if same_hung(s.panel.files.sheets[i].hung, want) { return }
+    let less: u32 = 0u32
+    let plus: u32 = 0u32
+    for k in 1..s.panel.files.sheets[i].tops.len() {
+        less += hung_at(s.panel.files.sheets[i].hung, false, k.to_i64())
+        plus += hung_at(want, false, k.to_i64())
+        s.panel.files.sheets[i].tops[k] = s.panel.files.sheets[i].tops[k] + plus - less
+    }
+    s.panel.files.sheets[i].hung = move want
+    s.panel.files.version += 1
+}
+
+/// The same for the changes, and marks the lines a note is being written on.
+pub fn App.diff_hang(mut s: App) {
+    if s.panel.notes.list.is_empty() { let any = false; for f in s.panel.diff.files { if !f.hung.is_empty() { any = true } }; if !any { return } }
+    let (section, _) = s.diff_section()
+    for i in 0..s.panel.diff.files.len() {
+        if !s.panel.diff.files[i].here { continue }
+        let path = s.panel.diff.files[i].path.clone()
+        let two = s.panel.diff.split && !s.panel.diff.files[i].one_sided()
+        let want = s.hung_want(section, path)
+        if s.panel.diff.files[i].hang(want, two) { s.panel.diff.version += 1 }
+        let span: (i64, i64) = (-1, -1)
+        if s.note_open(section, path) is .Some(k) {
+            let n: view LineNote = s.panel.notes.list[k]
+            let a = s.panel.diff.files[i].row_of(n.from_old, n.from, two) ?? std.u64.MAX
+            let b = s.panel.diff.files[i].row_of(n.to_old, n.to, two) ?? std.u64.MAX
+            if a != std.u64.MAX && b != std.u64.MAX { span = (a.to_i64(), b.to_i64()) }
+        }
+        if span.0 != s.panel.diff.files[i].picked.0 || span.1 != s.panel.diff.files[i].picked.1 { s.panel.diff.files[i].picked = span; s.panel.diff.version += 1 }
+    }
+}
+
+/// How a row between `a` and `b` is marked. A note below the last line carries the end of the mark for the text.
+pub fn picked_mark(i: i64, a: i64, b: i64, text: bool, hangs: bool) -> str {
+    if a < 0 || i < a || i > b { return "" }
+    let first = i == a
+    let last = i == b && !(text && hangs)
+    " data-selected-line=\"${if first && last { "single" } else if first { "first" } else if last { "last" } else { "" }}\""
+}
+
+pub fn put_hung(mut g: std.bytes.Bytes, mut c: std.bytes.Bytes, key: str, slot: str, mark: str) {
+    g.push_str("<div data-k=\"$key-g\" data-gutter-buffer=\"annotation\" data-buffer-size=\"1\" style=\"grid-row: span 1;\"$mark></div>")
+    c.push_str("<div data-k=\"$key-n\" data-line-annotation=\"0,$key\"$mark><div data-annotation-content>${if slot.is_empty() { "" } else { "<slot name=\"$slot\"></slot>" }}</div></div>")
+}
+
+/// The notes themselves, for the places their rows leave.
+pub fn App.v_notes(s: App, section: str, path: str) -> str {
+    let file = section.starts_with("file:")
+    let done: Vec<str> = []
+    let out = ""
+    let all = s.notes_of(section, path)
+    for i in all {
+        let slot = note_slot(section, s.panel.notes.list[i].to_old, s.panel.notes.list[i].to)
+        if done.contains(slot) { continue }
+        done.push(slot.clone())
+        let body = ""
+        let open = false
+        for k in all {
+            let n: view LineNote = s.panel.notes.list[k]
+            if note_slot(section, n.to_old, n.to) != slot { continue }
+            if n.open {
+                open = true
+                body.push(p_gaps_note_draft("Comment on lines ${n.range}", s.panel.notes.text, s.v_ear("panel-note-text", p_work_c_mic(), false), "@").replace("data-mark=\"@\"", if s.panel.notes.text.trim().is_empty() && !s.ear_waits("panel-note-text") { "disabled=\"\"" } else { "" }))
+            } else { body.push(p_gaps_note_said(n.text, n.id)) }
+        }
+        out.push("<div slot=\"$slot\" data-k=\"$slot\" data-note-slot=\"${esc(path)}|$slot\"><div class=\"${if open || file { "py-1" } else { "divide-y divide-border/30 border-y border-border/30" }}\">$body</div></div>")
+    }
+    out
+}
+
+/// Where the text of a file is parted by notes: how far down, and how tall. The field over it has no such gaps.
+pub fn Sheet.gaps(f: Sheet) -> str {
+    let out = ""
+    let sum: i64 = 0
+    for k in 1..f.tops.len() {
+        let tall = hung_at(f.hung, false, k.to_i64()).to_i64()
+        if tall == 0 { continue }
+        sum += tall
+        out.push("${if out.is_empty() { "" } else { ";" }}$k ${f.tops[k].to_i64() - sum} $tall")
+    }
+    out
+}
+
+// What a note quotes
+
+priv fn patch_head(list: Vec<Line>) -> str {
+    let (o, n): (i64, i64) = (0, 0)
+    for l in list { if l.kind != '+' { o += 1 }; if l.kind != '-' { n += 1 } }
+    let (at, to) = (list[0].old.to_i64(), list[0].new.to_i64())
+    if o == 0 { at -= 1 }
+    if n == 0 { to -= 1 }
+    "@@ -$at,$o +$to,$n @@"
+}
+
+priv fn number_of(l: Line) -> i64 { if l.kind == '-' { l.old.to_i64() } else { l.new.to_i64() } }
+
+/// Lines `a..=b` of the changes as a patch of their own. Lines that do not follow each other get a head of their own.
+pub fn Changed.excerpt(f: Changed, a: u64, b: u64) -> str {
+    let out = ""
+    let run: Vec<Line> = []
+    let body = ""
+    for i in a..b + 1 {
+        if i >= f.lines.len() || f.lines[i].kind == '@' { continue }
+        let l = f.lines[i]
+        if !run.is_empty() {
+            let p = run[run.len() - 1]
+            if l.old != p.old + (if p.kind == '+' { 0u32 } else { 1u32 }) || l.new != p.new + (if p.kind == '-' { 0u32 } else { 1u32 }) {
+                out.push("${patch_head(run)}\n$body\n")
+                run = []
+                body = ""
+            }
+        }
+        if !body.is_empty() { body.push("\n") }
+        body.push(if l.kind == '+' { "+" } else if l.kind == '-' { "-" } else { " " })
+        body.push(f.said_line(i))
+        run.push(l)
+    }
+    if run.is_empty() { return out }
+    "$out${patch_head(run)}\n$body"
+}
+
+/// `+12 to +15` when all lines were added, `12` or `9 to 14` otherwise, and only how many when the numbers run backwards.
+pub fn Changed.range_name(f: Changed, a: u64, b: u64) -> str {
+    let n: i64 = 0
+    let one = true
+    for i in a..b + 1 { if f.lines[i].kind == '@' { continue }; n += 1; if f.lines[i].kind != f.lines[a].kind { one = false } }
+    let (x, y) = (number_of(f.lines[a]), number_of(f.lines[b]))
+    if x > y { return if n == 1 { "line" } else { "$n lines" } }
+    let m = if one && f.lines[a].kind == '+' { "+" } else if one && f.lines[a].kind == '-' { "-" } else { "" }
+    if x == y { "$m$x" } else { "$m$x to $m$y" }
+}
+
+/// The name of a chip: the file, and its lines.
+pub fn note_label(path: str, range: str) -> str {
+    let old = range.starts_with("-")
+    let bare = range.replace("+", "").replace("-", "")
+    let digits = !bare.is_empty() && bare.byte(0) >= '0' && bare.byte(0) <= '9' && !bare.ends_with("lines")
+    "${base_of(path)} ${if digits { "L${bare.replace(" to ", " to L")}${if old { " (before)" } else { "" }}" } else { range }}"
+}
+
+/// The language a quote is coloured with.
+pub fn note_fence(path: str) -> str {
+    let name = lower(base_of(path))
+    let dot = name.rfind(".") ?? return "text"
+    if dot + 1 >= name.len() { return "text" }
+    let end: str = name[dot + 1..name.len()].clone()
+    if end.contains(" ") || end.contains("`") { "text" } else { end }
+}
+
+/// No longer than `most` letters, and says when it was cut.
+pub fn clamped(t: str, most: u64) -> str {
+    if t.len() <= most { return t.clone() }
+    let mark = "\n… truncated …"
+    let end = most - mark.len()
+    while end > 0 && t.byte(end) >= 128 && t.byte(end) < 192 { end -= 1 }
+    let one: str = t[0..end].clone()
+    "$one$mark"
+}
+
+pub fn LineNote.record(n: LineNote, a: i64, b: i64) -> str {
+    let file = n.section.starts_with("file:")
+    let title = if file { if n.text.is_empty() { "File excerpt" } else { "File comment" } } else { n.title.clone() }
+    "{\"version\":1,\"contextId\":${quote(n.id)},\"kind\":\"review-comment\",\"label\":${quote(note_label(n.path, n.range))},\"sectionId\":${quote(n.section)},\"sectionTitle\":${quote(title)},\"filePath\":${quote(n.path)},\"startIndex\":$a,\"endIndex\":$b,\"rangeLabel\":${quote(n.range)},\"text\":${quote(clamped(n.text, 16000))},\"diff\":${quote(clamped(n.diff, 32000))},\"fenceLanguage\":${quote(if file { note_fence(n.path) } else { "diff" })}}"
+}
+
+/// Where a line stands among the lines of its patch.
+priv fn Changed.nth(f: Changed, i: u64) -> i64 { let n: i64 = 0; for k in 0..i { if f.lines[k].kind != '@' { n += 1 } }; n }
+
+// Making one
+
+priv fn App.note_id(mut s: App) -> str { s.panel.notes.count += 1; "review-comment_file-comment-${s.now}-${s.panel.notes.count}" }
+
+priv fn file_range(a: i64, b: i64) -> str { if a == b { "L$a" } else { "L$a to L$b" } }
+
+priv fn Sheet.between(f: Sheet, a: i64, b: i64) -> str {
+    let out = ""
+    for k in a..b + 1 { if k < 1 || k.to_u64() > f.lines.len() { continue }; if k > a { out.push("\n") }; out.push(f.lines[(k - 1).to_u64()]) }
+    out
+}
+
+priv fn App.note_drop_open(mut s: App) {
+    if s.pages.work.ear.field == "panel-note-text" && !s.menus.mic.state.is_empty() { let _ = s.mic_event("menus-mic-off", "", ""); s.pages.work.ear = Ear.new() }
+    let here = s.open.clone()
+    s.panel.notes.list.retain { n => !n.open || n.thread != here }
+    s.panel.notes.text = ""
+    s.panel.files.version += 1
+    s.panel.diff.version += 1
+}
+
+/// A note is begun on lines `a` to `b` of the file in front, or of a file of the changes.
+priv fn App.note_begin(mut s: App, path: str, a: (i64, bool), b: (i64, bool), quoted: bool) {
+    let made = LineNote { id: s.note_id(), thread: s.open.clone(), section: "", title: "", path: path.clone(), from: a.0, from_old: a.1, to: b.0, to_old: b.1, text: "", open: true, range: "", diff: "" }
+    if s.panel_tab() == "diff" {
+        let (section, title) = s.diff_section()
+        made.section = section
+        made.title = title
+        for f in s.panel.diff.files {
+            if f.path != path { continue }
+            let x = f.row_of(a.1, a.0, false) ?? return
+            let y = f.row_of(b.1, b.0, false) ?? return
+            if x > y { let c = x; x = y; y = c; made.from = b.0; made.from_old = b.1; made.to = a.0; made.to_old = a.1 }
+            made.range = f.range_name(x, y)
+            made.diff = f.excerpt(x, y)
+        }
+    } else {
+        let i = s.sheet_now()
+        if i == std.u64.MAX || s.panel.files.sheets[i].path != path { return }
+        if made.from > made.to { let c = made.from; made.from = made.to; made.to = c }
+        made.section = "file:$path"
+        made.range = file_range(made.from, made.to)
+    }
+    if quoted { s.note_send(made); return }
+    s.note_drop_open()
+    s.panel.notes.list.push(made)
+    s.dom.tell('J', "panel-note-open", "")
+}
+
+/// The chip of a note, or of lines without one. A click shows what the agent will read.
+pub fn note_chip(raw: str, label: str, id: str, bare: bool) -> str {
+    p_menus_token(raw, "${if bare { "File excerpt" } else { "Review comment" }}, $label. Show details", "--context-chip-accent:var(--context-chip-review-comment)", icon(if bare { "quote" } else { "message-circle" }, ""), label).replace("data-act=\"menus-none\"", "data-act=\"menu-note\" data-id=\"${esc(id)}\"")
+}
+
+/// Puts a note into the message: its chip in the box, and its lines with what the agent will read.
+priv fn App.note_send(mut s: App, move n: LineNote) {
+    n.open = false
+    let (a, b) = (n.from - 1, n.to - 1)
+    if n.section.starts_with("file:") { let i = s.sheet_now(); if i != std.u64.MAX { n.diff = s.panel.files.sheets[i].between(n.from, n.to) } }
+    else { for f in s.panel.diff.files { if f.path == n.path { if f.row_of(n.from_old, n.from, false) is .Some(x) { a = f.nth(x) }; if f.row_of(n.to_old, n.to, false) is .Some(y) { b = f.nth(y) } } } }
+    s.menus.fill.refs.push(n.record(a, b))
+    let label = note_label(n.path, n.range).replace("[", " ").replace("]", " ")
+    let raw = "[$label](t3-context://v1/review-comment/${n.id})"
+    let bare = n.section.starts_with("file:") && n.text.is_empty()
+    let chip = note_chip(raw, label, n.id, bare)
+    if !n.text.is_empty() { s.panel.notes.list.push(move n) }
+    s.dom.tell('J', "put-all", "[{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(chip)}}]")
+}
+
+priv fn App.note_done(mut s: App, bare: bool) {
+    let i: u64 = 0
+    while i < s.panel.notes.list.len() && !(s.panel.notes.list[i].open && s.panel.notes.list[i].thread == s.open) { i += 1 }
+    if i == s.panel.notes.list.len() { return }
+    let said = s.panel.notes.text.trim().clone()
+    if said.is_empty() && !bare { return }
+    let n = s.panel.notes.list.remove(i) ?? return
+    n.text = said
+    s.note_drop_open()
+    s.note_send(move n)
+}
+
+/// Lines were typed or taken out above a note, or around it: it stays with its line.
+pub fn App.notes_shift(mut s: App, path: str, row: i64, gone: i64, now: i64) {
+    let section = "file:$path"
+    for n in mut s.panel.notes.list {
+        if n.section != section { continue }
+        let at = n.to - 1
+        if at < row { continue }
+        let to = if at >= row + gone { at + now - gone } else if at < row + now { at } else { row + now - 1 }
+        let size = n.to - n.from
+        n.to = if to < 0 { 1 } else { to + 1 }
+        n.from = if n.to - size < 1 { 1 } else { n.to - size }
+    }
+}
+
+/// The changes were read again: notes go where their lines are now.
+pub fn App.notes_follow(mut s: App) {
+    if s.panel.notes.list.is_empty() { return }
+    let (section, _) = s.diff_section()
+    for k in 0..s.panel.notes.list.len() {
+        if s.panel.notes.list[k].section != section { continue }
+        let n = s.panel.notes.list[k].clone()
+        for f in s.panel.diff.files {
+            if f.path != n.path || !f.here { continue }
+            let at = f.row_of(n.from_old, n.from, false) ?? 0
+            let end = f.row_of(n.to_old, n.to, false) ?? 0
+            if end >= at && f.row_of(n.from_old, n.from, false) is .Some(_) && bare_patch(f.excerpt(at, end)) == bare_patch(n.diff) { continue }
+            let want = bare_patch(n.diff)
+            let size = want.split("\n").len()
+            let best = std.u64.MAX
+            for i in 0..f.lines.len() {
+                if i + size > f.lines.len() || f.lines[i].kind == '@' { continue }
+                let off = if i > at { i - at } else { at - i }
+                if best != std.u64.MAX { let had = if best > at { best - at } else { at - best }; if off >= had { continue } }
+                if bare_patch(f.excerpt(i, i + size - 1)) == want { best = i }
+            }
+            if best == std.u64.MAX { continue }
+            let (x, y) = (f.lines[best], f.lines[best + size - 1])
+            n.from_old = x.kind == '-'; n.from = if x.kind == '-' { x.old.to_i64() } else { x.new.to_i64() }
+            n.to_old = y.kind == '-'; n.to = if y.kind == '-' { y.old.to_i64() } else { y.new.to_i64() }
+            n.range = f.range_name(best, best + size - 1)
+            n.diff = f.excerpt(best, best + size - 1)
+            let record = n.record(f.nth(best), f.nth(best + size - 1))
+            for r in mut s.menus.fill.refs { if field(r, "contextId") == n.id { r = record.clone() } }
+        }
+        s.panel.notes.list[k] = move n
+    }
+}
+
+priv fn bare_patch(t: str) -> str {
+    let out = ""
+    for l in t.split("\n") { if !l.starts_with("@@") { out.push("${if out.is_empty() { "" } else { "\n" }}$l") } }
+    out
+}
+
+// Events
+
+priv fn note_end(value: str, at: u64) -> (i64, bool) { let bits = value.split(" "); if at + 1 >= bits.len() { (0, false) } else { (bits[at].parse_i64() ?? 0, bits[at + 1] == "deletions") } }
+
+pub fn App.note_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        // `value` is where the pointer went down and where it was let go: a line and its side, twice.
+        "panel-note" => { let (a, b) = (note_end(value, 0), note_end(value, 2)); if a.0 > 0 && b.0 > 0 { s.note_begin(id, a, b, false) } },
+        "panel-note-text" => { let was = s.panel.notes.text.trim().is_empty(); s.panel.notes.text = value.clone(); if was != value.trim().is_empty() { s.panel.files.version += 1; s.panel.diff.version += 1 } },
+        "panel-note-off" => s.note_drop_open(),
+        "panel-note-add" | "panel-note-quote" => {
+            // What is still being said belongs to the note.
+            if s.ear_waits("panel-note-text") { s.pages.work.ear.then = name.clone(); if s.menus.mic.state == "on" { let _ = s.mic_event("menus-mic", "", "") }; return true }
+            s.note_done(name == "panel-note-quote")
+        },
+        "panel-note-gone" => { s.panel.notes.list.retain { n => n.id != id }; s.panel.files.version += 1; s.panel.diff.version += 1; s.dom.tell('J', "panel-note-cut", id) },
+        "panel-note-tall" => { let tall = (value.parse_i64() ?? 0).to_u32(); if tall > 0u32 { s.panel.notes.talls.insert(id.clone(), tall) } },
+        "panel-note-pick" => { let bits = value.split(" "); if bits.len() == 2 { s.panel.notes.picked = (bits[0].parse_i64() ?? 0, bits[1].parse_i64() ?? 0); s.dom.tell('J', "panel-note-bar", p_gaps_note_bar()) } },
+        "panel-note-begin" | "panel-note-cite" => {
+            let i = s.sheet_now()
+            let (a, b) = s.panel.notes.picked
+            if i == std.u64.MAX || a < 1 || b < a { return true }
+            let path = s.panel.files.sheets[i].path.clone()
+            s.dom.tell('J', "panel-note-clear", "")
+            s.note_begin(path, (a, false), (b, false), name == "panel-note-cite")
+        },
+        _ => { return false },
+    }
+    true
+}
+
+// What a chip carries
+
+/// The lines of a note, small and only to read.
+pub fn v_note_code(name: str, text: str) -> str {
+    let lines = text.split("\n")
+    let x = syntax.start(lexer_for(lang_of(name)))
+    let gl = std.bytes.Bytes.new()
+    let cl = std.bytes.Bytes.new()
+    let spans: Vec<syntax.Span> = []
+    let n = if lines.len() > 1500 { 1500 } else { lines.len() }
+    for k in 0..n {
+        put_number(mut gl, "context", (k + 1).to_u32(), "")
+        spans.clear()
+        syntax.lex_line(mut x, lines[k], mut spans)
+        cl.push_str("<div data-line=\"${k + 1}\" data-line-type=\"context\">")
+        put_code(mut cl, lines[k], spans, [])
+        cl.push_str("</div>")
+    }
+    let wide = "$n".len()
+    "<div class=\"flex h-64 min-h-0 flex-col overflow-hidden rounded-md border border-border\"><div class=\"diff-render-surface [--code-background:var(--background)] outline-none file-preview-virtualizer min-h-0 flex-1 overflow-auto\" tabindex=\"-1\"><diffs-container style=\"display:block\"><x-shade><pre data-file data-overflow=\"wrap\" style=\"--diffs-min-number-column-width-default: ${wide}ch\"><code data-code><div data-gutter style=\"grid-row: span $n\">${gl.to_str() ?? ""}</div><div data-content style=\"grid-row: span $n\">${cl.to_str() ?? ""}</div></code></pre></x-shade></diffs-container></div></div>"
+}
+
+/// The card a chip opens, over it and in its middle.
+pub fn App.v_note_card(s: App) -> str {
+    let r = ""
+    for one in s.menus.fill.refs { if field(one, "contextId") == s.kit.about { r = one.clone() } }
+    if r.is_empty() { r = s.record(s.kit.about) }
+    if r.is_empty() { return "" }
+    let (path, range, words, code) = (field(r, "filePath"), field(r, "rangeLabel"), field(r, "text"), field(r, "diff"))
+    let fence = field(r, "fenceLanguage")
+    let file = field(r, "sectionId").starts_with("file:")
+    let m: view Menus = s.menus
+    let left = m.ax + m.aw / 2 - 19200
+    if left > m.wide - 500 - 38400 { left = m.wide - 500 - 38400 }
+    if left < 500 { left = 500 }
+    let up = m.ay > m.tall / 2
+    let style = "position:fixed;left:${px(left)};width:384px;${if up { "bottom:${px(m.tall - m.ay + 400)}" } else { "top:${px(m.ay + m.ah + 400)}" }};--available-height:${px(if up { m.ay - 900 } else { m.tall - m.ay - m.ah - 900 })};--available-width:${px(m.wide - 1000)}"
+    if field(r, "kind") == "terminal" { return v_term_card(style, r) }
+    if field(r, "kind") == "preview-annotation" { return s.v_marks_card(style, r) }
+    let kind = if file && words.is_empty() { "File excerpt" } else { "Review comment" }
+    p_gaps_note_card(style, "$kind, ${field(r, "label")}", path, "${field(r, "sectionTitle")} · $range",
+        if words.trim().is_empty() { "" } else { "<div class=\"chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word] text-sm leading-relaxed text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]\">${render_said(words.trim())}</div>" },
+        if code.trim().is_empty() { "" } else { v_note_code(if file || (!fence.is_empty() && fence != "diff") { path } else { "review.diff" }, code) })
+}

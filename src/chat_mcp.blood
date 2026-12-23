@@ -1,0 +1,175 @@
+/// Signing in an MCP server from the notice that says it needs one: the words on the row, the card when an agent
+/// just added the server for the reader, and the window where the address of the last page is pasted back.
+namespace hemo
+
+pub struct McpIn {
+    /// How far the open sign-in is: "starting", "ready", "finishing" or "failed"; empty when none is open.
+    phase: str, server: str, ids: str, url: str, typed: str, wrong: str
+    /// Until when the copy button shows its check mark.
+    copied: i64
+    /// Counts attempts, so an answer that comes after a close changes nothing.
+    turn: u64
+    /// When a server was signed in from a thread, by the environment's clock.
+    done: Map<str, i64>
+    /// What this machine gives its agents: asked for once a card is there. Icon, address and sign-in by name.
+    asked: bool, gate: bool, list: Map<str, str>
+}
+
+pub fn McpIn.new() -> McpIn { McpIn { phase: "", server: "", ids: "", url: "", typed: "", wrong: "", copied: 0, turn: 0, done: Map.new(), asked: false, gate: false, list: Map.new() } }
+
+pub const INLINE_BTN: str = "inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 [text-align:var(--inline-button-text-align,center)] [white-space:var(--inline-button-white-space,nowrap)] hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64 text-foreground"
+
+priv fn mcp_btn(act: str, id: str, label: str, body: str) -> str { "<button type=\"button\" data-slot=\"inline-button\" class=\"$INLINE_BTN\" aria-label=\"${esc(label)}\" data-act=\"$act\" data-id=\"${esc(id)}\">$body</button>" }
+
+/// The server a notice is about, and whether an agent just added it. None when nothing can be signed in from here.
+priv fn mcp_notice(raw: str) -> Option<(str, bool)> {
+    let about = inner(raw, "mcpSignIn")
+    if about.is_empty() || field(raw, "providerThreadId").is_empty() { return .None }
+    .Some((field(about, "server"), inner(about, "requested") == "true"))
+}
+
+/// True when the notice asks for the card and not for a row.
+pub fn mcp_card(raw: str) -> bool { mcp_notice(raw) is .Some((_, true)) }
+
+pub fn mcp_row(raw: str) -> bool { mcp_notice(raw) is .Some(_) }
+
+/// A sign-in counts for the notices before it; a newer one means the server needs another.
+priv fn McpIn.signed(m: McpIn, thread: str, server: str, said: i64) -> bool { let at = m.done.get("$thread\n$server") ?? 0; at > 0 && said <= at }
+
+/// True for a server this machine or one of its projects gives to agents.
+pub fn mcp_ours(servers: str, projects: str, name: str) -> bool {
+    for (k, _) in json_each(servers) { if k == name { return true } }
+    for (_, p) in json_each(projects) { for (k, v) in json_each(inner(p, "mcpServers")) { if k == name && !field(v, "transport").is_empty() { return true } } }
+    false
+}
+
+priv fn mcp_named(list: str, name: str) -> bool { for m in members(list) { if m == name { return true } }; false }
+
+priv fn mcp_with(list: str, name: str) -> str {
+    let all: Vec<str> = []
+    for m in members(list) { if m != name { all.push(quote(m)) } }
+    all.push(quote(name))
+    "[${std.text.join(all, ",")}]"
+}
+
+/// What stands beside the words of a notice: the sign-in, and how to stop being asked.
+pub fn App.v_mcp_acts(s: App, id: str, raw: str) -> str {
+    let .Some((server, _)) = mcp_notice(raw) else { return "" }
+    if s.talk.mcp.signed(field(raw, "threadId"), server, iso_ms(field(raw, "updatedAt"))) { return "<span class=\"shrink-0 text-sm text-success-foreground\">Signed in</span>" }
+    let off = s.set_raw("s:disabledAgentMcpServers")
+    let own = !mcp_ours(s.set_raw("s:mcpServers"), s.set_raw("s:projectSettingsOverrides"), server)
+    if own && mcp_named(off, server) { return "<span class=\"shrink-0 text-sm text-muted-foreground\">Turned off</span>" }
+    let out = mcp_btn("talk-mcp-in", id, "Sign in to $server", "Sign in")
+    // A name with a dot in it cannot be turned off for Codex.
+    if own && !server.contains(".") { out.push(mcp_btn("talk-mcp-off", server, "Turn off $server for agents in T3 Code", "Turn off")) }
+    else if !mcp_named(s.set_raw("s:dismissedMcpSignIns"), server) { out.push(mcp_btn("talk-mcp-quiet", server, "Don't ask to sign in to $server again", "Don't ask again")) }
+    out
+}
+
+priv fn App.mcp_icon(s: App, server: str, size: str) -> str {
+    let pic = field(s.talk.mcp.list.get(server) ?? "", "icon")
+    if pic.starts_with("data:image/") { "<img src=\"${esc(pic)}\" alt=\"\" class=\"shrink-0 rounded-sm $size\">" } else { icon("globe", "shrink-0 text-muted-foreground $size") }
+}
+
+/// The sign-in that finishes a server an agent just added.
+pub fn App.v_mcp_card(s: App, id: str, raw: str) -> str {
+    let .Some((server, _)) = mcp_notice(raw) else { return "" }
+    let known = s.talk.mcp.list.get(server) ?? ""
+    let signed = s.talk.mcp.signed(field(raw, "threadId"), server, iso_ms(field(raw, "updatedAt"))) || (s.talk.mcp.gate && field(known, "signIn") == "signed-in")
+    if signed {
+        let said = "<span class=\"flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground\"><span class=\"truncate\">Signed in to ${esc(server)}</span>${icon("check", "size-3.5 shrink-0 text-success-foreground")}</span>"
+        return "<div data-v2-item-type=\"system_notice\" class=\"$LINE rounded-md py-0.5\">${bar(s.mcp_icon(server, "size-4"), said, "", false, "")}</div>"
+    }
+    let about = field(known, "summary")
+    let low = if about.is_empty() { "" } else { "<p dir=\"auto\" class=\"truncate text-xs text-muted-foreground\">${esc(about)}</p>" }
+    "<div data-v2-item-type=\"system_notice\" class=\"flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4\"><div class=\"flex min-w-0 items-center gap-3\"><span class=\"flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background\">${s.mcp_icon(server, "size-5")}</span><div class=\"flex min-w-0 flex-1 flex-col gap-0.5\"><p class=\"truncate text-sm font-medium text-foreground\">Sign in to ${esc(server)}</p>$low</div>${v_button("default:xs", "talk-mcp-in", id, "", "Sign in").replace("class=\"", "class=\"shrink-0 ")}</div><p class=\"text-sm text-muted-foreground\">The agent needs this sign-in to use the server. You'll finish it in your browser.</p></div>"
+}
+
+/// The window: approve in the browser, then paste the address it ended on.
+pub fn App.v_mcp_layer(s: App) -> str {
+    let m: view McpIn = s.talk.mcp
+    let body = ""
+    if m.phase == "starting" { body.push("<p class=\"text-sm text-muted-foreground\">Starting the sign-in…</p>") }
+    if !m.url.is_empty() {
+        let copy = if m.copied > s.now { icon("check", "") } else { icon("copy", "") }
+        body.push("<div class=\"grid gap-4\"><div class=\"flex flex-wrap gap-2\">${v_button("outline:sm", "menus-mcp-page", "", "", "${icon("external-link", "")}Open sign-in page")}${v_button("ghost:sm", "menus-mcp-copy", "", "", "${copy}Copy link")}</div>")
+        body.push("<label class=\"grid gap-1.5 text-sm\">Address of the page your browser opened<span data-slot=\"input-control\" class=\"${esc(css("input_box_big"))}\"><input data-slot=\"input\" data-k=\"in:mcp\" data-input=\"menus-mcp-text\" inputmode=\"url\" autocomplete=\"off\" spellcheck=\"false\" maxlength=\"16384\" class=\"${esc(css("input_big"))}\"${if m.phase == "finishing" { " disabled=\"\"" } else { "" }} value=\"${esc(m.typed)}\"></span></label></div>")
+    }
+    if m.phase == "failed" { body.push("<p role=\"alert\" class=\"mt-3 text-sm text-destructive-foreground\">${esc(m.wrong)}</p>") }
+    let go = if m.url.is_empty() && m.phase == "failed" { v_button("default:default", "menus-mcp-again", "", "", "Try again") } else { v_button("default:default", "menus-mcp-send", "", if m.url.is_empty() || m.phase == "finishing" || m.typed.trim().is_empty() { "disabled=\"\"" } else { "" }, "Finish sign-in") }
+    let html = v_form("Sign in to ${m.server}", "Approve access in your browser. It then opens a page that may not load: copy that page's address and paste it here.", body, "${v_button("outline:default", "layer-close", "", "", "Cancel")}$go")
+    html.replace(" sm:max-w-md\"", "\"").replace("data-submit=\"menus-sure\"", "data-submit=\"menus-mcp-send\"").replace("border-t bg-muted/72 py-4", "py-4")
+}
+
+// What the reader did
+
+pub fn App.mcp_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "talk-mcp-in" => {
+            let raw = s.fact_raw(id)
+            let .Some((server, _)) = mcp_notice(raw) else { return true }
+            s.talk.mcp.server = server.clone()
+            s.talk.mcp.ids = "\"threadId\":${quote(field(raw, "threadId"))},\"providerThreadId\":${quote(field(raw, "providerThreadId"))},\"server\":${quote(server)}"
+            s.mcp_begin()
+        },
+        "menus-mcp-again" => s.mcp_begin(),
+        "menus-mcp-page" => s.dom.tell('J', "talk-open", s.talk.mcp.url),
+        "menus-mcp-copy" => { s.dom.tell('Y', s.talk.mcp.url, ""); s.talk.mcp.copied = s.now + 2000 },
+        "menus-mcp-text" => { s.talk.mcp.typed = value.clone() },
+        "menus-mcp-send" => {
+            let m: view McpIn = s.talk.mcp
+            if m.typed.trim().is_empty() || m.url.is_empty() || m.phase == "finishing" { return true }
+            let _ = s.ask("talk:mcp:end:${m.turn}", "provider.mcpSignIn.complete", "{${m.ids},\"callbackUrl\":${quote(m.typed.trim())}}")
+            s.talk.mcp.phase = "finishing"
+        },
+        "talk-mcp-off" => { let next = mcp_with(s.set_raw("s:disabledAgentMcpServers"), id); let _ = s.ask("talk:mcp:set", "server.updateSettings", "{\"patch\":{\"disabledAgentMcpServers\":$next}}") },
+        "talk-mcp-quiet" => { let next = mcp_with(s.set_raw("s:dismissedMcpSignIns"), id); let _ = s.ask("talk:mcp:set", "server.updateSettings", "{\"patch\":{\"dismissedMcpSignIns\":$next}}") },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn App.mcp_begin(mut s: App) {
+    s.talk.mcp.turn += 1
+    s.talk.mcp.phase = "starting"
+    s.talk.mcp.url = ""
+    s.talk.mcp.typed = ""
+    s.talk.mcp.wrong = ""
+    s.menus_open("menus:mcp", "")
+    s.menus.focus = ""
+    let _ = s.ask("talk:mcp:start:${s.talk.mcp.turn}", "provider.mcpSignIn.start", "{${s.talk.mcp.ids}}")
+}
+
+// What the server said
+
+/// A card shows the icon and address of its server, which only this list has.
+pub fn App.mcp_wants(mut s: App) {
+    if s.talk.mcp.asked { return }
+    s.talk.mcp.asked = true
+    let _ = s.ask("talk:mcp:list", "mcpGateway.servers", "{}")
+}
+
+/// An answer: how the sign-in goes on, the list of servers, or nothing to do.
+pub fn App.mcp_ended(mut s: App, what: str, why: str, gave: str) {
+    if what == "list" {
+        if !why.is_empty() { return }
+        s.talk.mcp.gate = inner(gave, "enabled") == "true"
+        for m in members(inner(gave, "servers")) { s.talk.mcp.list.insert(field(m, "name"), m.clone()) }
+    } else if what == "set" {
+        if !why.is_empty() { s.work_tell("Could not save settings\n$why", "error") }
+    } else {
+        // Closed or begun again since.
+        if !what.ends_with(":${s.talk.mcp.turn}") { return }
+        let open = s.kit.layer == "menus:mcp"
+        if !why.is_empty() { if open { s.talk.mcp.phase = "failed"; s.talk.mcp.wrong = why.clone() }; return }
+        let at = field(gave, "signedInAt")
+        if !at.is_empty() { let k = "${field("{${s.talk.mcp.ids}}", "threadId")}\n${s.talk.mcp.server}"; let was = s.talk.mcp.done.get(k) ?? 0; if iso_ms(at) > was { s.talk.mcp.done.insert(k, iso_ms(at)) } }
+        let url = field(gave, "authorizationUrl")
+        if what.starts_with("start:") && !url.is_empty() { s.talk.mcp.url = url; s.talk.mcp.phase = "ready"; if open { s.menus.focus = "menus-mcp-text" } }
+        else { if open { s.menus_close() }; s.talk.mcp.phase = ""; s.work_tell("Signed in to ${s.talk.mcp.server}", "success"); if what.starts_with("end:") { s.talk.mcp.asked = false; s.mcp_wants() } }
+    }
+    s.mcp_redraw()
+}
+
+/// Notices are drawn again when settings or a sign-in changed what they offer.
+pub fn App.mcp_redraw(mut s: App) { for i in s.items { if i.kind == "system_notice" { s.stale.push(i.id.clone()) } } }

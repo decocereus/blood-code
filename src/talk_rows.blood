@@ -1,0 +1,607 @@
+/// Which rows a thread has besides its messages, and what each one says.
+namespace hemo
+
+/// The items that share one row, and where the next row starts.
+pub struct Stretch { list: Vec<u64>, next: u64 }
+
+priv fn App.sort_at(s: App, i: u64) -> Sort {
+    let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return .Hidden }
+    if s.step_hidden(i) { return .Hidden }
+    // The turn that sent a task off already shows how it went.
+    if s.items[i].kind == "notification" && !f.object.is_empty() && field(f.raw, "runId") != s.items[i].run && field(f.raw, "outcome") == "completed" { return .Hidden }
+    if f.sort is .Agent && s.put_away(s.items[i].run) && f.status != "failed" && f.status != "waiting" { return .Hidden }
+    if f.sort is .Work {
+        let run: view str = s.items[i].run
+        if s.put_away(run) && f.status != "failed" && f.status != "declined" { return .Hidden }
+        if f.status == "idle" || (f.status == "running" && s.ended(run)) { return .Hidden }
+        // A command that ended behind the agent's back is a notice of its own once the turn is over.
+        if f.action == "notice" && s.ended(run) { return .Alone }
+        // A task that has a row of its own does not say again that it was handed over.
+        if f.action == "t3:delegate" && f.status != "failed" && !f.object.is_empty() { for j in 0..s.items.len() { if s.items[j].kind == "subagent" && s.items[j].run == run { if s.talk.facts.get_view(s.items[j].id) is .Some(a) { if a.object == f.object { return .Hidden } } } } }
+    }
+    f.sort
+}
+
+/// Things a finished turn keeps in sight when it is folded.
+pub fn App.talk_stays(s: App, i: u64) -> bool {
+    let it: view Item = s.items[i]
+    let .Some(f) = s.talk.facts.get_view(it.id) else { return false }
+    match f.sort {
+        .Hidden => true,
+        .Asked => true,
+        .Plan => true,
+        .Event => true,
+        // A few subagents stay together for as long as one of them works.
+        .Agent => {
+            if f.status == "failed" || agent_busy(f.status) { return true }
+            let (from, to) = (i, i + 1)
+            while from > 0 && s.items[from - 1].kind == "subagent" && s.items[from - 1].run == it.run { from -= 1 }
+            while to < s.items.len() && s.items[to].kind == "subagent" && s.items[to].run == it.run { to += 1 }
+            if to - from > 3 { return false }
+            for k in from..to { if agent_busy(s.items[k].status) { return true } }
+            false
+        },
+        .Work => false,
+        .Alone => {
+            if it.kind == "compaction" {
+                if !s.squeeze_why(it.run).is_empty() { return true }
+                for j in i + 1..s.items.len() { if s.items[j].kind == "compaction" { return false } }
+                return true
+            }
+            if it.kind == "notification" { return field(f.raw, "runId") == it.run }
+            it.kind == "error" || it.kind == "system_notice" || f.icon == "circle-dot"
+        },
+    }
+}
+
+/// What the agent said right before an answered question stays with it. So does an answer before the reader or a subagent spoke again.
+pub fn App.leads_answer(s: App, i: u64) -> bool {
+    if s.items[i].kind != "assistant_message" { return false }
+    for j in i + 1..s.items.len() {
+        let next: view Item = s.items[j]
+        if next.run != s.items[i].run || next.kind == "assistant_message" { return false }
+        if next.kind == "user_message" { if s.talk_folded(j) { continue }; return s.is_steer(j) && says_much(s.items[i].text) }
+        let .Some(f) = s.talk.facts.get_view(next.id) else { continue }
+        if next.kind == "notification" && field(f.raw, "runId") != next.run { return says_much(s.items[i].text) }
+        let k = s.sort_at(j)
+        if k is .Asked { return true }
+        if !(k is .Hidden) && f.action != "think" { return false }
+    }
+    false
+}
+
+/// Long enough to be an answer, and not a word on what comes next.
+priv fn says_much(text: str) -> bool {
+    let t: str = text.trim().clone()
+    t.len() >= 120 && !(t.len() < 320 && !t.contains("\n\n") && !t.contains("\n- ") && narrates(lower(first_part(t, 60)).replace("’", "'")))
+}
+
+priv const NARRATED: str = "check read look inspect run search edit update fix test verify start open create write build investigate fetch pull push commit wait watch review compare trace find grep scan query continue proceed try clean kill stop"
+
+/// "Let me check", "I'm running": what an agent says between two steps.
+priv fn narrates(said: str) -> bool {
+    let words: Vec<str> = []
+    for w in said.replace(",", " ").replace(".", " ").replace(":", " ").split(" ") { if !w.is_empty() && !(w == "now" && words.is_empty()) { words.push(w.clone()) } }
+    if words.len() < 3 { return false }
+    if words[0] == "let" && words[1] == "me" { return !one_of("know be summarize summarise explain clarify recap answer restate reiterate just briefly take", words[2]) }
+    let at: u64 = if words[0] == "i'll" || words[0] == "i'm" { 1 } else if words[0] == "i" && one_of("will am", words[1]) { 2 } else { return false }
+    while at < words.len() && one_of("now going to still currently", words[at]) { at += 1 }
+    if at == words.len() { return false }
+    let w: str = words[at].clone()
+    if one_of(NARRATED, w) { return true }
+    if !w.ends_with("ing") { return false }
+    let stem: str = w[0..w.len() - 3].clone()
+    one_of(NARRATED, stem) || one_of(NARRATED, "${stem}e") || (stem.len() > 1 && one_of(NARRATED, stem[0..stem.len() - 1].clone()))
+}
+
+/// A turn that only took in what a subagent sent back joins the turn that sent it off, once it is over.
+pub fn App.wakes_join(mut s: App) {
+    let before = ""
+    for i in 0..s.items.len() {
+        if s.items[i].kind == "notification" {
+            if s.woken_by(i, before) is .Some((own, home)) {
+                if (!s.talk.wakes.any { w => w.0 == own }) { s.talk.wakes.push((own.clone(), home.clone())); s.stale.push("turn:$home") }
+                for j in i..s.items.len() { if s.items[j].run == own { s.items[j].run = home.clone() } }
+                before = home.clone()
+                continue
+            }
+        }
+        if s.items[i].kind != "user_message" || !s.is_steer(i) { before = s.items[i].run.clone() }
+    }
+}
+
+/// The turn a notice started and the one it belongs to.
+priv fn App.woken_by(s: App, i: u64, before: str) -> Option<(str, str)> {
+    let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return .None }
+    let own = field(f.raw, "runId")
+    for w in s.talk.wakes { if w.0 == own { return .Some((own, w.1.clone())) } }
+    let at = s.run_at(own)
+    if before.is_empty() || own.is_empty() || own == before || at == std.u64.MAX || s.runs[at].finished == 0 || s.undone(own) || one_of("updated unknown", field(f.raw, "outcome")) { return .None }
+    if s.runs[at].status != "completed" && s.last_run() == own { return .None }
+    let from = inner(f.raw, "source")
+    let kind = field(from, "kind")
+    if kind == "delegated_task" {
+        if f.object.is_empty() { return .None }
+        for id in f.object.split("\n") { if s.sent_off(i, id, "") != before { return .None } }
+        return .Some((own, before.clone()))
+    }
+    let sender = field(f.raw, "sourceRunId")
+    if sender.is_empty() && !f.names.is_empty() { sender = s.sent_off(i, "", f.names) }
+    if kind == "subagent" && sender == before { .Some((own, before.clone())) } else { .None }
+}
+
+/// The turn that last sent off a subagent, by its id or its thread, before item `i`.
+priv fn App.sent_off(s: App, i: u64, id: str, thread: str) -> str {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if s.items[j].kind != "subagent" { continue }
+        if s.talk.facts.get_view(s.items[j].id) is .Some(a) { if if id.is_empty() { field(a.raw, "childThreadId") == thread } else { a.object == id } { return s.items[j].run.clone() } }
+    }
+    ""
+}
+
+/// The turn whose rows a turn's items stand among: its own, or the one it joined.
+pub fn App.home_turn(s: App, run: str) -> str { for w in s.talk.wakes { if w.0 == run { return w.1.clone() } }; run.clone() }
+
+/// The turn the server knows item `i` by. The notice that starts a joined turn stands before everything in it.
+pub fn App.own_turn(s: App, i: u64) -> str {
+    let run: view str = s.items[i].run
+    let j = i + 1
+    while j > 0 && s.items[j - 1].run == run {
+        j -= 1
+        if s.items[j].kind != "notification" { continue }
+        if s.talk.facts.get_view(s.items[j].id) is .Some(f) { let own = field(f.raw, "runId"); if s.home_turn(own) == run { return own } }
+    }
+    run.clone()
+}
+
+/// When an item stopped counting for its turn: a message when it was whole, a step when it began or was cut short.
+priv fn App.counts_to(s: App, i: u64) -> i64 {
+    let it: view Item = s.items[i]
+    if it.kind == "assistant_message" { return std.num.max(it.at, it.end) }
+    let works = if s.talk.facts.get_view(it.id) is .Some(f) { match f.sort { .Event => false, .Agent => false, _ => true } } else { false }
+    if works && (it.status == "interrupted" || it.status == "cancelled") { return std.num.max(it.at, it.end) }
+    it.at
+}
+
+/// How long a turn worked: from the message to the last thing it did. Turns that joined it count, the wait before them does not.
+pub fn App.turn_took(s: App, at: u64) -> i64 {
+    let run: view str = s.runs[at].id
+    let last = s.last_run()
+    let (all, from, to) = (0i64, 0i64, 0i64)
+    let own: str = s.runs[at].id.clone()
+    let reply = s.items.len()
+    for i in 0..s.items.len() { if s.items[i].run == run && s.items[i].kind == "assistant_message" && !s.items[i].text.is_empty() { reply = i } }
+    for i in 0..s.items.len() {
+        let it: view Item = s.items[i]
+        if it.run != run { continue }
+        if it.kind == "notification" {
+            let next = if s.talk.facts.get_view(it.id) is .Some(f) { field(f.raw, "runId") } else { own.clone() }
+            if next != own || from == 0 { all += s.span_of(own, last, from, to); own = next; from = it.at; to = it.at; continue }
+        }
+        if it.kind == "user_message" { if from == 0 && !s.is_steer(i) { from = it.at }; continue }
+        // Agents sent off after the answer do not make the turn longer.
+        if it.kind == "checkpoint" || it.kind == "run_interrupt_request" || (it.kind == "subagent" && i > reply && reply < s.items.len()) { continue }
+        if from == 0 { from = it.at }
+        to = std.num.max(to, s.counts_to(i))
+    }
+    all + s.span_of(own, last, from, to)
+}
+
+/// The newest turn is as long as the server says.
+priv fn App.span_of(s: App, own: str, last: str, from: i64, to: i64) -> i64 {
+    if from == 0 { return 0 }
+    let k = s.run_at(own)
+    if own == last && k != std.u64.MAX && s.runs[k].started > 0 && s.runs[k].finished > 0 { return s.runs[k].finished - s.runs[k].started }
+    if to > from { to - from } else { 0 }
+}
+
+/// What the line over a finished turn says.
+pub fn App.turn_said(s: App, at: u64) -> str {
+    let r: view Run = s.runs[at]
+    let halted = r.status == "interrupted"
+    for i in s.items { if i.kind == "run_interrupt_result" && i.run == r.id { halted = true } }
+    let long = s.turn_took(at)
+    if halted { if long > 0 { "You stopped after ${took(long)}" } else { "You stopped this response" } } else { "Worked for ${took(long)}" }
+}
+
+/// When the message of a turn was sent.
+pub fn App.turn_at(s: App, at: u64) -> i64 { for i in s.items { if i.run == s.runs[at].id && i.at > 0 { return i.at } }; s.runs[at].started }
+
+/// How many subagents of a turn still work.
+pub fn App.turn_agents(s: App, run: str) -> (u64, u64) {
+    let (all, busy) = (0u64, 0u64)
+    for i in s.items { if i.kind == "subagent" && i.run == run { all += 1; if agent_busy(i.status) { busy += 1 } } }
+    (all, busy)
+}
+
+/// True for a running turn whose work the reader put away, which only turns with subagents offer.
+priv fn App.put_away(s: App, run: str) -> bool { s.unfolded.contains("row:working:$run") && !s.ended(run) }
+
+/// True for a notice that starts a turn nobody asked for, which then has its line under it.
+pub fn App.wakes_turn(s: App, i: u64) -> bool {
+    if s.items[i].kind != "notification" { return false }
+    for j in 0..s.items.len() { if s.items[j].run == s.items[i].run && (s.items[j].kind == "user_message" || j < i) { return false } }
+    true
+}
+
+/// The last turn stays open when it was stopped, so the reader sees how far it got.
+pub fn App.talk_unfolds(s: App, run: str) -> bool {
+    let at = s.run_at(run)
+    if at == std.u64.MAX || s.runs[at].status != "interrupted" { return false }
+    for i in at + 1..s.runs.len() { if s.runs[i].status != "queued" && s.runs[i].status != "rolled_back" { return false } }
+    true
+}
+
+pub fn App.turn_open(s: App, run: str) -> bool {
+    let at = s.run_at(run)
+    at == std.u64.MAX || s.runs[at].finished == 0 || s.unfolded.contains("turn:$run") || s.talk_unfolds(run)
+}
+
+/// The message that steered a running turn and that item `i` came after.
+priv fn App.steered_by(s: App, i: u64) -> u64 {
+    let j = i
+    while j > 0 && s.items[j - 1].run == s.items[i].run { j -= 1; if s.is_steer(j) { return j } }
+    std.u64.MAX
+}
+
+pub fn App.is_steer(s: App, i: u64) -> bool {
+    if s.items[i].kind != "user_message" || s.talk_folded(i) { return false }
+    let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return false }
+    field(f.raw, "inputIntent").contains("steer")
+}
+
+/// The fold that hides item `i` once its turn is over. Work after a steer has a fold of its own.
+pub fn App.fold_of(s: App, i: u64) -> str {
+    let by = s.steered_by(i)
+    if by == std.u64.MAX { "turn:${s.items[i].run}" } else { "turn:${s.items[i].run}:steer:${s.items[by].id}" }
+}
+
+pub fn App.open_at(s: App, i: u64) -> bool {
+    let run: view str = s.items[i].run
+    // A turn a fork took over comes without its run, so there is no line to unfold it with.
+    s.run_at(run) == std.u64.MAX || !s.ended(run) || s.unfolded.contains(s.fold_of(i)) || s.talk_unfolds(run)
+}
+
+/// The fold under a steer, when the finished turn did work after it.
+pub fn App.talk_steered(s: App, mut out: Vec<Row>, i: u64) {
+    let run: view str = s.items[i].run
+    if s.zen() || !s.is_steer(i) || !s.ended(run) || s.talk_unfolds(run) { return }
+    for j in i + 1..s.items.len() {
+        if s.items[j].run != run || s.is_steer(j) { return }
+        let hides = if s.items[j].kind == "assistant_message" { !s.last_reply(j) && !s.leads_answer(j) } else { !(s.sort_at(j) is .Hidden) && !s.talk_stays(j) && s.items[j].kind != "compaction" }
+        if hides { out.push(Row { id: "turn:$run:steer:${s.items[i].id}", kind: .Tool, at: i }); return }
+    }
+}
+
+pub fn App.v_continued(s: App, r: Row) -> str {
+    let it: view Item = s.items[r.at]
+    let end = it.at
+    let reply = r.at
+    for j in r.at + 1..s.items.len() { let k: view Item = s.items[j]; if k.run != it.run || s.is_steer(j) { break }; if k.kind == "assistant_message" { reply = j } }
+    for j in r.at + 1..s.items.len() { let k: view Item = s.items[j]; if k.run != it.run || s.is_steer(j) { break }; if k.kind == "checkpoint" || k.kind == "run_interrupt_request" || (k.kind == "subagent" && reply > r.at && j > reply) { continue }; end = std.num.max(end, s.counts_to(j)) }
+    let open = s.unfolded.contains(r.id)
+    p_fold(r.id, if open { "true" } else { "false" }, "Continued for ${took(end - it.at)}", if open { "rotate-90" } else { "" }, s.said_at(it.at))
+}
+
+/// The row that begins with item `i`: joined tools, joined subagents, or the item alone.
+pub fn App.stretch(s: App, i: u64, open: bool) -> Stretch {
+    let list: Vec<u64> = [i]
+    let sort = s.sort_at(i)
+    let joins = match sort { .Work => true, .Agent => true, _ => false }
+    let run: view str = s.items[i].run
+    let j = i + 1
+    if joins && !s.brings_app(i) {
+        while j < s.items.len() && s.items[j].run == run {
+            let kind: view str = s.items[j].kind
+            if kind == "assistant_message" || kind == "approval_request" || (kind == "user_message" && !s.talk_folded(j)) { break }
+            let k = s.sort_at(j)
+            if k is .Hidden { j += 1; continue }
+            if !open && !s.talk_stays(j) { j += 1; continue }
+            let same = match sort { .Work => k is .Work, _ => k is .Agent }
+            if !same { break }
+            // An app stands right under the call that brought it.
+            if s.brings_app(j) { list.push(j); j += 1; break }
+            list.push(j)
+            j += 1
+        }
+    }
+    Stretch { list, next: j }
+}
+
+/// The message that carries an answer to a question of the same turn: the answered row already says it.
+pub fn App.talk_folded(s: App, i: u64) -> bool {
+    let it: view Item = s.items[i]
+    let mark = "turn-item:message:async-answer%3A"
+    if it.kind != "user_message" || !it.id.starts_with(mark) { return false }
+    let asked = "turn-item:runtime-request:${it.id[mark.len()..it.id.len()]}"
+    for q in s.items { if q.id == asked { return q.run == it.run } }
+    false
+}
+
+/// How long a finished turn took: "840ms", "7.5s", "42s", "2m 0s", "1h 5m 3s".
+pub fn took(ms: i64) -> str {
+    if ms < 1000 { return "${if ms < 1 { "1" } else { "$ms" }}ms" }
+    if ms < 9950 { let t = (ms + 50) / 100; return if t % 10 == 0 { "${t / 10}s" } else { "${t / 10}.${t % 10}s" } }
+    let all = (ms + 500) / 1000
+    let h = all / 3600
+    let m = all % 3600 / 60
+    let r = all % 60
+    let out = ""
+    if h > 0 { out = "${h}h " }
+    if m > 0 { out = "$out${m}m " }
+    if m > 0 || r > 0 { out = "$out${r}s" }
+    out.trim()
+}
+
+/// An error the alert above the message box already tells.
+priv fn App.told_above(s: App, i: u64) -> bool {
+    let it: view Item = s.items[i]
+    if it.kind != "error" { return false }
+    let .Some(f) = s.talk.facts.get_view(it.id) else { return false }
+    if field(inner(f.raw, "failure"), "class") != "usage_limit" { return false }
+    !s.runs.is_empty() && s.last_run() == it.run
+}
+
+/// The turn the thread is on: the last one that is not still in the queue.
+pub fn App.last_run(s: App) -> str {
+    let i = s.runs.len()
+    while i > 0 { i -= 1; if s.runs[i].status != "queued" && s.runs[i].status != "rolled_back" { return s.runs[i].id.clone() } }
+    ""
+}
+
+/// Adds the row that starts at item `i` and says where to go on.
+pub fn App.talk_rows(s: App, mut out: Vec<Row>, i: u64, open: bool) -> u64 {
+    if s.sort_at(i) is .Hidden || s.told_above(i) || (!open && !s.talk_stays(i)) { return i + 1 }
+    let part = s.stretch(i, open)
+    let lead = match s.sort_at(i) { .Work => if open { "work:" } else { "one:" }, .Agent => if open { "agents:" } else { "some:" }, _ => "" }
+    out.push(Row { id: "$lead${s.items[i].id}", kind: .Tool, at: i })
+    let last = part.list[part.list.len() - 1]
+    if s.brings_app(last) { out.push(Row { id: "app:${s.items[last].id}", kind: .Tool, at: last }) }
+    part.next
+}
+
+/// Rows after the last item: that the agent thinks, and what waits in the queue.
+pub fn App.talk_end(s: App, mut out: Vec<Row>) {
+    let run = s.last_run()
+    let at = s.run_at(run)
+    if at != std.u64.MAX && s.runs[at].finished == 0 && s.runs[at].status != "queued" && !s.squeeze_quiet(run) && !s.setup_waits(run) && s.idle(run) { out.push(Row { id: "think:$run", kind: .Tool, at }) }
+    if s.calm() { if !s.guest_unplaced().is_empty() { out.push(Row { id: "mine:", kind: .Tool, at: 0 }) }; return }
+    if s.has_now() { out.push(Row { id: "now:", kind: .Tool, at: 0 }) }
+    if s.has_status() { out.push(Row { id: "status:", kind: .Tool, at: 0 }) }
+    if !guest_waiting(s.guest_now()).is_empty() { out.push(Row { id: "guest:", kind: .Tool, at: 0 }) }
+    if !s.talk.queue.is_empty() { out.push(Row { id: "queue:", kind: .Tool, at: 0 }) }
+}
+
+/// Nothing on the page says what the agent is doing now.
+priv fn App.idle(s: App, run: str) -> bool {
+    let i = s.items.len()
+    while i > 0 {
+        i -= 1
+        let it: view Item = s.items[i]
+        if it.run != run { continue }
+        // What the agent has not read yet says nothing about it.
+        if it.kind == "user_message" { if s.is_steer(i) && it.status == "pending" { continue }; return true }
+        if it.kind == "assistant_message" { return !it.live }
+        if it.kind == "approval_request" { if it.status == "waiting" || it.status == "pending" { return false }; continue }
+        match s.sort_at(i) {
+            .Hidden => {},
+            // A step that was stopped or refused says nothing about what comes now.
+            .Work => { let .Some(f) = s.talk.facts.get_view(it.id) else { return true }; if f.action == "notice" { continue }; return f.status == "declined" || f.status == "stopped" },
+            _ => { return true },
+        }
+    }
+    true
+}
+
+/// True when the row's tools are what the agent does right now.
+priv fn App.tail(s: App, part: Stretch) -> bool {
+    let run: view str = s.items[part.list[0]].run
+    let at = s.run_at(run)
+    if at == std.u64.MAX || s.runs[at].finished > 0 || s.last_run() != run { return false }
+    for j in part.next..s.items.len() { if s.items[j].run == run && !(s.items[j].kind != "assistant_message" && s.sort_at(j) is .Hidden) { return false } }
+    true
+}
+
+/// Turns ids of changed items into ids of the rows that show them, and keeps running clocks going.
+pub fn App.rows_paint(mut s: App) {
+    if !s.stale.is_empty() { s.wakes_join() }
+    let more: Vec<str> = []
+    for id in s.stale {
+        if id.starts_with("turn:") || id.starts_with("working:") { continue }
+        let i = s.items.len()
+        while i > 0 && s.items[i - 1].id != id { i -= 1 }
+        if i == 0 { continue }
+        // What came before an item reads differently once something follows it.
+        let seen: u64 = 0
+        let j = i
+        while j > 0 && seen < 2 {
+            j -= 1
+            let it: view Item = s.items[j]
+            if it.run != s.items[i - 1].run && !it.run.is_empty() { break }
+            if it.kind == "user_message" { more.push(it.id.clone()); break }
+            if it.kind == "assistant_message" { more.push(it.id.clone()); more.push("meta:${it.id}"); seen += 1; continue }
+            for lead in ["work:", "one:", "agents:", "some:", "app:", ""] { more.push("$lead${it.id}") }
+        }
+    }
+    let ended = false
+    for id in s.stale { if id.starts_with("turn:") { ended = true } }
+    let run = s.last_run()
+    for i in 0..s.items.len() {
+        let it: view Item = s.items[i]
+        if ended && it.kind != "user_message" { more.push(it.id.clone()); for lead in ["work:", "agents:", "some:", "one:"] { more.push("$lead${it.id}") } }
+        else if it.kind == "subagent" && (it.status == "running" || it.status == "pending") { for lead in ["agents:", "some:"] { more.push("$lead${it.id}") }; let k = i; while k > 0 && s.items[k - 1].kind == "subagent" { k -= 1; for lead in ["agents:", "some:"] { more.push("$lead${s.items[k].id}") } } }
+    }
+    if !s.stale.is_empty() { more.push("think:$run"); more.push("queue:") }
+    more.push("status:")
+    more.push("now:")
+    for m in more { s.stale.push(m.clone()) }
+}
+
+// What a joined row says
+
+/// Steps that count as the same, and whether T3 Code's own tools did them.
+pub struct Tally { action: str, own: bool, calls: Vec<Fact> }
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// The different files of some steps. A step that names none counts too.
+priv fn files_of(calls: Vec<Fact>) -> u64 {
+    let seen: Vec<str> = []
+    let bare: u64 = 0
+    for f in calls { if f.object.is_empty() { bare += 1; continue }; for p in f.object.split("\n") { if !seen.contains(p) { seen.push(p.clone()) } } }
+    seen.len() + bare
+}
+
+priv fn Tally.words(t: Tally) -> str {
+    if t.own { return tw_counted(t.action, t.calls) }
+    let n = t.calls.len()
+    match t.action {
+        "read" => "Read ${plural(files_of(t.calls), "file")}",
+        "edit" => "Changed ${plural(files_of(t.calls), "file")}",
+        "command" => "Ran ${plural(n, "command")}",
+        "thread-create" => "Created ${plural(n, "thread")}",
+        "files" => "Searched files",
+        "code" => "Searched code ${plural(n, "time")}",
+        "web" => "Searched the web ${plural(n, "time")}",
+        "update" => "Received ${plural(n, "update")}",
+        _ => "Used ${plural(n, "tool")}",
+    }
+}
+
+/// `a`, `a and b`, or `a, b, and c`.
+priv fn listed_and(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() { if i > 0 { out.push(if i + 1 < parts.len() { ", " } else if parts.len() == 2 { " and " } else { ", and " }) }; out.push(parts[i]) }
+    out
+}
+
+/// One line for several tools: who they belong to, the two that say most, then how many others there were.
+pub fn summary(facts: Vec<Fact>) -> str {
+    let all: Vec<Tally> = []
+    let from: Vec<str> = []
+    let whole = true
+    let steps: u64 = 0
+    let quiet = !facts.any { f => f.action != "think" && f.action != "notice" }
+    if quiet && (!facts.any { f => f.action == "notice" }) { return if facts.len() > 1 { "Thought (×${facts.len()})" } else { "Thought" } }
+    for f in facts {
+        // Notices report on other steps, so they only count when there is nothing else.
+        if f.action == "think" || (f.action == "notice" && !quiet) { continue }
+        steps += 1
+        if f.action.starts_with("from:") || f.action.starts_with("with:") {
+            steps -= 1
+            if f.action.starts_with("with:") { whole = false }
+            let name: str = f.action[5..f.action.len()].clone()
+            if !from.contains(name) { from.push(name) }
+            continue
+        }
+        let own = f.action.starts_with("t3:")
+        let action: str = if own { f.action[3..f.action.len()].clone() } else if f.action == "notice" || f.action == "retry" { "update" } else { f.action.clone() }
+        let at = all.len()
+        for i in 0..all.len() { if all[i].action == action { at = i } }
+        if at == all.len() { all.push(Tally { action, own, calls: [] }) }
+        all[at].calls.push(f.clone())
+    }
+    let keep: Vec<u64> = []
+    for level in 0..3u64 { for i in 0..all.len() { if tw_rank(all[i].action) == level && keep.len() < 2 { keep.push(i) } } }
+    let parts: Vec<str> = []
+    if !from.is_empty() { parts.push(if whole { "Used ${listed_and(from)} ${if from.len() == 1 { "integration" } else { "integrations" }}" } else { "Used ${listed_and(from)}" }) }
+    for i in 0..all.len() { if keep.contains(i) { parts.push(all[i].words()); steps -= all[i].calls.len() } }
+    if steps > 0 { parts.push("Performed ${plural(steps, "other action")}") }
+    for i in 1..parts.len() { let p: str = parts[i].clone(); parts[i] = "${lower(p[0..1].clone())}${p[1..p.len()]}" }
+    listed_and(parts)
+}
+
+/// The picture for several tools: their own when they all do the same, a hammer when not.
+pub fn summary_icon(facts: Vec<Fact>) -> str {
+    let one = ""
+    for f in facts {
+        if f.action == "think" || f.action == "notice" { continue }
+        let mine = if f.action == "retry" || f.icon == "wrench" || f.icon == "code-2" || (f.icon == "thread" && f.action != "thread-create") { "hammer" } else { f.icon.clone() }
+        if one.is_empty() { one = mine } else if one != mine { return "hammer" }
+    }
+    if !one.is_empty() { one } else if (facts.any { f => f.action == "notice" }) { "hammer" } else { "brain" }
+}
+
+/// The plan without its first heading, which the card shows as its title.
+/// Several facts of a row, in order.
+pub fn App.facts_of(s: App, part: Stretch) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    for i in part.list { if s.talk.facts.get_view(s.items[i].id) is .Some(f) { out.push(f.to_owned()) } }
+    out
+}
+
+/// Which step a live row names: the newest one that runs, unless it only looks something up while another still runs.
+pub fn speaker(facts: Vec<Fact>) -> u64 {
+    let last = facts.len() - 1
+    while last > 0 && facts[last].action == "notice" { last -= 1 }
+    let seen = facts.len()
+    let i = facts.len()
+    while i > 0 {
+        i -= 1
+        let f: view Fact = facts[i]
+        // A thought that something came after is over.
+        if f.status != "running" || (f.action == "think" && i + 1 < facts.len()) { continue }
+        let looks = one_of("read files code", f.action)
+        if seen == facts.len() { if !looks { return i }; seen = i } else if !looks && f.action != "retry" { return i }
+    }
+    if seen < facts.len() { seen } else { last }
+}
+
+pub fn App.is_tail(s: App, part: Stretch) -> bool { s.tail(part) }
+
+/// True for a message drawn here, with its files, chips and buttons.
+pub fn App.talk_dressed(s: App, id: str) -> bool { !id.is_empty() }
+
+/// True when a row of the same turn stands under this answer.
+priv fn App.trails(s: App, i: u64) -> bool {
+    let run: view str = s.items[i].run
+    let open = s.open_at(i)
+    for j in i + 1..s.items.len() {
+        if s.items[j].run != run { return false }
+        let k = s.sort_at(j)
+        if k is .Hidden || k is .Plan || s.told_above(j) || (!open && !s.talk_stays(j)) { continue }
+        return true
+    }
+    false
+}
+
+pub fn App.last_reply(s: App, i: u64) -> bool {
+    for j in i + 1..s.items.len() { if s.items[j].run != s.items[i].run { return true }; if s.items[j].kind == "assistant_message" && !s.items[j].text.is_empty() { return false } }
+    true
+}
+
+pub fn App.ended(s: App, run: str) -> bool { let at = s.run_at(run); at == std.u64.MAX || s.runs[at].finished > 0 }
+
+/// The buttons of an answer that work came after stand under that work.
+pub fn App.talk_meta(s: App, mut out: Vec<Row>, upto: u64) {
+    if upto == 0 { return }
+    let run: view str = s.items[upto - 1].run
+    if !s.ended(run) || (upto < s.items.len() && s.items[upto].run == run) { return }
+    let i = upto
+    while i > 0 && s.items[i - 1].run == run {
+        i -= 1
+        if s.items[i].kind == "assistant_message" && !s.items[i].text.is_empty() { if s.trails(i) { out.push(Row { id: "meta:${s.items[i].id}", kind: .Tool, at: i }) }; return }
+    }
+}
+
+/// The threads a turn started stand as cards under its last answer.
+priv fn App.with_made(s: App, i: u64, html: str) -> str {
+    let cards = ""
+    for k in s.items {
+        if k.run != s.items[i].run || k.kind != "thread_created" { continue }
+        let .Some(f) = s.talk.facts.get_view(k.id) else { continue }
+        cards.push("<div data-v2-item-type=\"thread_created\" class=\"mt-2.5 -mx-1 flex min-w-0 items-center gap-3 rounded-lg border border-border/60 p-3\"><span class=\"flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted/60\">${icon("message-square", "size-4 text-secondary-label")}</span><span class=\"min-w-0 flex-1 truncate text-sm font-medium\" dir=\"auto\">${if k.title.is_empty() { "Created thread" } else { esc(k.title) }}</span>${v_button("outline:xs", "open", field(f.raw, "targetThreadId"), "aria-label=\"${if k.title.is_empty() { "Open created thread" } else { "Open ${esc(k.title)}" }}\"", "Open chat")}</div>")
+    }
+    let at = html.find("<div class=\"flex items-center gap-2 text-xs tabular-nums transition-opacity") ?? return html.clone()
+    if cards.is_empty() { html.clone() } else { "${html[0..at]}$cards<div class=\"h-1\"></div>${html[at..html.len()]}" }
+}
+
+/// An answer in the middle of a turn has no buttons and stands closer to what follows.
+pub fn App.talk_reply(s: App, i: u64, html: str) -> str {
+    if s.ended(s.items[i].run) && s.last_reply(i) && !s.trails(i) { return s.with_aloud(s.with_made(i, html), s.items[i].id).replace("aria-label=\"Fork from this response\"", "aria-label=\"Fork from this response\" title=\"Fork from this response\" data-act=\"talk-fork\"").replace("aria-label=\"Reply to this response\"", "aria-label=\"Reply to this response\" title=\"Reply to this response\" data-act=\"talk-reply\"") }
+    let cut = html.find("<div class=\"flex items-center gap-2 text-xs tabular-nums transition-opacity") ?? html.len()
+    if cut == html.len() { return html.clone() }
+    "${html[0..cut].clone().replace("<div class=\"pb-4 group/assistant\"", "<div class=\"pb-2 group/assistant\"")}</div></div>"
+}

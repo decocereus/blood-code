@@ -1,0 +1,226 @@
+namespace hemo
+
+priv fn comp_drain(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A client on a thread that runs when `live`.
+priv fn comp_on(live: bool) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"lamp\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"One\",\"modelSelection\":{\"instanceId\":\"a\",\"model\":\"m\"}},{\"id\":\"u\",\"projectId\":\"p\",\"title\":\"Two\"}]}}]}"))?
+    s.event("open", "t", "")
+    let k = s.thread_at("t")
+    if live { s.threads[k].run = "r" }
+    let _ = comp_drain(mut s)
+    s
+}
+
+priv fn comp_fail(mut s: App, kind: str, why: str) fails { std.json.Bad } {
+    let id = ""
+    for k in s.kit.asks.keys() { if (s.kit.asks.get(k) ?? "").starts_with(kind) { id = k.clone() } }
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":${quote(why)}}}]}}"))?
+}
+
+test "a running thread shows Stop, and what Send does to it" {
+    let s = comp_on(true)?
+    s.talk.steers = true
+    assert s.v_send().contains("Stop generation") && !s.v_send().contains("submit")
+    s.event("draft", "", "and this")
+    assert s.v_send().contains("aria-label=\"Steer message\"") && s.v_send().contains("lucide-corner-up-right")
+    s.event("comp-other", "", "1")
+    assert s.v_send().contains("aria-label=\"Queue message\"") && s.v_send().contains("lucide-list-plus")
+    s.event("comp-other", "", "")
+    s.menus.follow = "queue"
+    assert s.v_send().contains("Queue message") && s.v_send().contains("Click to queue, ⌘-click")
+    s.talk.steers = false
+    s.event("comp-other", "", "1")
+    assert s.v_send().contains("title=\"Queue message\"")
+    let idle = comp_on(false)?
+    assert idle.v_send().contains("aria-label=\"Submit message\" disabled")
+    idle.event("draft", "", "hi")
+    assert !idle.v_send().contains("disabled=\"\"")
+}
+
+test "Stop waits for the server, says when it takes long and guards the button that follows it" {
+    let s = comp_on(true)?
+    s.event("stop", "", "")
+    assert comp_drain(mut s).contains("run.interrupt")
+    assert s.v_send().contains("aria-label=\"Stopping\"") && s.v_send().contains("disabled=\"\"")
+    s.event("stop", "", "")
+    assert !comp_drain(mut s).contains("run.interrupt")
+    s.event("draft", "", "next")
+    assert s.v_send().contains("Steer message") || s.v_send().contains("Queue message")
+    assert s.v_send().contains("Stopping")
+    s.tick(s.now + 11000, 330)
+    s.comp_step()
+    assert s.comp.stop == "late" && s.v_send().contains("Stop generation")
+    let k = s.thread_at("t")
+    s.threads[k].run = ""
+    s.comp_step()
+    assert s.comp.stop == "landed"
+    s.event("comp-landed", "", "")
+    assert s.comp.stop.is_empty()
+}
+
+test "a refused message comes back into the empty box, or waits to be copied beside a new draft" {
+    let s = comp_on(false)?
+    s.event("draft", "", "first")
+    s.event("send", "", "")
+    assert comp_drain(mut s).contains("message.dispatch") && s.draft.is_empty() && s.comp_busy()
+    comp_fail(mut s, "comp:sent:", "No room")?
+    assert s.draft == "first" && !s.comp_busy() && s.pages.work.said == "Message not sent" && s.pages.work.said_more == "No room"
+    s.event("send", "", "")
+    s.event("draft", "", "second")
+    s.event("send", "", "")
+    assert s.draft == "second" && s.pages.work.said.starts_with("Still sending")
+    comp_fail(mut s, "comp:sent:", "No room")?
+    assert s.draft == "second" && s.pages.work.said_more.contains("Copy the failed message")
+    let _ = comp_drain(mut s)
+    let id = s.comp.lost[0].id.clone()
+    s.event("comp-copy", id, "")
+    assert comp_drain(mut s).contains("first")
+    // In another thread it waits in that thread's own box.
+    s.event("draft", "", "third")
+    s.event("send", "", "")
+    s.event("open", "u", "")
+    comp_fail(mut s, "comp:sent:", "No room")?
+    assert s.draft.is_empty()
+    s.event("open", "t", "")
+    assert s.draft == "third"
+}
+
+test "without a connection the words stay and the reader is told" {
+    let s = comp_on(false)?
+    s.event("draft", "", "hello")
+    s.lost = true
+    s.event("send", "", "")
+    assert s.draft == "hello" && s.pages.work.said == "Not connected: message not sent" && s.v_send().contains("Environment disconnected")
+}
+
+test "a rested thread is compacted before the next message unless the reader keeps it whole" {
+    let s = comp_on(false)?
+    s.menus.agents = [Agent { limits: "", plan: "", id: "a", driver: "claudeAgent", name: "Claude", enabled: true, ready: true, modes: [], cards: [], hears: [] }]
+    s.living.thread = "t"
+    s.living.usage.used = 250000
+    s.living.usage.at = "2026-12-23T06:00:00.000Z"
+    let k = s.thread_at("t")
+    s.threads[k].agent = "a"
+    assert s.compact_tokens() == 250000
+    s.event("draft", "", "go on")
+    assert s.v_send().contains("Compact and send") && s.v_send().contains("250k")
+    s.event("comp-whole", "", "")
+    assert s.v_send().contains(">Keep<") && s.v_send().contains("aria-label=\"Submit message\"")
+    s.event("comp-whole", "", "")
+    let _ = comp_drain(mut s)
+    s.event("send", "", "")
+    let out = comp_drain(mut s)
+    assert out.contains("\"text\":\"/compact\"") && out.contains("\"idleCompaction\":\"onReturn\"") && out.contains("queue_after_active")
+    s.living.usage.at = "2026-12-23T07:30:00.000Z"
+    assert s.compact_tokens() == -1
+}
+
+test "a prompt goes to the stash and comes back behind what is written" {
+    let s = comp_on(false)?
+    s.event("draft", "", "  indented words \n")
+    s.stash_key()
+    assert comp_drain(mut s).contains("\"prompt\":\"  indented words\"")
+    s.event("comp-stash", "", "[{\"id\":\"e\",\"createdAt\":\"2026-12-23T07:00:00.000Z\",\"prompt\":\"  indented words\",\"shots\":[],\"droppedImageNames\":[]}]")
+    s.event("comp-stash-kept", "ok", "")
+    assert s.draft.is_empty() && s.v_stash_badge().contains("Stashed prompts: 1. Open stash.")
+    s.stash_key()
+    assert comp_drain(mut s).contains("stash-take")
+    s.event("draft", "", "new")
+    s.event("comp-stash-came", "ok", "{\"id\":\"e\",\"prompt\":\"  indented words\",\"attachments\":[]}")
+    assert s.draft == "new\n\n  indented words"
+    s.event("comp-stash-kept", "full", "")
+    assert !s.draft.is_empty() && s.pages.work.said == "Stash is full"
+    let e = Stashed { id: "e", at: 0, text: "", secret: "", shots: ["x"], files: [], homes: [], dropped: ["b.png"], unread: [], pending: 0, refs: [] }
+    assert stash_line(e) == "(2 images)"
+}
+
+test "the arrows walk through what was sent before" {
+    assert past_words("Ultrathink:\nlook at [a.png](t3-context://v1/image/image_1) now", []) == "look at now"
+    assert past_words("ask [One](t3-context://v1/thread/t1) too", ["t1"]) == "ask [One](t3-context://v1/thread/t1) too"
+    let s = comp_on(false)?
+    for (id, words) in [("1", "one"), ("2", "two"), ("3", "two")] { s.items.push(Item { id: id.clone(), run: "", kind: "user_message", title: "", text: words.clone(), input: "", output: "", status: "", request: "", live: false, order: 0, at: 0, end: 0, drawn: 0 }) }
+    s.event("comp-past", "up", "1")
+    assert s.draft == "two"
+    s.event("comp-past", "up", "1")
+    assert s.draft == "one"
+    s.event("comp-past", "down", "1")
+    s.event("comp-past", "down", "1")
+    assert s.draft.is_empty()
+    s.event("draft", "", "mine")
+    s.event("comp-past", "up", "1")
+    assert s.draft == "mine"
+}
+
+test "a long paste becomes a file, unless it is asked for as text" {
+    let s = comp_on(false)?
+    let _ = comp_drain(mut s)
+    s.event("comp-paste", "40000 0 0", "40000")
+    assert comp_drain(mut s).contains("file pasted-text.txt")
+    s.event("comp-paste", "40000 0 1", "40000")
+    s.event("comp-paste", "900 0 0", "900")
+    assert !comp_drain(mut s).contains("comp-paste-is")
+}
+
+test "a reply names the answer above the box and goes out as the first link" {
+    let s = comp_on(false)?
+    s.items.push(Item { id: "i1", run: "", kind: "assistant_message", title: "", text: "Use [the] lamp.", input: "", output: "", status: "", request: "", live: false, order: 0, at: 0, end: 0, drawn: 0 })
+    s.event("comp-reply", "i1", "{\"text\":\"Use [the] lamp.\",\"start\":0,\"end\":15,\"suffix\":\"\"}")
+    let .Some(n) = s.reply_notice() else { assert false; return }
+    assert n.title == "Replying to" && n.more.contains("Use [the] lamp.")
+    s.event("draft", "", "why?")
+    s.event("send", "", "")
+    let out = comp_drain(mut s)
+    assert out.contains("[Use the lamp.](t3-context://v1/response/response_i1) why?") && out.contains("\"citation\":{\"version\":1")
+    assert s.reply_record().is_empty()
+    comp_fail(mut s, "comp:sent:", "No room")?
+    assert s.draft == "why?" && !s.reply_record().is_empty()
+    s.event("comp-unreply", "", "")
+    assert s.reply_record().is_empty() && reply_off("[a](https://b) c") == "[a](https://b) c"
+}
+
+test "the notice about a provider says what is wrong and what helps" {
+    let s = comp_on(false)?
+    s.menus.agents = [Agent { limits: "", plan: "", id: "a", driver: "claudeAgent", name: "Claude", enabled: true, ready: true, modes: [], cards: [], hears: [] }]
+    let k = s.thread_at("t")
+    s.threads[k].agent = "a"
+    let x = Stand.new()
+    x.status = "ready"
+    s.comp.stands.insert("a", x.clone())
+    assert s.v_stand().is_empty()
+    x.status = "error"
+    x.auth = "{\"status\":\"unauthenticated\"}"
+    s.comp.stands.insert("a", x.clone())
+    assert s.v_stand().contains("Claude is unauthenticated") && s.v_stand().contains("Sign in via the CLI to authenticate again.") && !s.v_stand().contains("Open provider setup")
+    x.setup = "{\"canAuthenticate\":true,\"canInstall\":true}"
+    s.comp.stands.insert("a", x.clone())
+    assert s.v_stand().contains("Claude is not signed in on") && s.v_stand().contains("Set up Claude")
+    x.installed = false
+    s.comp.stands.insert("a", x.clone())
+    assert s.v_stand().contains("Install it and sign in.")
+    s.event("comp-stand-off", x.key("a", "claudeAgent"), "")
+    assert s.v_stand().is_empty()
+    // Another trouble shows although the first was put away.
+    let y = Stand { status: "warning", installed: true, version: "1.2", message: "Slow today", auth: "", setup: "", advice: "", more: "" }
+    s.comp.stands.insert("a", y.clone())
+    assert s.v_stand().contains("data-variant=\"warning\"") && s.v_stand().contains("Slow today") && s.v_stand().contains("Refresh")
+    y.advice = "{\"status\":\"broken\",\"message\":\"Use 1.3\"}"
+    s.comp.stands.insert("a", y.clone())
+    assert s.v_stand().contains("Claude 1.2 is known to be broken") && s.v_stand().contains("Use 1.3")
+    s.menus.agents[0].driver = "antigravity"
+    let z = Stand.new()
+    z.installed = false
+    z.status = "error"
+    s.comp.stands.insert("a", z.clone())
+    s.event("draft", "", "hi")
+    s.event("send", "", "")
+    assert s.draft == "hi" && s.v_send().contains("Install Antigravity in provider settings before sending.")
+}

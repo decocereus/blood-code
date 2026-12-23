@@ -1,0 +1,602 @@
+/// Pull requests and issues of a thread: the tabs beside it, the list of what is linked, the marks on its row in the sidebar and in its details.
+namespace hemo
+
+/// How a linked pull request stood when the server last read it.
+@derive(std.Json)
+pub struct TieLook { title: str, state: str, isDraft: Option<bool>, headBranch: Option<str>, baseBranch: Option<str>, updatedAt: Option<str>, syncedAt: Option<str>, author: Option<Actor>, additions: Option<i64>, deletions: Option<i64>, mergedAt: Option<str>, closedAt: Option<str>, mergeability: Option<str>, reviewDecision: Option<str>, checksState: Option<str> }
+
+@derive(std.Json)
+pub struct TieWatch { startedAt: Option<str> }
+
+@derive(std.Json)
+pub struct PullTie { host: str, repository: str, number: i64, url: str, source: str, linkedAt: str, snapshot: Option<TieLook>, watch: Option<TieWatch>, stack: Option<TieStack> }
+
+@derive(std.Json)
+pub struct TicketTie { tracker: str, host: str, scope: str, key: str, projectId: Option<str>, url: str, linkedAt: str, displayKey: str, title: str }
+
+/// What one thread is linked to.
+pub struct Ties { pulls: Vec<PullTie>, tickets: Vec<TicketTie> }
+
+pub fn PullTie.key(t: PullTie) -> str { "${t.host}:${t.repository}#${t.number}" }
+
+pub fn TicketTie.key(t: TicketTie) -> str { "i:${t.tracker}|${t.host}|${t.scope}|${t.key}" }
+
+/// Open, draft, merged or closed: open until the host said something else.
+pub fn PullTie.stand(t: PullTie) -> (str, bool) { if t.snapshot is .Some(l) { (l.state.clone(), l.isDraft ?? false) } else { ("open", false) } }
+
+/// Reads the links of a thread as the server lists it, or of a change to it that names them.
+pub fn App.work_ties(mut s: App, id: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let now = s.pages.work.ties.get(id) ?? Ties { pulls: [], tickets: [] }
+    let told = false
+    if c.opt_field("pullRequests")? is .Some(v) { if v.kind()? is .Array { told = true; let list = std.json.decode<Vec<PullTie>>(std.text.from_utf8_lossy(v.raw()?))?; list.retain { t => t.source != "stack-dismissed" }; now.pulls = list } }
+    if c.opt_field("issues")? is .Some(v) { if v.kind()? is .Array { told = true; now.tickets = std.json.decode<Vec<TicketTie>>(std.text.from_utf8_lossy(v.raw()?))? } }
+    if !told { return }
+    s.pages.work.ties.insert(id.clone(), move now)
+    s.pages.work.dirty = true
+}
+
+pub fn App.ties_of(s: App, id: str) -> Ties { s.pages.work.ties.get(id) ?? Ties { pulls: [], tickets: [] } }
+
+/// The project whose repository this pull request is in, or the thread's own.
+priv fn App.tie_project(s: App, t: PullTie, thread: str) -> str {
+    let end = lower("/${t.host}/${t.repository}")
+    for (id, url) in s.pages.work.homes.entries() { if lower(url).ends_with(end) { return id.clone() } }
+    s.thread_project(thread)
+}
+
+/// Where a pull request that is linked to the open thread is, for a request about it.
+pub fn App.tie_where(s: App, key: str) -> str {
+    for p in s.ties_of(s.open).pulls { if p.key() == key { return "\"projectId\":${quote(s.tie_project(p, s.open))},\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number}" } }
+    ""
+}
+
+priv fn App.thread_project(s: App, id: str) -> str { let i = s.thread_at(id); if i == std.u64.MAX { "" } else { s.threads[i].project.clone() } }
+
+/// The issue behind a link, once it was read.
+priv fn App.ticket_known(s: App, key: str) -> Option<TicketDetail> {
+    if s.pages.work.case.id == key { return s.pages.work.case.d.clone() }
+    for c in s.pages.work.cases { if c.id == key { return c.d.clone() } }
+    .None
+}
+
+pub fn App.pull_known(s: App, key: str) -> Option<Detail> {
+    if s.pages.work.one.key == key { return s.pages.work.one.d.clone() }
+    for o in s.pages.work.seen { if o.key == key { return o.d.clone() } }
+    .None
+}
+
+/// Asks once for how the issues and pull requests of the open thread stand.
+pub fn App.ties_want(mut s: App) {
+    if s.shell == 0 || s.lost { return }
+    for (thread, ties) in s.pages.work.ties.entries() {
+        let at = s.thread_at(thread)
+        if at == std.u64.MAX || s.threads[at].archived || s.threads[at].settled { continue }
+        for t in ties.tickets {
+            let key = t.key()
+            if s.pages.work.eager.contains(key) || s.ticket_known(key) is .Some(_) { continue }
+            s.pages.work.eager.push(key.clone())
+            let c = Case.of(key)
+            c.project = t.projectId.clone() ?? s.threads[at].project.clone()
+            let _ = s.ask("work:case:early:$key", "issues.detail", "{${c.where()}}")
+        }
+        if thread != s.open { continue }
+        for t in ties.pulls {
+            let key = t.key()
+            if s.pages.work.eager.contains(key) || s.pull_known(key) is .Some(_) { continue }
+            s.pages.work.eager.push(key.clone())
+            let o = One.new()
+            o.project = s.tie_project(t, thread)
+            o.host = t.host.clone()
+            o.repository = t.repository.clone()
+            o.number = t.number
+            if s.pages.work.fresh == 0 { s.pages.work.fresh = s.ask("work:fresh", "pullRequests.subscribeRefreshes", "{\"scoped\":true}") }
+            let _ = s.ask("work:one:early:$key", "pullRequests.detail", o.fresh())
+            let _ = s.ask("work:one:early-checks:$key", "pullRequests.checks", "{${o.where()}}")
+        }
+    }
+}
+
+// Marks on a thread's row
+
+/// The marks of what a thread is linked to, for its row in the sidebar.
+pub fn App.work_marks(s: App, id: str) -> str { s.ties_marks(id, s.ties_of(id)) }
+
+pub fn App.ties_marks(s: App, id: str, t: Ties) -> str {
+    let h = ""
+    if t.pulls.len() > 0 {
+        let open = false
+        let draft = true
+        let merged = true
+        for p in t.pulls { let (state, d) = p.stand(); if state != "open" || !d { draft = false }; if state == "open" { open = true }; if state != "merged" { merged = false } }
+        let (mark, tone, word) = state_look(if draft || open { "open" } else if merged { "merged" } else { "closed" }, draft)
+        let chains = tie_chains(t.pulls)
+        let first = tie_front(t.pulls) ?? t.pulls[0].clone()
+        let (one_mark, one_tone, one_word) = { let (state, d) = first.stand(); state_look(state, d) }
+        let title = if first.snapshot is .Some(l) { ": ${l.title}" } else { "" }
+        let lead = "PR #${first.number} - $one_word$title"
+        if chains.len() == 1 && t.pulls.len() > 1 { h.push(w_mark("work-ties", id, "Stack of ${t.pulls.len()} pull requests, ${lower(word)}", "layers", tone, "${t.pulls.len()}", "shrink-0", " max-w-16")) }
+        else if t.pulls.len() == 1 { h.push(w_mark("work-tie", "$id ${first.key()}", lead, one_mark, one_tone, "${first.number}", "shrink-0", " max-w-16")) }
+        else { h.push(w_mark("work-ties", id, "$lead, and ${t.pulls.len() - 1} more linked; overall ${lower(word)}", mark, tone, "+${t.pulls.len()}", "shrink-0", " max-w-16")) }
+    }
+    if t.tickets.len() > 0 {
+        let first: view TicketTie = t.tickets[0]
+        let mark = "circle-dot"
+        let tone = "text-muted-foreground"
+        let say = "Issue ${first.displayKey}: ${first.title}"
+        if t.tickets.len() == 1 { if s.ticket_known(first.key()) is .Some(d) { let (a, b, c) = d.state.look(); mark = a.clone(); tone = b.clone(); say = "$say, ${lower(c)}" } } else { say = "${t.tickets.len()} linked issues" }
+        h.push(w_mark("work-ties", id, say, mark, tone, if t.tickets.len() == 1 { first.displayKey.replace("#", "") } else { "+${t.tickets.len()}" }, "min-w-0 max-w-max shrink basis-[4.875rem] grow", ""))
+    }
+    h
+}
+
+priv fn w_mark(act: str, id: str, label: str, mark: str, tone: str, text: str, more: str, cap: str) -> str {
+    let peek = "${if cap.is_empty() { "tickets" } else { "pulls" }} ${id[0..id.find(" ") ?? id.len()]}"
+    "<button type=\"button\" class=\"inline-flex cursor-pointer items-center gap-0.5 font-medium underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring text-foreground $more\" data-slot=\"inline-button\" data-act=\"$act\" data-id=\"${esc(id)}\" data-work-peek=\"${esc(peek)}\" data-work-side=\"right\" aria-label=\"${esc(label)}\"><span class=\"contents font-normal text-xs tabular-nums $tone\">${w_icon(mark, "size-3 shrink-0")}<span class=\"truncate$cap\">${esc(text)}</span></span></button>"
+}
+
+/// A row of the sidebar with those marks before the agent's.
+pub fn App.work_marked(s: App, html: str, id: str) -> str {
+    let marks = s.work_marks(id)
+    if marks.is_empty() { return html.clone() }
+    let at = html.rfind("<span aria-hidden=\"true\" class=\"pointer-events-none inline-flex shrink-0 items-center gap-1\">") ?? return html.clone()
+    "${html[0..at]}$marks${html[at..html.len()]}"
+}
+
+// In the thread's details
+
+/// The version control part of the details with the thread's pull requests and issues under its branch.
+pub fn App.work_tied(s: App, plain: str) -> str {
+    let html = s.git_tied(plain)
+    let t = s.ties_of(s.open)
+    if t.pulls.is_empty() && t.tickets.is_empty() { return html.clone() }
+    let at = html.find("<input tabindex=\"-1\" aria-hidden=\"true\" value=\"main\"") ?? return html.clone()
+    let end = html[0..at].rfind("</div>") ?? return html.clone()
+    let h = std.bytes.Bytes.with_capacity(8192)
+    let n: i64 = 0
+    let front = tie_front(t.pulls)
+    let all: Vec<PullTie> = []
+    if front is .Some(f) { all.push(f.clone()); for l in tie_lines(tie_chains(t.pulls)) { if l.tie.key() != f.key() { all.push(l.tie.clone()) } } }
+    let more = s.pages.work.tie_open.contains(s.open)
+    for p in all {
+        n += 1
+        if n == 2 { h.push_str(w_more(all.len() - 1, more, "pulls")) }
+        if n > 1 && !more { break }
+        h.push_str(s.v_tie_card(p))
+    }
+    let opened = s.pages.work.tie_open.contains("${s.open} issues")
+    let m: u64 = 0
+    for x in t.tickets {
+        m += 1
+        if m > 1 && !opened { break }
+        let known = s.ticket_known(x.key())
+        let mark = w_icon("circle-dot", "size-4 shrink-0 text-muted-foreground")
+        let more = ""
+        if known is .Some(d) { let (i, c, word) = d.state.look(); mark = named_icon(i, "size-4 shrink-0 mt-px $c", lower(word)); more = v_ticket_facts(d) }
+        h.push_str("<div class=\"pb-1.5\">${w_link(p_work_c_b_issue(), "work-tie", "${s.open} ${x.key()}", x.url, "Issue ${x.displayKey}: ${x.title}", "data-work-peek=\"ticket ${esc(x.key())}\" data-work-side=\"top-start\"", "$mark<span class=\"min-w-0 flex-1 line-clamp-2 whitespace-normal text-start leading-4.5\" dir=\"ltr\">${esc(x.title)}</span>")}<div class=\"flex h-5 min-w-0 items-center gap-1.5 ps-9 pe-2.5 text-xs text-muted-foreground\"><span aria-hidden=\"true\" class=\"shrink-0 tabular-nums\">${esc(x.displayKey)}</span>${w_forge(x.tracker, "size-3 shrink-0")}$more</div></div>")
+    }
+    if t.tickets.len() > 1 { h.push_str(w_more(t.tickets.len() - 1, opened, "issues")) }
+    "${html[0..end]}${h.to_str() ?? ""}${html[end..html.len()]}"
+}
+
+/// One pull request in the details: its title, and under it its checks, whether the agent watches it and the next step.
+priv fn App.v_tie_card(s: App, p: PullTie) -> str {
+    let key = p.key()
+    let (state, draft) = p.stand()
+    let title = if p.snapshot is .Some(l) { l.title.trim().clone() } else { "" }
+    let known = s.pull_known(key)
+    if known is .Some(d) { state = d.state.clone(); draft = d.isDraft; title = d.title.trim().clone() }
+    let bare = known is .None && p.snapshot is .None
+    let (mark, tone, word) = state_look(state, draft)
+    let face = if bare { w_icon("git-pull-request-arrow", "size-4 shrink-0 text-muted-foreground") } else { w_icon(mark, "size-4 shrink-0 mt-px $tone") }
+    let say = "Pull request #${p.number}${if bare { "" } else { ", ${lower(word)}" }}${if title.is_empty() { "" } else { ": $title" }}"
+    let eye = p.watch is .Some(_) && state == "open"
+    let watch = ""
+    if eye { watch = "Stop watching #${p.number}" }
+    let checks = ""
+    let act = ""
+    let busy = s.pages.work.pulls.busy.contains(key)
+    let off = if busy { " disabled" } else { "" }
+    if known is .Some(d) {
+        let clash = d.state == "open" && d.mergeability == "conflicting"
+        let roll = checks_roll(d.checks)
+        if !roll.is_empty() && !clash && !d.isDraft {
+            let waits = false
+            for c in d.checks { if c.status == "action-required" { waits = true } }
+            let (i, c) = match roll { "failing" => ("circle-x", "text-destructive"), "pending" => if waits { ("circle-dot", "text-amber-600 dark:text-amber-400/90") } else { ("loader-circle", "motion-safe:visible-animate-spin shrink-0 text-amber-500") }, _ => ("circle-check", GREEN) }
+            let count = checks_count(d.checks)
+            let look = if roll == "failing" { p_work_c_b_checks().replace("text-xs text-muted-foreground", "text-xs text-destructive hover:text-destructive data-pressed:text-destructive") } else { p_work_c_b_checks() }
+            checks = w_btn(look, "menu-work-checks", key, "Open checks: ${checks_words(d.checks)}", opened(s.kit.layer == "menu:work-checks" && s.kit.about == key).replace("menu", "dialog"), "${w_icon(i, "size-3.5 $c")}${if count.is_empty() { "" } else { "<span class=\"min-w-0 truncate tabular-nums\">$count</span>" }}")
+        }
+        let red = p_work_c_b_merge().replace(MERGE_TONE, "bg-destructive/10 text-destructive hover:text-destructive data-pressed:text-destructive hover:!bg-destructive/16 data-pressed:!bg-destructive/16 dark:hover:!bg-destructive/16 dark:data-pressed:!bg-destructive/16")
+        let state = checks_state(d.checks)
+        act = if d.state != "open" { "" }
+            else if clash { w_btn(red, "work-card-fix", "conflicts $key", "", "data-work-tip=\"Resolve the conflicts in this thread\"$off", "Resolve") }
+            else if d.isDraft { if d.can("ready") { w_btn(p_work_c_b_merge(), "work-quick-ready", key, "", "data-work-tip=\"Mark this pull request as ready for review\"$off", if busy { "Marking..." } else { "Ready" }) } else { "" } }
+            else if state == "failing" { w_btn(red, "work-card-fix", "findings $key", "", "data-work-tip=\"Fix the failing checks in this thread\"$off", "Fix") }
+            else if state != "pending" && d.can("merge") { w_btn(p_work_c_b_merge(), "work-card-merge", key, "", "data-work-tip=\"Merge this pull request (${s.way_for(d, "")})\"$off", if busy { "Merging..." } else { "Merge" }) } else { "" }
+    }
+    let eye_say = "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts. Click to stop."
+    let peek = if known is .Some(_) { "data-work-peek=\"pull ${esc(key)}\" data-work-side=\"top-start\"" } else { "data-work-tip=\"${esc(if bare { "Pull request #${p.number}" } else { "PR #${p.number} - $word: $title" })}\"" }
+    let live = if known is .Some(d) { card_live(key, d) } else { "" }
+    if known is .Some(_) { if !checks.is_empty() || !act.is_empty() || eye {
+        let eyes = if eye { w_btn(p_work_c_b_eye(), "work-tie-watch", key, watch, "data-work-tip=\"$eye_say\"", "${w_icon("eye", "size-3.5 group-hover/watch:hidden")}${w_icon("eye-off", "size-3.5 hidden group-hover/watch:block")}") } else { "" }
+        return "<div class=\"pb-1.5\" data-live=\"${esc(live)}\">${w_btn(p_work_c_b_row(), "work-tie", "${s.open} $key", say, peek, "$face<span class=\"min-w-0 flex-1 text-left line-clamp-2 wrap-anywhere whitespace-normal leading-4.5\" dir=\"ltr\">${esc(title)}</span>")}<div class=\"flex h-5 min-w-0 items-center gap-0.5 ps-9 pe-2.5 text-xs text-muted-foreground pointer-coarse:h-8\"><span aria-hidden=\"true\" class=\"me-1 shrink-0 tabular-nums\">#${p.number}</span>$checks$eyes<span class=\"flex-1\"></span>$act</div></div>"
+    } }
+    let body = "$face<span class=\"min-w-0 flex-1 text-left truncate [text-box:trim-both_cap_alphabetic] overflow-x-clip overflow-y-visible\">#${p.number}${if title.is_empty() { "" } else { esc(": $title") }}</span>"
+    let line = p_work_c_b_row().replace("h-auto min-h-8 items-start pt-1.5 pb-0 disabled:opacity-100 sm:h-auto", "h-8 items-center")
+    if !eye { return w_btn(line, "work-tie", "${s.open} $key", say, peek, body) }
+    "<div class=\"group/details-split flex w-full items-center rounded-lg hover:!bg-black/[0.035] dark:hover:!bg-white/[0.08]\">${w_btn("$line rounded-e-none flex-1", "work-tie", "${s.open} $key", say, peek, body)}<span aria-hidden=\"true\" class=\"h-4 w-px shrink-0 bg-transparent group-hover/details-split:bg-border/65\"></span>${w_btn(line.replace("w-full", "w-8").replace("px-2.5", "px-0").replace("justify-start", "justify-center group/watch self-stretch rounded-s-none"), "work-tie-watch", key, watch, "data-work-tip=\"$eye_say\"", "${w_icon("eye", "size-4 group-hover/watch:hidden")}${w_icon("eye-off", "size-4 hidden group-hover/watch:block")}")}</div>"
+}
+
+/// The part of the class of such a button that says it is the plain next step.
+const MERGE_TONE: str = "bg-black/[0.035] text-foreground/80 hover:text-foreground hover:!bg-black/[0.06] data-pressed:!bg-black/[0.06] dark:bg-white/[0.08] dark:hover:!bg-white/[0.12] dark:data-pressed:!bg-white/[0.12]"
+
+/// The small round button with an eye.
+priv fn p_work_c_b_eye() -> str { p_work_c_b_merge().replace(MERGE_TONE, "hover:!bg-black/[0.035] data-pressed:!bg-black/[0.035] dark:hover:!bg-white/[0.08] dark:data-pressed:!bg-white/[0.08] text-foreground bg-transparent group/watch").replace("gap-1 rounded-md border-transparent px-1.5", "justify-center rounded-md border-transparent p-0").replace(" h-5 ", " size-6 ") }
+
+priv fn w_more(left: u64, on: bool, what: str) -> str { w_btn(p_work_c_b_more(), "work-tie-more", what, "", "aria-expanded=\"$on\"", "${w_icon(if on { "chevron-up" } else { "chevron-down" }, "size-4 shrink-0")}${if on { "Show less" } else { "Show $left more" }}") }
+
+/// Who has an issue and how much was said on it.
+priv fn v_ticket_facts(d: TicketDetail) -> str {
+    let h = ""
+    if !d.assignees.is_empty() {
+        let names = ""
+        let faces = ""
+        for i in 0..d.assignees.len() { if !names.is_empty() { names.push(", ") }; names.push(d.assignees[i].login.clone()); if i < 3 { faces.push(w_face(d.assignees[i].login, "size-4 ring-1 ring-background")) } }
+        h.push("<span role=\"img\" aria-label=\"Assignees: ${esc(names)}\" class=\"flex shrink-0 items-center gap-1\"><span class=\"flex items-center -space-x-1\">$faces</span>${if d.assignees.len() > 3 { "<span aria-hidden=\"true\">+${d.assignees.len() - 3}</span>" } else { "" }}</span>")
+    }
+    if d.commentCount > 0 { h.push("<span role=\"img\" aria-label=\"${d.commentCount} ${if d.commentCount == 1 { "comment" } else { "comments" }}\" class=\"inline-flex shrink-0 items-center gap-0.5 tabular-nums\">${w_icon("message-square", "size-3")}<span aria-hidden=\"true\">${commas(d.commentCount)}</span></span>") }
+    h
+}
+
+// Tabs beside a thread
+
+pub fn is_work_tab(tab: str) -> bool { tab == "linked" || tab.starts_with("item:") }
+
+/// What the panel's "Pull request" opens: the thread's own, or "off" when it has none.
+pub fn App.work_surface(s: App) -> str { let t = s.ties_of(s.open); if t.pulls.is_empty() { "off" } else { "item:${t.pulls[0].key()}" } }
+
+pub fn work_tab_name(tab: str) -> str {
+    if tab == "linked" { return "Linked items" }
+    let key: str = tab[5..tab.len()].clone()
+    if key.starts_with("i:") { let c = Case.of(key); return if (c.key.parse_i64() ?? -1) >= 0 { "#${c.key}" } else { c.key.clone() } }
+    key[key.find("#") ?? 0..key.len()].clone()
+}
+
+pub fn App.work_tab_mark(s: App, tab: str) -> str {
+    if tab == "linked" { return w_icon("link-2", "size-3 shrink-0") }
+    let key: str = tab[5..tab.len()].clone()
+    let (mark, tone) = s.tab_look(key)
+    if !key.starts_with("i:") {
+        for p in s.ties_of(s.open).pulls { if p.key() == key { let (state, draft) = p.stand(); let (a, b, _) = state_look(state, draft); mark = a.clone(); tone = b.clone() } }
+        if s.pull_known(key) is .Some(d) { let (a, b, _) = state_look(d.state, d.isDraft); mark = a.clone(); tone = b.clone() }
+    }
+    w_icon(mark, "size-3 shrink-0 $tone")
+}
+
+/// True when the pull request in front is the open thread's own: linked to it, and in its project.
+pub fn App.beside_own(s: App) -> bool { !is_work(s.place()) && s.pages.work.one.project == s.thread_project(s.open) && s.linked_here() }
+
+/// True when what is in front is linked to the open thread, beside it.
+pub fn App.linked_here(s: App) -> bool {
+    if is_work(s.place()) { return false }
+    let t = s.ties_of(s.open)
+    let key = s.front()
+    for p in t.pulls { if p.key() == key { return true } }
+    for x in t.tickets { if x.key() == key { return true } }
+    false
+}
+
+/// The body of one of these tabs. What it needs is asked for when it comes to the front.
+pub fn App.work_beside(mut s: App, tab: str) -> str {
+    if is_flow(s.place()) && !s.pages.flow.item.is_empty() { return s.pages.work.html.clone() }
+    if tab != "linked" {
+        let key: str = tab[5..tab.len()].clone()
+        s.work_seat("thread:${s.open}")
+        if s.front() != key {
+            let project = s.thread_project(s.open)
+            for t in s.ties_of(s.open).tickets { if t.key() == key { project = t.projectId.clone() ?? project } }
+            for t in s.ties_of(s.open).pulls { if t.key() == key { project = s.tie_project(t, s.open) } }
+            s.work_bring(key, project)
+        }
+    }
+    let now = "$tab ${s.open} ${s.now / 60000} ${s.kit.layer}"
+    if s.pages.work.dirty || s.pages.work.drawn != now {
+        s.pages.work.dirty = false
+        s.pages.work.drawn = now
+        s.code_draw()
+        s.code_drawn()
+        s.pages.work.html = "${if tab == "linked" { s.v_linked() } else if tab.starts_with("item:i:") { s.v_case(true) } else { s.v_pull(true) }}"
+    }
+    s.pages.work.html.clone()
+}
+
+/// Everything the open thread is linked to.
+priv fn App.v_linked(s: App) -> str {
+    let t = s.ties_of(s.open)
+    let l = s.kit.layer.clone()
+    if t.pulls.is_empty() && t.tickets.is_empty() {
+        return "<div class=\"flex h-full flex-col items-center justify-center gap-2 p-6 text-center\">${w_icon("link-2", "size-6 text-muted-foreground/60")}<p class=\"text-sm font-medium\">No linked pull requests</p><p class=\"max-w-60 text-xs text-muted-foreground\">Pull requests the agent opens from this thread land here. Link one yourself from a URL or a number.</p>${w_btn(p_work_c_outline_sm(), "menu-work-tie-new", "", "", "", "${w_icon("plus", "size-3.5")}Link pull request")}</div>"
+    }
+    let h = std.bytes.Bytes.with_capacity(16384)
+    h.push_str("<div class=\"flex h-full min-h-0 flex-col\" data-work-area=\"\"><div class=\"min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5\" data-k=\"linked\">")
+    let far = false
+    for p in t.pulls { if p.repository != t.pulls[0].repository || p.host != t.pulls[0].host { far = true } }
+    let shared = if far || t.pulls.is_empty() { "" } else { "<span class=\"flex min-w-0 font-mono font-normal\">${w_middle(t.pulls[0].repository, "")}</span>" }
+    let sort = if t.pulls.len() > 1 { w_btn(p_work_c_outline_sm(), "menu-work-tie-sort", "", "Sort pull requests", opened(l == "menu:work-tie-sort"), "${w_icon("arrow-down-up", "size-3.5")}<span>Sort</span>") } else { "" }
+    if !t.tickets.is_empty() {
+        h.push_str("<section aria-label=\"Linked issues\" class=\"flex flex-col\"><h2 class=\"px-2 py-1 text-xs font-medium text-muted-foreground\">Issues</h2>")
+        for x in t.tickets { h.push_str(s.v_ticket_tie(x)) }
+        h.push_str("</section>")
+        if !t.pulls.is_empty() { h.push_str("<div class=\"mt-2 flex min-w-0 items-center gap-2 border-t border-border/60 pr-1 pb-1 pl-3 ${if sort.is_empty() { "pt-2" } else { "pt-1" }}\"><h2 class=\"flex min-w-0 flex-1 items-baseline justify-between gap-3 text-xs font-medium text-muted-foreground\"><span class=\"shrink-0\">Pull requests</span>$shared</h2>$sort</div>") }
+    } else if !shared.is_empty() || !sort.is_empty() { h.push_str("<div class=\"flex min-w-0 items-center justify-end gap-2 pr-1 pl-2 ${if sort.is_empty() { "pt-0.5 pb-1" } else { "pb-0.5" }}\">${if shared.is_empty() { "" } else { "<h2 class=\"flex min-w-0 flex-1 text-xs text-muted-foreground\">$shared</h2>" }}$sort</div>") }
+    let open: i64 = 0
+    let last = ""
+    for p in t.pulls { let (state, _) = p.stand(); if state == "open" { open += 1 }; if p.snapshot is .Some(k) { let at = k.syncedAt.clone() ?? ""; if at > last { last = at } } }
+    for l in s.lines_by(tie_lines(tie_chains(t.pulls)), s.pages.work.tie_sort) { h.push_str(s.v_pull_tie(l, far)) }
+    h.push_str("</div><footer class=\"flex items-center justify-between border-t border-border/60 px-2 py-1.5 text-2xs text-muted-foreground\"><span class=\"flex min-w-0 flex-wrap gap-x-2\">${if t.pulls.is_empty() { "" } else { "<span>${t.pulls.len()} linked</span><span>$open open</span>" }}${if last.is_empty() { "" } else { "<span>synced ${since(iso_ms(last), s.now)}</span>" }}</span>${w_btn(p_work_c_ghost_xs().replace("text-muted-foreground", "text-foreground"), "menu-work-tie-new", "", "", "", "${w_icon("plus", "size-3.5")}Link pull request")}</footer></div>")
+    h.to_str() ?? ""
+}
+
+/// Where T3 Code cuts a name in two: its end keeps about ten letters and starts on a word. 0 when it is too short to cut.
+pub fn middle_cut(t: str) -> u64 {
+    let n = t.len()
+    // Letters of other scripts are not cut apart here.
+    for c in t.chars() { if c > '~' { return 0 } }
+    let keep: u64 = 10
+    let slash = (t.rfind("/") ?? std.u64.MAX).wrapping_add(1)
+    if slash > 1 && slash < n && n - slash <= 16 { keep = n - slash }
+    if n <= keep + 4 { return 0 }
+    let cut = n - keep
+    if word_at(t, cut) { return cut }
+    let i = cut + 1
+    while i + 4 <= n { if word_at(t, i) { return i }; i += 1 }
+    i = cut - 1
+    while i > 4 && i + 16 >= n { if word_at(t, i) { return i }; i -= 1 }
+    cut
+}
+
+priv fn word_at(t: str, i: u64) -> bool { i > 0 && i <= t.len() && "-_./".contains(t[i - 1..i]) }
+
+/// Text whose end stays when there is no room for its middle.
+pub fn w_middle(t: str, more: str) -> str {
+    let cut = middle_cut(t)
+    if cut == 0 { return "<span title=\"${esc(t)}\" class=\"inline-flex min-w-0 max-w-full overflow-hidden whitespace-nowrap $more\"><span class=\"min-w-0 truncate\" dir=\"ltr\">${esc(t)}</span></span>" }
+    "<span title=\"${esc(t)}\" class=\"inline-flex min-w-0 max-w-full overflow-hidden whitespace-nowrap $more\"><span data-work-mid=\"\" class=\"peer min-w-0 overflow-hidden whitespace-pre\">${esc(t[0..cut])}</span><span class=\"shrink-0 whitespace-pre peer-data-overflow:before:content-['…']\">${esc(t[cut..t.len()])}</span></span>"
+}
+
+/// The same where a hint already names it.
+pub fn w_middle_plain(t: str) -> str { w_middle(t, "").replace("title=\"${esc(t)}\" ", "") }
+
+const TRIM: str = "overflow-x-clip overflow-y-visible [&>span]:[text-box:trim-both_cap_alphabetic] [&>span]:-mb-1 [&>span]:pb-1 [&>span]:overflow-x-clip [&>span]:overflow-y-visible"
+
+const TIE_ROW: str = "group/pr-row flex w-full items-center gap-2 rounded-md py-1 text-left"
+
+priv fn App.v_ticket_tie(s: App, x: TicketTie) -> str { s.v_ticket_of(x, s.open) }
+
+/// A link to an issue: a row of its own, which opens beside this thread.
+pub fn App.v_ticket_of(s: App, x: TicketTie, thread: str) -> str {
+    let title = if s.ticket_known(x.key()) is .Some(d) { d.title.clone() } else { x.title.clone() }
+    "<a href=\"${esc(x.url)}\" target=\"_blank\" rel=\"noopener noreferrer\" data-k=\"${esc(x.key())}\" data-act=\"work-tie\" data-id=\"${esc(thread)} ${esc(x.key())}\" aria-label=\"Issue ${esc(x.displayKey)}: ${esc(title)}\" class=\"$TIE_ROW px-2 hover:bg-accent/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring\">${s.ticket_lines(x)}</a>"
+}
+
+pub fn App.ticket_lines(s: App, x: TicketTie) -> str {
+    let mark = w_icon("circle-dot", "size-4 shrink-0 text-muted-foreground")
+    let facts = ""
+    let who = ""
+    let when = x.linkedAt.clone()
+    let title = x.title.clone()
+    if s.ticket_known(x.key()) is .Some(d) {
+        let (i, c, word) = d.state.look()
+        mark = named_icon(i, "size-4 shrink-0 $c", lower(word))
+        facts = v_ticket_facts(d)
+        title = d.title.clone()
+        when = d.updatedAt.clone()
+        if d.author is .Some(a) { who = w_person(a.login) }
+    }
+    "$mark<span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-1.5\"><span class=\"shrink-0 font-mono text-xs tabular-nums text-muted-foreground\">${esc(x.displayKey)}</span><span class=\"min-w-0 truncate text-sm\" dir=\"ltr\">${esc(title)}</span>${if facts.is_empty() { "" } else { "<span class=\"ml-auto flex shrink-0 items-center gap-1.5 text-2xs\">$facts</span>" }}</span><span class=\"flex min-w-0 items-center gap-1.5 overflow-hidden text-2xs text-muted-foreground\">$who${w_forge(x.tracker, "size-3 shrink-0")}<span class=\"truncate\">${esc(x.scope)}</span><span class=\"ml-auto shrink-0 whitespace-nowrap tabular-nums\">${since(iso_ms(when), s.now)}</span></span></span>"
+}
+
+priv fn App.v_pull_tie(s: App, l: TieLine, far: bool) -> str {
+    let p = l.tie.clone()
+    let deep = if l.depth > 3 { 3 } else { l.depth }
+    let pad = 50 + deep * 125
+    let tree = if deep > 0 { "<span aria-hidden=\"true\" class=\"-ml-2 h-6 w-px shrink-0 bg-border/70\"></span>" } else { "" }
+    let pile = if l.kind.is_empty() { "" } else { "<span class=\"inline-flex shrink-0 items-center gap-0.5 text-foreground/70\" data-work-tip=\"${if l.kind == "native" { "GitHub stack of ${l.size}: merging a layer lands the ones below it." } else { "${l.size} pull requests chained by base branch." }}\">${w_icon("layers", "size-3")}${l.size}</span>" }
+    let key = esc(p.key())
+    let (state, draft) = p.stand()
+    let (mark, tone, word) = state_look(state, draft)
+    let h = std.bytes.Bytes.with_capacity(4096)
+    h.push_str("<div data-k=\"$key\" class=\"$TIE_ROW pr-1 relative hover:bg-accent/60\" style=\"padding-left:${pad / 100}.${if pad % 100 < 10 { "0" } else { "" }}${pad % 100}rem\">$tree<span class=\"flex w-4 shrink-0 flex-col items-center gap-0.5\"><span class=\"relative inline-flex\"><span class=\"inline-flex shrink-0\">${named_icon(mark, "size-4 shrink-0 $tone", word)}</span></span></span><button type=\"button\" data-act=\"work-tie\" data-id=\"${esc(s.open)} $key\" class=\"flex min-w-0 flex-1 cursor-pointer text-left\"><span class=\"min-w-0 flex-1\"><span class=\"flex min-w-0 items-center gap-1.5\"><span class=\"shrink-0 font-mono text-xs tabular-nums text-muted-foreground self-baseline [&+span]:self-baseline\">${if far { "" } else { "<span class=\"sr-only\">${esc(p.repository)} </span>" }}#${p.number}</span>")
+    let .Some(l) = p.snapshot else {
+        h.push_str("<span class=\"min-w-0 truncate text-sm\">${esc(p.repository)}</span></span><span class=\"flex min-w-0 items-center gap-1.5 overflow-hidden text-2xs text-muted-foreground\"><span class=\"truncate font-mono\">${esc(p.host)}/${esc(p.repository)}</span></span></span></button></div>")
+        return h.to_str() ?? ""
+    }
+    h.push_str("<span class=\"min-w-0 truncate text-sm\" dir=\"ltr\">${esc(l.title)}</span>")
+    let signs = ""
+    if state == "open" {
+        if p.watch is .Some(_) { signs.push("<span class=\"inline-flex shrink-0\">${named_icon("eye", "size-3.5", "Watching")}</span>") }
+        if l.checksState is .Some(c) { let (i, t) = match c { "failing" => ("circle-x", "text-destructive"), "pending" => ("circle-dot", "text-amber-600 dark:text-amber-400/90"), _ => ("circle-check", GREEN) }; signs.push("<span class=\"inline-flex shrink-0\">${named_icon(i, "size-3.5 $t", checks_say(c))}</span>") }
+        if l.reviewDecision is .Some(r) { let (i, t, words) = decision_look(r); if !i.is_empty() { signs.push("<span class=\"inline-flex shrink-0 items-center gap-1\">${w_icon(i, "size-3.5 $t")}<span class=\"sr-only\">$words</span></span>") } }
+    }
+    if !signs.is_empty() { h.push_str("<span class=\"flex shrink-0 items-center gap-1 text-2xs\">$signs</span>") }
+    let added = l.additions ?? 0
+    let removed = l.deletions ?? 0
+    if added + removed > 0 { h.push_str("<span class=\"ml-auto flex shrink-0 items-center gap-1.5 text-2xs\"><span class=\"inline-flex\" data-work-peek=\"stat $key\" data-work-side=\"bottom\">${w_count(added, removed, "font-mono")}</span></span>") }
+    h.push_str("</span><span class=\"flex min-w-0 items-center gap-1.5 overflow-hidden text-2xs text-muted-foreground\">$pile")
+    if l.author is .Some(a) { h.push_str("<span class=\"inline-flex min-w-0 items-center gap-1 shrink-0\">${a.face("size-3.5")}<span class=\"truncate max-w-28\">${esc(a.login)}</span></span>") }
+    if far { h.push_str("<span class=\"flex min-w-0 max-w-32 font-mono\">${w_middle(p.repository, TRIM)}</span>") }
+    h.push_str("<span class=\"flex min-w-0 items-center gap-1 font-mono\">${w_middle(l.headBranch.clone() ?? "", TRIM)}<span class=\"shrink-0 [text-box:trim-both_cap_alphabetic]\">→</span><span class=\"inline-flex min-w-0 overflow-hidden whitespace-nowrap $TRIM max-w-[45%] shrink-0\"><span class=\"min-w-0 truncate\" dir=\"ltr\">${esc(l.baseBranch.clone() ?? "")}</span></span></span><span class=\"ml-auto shrink-0 whitespace-nowrap tabular-nums\">${since(iso_ms(l.updatedAt.clone() ?? p.linkedAt), s.now)}</span></span></span></button>")
+    let on = s.kit.layer == "menu:work-tie" && s.kit.about == p.key()
+    let quick = s.v_quick(p.key(), p.number, quick_of(state, draft, ["close", "merge", "ready", "reopen"]))
+    h.push_str(quick)
+    if !quick.is_empty() { h.push_str("</div>"); return h.to_str() ?? "" }
+    h.push_str("<span class=\"absolute right-0 bottom-0.5 flex items-center rounded-r-md bg-background pr-1 pl-5 [mask-image:linear-gradient(to_right,transparent,black_1rem)] ${if on { "" } else { "pointer-events-none opacity-0 group-hover/pr-row:pointer-events-auto group-hover/pr-row:opacity-100 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100" }}\"><span aria-hidden=\"true\" class=\"absolute inset-0 bg-accent/60\"></span>${w_btn("${p_work_c_icon_xs()} relative", "menu-work-tie", p.key(), "Actions for #${p.number}", opened(on), w_icon("ellipsis", "size-3.5"))}</span></div>")
+    h.to_str() ?? ""
+}
+
+// Acting on a link
+
+/// The number and address meant by what was typed: `12`, `#12` or a pull request's own address.
+pub fn tie_of(t: str, home: str) -> (str, str, i64, str) {
+    let none: (str, str, i64, str) = ("", "", 0, "")
+    let w = t.trim().clone()
+    let n = w.replace("#", "").parse_i64() ?? 0
+    if n > 0 && w.len() <= 12 {
+        let rest = home[(home.find("://") ?? return none) + 3..home.len()].clone()
+        let cut = rest.find("/") ?? return none
+        return (rest[0..cut].clone(), rest[cut + 1..rest.len()].clone(), n, "$home/pull/$n")
+    }
+    let from = (w.find("://") ?? return none) + 3
+    let host = w.find_from("/", from) ?? return none
+    let at = w.find_from("/pull/", host) ?? return none
+    let digits = ""
+    for c in w[at + 6..w.len()].chars() { if c < '0' || c > '9' { break }; digits.push_char(c) }
+    let k = digits.parse_i64() ?? 0
+    if k < 1 { return none }
+    (w[from..host].clone(), w[host + 1..at].clone(), k, "${w[0..at]}/pull/$k")
+}
+
+/// Reads which repository each project is, from the snapshot that says so.
+pub fn App.work_homes(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(snap) = v.opt_field("snapshot")? else { return }
+    let .Some(list) = snap.opt_field("projects")? else { return }
+    while list.next_elem()? is .Some(p) {
+        s.pages.work.touched.insert(p.str_or("id", "")?, iso_ms(p.str_or("updatedAt", "")?))
+        let .Some(r) = p.opt_field("repositoryIdentity")? else { continue }
+        if r.kind()? is .Object { let url = r.str_or("webUrl", "")?; if !url.is_empty() { s.pages.work.homes.insert(p.str_or("id", "")?, url) } }
+    }
+}
+
+/// The address of the repository the open thread works in, read from what it is linked to or from the list.
+priv fn App.tie_home(s: App) -> str {
+    let project = s.thread_project(s.open)
+    let known: str = s.pages.work.homes.get(project) ?? ""
+    if !known.is_empty() { return known }
+    for p in s.ties_of(s.open).pulls { return repo_url(p.url) }
+    ""
+}
+
+priv fn App.tie_send(mut s: App, what: str, body: str) {
+    let id = "hemo-${s.nonce}-${s.next}"
+    let _ = s.ask("work:tie:$what", "orchestration.dispatchCommand", "{\"type\":\"thread.pull-request.$what\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},$body}")
+}
+
+pub fn App.ties_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "work-tie" => {
+            let cut = id.find(" ") ?? return true
+            let thread: str = id[0..cut].clone()
+            if thread != s.open || is_work(s.place()) { let _ = s.event("open", thread, "") }
+            s.close_layer()
+            s.panel_show("item:${id[cut + 1..id.len()]}")
+        },
+        // Resolve and Fix put their task in the composer of the thread that is open.
+        "work-card-fix" => {
+            let cut = id.find(" ") ?? return true
+            if s.pull_known(id[cut + 1..id.len()].clone()) is .Some(d) {
+                let o = One.new()
+                o.d = .Some(d)
+                s.carry(o.handoff(id[0..cut].clone(), true))
+                s.work_say("Added to the composer\nThe task is in the composer. Read it over, then send.", true)
+            }
+        },
+        // The commit is the one the reader saw when the question opened.
+        "work-card-merge" => { if s.pull_known(id) is .Some(d) { s.pages.work.pin = d.headSha.clone() ?? ""; s.show_layer("menu:work-card-merge", id) } },
+        "work-card-do" => {
+            s.close_layer()
+            let .Some(d) = s.pull_known(id) else { return true }
+            let at = s.tie_where(id)
+            if at.is_empty() || s.pages.work.pulls.busy.contains(id) { return true }
+            s.pages.work.pulls.busy.push(id.clone())
+            let sha = s.pages.work.pin.clone()
+            s.lane_send("work:pulls:quick:merge:$id", "pullRequests.runAction", "{${if sha.is_empty() { "" } else { "\"expectedHeadSha\":${quote(sha)}," }}$at,\"action\":\"merge\",\"mergeMethod\":${quote(s.way_for(d, ""))},\"replyWithSummary\":true}")
+        },
+        "work-ties" => { if id != s.open || is_work(s.place()) { let _ = s.event("open", id, "") }; s.panel_show("linked") },
+        "work-hash-rest" => s.hash_rest(),
+        "work-tie-more" => { let k = if id == "issues" { "${s.open} issues" } else { s.open.clone() }; let had = s.pages.work.tie_open.len(); s.pages.work.tie_open.retain { x => x != k }; if s.pages.work.tie_open.len() == had { s.pages.work.tie_open.push(k.clone()) } },
+        "menu-work-tie" => s.work_open("menu:work-tie", id),
+        "menu-work-tie-sort" => s.work_open("menu:work-tie-sort", ""),
+        "work-tie-sort" => { s.pages.work.tie_sort = id.clone(); s.dom.tell('J', "workKeep", "{\"key\":\"t3code.linkedPullRequestsSort\",\"value\":${quote(id)}}") },
+        "menu-work-tie-new" => { s.pages.work.tie_new = ""; s.pages.work.tie_error = ""; s.pages.work.tie_busy = false; s.work_open("menu:work-tie-new", "") },
+        "work-tie-text" => { s.pages.work.tie_new = value.clone(); s.pages.work.tie_error = "" },
+        "work-tie-add" => {
+            if s.pages.work.tie_busy { return true }
+            let (host, repo, n, url) = tie_of(s.pages.work.tie_new, s.tie_home())
+            if n == 0 { s.pages.work.tie_error = if s.pages.work.tie_new.trim().is_empty() { "Paste a pull request URL or enter 123 / #123." } else { "Use a pull request URL, 123, or #123." }; return true }
+            s.pages.work.tie_busy = true
+            s.tie_send("link", "\"host\":${quote(host)},\"repository\":${quote(repo)},\"number\":$n,\"url\":${quote(url)},\"source\":\"manual\"")
+        },
+        "work-tie-off" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { s.tie_send("unlink", "\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number}") } } },
+        "work-tie-watch" => { s.close_layer(); for p in s.ties_of(s.open).pulls { if p.key() == id { s.tie_send("watch", "\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number},\"watching\":${p.watch is .None}") } } },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.ties_ended(mut s: App, kind: str, why: str) {
+    let what: str = kind[9..kind.len()].clone()
+    if what == "link" { s.pages.work.tie_busy = false; if why.is_empty() { if s.kit.layer == "menu:work-tie-new" { s.close_layer() } } else { s.pages.work.tie_error = why.clone() }; return }
+    if !why.is_empty() { s.work_say(why, false) }
+}
+
+pub fn App.ties_layer(s: App) -> str {
+    let w: view Work = s.pages.work
+    match s.kit.layer {
+        "menu:work-card-merge" => { let .Some(d) = s.pull_known(s.kit.about) else { return "" }; v_ask("Merge pull request?", "This merges #${d.number} using ${s.way_for(d, "")}.", "Merge", "work-card-do", s.kit.about, false) },
+        "menu:work-tie-sort" => {
+            let rows = ""
+            for (id, name, mark) in [("ready", "Merge readiness", "list-checks"), ("blocked", "Blocked on me", "user-lock"), ("updated", "Recently updated", "clock"), ("number", "Number", "hash")] { rows.push(w_radio(true, "work-tie-sort", id, w.tie_sort == id, w_icon(mark, "size-3.5"), name, "")) }
+            w_menu(s.hang(w.spot, 124, true), "<div role=\"group\">$rows</div>")
+        },
+        "menu:work-tie" => {
+            let id = s.kit.about.clone()
+            let rows = ""
+            for p in s.ties_of(s.open).pulls { if p.key() == id {
+                let (state, _) = p.stand()
+                rows.push(w_item("work-copy", p.url, "", "${w_icon("link", "size-3.5")}Copy link"))
+                rows.push(w_item("work-tie", "${s.open} $id", "", "${w_icon("arrow-up-right", "size-3.5")}Open"))
+                if state == "open" { rows.push(w_item("work-tie-watch", id, "", if p.watch is .Some(_) { "${w_icon("eye-off", "size-3.5")}Stop watching" } else { "${w_icon("eye", "size-3.5")}Watch for changes" })) }
+                rows.push(w_item("work-tie-off", id, "", "${w_icon("unlink-2", "size-3.5")}${if p.source == "stack" { "Dismiss from thread" } else { "Unlink from thread" }}"))
+            } }
+            w_menu(s.hang(w.spot, 124, true), rows)
+        },
+        "menu:work-tie-new" => {
+            let (host, repo, n, _) = tie_of(w.tie_new, s.tie_home())
+            let seen = if n == 0 { "" } else { "<p class=\"flex min-w-0 items-baseline gap-1 text-muted-foreground text-xs\">${w_middle("$host/$repo", "")}<span class=\"shrink-0 tabular-nums\">#$n</span></p>" }
+            let bad = if !w.tie_error.is_empty() { w.tie_error.clone() } else if n == 0 && !w.tie_new.trim().is_empty() { "Use a pull request URL, 123, or #123." } else { "" }
+            w_dialog("Link pull request", "Paste a pull request URL or enter 123 / #123.", "<div class=\"flex flex-col gap-2\">${w_field("Pull request URL or #42", "Pull request URL or number", "work-tie-text", "").replace(w_icon("search", ""), w_icon("link-2", "")).replace("data-input=\"work-tie-text\"", "data-input=\"work-tie-text\" data-work-focus=\"\"")}$seen${if bad.is_empty() { "" } else { "<p class=\"text-destructive text-xs\">${esc(bad)}</p>" }}</div>", "work-tie-add", if w.tie_busy { "Linking..." } else { "Link" }, n == 0 || w.tie_busy).replace("max-w-lg", "max-w-110").replace(p_work_c_outline_free(), p_work_c_outline()).replace(p_work_c_dialog_ok(), p_work_c_i_save()).replace("rounded-[inherit]", "rounded-[inherit] font-mono")
+        },
+        _ => "",
+    }
+}
+
+// The threads that link to what is in front
+
+/// How many threads link here; `?` when nobody could say.
+pub fn w_linked(n: u64, known: bool, bad: bool) -> str {
+    if n == 0 && (known || !bad) { return "" }
+    let label = if n == 0 { "Linked threads" } else { "Linked from $n ${if n == 1 { "thread" } else { "threads" }}" }
+    w_btn(p_work_c_ghost_sm(), "work-linked", "", label, "data-work-tip=\"$label. Search in the command palette.\"", "${w_icon("message-square", "size-3.5")}<span aria-hidden=\"true\">${if n == 0 { "?" } else { "$n" }}</span>")
+}
+
+/// The command palette with the link typed, and those threads while it stands there.
+fn App.linked_open(mut s: App) {
+    let w: view Work = s.pages.work
+    let issue = !w.case.id.is_empty()
+    let url = if issue { if w.case.d is .Some(d) { d.url.clone() } else if w.case.row is .Some(r) { r.url.clone() } else { "" } } else if w.one.d is .Some(d) { d.url.clone() } else if w.one.row is .Some(r) { r.url.clone() } else { "" }
+    let rows: Vec<PalRow> = []
+    for (id, title, old) in if issue { w.case.linked.clone() } else { w.one.linked.clone() } { rows.push(pal_noted("open:$id", "message-square", if title.is_empty() { "Untitled thread" } else { title }, if old { "Archived thread" } else { "Linked thread" })) }
+    let known = if issue { w.case.linked_known } else { w.one.linked_known }
+    s.pages.work.pal = if known { url.clone() } else { "" }
+    s.pages.work.pal_threads = rows
+    s.pal_open("", "")
+    s.pal_type(url)
+}
+
+/// What the palette shows for such a link instead of searching for it.
+pub fn App.pal_linked(s: App) -> Option<Vec<PalGroup>> {
+    let w: view Work = s.pages.work
+    if w.pal.is_empty() || s.menus.pal.query != w.pal || !s.menus.pal.mode.is_empty() || !s.menus.pal.view().is_empty() { return .None }
+    .Some(if w.pal_threads.is_empty() { [] } else { [PalGroup { label: "Threads", rows: w.pal_threads.clone() }] })
+}

@@ -1,0 +1,471 @@
+/// Simulators and emulators in the panel: what the server says about them, which one is shown beside which thread, and what is asked of them.
+/// `device_pick.blood` draws the list and the setup, `device_show.blood` one open device, shell/device.js carries its picture and its input.
+namespace hemo
+
+/// Whether a host can run devices of one platform, and why not.
+pub struct DvPlat { name: str, on: bool, why: str }
+
+pub struct DvHost { id: str, label: str, kind: str, agent: bool, plats: Vec<DvPlat>, status: str, detail: str, short: Vec<str> }
+
+pub struct DvOne { host: str, id: str, platform: str, name: str, version: str, on: bool, real: bool }
+
+pub struct DvRun { thread: str, host: str, id: str, asked: str, at: str }
+
+/// What the server last said. `marks` are the states of every host, also of those it does not list.
+pub struct DvState { known: bool, status: str, detail: str, done: bool, agents: bool, retry: bool, hosts: Vec<DvHost>, marks: Vec<str>, list: Vec<DvOne>, runs: Vec<DvRun>, boots: Vec<(str, str)> }
+
+pub struct Device {
+    now: DvState, wrong: str, stream: u64, line: u64, probed: str
+    /// Setup: the step, what is being saved, and whether its window was opened for the tab in front.
+    step: i64, saving: str, setup: bool
+    /// The one device being opened: for which thread, which one, and why it did not open.
+    thread: str, pending: str, refused: str, shut: bool
+    stopping: Vec<str>, stop_wrong: str
+    retrying: str, hidden: Map<str, str>
+    /// Tabs by thread and name: `platform`, the device's name and the reader's own name for the tab.
+    names: Map<str, str>, gone: Vec<str>, naming: str
+    /// The sessions of the last answer. The first one is where things start, so nothing opens by itself after a reload.
+    seen: Vec<str>, based: bool, support: bool, access: bool
+    views: Map<str, DvView>
+    float: Map<str, str>
+}
+
+pub fn DvState.new() -> DvState { DvState { known: false, status: "disabled", detail: "", done: false, agents: false, retry: false, hosts: [], marks: [], list: [], runs: [], boots: [] } }
+
+pub fn Device.new() -> Device {
+    Device { now: DvState.new(), wrong: "", stream: 0, line: 0, probed: "", step: 0, saving: "", setup: false, thread: "", pending: "", refused: "", shut: false, stopping: [], stop_wrong: "", retrying: "", hidden: Map.new(), names: Map.new(), gone: [], naming: "", seen: [], based: false, support: false, access: false, views: Map.new(), float: Map.new() }
+}
+
+// Reading
+
+priv fn dv_yes(raw: str, path: str) -> bool { json_at(raw, path) == "true" }
+
+pub fn DvOne.key(d: DvOne) -> str { "${d.host}|${d.id}" }
+
+pub fn DvState.read(raw: str) -> DvState {
+    let s = DvState.new()
+    s.known = true
+    s.status = json_text(raw, "hostStatus")
+    s.detail = json_text(raw, "hostStatusDetail")
+    s.done = dv_yes(raw, "onboardingCompleted")
+    s.agents = dv_yes(raw, "agentAccessEnabled")
+    s.retry = dv_yes(raw, "supportsHostRetry")
+    let marks: Map<str, str> = Map.new()
+    for (id, m) in json_each(json_at(raw, "hostStatuses")) { marks.insert(id.clone(), m.clone()); s.marks.push(json_text(m, "status")) }
+    // Older clients cannot read the newer kinds of hosts, so those come in lists of their own.
+    for from in ["hosts", "easHosts", "simlockHosts"] {
+        for (_, h) in json_each(json_at(raw, from)) {
+            let id = json_text(h, "id")
+            let m = marks.get(id) ?? ""
+            let one = DvHost { id: id.clone(), label: json_text(h, "label"), kind: json_text(h, "kind"), agent: dv_yes(h, "agentDeviceInstalled"), plats: [], status: json_text(m, "status"), detail: json_text(m, "detail"), short: [] }
+            for (_, p) in json_each(json_at(h, "platforms")) { one.plats.push(DvPlat { name: json_text(p, "platform"), on: dv_yes(p, "available"), why: json_text(p, "reason") }) }
+            if one.status == "ready" { for p in ["ios", "android"] { if json_at(m, "incompletePlatforms").contains("\"$p\"") || (p == "android" && dv_yes(m, "androidDiscoveryIncomplete")) { one.short.push(p.clone()) } } }
+            s.hosts.push(move one)
+        }
+    }
+    for (_, d) in json_each(json_at(raw, "devices")) { s.list.push(DvOne { host: json_text(d, "hostId"), id: json_text(d, "id"), platform: json_text(d, "platform"), name: json_text(d, "name"), version: json_text(d, "version"), on: dv_yes(d, "booted"), real: dv_yes(d, "physical") }) }
+    for (_, r) in json_each(json_at(raw, "sessions")) { let id = json_text(r, "deviceId"); let asked = json_text(r, "openedAs"); s.runs.push(DvRun { thread: json_text(r, "threadId"), host: json_text(r, "hostId"), id: id.clone(), asked: if asked.is_empty() { id } else { asked }, at: json_text(r, "openedAt") }) }
+    for (_, b) in json_each(json_at(raw, "bootingDevices")) { s.boots.push((json_text(b, "threadId"), json_text(b, "name"))) }
+    s
+}
+
+/// This machine's own state says nothing of remote hosts, and one without simulators never starts its own hub. So every host counts.
+pub fn DvState.ready(s: DvState) -> bool { s.status == "ready" || s.marks.contains("ready") }
+
+pub fn DvState.busy(s: DvState) -> bool { !s.ready() && (s.status == "installing" || s.status == "starting" || s.marks.contains("installing") || s.marks.contains("starting")) }
+
+pub fn DvState.off(s: DvState) -> bool { s.status == "disabled" }
+
+pub fn DvState.needs_setup(s: DvState) -> bool { s.known && (!s.done || s.off()) }
+
+pub fn DvState.host(s: DvState, id: str) -> u64 { for i in 0..s.hosts.len() { if s.hosts[i].id == id { return i } }; std.u64.MAX }
+
+pub fn DvState.host_name(s: DvState, id: str) -> str { let i = s.host(id); if i == std.u64.MAX { "Device host" } else { s.hosts[i].label.clone() } }
+
+pub fn DvState.host_kind(s: DvState, id: str) -> str { let i = s.host(id); if i == std.u64.MAX { "" } else { s.hosts[i].kind.clone() } }
+
+pub fn DvState.at(s: DvState, key: str) -> u64 { for i in 0..s.list.len() { if s.list[i].key() == key { return i } }; std.u64.MAX }
+
+pub fn DvState.runs_in(s: DvState, thread: str, key: str) -> bool { s.runs.any { r => r.thread == thread && "${r.host}|${r.id}" == key } }
+
+/// The Android list may lack devices.
+pub fn DvState.unsure(s: DvState) -> bool { s.hosts.any { h => h.short.contains("android") } }
+
+/// A ready host can still carry a warning. Its text, or nothing.
+pub fn DvState.warning(s: DvState, i: u64) -> str {
+    let h: view DvHost = s.hosts[i]
+    let local = h.kind == "local"
+    let status = if h.status.is_empty() { s.status.clone() } else { h.status.clone() }
+    let detail = if h.detail.is_empty() && local { s.detail.clone() } else { h.detail.clone() }
+    if status == "ready" { detail } else { "" }
+}
+
+/// One platform's devices, those that run first, then by name.
+pub fn DvState.group(s: DvState, platform: str) -> Vec<DvOne> {
+    let out = [d.clone() for d in s.list if d.platform == platform]
+    out.sort_by { a, b => if a.on != b.on { if a.on { .Less } else { .Greater } } else { lower(a.name).cmp(lower(b.name)) } }
+    out
+}
+
+pub fn dv_platform(p: str) -> str { if p == "ios" { "iOS" } else { "Android" } }
+
+/// Whether one platform can be used, and the sentence that says so in the setup.
+pub fn DvState.platform(s: DvState, p: str) -> (bool, str) {
+    let have = s.list.any { d => d.platform == p }
+    let name = dv_platform(p)
+    if p == "android" && !have && s.unsure() { return (false, "The Android device list may be incomplete. Check the device host and try again.") }
+    let why = ""
+    let any = false
+    let able: Vec<u64> = []
+    for i in 0..s.hosts.len() { for q in s.hosts[i].plats { if q.name != p { continue }; if !any { why = q.why.clone() }; any = true; if q.on { able.push(i) } } }
+    if able.is_empty() { return (false, if why.is_empty() { "$name support was not detected." } else { why }) }
+    let up = [i for i in able if s.hosts[i].status == "ready" || (s.hosts[i].kind == "local" && s.status == "ready")]
+    if !up.is_empty() && !have {
+        for i in up { if s.hosts[i].short.contains(p) { return (false, "No $name devices were listed because device discovery reported a problem.") } }
+        return (false, if p == "ios" { "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components." } else { "The Android SDK is installed, but no Android device was found. Connect a phone with USB debugging on, or create a virtual device in Android Studio → Device Manager." })
+    }
+    let far = true
+    for i in able { if s.hosts[i].kind == "local" { far = false } }
+    let h: view DvHost = s.hosts[able[0]]
+    let where = h.label.clone()
+    (true, if far && h.kind == "eas" { if p == "ios" { "$where starts iOS Simulators in the cloud with Expo Simulators." } else { "$where starts Android emulators in the cloud with Expo Simulators." } }
+        else if p == "ios" { if far { "Xcode and iOS Simulator are available on $where." } else { "Xcode and iOS Simulator are available." } }
+        else if far { "The Android SDK and Emulator are available on $where." } else { "The Android SDK is available." })
+}
+
+/// The sentence of what the server refused. The wire carries only what went wrong, not the sentence.
+pub fn device_why(exit: str) -> str {
+    let e = ""
+    for (_, c) in json_each(json_at(exit, "cause")) { if e.is_empty() { e = json_at(c, "error") } }
+    let said = json_text(e, "message")
+    let reason = json_text(e, "reason")
+    let id = json_text(e, "deviceId")
+    let what = json_text(e, "operation")
+    match json_text(e, "_tag") {
+        "DeviceHostUnavailableError" => { let who = json_text(e, "hostLabel"); "${if who.is_empty() { "Device host ${json_text(e, "hostId")}" } else { who }} is unavailable: $reason" },
+        "DevicePlatformUnavailableError" => "${json_text(e, "platform")} devices are unavailable on host ${json_text(e, "hostId")}: $reason",
+        "DeviceNotFoundError" => "Device $id was not found on host ${json_text(e, "hostId")}.",
+        "DeviceBootError" => {
+            let why = match reason { "disk_space" => "There is not enough free disk space on its device host.", "timeout" => "The device did not become ready in time.", _ => "The simulator or emulator could not start." }
+            let more = json_text(e, "diagnostics")
+            if more.is_empty() { "Device $id failed to boot: $why The device host sent no details. Try again or open another device; if it keeps failing, check the device on that host." } else { "Device $id failed to boot: $why\n\n$more" }
+        },
+        "DeviceOperationError" => {
+            let code = json_at(e, "exitCode")
+            let why = match reason {
+                "command_failed" => "The device command failed${if code.is_empty() || code == "null" { "" } else { " (exit code $code)" }}.",
+                "request_failed" => "Could not communicate with device support. Try refreshing devices.",
+                "invalid_payload" => "The device request could not be encoded.",
+                "settings_failed" => "Could not read or save device settings.",
+                "package_manager_missing" => "Device support needs npm, which is not on the T3 server's PATH. Install npm (it comes with Node.js from nodejs.org), restart T3 Code, then retry.",
+                _ => "The device hub could not complete the request.",
+            }
+            "Device $what failed: $why"
+        },
+        "DeviceActionUnavailableError" => if reason == "helper_missing" { "Device $what requires a helper missing from this install. Set up device support again." } else { "Device $what is not supported on ${json_text(e, "platform")}." },
+        "DeviceSimlockIdentityError" | "DeviceEasAccountError" => reason,
+        "EnvironmentAuthorizationError" => "This sign-in does not cover that. Connect this machine again with a new link.",
+        _ => if said.is_empty() { "The environment request failed." } else { said },
+    }
+}
+
+// Tabs
+
+pub fn is_device_tab(tab: str) -> bool { tab == "device" || tab.starts_with("device:") }
+
+pub fn device_of(tab: str) -> str { if tab.starts_with("device:") { tab[7..tab.len()].clone() } else { "" } }
+
+pub fn App.device_tab_name(s: App, tab: str) -> str {
+    let line = s.panel.device.names.get("${s.open}\t$tab") ?? ""
+    let own = field_of(line, 2)
+    if !own.is_empty() { return own }
+    let i = s.panel.device.now.at(device_of(tab))
+    if i != std.u64.MAX { return s.panel.device.now.list[i].name.clone() }
+    let was = field_of(line, 1)
+    if was.is_empty() { "Device" } else { was }
+}
+
+/// What a tab says when the pointer rests on it.
+pub fn App.device_tab_about(s: App, tab: str) -> str {
+    let key = device_of(tab)
+    if key.is_empty() { return "Device" }
+    let i = s.panel.device.now.at(key)
+    let line = s.panel.device.names.get("${s.open}\t$tab") ?? ""
+    let version = if i == std.u64.MAX { dv_platform(field_of(line, 0)) } else { s.panel.device.now.list[i].version.clone() }
+    "${s.device_tab_name(tab)}\n${s.panel.device.now.host_name(key[0..key.find("|") ?? 0].clone())} · $version"
+}
+
+/// Puts a device beside a thread in place of the list. `by_itself`: an agent opened it, so a tab the reader closed stays closed.
+pub fn App.device_beside(mut s: App, thread: str, d: DvOne, by_itself: bool) {
+    let tab = "device:${d.key()}"
+    let slot = "$thread\t$tab"
+    if by_itself && s.panel.device.gone.contains(slot) { return }
+    s.panel.device.gone.retain { g => g != slot }
+    let own = field_of(s.panel.device.names.get(slot) ?? "", 2)
+    s.panel.device.names.insert(slot, "${d.platform}\t${d.name.replace("\t", " ")}\t$own")
+    let i = s.side_of(thread)
+    let have = s.panel.sides[i].tabs.contains(tab)
+    let tabs: Vec<str> = []
+    for t in s.panel.sides[i].tabs { if t != "device" { tabs.push(t.clone()) } else if !have { tabs.push(tab.clone()) } }
+    if !tabs.contains(tab) { tabs.push(tab.clone()) }
+    s.panel.sides[i].tabs = move tabs
+    s.panel.sides[i].tab = tab
+    s.panel.sides[i].open = true
+    s.panel_keep()
+}
+
+/// The side of any thread, made when there is none.
+priv fn App.side_of(mut s: App, thread: str) -> u64 {
+    for i in 0..s.panel.sides.len() { if s.panel.sides[i].thread == thread { return i } }
+    s.panel.sides.push(Side { thread: thread.clone(), open: false, tabs: [], tab: "", drawer: false, groups: [], front: "", wide: 0 })
+    s.panel.sides.len() - 1
+}
+
+/// A device that was switched off leaves every thread, and an agent may bring it back.
+pub fn App.device_stopped(mut s: App, key: str) {
+    let tab = "device:$key"
+    s.panel.device.gone.retain { g => !g.ends_with("\t$tab") }
+    let _ = s.panel.device.views.remove(key)
+    let left: Map<str, str> = Map.new()
+    for k in s.panel.device.names.keys() { if !k.ends_with("\t$tab") { left.insert(k.clone(), s.panel.device.names.get(k) ?? "") } }
+    s.panel.device.names = move left
+    for i in 0..s.panel.sides.len() {
+        let at = s.panel.sides[i].tabs.index_of(tab) ?? std.u64.MAX
+        if at == std.u64.MAX { continue }
+        let _ = s.panel.sides[i].tabs.remove(at) ?? ""
+        if s.panel.sides[i].tab == tab { let n = s.panel.sides[i].tabs.len(); s.panel.sides[i].tab = if n == 0 { "" } else { s.panel.sides[i].tabs[if at > 0 { at - 1 } else { 0 }].clone() } }
+    }
+    s.panel_keep()
+}
+
+/// A tab the reader closed. The device keeps running, and an agent's next look at it does not bring the tab back.
+pub fn App.device_closed(mut s: App, tab: str) {
+    if tab == "device" { if s.panel.device.thread == s.open { s.panel.device.shut = true }; return }
+    let slot = "${s.open}\t$tab"
+    if !s.panel.device.gone.contains(slot) { s.panel.device.gone.push(slot.clone()) }
+    let _ = s.panel.device.names.remove(slot)
+    let _ = s.panel.device.views.remove(device_of(tab))
+}
+
+/// Written with what the panel remembers: the names of device tabs, and those closed by hand.
+pub fn App.device_kept(s: App) -> str {
+    let names: Vec<str> = []
+    for k in s.panel.device.names.keys() { names.push("$k\t${s.panel.device.names.get(k) ?? ""}") }
+    ",\"devices\":${std.json.encode<Vec<str>>(names)},\"undevices\":${std.json.encode<Vec<str>>(s.panel.device.gone)}"
+}
+
+pub fn App.device_recall(mut s: App, raw: str) {
+    for (_, v) in json_each(json_at(raw, "devices")) { let line = unquoted(v); s.panel.device.names.insert("${field_of(line, 0)}\t${field_of(line, 1)}", "${field_of(line, 2)}\t${field_of(line, 3)}\t${field_of(line, 4)}") }
+    for (_, v) in json_each(json_at(raw, "undevices")) { s.panel.device.gone.push(unquoted(v)) }
+}
+
+// Asking
+
+priv fn App.device_ask(mut s: App, kind: str, method: str, payload: str) { let _ = s.ask("panel:dev:$kind", method, payload) }
+
+priv fn dv_where(key: str) -> str { let cut = key.find("|") ?? 0; "\"hostId\":${quote(key[0..cut].clone())},\"deviceId\":${quote(key[cut + 1..key.len()].clone())}" }
+
+pub fn App.device_front(s: App) -> bool { is_device_tab(s.panel_tab()) }
+
+/// Whether an agent may open devices on this machine, from the server's settings.
+pub fn App.device_heard(mut s: App, raw: str) {
+    let on = json_at(raw, "enableDeviceSupport")
+    let may = json_at(raw, "enableAgentDeviceAccess")
+    if !on.is_empty() { s.panel.device.support = on == "true" }
+    if !may.is_empty() { s.panel.device.access = may == "true" }
+}
+
+/// Follows the machine's devices while something shows them or an agent may open one. Called before the panel is drawn.
+pub fn App.device_follow(mut s: App) {
+    let d: view Device = s.panel.device
+    let setup = s.kit.layer == "menu:panel-dev-setup"
+    let front = s.device_front()
+    if d.line != s.shell {
+        // A new connection answers nothing the old one was asked.
+        s.panel.device.line = s.shell
+        s.panel.device.stream = 0
+        s.panel.device.probed = ""
+        s.panel.device.pending = ""
+        s.panel.device.saving = ""
+        s.panel.device.retrying = ""
+        s.panel.device.stopping = []
+        for k in s.panel.device.views.keys() { let v = s.panel.device.views.get(k) ?? continue; v.asked = false; v.acting = ""; s.panel.device.views.insert(k.clone(), move v) }
+    }
+    if s.lost || s.shell == 0 { return }
+    let d: view Device = s.panel.device
+    if d.stream == 0 && d.wrong.is_empty() && (front || setup || !d.float.is_empty() || (d.support && d.access)) { s.panel.device.stream = s.ask("panel:dev:state", "subscribeDeviceState", "{}") }
+    let d: view Device = s.panel.device
+    // Remote hosts say what they have only when asked. Asking installs and starts nothing.
+    let probe = if (front || setup) && d.now.known && !d.now.off() { "${s.open} ${s.panel_tab()}" } else { "" }
+    if probe != d.probed { s.panel.device.probed = probe.clone(); if !probe.is_empty() { s.device_ask("probe", "device.list", "{}") } }
+    // A tab without support shows the setup. Closing that closes the tab.
+    if front && s.panel.device.now.needs_setup() {
+        if !s.panel.device.setup { if s.kit.layer.is_empty() { s.panel.device.setup = true; s.panel.device.step = 0; s.show_layer("menu:panel-dev-setup", "") } }
+        else if !setup { s.panel.device.setup = false; let tab = s.panel_tab(); s.panel_drop(tab) }
+    } else { s.panel.device.setup = false; if setup && s.panel.device.now.known && !s.panel.device.now.needs_setup() { s.close_layer() } }
+}
+
+pub fn App.device_answer(mut s: App, what: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if what != "dev:state" { return }
+    s.panel.device.wrong = ""
+    s.panel.device.now = DvState.read(std.text.from_utf8_lossy(v.raw()?))
+    s.device_new_runs()
+}
+
+/// A device an agent just opened floats over its thread's chat, or becomes a tab when floating is off.
+priv fn App.device_new_runs(mut s: App) {
+    let now: Vec<str> = []
+    let fresh: Vec<(str, u64)> = []
+    for r in s.panel.device.now.runs {
+        let at = s.panel.device.now.at("${r.host}|${r.id}")
+        // A session whose device is not listed yet is told of by a later answer.
+        if at == std.u64.MAX { continue }
+        let mark = "${r.thread} ${r.host} ${r.id} ${r.at}"
+        now.push(mark.clone())
+        let mine = s.panel.device.thread == r.thread && s.panel.device.pending == "${r.host}|${r.asked}"
+        if s.panel.device.based && !s.panel.device.seen.contains(mark) && !mine { fresh.push((r.thread.clone(), at)) }
+    }
+    s.panel.device.seen = move now
+    s.panel.device.based = true
+    let floats = [k.clone() for k in s.panel.device.float.keys()]
+    for t in floats { let key = s.panel.device.float.get(t) ?? ""; if !s.panel.device.now.runs_in(t, key) { let _ = s.panel.device.float.remove(t) } }
+    // Where the panel lies over the chat there is no room for either.
+    if s.kit.wide < 1100 { return }
+    for (thread, at) in fresh {
+        let one = s.panel.device.now.list[at].clone()
+        if s.set_raw("d:browserAutoShowFloatingPreview") != "false" { s.device_float(thread, one.key()) } else if !s.device_has(thread, one.key()) { s.device_beside(thread, one, true) }
+    }
+}
+
+priv fn App.device_has(s: App, thread: str, key: str) -> bool { s.panel.sides.any { d => d.thread == thread && d.tabs.contains("device:$key") } }
+
+pub fn App.device_float(mut s: App, thread: str, key: str) { let _ = s.panel.net.floats.remove(thread); s.panel.device.float.insert(thread.clone(), key.clone()) }
+
+/// The end of something that was asked. Always true: the panel says what went wrong itself.
+pub fn App.device_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(exit.raw()?)
+    let bad = json_text(raw, "_tag") == "Failure"
+    let cut = kind.find(":") ?? kind.len()
+    let what: str = kind[0..cut].clone()
+    let about: str = if cut < kind.len() { kind[cut + 1..kind.len()].clone() } else { "" }
+    if bad && raw.contains("\"_tag\":\"Interrupt\"") { return true }
+    let why = if bad { device_why(raw) } else { "" }
+    match what {
+        "state" => { s.panel.device.stream = 0; if bad { s.panel.device.wrong = why } },
+        "list" => { s.panel.device.saving = "" },
+        "retry" => { if s.panel.device.retrying == about { s.panel.device.retrying = "" } },
+        "setup" => {
+            s.panel.device.saving = ""
+            if bad { s.say(why) }
+        },
+        "open" => {
+            let asked = s.panel.device.pending.clone()
+            let thread = s.panel.device.thread.clone()
+            if asked.is_empty() || "$thread\t$asked" != about { return true }
+            let shut = s.panel.device.shut
+            let was = s.panel.device.now.at(asked)
+            s.panel.device.pending = ""
+            s.panel.device.refused = why
+            if bad || shut { return true }
+            // A booted emulator has a new id, so what the server opened counts, not what was asked.
+            let got = json_at(raw, "value")
+            let key = "${json_text(got, "hostId")}|${json_text(got, "deviceId")}"
+            let at = s.panel.device.now.at(key)
+            if at != std.u64.MAX { let one = s.panel.device.now.list[at].clone(); s.device_beside(thread, one, false) }
+            else if was != std.u64.MAX { let one = s.panel.device.now.list[was].clone(); one.host = json_text(got, "hostId"); one.id = json_text(got, "deviceId"); s.device_beside(thread, one, false) }
+        },
+        "stop" => {
+            s.panel.device.stopping.retain { k => k != about }
+            if bad { if s.panel.device.stop_wrong.is_empty() { s.panel.device.stop_wrong = why } } else { s.device_stopped(about) }
+        },
+        "off" => {
+            let thread = field_of(about, 0)
+            let key = field_of(about, 1)
+            if bad { s.panel.device.thread = thread; s.panel.device.refused = why } else { s.device_stopped(key) }
+        },
+        "read" | "act" => s.device_did(what, about, if bad { "" } else { json_at(raw, "value") }, why),
+        _ => {},
+    }
+    true
+}
+
+// What the reader did
+
+pub fn App.device_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("panel-dev-") && !name.starts_with("menu-panel-dev-") { return false }
+    match name {
+        "panel-dev-start" => {
+            let i = s.panel.device.now.at(id)
+            if i == std.u64.MAX || (!s.panel.device.pending.is_empty() && s.panel.device.thread == s.open) { return true }
+            s.panel.device.thread = s.open.clone()
+            s.panel.device.pending = id.clone()
+            s.panel.device.refused = ""
+            s.panel.device.shut = false
+            let about = "open:${s.open}\t$id"
+            let load = "{\"threadId\":${quote(s.open)},${dv_where(id)},\"platform\":${quote(s.panel.device.now.list[i].platform)}}"
+            s.device_ask(about, "device.open", load)
+        },
+        "panel-dev-stop" => { s.panel.device.stop_wrong = ""; s.device_stop(id) },
+        "panel-dev-stop-all" => { s.panel.device.stop_wrong = ""; let keys = [d.key() for d in s.panel.device.now.list if d.on && !d.real]; for k in keys { s.device_stop(k) } },
+        "panel-dev-refresh" => s.device_ask("list", "device.list", "{}"),
+        "panel-dev-again" => { s.panel.device.wrong = "" },
+        "panel-dev-retry" => { if s.panel.device.retrying.is_empty() { s.panel.device.retrying = id.clone(); s.device_ask("retry:$id", "device.list", "{\"retryHostId\":${quote(id)}}") } },
+        "panel-dev-look" => { if s.panel.device.retrying.is_empty() { s.panel.device.retrying = "look $id"; s.device_ask("retry:look $id", "device.list", "{}") } },
+        "panel-dev-hide" => { let i = s.panel.device.now.host(id); if i != std.u64.MAX { let cause = s.device_cause(i); s.panel.device.hidden.insert(id.clone(), cause) }; if s.kit.layer == "menu:panel-dev-why" { s.close_layer() } },
+        "menu-panel-dev-why" => s.show_layer("menu:panel-dev-why", id),
+        "panel-dev-fine" => { if id == "stop" { s.panel.device.stop_wrong = "" } else { s.panel.device.refused = "" } },
+        "panel-dev-step" => { let to = id.parse_i64() ?? 0; if !s.panel.device.now.busy() && s.panel.device.saving.is_empty() && (to < s.panel.device.step || (to == s.panel.device.step + 1 && s.panel.device.now.ready())) { s.panel.device.step = to } },
+        "panel-dev-hub" => { let on = s.panel.device.now.off(); s.device_save("hub", if on { "{\"enabled\":true}" } else { "{\"enabled\":false,\"agentAccessEnabled\":false}" }) },
+        "panel-dev-agent" => { let on = !s.panel.device.now.agents; s.device_save("agent", "{\"agentAccessEnabled\":$on}") },
+        "panel-dev-done" => s.device_save("complete", "{\"onboardingCompleted\":true}"),
+        "panel-dev-check" => { if s.panel.device.saving.is_empty() { s.panel.device.saving = "check"; s.device_ask("list", "device.list", "{}") } },
+        "panel-dev-name" => { s.panel.device.naming = id.clone(); s.close_layer(); s.dom.tell('J', "panel-focus", "[data-device-name]") },
+        "panel-dev-named" => s.device_name(id, value),
+        _ => return s.device_show_event(name, id, value),
+    }
+    true
+}
+
+priv fn App.device_save(mut s: App, what: str, load: str) {
+    if !s.panel.device.saving.is_empty() { return }
+    s.panel.device.saving = what.clone()
+    s.device_ask("setup:$what", "device.configure", load)
+}
+
+priv fn App.device_stop(mut s: App, key: str) {
+    let i = s.panel.device.now.at(key)
+    if i == std.u64.MAX || s.panel.device.stopping.contains(key) { return }
+    s.panel.device.stopping.push(key.clone())
+    let load = "{${dv_where(key)},\"platform\":${quote(s.panel.device.now.list[i].platform)}}"
+    s.device_ask("stop:$key", "device.shutdown", load)
+}
+
+/// Switches the open device off and lets this thread go of it.
+pub fn App.device_power_off(mut s: App, key: str) {
+    if !s.panel.device.now.runs_in(s.open, key) { return }
+    s.panel.device.thread = s.open.clone()
+    s.panel.device.refused = ""
+    let about = "off:${s.open}\t$key"
+    let load = "{\"threadId\":${quote(s.open)},${dv_where(key)},\"shutdown\":true}"
+    s.device_ask(about, "device.close", load)
+}
+
+pub fn App.device_read(mut s: App, key: str) { let load = "{${dv_where(key)}}"; s.device_ask("read:$key", "device.detail", load) }
+
+pub fn App.device_do(mut s: App, key: str, body: str, field: str) { let load = "{${dv_where(key)},$body}"; s.device_ask("act:$key\t$field", "device.action", load) }
+
+/// What a warning is about: hiding it hides this cause only, and one that comes back later shows again.
+pub fn App.device_cause(s: App, i: u64) -> str { "${joined(s.panel.device.now.hosts[i].short, ",")} ${s.panel.device.now.warning(i)}" }
+
+/// The reader's own name for a tab. Nothing brings the device's name back.
+priv fn App.device_name(mut s: App, tab: str, value: str) {
+    if s.panel.device.naming != tab { return }
+    s.panel.device.naming = ""
+    let slot = "${s.open}\t$tab"
+    let line = s.panel.device.names.get(slot) ?? ""
+    let i = s.panel.device.now.at(device_of(tab))
+    let real = if i == std.u64.MAX { field_of(line, 1) } else { s.panel.device.now.list[i].name.clone() }
+    let own = value.trim().replace("\t", " ")
+    s.panel.device.names.insert(slot, "${field_of(line, 0)}\t$real\t${if own == real { "" } else { own }}")
+    s.panel_keep()
+}

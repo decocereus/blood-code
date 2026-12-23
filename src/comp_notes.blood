@@ -1,0 +1,202 @@
+/// Notices of the message box about the agent: a new thread that starts on the model kept for when the usual one is used
+/// up, a report sent to OpenAI, and what Pi's extensions say of themselves.
+namespace hemo
+
+/// A `/feedback` on its way or done. `how` is "uploading", "sent" or "failed", `what` the thread's id at OpenAI or the reason.
+pub struct Report { id: str, thread: str, how: str, what: str }
+
+// The model kept for later
+
+/// The limit that keeps a model from running now, "" when none does.
+pub fn App.spent_window(s: App, agent: str, model: str) -> str {
+    let i = s.agent_at(agent)
+    if i == std.u64.MAX { return "" }
+    let a: view Agent = s.menus.agents[i]
+    let all: Vec<str> = []
+    let ids: Vec<str> = []
+    for (_, w) in json_each(json_at(a.limits, "windows")) { ids.push(json_text(w, "id")); all.push(w.clone()) }
+    let plans = ids.contains("primary") || ids.contains("secondary")
+    let rolls = ids.contains("five_hour") || ids.contains("seven_day")
+    let gone: Vec<str> = []
+    for w in all {
+        let id = json_text(w, "id")
+        if a.driver == "codex" && plans && id == "individual" { continue }
+        if a.driver == "claudeAgent" && rolls && id == "monthly_spend" { continue }
+        if nano(json_at(w, "usedPercent")) < 100000000000 { continue }
+        let ends = iso_ms(json_text(w, "resetsAt"))
+        if ends > 0 && ends <= s.now { continue }
+        let models = json_at(w, "modelIds")
+        if models.starts_with("[") && !models.contains(quote(model)) { continue }
+        let makers = json_at(w, "providerIds")
+        if makers.starts_with("[") && !makers.contains(quote(model[0..model.find("/") ?? model.len()])) { continue }
+        gone.push(w.clone())
+    }
+    if a.driver == "cursor" {
+        let (api, auto) = (window_named(gone, "apiPercentUsed"), window_named(gone, "autoPercentUsed"))
+        if !ids.contains("apiPercentUsed") || !ids.contains("autoPercentUsed") { let total = window_named(gone, "totalPercentUsed"); if !total.is_empty() { return total } }
+        let own = model.starts_with("auto") || model.starts_with("default") || model.starts_with("grok") || model.starts_with("composer")
+        return if own && auto.is_empty() { "" } else { api }
+    }
+    for w in gone {
+        let id = json_text(w, "id")
+        let blocks = match a.driver {
+            "claudeAgent" => !id.starts_with("seven_day_") || plain_token(model).contains(id[10..id.len()]),
+            "antigravity" => { let gem = id.starts_with("gemini-"); let known = model.starts_with("gemini-") || model.starts_with("claude-") || model.starts_with("gpt-"); (!gem && !id.starts_with("3p-")) || !known || gem == model.starts_with("gemini-") },
+            "opencode" => !id.starts_with("go_") || model.starts_with("opencode-go/"),
+            _ => true,
+        }
+        if blocks { return w.clone() }
+    }
+    ""
+}
+
+priv fn window_named(list: Vec<str>, id: str) -> str { for w in list { if json_text(w, "id") == id { return w.clone() } }; "" }
+
+/// Letters and digits, everything between them one `_`.
+priv fn plain_token(t: str) -> str {
+    let out = ""
+    for c in lower(t).chars() { let x = std.text.from_scalar(c); if "abcdefghijklmnopqrstuvwxyz0123456789".contains(x) { out.push(x) } else if !out.ends_with("_") { out.push("_") } }
+    out
+}
+
+/// The default of the project a new thread is for, before the server's own.
+priv fn App.project_pick(s: App) -> Option<Pick> {
+    let own = json_at(json_at(s.set_raw("s:projectSettingsOverrides"), s.home), "defaultModelSelection")
+    if own.starts_with("{") { if pick_of(own) is .Some(p) { let i = s.agent_at(p.agent); if i != std.u64.MAX && s.menus.agents[i].enabled { return .Some(p) } } }
+    .None
+}
+
+/// The model kept for when `usual` is used up, if it can run and is needed now.
+pub fn App.stand_in(s: App, usual: Pick) -> Option<Pick> {
+    if s.spent_window(usual.agent, usual.model).is_empty() { return .None }
+    let p = pick_of(s.set_raw("s:fallbackModelSelection")) ?? return .None
+    let i = s.agent_at(p.agent)
+    if i == std.u64.MAX || !s.menus.agents[i].enabled || !s.menus.agents[i].ready || !s.spent_window(p.agent, p.model).is_empty() { return .None }
+    .Some(p)
+}
+
+/// What a new thread starts on before the last pick counts.
+pub fn App.usual_own(s: App) -> Option<Pick> {
+    let usual = s.usual_plain() ?? return .None
+    if s.stand_in(usual) is .Some(p) { .Some(p) } else { .Some(usual) }
+}
+
+priv fn App.usual_plain(s: App) -> Option<Pick> { if s.project_pick() is .Some(p) { return .Some(p) }; if s.menus.usual is .Some(p) { .Some(p.clone()) } else { .None } }
+
+/// "16:40", "tomorrow at 16:40" or the day before it.
+priv fn App.stand_at(s: App, ms: i64) -> str {
+    let day: i64 = 86400000
+    let ahead = (ms + s.zone * 60000) / day - (s.now + s.zone * 60000) / day
+    if ahead <= 0 { s.hour_at(ms) } else if ahead == 1 { "tomorrow at ${s.hour_at(ms)}" } else { "${day_said(ms + s.zone * 60000)} ${s.hour_at(ms)}" }
+}
+
+priv fn App.stand_in_notice(s: App) -> Option<Notice> {
+    if !s.open.is_empty() || s.menus.draft is .Some(_) { return .None }
+    let usual = s.usual_plain() ?? return .None
+    let p = s.stand_in(usual) ?? return .None
+    let w = s.spent_window(usual.agent, usual.model)
+    let ends = json_text(w, "resetsAt")
+    if s.comp.kept.lookup(s.stand_in_key()) is .Some(v) { if v == quote("${usual.agent}:$ends") { return .None } }
+    let i = s.agent_at(usual.agent)
+    let who = if s.menus.agents[i].name.is_empty() { s.menus.agents[i].driver.clone() } else { s.menus.agents[i].name.clone() }
+    let at = iso_ms(ends)
+    .Some(Notice { key: "fallback-model", kind: "info", icon: icon("gauge", ""), title: "Using ${esc(s.model_said(p))}", more: esc("$who is out of usage${if at == 0 { "" } else { " · resets ${s.stand_at(at)}" }}"), acts: n_button("comp-usual", "", "Use ${esc(s.model_said(usual))}"), off: "comp-stand-in-off", off_said: "Dismiss fallback model notice" })
+}
+
+priv fn App.model_said(s: App, p: Pick) -> str { if s.card(p.agent, p.model) is .Some(c) { c.name.clone() } else { p.model.clone() } }
+priv fn App.stand_in_key(s: App) -> str { "t3code:fallback-notice-dismissed:${s.menus.place}" }
+
+// What this browser remembers for a machine
+
+/// Asks the page once for what it keeps under a name.
+pub fn App.kept_want(mut s: App, key: str) {
+    if s.comp.kept.contains(key) { return }
+    s.comp.kept.insert(key.clone(), "")
+    s.dom.tell('J', "comp-recall", key)
+}
+
+priv fn App.kept_put(mut s: App, key: str, value: str) { s.comp.kept.insert(key.clone(), value.clone()); s.dom.tell('J', "comp-keep", "$key\n$value") }
+
+/// Once per change: what is needed from the page.
+pub fn App.notes_step(mut s: App) {
+    if s.menus.place.is_empty() { return }
+    if s.open.is_empty() { let k = s.stand_in_key(); s.kept_want(k) } else { let k = s.whole_key(); s.kept_want(k) }
+}
+
+priv fn App.whole_key(s: App) -> str { "t3code:resume-compaction-dismissed:${s.menus.place}:${s.pick_now().agent}" }
+
+/// True when the reader told the agent never to ask about compacting again.
+pub fn App.compact_hushed(s: App) -> bool { s.comp.kept.lookup(s.whole_key()) is .Some(v) && v == "true" }
+
+/// An answered question of an agent: "Don't ask again" about compacting counts here too.
+pub fn App.compact_heard(mut s: App, raw: str) {
+    if json_text(raw, "status") != "resolved" || !raw.contains("Don't ask again") { return }
+    for (q, a) in json_each(json_at(raw, "answers")) {
+        if unquoted(a) != "Don't ask again" || !q.starts_with("This session is ") || !q.contains(" old and ") { continue }
+        let k = s.whole_key()
+        if !s.compact_hushed() { s.kept_put(k, "true") }
+    }
+}
+
+// A report to OpenAI
+
+/// Sends `/feedback` for the open Codex thread. True when the text was that.
+pub fn App.report_send(mut s: App, rest: str) -> bool {
+    let i = s.agent_at(s.pick_now().agent)
+    if i == std.u64.MAX || s.menus.agents[i].driver != "codex" || !s.menus.held.is_empty() || rest.contains("](t3-context://") { return false }
+    if s.open.is_empty() || s.talk.kin.provider.is_empty() { s.work_tell("Start a Codex thread first\nSend a message before you submit feedback.", "warning"); return true }
+    if s.reporting() { return true }
+    let id = s.new_id("feedback")
+    s.comp.reports.push(Report { id: id.clone(), thread: s.open.clone(), how: "uploading", what: "" })
+    s.type_in("")
+    let _ = s.ask("comp:report:$id", "provider.uploadFeedback", "{\"threadId\":${quote(s.open)}${if rest.is_empty() { "" } else { ",\"reason\":${quote(rest)}" }}}")
+    true
+}
+
+/// True while a report of the open thread is on its way: nothing else is sent before it is there.
+pub fn App.reporting(s: App) -> bool { for r in s.comp.reports { if r.thread == s.open && r.how == "uploading" { return true } }; false }
+
+pub fn App.report_ended(mut s: App, id: str, how: str, what: str) {
+    for r in mut s.comp.reports { if r.id == id { r.how = how.clone(); r.what = what.clone() } }
+}
+
+priv fn report_notice(r: Report) -> Notice {
+    let (kind, title, more) = match r.how {
+        "sent" => ("success", "Feedback sent to OpenAI", "Thread ID: ${r.what}"),
+        "failed" => ("error", "Could not send feedback to OpenAI", if r.what.is_empty() { "An error occurred." } else { r.what.clone() }),
+        _ => ("info", "Sending feedback to OpenAI...", ""),
+    }
+    let done = r.how != "uploading"
+    Notice { key: "feedback:${r.id}", kind, icon: icon("message-square", ""), title, more: esc(more), acts: if r.how == "sent" { n_button("comp-report-copy", r.id, "Copy ID") } else { "" }, off: if done { "comp-report-off" } else { "" }, off_said: if done { "Dismiss feedback notice" } else { "" } }
+}
+
+// Pi's extensions
+
+/// What the extensions of the open thread's agent say, from one of its sessions.
+pub fn App.pi_heard(mut s: App, raw: str) {
+    if !raw.contains("\"extensionStatuses\"") || json_text(raw, "status") == "stopped" || json_text(raw, "providerInstanceId") != s.pick_now().agent { return }
+    let said: Vec<str> = []
+    for (_, x) in json_each(json_at(raw, "extensionStatuses")) { said.push(json_text(x, "text")) }
+    s.comp.pi = std.text.join(said, " · ")
+}
+
+/// The notices of this file, in the order they stand.
+pub fn App.notes(s: App) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    if !s.open.is_empty() { for r in s.comp.reports { if r.thread == s.open { out.push(report_notice(r)) } } }
+    if s.stand_in_notice() is .Some(n) { out.push(n) }
+    if !s.open.is_empty() && !s.comp.pi.is_empty() { out.push(Notice { key: "pi-extension-status", kind: "default", icon: "<span>▸</span>", title: "<output>Pi · ${esc(s.comp.pi)}</output>", more: "", acts: "", off: "", off_said: "" }) }
+    out
+}
+
+pub fn App.notes_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "comp-usual" => { if s.usual_plain() is .Some(p) { s.menus.draft = .Some(p) } },
+        "comp-stand-in-off" => { if s.usual_plain() is .Some(u) { let ends = json_text(s.spent_window(u.agent, u.model), "resetsAt"); let k = s.stand_in_key(); s.kept_put(k, quote("${u.agent}:$ends")) } },
+        "comp-recalled" => s.comp.kept.insert(id.clone(), value.clone()),
+        "comp-report-copy" => { let t = ""; for r in s.comp.reports { if r.id == id { t = r.what.clone() } }; if !t.is_empty() { s.dom.tell('Y', t, "") } },
+        "comp-report-off" => { s.comp.reports.retain { r => "feedback:${r.id}" != id } },
+        _ => { return false },
+    }
+    true
+}

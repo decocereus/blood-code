@@ -1,0 +1,269 @@
+/// Checking a pull request out into a new thread: what was typed, which pull request it means, and where its branch goes.
+namespace hemo
+
+@derive(std.Json)
+pub struct GitFound { number: i64, title: str, url: str, baseBranch: str, headBranch: str, state: str }
+
+@derive(std.Json)
+pub struct GitMeant { pullRequest: GitFound }
+
+/// The pull request a draft carries until its first message makes it a thread. `sent` while that message is on its way.
+pub struct GitTaken { url: str, branch: str, project: str, sent: bool }
+
+/// The dialog. `asked` is the reference the host was asked about last, `soon` one that waits for the typing to stop.
+pub struct GitTake { words: str, dirty: bool, root: str, asked: str, busy: bool, soon: bool, found: Map<str, GitFound>, bad: str, doing: str, wrong: str, wrong_at: str, taken: Option<GitTaken> }
+
+pub fn GitTake.new() -> GitTake { GitTake { words: "", dirty: false, root: "", asked: "", busy: false, soon: false, found: Map.new(), bad: "", doing: "", wrong: "", wrong_at: "", taken: .None } }
+
+/// A pull request's address, taken apart. `kind` is the host's kind; the number is 0 when it is no such address.
+pub struct PullPlace { kind: str, host: str, repository: str, number: i64 }
+
+priv fn pull_no(t: str) -> i64 { if t.is_empty() || t.len() > 15 { return 0 }; for c in t.chars() { if c < '0' || c > '9' { return 0 } }; t.parse_i64() ?? 0 }
+
+priv fn place_at(kind: str, host: str, parts: Vec<str>, start: u64, to: u64, n: str) -> PullPlace {
+    let none = PullPlace { kind: "", host: "", repository: "", number: 0 }
+    let repo = ""
+    for i in start..to { if parts[i].is_empty() { return none }; if !repo.is_empty() { repo.push("/") }; repo.push(parts[i]) }
+    let k = pull_no(n)
+    if k < 1 { return none }
+    PullPlace { kind: kind.clone(), host: host.clone(), repository: repo, number: k }
+}
+
+pub fn pull_place(url: str) -> PullPlace {
+    let none = PullPlace { kind: "", host: "", repository: "", number: 0 }
+    let low = lower(url)
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return none }
+    let rest = url[from..url.len()].clone()
+    let end = rest.len()
+    for mark in ["?", "#"] { let i = rest.find(mark) ?? end; if i < end { end = i } }
+    let line = rest[0..end].clone()
+    let parts: Vec<str> = [p.clone() for p in line.split("/")]
+    if parts.len() < 4 { return none }
+    for p in parts { if p.contains(" ") && !low.contains("/_git/") { return none } }
+    let host = lower(parts[0])
+    if host.contains("@") { host = host[(host.rfind("@") ?? 0) + 1..host.len()].clone() }
+    host = host[0..host.find(":") ?? host.len()].clone()
+    if host.is_empty() { return none }
+    let n = parts.len()
+    if (host == "git.cafe" || host == "staging.git.cafe") && n > 4 && (parts[3] == "pull" || parts[3] == "pulls") { return place_at("gitcafe", host, parts, 1, 3, parts[4]) }
+    if host == "source.tanstack.com" && n > 4 && parts[3] == "pull" { let p = place_at("tanstack-source", host, parts, 1, 3, parts[4]); if p.repository.starts_with("@") { p.repository = p.repository[1..p.repository.len()].clone() }; return p }
+    if (host == "cursor.com" || host == "www.cursor.com") && n > 5 && parts[1] == "codebase" && parts[4] == "pull" { return place_at("cursor-origin", host, parts, 2, 4, parts[5]) }
+    for i in 1..n {
+        if parts[i] == "_git" && i + 3 < n && parts[i + 2] == "pullrequest" { return place_at("azure-devops", host, parts, 1, i + 2, parts[i + 3]) }
+        if parts[i] == "-" && i > 2 && i + 2 < n && parts[i + 1] == "merge_requests" && parts[1] != "groups" { return place_at("gitlab", host, parts, 1, i, parts[i + 2]) }
+    }
+    if n > 4 && parts[3] == "pull" { return place_at("github", host, parts, 1, 3, parts[4]) }
+    if (host == "bitbucket.org" || host.ends_with(".bitbucket.org")) && n > 4 && parts[3] == "pull-requests" { return place_at("bitbucket", host, parts, 1, 3, parts[4]) }
+    for i in 3..n { if parts[i] == "pulls" && i + 1 < n { return place_at("forgejo", host, parts, 1, i, parts[i + 1]) } }
+    none
+}
+
+/// What follows a host's own checkout command, such as `gh pr checkout`.
+priv fn after_command(t: str) -> Option<str> {
+    let w: Vec<str> = []
+    for p in t.replace("\t", " ").split(" ") { if !p.is_empty() { w.push(p.clone()) } }
+    let l: Vec<str> = [lower(p) for p in w]
+    let n = w.len()
+    let from: u64 = 0
+    if n > 2 && l[0] == "gh" && l[1] == "co" { from = 2 }
+    else if n > 3 && l[0] == "gh" && l[1] == "pr" && (l[2] == "checkout" || l[2] == "co") { from = 3 }
+    else if n > 3 && l[0] == "glab" && l[1] == "mr" && l[2] == "checkout" { from = 3 }
+    else if n > 3 && (l[0] == "cafe" || l[0] == "origin" || l[0] == "src") && l[1] == "pr" && l[2] == "checkout" { from = 3 }
+    else if n > 3 && (l[0] == "fj" || l[0] == "gt") && l[1] == "pr" && (l[2] == "checkout" || l[2] == "co") { from = 3 }
+    else if n > 3 && l[0] == "tea" && (l[1] == "pr" || l[1] == "pull" || l[1] == "pulls") && (l[2] == "checkout" || l[2] == "co") { from = 3 }
+    else if n > 4 && l[0] == "az" && l[1] == "repos" && l[2] == "pr" && l[3] == "checkout" {
+        for i in 4..n {
+            if w[i] == "--id" || w[i] == "-i" { return if i + 1 < n { .Some(w[i + 1].clone()) } else { .None } }
+            if w[i].starts_with("--id=") { return if w[i].len() > 5 { .Some(w[i][5..w[i].len()].clone()) } else { .None } }
+        }
+        for i in 4..n { if !w[i].starts_with("-") { return .Some(w[i].clone()) } }
+        return .None
+    }
+    if from == 0 { return .None }
+    let out = ""
+    for i in from..n { if i > from { out.push(" ") }; out.push(w[i]) }
+    .Some(out)
+}
+
+/// The pull request that was typed: its number or its address. Empty when it is neither.
+pub fn pull_ref(typed: str) -> str {
+    let t = typed.trim().clone()
+    if t.is_empty() { return "" }
+    if after_command(t) is .Some(rest) {
+        t = rest
+        for q in ["\"", "'"] { if t.len() > 2 && t.starts_with(q) && t.ends_with(q) && !t.contains(" ") { t = t[1..t.len() - 1].clone() } }
+    }
+    if pull_place(t).number > 0 { return t }
+    let n = if t.starts_with("#") { t[1..t.len()].clone() } else { t }
+    if pull_no(n) > 0 { n } else { "" }
+}
+
+/// The host whose words the dialog uses: the one of a pasted address on its public site, else the repository's own.
+priv fn App.take_host(s: App) -> (str, str) {
+    let g = s.git_home()
+    let own = g.provider()
+    let p = pull_place(pull_ref(s.pages.work.git.take.words))
+    if p.number > 0 && p.kind != own && p.host == (match p.kind { "github" => "github.com", "gitlab" => "gitlab.com", "bitbucket" => "bitbucket.org", "gitcafe" => "git.cafe", "forgejo" => "codeberg.org", "tanstack-source" => "source.tanstack.com", _ => "-" }) { return (p.kind.clone(), git_host_name(p.kind)) }
+    if g.local.sourceControlProvider is .Some(h) { if h.name is .Some(n) { if !n.is_empty() { return (own, n.clone()) } } }
+    (own.clone(), git_host_name(own))
+}
+
+/// The row the branch search offers for a pull request, on a new thread only.
+pub fn App.take_ref(s: App) -> str { if s.open.is_empty() { pull_ref(s.menus.find) } else { "" } }
+
+pub fn App.take_row(s: App) -> str {
+    let kind = s.git_home().provider()
+    "<span class=\"grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2 my-1\"><span class=\"flex min-h-5 items-center\">${g_host(kind, "size-3.5 shrink-0 text-muted-foreground")}</span><span class=\"col-start-2 flex min-w-0 items-center gap-1.5\"><span class=\"truncate font-medium\">Checkout ${ask_long(kind)}</span></span><span class=\"col-start-2 flex min-w-0 flex-col\"><span class=\"truncate text-muted-foreground text-xs\">${esc(s.take_ref())}</span></span></span>"
+}
+
+pub fn App.take_open(mut s: App, words: str) {
+    let p = s.project(s.project_open())
+    let root = if p == std.u64.MAX { "" } else { s.projects[p].root.clone() }
+    let t: view GitTake = s.pages.work.git.take
+    let old = if t.root == root { t.found.clone() } else { Map.new() }
+    let taken = t.taken.clone()
+    s.pages.work.git.take = GitTake.new()
+    s.pages.work.git.take.found = old
+    s.pages.work.git.take.taken = taken
+    s.pages.work.git.take.root = root
+    s.pages.work.git.take.words = words.clone()
+    s.show_layer("menu:work-git-take", "")
+    s.dom.tell('J', "gitSelect", "[data-git-dialog] input")
+    s.take_ask(true)
+}
+
+/// Asks the host which pull request is meant.
+priv fn App.take_ask(mut s: App, again: bool) {
+    s.pages.work.git.take.soon = false
+    let what = pull_ref(s.pages.work.git.take.words)
+    let root = s.pages.work.git.take.root.clone()
+    if what == s.pages.work.git.take.asked && s.pages.work.git.take.bad.is_empty() { return }
+    s.pages.work.git.take.asked = what.clone()
+    s.pages.work.git.take.bad = ""
+    s.pages.work.git.take.busy = !what.is_empty() && !root.is_empty() && (again || !s.pages.work.git.take.found.contains(what))
+    if s.pages.work.git.take.busy { let _ = s.ask("work:git:take:what:$what", "git.resolvePullRequest", "{\"cwd\":${quote(root)},\"reference\":${quote(what)}}") }
+}
+
+/// The pull request in front, once the host has said which it is.
+priv fn GitTake.now(t: GitTake) -> Option<GitFound> { let what = pull_ref(t.words); if what.is_empty() { .None } else { t.found.lookup(what) } }
+
+priv fn GitTake.looks(t: GitTake) -> bool { let what = pull_ref(t.words); !what.is_empty() && t.now() is .None && (t.soon || what != t.asked || t.busy) }
+
+pub fn App.take_go(mut s: App, how: str) {
+    let t: view GitTake = s.pages.work.git.take
+    let what = pull_ref(t.words)
+    if what.is_empty() { s.pages.work.git.take.dirty = true; return }
+    if t.now() is .None || t.looks() || t.root.is_empty() || !t.doing.is_empty() || s.lost { return }
+    let body = "{\"cwd\":${quote(t.root)},\"reference\":${quote(what)},\"mode\":\"$how\""
+    if how == "worktree" {
+        // The checkout's setup runs in the thread that is about to start.
+        if s.menus.aid.born.is_empty() { s.menus.aid.born = "hemo-${s.nonce}-new-${s.next}" }
+        body.push(",\"threadId\":${quote(s.menus.aid.born)}")
+    }
+    s.pages.work.git.take.wrong = ""
+    s.pages.work.git.take.doing = how.clone()
+    let _ = s.ask("work:git:take:go:$what", "git.preparePullRequestThread", "$body}")
+}
+
+pub fn App.take_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(v.raw()?)
+    if kind.starts_with("work:git:take:what:") {
+        let what = kind[19..kind.len()].clone()
+        let meant = std.json.decode<GitMeant>(raw)?
+        s.pages.work.git.take.found.insert(what.clone(), meant.pullRequest.clone())
+        if what == s.pages.work.git.take.asked { s.pages.work.git.take.busy = false }
+        return
+    }
+    if s.pages.work.git.take.doing.is_empty() { return }
+    s.pages.work.git.take.doing = ""
+    if s.kit.layer != "menu:work-git-take" { return }
+    let tree = ""
+    text(v, "worktreePath", mut tree)?
+    let branch = v.str_or("branch", "")?
+    let on_head = v.bool_or("isOnPullRequestHead", true)?
+    let url = json_text(raw, "pullRequest.url")
+    let word = ask_long(s.take_host().0)
+    s.close_layer()
+    s.settle_on(branch, tree)
+    s.take_keep(url, branch)
+    if !on_head { s.work_tell("Checked out, but not confirmed on the latest commit\nThis checkout could not be confirmed at the $word's latest commit, so its code may differ. Local commits or uncommitted work keep a checkout where it is.", "warning") }
+}
+
+pub fn App.take_ended(mut s: App, kind: str, why: str, stopped: bool) {
+    if kind.starts_with("work:git:take:what:") {
+        if kind[19..kind.len()] != s.pages.work.git.take.asked { return }
+        s.pages.work.git.take.busy = false
+        if !stopped { s.pages.work.git.take.bad = why.clone() }
+        return
+    }
+    s.pages.work.git.take.doing = ""
+    if stopped { return }
+    s.pages.work.git.take.wrong = if why.is_empty() { "Failed to prepare ${ask_long(s.take_host().0)} thread." } else { why.clone() }
+    s.pages.work.git.take.wrong_at = kind[17..kind.len()].clone()
+}
+
+/// The draft in front works on this pull request's branch.
+pub fn App.take_keep(mut s: App, url: str, branch: str) { s.pages.work.git.take.taken = if url.is_empty() { .None } else { .Some(GitTaken { url: url.clone(), branch: branch.clone(), project: s.home.clone(), sent: false }) } }
+
+/// The draft is on its way. Its pull request goes along only while the draft is still on that branch.
+pub fn App.take_sends(mut s: App) {
+    let .Some(t) = s.pages.work.git.take.taken.clone() else { return }
+    let on = if s.menus.spot.tree.is_empty() { if s.menus.spot.fresh { "" } else { s.branch.clone() } } else { s.menus.spot.tree_branch.clone() }
+    t.sent = t.project == s.home && t.branch == on
+    s.pages.work.git.take.taken = .Some(t)
+}
+
+/// The draft became a thread. A link that cannot be made is not worth a word: the thread is there.
+pub fn App.take_links(mut s: App, thread: str) {
+    let .Some(t) = s.pages.work.git.take.taken.clone() else { return }
+    if !t.sent { return }
+    s.pages.work.git.take.taken = .None
+    let p = pull_place(t.url)
+    if p.number < 1 || thread.is_empty() { return }
+    let _ = s.ask("work:git:take:tie", "orchestration.dispatchCommand", "{\"type\":\"thread.pull-request.link\",\"commandId\":\"hemo-${s.nonce}-${s.next}\",\"threadId\":${quote(thread)},\"host\":${quote(p.host)},\"repository\":${quote(p.repository)},\"number\":${p.number},\"url\":${quote(t.url)},\"source\":\"manual\"}")
+}
+
+/// The dialog stays while a checkout runs.
+pub fn App.git_holds(s: App) -> bool { s.kit.layer == "menu:work-git-take" && !s.pages.work.git.take.doing.is_empty() }
+
+pub fn App.take_event(mut s: App, name: str, value: str) -> bool {
+    match name {
+        "work-git-take-words" => {
+            s.pages.work.git.take.words = value.clone()
+            s.pages.work.git.take.dirty = true
+            s.pages.work.git.take.soon = true
+            s.dom.tell('J', "workLater", "work-git-take-ask 450")
+        },
+        "work-git-take-ask" => { if s.kit.layer == "menu:work-git-take" { s.take_ask(false) } },
+        "work-git-take-enter" => { if !s.pages.work.git.take.looks() { s.take_go("worktree") } },
+        "work-git-take-tree" => s.take_go("worktree"),
+        "work-git-take-local" => s.take_go("local"),
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.v_git_take(s: App) -> str {
+    let t: view GitTake = s.pages.work.git.take
+    let (kind, host) = s.take_host()
+    let long = ask_long(kind)
+    let what = pull_ref(t.words)
+    let looks = t.looks()
+    let busy = !t.doing.is_empty()
+    let found = t.now()
+    let card = if found is .Some(p) {
+        let tone = match p.state { "merged" => "text-violet-600 dark:text-violet-300/90", "closed" => "text-zinc-500 dark:text-zinc-400/80", "open" => "text-emerald-600 dark:text-emerald-300/90", _ => "text-muted-foreground" }
+        "<div class=\"rounded-xl border border-border/70 bg-muted/24 p-3\"><div class=\"flex items-start justify-between gap-3\"><div class=\"min-w-0\"><p class=\"truncate font-medium text-sm\" dir=\"auto\">${esc(p.title)}</p><p class=\"truncate text-muted-foreground text-xs\">#${p.number} · ${esc(p.headBranch)} to ${esc(p.baseBranch)}</p></div><span class=\"shrink-0 text-xs capitalize $tone\">${esc(p.state)}</span></div></div>"
+    } else { "" }
+    let wait = if looks { "<div class=\"flex items-center gap-2 text-muted-foreground text-xs\">${w_icon("loader-circle", "motion-safe:visible-animate-spin size-3.5").replace("aria-hidden=\"true\"", "role=\"status\" aria-label=\"Loading\"")}Resolving $long...</div>" } else { "" }
+    let short = ask_short(kind)
+    let why = if t.dirty && t.words.trim().is_empty() { "Paste a $long URL, checkout command, or enter 123 / #123." }
+        else if t.dirty && what.is_empty() { "Use a $long URL, checkout command, 123, or #123." }
+        else if !t.wrong.is_empty() && t.wrong_at == what { t.wrong.clone() }
+        else if !looks && found is .None && !what.is_empty() { t.bad.clone() } else { "" }
+    let error = if why.is_empty() { "" } else { "<p class=\"text-destructive text-xs\">${esc(why)}</p>" }
+    let off = if found is .None || looks || busy || t.root.is_empty() { "disabled" } else { "" }
+    let field = "<label class=\"grid gap-1.5\"><span class=\"text-xs font-medium text-foreground capitalize\">$long</span><span class=\"$G_LINE\" data-size=\"default\" data-slot=\"input-control\"><input data-slot=\"input\" dir=\"auto\" class=\"$G_LINE_IN\" placeholder=\"$short URL, checkout command, or #42\" value=\"${esc(t.words)}\" data-input=\"work-git-take-words\" data-git-enter=\"work-git-take-enter\"></span></label>"
+    let head = "<div class=\"$G_HEAD\" data-slot=\"dialog-header\"><h2 data-slot=\"dialog-title\" class=\"wrap-anywhere font-semibold text-xl leading-snug flex items-center\">${g_host(kind, "me-2 size-4")}Checkout $long</h2><p data-slot=\"dialog-description\" class=\"text-muted-foreground text-sm\">Resolve a ${esc(host)} $long, then create the draft thread in the main repo or in a dedicated worktree.</p></div>"
+    w_git_dialog(G_DIALOG.replace("max-w-lg", "max-w-xl"), "Checkout $long", "$head<div role=\"presentation\" class=\"$G_SCROLL\"><div tabindex=\"-1\" class=\"$G_VIEW\" data-slot=\"scroll-area-viewport\"><div class=\"$G_PANEL\" data-slot=\"dialog-panel\">$field$card$wait$error</div></div></div><div class=\"$G_FOOT border-t bg-muted/72\" data-slot=\"dialog-footer\">${w_btn(G_OUTLINE_SM, "layer-close", "", "", if busy { "disabled" } else { "" }, "Cancel")}${w_btn(G_OUTLINE_SM, "work-git-take-local", "", "", off, if t.doing == "local" { "Preparing local..." } else { "Local" })}${w_btn(G_MAIN_SM, "work-git-take-tree", "", "", off, if t.doing == "worktree" { "Preparing worktree..." } else { "Worktree" })}</div>")
+}

@@ -1,0 +1,154 @@
+/// Finding words in the open thread, and going to one message of it.
+namespace hemo
+
+/// The matches one message holds: the first one's number among all, and how many.
+struct HuntNest { entry: str, from: i64, count: i64 }
+
+/// `wait` is what the server has not answered yet; `goal` is the match to go to once it does.
+pub struct Hunt { on: bool, thread: str, query: str, wait: bool, failed: bool, total: i64, at: i64, nests: Vec<HuntNest>, seen: i64, message: str
+    /// Where a search from outside starts: the message and the words around, as the server takes it.
+    start: str
+}
+
+pub fn Hunt.new() -> Hunt { Hunt { on: false, thread: "", query: "", wait: false, failed: false, total: 0, at: 0, nests: [], seen: 0, message: "", start: "" } }
+
+pub fn App.find_open(mut s: App) {
+    if s.open.is_empty() { return }
+    s.menus.hunt.on = true
+    s.plan_redraw()
+    s.menus.focus = "menus-hunt"
+}
+
+pub fn App.find_close(mut s: App) {
+    s.menus.hunt = Hunt.new()
+    s.plan_redraw()
+    s.dom.tell('J', "hunt", "{}")
+    s.menus.focus = "draft"
+}
+
+/// The row a message stands in. A reader's message is named by itself, an agent's by where it came from. A plan is named by its row.
+pub fn row_of(entry: str) -> str { if entry.starts_with("turn-item:") { entry.clone() } else if entry.starts_with("message:") { "turn-item:${entry[8..entry.len()]}" } else { "turn-item:message:$entry" } }
+
+/// Opens what hides an item: turns too old to be on the page, and a finished turn's fold. False when the thread has no such item.
+pub fn App.unhide(mut s: App, item: str) -> bool {
+    for i in 0..s.items.len() {
+        if s.items[i].id != item { continue }
+        while i < s.first_item() { s.talk.turns += 60 }
+        if !s.open_at(i) && s.items[i].kind != "user_message" && !s.leads_answer(i) { let fold = s.fold_of(i); let run = s.items[i].run.clone(); s.unfolded.push(fold); s.stale.push("turn:$run") }
+        return true
+    }
+    false
+}
+
+/// Goes to a message, now or once its thread has arrived.
+pub fn App.show_message(mut s: App, id: str) {
+    let item = row_of(id)
+    if id.is_empty() { return }
+    if s.unhide(item) { s.menus.hunt.message = ""; s.dom.tell('J', "hunt-row", item) } else { s.menus.hunt.message = id.clone() }
+}
+
+/// Finds these words at once, from the place `start` says.
+pub fn App.hunt_from(mut s: App, query: str, start: str) {
+    s.menus.hunt.query = query.clone()
+    s.menus.hunt.start = start.clone()
+    s.menus.hunt.total = 0
+    s.menus.hunt.at = 0
+    s.menus.hunt.nests = []
+    s.dom.tell('J', "hunt-words", query)
+    s.hunt_ask()
+}
+
+priv fn App.hunt_ask(mut s: App) {
+    let q: str = s.menus.hunt.query.trim()
+    s.menus.hunt.thread = s.open.clone()
+    s.menus.hunt.seen = s.items.len().to_i64()
+    if q.is_empty() { s.menus.hunt.wait = false; s.menus.hunt.total = 0; s.menus.hunt.nests = []; s.dom.tell('J', "hunt", "{}"); return }
+    s.menus.hunt.wait = true
+    s.menus.hunt.failed = false
+    let _ = s.ask("menus:hunt:${s.menus.hunt.query}", "orchestration.searchThread", "{\"threadId\":${quote(s.open)},\"query\":${quote(s.menus.hunt.query)},\"theme\":\"dark\",\"noneSelectedLabel\":\"None selected\",\"skills\":[]${s.menus.hunt.start}}")
+}
+
+pub fn App.hunt_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if !s.menus.hunt.on || kind[11..kind.len()] != s.menus.hunt.query { return }
+    let was = s.menus.hunt.total
+    s.menus.hunt.wait = false
+    s.menus.hunt.total = v.i64_or("totalMatches", 0)?
+    let at = v.i64_or("activeIndex", 0)?
+    s.menus.hunt.nests = []
+    if v.opt_field("navigation")? is .Some(list) { while list.next_elem()? is .Some(n) { s.menus.hunt.nests.push(HuntNest { entry: n.str_or("entryId", "")?, from: n.i64_or("startIndex", 0)?, count: n.i64_or("count", 0)? }) } }
+    if was == 0 || s.menus.hunt.at >= s.menus.hunt.total { s.menus.hunt.at = at }
+    s.hunt_go()
+}
+
+/// Marks every match on the page and goes to the one that counts.
+priv fn App.hunt_go(mut s: App) {
+    let at = s.menus.hunt.at
+    for n in s.menus.hunt.nests {
+        if at < n.from || at >= n.from + n.count { continue }
+        let item = row_of(n.entry)
+        let k = at - n.from
+        let _ = s.unhide(item)
+        s.find_shows(item)
+        s.dom.tell('J', "hunt", "{\"query\":${quote(s.menus.hunt.query)},\"row\":${quote(item)},\"nth\":$k}")
+        return
+    }
+    s.dom.tell('J', "hunt", "{}")
+}
+
+pub fn App.hunt_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menu-find" => s.find_open(),
+        "menus-hunt" => { s.menus.hunt.query = value.clone(); s.menus.hunt.start = ""; s.menus.hunt.total = 0; s.menus.hunt.at = 0; s.hunt_ask() },
+        "menus-hunt-step" => {
+            let n = s.menus.hunt.total
+            if n > 0 && !s.menus.hunt.wait { s.menus.hunt.at = (s.menus.hunt.at + (if id == "-1" { n - 1 } else { 1 })) % n; s.hunt_go() }
+        },
+        "menus-hunt-close" => s.find_close(),
+        _ => { return false },
+    }
+    true
+}
+
+pub fn App.hunt_paint(mut s: App) {
+    if s.menus.hunt.on && s.open.is_empty() { s.menus.hunt = Hunt.new(); s.dom.tell('J', "hunt", "{}") }
+    if !s.menus.hunt.message.is_empty() && !s.items.is_empty() { let id = s.menus.hunt.message.clone(); s.show_message(id) }
+    // A reply that grows, or another thread, is searched again.
+    if s.menus.hunt.on && !s.menus.hunt.query.is_empty() && !s.menus.hunt.wait && !s.items.is_empty() && (s.menus.hunt.thread != s.open || s.menus.hunt.seen != s.items.len().to_i64()) { s.hunt_ask() }
+    s.dom.paint("find", s.v_find())
+}
+
+priv fn App.v_find(s: App) -> str {
+    let h: view Hunt = s.menus.hunt
+    if !h.on { return "" }
+    let empty = h.query.trim().is_empty()
+    let count = if empty { "" } else if h.wait && h.total == 0 { "Searching…" } else if h.total == 0 { "0/0" } else { "${h.at + 1}/${h.total}" }
+    let off = if h.total == 0 { "disabled=\"\"" } else { "" }
+    // T3 Code's card of details makes room for the bar.
+    "<style>[data-r=aside]>*{transform:translateY(48px)}</style>${marked(p_gaps_find(count, count, "@").replace("text-center text-xs tabular-nums", "text-center text-xs tabular-nums ${if !empty && !h.wait && h.total == 0 { "text-destructive" } else { "text-muted-foreground" }}"), off)}"
+}
+
+/// The settings page of one project.
+pub fn App.project_settings(mut s: App, id: str) { s.pages.settings.scope = id.clone(); let _ = s.kit_event("page", "settings/general", "") }
+
+/// Starts the agent's process again with the next message. The conversation stays.
+pub fn App.restart_agent(mut s: App) {
+    if s.open.is_empty() { return }
+    let _ = s.ask("menus:sessions:${s.open}", "orchestration.getThreadProjection", "{\"threadId\":${quote(s.open)},\"fields\":[\"providerSessions\"]}")
+    s.say("The agent restarts with your next message. This conversation is kept.")
+}
+
+pub fn App.sessions_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let thread = kind[15..kind.len()].clone()
+    let list = v.field("providerSessions")?
+    while list.next_elem()? is .Some(x) {
+        let id: str = x.str_or("id", "")?
+        s.command("provider-session.detach", thread, ",\"providerSessionId\":${quote(id)},\"reason\":\"client-requested\"")
+    }
+}
+
+/// The server writes down what an agent needs to look into a problem, and a new thread opens with that in its box.
+pub fn App.triage(mut s: App) {
+    s.event("new", "", "")
+    s.event("no-project", "", "")
+    let _ = s.ask("menus:triage", "server.prepareTriage", "{\"client\":{\"label\":\"Blood Code\",\"deviceType\":\"desktop\"}}")
+}

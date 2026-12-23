@@ -1,0 +1,368 @@
+/// The colours of themes: every way CSS writes one, the whole palette made from two colours, and what else changes when
+/// one colour of a family does. The rules and numbers are T3's (packages/shared/src/themeColors.ts).
+namespace hemo
+
+// Reading and writing one colour
+
+priv fn css_number(t: str, full: f64) -> Option<f64> {
+    if t == "none" { return .Some(0.0) }
+    let share = t.ends_with("%")
+    let n: str = if share { t[0..t.len() - 1].clone() } else { t.clone() }
+    let minus = n.starts_with("-")
+    if minus || n.starts_with("+") { n = n[1..n.len()].clone() }
+    if n.starts_with(".") { n = "0$n" }
+    if n.is_empty() || !(n.byte(0) >= '0' && n.byte(0) <= '9') { return .None }
+    let v = std.num.parse_f64(n) catch { _ => return .None }
+    if minus { v = -v }
+    .Some(if share { v * full / 100.0 } else { v })
+}
+
+priv fn css_angle(t: str) -> Option<f64> {
+    for (unit, full) in [("deg", 1.0f64), ("grad", 0.9), ("rad", 57.29577951308232), ("turn", 360.0)] {
+        if t.ends_with(unit) { let .Some(v) = css_number(t[0..t.len() - unit.len()].clone(), 100.0) else { return .None }; return .Some(v * full) }
+    }
+    if t.ends_with("%") { .None } else { css_number(t, 100.0) }
+}
+
+priv fn even_root(v: f64) -> f64 { if v < 0.0 { -((-v).cbrt()) } else { v.cbrt() } }
+
+/// Light, not gamma, to lightness, chroma and hue. Colours no screen shows stay as they are.
+priv fn lch_light(r: f64, g: f64, b: f64) -> Lch {
+    let l = even_root(0.412221469470763 * r + 0.5363325372617348 * g + 0.0514459932675022 * b)
+    let m = even_root(0.2119034958178252 * r + 0.6806995506452344 * g + 0.1073969535369406 * b)
+    let s = even_root(0.0883024591900564 * r + 0.2817188391361215 * g + 0.6299787016738222 * b)
+    lch_ab(0.210454268309314 * l + 0.7936177747023054 * m - 0.0040720430116193 * s, 1.9779985324311684 * l - 2.4285922420485799 * m + 0.450593709617411 * s, 0.0259040424655478 * l + 0.7827717124575296 * m - 0.8086757549230774 * s)
+}
+
+priv fn lch_ab(l: f64, a: f64, b: f64) -> Lch { let c = (a * a + b * b).sqrt(); Lch { l, c, h: if c == 0.0 { 0.0 } else { b.atan2(a) * 180.0 / 3.141592653589793 } } }
+
+/// Greys have no colour at all, whatever the arithmetic leaves over. Channels are shares of one.
+priv fn lch_rgb(r: f64, g: f64, b: f64) -> Lch {
+    let x = lch_light(to_linear(r * 255.0), to_linear(g * 255.0), to_linear(b * 255.0))
+    if r == g && g == b { x.c = 0.0; x.h = 0.0 }
+    x
+}
+
+priv fn hue_turn(h: f64) -> f64 { h - 360.0 * (h / 360.0).floor() }
+
+priv fn hue_abs(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+/// One of six sides of the colour wheel: strongest, second and weakest channel.
+priv fn wheel(h: f64, top: f64, mid: f64, low: f64) -> Lch {
+    let side = (hue_turn(h) / 60.0).floor()
+    if side < 1.0 { lch_rgb(top, mid, low) } else if side < 2.0 { lch_rgb(mid, top, low) } else if side < 3.0 { lch_rgb(low, top, mid) } else if side < 4.0 { lch_rgb(low, mid, top) } else if side < 5.0 { lch_rgb(mid, low, top) } else { lch_rgb(top, low, mid) }
+}
+
+priv fn wheel_gap(h: f64) -> f64 { let t = hue_turn(h) / 60.0; hue_abs(t - 2.0 * (t / 2.0).floor() - 1.0) }
+
+priv fn lab_light(l: f64, a: f64, b: f64) -> Lch {
+    let fy = (l + 16.0) / 116.0
+    let part: Vec<f64> = []
+    for v in [a / 500.0 + fy, fy, fy - b / 200.0] { part.push(if v * v * v > 216.0 / 24389.0 { v * v * v } else { (116.0 * v - 16.0) / (24389.0 / 27.0) }) }
+    let (x, y, z) = (part[0] * 0.3457 / 0.3585, part[1], part[2] * (1.0 - 0.3457 - 0.3585) / 0.3585)
+    lch_light(x * 3.1341359569958707 - y * 1.6173863321612538 - 0.4906619460083532 * z, x * -0.978795502912089 + y * 1.916254567259524 + 0.03344273116131949 * z, x * 0.07195537988411677 - y * 0.2289768264158322 + 1.405386058324125 * z)
+}
+
+priv fn is_hex_word(t: str) -> bool { for i in 0..t.len() { if ("0123456789abcdef".find(t[i..i + 1]) ?? 99) == 99 { return false } }; t.len() == 3 || t.len() == 4 || t.len() == 6 || t.len() == 8 }
+
+/// Any colour CSS can write down by itself, and how much it covers.
+pub fn hue_read(value: str) -> Option<(Lch, f64)> {
+    let t: str = lower(value.trim())
+    if t.is_empty() { return .None }
+    if t == "transparent" { return .Some((Lch { l: 0.0, c: 0.0, h: 0.0 }, 0.0)) }
+    let bare = if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() }
+    if is_hex_word(bare) {
+        if bare.len() < 5 { let long = ""; for i in 0..bare.len() { long.push(bare[i..i + 1]); long.push(bare[i..i + 1]) }; bare = long }
+        return .Some((lch_rgb(hex_pair(bare[0..2]) / 255.0, hex_pair(bare[2..4]) / 255.0, hex_pair(bare[4..6]) / 255.0), if bare.len() == 8 { hex_pair(bare[6..8]) / 255.0 } else { 1.0 }))
+    }
+    let open = t.find("(") ?? t.len()
+    if open == t.len() {
+        let at = HUE_NAMES.find(" $t=") ?? HUE_NAMES.len()
+        if at == HUE_NAMES.len() { return .None }
+        return hue_read("#${HUE_NAMES[at + t.len() + 2..at + t.len() + 8]}")
+    }
+    if !t.ends_with(")") { return .None }
+    let name: str = t[0..open].clone()
+    let part: Vec<str> = []
+    let inside: str = t[open + 1..t.len() - 1].clone()
+    for w in inside.replace("/", " ").replace(",", " ").replace("\t", " ").replace("\n", " ").split(" ") { if !w.is_empty() { part.push(w.clone()) } }
+    let space = ""
+    if name == "color" { if part.is_empty() { return .None }; space = part[0].clone(); let rest: Vec<str> = []; for i in 1..part.len() { rest.push(part[i].clone()) }; part = rest }
+    if part.len() < 3 || part.len() > 4 { return .None }
+    let alpha = 1.0
+    if part.len() == 4 { let .Some(a) = css_number(part[3], 1.0) else { return .None }; alpha = if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }
+    let full: (f64, f64, f64) = match name { "rgb" | "rgba" => (255.0, 255.0, 255.0), "hsl" | "hsla" | "hwb" => (0.0, 1.0, 1.0), "oklch" => (1.0, 0.4, 0.0), "oklab" => (1.0, 0.4, 0.4), "lab" => (100.0, 125.0, 125.0), "lch" => (100.0, 150.0, 0.0), "color" => (1.0, 1.0, 1.0), _ => return .None }
+    let .Some(a) = (if full.0 == 0.0 { css_angle(part[0]) } else { css_number(part[0], full.0) }) else { return .None }
+    let .Some(b) = css_number(part[1], full.1) else { return .None }
+    let .Some(c) = (if full.2 == 0.0 { css_angle(part[2]) } else { css_number(part[2], full.2) }) else { return .None }
+    // Shares may be written without their sign.
+    if one_of("hsl hsla hwb", name) { if !part[1].ends_with("%") { b /= 100.0 }; if !part[2].ends_with("%") { c /= 100.0 } }
+    let x = match name {
+        "rgb" | "rgba" => lch_rgb(a / 255.0, b / 255.0, c / 255.0),
+        "hsl" | "hsla" => { let top = c + b * (if c < 0.5 { c } else { 1.0 - c }); wheel(a, top, top - (top - c) * 2.0 * wheel_gap(a), 2.0 * c - top) },
+        "hwb" => { if b + c > 1.0 { let all = b + c; b /= all; c /= all }; let sat = if c == 1.0 { 1.0 } else { 1.0 - b / (1.0 - c) }; let v = 1.0 - c; wheel(a, v, v * (1.0 - sat * wheel_gap(a)), v * (1.0 - sat)) },
+        "oklch" => Lch { l: a, c: b, h: c },
+        "oklab" => lch_ab(a, b, c),
+        "lab" => lab_light(a, b, c),
+        "lch" => { let turn = c * 3.141592653589793 / 180.0; lab_light(a, b * turn.cos(), b * turn.sin()) },
+        _ => match space {
+            "srgb" => lch_rgb(a, b, c),
+            "srgb-linear" => lch_light(a, b, c),
+            "display-p3" => { let (r, g, u) = (to_linear(a * 255.0), to_linear(b * 255.0), to_linear(c * 255.0)); lch_light(1.2249401762805 * r - 0.2249401762805 * g, 1.042056961239 * g - 0.042056961239 * r, 1.0982736202656 * u - 0.0196375547643 * r - 0.0786360655012 * g) },
+            _ => return .None,
+        },
+    }
+    x.l = if x.l < 0.0 { 0.0 } else if x.l > 1.0 { 1.0 } else { x.l }
+    if x.c < 0.0 { x.c = 0.0 }
+    .Some((x, alpha))
+}
+
+pub fn is_hue(value: str) -> bool { hue_read(value) is .Some(_) }
+
+/// A number with at most so many places and no zeros at its end.
+pub fn places(v: f64, most: i64) -> str {
+    let scale = 1i64
+    for _ in 0..most { scale *= 10 }
+    let n = (hue_abs(v) * scale.to_f64() + 0.5).floor().to_i64()
+    let rest = "${n % scale}"
+    while (rest.len()).to_i64() < most { rest = "0$rest" }
+    while rest.ends_with("0") { rest = rest[0..rest.len() - 1].clone() }
+    "${if v < 0.0 && n > 0 { "-" } else { "" }}${n / scale}${if rest.is_empty() { "" } else { ".$rest" }}"
+}
+
+priv fn lch_text(x: Lch, alpha: f64) -> str {
+    let body = "${places(x.l, 6)} ${places(x.c, 6)} ${places(if x.c < 0.0000005 { 0.0 } else { hue_turn(x.h) }, 3)}"
+    if alpha < 1.0 { "oklch($body / ${places(alpha, 4)})" } else { "oklch($body)" }
+}
+
+/// The form themes are kept in, or nothing for what is no colour.
+pub fn hue_text(value: str) -> str { if hue_read(value) is .Some((x, a)) { lch_text(x, a) } else { "" } }
+
+/// Chroma falls until a screen can show the colour.
+priv fn fitted(x: Lch) -> Lch {
+    if in_gamut(x) { return x }
+    let steps: i64 = 0
+    let reach = 0.000001
+    while reach < x.c { reach *= 2.0; steps += 1 }
+    let low = 0.0
+    let high = x.c
+    let y = x
+    for _ in 0..(if steps < 1 { 1i64 } else { steps }) { let mid = (low + high) / 2.0; y.c = mid; if in_gamut(y) { low = mid } else { high = mid } }
+    y.c = low
+    y
+}
+
+priv fn shown_rgb(x: Lch) -> Rgb { let c = linear_of(fitted(x)); even_rgb(Rgb { r: to_channel(c.r), g: to_channel(c.g), b: to_channel(c.b) }) }
+
+/// "#rrggbb", with two more digits when it lets something through. Nothing for what is no colour.
+pub fn hue_code(value: str) -> str {
+    let .Some((x, a)) = hue_read(value) else { return "" }
+    let code = hex_rgb(shown_rgb(x))
+    if a >= 1.0 { code } else { let n = (a * 255.0 + 0.5).floor().to_u64(); "$code${"0123456789abcdef"[n / 16..n / 16 + 1]}${"0123456789abcdef"[n % 16..n % 16 + 1]}" }
+}
+
+priv fn rgb_or(value: str, r: f64, g: f64, b: f64) -> Rgb { if hue_read(value) is .Some((x, _)) { shown_rgb(x) } else { Rgb { r, g, b } } }
+
+priv fn blend(a: Rgb, b: Rgb, n: f64) -> Rgb { Rgb { r: a.r + (b.r - a.r) * n, g: a.g + (b.g - a.g) * n, b: a.b + (b.b - a.b) * n } }
+
+priv fn rgb_text(c: Rgb) -> str { lch_text(lch_of(c), 1.0) }
+
+priv fn fit_text(x: Lch) -> str { lch_text(fitted(x), 1.0) }
+
+priv fn apart_by(a: Rgb, b: Rgb) -> f64 { ratio_to(luminance(a), [luminance(b)]) }
+
+priv const INK_PALE: Rgb = Rgb { r: 255.0, g: 250.0, b: 255.0 }
+priv const INK_DEEP: Rgb = Rgb { r: 36.0, g: 21.0, b: 35.0 }
+priv const INK_WHITE: Rgb = Rgb { r: 255.0, g: 255.0, b: 255.0 }
+priv const INK_BLACK: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+
+/// The ink for words on this ground, and whether it is a light one.
+priv fn ink_on(ground: Rgb) -> (Rgb, bool) {
+    let pale = apart_by(ground, INK_PALE)
+    let deep = apart_by(ground, INK_DEEP)
+    if pale >= 4.5 || deep >= 4.5 { return if pale >= deep { (INK_PALE, true) } else { (INK_DEEP, false) } }
+    if apart_by(ground, INK_WHITE) >= apart_by(ground, INK_BLACK) { (INK_WHITE, true) } else { (INK_BLACK, false) }
+}
+
+/// As quiet as words may be on this ground.
+priv fn quiet_on(ground: Rgb, ink: Rgb, least: f64) -> Rgb {
+    if apart_by(ground, ground) >= least { return ground }
+    let out = ink
+    let low = 0.0
+    let high = 1.0
+    for _ in 0..12 {
+        let mid = (low + high) / 2.0
+        let c = blend(ink, ground, mid)
+        if apart_by(c, ground) >= least { out = c; low = mid } else { high = mid }
+    }
+    out
+}
+
+priv fn muted_on(ground: Rgb, ink: Rgb) -> Rgb { quiet_on(ground, ink, if luminance(ground) < 0.179 { 5.082 } else { 4.705 }) }
+
+/// Lighter or darker, as the ground asks, until it can be read there.
+priv fn told_on(x: Lch, ground: Rgb) -> Lch { hue_solved(x, [luminance(ground)], 4.6, luminance(ground) >= 0.179) }
+
+/// The colour, only lighter or darker, once it can be told from all of these by `least`.
+priv fn hue_solved(x: Lch, on: Vec<f64>, least: f64, darker: bool) -> Lch {
+    let y = x
+    if ratio_to(luminance(shown_rgb(y)), on) >= least { return y }
+    let low = if darker { 0.0 } else { x.l }
+    let high = if darker { x.l } else { 1.0 }
+    for _ in 0..18 { y.l = (low + high) / 2.0; if (ratio_to(luminance(shown_rgb(y)), on) >= least) == darker { low = y.l } else { high = y.l } }
+    y.l = if darker { low } else { high }
+    y
+}
+
+/// A colour too dim on `ground` keeps its hue and changes its lightness only.
+pub fn hue_readable(value: str, ground: str, least: f64) -> str {
+    let .Some((x, _)) = hue_read(value) else { return value.clone() }
+    let .Some((g, _)) = hue_read(ground) else { return value.clone() }
+    let on = shown_rgb(g)
+    if apart_by(shown_rgb(x), on) >= least { return value.clone() }
+    hex_rgb(shown_rgb(hue_solved(x, [luminance(on)], least, luminance(on) >= 0.179)))
+}
+
+// Whole palettes
+
+pub fn shades(json: str) -> Map<str, str> { let out: Map<str, str> = Map.new(); for (k, v) in json_each(json) { out.insert(k.clone(), unquoted(v)) }; out }
+
+/// The palette as JSON, every colour in the form themes are kept in. `why` names the first that is no colour.
+pub fn shades_text(all: Map<str, str>) -> str {
+    let out = "{"
+    for role in ROLES.split(" ") {
+        let v = all.lookup(role) ?? ""
+        let c = hue_text(v)
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$role\":${quote(if c.is_empty() { v.clone() } else { c })}")
+    }
+    "$out}"
+}
+
+/// What a theme file leaves out: T3 Chat's colours.
+pub fn usual_shades(dark: bool) -> Map<str, str> { shades(json_at(json_nth(THEMES, 0), if dark { "variants.dark" } else { "colors" })) }
+
+pub fn plain_shades(dark: bool) -> Map<str, str> { shades(if dark { PLAIN_DARK } else { PLAIN_LIGHT }) }
+
+priv fn status_shades(mut out: Map<str, str>, canvas: Rgb) {
+    let dark = luminance(canvas) < 0.179
+    let share = if dark { 0.16 } else { 0.08 }
+    for (role, value, ink) in [("error", if dark { "#fb414a" } else { "#fb2c36" }, if dark { "#ff6467" } else { "#c10007" }), ("warning", "#fe9a00", if dark { "#ffb900" } else { "#bb4d00" })] {
+        let ground = blend(canvas, rgb_or(value, 0.0, 0.0, 0.0), share)
+        out.insert(role.clone(), hue_text(value))
+        out.insert("${role}Foreground", fit_text(hue_solved(lch_of(rgb_or(ink, 0.0, 0.0, 0.0)), [luminance(ground)], 4.6, !dark)))
+        out.insert("${role}Surface", rgb_text(ground))
+    }
+}
+
+/// How far a surface is from the canvas and how strong its colour is, for every role that is only that: role, step in dark, step in light, most chroma, share of the accent's. A share below zero is one of the tint.
+priv const STEPS: str = "toolbarBorder .14 .1 .08 .4|toolbarControl .09 .05 0 -1.3|toolbarControlHover .14 .09 0 -1.6|surface .015 .015 0 -1|surfaceRaised .05 .05 0 -1|surfaceOverlay .075 .075 0 -1|border .16 .12 .07 .35|input .21 .16 .08 .4|secondary .1 .06 .09 .5|muted .06 .04 .06 .35|updateSurface .14 .09 .12 .55|accentSurface .13 .08 .11 .55|messageSurface .16 .1 .13 .6|codeBackground .035 .035 0 -.8|sidebar .045 .045 0 -1.4|sidebarControlSurface .1 .07 0 -1.5|sidebarRowHover .08 .06 .08 .45|sidebarRowActive .12 .09 .1 .55|sidebarRowSelected .14 .1 .11 .6|sidebarBorder .17 .12 .08 .4|terminalSelection .18 .12 .12 .55|terminalScrollbar .22 .16 0 -1|terminalScrollbarHover .3 .22 0 -1"
+
+priv fn at_most(v: f64, most: f64) -> f64 { if v > most { most } else { v } }
+
+priv fn at_least(v: f64, least: f64) -> f64 { if v < least { least } else { v } }
+
+/// The whole palette from a background and an accent.
+pub fn vivid_shades(is_dark: bool, background: str, accent_is: str) -> Map<str, str> {
+    let out = usual_shades(is_dark)
+    let ground = if is_dark { rgb_or(background, 24.0, 15.0, 27.0) } else { rgb_or(background, 250.0, 245.0, 250.0) }
+    let lead = rgb_or(accent_is, 168.0, 67.0, 112.0)
+    let canvas = lch_of(ground)
+    let accent = lch_of(lead)
+    // At this light black and white words are equally clear.
+    let dark = luminance(ground) < 0.179
+    let hue = if accent.c < 0.02 { canvas.h } else { accent.h }
+    let tint = at_most(at_least(accent.c * 0.22, 0.008), 0.045)
+    status_shades(mut out, ground)
+    let base = Lch { l: if dark { 0.95 } else { 0.2 }, c: at_most(accent.c * 0.25, 0.035), h: hue }
+    let ink = shown_rgb(hue_solved(base, [luminance(ground)], 7.0, !dark))
+    let muted = rgb_text(muted_on(ground, ink))
+    let faces: Map<str, Lch> = Map.new()
+    for row in STEPS.split("|") {
+        let w: Vec<str> = [x.clone() for x in row.split(" ")]
+        let (share, most) = (css_number(w[4], 1.0) ?? 0.0, css_number(w[3], 1.0) ?? 0.0)
+        let step = css_number(w[if dark { 1 } else { 2 }], 1.0) ?? 0.0
+        let face = Lch { l: at_most(at_least(canvas.l + (if dark { step } else { -step }), 0.05), 0.98), c: if share < 0.0 { -share * tint } else { at_most(accent.c * share, most) }, h: hue }
+        faces.insert(w[0].clone(), face)
+        out.insert(w[0].clone(), fit_text(face))
+    }
+    for role in ["canvas", "chrome", "toolbar", "terminalBackground"] { out.insert(role.clone(), rgb_text(ground)) }
+    for role in ["text", "toolbarForeground", "toolbarControlForeground", "codeForeground", "terminalForeground"] { out.insert(role.clone(), rgb_text(ink)) }
+    for role in ["textMuted", "secondaryLabel", "iconMuted"] { out.insert(role.clone(), muted.clone()) }
+    for role in ["focus", "accent", "update", "terminalCursor"] { out.insert(role.clone(), rgb_text(lead)) }
+    let none = Lch { l: 0.0, c: 0.0, h: 0.0 }
+    for (role, on) in [("secondaryForeground", "secondary"), ("updateForeground", "updateSurface"), ("accentSurfaceForeground", "accentSurface"), ("messageForeground", "messageSurface"), ("sidebarForeground", "sidebar")] {
+        out.insert(role.clone(), fit_text(hue_solved(base, [luminance(shown_rgb(faces.get(on) ?? none))], 4.6, !dark)))
+    }
+    out.insert("mutedForeground", rgb_text(quiet_on(shown_rgb(faces.get("muted") ?? none), ink, 4.6)))
+    out.insert("placeholder", rgb_text(quiet_on(shown_rgb(faces.get("surfaceRaised") ?? none), ink, 4.6)))
+    out.insert("sidebarMutedForeground", rgb_text(muted_on(shown_rgb(faces.get("sidebar") ?? none), ink)))
+    out.insert("accentForeground", rgb_text(ink_on(lead).0))
+    let action = Lch { l: at_most(at_least(accent.l + (if dark { 0.06 } else { -0.02 }), 0.35), 0.85), c: at_least(accent.c * 0.9, 0.06), h: hue_turn(hue + 50.0) }
+    let press = shown_rgb(action)
+    out.insert("messageAction", rgb_text(press))
+    out.insert("messageActionForeground", rgb_text(ink_on(press).0))
+    action.l += if dark { 0.06 } else { -0.06 }
+    out.insert("messageActionHover", fit_text(action))
+    for (role, step, most) in [("searchMatch", 0.22f64, 0.12f64), ("searchMatchActive", 0.4, 0.18)] {
+        let c = shown_rgb(Lch { l: at_most(at_least(canvas.l + (if dark { step } else { -step }), 0.05), 0.98), c: at_most(accent.c, most), h: hue })
+        out.insert("${role}Background", rgb_text(c))
+        out.insert("${role}Foreground", rgb_text(ink_on(c).0))
+    }
+    out
+}
+
+/// The palette after `role` was given a colour: what belongs to it follows.
+pub fn family_shades(is_dark: bool, colors: Map<str, str>, role: str, value: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in colors.keys() { out.insert(k.clone(), colors.lookup(k) ?? "") }
+    let .Some((x, alpha)) = hue_read(value) else { out.insert(role.clone(), value.clone()); return out }
+    let text = lch_text(x, alpha)
+    let canvas = if is_dark { rgb_or(colors.lookup("canvas") ?? "", 24.0, 15.0, 27.0) } else { rgb_or(colors.lookup("canvas") ?? "", 250.0, 245.0, 250.0) }
+    let own = shown_rgb(x)
+    let seen = blend(canvas, own, alpha)
+    let dark = luminance(canvas) < 0.179
+    let same = match role {
+        "canvas" => "canvas chrome toolbar",
+        "text" => "text toolbarForeground toolbarControlForeground",
+        "mutedForeground" => "textMuted mutedForeground placeholder secondaryLabel iconMuted sidebarMutedForeground",
+        "border" => "border toolbarBorder sidebarBorder",
+        "secondary" => "secondary muted toolbarControl",
+        "accentSurface" => "accentSurface toolbarControlHover",
+        "accent" => "accent focus update terminalCursor",
+        "searchMatchBackground" | "searchMatchActiveBackground" => "",
+        _ => role,
+    }
+    for r in same.split(" ") { if !r.is_empty() { out.insert(r.clone(), text.clone()) } }
+    let ink = match role { "secondary" => "secondaryForeground", "accentSurface" => "accentSurfaceForeground", "accent" => "accentForeground", "messageSurface" => "messageForeground", "searchMatchBackground" => "searchMatchForeground", "searchMatchActiveBackground" => "searchMatchActiveForeground", "codeBackground" => "codeForeground", "sidebar" => "sidebarForeground", "messageAction" => "messageActionForeground", "terminalBackground" => "terminalForeground", _ => "" }
+    let (on, pale) = ink_on(seen)
+    if !ink.is_empty() { out.insert(ink.clone(), rgb_text(on)) }
+    match role {
+        "searchMatchBackground" | "searchMatchActiveBackground" => { out.insert(role.clone(), rgb_text(seen)) },
+        "accent" => {
+            let face = blend(canvas, seen, if dark { 0.32 } else { 0.16 })
+            out.insert("updateForeground", fit_text(told_on(x, face)))
+            out.insert("updateSurface", rgb_text(face))
+        },
+        "messageAction" => { out.insert("messageActionHover", lch_text(lch_of(blend(own, if pale { INK_BLACK } else { INK_WHITE }, 0.12)), alpha)) },
+        "sidebarRowSelected" => {
+            let side = rgb_or(colors.lookup("sidebar") ?? "", canvas.r, canvas.g, canvas.b)
+            let there = blend(side, own, alpha)
+            out.insert("sidebarRowHover", rgb_text(blend(side, there, 0.5)))
+            out.insert("sidebarRowActive", rgb_text(blend(side, there, 0.8)))
+        },
+        "terminalBackground" => {
+            let night = luminance(seen) < 0.179
+            out.insert("terminalSelection", rgb_text(blend(seen, rgb_or(colors.lookup("accent") ?? "", 168.0, 67.0, 112.0), if night { 0.35 } else { 0.18 })))
+            out.insert("terminalScrollbar", rgb_text(blend(seen, on, if night { 0.42 } else { 0.22 })))
+            out.insert("terminalScrollbarHover", rgb_text(blend(seen, on, if night { 0.55 } else { 0.32 })))
+        },
+        "error" | "warning" => {
+            let face = blend(canvas, seen, if dark { 0.16 } else { 0.08 })
+            out.insert("${role}Foreground", fit_text(told_on(x, face)))
+            out.insert("${role}Surface", rgb_text(face))
+        },
+        _ => {},
+    }
+    out
+}

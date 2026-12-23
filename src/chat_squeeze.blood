@@ -1,0 +1,92 @@
+/// Compacting: a turn that is only `/compact`, or an answer that asked for it, shows as one line and not as a message and its work.
+namespace hemo
+
+priv const SQUEEZE_NOW: str = "Compacting context"
+
+/// Notes why a turn compacts: "plain" for the reader's own command, else what the server did it for.
+pub fn App.squeeze_heard(mut s: App, raw: str) {
+    if field(raw, "type") != "user_message" || lower(field(raw, "text").trim()) != "/compact" || inner(raw, "attachments").len() > 2 { return }
+    let why = field(raw, "idleCompaction")
+    if why.is_empty() { why = if field(raw, "createdBy") == "agent" && field(raw, "creationSource") == "server" { "beforeCacheExpires" } else { "plain" } }
+    s.talk.squeezes.insert(field(raw, "runId"), why)
+}
+
+pub fn App.squeeze_why(s: App, run: str) -> str { s.talk.squeezes.get(run) ?? "" }
+
+priv fn App.squeeze_item(s: App, run: str) -> u64 { for i in 0..s.items.len() { if s.items[i].run == run && s.items[i].kind == "compaction" { return i } }; std.u64.MAX }
+
+priv fn App.squeeze_goes(s: App, i: u64) -> bool { i != std.u64.MAX && (s.items[i].status == "running" || s.items[i].status == "pending") }
+
+/// How old a conversation was when its agent asked whether to compact it first, and the reader said yes.
+pub fn squeeze_age(raw: str) -> str {
+    let given = inner(raw, "questionAnswer")
+    if given.is_empty() { return "" }
+    for q in members(inner(raw, "questions")) {
+        let asked = field(q, "question")
+        if !asked.starts_with("This session is ") || !asked.ends_with(" tokens. Compact it before continuing?") { continue }
+        if !one_line(inner(inner(given, "answers"), field(q, "id"))).contains("Compact and continue") { continue }
+        let end = asked.find(" old and uses ") ?? 16
+        return asked[16..end].clone()
+    }
+    ""
+}
+
+priv fn App.squeeze_told(s: App, run: str) -> str {
+    for i in s.items { if i.run == run && i.kind == "user_input_request" { let age = squeeze_age(s.fact_raw(i.id)); if !age.is_empty() { return age } } }
+    ""
+}
+
+/// The question whose answer is the compaction under it.
+pub fn App.squeeze_asked(s: App, i: u64) -> bool {
+    s.items[i].kind == "user_input_request" && s.squeeze_item(s.items[i].run) != std.u64.MAX && !squeeze_age(s.fact_raw(s.items[i].id)).is_empty()
+}
+
+/// When a compaction began that the reader waits for, so the working line counts it and not the turn. 0 when there is none.
+pub fn App.squeeze_from(s: App, run: str) -> i64 {
+    let at = s.run_at(run)
+    if at == std.u64.MAX || s.runs[at].finished > 0 { return 0 }
+    let i = s.squeeze_item(run)
+    if s.squeeze_why(run) == "onReturn" && (i == std.u64.MAX || s.squeeze_goes(i)) { return if s.runs[at].started > 0 { s.runs[at].started } else { s.now } }
+    if s.squeeze_goes(i) && !s.squeeze_told(run).is_empty() { return s.items[i].at }
+    0
+}
+
+/// Whether a turn has no working line: its compaction says it all.
+pub fn App.squeeze_alone(s: App, run: str) -> bool {
+    if s.squeeze_why(run).is_empty() || s.squeeze_from(run) > 0 { return false }
+    let i = s.squeeze_item(run)
+    if i == std.u64.MAX || s.squeeze_goes(i) { return true }
+    for x in s.items { if x.run == run && x.kind != "compaction" && x.kind != "user_message" && x.kind != "checkpoint" { return false } }
+    true
+}
+
+/// Whether compacting is all that goes on, so nothing else says the agent thinks.
+pub fn App.squeeze_quiet(s: App, run: str) -> bool { s.squeeze_from(run) > 0 || s.squeeze_alone(run) || s.squeeze_goes(s.squeeze_item(run)) }
+
+/// The line instead of a `/compact` message, as long as the server says nothing about the compaction itself.
+pub fn App.squeeze_stands(s: App, run: str) -> bool { s.squeeze_item(run) == std.u64.MAX && s.squeeze_from(run) == 0 }
+
+pub fn App.v_squeeze(s: App, run: str) -> str {
+    let at = s.run_at(run)
+    let on = at != std.u64.MAX && s.runs[at].finished == 0
+    let row = v_divider(if on { squeeze_now(s.squeeze_why(run)) } else { "Context compaction" }, "", false, on)
+    "<div class=\"pb-2\">$row</div>"
+}
+
+pub fn squeeze_now(why: str) -> str { match why { "beforeCacheExpires" => "Compacting before the cache expires…", "onReturn" => "Compacting…", _ => SQUEEZE_NOW } }
+
+/// What a compaction is called once it is done, and while it runs.
+pub fn App.squeeze_title(s: App, it: Item, label: str) -> str {
+    let why = s.squeeze_why(it.run)
+    if label == SQUEEZE_NOW { return if why.is_empty() || why == "plain" { label.clone() } else { squeeze_now(why) } }
+    if label != "Context compacted" { return label.clone() }
+    match why { "beforeCacheExpires" => "Auto-compacted before cache expiry", "onReturn" => "Context compacted before sending", _ => { let age = s.squeeze_told(it.run); if age.is_empty() { label.clone() } else { "Context compacted after $age idle" } } }
+}
+
+/// The line across the conversation. `more` is HTML after the name.
+pub fn v_divider(name: str, more: str, bad: bool, on: bool) -> str {
+    let shown = divider_line(name, more, bad, if bad { "text-destructive" } else { "text-icon-muted" }, if bad { " class=\"text-destructive\"" } else { "" })
+    "<div role=\"separator\" class=\"py-1\"><div class=\"relative w-fit max-w-full overflow-hidden\">$shown${if on { v_shine(divider_line(name, more, bad, "text-foreground", " class=\"text-foreground\"")) } else { "" }}</div></div>"
+}
+
+priv fn divider_line(name: str, more: str, bad: bool, tone: str, ink: str) -> str { "<div class=\"$LINE rounded-md py-0.5\">${bar(icon(if bad { "circle-alert" } else { "minimize-2" }, "block size-4 shrink-0 stroke-2 $tone"), "<span$ink>${esc(name)}$more</span>", "", true, "")}</div>" }

@@ -1,0 +1,543 @@
+/// The Changes tab: what it asks for, its toolbar and menus, and which part of the list is on the page.
+namespace hemo
+
+pub fn App.panel_cwd(s: App) -> str { s.root() }
+
+priv fn Diff.source(d: Diff) -> str { if d.scope == "tree" { "working-tree" } else if d.scope.starts_with("commit:") { "commit" } else { "branch-range" } }
+
+/// The fields every question about these changes has in common.
+priv fn App.diff_ask(s: App) -> str {
+    let d: view Diff = s.panel.diff
+    let more = if d.scope.starts_with("commit:") { ",\"commitSha\":${quote(d.scope[7..d.scope.len()].clone())}" } else if d.scope == "tree" { ",\"sourceKind\":\"working-tree\"" } else { ",\"sourceKind\":\"branch-range\"" }
+    let base = if d.scope == "branch" && !d.base.is_empty() { ",\"baseRef\":${quote(d.base)}" } else { "" }
+    "\"cwd\":${quote(s.rev_cwd())},\"ignoreWhitespace\":${d.blind}$more$base"
+}
+
+/// Asks for the list again when the thread, the scope, an option or the working tree is not what was asked about.
+priv fn App.diff_load(mut s: App) {
+    s.rev_seat()
+    if s.panel_cwd().is_empty() || s.lost { return }
+    s.rev_repos()
+    if !s.rev_gate().is_empty() { s.panel.diff.about = ""; if !s.panel.diff.files.is_empty() { s.panel.diff.files = []; s.panel.diff.version += 1 }; return }
+    let cwd = s.rev_cwd()
+    let d: view Diff = s.panel.diff
+    let about = "${s.open} $cwd ${d.scope} ${d.base} ${d.blind} ${s.added} ${s.removed}"
+    if d.about == about { return }
+    let same = d.about.starts_with("${s.open} $cwd ${d.scope} ${d.base} ")
+    s.panel.diff.about = about
+    if !same { s.panel.diff.files = []; s.panel.diff.top = 0; s.panel.diff.base_now = ""; s.panel.diff.head = ""; s.panel.diff.more.subject = ""; s.panel.diff.more.parts = []; s.panel.diff.more.said = []; s.panel.diff.more.told = 0; s.panel.diff.more.got = false; s.panel.diff.more.part = false; s.panel.diff.more.cut = false }
+    s.panel.diff.error = ""
+    s.hang_up(s.panel.diff.wait)
+    s.panel.diff.wait = if s.panel.diff.scope.starts_with("turn:") {
+        let n = turn_at(s.panel.diff.scope)
+        // Everything up to the first turn is the whole thread so far, which the server keeps under another name.
+        if n <= 1 { s.ask("panel:diff-turn", "orchestration.getFullThreadDiff", "{\"threadId\":${quote(s.open)},\"toTurnCount\":$n,\"ignoreWhitespace\":${s.panel.diff.blind}}") }
+        else { s.ask("panel:diff-turn", "orchestration.getTurnDiff", "{\"threadId\":${quote(s.open)},\"fromTurnCount\":${n - 1},\"toTurnCount\":$n,\"ignoreWhitespace\":${s.panel.diff.blind}}") }
+    } else if s.panel.diff.scope.starts_with("tool:") { s.ask("panel:diff-tool", "orchestration.getTurnItem", "{\"threadId\":${quote(s.open)},\"itemId\":${quote(s.panel.diff.scope[5..s.panel.diff.scope.len()].clone())}}") }
+    else {
+        // New files take longest to find, so the first answer leaves them out.
+        let first = if s.panel.diff.more.got || s.panel.diff.scope.starts_with("commit:") { "" } else { ",\"trackedOnly\":true" }
+        s.ask("panel:diff-list", "review.getDiffPreview", "{${s.diff_ask()},\"metadataOnly\":true$first}")
+    }
+    s.panel.diff.version += 1
+}
+
+/// Asks for the lines of every open file that has none, up to 32 in one question.
+priv fn App.diff_fill(mut s: App) {
+    let pictures: Vec<str> = []
+    loop {
+        let list = std.bytes.Bytes.new()
+        let n: u64 = 0
+        let kind = s.panel.diff.source()
+        for f in mut s.panel.diff.files {
+            if !f.open || f.asked || n == 32 { continue }
+            f.asked = true
+            f.bad = false
+            f.batch = s.panel.diff.more.batch + 1
+            if is_picture(f.path) && f.change != "deleted" { pictures.push(f.path.clone()); continue }
+            if n > 0 { list.push_str(",") }
+            list.push_str("{\"path\":${quote(f.path)},\"previousPath\":${if f.was.is_empty() { "null" } else { quote(f.was) }},\"sourceKind\":\"$kind\",\"changeType\":\"${f.change}\"}")
+            n += 1
+        }
+        if n == 0 { break }
+        let merge = if s.panel.diff.merge.is_empty() || kind != "branch-range" { "" } else { ",\"mergeBase\":\"${s.panel.diff.merge}\"" }
+        s.panel.diff.more.batch += 1
+        let _ = s.ask("panel:diff-files:${s.panel.diff.about} #${s.panel.diff.more.batch}", "review.getDiffPreview", "{${s.diff_ask()}$merge,\"files\":[${list.to_str() ?? ""}]}")
+    }
+    for p in pictures { s.asset("panel:diff-image:$p", p) }
+}
+
+/// Asks where a file of the thread's folder can be loaded from.
+pub fn App.asset(mut s: App, kind: str, path: str) {
+    let away = if kind.starts_with("panel:diff-image:") { s.rev_full(path) } else { "" }
+    let what = if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(s.panel_cwd())},\"path\":${quote(path)}}" } else if !away.is_empty() && away != "${s.panel_cwd()}/$path" { "{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote(away)}}" } else { "{\"_tag\":\"workspace-file\",\"threadId\":${quote(s.open)},\"path\":${quote(path)}}" }
+    let _ = s.ask(kind, "assets.createUrl", "{\"resource\":$what}")
+}
+
+/// What a file of the project is asked for by when all of it is wanted, whatever kind it is.
+pub fn App.whole_file(s: App, path: str) -> str { let cwd = s.panel_cwd(); if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(cwd)},\"path\":${quote(path)},\"disposition\":\"attachment\"}" } else { "{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote("$cwd/$path")},\"disposition\":\"attachment\"}" } }
+
+/// Saves a file of the project as it is on disk.
+pub fn App.save_file(mut s: App, path: str) { let what = s.whole_file(path); let _ = s.ask("panel:file-fetch:$path", "assets.createUrl", "{\"resource\":$what}") }
+
+pub fn is_picture(path: str) -> bool {
+    let e = lang_of(path)
+    e == "png" || e == "jpg" || e == "jpeg" || e == "gif" || e == "webp" || e == "avif" || e == "bmp" || e == "ico" || e == "svg"
+}
+
+/// Names in the order people expect: letters without case, numbers by size.
+pub fn natural(a: str, b: str) -> std.Ordering {
+    let x = lower(a)
+    let y = lower(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        let c = x.byte(i)
+        let d = y.byte(j)
+        if c >= '0' && c <= '9' && d >= '0' && d <= '9' {
+            let n: u64 = 0
+            let m: u64 = 0
+            while i < x.len() && x.byte(i) >= '0' && x.byte(i) <= '9' && n < 100000000000 { n = n * 10 + (x.byte(i) - '0').to_u64(); i += 1 }
+            while j < y.len() && y.byte(j) >= '0' && y.byte(j) <= '9' && m < 100000000000 { m = m * 10 + (y.byte(j) - '0').to_u64(); j += 1 }
+            if n != m { return if n < m { .Less } else { .Greater } }
+            continue
+        }
+        if c != d { return if c < d { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    if x.len() - i < y.len() - j { .Less } else if x.len() - i > y.len() - j { .Greater } else { .Equal }
+}
+
+// Answers
+
+pub fn App.diff_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if s.rev_answer(kind, v)? { return }
+    if kind == "diff-list" { s.diff_list(v)? }
+    else if kind.starts_with("diff-files:") {
+        let at = kind.rfind(" #") ?? kind.len()
+        if kind[11..at] == s.panel.diff.about { s.diff_patches(v)?; for f in mut s.panel.diff.files { if !f.here && " #${f.batch}" == kind[at..kind.len()] { f.bad = true } } }
+    }
+    else if kind.starts_with("diff-image:") {
+        let url = v.str_or("relativeUrl", "")?
+        for f in mut s.panel.diff.files { if f.path == kind[11..kind.len()] { f.picture = url.clone(); f.here = true; if f.picture_tall == 0u32 { f.picture_tall = 224u32 } } }
+    }
+    else if kind.starts_with("diff-whole:") {
+        let text = v.str_or("newContents", "")?
+        let wide = s.panel.diff.wide
+        let (split, wrap) = (s.panel.diff.split, !s.panel.diff.nowrap)
+        let letter = s.panel.files.letter
+        for f in mut s.panel.diff.files { if f.path == kind[11..kind.len()] { f.whole = text.clone(); f.lay(split, wrap, wide, letter) } }
+    }
+
+    s.panel.diff.version += 1
+}
+
+priv fn blank_file(path: str) -> Changed { Changed { path: path.clone(), was: "", change: "change", added: 0, removed: 0, open: false, asked: false, here: false, cut: false, bad: false, batch: 0, asked_for: false, patch: "", whole: "", more: [], lines: [], pairs: [], tops: [0u32], marks: [], picture: "", picture_tall: 0u32, picture_look: "", hung: [], picked: (-1, -1) } }
+
+/// Takes a new list and keeps what the reader had open, with its old lines until the new ones are here.
+priv fn App.diff_put(mut s: App, move list: Vec<Changed>) {
+    let before = std.mem.replace(mut s.panel.diff.files, [])
+    let shut = s.pages.settings.live.acts.folded && !s.panel.diff.scope.starts_with("tool:")
+    for f in mut list {
+        let known = false
+        for o in before { if o.path == f.path { known = true; f.asked_for = o.asked_for } }
+        if !known && !shut { f.open = true }
+        for o in mut before {
+            if o.path != f.path || !o.open { continue }
+            f.open = true
+            if !f.here { f.patch = o.patch.clone(); f.lines = std.mem.replace(mut o.lines, []); f.pairs = std.mem.replace(mut o.pairs, []); f.tops = std.mem.replace(mut o.tops, [0u32]); f.hung = o.hung.clone(); f.picture = o.picture.clone(); f.picture_tall = o.picture_tall; f.here = o.here }
+        }
+    }
+    list.sort_by { a, b => natural(a.path, b.path) }
+    s.panel.diff.files = move list
+}
+
+priv fn App.diff_list(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let want = s.panel.diff.source()
+    let mode = v.str_or("completionMode", "")?
+    let was_part = s.panel.diff.more.part
+    s.panel.diff.wait = 0
+    s.panel.diff.error = ""
+    s.panel.diff.more.got = true
+    s.panel.diff.more.part = v.bool_or("incomplete", false)?
+    s.panel.diff.more.token = v.str_or("completionToken", "")?
+    if s.panel.diff.more.part {
+        // The rest is asked for at once; what is here is shown meanwhile.
+        let token = if s.panel.diff.more.token.is_empty() { "" } else { ",\"completionToken\":${quote(s.panel.diff.more.token)},\"completionDelta\":true" }
+        s.panel.diff.wait = s.ask("panel:diff-list", "review.getDiffPreview", "{${s.diff_ask()},\"metadataOnly\":true$token}")
+    }
+    if mode == "unchanged" { return }
+    let .Some(sources) = v.opt_field("sources")? else { return }
+    while sources.next_elem()? is .Some(c) {
+        if c.str_or("kind", "")? != want { continue }
+        let list: Vec<Changed> = []
+        if mode == "append-files" && was_part {
+            // Only the files that were missing.
+            let shut = s.pages.settings.live.acts.folded
+            if c.opt_field("files")? is .Some(files) { while files.next_elem()? is .Some(f) { let one = read_changed(f)?; one.open = !shut; s.panel.diff.files.push(move one) } }
+            s.panel.diff.files.sort_by { a, b => natural(a.path, b.path) }
+            return
+        }
+        s.panel.diff.base_now = ""
+        s.panel.diff.head = ""
+        s.panel.diff.merge = ""
+        s.panel.diff.more.subject = ""
+        text(c, "commitSubject", mut s.panel.diff.more.subject)?
+        text(c, "baseRef", mut s.panel.diff.base_now)?
+        text(c, "headRef", mut s.panel.diff.head)?
+        text(c, "mergeBase", mut s.panel.diff.merge)?
+        if c.opt_field("files")? is .Some(files) {
+            while files.next_elem()? is .Some(f) { list.push(read_changed(f)?) }
+            s.panel.diff.more.cut = false
+        } else {
+            // A server that lists no files sends one patch, cut when it is too long.
+            s.panel.diff.more.cut = c.bool_or("truncated", false)?
+            s.diff_take(read_patches(c.str_or("diff", "")?))
+            return
+        }
+        s.diff_put(move list)
+        return
+    }
+    s.diff_put([])
+}
+
+/// A file as the list names it.
+priv fn read_changed(f: std.json.Cursor) -> Changed fails { std.json.Bad } {
+    let one = blank_file(f.str_or("path", "")?)
+    text(f, "previousPath", mut one.was)?
+    one.change = f.str_or("changeType", "change")?
+    one.added = f.i64_or("additions", 0)?
+    one.removed = f.i64_or("deletions", 0)?
+    one
+}
+
+/// The files of a patch, in its order.
+pub fn read_patches(patch: str) -> Vec<Changed> { let list: Vec<Changed> = []; for p in cut_patch(patch) { list.push(read_head(p)) }; list }
+
+/// A patch of several files, cut where each one starts.
+priv fn cut_patch(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = if t.starts_with("diff --git ") { 0 } else { (t.find("\ndiff --git ") ?? t.len()) + 1 }
+    while at < t.len() {
+        let end = (t.find_from("\ndiff --git ", at) ?? t.len() - 1) + 1
+        out.push(t[at..end].clone())
+        at = end
+    }
+    out
+}
+
+/// What a patch's own header says about its file.
+priv fn read_head(patch: str) -> Changed {
+    let f = blank_file("")
+    let minus = ""
+    let inside = false
+    for line in patch.lines() {
+        if line.starts_with("@@") { inside = true; continue }
+        if inside { if line.starts_with("+") { f.added += 1 } else if line.starts_with("-") { f.removed += 1 }; continue }
+        if line.starts_with("+++ b/") { f.path = line[6..line.len()].clone() }
+        else if line.starts_with("--- a/") { minus = line[6..line.len()].clone() }
+        else if line.starts_with("rename from ") { f.was = line[12..line.len()].clone(); f.change = "rename-pure" }
+        else if line.starts_with("rename to ") { f.path = line[10..line.len()].clone() }
+        else if line.starts_with("new file") { f.change = "new" }
+        else if line.starts_with("deleted file") { f.change = "deleted" }
+        else if line.starts_with("diff --git a/") && line.contains(" b/") { f.path = line[(line.find(" b/") ?? 0) + 3..line.len()].clone() }
+    }
+    if f.change == "deleted" && !minus.is_empty() { f.path = minus }
+    if f.change == "rename-pure" && f.added + f.removed > 0 { f.change = "rename-changed" }
+    f.patch = patch.clone()
+    f
+}
+
+/// Takes files that came with their lines.
+pub fn App.diff_take(mut s: App, move list: Vec<Changed>) {
+    let (split, wrap, wide) = (s.panel.diff.split, !s.panel.diff.nowrap, s.panel.diff.wide)
+    let letter = s.panel.files.letter
+    for f in mut list { f.asked = true; f.here = true; f.lay(split, wrap, wide, letter) }
+    s.diff_put(move list)
+    s.notes_follow()
+}
+
+priv fn App.diff_patches(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let (split, wrap, wide) = (s.panel.diff.split, !s.panel.diff.nowrap, s.panel.diff.wide)
+    let letter = s.panel.files.letter
+    let .Some(sources) = v.opt_field("sources")? else { return }
+    while sources.next_elem()? is .Some(c) {
+        let cut = c.bool_or("truncated", false)?
+        for p in cut_patch(c.str_or("diff", "")?) {
+            let head = read_head(p)
+            for f in mut s.panel.diff.files {
+                if f.path != head.path { continue }
+                f.patch = p.clone()
+                f.here = true
+                f.cut = cut
+                f.lay(split, wrap, wide, letter)
+            }
+        }
+    }
+    s.notes_follow()
+}
+
+/// Every open file is laid out again: the width, the wrapping or the view changed.
+pub fn App.diff_lay(mut s: App) {
+    let (split, wrap, wide) = (s.panel.diff.split, !s.panel.diff.nowrap, s.panel.diff.wide)
+    let letter = s.panel.files.letter
+    for f in mut s.panel.diff.files { if f.here && f.picture.is_empty() { f.lay(split, wrap, wide, letter) } }
+    s.panel.diff.version += 1
+}
+
+// Drawing
+
+priv fn App.v_diff(s: App) -> str {
+    let d: view Diff = s.panel.diff
+    let more: i64 = 0
+    let less: i64 = 0
+    let shut = true
+    for f in d.files { more += f.added; less += f.removed; if f.open && !s.rev_hides(f) { shut = false } }
+    let counts = if d.files.is_empty() { "" } else { p_panel_counts("$more additions, $less deletions", "+${brief(more)}", "-${brief(less)}") }
+    let name = if d.scope == "branch" { "Changes" } else if d.scope == "tree" { "Uncommitted" } else if d.scope.starts_with("tool:") { "Tool call" } else if d.scope.starts_with("commit:") { let n = s.commit_name(d.scope[7..d.scope.len()].clone()); if n.is_empty() { "Commit" } else { n } } else { let n = turn_at(d.scope); if s.turn_last() == n { "Latest turn" } else { "Turn $n" } }
+    let versus = if d.scope == "branch" && s.rev_gate().is_empty() { p_panel_versus(if !d.head.is_empty() { d.head.clone() } else if s.branch.is_empty() { "HEAD" } else { s.branch.clone() }, if !d.base_now.is_empty() { d.base_now.clone() } else if !d.base.is_empty() { d.base.clone() } else { "Automatic" }) } else { "" }
+    let page = pressed(p_panel_diff(name, versus, counts, icon(if shut { "chevrons-up-down" } else { "chevrons-down-up" }, "size-3.5"), if shut { "Expand all files" } else { "Collapse all files" }, on_off(!d.split), on_off(d.split), on_off(!d.nowrap), on_off(d.blind), on_off(d.tree), "")).replace(" aria-expanded=\"true\"", "")
+    s.rev_dress(name, page)
+}
+
+pub fn turn_of(run: str) -> i64 { let at = run.find("ordinal:") ?? return 0; run[at + 8..run.len()].parse_i64() ?? 0 }
+
+/// The turns of this thread with a checkpoint to compare, newest first.
+pub fn App.turns(s: App) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in s.items { if i.kind == "checkpoint" { let n = turn_of(i.run); if n > 0 && !out.contains(n) { out.push(n) } } }
+    out.reverse()
+    out
+}
+
+pub fn App.turn_last(s: App) -> i64 { let t = s.turns(); if t.is_empty() { 0 } else { t[0] } }
+
+priv fn change_icon(change: str) -> str { if change == "new" { "added" } else if change == "deleted" { "deleted" } else if change.starts_with("rename") { "moved" } else { "modified" } }
+
+/// Changes of a turn carry their own counts, without a zero. The others get theirs from `p_panel_stat`.
+priv fn v_file_head(f: Changed, turn: bool = false) -> str {
+    let (less, more) = (if f.removed > 0 || f.added == 0 { "<span data-deletions-count>-${commas(f.removed)}</span>" } else { "" }, if f.added > 0 || f.removed == 0 { "<span data-additions-count>+${commas(f.added)}</span>" } else { "" })
+    let count = if !turn { "<div data-metadata>" } else if f.change == "new" && f.added == 0 { "<div data-metadata data-own>" } else { "<div data-metadata data-own>$less$more" }
+    let was = if f.was.is_empty() { "" } else { "<div data-prev-name><bdi>${esc(f.was)}</bdi></div><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" data-rename-icon><use href=\"#diffs-icon-arrow-right-short\"></use></svg>" }
+    "<div data-diffs-header=\"default\" data-change-type=\"${f.change}\" data-sticky><div data-header-content><slot name=\"header-prefix\"></slot><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" data-change-icon=\"${f.change}\"><use href=\"#diffs-icon-symbol-${change_icon(f.change)}\"></use></svg>$was<div data-title><bdi>${esc(f.path)}</bdi></div><slot name=\"header-filename-suffix\"></slot></div>$count<slot name=\"header-metadata\"></slot></div></div>"
+}
+
+/// A count as T3 Code writes it: 999, 1.2k, 17k.
+pub fn brief(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let tenths = (n + 50) / 100
+    if n < 9950 && tenths % 10 != 0 { return "${tenths / 10}.${tenths % 10}k" }
+    if n < 999500 { "${(n + 500) / 1000}k" } else { "${(n + 500000) / 1000000}m" }
+}
+
+priv fn picture_side(which: str, body: str, tall: u32) -> str { "<code data-code $which data-container-size style=\"grid-row: span 1;\"><div data-gutter style=\"grid-row: span 1\"><div data-gutter-buffer=\"annotation\" data-buffer-size=\"1\" style=\"grid-row: span 1;\"></div></div><div data-content style=\"grid-row: span 1\"><div data-line-annotation=\"-1,-1\" data-row=\"0\" data-tall=\"$tall\"><div data-annotation-content>$body</div></div></div></code>" }
+
+/// The tree of changed files beside the list.
+priv fn App.v_changed_tree(s: App) -> str {
+    let paths: Vec<str> = []
+    let marks: Map<str, str> = Map.new()
+    for f in s.panel.diff.files {
+        if s.rev_hides(f) { continue }
+        paths.push(f.path.clone())
+        marks.insert(f.path.clone(), if f.change == "new" { "added" } else if f.change == "deleted" { "deleted" } else if f.change.starts_with("rename") { "renamed" } else { "modified" })
+    }
+    tree_html(changed_tree(paths, s.panel.diff.shut), "Changes files", "panel-changes", "panel-goto", s.panel.diff.tree_top, s.panel.diff.high, "", marks, true)
+}
+
+/// The part of the list within reach of the screen.
+priv fn App.v_changed(mut s: App) -> str {
+    let empty = s.rev_empty()
+    if !empty.is_empty() { return empty }
+    let total: i64 = 0
+    for f in s.panel.diff.files { if !s.rev_hides(f) { total += f.tall() } }
+    if s.panel.diff.top > total - s.panel.diff.high { s.panel.diff.top = if total > s.panel.diff.high { total - s.panel.diff.high } else { 0 } }
+    let from = s.panel.diff.top - 400
+    let to = s.panel.diff.top + s.panel.diff.high + 400
+    let h = std.bytes.Bytes.with_capacity(65536)
+    let y: i64 = 0
+    let start: i64 = -1
+    let end: i64 = 0
+    let own = s.panel.diff.scope.starts_with("turn:") || s.panel.diff.scope.starts_with("tool:")
+    for i in 0..s.panel.diff.files.len() {
+        if s.rev_hides(s.panel.diff.files[i]) { continue }
+        let tall = s.panel.diff.files[i].tall()
+        if y + tall <= from || y >= to { y += tall; continue }
+        let a: u64 = 0
+        let b: u64 = 0
+        let rows = s.panel.diff.files[i].tops.len() - 1
+        if s.panel.diff.files[i].open && rows > 0 {
+            a = row_at(s.panel.diff.files[i].tops, from - y - 32)
+            b = row_at(s.panel.diff.files[i].tops, to - y - 32) + 1
+            if b > rows { b = rows }
+            if a > b { a = b }
+        }
+        let skipped = if a > 0 { s.panel.diff.files[i].tops[a].to_i64() } else { 0 }
+        if start < 0 { start = y + skipped; skipped = 0 }
+        let (split, wrap) = (s.panel.diff.split, !s.panel.diff.nowrap)
+        h.push_str("<diffs-container data-k=\"${esc(s.panel.diff.files[i].path)}\" data-note-file=\"${esc(s.panel.diff.files[i].path)}\"><x-shade>${v_file_head(s.panel.diff.files[i], own)}")
+        if s.panel.diff.files[i].open && !s.panel.diff.files[i].picture.is_empty() {
+            let tall = s.panel.diff.files[i].picture_tall
+            if split && s.panel.diff.files[i].change != "new" && s.panel.diff.files[i].change != "deleted" { h.push_str("<pre data-diff data-indicators=\"bars\" data-background data-diff-type=\"split\" data-overflow=\"wrap\" data-file=\"$i\" style=\"--diffs-min-number-column-width-default: 1ch;\">${picture_side("data-deletions", "", tall)}${picture_side("data-additions", "<slot name=\"annotation-additions-0\"></slot>", tall)}</pre>") }
+            else { h.push_str("<pre data-diff data-indicators=\"bars\" data-background data-diff-type=\"single\" data-overflow=\"wrap\" data-file=\"$i\" style=\"--diffs-min-number-column-width-default: 1ch;\">${picture_side("data-unified", "<slot name=\"annotation-additions-0\"></slot>", tall)}</pre>") }
+        } else if b > a { h.push_str(s.panel.diff.files[i].v_rows(i, a, b, split, wrap)) }
+        h.push_str("</x-shade>")
+        let f: view Changed = s.panel.diff.files[i]
+        h.push_str(p_panel_chevron(f.path, "${if f.open { "Collapse" } else { "Expand" }} ${f.path}", "${f.open}", icon(if f.open { "chevron-down" } else { "chevron-right" }, "size-4 text-muted-foreground/80")))
+        let state = if own { "" } else { v_file_state(f) }
+        h.push_str(if state.is_empty() { p_panel_copy_path(f.path) } else { p_panel_copy_path(f.path).replace("</button></span></div>", "</button></span>$state</div>") })
+        if !own { h.push_str(p_panel_stat("${f.added} additions, ${f.removed} deletions", "+${brief(f.added)}", "-${brief(f.removed)}")) }
+        if f.open && !f.hung.is_empty() { let (section, _) = s.diff_section(); h.push_str(s.v_notes(section, f.path)) }
+        if f.open && !f.picture.is_empty() { h.push_str(p_panel_picture(f.path, "${s.panel.files.server}${f.picture}", f.picture_look)) }
+        h.push_str("</diffs-container>")
+        end = y + (if b < rows && f.open { 32 + f.tops[b].to_i64() } else { tall })
+        y += tall
+    }
+    s.panel.diff.from = if start <= 0 { -100000 } else { start }
+    s.panel.diff.to = if end >= total { total + 100000 } else { end }
+    let far = end - (if start > 0 { start } else { 0 }) - s.panel.diff.high
+    let hold = if far > 0 { "top: -${far}px; bottom: -${far}px;" } else { "top: 0px;" }
+    "<div data-span=\"${s.panel.diff.from} ${s.panel.diff.to}\" style=\"contain: layout style; height: ${total}px;\"><div style=\"contain: size layout; height: ${if start > 0 { start } else { 0 }}px;\"></div><div style=\"position: sticky; width: 100%; contain: inline-size layout style; isolation: isolate; display: flex; flex-direction: column; gap: 0px; $hold\">${h.to_str() ?? ""}</div></div>"
+}
+
+/// The last row that starts at or above `y`.
+pub fn row_at(tops: Vec<u32>, y: i64) -> u64 {
+    if y <= 0 || tops.len() < 2 { return 0 }
+    let low: u64 = 0
+    let high = tops.len() - 1
+    while low + 1 < high { let mid = (low + high) / 2; if tops[mid].to_i64() <= y { low = mid } else { high = mid } }
+    low
+}
+
+pub fn App.diff_paint(mut s: App) {
+    s.diff_load()
+    s.diff_fill()
+    s.diff_hang()
+    let html = s.v_diff()
+    let shown = s.panel.diff.files.any { f => !s.rev_hides(f) }
+    if !shown { html = html.replace("aria-label=\"Expand all files\"", "aria-label=\"Expand all files\" hidden").replace("data-act=\"panel-tree\"", "data-act=\"panel-tree\" hidden") }
+    else if s.panel.diff.tree {
+        // The list's own element is empty here, so the tree goes right behind its frame.
+        let at = html.find("data-r=\"panel-files\"") ?? 0
+        let end = (html.find_from("</div></div>", at) ?? html.len() - 12) + 12
+        let wide = if s.panel.diff.side > 0 { s.panel.diff.side } else { s.panel.wide * 2 / 5 }
+        let any = s.panel.diff.shut.is_empty()
+        let all = p_panel_toggle(if any { "Collapse all folders" } else { "Expand all folders" }, "panel-changes-all", "off", icon(if any { "chevrons-down-up" } else { "chevrons-up-down" }, "size-3.5")).replace(" data-mark=\"off\"", "")
+        html = "${html[0..end]}<aside aria-label=\"File explorer\" class=\"relative flex min-h-0 min-w-0 shrink-0 bg-background border-l border-border/60\" style=\"--resizable-width: ${wide}px; width: var(--resizable-width);\"><div role=\"separator\" aria-label=\"Resize Changes files\" aria-orientation=\"vertical\" data-drag=\"panel-pane\" class=\"group absolute inset-y-0 left-0 z-40 w-1 cursor-col-resize touch-none select-none\"><span aria-hidden=\"true\" class=\"pointer-events-none absolute inset-y-0 left-0 w-px -translate-x-1/2 bg-transparent transition-colors duration-150 group-hover:bg-border\"></span></div><div class=\"flex min-h-0 flex-1 flex-col bg-background\">${p_panel_tree_head("${s.panel.diff.files.len()}", all)}<div class=\"contents\" data-r=\"panel-changes\"></div></div></aside>${html[end..html.len()]}"
+    }
+    s.dom.paint("panel-body", html)
+    if s.panel.diff.drawn != s.panel.diff.version || s.dom.is_blank("panel-files") {
+        s.panel.diff.drawn = s.panel.diff.version
+        let list = s.v_changed()
+        s.dom.paint("panel-files", list)
+        s.dom.tell('J', "panel-drawn", "panel-diff")
+        if s.panel.diff.tree { let tree = s.v_changed_tree(); s.dom.paint("panel-changes", tree); s.dom.tell('J', "panel-drawn", "panel-changes") }
+    }
+}
+
+// Menus
+
+
+pub fn App.diff_layer(s: App) -> str { s.rev_layer() }
+
+// Events
+
+pub fn App.diff_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if s.rev_event(name, id, value) { return true }
+    match name {
+        "menu-panel-scope" => s.show_layer("menu:panel-scope", ""),
+
+        "panel-refresh" => { s.panel.diff.about = "${s.panel.diff.about}!" },
+        "panel-stacked" => s.live_layout(false),
+        "panel-split" => s.live_layout(true),
+        "panel-wrap" => { s.panel.diff.nowrap = !s.panel.diff.nowrap; s.diff_lay(); s.panel_keep() },
+        "panel-space" => { s.panel.diff.blind = !s.panel.diff.blind; s.panel_keep() },
+        "panel-tree" => { s.panel.diff.tree = !s.panel.diff.tree; s.panel_keep() },
+        "panel-copy" => s.dom.tell('Y', id, ""),
+        "panel-fold" => { for f in mut s.panel.diff.files { if f.path == id { f.open = !f.open } }; s.panel.diff.version += 1 },
+        "panel-changes-all" => { if s.panel.diff.shut.is_empty() { for f in s.panel.diff.files { let up = parent_of(f.path); while !up.is_empty() { if !s.panel.diff.shut.contains(up) { s.panel.diff.shut.push(up.clone()) }; up = parent_of(up) } } } else { s.panel.diff.shut = [] }; s.panel.diff.version += 1 },
+        "panel-goto" => {
+            if id.ends_with("/") {
+                let path = id[0..id.len() - 1].clone()
+                let left: Vec<str> = []
+                for p in s.panel.diff.shut { if p != path { left.push(p.clone()) } }
+                if left.len() == s.panel.diff.shut.len() { left.push(path) }
+                s.panel.diff.shut = move left
+            } else {
+                let y: i64 = 0
+                for f in mut s.panel.diff.files { if f.path == id { f.open = true; f.asked_for = true } else { f.asked_for = false } }
+                for f in s.panel.diff.files { if f.path == id { break }; if !s.rev_hides(f) { y += f.tall() } }
+                s.panel.diff.top = y
+                s.dom.tell('J', "panel-top", "panel-diff $y")
+            }
+            s.panel.diff.version += 1
+        },
+        "panel-picture" => {
+            for f in mut s.panel.diff.files { if f.path == id { f.picture_look = "width: ${value.split(" ")[0]}px; height: auto; aspect-ratio: ${value.replace(" ", " / ")}; max-width: min(100%, 30rem, 48rem);" } }
+            s.panel.diff.version += 1
+        },
+        "panel-fold-all" => {
+            let shut = true
+            for f in s.panel.diff.files { if f.open && !s.rev_hides(f) { shut = false } }
+            for f in mut s.panel.diff.files { f.open = shut }
+            s.panel.diff.version += 1
+        },
+        "panel-more" => {
+            let n = id.split(" ")
+            let i = (n[0].parse_i64() ?? 0).to_u64()
+            let gap = if n.len() > 1 { (n[1].parse_i64() ?? 0).to_u64() } else { 0 }
+            if i < s.panel.diff.files.len() { s.diff_more(i, gap) }
+        },
+        "panel-scroll" => {
+            if id == "panel-changes" { s.panel.diff.tree_top = number_at(value, 0); s.panel.diff.version += 1; return true }
+            if id != "panel-diff" { return false }
+            let n = value.split(" ")
+            s.panel.diff.top = n[0].parse_i64() ?? 0
+            s.panel.diff.version += 1
+        },
+        "panel-room" => {
+            if id == "panel-changes" { return true }
+            if id != "panel-diff" { return false }
+            let n = value.split(" ")
+            if n.len() < 3 { return true }
+            let wide = n[0].parse_i64() ?? 540
+            let letter = n[2].parse_i64() ?? 780
+            s.panel.diff.high = n[1].parse_i64() ?? 900
+            if wide != s.panel.diff.wide || letter != s.panel.files.letter { s.panel.diff.wide = wide; s.panel.files.letter = letter; s.diff_lay() }
+            s.panel.diff.version += 1
+        },
+        "panel-tall" => {
+            if id != "panel-diff" { return false }
+            // Rows whose height on the page is not what was worked out: file, row, height.
+            for one in value.split(";") {
+                let n = one.split(" ")
+                if n.len() < 3 { continue }
+                let (i, row, tall) = ((n[0].parse_i64() ?? 0).to_u64(), (n[1].parse_i64() ?? 0).to_u64(), (n[2].parse_i64() ?? 20).to_u32())
+                if i >= s.panel.diff.files.len() { continue }
+                if !s.panel.diff.files[i].picture.is_empty() { s.panel.diff.files[i].picture_tall = tall; continue }
+                if row + 1 >= s.panel.diff.files[i].tops.len() { continue }
+                let two = s.panel.diff.split && !s.panel.diff.files[i].one_sided()
+                let was = s.panel.diff.files[i].tops[row + 1] - s.panel.diff.files[i].tops[row] - s.panel.diff.files[i].hung_tall(row, two)
+                for k in row + 1..s.panel.diff.files[i].tops.len() { s.panel.diff.files[i].tops[k] = s.panel.diff.files[i].tops[k] + tall - was }
+            }
+            s.panel.diff.version += 1
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// Shows more of the lines left out at `gap`. The first time, the whole file is asked for.
+priv fn App.diff_more(mut s: App, i: u64, gap: u64) {
+    while s.panel.diff.files[i].more.len() <= gap { s.panel.diff.files[i].more.push(0u32) }
+    s.panel.diff.files[i].more[gap] = s.panel.diff.files[i].more[gap] + 100u32
+    if s.panel.diff.files[i].whole.is_empty() {
+        let f: view Changed = s.panel.diff.files[i]
+        let kind = s.panel.diff.source()
+        let base = if kind == "branch-range" && !s.panel.diff.merge.is_empty() { s.panel.diff.merge.clone() } else if kind == "commit" { s.panel.diff.base_now.clone() } else { "HEAD" }
+        let head = if s.panel.diff.head.is_empty() { "null" } else { quote(s.panel.diff.head) }
+        let body = "{\"cwd\":${quote(s.rev_cwd())},\"sourceKind\":\"$kind\",\"changeType\":\"${f.change}\",\"baseRef\":${quote(base)},\"headRef\":$head,\"oldPath\":${quote(if f.was.is_empty() { f.path } else { f.was })},\"newPath\":${quote(f.path)}}"
+        let _ = s.ask("panel:diff-whole:${f.path}", "review.getDiffFileContents", body)
+    }
+    s.diff_lay()
+}
