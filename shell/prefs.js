@@ -33,7 +33,7 @@ const out = new Map()
 const badge = () => bridge?.setNotificationBadge?.({ count: out.size, image: null })?.catch?.(() => { })
 const clear = () => { for (const n of out.values()) n.close(); if (out.size) { out.clear(); badge() } }
 addEventListener('focus', clear); bridge?.onNotificationBadgeClear?.(clear)
-const go = n => { n.place ? app.event('fleet-open', `${n.place}/${n.id}`) : app.event('open', n.id) }
+const go = n => { n.act ? app.event(n.act, n.id) : n.place ? app.event('fleet-open', `${n.place}/${n.id}`) : app.event('open', n.id) }
 // Notes in the page: the newest in front, the others behind it, all of them side by side while the pointer is on them.
 let notes = [], wide = false
 const box = () => { let b = find('[data-slot=toast-viewport]'); if (!b) { b = document.createElement('div'); b.dataset.slot = 'toast-viewport'; b.setAttribute('role', 'region'); b.setAttribute('aria-label', 'Notifications'); b.className = 'fixed z-100 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-header-offset:var(--workspace-topbar-height)] [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(8)]'; b.style.cssText = 'top:calc(var(--toast-inset) + var(--toast-header-offset));right:var(--toast-inset)'; b.onmouseenter = () => { wide = true; lay() }; b.onmouseleave = () => { wide = false; lay() }; (find('[data-app-root]') ?? find('#root')?.firstElementChild ?? document.body).append(b) } return b }

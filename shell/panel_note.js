@@ -1,7 +1,7 @@
 // Notes on lines: the + beside a number, a drag over numbers, and the bar over selected text. What they lead to is in src/panel_note.blood.
 import { extra } from './main.js'
 import { code, all, lines, span } from './panel_pen.js'
-const app = window.hemo, find = s => document.querySelector(s), WATCH = '[data-watch="panel-file"],[data-watch="panel-diff"],[data-watch="work-diff"]'
+const app = window.hemo, find = s => document.querySelector(s), WATCH = '[data-watch="panel-file"],[data-watch="panel-diff"],[data-watch="work-diff"],[data-watch="work-guide"]'
 const plus = document.createElement('div'); plus.dataset.gutterUtilitySlot = ''; plus.innerHTML = '<button type="button" data-utility-button><svg width="16" height="16" viewBox="0 0 16 16" data-icon><use href="#diffs-icon-plus"></use></svg></button>'
 const room = e => e?.closest?.(WATCH), busy = w => 'still' in w.dataset || !!w.querySelector('[data-note-draft]')
 const numbers = c => c.querySelectorAll('[data-gutter] > [data-column-number]'), side = n => n.closest('[data-deletions]') || n.dataset.lineType === 'change-deletion' ? 'deletions' : 'additions'
@@ -43,12 +43,12 @@ document.addEventListener('pointerdown', e => {
   const key = path(h, w), now = held?.w === w && held.key === key ? ends(held) : null, at = point(n), files = w.dataset.watch === 'panel-file'
   if (!button && !e.shiftKey && now && same(n, held.a) && same(n, held.b)) { held = null; clear(h); return hover() }
   if (held && host(held) !== h) clear(host(held))
-  drag = { w, key, a: button && now ? now[0] : e.shiftKey && held && now ? held.a : at, b: button && now ? now[1] : at, ask: button || files || w.dataset.watch === 'work-diff', button }; mark(h, drag.a, drag.b)
+  drag = { w, key, a: button && now ? now[0] : e.shiftKey && held && now ? held.a : at, b: button && now ? now[1] : at, ask: button || files || w.dataset.watch.startsWith('work-'), button }; mark(h, drag.a, drag.b)
   const move = m => { m.preventDefault(); over = { w, x: m.clientX, y: m.clientY }; const t = hit(w, m.clientX, m.clientY); if (t && t.getRootNode().host === h) { drag.b = point(t); mark(h, drag.a, drag.b); if (button) place(t) } }
   const stop = u => {
     removeEventListener('pointermove', move, true); removeEventListener('pointerup', stop, true); removeEventListener('pointercancel', stop, true); if (u.type !== 'pointercancel') move(u); const d = drag; drag = null; held = null
     if (u.type === 'pointercancel') return clear(h)
-    if (d.ask) { place(null); app.event(w.dataset.watch === 'work-diff' ? 'work-note' : 'panel-note', key, `${d.a.line} ${d.a.side} ${d.b.line} ${d.b.side}${d.button || files ? '' : ' 1'}`) } else { held = d; hover() }
+    if (d.ask) { place(null); app.event({ 'work-diff': 'work-note', 'work-guide': 'work-guide-note' }[w.dataset.watch] ?? 'panel-note', key, `${d.a.line} ${d.a.side} ${d.b.line} ${d.b.side}${d.button || files ? '' : ' 1'}`) } else { held = d; hover() }
   }
   addEventListener('pointermove', move, true); addEventListener('pointerup', stop, true); addEventListener('pointercancel', stop, true)
 }, true)

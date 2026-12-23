@@ -1,0 +1,249 @@
+/// People after an @ and issues or pull requests after a # in the boxes where one writes to a pull request's host.
+namespace hemo
+
+/// The word at the caret of a comment: its sign, what follows it and where it starts, counted as the page counts.
+pub struct CiteWord { sign: str, find: str, start: i64, end: i64 }
+
+/// `rows` is the newest answer for the sign, kept while the next one is on its way.
+pub struct Cite { input: str, word: Option<CiteWord>, next: str, up: bool, off: i64, hot: u64, hot_find: str, sign: str, rows: Vec<CiteRow>, asked: str, settled: str, waits: str, broken: bool, kept: Map<str, str>, kept_at: i64 }
+
+pub struct CiteRow { token: str, login: str, name: str, kind: str, state: str, title: str, number: i64 }
+
+pub fn Cite.new() -> Cite { Cite { input: "", word: .None, next: "", up: false, off: -1, hot: 0, hot_find: "", sign: "", rows: [], asked: "", settled: "", waits: "", broken: false, kept: Map.new(), kept_at: 0 } }
+
+const CITE_MOST: u64 = 8
+
+/// White space, or a mark that ends a word in scripts that write without spaces.
+priv fn cite_edge(c: i64) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || cite_mark(c)
+}
+
+priv fn cite_mark(c: i64) -> bool {
+    (c >= 0x3001 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3020) || c == 0x3030 || c == 0x303D || (c >= 0xFF01 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) || (c >= 0xFF5B && c <= 0xFF65) || (c >= 0xFFE0 && c <= 0xFFEE) || c == 0x60C || c == 0x61B || c == 0x61F || c == 0x6D4
+}
+
+priv fn cite_letter(c: i64) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || (c >= 0xAA && c != 0xAB && c != 0xBB && !(c >= 0x2000 && c <= 0x2BFF) && c < 0x1F000)
+}
+
+priv fn cite_wide(c: i64) -> i64 { if c > 0xFFFF { 2 } else { 1 } }
+
+/// The @name, #12 or !12 that ends at the caret, when the host completes that sign. Only a person may stand behind a bracket.
+pub fn cite_word(before: str, next: str, caret: i64, people: bool, signs: Vec<str>) -> Option<CiteWord> {
+    let after = -1i64
+    for c in next.chars() { after = c.to_i64(); break }
+    if after >= 0 && !cite_edge(after) && after != 41 { return .None }
+    let all: Vec<i64> = []
+    for c in before.chars() { all.push(c.to_i64()) }
+    let from = all.len()
+    while from > 0 && !cite_edge(all[from - 1]) { from -= 1 }
+    let brackets = false
+    while from < all.len() && all[from] == 40 { from += 1; brackets = true }
+    if from == all.len() { return .None }
+    let sign = all[from]
+    if sign != 64 && sign != 35 && sign != 33 { return .None }
+    let find = ""
+    let size = 1i64
+    for i in from + 1..all.len() {
+        let c = all[i]
+        if !(cite_letter(c) || (i > from + 1 && (c == 45 || (sign == 64 && c == 46)))) { return .None }
+        find.push(std.text.from_scalar(c.to_u32()))
+        size += cite_wide(c)
+    }
+    let mark = std.text.from_scalar(sign.to_u32())
+    if sign == 64 { if !people { return .None } } else if brackets || after == 41 || !signs.contains(mark) { return .None }
+    .Some(CiteWord { sign: mark, find: find, start: caret - size, end: caret })
+}
+
+priv fn cite_bare(q: str) -> str {
+    for i in 0..q.len() { let c = q.byte(i); if c < '0' || c > '9' { return q.clone() } }
+    let at = 0u64
+    while at + 1 < q.len() && q.byte(at) == '0' { at += 1 }
+    q[at..q.len()].clone()
+}
+
+/// The key a pause in the typing settles, and what the host is asked for once it did.
+priv fn cite_key(w: CiteWord) -> str { let out = w.sign.clone(); let n = 0i64; for c in w.find.chars() { n += cite_wide(c.to_i64()); if n > 100 { break }; out.push_char(c) }; out }
+pub fn cite_query(sign: str, settled: str) -> str { if settled.len() < 2 || !settled.starts_with(sign) { "" } else if sign == "@" { settled[1..settled.len()].clone() } else { let rest: str = settled[1..settled.len()].clone(); cite_bare(rest) } }
+
+/// Those that fit what is typed now: people by login or name, the others by the start of their number or a part of their title.
+pub fn cite_fits(rows: Vec<CiteRow>, sign: str, find: str) -> Vec<CiteRow> {
+    let want = lower(find)
+    let bare = cite_bare(want)
+    let out: Vec<CiteRow> = []
+    for r in rows {
+        let fits = if sign == "@" { lower(r.login).contains(want) || lower(r.name).contains(want) } else { r.token.starts_with(sign) && ("${r.number}".starts_with(bare) || lower(r.title).contains(want)) }
+        if fits { out.push(r.clone()) }
+        if out.len() == CITE_MOST { break }
+    }
+    out
+}
+
+pub fn cite_read(raw: str, sign: str) -> Vec<CiteRow> {
+    let out: Vec<CiteRow> = []
+    for (_, r) in json_each(json_at(raw, if sign == "@" { "authors" } else { "references" })) {
+        let login = json_text(r, "login")
+        out.push(CiteRow { token: if sign == "@" { "@$login" } else { json_text(r, "reference") }, login: login, name: json_text(r, "name"), kind: json_text(r, "kind"), state: json_text(r, "state"), title: json_text(r, "title"), number: json_i64(r, "number") })
+    }
+    out
+}
+
+/// What is put in for the word, and how far the caret moves past it. In front of a bracket or such a mark no space follows, and the word would be found again.
+pub fn cite_put(token: str, next: str) -> (str, i64, bool) {
+    for c in next.chars() { let k = c.to_i64(); if k == 41 || cite_mark(k) { return (token.clone(), 0, true) }; if k == 32 || k == 9 { return (token.clone(), 1, false) }; break }
+    ("$token ", 0, false)
+}
+
+/// Whether the host of the pull request in front completes anything, and what.
+priv fn App.cite_can(s: App) -> (bool, Vec<str>) {
+    if !s.pages.work.case.id.is_empty() { return (false, []) }
+    if s.pages.work.one.d is .Some(d) { (d.capabilities.mentions ?? false, d.capabilities.referenceSigils.clone() ?? []) } else { (false, []) }
+}
+
+priv fn App.cite_open(s: App) -> bool { let c: view Cite = s.pages.work.cite; if c.word is .Some(w) { w.start != c.off } else { false } }
+
+priv fn App.cite_list(s: App) -> Vec<CiteRow> { let c: view Cite = s.pages.work.cite; if c.word is .Some(w) { if w.sign == c.sign { return cite_fits(c.rows, w.sign, w.find) } }; [] }
+
+priv fn App.cite_at(s: App, n: u64) -> u64 { let c: view Cite = s.pages.work.cite; if c.word is .Some(w) { if w.find == c.hot_find && n > 0 { return if c.hot < n { c.hot } else { n - 1 } } }; 0 }
+
+/// A box where the host completes: it says so to screen readers, and the page watches its caret.
+pub fn App.cited(s: App, input: str, box: str) -> str {
+    let (people, signs) = s.cite_can()
+    if !people && signs.is_empty() { return box.clone() }
+    let mine = s.pages.work.cite.input == input && s.cite_open()
+    let more = ""
+    if mine { let list = s.cite_list(); if !list.is_empty() { more = " aria-controls=\"work-cite-list\" aria-activedescendant=\"work-cite-${s.cite_at(list.len())}\"" } }
+    box.replace("<textarea ", "<textarea data-cite=\"\" role=\"combobox\" aria-autocomplete=\"list\" aria-expanded=\"$mine\"$more ")
+}
+
+priv fn App.cite_ask(mut s: App) {
+    let .Some(w) = s.pages.work.cite.word else { return }
+    // An answer is good for five minutes.
+    if s.now - s.pages.work.cite.kept_at > 300000 { s.pages.work.cite.kept = Map.new(); s.pages.work.cite.kept_at = s.now }
+    let q = cite_query(w.sign, s.pages.work.cite.settled)
+    let project = s.pages.work.one.project.clone()
+    let key = "$project\t${w.sign}$q"
+    if s.pages.work.cite.asked == key && (!s.pages.work.cite.broken || !s.pages.work.cite.waits.is_empty()) { return }
+    s.pages.work.cite.asked = key.clone()
+    s.pages.work.cite.broken = false
+    if s.pages.work.cite.sign != w.sign { s.pages.work.cite.rows = []; s.pages.work.cite.sign = w.sign.clone() }
+    if s.pages.work.cite.kept.lookup(key) is .Some(raw) { let had = raw.clone(); s.pages.work.cite.waits = ""; s.pages.work.cite.rows = cite_read(had, w.sign); return }
+    s.pages.work.cite.waits = key.clone()
+    let kind = if w.sign == "@" { "\"kind\":\"authors\",\"projectId\":${quote(project)}" } else { "\"kind\":\"references\",\"projectId\":${quote(project)}" }
+    let _ = s.ask("work:cite:$key", "pullRequests.filterOptions", "{$kind${if q.is_empty() { "" } else { ",\"query\":${quote(q)}" }}${if w.sign == "@" { "" } else { ",\"sigil\":${quote(w.sign)}" }}}")
+}
+
+/// The host answered, or it did not when `why` says so.
+pub fn App.cite_told(mut s: App, key: str, raw: str, failed: bool) {
+    if !failed { s.pages.work.cite.kept.insert(key.clone(), raw.clone()) }
+    if s.pages.work.cite.waits != key { return }
+    s.pages.work.cite.waits = ""
+    s.pages.work.cite.broken = failed
+    if !failed { let sign: str = key[(key.find("\t") ?? 0) + 1..(key.find("\t") ?? 0) + 2].clone(); s.pages.work.cite.rows = cite_read(raw, sign); s.pages.work.cite.sign = sign }
+    s.cite_draw()
+}
+
+priv fn App.cite_shut(mut s: App) {
+    s.pages.work.cite.word = .None
+    s.pages.work.cite.asked = ""
+    s.pages.work.cite.settled = ""
+    s.pages.work.cite.waits = ""
+    s.pages.work.cite.rows = []
+    s.pages.work.cite.sign = ""
+    s.cite_draw()
+}
+
+/// `about` is "side|typed|caret|next" and, on the lines below, what stands before the caret.
+priv fn App.cite_moved(mut s: App, input: str, about: str) {
+    let cut = about.find("\n") ?? return
+    let top: str = about[0..cut].clone()
+    let head = top.split("|")
+    if head.len() < 4 { return }
+    let before: str = about[cut + 1..about.len()].clone()
+    let (people, signs) = s.cite_can()
+    let word = cite_word(before, head[3].clone(), head[2].parse_i64() ?? 0, people, signs)
+    let had = s.cite_open()
+    if s.pages.work.cite.input != input { s.pages.work.cite.input = input.clone(); s.pages.work.cite.off = -1 }
+    if head[1] == "true" { s.pages.work.cite.off = -1 }
+    s.pages.work.cite.up = head[0] == "top"
+    s.pages.work.cite.next = head[3].clone()
+    let was = if s.pages.work.cite.word is .Some(w) { cite_key(w) } else { "" }
+    if word is .None { if s.pages.work.cite.word is .Some(_) { s.cite_shut() }; return }
+    let now = if word is .Some(w) { cite_key(w) } else { "" }
+    s.pages.work.cite.word = word
+    if !s.cite_open() { if had { s.cite_draw() }; return }
+    if now != was || !had {
+        // The list without a search comes at once; the search waits until the typing rests.
+        if now != s.pages.work.cite.settled { s.dom.tell('J', "workLater", "work-cite-rest 200") }
+        s.cite_ask()
+    }
+    s.cite_draw()
+}
+
+priv fn App.cite_take(mut s: App, k: u64) {
+    let list = s.cite_list()
+    let .Some(w) = s.pages.work.cite.word else { return }
+    if k >= list.len() { return }
+    let (put, skip, again) = cite_put(list[k].token, s.pages.work.cite.next)
+    let start = w.start
+    if again { s.pages.work.cite.off = start }
+    s.dom.tell('J', "citePut", "{\"input\":${quote(s.pages.work.cite.input)},\"start\":$start,\"end\":${w.end},\"put\":${quote(put)},\"skip\":$skip}")
+}
+
+pub fn App.cite_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("work-cite") { return false }
+    match name {
+        "work-cite" => s.cite_moved(id, value),
+        "work-cite-off" => if s.pages.work.cite.word is .Some(_) { s.cite_shut() },
+        "work-cite-rest" => { let now = if s.pages.work.cite.word is .Some(w) { cite_key(w) } else { "" }; if !now.is_empty() && s.cite_open() { s.pages.work.cite.settled = now; s.cite_ask(); s.cite_draw() } },
+        "work-cite-over" => { let find = if s.pages.work.cite.word is .Some(w) { w.find.clone() } else { "" }; s.pages.work.cite.hot = id.parse_u64() ?? 0; s.pages.work.cite.hot_find = find; s.cite_draw() },
+        "work-cite-pick" => s.cite_take(id.parse_u64() ?? 0),
+        "work-cite-key" => {
+            let n = s.cite_list().len()
+            let at = s.cite_at(n)
+            let (find, start) = if s.pages.work.cite.word is .Some(w) { (w.find.clone(), w.start) } else { ("", -1i64) }
+            match id {
+                "Escape" => { s.pages.work.cite.off = start; s.cite_draw() },
+                "ArrowDown" | "ArrowUp" => if n > 0 { s.pages.work.cite.hot = if id == "ArrowDown" { (at + 1) % n } else { (at + n - 1) % n }; s.pages.work.cite.hot_find = find; s.cite_draw() },
+                _ => s.cite_take(at),
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn App.cite_draw(mut s: App) {
+    s.pages.work.dirty = true
+    let body = s.v_cite()
+    let small = p_work_c_pop_view().replace("py-4 [--viewport-inline-padding:--spacing(4)]", "py-2 [--viewport-inline-padding:--spacing(3)]")
+    let people = if s.pages.work.cite.word is .Some(w) { w.sign == "@" } else { false }
+    let html = if body.is_empty() { "" } else { w_pop("", if people { p_work_c_pop_list().replace(" w-80", " w-64") } else { p_work_c_pop_list() }, "", small, body) }
+    let load = if html.is_empty() { "" } else { "${if s.pages.work.cite.up { "top" } else { "bottom" }}\n${s.pages.work.cite.input}\n$html" }
+    s.dom.tell('J', "citeShow", load)
+}
+
+pub fn App.v_cite(s: App) -> str {
+    if !s.cite_open() { return "" }
+    let c: view Cite = s.pages.work.cite
+    let .Some(w) = c.word else { return "" }
+    let people = w.sign == "@"
+    let list = s.cite_list()
+    if list.is_empty() {
+        let busy = !c.waits.is_empty() || c.settled != cite_key(w)
+        return "<p class=\"px-1 text-xs text-muted-foreground\">${if busy { if people { "Searching users..." } else { "Searching..." } } else if c.broken { if people { "Couldn't search users on the host" } else { "Couldn't search the host" } } else if people { "No matching users" } else { "No matching issues or change requests" }}</p>"
+    }
+    let at = s.cite_at(list.len())
+    let rows = ""
+    for i in 0..list.len() {
+        let r: view CiteRow = list[i]
+        let body = if people {
+            "${w_face(r.login, "size-5")}<span class=\"truncate font-medium\">${esc(r.login)}</span>${if r.name.is_empty() || r.name == r.login { "" } else { "<span dir=\"auto\" class=\"min-w-0 truncate text-muted-foreground\">${esc(r.name)}</span>" }}"
+        } else {
+            let (mark, tone, label) = if r.kind == "change-request" { state_look(r.state, false) } else if r.state == "open" { ("circle-dot", GREEN, "Open issue") } else { let (_, t, _) = state_look("merged", false); ("circle-check", t, "Closed issue") }
+            "${named_icon(mark, "size-4 shrink-0 $tone", label)}<span class=\"shrink-0 font-medium tabular-nums\">${esc(r.token)}</span><span class=\"min-w-0 truncate text-muted-foreground\" dir=\"auto\">${esc(r.title)}</span>"
+        }
+        rows.push("<div id=\"work-cite-$i\" role=\"option\" aria-selected=\"${i == at}\" data-act=\"work-cite-pick\" data-id=\"$i\" class=\"flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm${if i == at { " bg-accent text-accent-foreground forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2" } else { "" }}\">$body</div>")
+    }
+    "<div id=\"work-cite-list\" role=\"listbox\" aria-label=\"${if people { "Mention a user" } else { "Reference an issue or change request" }}\" class=\"-mx-1.5\">$rows</div>"
+}
