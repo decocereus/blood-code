@@ -1,0 +1,202 @@
+/// The app's own version in About, and moving it and every machine to the other update track. Wording and rules are T3 Code's.
+namespace hemo
+
+pub fn track_name(track: str) -> str { if track == "nightly" { "Nightly" } else { "Stable" } }
+
+/// The track a build belongs to. Preview builds count as Stable.
+pub fn track_of(version: str) -> str { if version_track(version) == "nightly" { "nightly" } else { "latest" } }
+
+priv fn on_track(version: str, track: str) -> bool { version_track(version) != "preview" && track_of(version) == track }
+
+/// How a switch moves this machine: "server", "desktop", or a sentence why it never can from here.
+priv fn track_move(p: UpPlace, same: bool) -> str {
+    if version_track(json_text(p.env, "serverVersion")) == "preview" { return "runs a preview build" }
+    let how = json_text(p.env, "capabilities.serverSelfUpdate")
+    if how.is_empty() { return "needs a manual update" }
+    if how != "desktop-managed" { return "server" }
+    if json_at(p.env, "capabilities.desktopAppChannelSwitch") != "true" { return if same { "update T3 Code on that machine" } else { "change the update track on that machine" } }
+    if !same && json_text(p.env, "platform.os") == "darwin" { return "switch the Mac app on that Mac" }
+    "desktop"
+}
+
+/// Whether the database of a server may go to that release: "" or "server", "release" or "database" for what is in the way.
+pub fn track_block(from: str, track: str, has: str, knows: str) -> str {
+    if track_of(from) == track { return "" }
+    if has.is_empty() || has == "null" { return "server" }
+    if knows.is_empty() || knows == "null" { return "release" }
+    if (has.parse_i64() ?? 0) > (knows.parse_i64() ?? 0) { "database" } else { "" }
+}
+
+priv fn track_blocked(block: str, from: str, to: str, version: str) -> str {
+    match block {
+        "server" => "its server predates database checks; update it on $from first",
+        "release" => "$version predates database checks; wait for a newer $to release",
+        "database" => "its database has changes $version does not support yet; stay on $from until $to has them",
+        _ => "",
+    }
+}
+
+/// What a switch does with one machine: "go", "note" when only its setting is saved, "=" when it is there already, or why it stays.
+pub fn track_plan(p: UpPlace, up: bool, off: bool, track: str, release: str) -> str {
+    let (now, to) = (json_text(p.env, "serverVersion"), json_text(release, "version"))
+    let same = !now.is_empty() && on_track(now, track)
+    let away = if off { "turned off" } else if !up { "not connected" } else if now.is_empty() { "still loading" } else if !p.may.contains(",environment:maintain,") { "no permission" } else if one_of("downloading restarting", p.stage) && !p.stage.is_empty() { "already updating" } else { "" }
+    let denied = if !p.denied.is_empty() { p.denied.clone() } else if !p.nightly && track == "nightly" { "Your organization manages T3 Code updates. Only stable releases can be installed." } else { "" }
+    let how = track_move(p, same)
+    if same && !version_behind(now, to) { return if how == "desktop" && away.is_empty() && denied.is_empty() { "note" } else { "=" } }
+    if !away.is_empty() { return away }
+    if !denied.is_empty() { return denied }
+    if how != "server" && how != "desktop" { return how }
+    let block = track_block(now, track, json_at(p.env, "databaseMigration"), json_at(release, "databaseMigration"))
+    if !block.is_empty() { return track_blocked(block, track_name(track_of(now)), track_name(track), to) }
+    if json_text(p.env, "capabilities.serverSelfUpdate") == "boot-service" && version_order(to, now) <= 0 { return "run `t3 update --channel ${if track == "nightly" { "nightly" } else { "stable" }} --allow-downgrade` there" }
+    "go"
+}
+
+/// Where the app keeps its setting; "latest" is Stable.
+priv fn App.mac_channel(s: App) -> str { if json_text(s.update.app, "channel") == "nightly" { "nightly" } else { "latest" } }
+
+priv fn App.mac_updater_off(s: App, track: str) -> bool { json_at(s.update.app, "enabled") == "false" && !(track == "latest" && json_at(s.update.app, "channelBlockedByPolicy") == "true") }
+
+priv fn App.mac_place(s: App) -> Option<UpPlace> { if s.desk.near.is_empty() { .None } else { s.up_place(s.desk.near) } }
+
+struct TrackPlan { rows: Vec<UpLine>, go: Vec<str>, note: Vec<str>, cross: bool, here: bool }
+
+priv fn App.track_all(s: App) -> TrackPlan {
+    let (track, release) = (s.desk.own.track.clone(), s.desk.own.release.clone())
+    let cross = track_of(json_text(s.update.app, "currentVersion")) != track
+    let here = cross && !s.mac_updater_off(track)
+    let plan = TrackPlan { rows: [], go: [], note: [], cross, here }
+    let placed = false
+    for p in s.update.places {
+        let label = s.up_name(p.id)
+        if s.up_hosted(p) { if here { placed = true; plan.rows.push(UpLine { id: p.id.clone(), label, app: "This app", skipped: "", agents: [] }) }; continue }
+        let what = track_plan(p, s.up_on(p.id), false, track, release)
+        if what == "=" { continue }
+        if what == "note" { plan.note.push(p.id.clone()); continue }
+        if what == "go" { plan.go.push(p.id.clone()) }
+        plan.rows.push(UpLine { id: p.id.clone(), label, app: if what != "go" { "" } else if json_text(p.env, "capabilities.serverSelfUpdate") == "desktop-managed" { "Desktop app" } else { "Server" }, skipped: if what == "go" { "" } else { what }, agents: [] })
+    }
+    if here && !placed { plan.rows.push(UpLine { id: "", label: "This app", app: "This app", skipped: "", agents: [] }) }
+    plan
+}
+
+/// The question before a switch: what goes where, or why nothing can.
+pub fn App.v_mac_track(s: App) -> str {
+    let (track, release) = (s.desk.own.track.clone(), s.desk.own.release.clone())
+    let name = track_name(track)
+    let to = json_text(release, "version")
+    if to.is_empty() { return v_form("Switch to $name", if !s.desk.own.release_not.is_empty() { s.desk.own.release_not.clone() } else if release == "null" { "Could not find the latest $name release in this environment's npm registry." } else { "Checking releases…" }, "", v_button("outline:default", "layer-close", "", "", "Cancel")) }
+    let plan = s.track_all()
+    let now = json_text(s.update.app, "currentVersion")
+    let (notes, why): (Vec<str>, str) = ([], "")
+    if !plan.here && plan.go.is_empty() {
+        let all = plan.rows.is_empty() && !plan.cross
+        let said = if all { "Every connected machine is already on $name." } else { "No machine can switch to $name now." }
+        if plan.note.is_empty() && s.mac_channel() == track { why = said } else { notes.push("$said This only saves the track.") }
+    }
+    if plan.cross && !plan.here { notes.push("This app's updates are off here, so reinstall it yourself to switch.") }
+    if plan.here {
+        notes.push("If T3 Code does not reopen after it restarts, open it again.")
+        if s.desk.own.local {
+            if s.mac_place() is .Some(p) {
+                if !s.up_on(p.id) { why = "This app cannot switch: its server is not connected, so its database cannot be checked." } else {
+                    let block = track_block(now, track, json_at(p.env, "databaseMigration"), json_at(release, "databaseMigration"))
+                    if !block.is_empty() { why = "This app cannot switch: ${track_blocked(block, track_name(track_of(now)), name, to)}." }
+                }
+            } else { why = "This app cannot switch: its server is not connected, so its database cannot be checked." }
+        }
+    }
+    let busy = s.desk.own.busy == "track"
+    s.v_up_ask(plan.rows, "Switch to $name?", "T3 Code <span class=\"font-mono text-xs\">${esc(to)}</span>", notes, why, busy, "mac-track-go", if busy { "Checking…" } else { "Switch to $name" }, false)
+}
+
+/// The rows of the app in About: its version with the button of its update, and its track. Empty without the app.
+pub fn App.v_mac_version(s: App, title: str) -> str {
+    let app = s.update.app.clone()
+    if app.is_empty() { return "" }
+    let (state, step, track) = (json_text(app, "status"), app_step(app), s.mac_channel())
+    let now = json_text(app, "currentVersion")
+    let off_track = json_at(app, "enabled") != "false" && track_of(now) != track
+    let denied = if s.mac_place() is .Some(p) { p.denied.clone() } else { "" }
+    let not = if !denied.is_empty() { denied.clone() } else if state == "disabled" { let m = json_text(app, "message").trim().clone(); if m.is_empty() { "Automatic updates are not available in this build." } else { m } } else { "" }
+    let label = if step == "download" { "Download" } else if step == "install" { "Install" } else if state == "checking" { "Checking…" } else if state == "downloading" { "Downloading…" } else if state == "up-to-date" && !off_track { "Up to Date" } else { "Check for Updates" }
+    let still = if step == "none" { !app_can_look(app) } else { one_of("checking downloading", state) } || s.up_running()
+    let tip = if step == "none" && !not.is_empty() { "" } else { app_says(app) }
+    let about = if step != "none" { "Update available." } else if !not.is_empty() { esc(not) } else { "Current version of the application." }
+    let out = v_line("app-version", title, "", about, v_button("outline:sm", "mac-version", "", "${if still { "disabled=\"\"" } else { "" }}${if tip.is_empty() { "" } else { " title=\"${esc(tip)}\"" }}", label), "", false)
+    if !s.desk.own.has_track() { return out }
+    let left: u64 = if off_track { 1 } else { 0 }
+    for p in s.update.places {
+        let v = json_text(p.env, "serverVersion")
+        if s.up_hosted(p) || v.is_empty() || !s.up_on(p.id) || !p.may.contains(",environment:maintain,") || on_track(v, track) { continue }
+        if one_of("server desktop", track_move(p, false)) { left += 1 }
+    }
+    let other = track_name(if track == "nightly" { "latest" } else { "nightly" })
+    let busy = s.up_running() || s.kit.layer == "desk:mac-track"
+    let line = if !denied.is_empty() { esc(denied) } else if left > 0 { "$left ${if left == 1 { "machine still runs" } else { "machines still run" }} $other. ${v_button("link:xs", "mac-track-ask", track, if busy { "disabled=\"\"" } else { "" }, "Review")}" } else { "Switches this app and every connected machine whose database the target release supports." }
+    out.push(v_line("update-track", "Update track", "", line, v_select("Update track", track_name(track), "w-full sm:w-40", "mac-track", busy, s.kit.layer == "desk:mac-tracks").replace("menu-set-pick", "menu-mac-tracks"), "", false))
+    out
+}
+
+pub fn App.mac_track_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "mac-version" => {
+            let step = app_step(s.update.app)
+            if step == "download" { s.dom.tell('J', "up-app", "download-say") } else if step == "install" { s.show_layer("up:install", "") } else if app_can_look(s.update.app) { s.dom.tell('J', "up-app", "look"); s.up_look("button") }
+        },
+        "menu-mac-tracks" => s.show_layer("desk:mac-tracks", ""),
+        "mac-track-pick" => { s.close_layer(); if id != s.mac_channel() { let _ = s.mac_track_event("mac-track-ask", id, "") } },
+        "mac-track-ask" => {
+            s.desk.own.track = id.clone()
+            s.desk.own.release = ""
+            s.desk.own.release_not = ""
+            s.show_layer("desk:mac-track", "")
+            // The machine in use answers; one that cannot look is passed over for one that can.
+            let (at, any) = ("", false)
+            for p in s.update.places { if s.up_on(p.id) { any = true; if json_at(p.env, "capabilities.npmReleaseLookup") == "true" && (at.is_empty() || p.id == s.machine_id()) { at = p.id.clone() } } }
+            if at.is_empty() { s.desk.own.release_not = "Could not check the configured npm registry: ${if any { "This server does not support registry lookups. Update it before switching tracks." } else { "Connect to a server to check releases." }}"; return true }
+            let _ = s.up_ask(at, "release:$id", "server.getNpmRelease", "{\"spec\":${quote(id)}}")
+        },
+        "mac-track-go" => {
+            if s.desk.own.busy == "track" { return true }
+            let plan = s.track_all()
+            s.desk.own.busy = "track"
+            s.dom.tell('J', "mac-track", "{\"channel\":${quote(s.desk.own.track)},\"version\":${if plan.here { quote(json_text(s.desk.own.release, "version")) } else { "null" }}}")
+        },
+        "mac-track-set" => s.mac_track_run(value),
+        "mac-track-not" => s.mac_track_not(value),
+        _ => return false,
+    }
+    true
+}
+
+priv fn App.mac_track_not(mut s: App, why: str) {
+    s.desk.own.busy = ""
+    if s.kit.layer == "desk:mac-track" { s.close_layer() }
+    s.work_say("Could not switch to ${track_name(s.desk.own.track)}\n${if why.is_empty() { "The update track did not change." } else { why.clone() }}", false)
+}
+
+/// The app saved the track and looked for its build; the servers follow, and the app last.
+priv fn App.mac_track_run(mut s: App, state: str) {
+    let plan = s.track_all()
+    let (track, release) = (s.desk.own.track.clone(), s.desk.own.release.clone())
+    let to = json_text(release, "version")
+    if plan.here {
+        let found = app_version_to(state)
+        let good = one_of("available downloaded", json_text(state, "status")) && !found.is_empty() && version_track(found) == (if track == "nightly" { "nightly" } else { "stable" }) && version_order(found, to) >= 0
+        if !good { let said = json_text(state, "message"); s.update.app = state.clone(); s.mac_track_not(if !found.is_empty() { "This app found $found, which is older than $to. Try again in a few minutes." } else if !said.is_empty() { said } else { "This app found no build of $to to install." }); return }
+    }
+    s.update.app = state.clone()
+    s.desk.own.busy = ""
+    if s.kit.layer == "desk:mac-track" { s.close_layer() }
+    let known = json_at(release, "databaseMigration")
+    let more = if known.is_empty() || known == "null" { "" } else { ",\"targetDatabaseMigration\":$known" }
+    let list: Vec<(str, str, str)> = []
+    for p in s.update.places {
+        let desk = if json_text(p.env, "capabilities.serverSelfUpdate") == "desktop-managed" { ",\"channel\":${quote(track)}" } else { "" }
+        if plan.go.contains(p.id) { list.push((p.id.clone(), to.clone(), "$desk$more")) }
+        if plan.note.contains(p.id) { let v = json_text(p.env, "serverVersion"); let _ = s.up_ask(p.id, "track:${p.id}", "server.updateServer", "{\"targetVersion\":${quote(v)}$desk$more}") }
+    }
+    s.up_switch(list, plan.here)
+}

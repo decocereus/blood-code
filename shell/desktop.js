@@ -122,3 +122,6 @@ Object.assign(extra, {
   'desk-pick-put': async v => { const p = await pick(v); if (p) app.event('desk-put', '', p + '\n') },
   'desk-drag': v => { dragged = v },
 })
+
+// The rest of what the app offers, after the links above are in place.
+import('./app_own.js')
