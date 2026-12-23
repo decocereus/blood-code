@@ -1,4 +1,5 @@
 // What only the browser knows about the conversation: which text is cut off, and where a running command's output is scrolled to.
+import './chat_cite.js'
 const all = s => document.querySelectorAll(s)
 // Output stays at its end while the reader is there.
 const left = new WeakSet(), high = new WeakMap(), SLACK = 8
@@ -104,7 +105,7 @@ const TABLE = {
 }
 document.addEventListener('click', e => {
   const b = e.target.closest?.('[data-act=menu-talk-table]'), row = e.target.closest?.('[data-act=talk-table]')
-  if (b) { copier = b; clips(); app.event('talk-table-png', navigator.clipboard?.write && window.ClipboardItem ? '1' : ''); return }
+  if (b) { copier = b; clips(); window.hemo.event('talk-table-png', navigator.clipboard?.write && window.ClipboardItem ? '1' : ''); return }
   const from = row && copier?.isConnected && copier, t = from && from.closest('.chat-markdown-table-container')?.querySelector('table'); if (!t) return
   const kind = row.dataset.id, both = kind === 'html' || kind === 'chat'
   const going = kind === 'png' ? navigator.clipboard.write([new ClipboardItem({ 'image/png': clips().then(m => m.png(t)) })]) : put({ kinds: both ? { 'text/plain': 1, 'text/html': 1 } : { 'text/plain': 1 }, all: clips().then(m => TABLE[kind](m, t)) })

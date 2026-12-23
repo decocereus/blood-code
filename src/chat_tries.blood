@@ -1,0 +1,110 @@
+/// A message that steers a running turn can make its agent start over. What the first try did folds away under one line.
+namespace hemo
+
+pub struct Try { id: str, run: str, root: str, status: str, end: i64 }
+
+/// `nodes` says for every step which one it belongs to and which try it began with, `replies` the step and the phase of a reply.
+pub struct Tries { all: Vec<Try>, nodes: Map<str, (str, str)>, replies: Map<str, (str, str)> }
+
+pub fn Tries.new() -> Tries { Tries { all: [], nodes: Map.new(), replies: Map.new() } }
+
+pub fn App.tries_shot(mut s: App, p: std.json.Cursor) fails { std.json.Bad } {
+    s.talk.tries = Tries.new()
+    if p.opt_field("attempts")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.tries_put(x)? } } }
+    if p.opt_field("nodes")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.tries_node(x)? } } }
+}
+
+pub fn App.tries_heard(mut s: App, what: str, e: std.json.Cursor) fails { std.json.Bad } {
+    if what == "node.updated" { s.tries_node(e.field("payload")?)? }
+    if what == "run-attempt.created" || what == "run-attempt.updated" { s.tries_put(e.field("payload")?)? }
+}
+
+pub fn App.tries_reply(mut s: App, id: str, raw: str) { s.talk.tries.replies.insert(id.clone(), (field(raw, "nodeId"), field(raw, "phase"))) }
+
+priv fn App.tries_node(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let (up, root) = ("", "")
+    text(x, "parentNodeId", mut up)?
+    text(x, "rootNodeId", mut root)?
+    s.talk.tries.nodes.insert(x.str_or("id", "")?, (up, root))
+}
+
+priv fn App.tries_put(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    let end = ""
+    text(x, "completedAt", mut end)?
+    let t = Try { id: x.str_or("id", "")?, run: x.str_or("runId", "")?, root: x.str_or("rootNodeId", "")?, status: x.str_or("status", "")?, end: iso_ms(end) }
+    for i in 0..s.talk.tries.all.len() {
+        if s.talk.tries.all[i].id != t.id { continue }
+        if s.talk.tries.all[i].status != t.status { for k in s.items { if k.run == t.run { s.stale.push(k.id.clone()) } } }
+        s.talk.tries.all[i] = t
+        return
+    }
+    s.talk.tries.all.push(t)
+}
+
+/// The try a step belongs to, as a place in the list.
+pub fn Tries.of(t: Tries, node: str, run: str) -> u64 {
+    let at: str = node.clone()
+    // A step stands in another at most a few deep; the bound keeps a circle from turning forever.
+    for _ in 0..64u64 {
+        if at.is_empty() { break }
+        for i in 0..t.all.len() { if t.all[i].root == at && t.all[i].run == run { return i } }
+        let (up, root) = t.nodes.get(at) ?? ("", "")
+        if root.is_empty() { break }
+        for i in 0..t.all.len() { if t.all[i].root == root && t.all[i].run == run { return i } }
+        at = up
+    }
+    std.u64.MAX
+}
+
+/// For every item the line it folds under, empty for those that stay. Nothing at all when no turn started over.
+pub fn App.tries_folds(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if (!s.talk.tries.all.any { t => t.status == "superseded" }) { return out }
+    let last = s.last_run()
+    let failed: Vec<str> = []
+    let of: Vec<u64> = []
+    // A reply that was whole before the reader spoke again was an answer: such a try stays as it is.
+    let kept: Vec<str> = []
+    let ends: Vec<u64> = [std.u64.MAX for _ in s.talk.tries.all]
+    for i in 0..s.items.len() {
+        let it: view Item = s.items[i]
+        let (node, phase) = s.talk.tries.replies.get(it.id) ?? ("", "")
+        let speaks = it.kind == "assistant_message"
+        if !speaks { if s.talk.facts.get_view(it.id) is .Some(f) { node = field(f.raw, "nodeId"); speaks = match f.sort { .Work => true, .Alone => true, .Asked => true, _ => false }; if it.kind == "error" && it.status == "failed" && field(f.raw, "parentItemId").is_empty() { failed.push(it.run.clone()) } } }
+        let mine = s.talk.tries.of(node, it.run)
+        if mine != std.u64.MAX && s.talk.tries.all[mine].status != "superseded" { mine = std.u64.MAX }
+        of.push(mine)
+        if mine == std.u64.MAX || !speaks || one_of("user_message system_notice notification", it.kind) { continue }
+        if phase == "final_answer" { kept.push(s.talk.tries.all[mine].id.clone()) }
+        ends[mine] = i
+    }
+    for k in 0..ends.len() {
+        if ends[k] == std.u64.MAX { continue }
+        let it: view Item = s.items[ends[k]]
+        let t: view Try = s.talk.tries.all[k]
+        let (_, phase) = s.talk.tries.replies.get(it.id) ?? ("", "")
+        if it.kind == "assistant_message" && !it.live && phase.is_empty() && it.status == "completed" && it.end > 0 && t.end > 0 && it.end < t.end { kept.push(t.id.clone()) }
+    }
+    let at = s.run_at(last)
+    if at != std.u64.MAX && s.runs[at].status == "failed" { failed.push(last) }
+    for i in 0..s.items.len() {
+        let it: view Item = s.items[i]
+        if of[i] == std.u64.MAX { out.push(""); continue }
+        let t: view Try = s.talk.tries.all[of[i]]
+        let stays = one_of("user_message handoff system_notice fork thread_created secret_request feedback_request handoff_request link_request", it.kind) || (it.kind == "approval_request" && s.allow_waits(it)) || (it.kind == "subagent" && s.talk_stays(i) && it.status != "failed")
+        out.push(if stays || kept.contains(t.id) || failed.contains(t.run) { "" } else { "try:${t.id}" })
+    }
+    out
+}
+
+/// The line of item `i` when it is the first of its try, and whether the item itself is folded away.
+pub fn App.tries_row(s: App, folds: Vec<str>, mut said: Vec<str>, mut out: Vec<Row>, i: u64) -> bool {
+    if i >= folds.len() || folds[i].is_empty() || (s.items[i].kind != "assistant_message" && s.sort_at(i) is .Hidden) { return false }
+    if !said.contains(folds[i]) { said.push(folds[i].clone()); out.push(Row { id: folds[i].clone(), kind: .Tool, at: i }) }
+    !s.unfolded.contains(folds[i])
+}
+
+pub fn App.v_try(s: App, id: str) -> str {
+    let open = s.unfolded.contains(id)
+    "<div class=\"pb-2\" data-timeline-row-kind=\"attempt-fold\"><div class=\"border-b border-border/60 pb-1 pe-0.5\"><button type=\"button\" aria-expanded=\"$open\" aria-label=\"Superseded attempt\" aria-describedby=\"${esc(id)}\" data-act=\"fold-turn\" data-id=\"${esc(id)}\" class=\"flex w-full cursor-pointer select-none flex-wrap items-center gap-x-2.5 rounded-md p-1 text-start text-sm leading-relaxed text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70\"><span class=\"flex min-w-0 items-center gap-1 wrap-anywhere\">Superseded attempt${icon(if open { "chevron-down" } else { "chevron-right" }, "size-3.5 shrink-0")}</span><span id=\"${esc(id)}\" class=\"min-w-0 wrap-anywhere text-xs text-muted-foreground\">Cut off by a steer</span></button></div></div>"
+}

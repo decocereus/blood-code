@@ -152,6 +152,11 @@ export const start = async (id, o = {}) => {
     if (job === j) { release(); publish(null, 'idle') }
   } catch (e) { if (job !== j) return; release(); publish(id, 'error', e?.name === 'NotAllowedError' ? 'The browser did not allow sound. Click once more.' : e?.message || 'Could not read this response.') }
 }
+// Reads from a place in the page on.
+export const readFrom = async (id, node, offset) => {
+  const el = root(id); if (!el) return; await learn(el.textContent); const talk = speech(el, want.set?.skipCodeBlocks !== false)
+  const at = talk.map.findIndex(m => m && (m[0] === node ? m[1] >= offset : node.compareDocumentPosition(m[0]) & 4)); start(id, at < 0 ? {} : { at: wordAt(talk.text, at).start, word: true, talk })
+}
 export const pause = () => { if (!job || !['playing', 'loading'].includes(state.status)) return; job.held = true; publish(job.id, 'paused'); if (!job.starting) job.voice?.pause() }
 export const resume = async () => {
   const j = job; if (!j || state.status !== 'paused') return; j.held = false; publish(j.id, 'loading'); if (j.wake) { j.wake(); return } if (j.starting || !j.voice) return
