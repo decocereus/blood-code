@@ -1,0 +1,398 @@
+namespace hemo
+
+priv fn persist_app(can: str) -> App {
+    let s = App.new()
+    s.start("test")
+    s.pages.settings.data.insert("config.environment", "{\"environmentId\":\"e\",\"capabilities\":{$can}}")
+    let _ = drain(mut s)
+    s
+}
+
+priv fn persist_held(key: str, name: str, image: bool, bad: str, up: str) -> Held { Held { key: key.clone(), name: name.clone(), mime: if image { "image/png" } else { "text/csv" }, size: 2048, url: "", image, chip: false, seen: false, up: up.clone(), pct: -1, bad: bad.clone(), source: "" } }
+
+const PERSIST_SHOT: str = "[{\"key\":\"p1\",\"name\":\"a.png\",\"mime\":\"image/png\",\"size\":9,\"url\":\"blob:x\"}]"
+
+/// A legacy server's draft, in thread `open` or a new one, with pictures that are only here.
+priv fn stow_app(open: str, keys: Vec<str>) -> App {
+    let s = persist_app("\"requiredWorktreeBootstrap\":true")
+    s.lost = false
+    s.home = "p"
+    s.open = open.clone()
+    for k in keys { s.event("menus-held", "direct", PERSIST_SHOT.replace("p1", k)) }
+    let _ = drain(mut s)
+    s
+}
+
+/// The value of a field in what was told, as it stands on the line.
+priv fn told_field(told: str, name: str) -> str {
+    let mark = "\"$name\":\""
+    let at = told.find(mark) ?? return ""
+    let end = told.find_from("\"", at + mark.len()) ?? return ""
+    told[at + mark.len()..end].clone()
+}
+
+priv fn stow_kept(ids: Vec<str>) -> str { let list = [ "{\"type\":\"image\",\"id\":\"$x\"}" for x in ids ]; "{\"attachments\":[${keep_list(list)}]}" }
+
+priv fn stow_try(s: App) -> str { let w = s.menus.keep.stows[0].clone(); "${w.turn}:${w.box}" }
+
+test "a picture is stored when its message is sent, not when it is attached" {
+    let s = stow_app("t1", [])
+    s.event("menus-held", "direct", PERSIST_SHOT)
+    let told = drain(mut s)
+    assert !told.contains("\"inline\"") && !told.contains("persistChatAttachments") && !told.contains("createUploadUrl")
+    s.draft = "look"
+    s.submit()
+    assert drain(mut s).contains("inline") && s.menus.sending && s.draft == "look"
+    s.event("comp-inline", "p1", "data:image/png;base64,AA==")
+    let asked = drain(mut s)
+    let message = told_field(asked, "messageId")
+    assert asked.contains("assets.persistChatAttachments") && asked.contains("\"threadId\":\"t1\"") && asked.contains("\"dataUrl\":\"data:image/png;base64,AA==\"") && message.starts_with("m-")
+    s.comp2_persisted(stow_try(s), stow_kept(["kept-1"]))
+    assert !s.menus.sending && s.menus.sent.len() == 1 && s.menus.sent[0].up == "kept-1" && s.menus.keep.stows.is_empty()
+}
+
+test "a picture taken out before sending was never stored" {
+    let s = stow_app("t1", ["p1"])
+    s.let_go("p1")
+    assert !drain(mut s).contains("attachments.delete")
+    s.draft = "words"
+    s.submit()
+    assert !drain(mut s).contains("persistChatAttachments")
+}
+
+test "a failed try keeps the draft and the next one has the same ids" {
+    let s = stow_app("t1", ["p1", "p2"])
+    s.draft = "look"
+    s.submit()
+    s.event("comp-inline", "p2", "data:2")
+    assert !drain(mut s).contains("persistChatAttachments")
+    s.event("comp-inline", "p1", "data:1")
+    let first = drain(mut s)
+    assert (first.find("data:1") ?? 0) < (first.find("data:2") ?? 0)
+    let late = stow_try(s)
+    s.comp2_persisted(late, "")
+    assert s.draft == "look" && s.menus.held.len() == 2 && !s.menus.sending && s.v_held().contains("Retry upload for a.png")
+    s.submit()
+    let _ = drain(mut s)
+    s.event("comp-inline", "p1", "data:1")
+    s.event("comp-inline", "p2", "data:2")
+    let second = drain(mut s)
+    assert !told_field(first, "messageId").is_empty() && told_field(first, "messageId") == told_field(second, "messageId")
+    // The answer to the first try comes too late to count.
+    s.comp2_persisted(late, stow_kept(["x", "y"]))
+    assert s.menus.sending
+    // One picture too few is none.
+    s.comp2_persisted(stow_try(s), stow_kept(["x"]))
+    assert s.menus.held.len() == 2 && s.menus.held[0].up.is_empty() && s.draft == "look"
+}
+
+test "what the server stored takes its place among what was there, and the links name it" {
+    let s = stow_app("t1", ["p1", "p2", "p3"])
+    s.menus.held[1].up = "old"
+    s.draft = "see ![a.png](t3-context://v1/image/image_p3)"
+    s.submit()
+    s.event("comp-inline", "p1", "data:1")
+    s.event("comp-inline", "p3", "data:3")
+    let _ = drain(mut s)
+    s.comp2_persisted(stow_try(s), stow_kept(["one", "three"]))
+    let ids: Vec<str> = [h.up.clone() for h in s.menus.sent]
+    let want: Vec<str> = ["one", "old", "three"]
+    assert ids == want
+    assert drain(mut s).contains("\"attachmentId\":\"three\"")
+}
+
+test "leaving the thread while a picture is read leaves nothing stuck" {
+    let s = stow_app("t1", ["p1"])
+    s.draft = "look"
+    s.submit()
+    let _ = drain(mut s)
+    s.box_turn("t2")
+    s.open = "t2"
+    s.draft = "other"
+    s.event("comp-inline", "p1", "data:1")
+    assert !drain(mut s).contains("persistChatAttachments") && s.draft == "other" && s.menus.held.is_empty()
+    s.box_turn("t1")
+    s.open = "t1"
+    assert s.draft == "look" && s.menus.held.len() == 1 && !s.menus.sending
+    s.submit()
+    assert drain(mut s).contains("inline")
+    s.event("comp-inline", "p1", "data:1")
+    assert drain(mut s).contains("persistChatAttachments")
+}
+
+test "a file that is gone while its draft is aside says so there" {
+    let s = stow_app("t1", ["p1"])
+    s.draft = "look"
+    s.submit()
+    s.box_turn("t2")
+    s.open = "t2"
+    s.event("comp-inline", "p1", "")
+    s.box_turn("t1")
+    s.open = "t1"
+    assert s.menus.held[0].bad == "Original file is no longer available"
+}
+
+test "stored while the reader looks elsewhere, a picture still gets its id" {
+    let s = stow_app("t1", ["p1"])
+    s.draft = "look"
+    s.submit()
+    s.event("comp-inline", "p1", "data:1")
+    let which = stow_try(s)
+    s.box_turn("t2")
+    s.open = "t2"
+    s.comp2_persisted(which, stow_kept(["kept"]))
+    s.box_turn("t1")
+    s.open = "t1"
+    assert s.menus.held[0].up == "kept" && s.draft == "look" && s.menus.sent.is_empty()
+}
+
+test "a picture that did not come back can be tried again" {
+    let s = stow_app("t1", ["p1"])
+    s.draft = "look"
+    s.submit()
+    s.event("comp-inline", "p1", "data:1")
+    s.comp2_lost()
+    assert !s.held_ready() && s.v_held().contains("Retry upload for a.png")
+    s.event("comp-again", "p1", "")
+    assert s.menus.held[0].bad.is_empty()
+}
+
+test "a new thread keeps the id its pictures were stored for" {
+    let s = stow_app("", ["p1"])
+    s.draft = "look"
+    s.submit()
+    let thread = s.menus.keep.stows[0].thread.clone()
+    s.event("comp-inline", "p1", "data:1")
+    assert !thread.is_empty() && drain(mut s).contains(thread) && s.launch_id().contains(quote(thread))
+    // Another empty page is another draft.
+    let box = s.menus.keep.stows[0].box.clone()
+    assert box.len() > 1 && box == s.comp2_box()
+}
+
+test "a new thread whose project changes while its pictures are read is not sent there" {
+    let s = stow_app("", ["p1"])
+    s.draft = "look"
+    s.submit()
+    let _ = drain(mut s)
+    s.home = "q"
+    s.event("comp-inline", "p1", "data:1")
+    let told = drain(mut s)
+    assert !told.contains("persistChatAttachments") && !told.contains("launchThread")
+    assert !s.menus.sending && s.draft == "look" && s.menus.held.len() == 1 && s.menus.held[0].bad.is_empty() && s.v_woe().contains("Draft changed while preparing this message. Review it and send again.")
+    // Sent once more, it goes to the project it is in now.
+    s.submit()
+    assert drain(mut s).contains("inline")
+    s.event("comp-inline", "p1", "data:1")
+    assert drain(mut s).contains("persistChatAttachments")
+    s.comp2_persisted(stow_try(s), stow_kept(["kept"]))
+    assert s.draft.is_empty() && s.menus.sent.len() == 1 && s.menus.sent[0].up == "kept" && s.launch > 0
+}
+
+test "a project that changes while pictures are stored keeps the message and what was stored" {
+    let s = stow_app("", ["p1"])
+    s.draft = "look"
+    s.submit()
+    s.event("comp-inline", "p1", "data:1")
+    let thread = s.menus.keep.stows[0].thread.clone()
+    let _ = drain(mut s)
+    s.home = "q"
+    s.comp2_persisted(stow_try(s), stow_kept(["kept"]))
+    assert !drain(mut s).contains("launchThread") && !s.menus.sending && s.draft == "look" && s.menus.held[0].up == "kept" && s.launch_id().contains(quote(thread))
+}
+
+test "what another machine stored is not taken for this one's" {
+    let s = stow_app("", ["p1"])
+    s.draft = "look"
+    s.submit()
+    s.event("comp-inline", "p1", "data:1")
+    s.menus.keep.stows[0].machine = "elsewhere"
+    s.menus.keep.due.machine = "elsewhere"
+    s.comp2_persisted(stow_try(s), stow_kept(["kept"]))
+    assert s.menus.held[0].up.is_empty() && s.menus.held[0].bad.is_empty() && !s.menus.sending && s.draft == "look"
+    let _ = drain(mut s)
+    s.submit()
+    assert drain(mut s).contains("inline") && s.menus.keep.stows[0].machine == s.machine_id()
+}
+
+test "an upload that ends after the project changed sends nothing" {
+    let s = persist_app("\"attachmentUploads\":true")
+    s.lost = false
+    s.home = "p"
+    s.event("menus-held", "direct", PERSIST_SHOT)
+    s.draft = "look"
+    s.submit()
+    assert s.menus.sending
+    let _ = drain(mut s)
+    s.home = "q"
+    s.event("menus-held-up", "p1", "u1")
+    assert !s.menus.sending && s.draft == "look" && s.menus.held[0].up == "u1" && !drain(mut s).contains("launchThread")
+}
+
+test "a queued message keeps its id when a picture is added to it" {
+    let s = stow_app("t1", ["p1"])
+    s.talk.letters.insert("r1", "{\"id\":\"msg-7\"}")
+    s.talk.editing = "r1"
+    s.menus.sending = true
+    s.held_retry_all()
+    assert s.menus.keep.stows[0].message == "msg-7" && s.menus.keep.stows[0].box == edit_key("r1")
+}
+
+test "a stash that comes back on a server without uploads asks for none" {
+    let raw = "{\"id\":\"s1\",\"prompt\":\"\",\"attachments\":[{\"id\":\"q1\",\"name\":\"q.png\",\"mimeType\":\"image/png\",\"sizeBytes\":9,\"url\":\"blob:q\"}]}"
+    let s = stow_app("t1", [])
+    s.event("comp-stash-came", "", raw)
+    assert s.menus.held.len() == 1 && !drain(mut s).contains("createUploadUrl")
+    s.submit()
+    assert drain(mut s).contains("inline")
+    let new = persist_app("\"attachmentUploads\":true")
+    new.event("comp-stash-came", "", raw)
+    assert drain(mut new).contains("createUploadUrl")
+}
+
+test "with uploads nothing goes as bytes" {
+    let s = persist_app("\"attachmentUploads\":true")
+    s.event("menus-held", "direct", PERSIST_SHOT)
+    assert drain(mut s).contains("attachments.createUploadUrl") && !App.new().comp2_inline()
+}
+
+test "a picture the browser could not keep says so until it is kept or gone" {
+    let s = persist_app("\"attachmentUploads\":true")
+    s.event("menus-held", "direct", PERSIST_SHOT)
+    assert !s.v_held().contains("Draft attachment may not persist")
+    s.event("menus-unkept", "p1", "bad")
+    assert s.v_held().contains("aria-label=\"Draft attachment may not persist\"") && s.v_held().contains("Draft attachment could not be saved locally and may be lost on navigation.")
+    s.event("menus-unkept", "p1", "")
+    assert !s.v_held().contains("Draft attachment may not persist")
+    s.event("menus-unkept", "p1", "bad")
+    s.let_go("p1")
+    assert s.menus.keep.unkept.is_empty()
+}
+
+test "files without a word in the draft are listed with how they stand" {
+    let s = persist_app("\"attachmentUploads\":true,\"fileAttachments\":{\"maxUploadBytes\":4096}")
+    s.menus.held = [persist_held("k1", "a.csv", false, "", "u1"), persist_held("k2", "b.csv", false, "Upload failed", ""), persist_held("k3", "c.csv", false, HELD_LOST, "")]
+    let html = s.v_held()
+    assert html.contains(">a.csv</button>") && html.contains("Retry upload for b.csv") && html.contains(">Attach again<") && html.contains("Remove c.csv") && !html.contains("Retry upload for c.csv")
+    s.menus.held[2].size = 9000
+    assert s.v_held().contains(">Remove to send<")
+}
+
+test "why an upload could not begin is said in words" {
+    let s = persist_app("")
+    assert s.comp2_up_said("This sign-in does not cover that.") == "This connection cannot upload attachments."
+    s.lost = false
+    assert s.comp2_up_said("No room") == "Upload could not start"
+    s.lost = true
+    assert s.comp2_up_said("") == "Not connected"
+    s.lost = false
+    s.event("menus-held", "direct", PERSIST_SHOT)
+    s.held_failed("p1", "")
+    assert s.v_held().contains("title=\"Upload could not start\"")
+    s.event("menus-held-bad", "p1", "Upload rejected (507)")
+    assert s.v_held().contains("title=\"Upload rejected (507)\"")
+}
+
+test "the button says what can be attached" {
+    let s = persist_app("")
+    assert s.comp2_clip_name() == "Attach files" && s.v_comp2_clip().contains("data-act=\"menus-attach\"") && !s.v_comp2_clip().contains("aria-haspopup=\"menu\"")
+    s.lost = false
+    s.pages.settings.data.insert("config.pastedSecretFiles", "true")
+    assert s.comp2_clip_name() == "Attach files or a secret" && s.v_comp2_clip().contains("data-act=\"menu-attach\"") && s.v_comp2_clip().contains("aria-expanded=\"false\"")
+    assert menus_frame("<p><button type=\"button\" aria-label=\"Attach files or a secret\"><svg></svg></button></p>") == "<p><span class=\"contents\" data-r=\"clip\"></span></p>"
+}
+
+test "a stash waits for what the draft still brings in" {
+    let s = persist_app("\"attachmentUploads\":true")
+    s.draft = "later"
+    s.menus.aid.coming = ["w1"]
+    s.stash_key()
+    assert s.pages.work.said == "Still bringing attached context into this message." && s.pages.work.said_more == "Stash again once its chip resolves."
+    s.menus.aid.coming = []
+    s.menus.held = [persist_held("k2", "b.csv", false, "Upload failed", "")]
+    s.stash_key()
+    assert s.pages.work.said == "Retry or remove failed file uploads before stashing this prompt"
+    s.menus.held[0].bad = HELD_LOST
+    s.stash_key()
+    assert s.pages.work.said == "Attach dropped files again or remove them before stashing" && !s.comp.stash.busy
+    s.menus.held[0].bad = ""
+    s.stash_key()
+    assert s.pages.work.said == "Wait for file uploads before stashing this prompt"
+}
+
+test "restarting the agent says that the conversation stays" {
+    let s = persist_app("")
+    s.open = "t1"
+    s.restart_agent()
+    assert s.pages.work.said == "Agent session will restart" && s.pages.work.said_more == "Your next message restarts the agent. This conversation is kept." && s.pages.work.said_as == "success"
+}
+
+// Keys from a secret provider
+
+priv fn paste_app() -> App {
+    let s = persist_app("")
+    s.lost = false
+    s.open = "t1"
+    s.pages.settings.vals.insert("s:secretProviders", "{\"one\":{\"kind\":\"one_password\",\"label\":\"Work\",\"config\":{\"account\":\"my.1password.com\"}}}")
+    s.pages.settings.data.insert("config.featureFlags", "{\"secretProviders\":true}")
+    s.pages.settings.data.insert("config.pastedSecretReferences", "true")
+    s
+}
+
+test "a server that reads no references takes only a typed key" {
+    let s = paste_app()
+    s.pages.settings.data.insert("config.pastedSecretReferences", "")
+    s.secret_open()
+    assert s.paste_sources().is_empty() && !s.v_secret().contains("role=\"combobox\"") && s.v_secret().contains("Paste the secret")
+}
+
+test "a key is read from 1Password by its reference" {
+    let s = paste_app()
+    s.secret_open()
+    assert s.v_secret().contains("role=\"combobox\"") && s.v_secret().contains("menus-secret-value")
+    s.set_typed("menus:paste@from", "one")
+    let html = s.v_secret()
+    assert html.contains("placeholder=\"op://vault/item/field\"") && html.contains("menus-secret-ref") && !html.contains("Paste the secret") && html.contains("Work")
+    let _ = s.aid_event("menus-secret-name", "", "API_KEY")
+    let _ = s.aid_event("menus-secret-ref", "", "op://Work/Expo")
+    let _ = drain(mut s)
+    let _ = s.aid_event("menus-secret-add", "", "")
+    assert s.v_secret().contains("Use a 1Password reference like op://vault/item/field.") && !drain(mut s).contains("secrets.storePasted")
+    let _ = s.aid_event("menus-secret-ref", "", "op://Work/Expo/token")
+    assert !s.v_secret().contains("Use a 1Password reference")
+    let _ = s.aid_event("menus-secret-add", "", "")
+    let sent = drain(mut s)
+    assert sent.contains("secrets.storePasted") && sent.contains("\"reference\":{\"provider\":\"one\",\"reference\":\"op://Work/Expo/token\"}") && !sent.contains("\"value\"")
+}
+
+test "a typed key is gone once a provider is chosen" {
+    let s = paste_app()
+    s.secret_open()
+    let _ = s.aid_event("menus-secret-name", "", "API_KEY")
+    let _ = s.aid_event("menus-secret-value", "", "typed-secret")
+    s.set_typed("menus:paste@from", "one")
+    s.keep_paint()
+    assert s.menus.aid.value.is_empty()
+    s.set_typed("menus:paste@from", "")
+    let _ = drain(mut s)
+    let _ = s.aid_event("menus-secret-add", "", "")
+    assert !drain(mut s).contains("secrets.storePasted")
+}
+
+test "a provider that disappears saves nothing in its place" {
+    let s = paste_app()
+    s.secret_open()
+    let _ = s.aid_event("menus-secret-name", "", "API_KEY")
+    let _ = s.aid_event("menus-secret-value", "", "typed-secret")
+    s.set_typed("menus:paste@from", "one")
+    let _ = s.aid_event("menus-secret-ref", "", "op://Work/Expo/token")
+    s.pages.settings.vals.insert("s:secretProviders", "{}")
+    let _ = drain(mut s)
+    let _ = s.aid_event("menus-secret-add", "", "")
+    let told = drain(mut s)
+    assert !told.contains("secrets.storePasted") && !told.contains("typed-secret") && s.menus.aid.value.is_empty()
+    assert s.v_secret().contains("disabled=\"\"")
+    // A key that is typed now is meant.
+    let _ = s.aid_event("menus-secret-value", "", "new-secret")
+    let _ = s.aid_event("menus-secret-add", "", "")
+    assert drain(mut s).contains("\"value\":\"new-secret\"")
+}

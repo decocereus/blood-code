@@ -1,0 +1,146 @@
+/// The commands about a thread that carry more than its id, each written in one place, and the events of a thread that
+/// only change what is known of a turn.
+namespace hemo
+
+/// What one turn returned and which cancelled work it starts again. Both arrive after the turn itself.
+pub struct TurnMore { run: str, output: str, again: Vec<Undone> }
+
+/// Work that was cancelled: a "subagent", "shell", "monitor" or "task", what it was called, and whether the agent waited for it.
+/// `id` is its own and `run` the turn that started it, which can be an earlier one. Both are empty when the server did not say.
+pub struct Undone { kind: str, label: str, awaited: bool, id: str, run: str }
+
+/// The start every command shares.
+priv fn tcmd(kind: str, id: str, more: str) -> str { "{\"type\":${quote(kind)},\"commandId\":${quote(id)}$more}" }
+
+/// "plan" or "default".
+pub fn tcmd_mode(id: str, thread: str, mode: str) -> str { tcmd("thread.interaction-mode.set", id, ",\"threadId\":${quote(thread)},\"interactionMode\":${quote(mode)}") }
+
+/// `servers` and `skills` say which are on or off here, by name. An empty list leaves its part out.
+pub fn tcmd_tools(id: str, thread: str, servers: Vec<(str, bool)>, skills: Vec<(str, bool)>) -> str { tcmd("thread.tool-overrides.set", id, ",\"threadId\":${quote(thread)},\"toolOverrides\":${tcmd_overrides(servers, skills)}") }
+
+pub fn tcmd_overrides(servers: Vec<(str, bool)>, skills: Vec<(str, bool)>) -> str {
+    let out = ""
+    for (key, list) in [("mcpServers", servers.clone()), ("skills", skills.clone())] {
+        if list.is_empty() { continue }
+        let part = ""
+        for (name, on) in list { part.push("${if part.is_empty() { "" } else { "," }}${quote(name)}:${yes(on)}") }
+        out.push("${if out.is_empty() { "" } else { "," }}\"$key\":{$part}")
+    }
+    "{$out}"
+}
+
+/// A thread of its own from one that is there: after `run`, or a side chat after what is settled when `run` is "".
+pub fn tcmd_fork(id: str, from: str, to: str, run: str, title: str) -> str {
+    let point = if run.is_empty() { "{\"type\":\"latest_stable\"},\"sideChat\":true" } else { "{\"type\":\"run\",\"runId\":${quote(run)}}" }
+    tcmd("thread.fork", id, ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${quote(from)},\"targetThreadId\":${quote(to)},\"sourcePoint\":$point${if title.is_empty() { "" } else { ",\"title\":${quote(title)}" }}")
+}
+
+/// What a fork found out goes back to the conversation it came from.
+pub fn tcmd_merge(id: str, from: str, to: str, run: str) -> str { tcmd("thread.merge_back", id, ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${quote(from)},\"targetThreadId\":${quote(to)},\"sourcePoint\":{\"type\":\"run\",\"runId\":${quote(run)}}") }
+
+/// A turn whose folder could not be made ready is tried again.
+pub fn tcmd_retry(id: str, thread: str, run: str) -> str { tcmd("prepared-run.retry", id, ",\"threadId\":${quote(thread)},\"runId\":${quote(run)}") }
+
+/// A queued message with other words. `files` is a JSON list and `context` a field after a comma, or "".
+pub fn tcmd_edit(id: str, thread: str, run: str, text: str, files: str, context: str) -> str { tcmd("queued-run.edit", id, ",\"threadId\":${quote(thread)},\"runId\":${quote(run)},\"text\":${quote(text)},\"attachments\":$files$context") }
+
+/// Before a message goes to a thread in plan mode the thread has to leave that mode, as the web app sends none there. True while the message
+/// waits for it: the server is asked, and once it said yes the message is sent. The thread stays in plan mode here until then.
+pub fn App.tcmd_mode_sync(mut s: App) -> bool {
+    let thread = s.open.clone()
+    let i = s.thread_at(thread)
+    if thread.is_empty() || i == std.u64.MAX || !s.threads[i].facts.planning || s.waiting_on() is .Some(_) { return false }
+    s.menus.sending = true
+    if s.menus.keep.modes.contains(thread) { return true }
+    s.menus.keep.modes.push(thread.clone())
+    let id = s.fresh()
+    let _ = s.ask("menus:parcel:mode:$thread", "orchestration.dispatchCommand", tcmd_mode(id, thread, "default"))
+    true
+}
+
+/// The server changed the mode, or did not. A message that was let go of meanwhile, or whose thread was left, stays a draft.
+pub fn App.tcmd_moded(mut s: App, thread: str, failed: bool) {
+    if !s.menus.keep.modes.contains(thread) { return }
+    s.menus.keep.modes.retain { t => t != thread }
+    let i = s.thread_at(thread)
+    if !failed && i != std.u64.MAX { s.threads[i].facts.planning = false }
+    if !s.menus.sending || s.open != thread { return }
+    s.menus.sending = false
+    if failed { s.menus.alternate = false; s.comp_woe(thread, "Failed to send message."); return }
+    s.submit()
+    s.key_sent()
+}
+
+/// A connection that broke does not answer any more.
+pub fn App.tcmd_mode_lost(mut s: App) { for t in s.menus.keep.modes.clone() { s.tcmd_moded(t, true) } }
+
+/// Sets which servers and skills a thread may use.
+pub fn App.tcmd_tools_set(mut s: App, thread: str, servers: Vec<(str, bool)>, skills: Vec<(str, bool)>) {
+    if s.thread_at(thread) == std.u64.MAX { return }
+    s.command("thread.tool-overrides.set", thread, ",\"toolOverrides\":${tcmd_overrides(servers, skills)}")
+}
+
+// The events
+
+/// Someone looked at the thread, here or on another client. Nothing else of it moves, so it keeps its place in the list.
+pub fn App.tcmd_visited(mut s: App, thread: str, raw: str) {
+    let i = s.thread_at(thread)
+    if i == std.u64.MAX { return }
+    let at = iso_ms(json_text(raw, "lastVisitedAt"))
+    let opened = tcmd_opens(mut s.threads[i], raw)
+    if s.threads[i].visited == at && !opened { return }
+    s.threads[i].visited = at
+    s.list_old = true
+}
+
+/// How often the thread was opened and from which searches, as a visit tells it. One that does not say leaves it, and null takes it back.
+priv fn tcmd_opens(mut t: Thread, raw: str) -> bool {
+    try {
+        let .Some(o) = std.json.Cursor.new(std.bytes.of_str(raw)).get_field("opens")? else { return false }
+        let object = o.kind()? is .Object
+        if !object && !(o.kind()? is .Null) { return false }
+        t.looked = if object { o.f64_or("openedAt", 0.0)?.to_i64() } else { 0 }
+        t.picks = if object { read_picks(o)? } else { [] }
+        t.opens = if object { o.f64_or("score", 0.0)? } else { 0.0 }
+        t.opened = if object { o.f64_or("scoredAt", o.f64_or("openedAt", 0.0)?)?.to_i64() } else { 0 }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn App.tcmd_turn(mut s: App, run: str) -> u64 {
+    for i in 0..s.menus.leash.turns.len() { if s.menus.leash.turns[i].run == run { return i } }
+    s.menus.leash.turns.push(TurnMore { run: run.clone(), output: "", again: [] })
+    s.menus.leash.turns.len() - 1
+}
+
+/// A turn as the server tells of it. One without an output does not take away the output that is known.
+pub fn App.tcmd_run(mut s: App, x: str) {
+    let id = json_text(x, "id")
+    if id.is_empty() { return }
+    let (out, again) = (json_at(x, "output"), json_at(x, "restartCancelledBackgroundWork"))
+    if !out.is_empty() && out != "null" { let i = s.tcmd_turn(id); s.menus.leash.turns[i].output = out }
+    if again.starts_with("[") { s.tcmd_cancelled(id, again) }
+}
+
+/// The turn returned what it was asked for.
+pub fn App.tcmd_output(mut s: App, raw: str) {
+    let id = json_text(raw, "runId")
+    if id.is_empty() { return }
+    let i = s.tcmd_turn(id)
+    s.menus.leash.turns[i].output = json_at(raw, "output")
+}
+
+/// Work in the background ended with the turn. `list` says what the next turn may start again.
+pub fn App.tcmd_cancelled(mut s: App, run: str, list: str) {
+    if run.is_empty() { return }
+    let again: Vec<Undone> = []
+    for (_, x) in json_each(list) { again.push(Undone { kind: json_text(x, "kind"), label: json_text(x, "label"), awaited: json_at(x, "awaited") == "true", id: json_text(x, "id"), run: json_text(x, "runId") }) }
+    let i = s.tcmd_turn(run)
+    s.menus.leash.turns[i].again = again
+}
+
+/// What a turn returned, as JSON, or "".
+pub fn App.turn_output(s: App, run: str) -> str { for t in s.menus.leash.turns { if t.run == run { return t.output.clone() } }; "" }
+
+/// What a turn starts again of the work that was cancelled with the one before.
+pub fn App.turn_again(s: App, run: str) -> Vec<Undone> { for t in s.menus.leash.turns { if t.run == run { return t.again.clone() } }; [] }

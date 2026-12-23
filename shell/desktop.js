@@ -123,5 +123,71 @@ Object.assign(extra, {
   'desk-drag': v => { dragged = v },
 })
 
+// What the app says of itself. It reads the login shell only after it started, so whether traces are allowed is asked again until it knows.
+const say_of = n => { try { return bridge?.[n]?.() } catch (e) { console.warn('desktop', n, e) } }, platform = say_of('getClientPlatform') ?? ''
+const facts = () => { const relay = say_of('getRelayTelemetryEnabled') ?? null; app.event('desk-facts', '', JSON.stringify({ branding: say_of('getAppBranding') ?? null, platform, paste: say_of('getPrimaryPasteEnabled') !== false, relay })); return relay !== null }
+if (bridge && !facts() && bridge.getRelayTelemetryEnabled) { let n = 0; const ask = setInterval(() => { if (facts() || ++n > 24) clearInterval(ask) }, 5000) }
+on('onWindowHiddenStateChange', hidden => app.event('desk-hidden', hidden ? '1' : ''))
+// The token of the server the app runs itself. It goes to whoever signs in there and is never written down, drawn or told to Blood.
+let token
+export const bearer = () => bridge?.getLocalEnvironmentBearerToken ? token ??= bridge.getLocalEnvironmentBearerToken().catch(e => { token = undefined; throw e }) : Promise.resolve(null)
+// While this computer's server still updates its database, the page says how far it is. It is over when that server is ready: only then does the app
+// give a token for it. Nothing to report is no end by itself, as a server that starts anew goes on with its update.
+if (bridge?.getDatabaseMigrationProgress) {
+  let was = ''
+  const ready = () => { try { return bridge.getLocalEnvironmentEnabled?.() === false || (bridge.getLocalEnvironmentBootstraps?.() ?? []).some(e => e.id === 'primary' && e.bootstrapToken) } catch { return false } }
+  const step = async () => {
+    let p = null; try { p = await bridge.getDatabaseMigrationProgress() } catch (e) { console.warn('desktop', e) }
+    const now = p ? JSON.stringify(p) : ''; if (now !== was) app.event('desk-moving', '', was = now)
+    if (p || !ready()) setTimeout(step, p ? 1000 : 2000)
+  }
+  quiet(step())
+}
+// The middle button pastes on Linux unless the reader turned that off.
+let middle = 0
+addEventListener('mousedown', e => { if (e.button === 1 && doc.dataset.primaryPaste === 'off' && e.target.closest?.('[data-term]')) middle = Date.now() }, true)
+addEventListener('paste', e => { if (Date.now() - middle < 1000 && e.target.closest?.('[data-term]')) { e.preventDefault(); e.stopImmediatePropagation() } middle = 0 }, true)
+// Opens a microphone: the chosen one, or any when it is gone. A sound service that hangs hides every microphone on Linux, so it is started anew once and
+// asked again. After T3 Code's requestMicrophone.ts.
+export const openMic = async (id = '', signal) => {
+  const media = navigator.mediaDevices, open = async () => {
+    let s
+    try { s = await media.getUserMedia({ audio: id ? { deviceId: { exact: id } } : true }) } catch (e) {
+      if (!id || (e?.name !== 'OverconstrainedError' && e?.name !== 'NotFoundError')) throw e
+      signal?.throwIfAborted(); s = await media.getUserMedia({ audio: true })
+    }
+    if (signal?.aborted) { s.getTracks().forEach(t => t.stop()); signal.throwIfAborted() }
+    return s
+  }
+  try { return await open() } catch (e) {
+    if (signal?.aborted || !(e instanceof DOMException) || (e.name !== 'NotFoundError' && e.name !== 'NotReadableError') || platform !== 'linux' || !await bridge?.restartAudioService?.().catch(() => false)) throw e
+    signal?.throwIfAborted(); return open()
+  }
+}
+const waits = new Map()
+Object.assign(extra, {
+  'desk-menu-show': async v => { let id = null, key = ''; try { const m = JSON.parse(v); key = m.key; id = await bridge.showContextMenu(m.items, { x: m.x, y: m.y }, 'mouse') } catch (e) { console.warn('desktop', e) } app.event('desk-menu-took', id ?? '', key) },
+  // Each sign-in page has a key, which everything said of it names. One that is given up stays known until the app is done waiting for it, however long
+  // that takes and even when the app refuses to stop: only then is it over, and what came of it is not told.
+  'desk-auth-open': async v => {
+    let key = '', wait, back
+    try {
+      const m = JSON.parse(v); key = m.key
+      if (!bridge?.receiveProviderAuthCallback) return void extra['auth-open']?.(m.url)
+      waits.set(key, wait = { off: false }); back = await bridge.receiveProviderAuthCallback(m.url)
+    } catch (e) { if (!wait?.off) console.warn('desktop', e) }
+    waits.delete(key); app.event(wait?.off ? 'desk-auth-stopped' : back ? 'desk-auth-back' : 'desk-auth-failed', key, back ?? '')
+  },
+  'desk-auth-stop': async v => {
+    try {
+      const { key, url } = JSON.parse(v), wait = waits.get(key)
+      if (!wait) return void app.event('desk-auth-stopped', key)
+      wait.off = true; await bridge.cancelProviderAuthCallback?.(url)
+    } catch (e) { console.warn('desktop', e) }
+  },
+  'desk-snap-plan': async v => { try { app.event('desk-snap-plan', '', JSON.stringify(await bridge.previewSnapShotConfig(JSON.parse(v)) ?? null)) } catch (e) { app.event('desk-snap-plan-not', '', e instanceof Error ? e.message : '') } },
+  'desk-snap-apply': async id => { try { app.event('desk-snap-applied', '', JSON.stringify(await bridge.applySnapShotConfig(id))) } catch (e) { app.event('desk-snap-apply-not', '', e instanceof Error ? e.message : '') } },
+})
+
 // The rest of what the app offers, after the links above are in place.
 import('./app_own.js'); import('./ports.js'); import('./ssh_ask.js'); import('./edit_far.js'); import('./ssh.js'); import('./browser_who.js'); import('./popout.js')

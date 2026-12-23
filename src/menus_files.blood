@@ -51,6 +51,8 @@ priv fn App.hold(mut s: App, json: str, way: str) fails { std.json.Bad } {
         if h.size == 0 { s.say("'${h.name}' is empty or could not be read."); continue }
         if h.image && h.size > 10485760 { s.dom.tell('J', "file-no", "${h.key}\n'${h.name}' is too large to attach, even after compression."); continue }
         if !h.image { let no = s.file_refused(h.name, h.size, way); if !no.is_empty() { s.dom.tell('J', "file-no", "${h.key}\n$no"); continue } }
+        // An answer has no message its pictures could be stored for, so a server without uploads takes none.
+        if h.image && s.asking() && h.source.is_empty() && s.comp2_inline() { s.dom.tell('J', "file-no", "${h.key}\nThis server does not support file attachments."); continue }
         if s.held_found(h) { continue }
         let marks = s.annotated(h.key)
         h.chip = marks || !h.image || (said && h.source.is_empty())
@@ -59,7 +61,7 @@ priv fn App.hold(mut s: App, json: str, way: str) fails { std.json.Bad } {
             let part = "{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(p_menus_token(raw, "${if h.image { "Image" } else { "File" }} attachment, ${h.name}, ${size_name(h.size)}", "--context-chip-accent:currentColor", icon(if h.image { "image" } else { "paperclip" }, ""), h.name))}}"
             if h.image { shots.push("${if shots.is_empty() { "" } else { "," }}$part") } else { chips.push("${if chips.is_empty() { "" } else { "," }}$part") }
         }
-        let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+        s.held_ask(h)
         if shut { s.hold_aside(h) } else { s.menus.held.push(move h) }
     }
     if !chips.is_empty() && !shots.is_empty() { chips.push(",") }
@@ -75,7 +77,7 @@ pub fn App.held_back(mut s: App, json: str) fails { std.json.Bad } {
         let h = Held { key: f.str_or("key", "")?, name: f.str_or("name", "file")?, mime: mime.clone(), size: f.i64_or("size", 0)?, url: f.str_or("url", "")?, image: takes_image(mime), chip: false, seen: false, up: "", pct: -1, bad: "", source: "" }
         h.chip = s.draft.contains("_${h.key})")
         h.seen = h.chip
-        let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+        s.held_ask(h)
         s.menus.held.push(move h)
     }
 }
@@ -88,13 +90,19 @@ pub fn App.held_again(mut s: App) {
     }
 }
 
-/// Asks where one file can be sent.
+/// Asks where one file can be sent. A server without uploads takes a picture's bytes instead, and only with its message.
+pub fn App.held_ask(mut s: App, h: Held) {
+    if h.image && s.comp2_inline() { s.comp2_anew(h.key); return }
+    let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+}
+
+/// Sends one that is held already.
 pub fn App.held_lift(mut s: App, i: u64) {
     s.menus.held[i].bad = ""
     s.menus.held[i].pct = -1
     s.held_told(i)
     let h = s.menus.held[i].clone()
-    let _ = s.ask("menus:up:${h.key}", "attachments.createUploadUrl", "{\"type\":\"${h.kind()}\",\"name\":${quote(h.name)},\"mimeType\":${quote(h.mime)},\"sizeBytes\":${h.size}}")
+    s.held_ask(h)
 }
 
 /// The server said where to send one.
@@ -109,8 +117,10 @@ pub fn App.let_go(mut s: App, key: str) {
     if i == std.u64.MAX { return }
     let up = s.menus.held[i].up.clone()
     s.menus.held.retain { h => h.key != key }
+    s.comp2_unkept(key, false)
     if !up.is_empty() && !s.edit_owns(up) { let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(up)}}") }
     s.dom.tell('J', "drop-file", key)
+    s.comp2_gone(key)
 }
 
 pub fn App.files_held_event(mut s: App, name: str, id: str, value: str) -> bool {
@@ -121,9 +131,9 @@ pub fn App.files_held_event(mut s: App, name: str, id: str, value: str) -> bool 
             if i == std.u64.MAX { if s.rich_up(id, value, "") || s.box_up(id, value) { return true }; let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(value)}}"); return true }
             s.menus.held[i].up = value.clone()
             s.held_told(i)
-            if s.menus.sending && s.held_ready() { s.menus.sending = false; s.submit(); s.key_sent() }
+            s.comp2_on()
         },
-        "menus-held-bad" => s.held_failed(id, value),
+        "menus-held-bad" => s.held_broke(id, value),
         "menus-other" => { s.menus.alternate = true; s.submit(); if !s.menus.sending { s.menus.alternate = false } },
         "menus-check" => s.held_check(),
         "menus-held-off" => { if s.draft.contains("_$id)") { s.show_layer("menus:unhold", id); s.menus.focus = "@first" } else { s.let_go(id) } },
@@ -146,7 +156,7 @@ pub fn App.held_check(mut s: App) {
     for k in gone { s.rich_shelve(k) }
 }
 
-pub fn App.held_ready(s: App) -> bool { if s.menus.aid.busy > 0 { return false }; for h in s.menus.held { if h.up.is_empty() { return false } }; true }
+pub fn App.held_ready(s: App) -> bool { if s.menus.aid.busy > 0 { return false }; for h in s.menus.held { if h.up.is_empty() && !s.comp2_has(h.key) { return false } }; true }
 
 /// The attachments of the message about to leave, and the records its links need as a field after a comma.
 pub fn App.held_json(s: App) -> str { held_list(s.menus.held) }
@@ -157,24 +167,19 @@ pub fn held_list(list: Vec<Held>) -> str {
     "[$out]"
 }
 
-pub fn App.message_context(s: App, message: str) -> str {
-    let list: Vec<str> = []
-    for r in s.menus.fill.refs { if message.contains("/${field(r, "contextId")})") && !list.contains(r) { list.push(r.clone()) } }
-    for h in s.menus.held {
-        let id = "${h.kind()}_${h.key}"
-        if message.contains("/$id)") || (s.annotated(h.key) && message.contains("/preview-annotation_${h.key})")) { list.push(h.record()) }
-    }
-    if list.is_empty() { return "" }
-    let out = ""
-    for r in list { out.push("${if out.is_empty() { "" } else { "," }}$r") }
-    ",\"context\":{\"version\":1,\"records\":[$out]}"
-}
+pub fn App.message_context(s: App, message: str) -> str { s.comp2_context(message, s.menus.fill.refs, s.menus.held) }
 
 /// True when there is nothing to send.
 pub fn App.nothing(s: App) -> bool { s.draft.trim().is_empty() && s.menus.held.is_empty() && s.menus.aid.busy == 0 }
 
 /// The message left: what it carried is no longer the draft's.
-pub fn App.held_sent(mut s: App) { s.menus.sent = std.mem.replace(mut s.menus.held, []); s.menus.sending = false; s.menus.sent_refs = std.mem.replace(mut s.menus.fill.refs, []); s.menus.fill.fresh = false; s.menus.alternate = false; s.menus.aid.born = ""; s.dom.tell('J', "drop-files", "") }
+pub fn App.held_sent(mut s: App) {
+    let box = s.comp2_box()
+    s.comp2_used(box)
+    s.menus.sent = std.mem.replace(mut s.menus.held, []); s.menus.sending = false; s.menus.sent_refs = std.mem.replace(mut s.menus.fill.refs, []); s.menus.fill.fresh = false; s.menus.alternate = false; s.menus.aid.born = ""
+    s.dom.tell('J', "drop-files", "")
+    s.fan_hold()
+}
 
 /// The new thread was refused: its message comes back.
 pub fn App.launch_failed(mut s: App) {
@@ -184,7 +189,7 @@ pub fn App.launch_failed(mut s: App) {
 }
 
 /// A thread with uploads needs its id before it exists, so the files can move to it. The first file's id is as good as any.
-pub fn App.launch_id(s: App) -> str { "${if s.menus.grp.join.is_empty() { "" } else { ",\"group\":${s.menus.grp.join}" }}${if !s.menus.aid.born.is_empty() { ",\"threadId\":${quote(s.menus.aid.born)}" } else if s.menus.held.is_empty() { "" } else { ",\"threadId\":\"thread_${s.menus.held[0].key}\"" }}" }
+pub fn App.launch_id(s: App) -> str { "${if s.menus.grp.join.is_empty() { "" } else { ",\"group\":${s.menus.grp.join}" }}${if !s.menus.aid.born.is_empty() { ",\"threadId\":${quote(s.menus.aid.born)}" } else if s.comp2_thread() is .Some(t) { ",\"threadId\":${quote(t)}" } else if s.menus.held.is_empty() { "" } else { ",\"threadId\":\"thread_${s.menus.held[0].key}\"" }}" }
 
 /// A message with its links read as their names, for a thread's first title.
 pub fn said_plain(text: str) -> str {
@@ -230,7 +235,8 @@ pub fn App.v_held(s: App) -> str {
     for h in s.menus.held { if h.image || !h.source.is_empty() { out.push(s.v_tile(h)) } }
     out.push(s.v_prep())
     out.push(s.v_coming())
-    if out.is_empty() { "" } else { "<div class=\"mb-3 flex max-w-full gap-2 flex-wrap\">$out</div>" }
+    let files = s.v_comp2_files()
+    if out.is_empty() { files } else { "<div class=\"mb-3 flex max-w-full gap-2 flex-wrap\">$out</div>$files" }
 }
 
 pub fn App.v_unhold(s: App) -> str {
@@ -270,7 +276,15 @@ pub fn menus_frame(page: str) -> str {
         return menus_frame("${page[0..open]}<span class=\"contents\" data-r=\"mic\"></span>${page[end + 9..page.len()]}")
     }
     let page = undo_place(page)
-    page.replace(box, "<div class=\"contents\" data-r=\"held\"></div>$box").replace("aria-label=\"Attach files or a secret\"", "aria-label=\"Attach files or a secret\" data-act=\"menu-attach\"")
+    clip_place(page.replace(box, "<div class=\"contents\" data-r=\"held\"></div>$box"))
+}
+
+/// The button that attaches says what can be attached, so it is a region too.
+priv fn clip_place(page: str) -> str {
+    let at = page.find("aria-label=\"Attach files or a secret\"") ?? return page.clone()
+    let open = page[0..at].rfind("<button") ?? return page.clone()
+    let end = page.find_from("</button>", at) ?? return page.clone()
+    "${page[0..open]}<span class=\"contents\" data-r=\"clip\"></span>${page[end + 9..page.len()]}"
 }
 
 /// The sidebar's foot keeps room after its buttons for the word that something can be taken back.
