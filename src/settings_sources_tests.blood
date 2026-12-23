@@ -24,22 +24,158 @@ test "a gateway is an address and nothing more" {
     assert !src_origin("gateway.example") && !src_origin("https://a.b/path") && !src_origin("https://me@a.b") && !src_origin("https://")
 }
 
-test "the same machine added again is the one that stands there" {
-    let list = "[{\"id\":\"a\",\"target\":\"me@mini\"},{\"id\":\"b\",\"target\":\"me@mini\",\"port\":22}]"
-    assert source_twin(list, "{\"target\":\"me@mini\"}") == "a"
-    assert source_twin(list, "{\"target\":\"me@mini\",\"port\":22}") == "b"
-    assert source_twin(list, "{\"target\":\"me@other\"}") == ""
+/// Two machines that answer: the one in use and "far". `mine` and `theirs` are their settings.
+priv fn two_places(mine: Vec<(str, str)>, theirs: str) -> App {
+    let s = App.new()
+    s.machine = "Desk"
+    s.shell = 1
+    s.pages.settings.data.insert("config", "{}")
+    for (k, v) in mine { s.pages.settings.vals.insert("s:$k", v.clone()) }
+    s.machines.list = [Machine { id: "here", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "far", label: "Attic", about: "", on: false, ours: true, off: false, relay: false }]
+    let l = Tether.new("far", "Attic")
+    l.tie = .Up
+    s.fleet.links = [l]
+    s.pages.settings.data.insert("far:sets@far", theirs.clone())
+    s
 }
 
-test "a saved secret goes back as it came, a cleared one goes back empty" {
-    let s = App.new()
-    s.pages.settings.vals.insert("s:easDeviceHosts", "[{\"id\":\"e\",\"kind\":\"eas\",\"label\":\"Expo\",\"accessToken\":{\"redacted\":true},\"appId\":\"x\",\"maxConcurrentSessions\":2,\"maxSessionMinutes\":30,\"idleMinutes\":10}]")
-    for (k, v) in [("dev:list", "easDeviceHosts"), ("dev:id", "e"), ("dev:label", "Expo two"), ("dev:kept", "yes"), ("dev:most", "3"), ("dev:minutes", "20"), ("dev:idle", "5")] { s.type_put(k, v) }
-    let kept = s.src_next("e")
-    assert kept.contains("\"accessToken\":{\"redacted\":true}") && kept.contains("\"label\":\"Expo two\"") && kept.contains("\"maxConcurrentSessions\":3") && !kept.contains("appId")
-    s.type_put("dev:kept", "")
-    assert s.src_next("e").contains("\"accessToken\":\"\"")
-    s.type_put("dev:idle", "20")
+priv fn asked_far(s: App) -> str { std.text.join([w.clone() for (_, w) in s.fleet.links[0].asks.entries()], " ").replace("\t", ":") }
+
+test "a machine reached over SSH is one row for all that have it" {
+    let a = "[{\"id\":\"a\",\"label\":\"Mini\",\"target\":\"me@mini\"}]"
+    let b = "[{\"id\":\"b\",\"label\":\"Mini\",\"target\":\"me@mini\"},{\"id\":\"c\",\"label\":\"Air\",\"target\":\"me@air\",\"port\":22}]"
+    let all = ssh_groups([("own", a.clone()), ("far", b.clone())]) ?? []
+    assert all.len() == 2 && all[0].at.len() == 2 && all[1].at.len() == 1 && all[1].at[0].0 == "far"
+    // The same place under another name cannot be told apart, nor can one id for two places.
+    assert ssh_groups([("own", a.clone()), ("far", b.replace("Mini", "Max"))]).is_none()
+    assert ssh_groups([("own", a), ("far", "[{\"id\":\"a\",\"label\":\"Air\",\"target\":\"me@air\"}]")]).is_none()
+}
+
+test "a machine over SSH is saved in the place it has on each server" {
+    let list = "[{\"id\":\"b\",\"label\":\"Mini\",\"target\":\"me@mini\"},{\"id\":\"c\",\"label\":\"Air\",\"target\":\"me@air\"}]"
+    let old = "{\"id\":\"a\",\"label\":\"Mini\",\"target\":\"me@mini\"}"
+    let (now, why) = ssh_saved(list, "{\"id\":\"a\",\"label\":\"Studio\",\"target\":\"me@studio\"}", false, old)
+    let first = source_named(now, "b")
+    assert why == "" && json_each(now).len() == 2 && json_text(first, "label") == "Studio" && json_text(first, "target") == "me@studio"
+    // Added again, it takes the place of the one that is there; a new one goes last.
+    let (twice, _) = ssh_saved(list, old, false, "")
+    assert json_each(twice).len() == 2
+    let (more, _) = ssh_saved(list, "{\"id\":\"d\",\"label\":\"New\",\"target\":\"me@new\"}", false, "")
+    assert json_each(more).len() == 3
+    let (less, _) = ssh_saved(list, old, true, "")
+    assert json_each(less).len() == 1 && !less.contains("mini")
+    // One that was replaced under another name is not renamed back.
+    let (_, gone) = ssh_saved(list.replace("Mini", "Other"), old, false, old)
+    assert gone == "This device host no longer exists."
+}
+
+test "a source has one row and tells of each machine that has trouble" {
+    let on = "\"enableDeviceSupport\":true"
+    let s = two_places([("enableDeviceSupport", "true"), ("easDeviceHosts", "[{\"id\":\"e\",\"label\":\"Expo\",\"maxConcurrentSessions\":2,\"maxSessionMinutes\":30,\"idleMinutes\":10}]")], "{$on,\"easDeviceHosts\":[]}")
+    let state = "{\"supportsEasHosts\":true,\"hosts\":[{\"id\":\"local\",\"kind\":\"local\",\"platforms\":[{\"platform\":\"ios\",\"available\":true}]}],\"hostStatuses\":{\"local\":{\"status\":\"ready\"}}}"
+    s.pages.settings.data.insert("devices", state.clone())
+    s.pages.settings.data.insert("devices@far", state.replace("\"available\":true", "\"available\":false,\"reason\":\"No Xcode\"").replace("\"ready\"", "\"failed\",\"detail\":\"It broke\""))
+    let rows = s.src_rows()
+    assert rows.len() == 2 && rows[0].at.len() == 2 && rows[0].about == "Simulators and emulators installed on each environment's own machine."
+    let html = v_src_row(rows[0], false, false)
+    assert html.contains("Attic: Failed") && html.contains(">Refresh<") && html.contains("bg-warning")
+    let more = v_src_plat(rows[0], "ios")
+    assert more.contains("iOS available on some") && more.contains("No Xcode")
+    assert rows[1].kind == "Expo" && rows[1].at[0].added && !rows[1].at[1].added
+    // One machine alone is told of without its name.
+    s.pages.settings.data.insert("across:on", "far")
+    let one = s.src_rows()
+    assert one.len() == 1 && !v_src_row(one[0], false, false).contains("Attic") && v_src_row(one[0], false, false).contains("It broke")
+}
+
+test "a switch that differs between machines stands halfway and turns on everywhere" {
+    let s = two_places([("enableDeviceSupport", "true")], "{\"enableDeviceSupport\":false}")
+    s.pages.settings.data.insert("devices", "{\"hosts\":[]}")
+    assert s.spot_mixed("enableDeviceSupport")
+    let html = s.device_switch("s:enableDeviceSupport", "<button aria-checked=\"true\" data-checked=\"\"><span data-slot=\"switch-thumb\" class=\"a\"></span></button>")
+    assert html.contains("aria-checked=\"mixed\"") && html.contains("opacity-70 a\"")
+    assert s.device_flip("s:enableDeviceSupport", false)
+    assert s.runs("hub") && asked_far(s) == "set:dev:hub:far"
+    // Both answered, one of them badly: the switch is free again and says who refused.
+    s.run_in("hub", "own", true, "{}")
+    assert s.runs("hub")
+    s.run_in("hub", "far", false, "No")
+    assert !s.runs("hub") && s.notice.contains("Could not update Attic.")
+}
+
+test "a change goes to the chosen machine alone" {
+    let s = two_places([("enableDeviceSupport", "true")], "{\"enableDeviceSupport\":true}")
+    s.pages.settings.data.insert("across:on", "far")
+    assert s.spot_word() == "Attic" && s.spots_picked().len() == 1
+    let _ = s.device_flip("s:enableDeviceSupport", false)
+    assert s.set_data("run:hub") == "far"
+    // A machine that is gone is not waited for.
+    s.fleet.links[0].tie = .Off
+    s.fleet.links[0].asks = Map.new()
+    s.across_needs()
+    assert !s.runs("hub")
+}
+
+priv fn expo(token: str) -> str { "[{\"id\":\"e\",\"kind\":\"eas\",\"label\":\"Expo\",\"accessToken\":$token,\"appId\":\"x\",\"maxConcurrentSessions\":2,\"maxSessionMinutes\":30,\"idleMinutes\":10}]" }
+
+test "each machine keeps its own Expo token unless another is typed" {
+    let s = two_places([("easDeviceHosts", expo("\"hidden-1\""))], "{\"easDeviceHosts\":${expo("\"hidden-2\"")}}")
+    s.source_edit("easDeviceHosts\te")
+    s.type_put("dev:label", "Expo two")
+    s.type_put("dev:app", "")
+    let (mine, _) = s.src_next("own", "e")
+    let (theirs, _) = s.src_next("far", "e")
+    assert mine.contains("\"accessToken\":\"hidden-1\"") && mine.contains("Expo two") && !mine.contains("appId")
+    assert theirs.contains("\"accessToken\":\"hidden-2\"")
+    s.type_put("dev:token", " new ")
+    let (typed, _) = s.src_next("far", "e")
+    assert typed.contains("\"accessToken\":\"new\"")
+    s.secret_clear("dev:token")
+    let (none, _) = s.src_next("far", "e")
+    assert none.contains("\"accessToken\":\"\"")
+    s.type_put("dev:idle", "30")
     let (loud, why) = s.src_problem()
     assert loud && why == "Idle minutes must be smaller than session minutes."
+}
+
+test "a Simlock pool has a token for each machine" {
+    let pool = "[{\"id\":\"p\",\"kind\":\"simlock\",\"label\":\"Pool\",\"gatewayUrl\":\"https://gate.example\",\"agentToken\":\"hidden\",\"maxLeases\":2,\"maxLeaseMinutes\":60}]"
+    let s = two_places([("simlockDeviceHosts", pool)], "{\"simlockDeviceHosts\":[]}")
+    s.source_edit("simlockDeviceHosts\tp")
+    s.type_put("dev:token:far", "theirs")
+    let (mine, _) = s.src_next("own", "p")
+    let (theirs, _) = s.src_next("far", "p")
+    assert mine.contains("\"agentToken\":\"hidden\"") && theirs.contains("\"agentToken\":\"theirs\"")
+    let html = s.v_source_form()
+    assert html.contains("Agent token · Desk") && html.contains("Agent token · Attic")
+    // Each is asked about by its own machine.
+    assert s.runs("sim:own") && s.runs("sim:far")
+}
+
+test "an answer about a token that changed meanwhile is not shown but asked again" {
+    let s = two_places([("easDeviceHosts", expo("\"hidden\""))], "{}")
+    s.source_edit("easDeviceHosts\te")
+    assert s.runs("eas") && s.v_source_form().contains("Checking the Expo account…")
+    s.type_put("dev:token", "other")
+    assert s.v_source_form().contains("Check the Expo account before choosing a project.")
+    let _ = s.source_form_event("set-dev-eas", "")
+    s.run_in("eas", "own", true, "{\"signedInAs\":\"old\"}")
+    assert s.runs("eas") && !s.v_source_form().contains("Signed in as old")
+    s.run_in("eas", "own", true, "{\"signedInAs\":\"new\",\"credentialSource\":\"settings\"}")
+    assert s.v_source_form().contains("Signed in as new with the access token saved here.")
+}
+
+test "a connection is tried from every machine" {
+    let s = two_places([], "{}")
+    s.source_edit("deviceHosts\t")
+    assert s.v_source_form().contains("Connect from 2 selected environments.")
+    s.type_put("dev:target", "me@mini")
+    let _ = s.source_form_event("set-dev-test", "")
+    s.run_in("test", "own", true, "{\"kind\":\"ssh\",\"platforms\":[{\"platform\":\"ios\",\"available\":true}]}")
+    assert s.v_source_form().contains("Checking environments…")
+    s.run_in("test", "far", false, "No route")
+    let html = s.v_source_form()
+    assert html.contains("1 of 2 failed") && html.contains("No route") && html.contains("iOS available")
+    s.type_put("dev:target", "me@other")
+    assert s.v_source_form().contains("Check access before saving")
 }

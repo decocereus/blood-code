@@ -73,12 +73,12 @@ async function fetchAt(at, path, o = {}) {
 }
 async function bearerSocket(http, ws, token) {
   const { ticket } = await post(new URL('/api/auth/websocket-ticket', http), { authorization: 'Bearer ' + token }), w = new URL('/ws', ws)
-  w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('wsTicket', ticket); return seat(w.href, { http, token })
+  w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('clientCapabilities', 'settingsSecretReferences'); w.searchParams.set('wsTicket', ticket); return seat(w.href, { http, token })
 }
 async function boundSocket(http, ws, token, more = { bound: true }) {
   const at = new URL('/api/auth/websocket-ticket', http).href, { ticket } = await post(at, { authorization: 'DPoP ' + token, dpop: await proof('POST', at, token) }, undefined, more), w = new URL('/ws', ws)
   const up = await proof('GET', `${w.protocol === 'wss:' ? 'https:' : 'http:'}//${w.host}${w.pathname}`, ticket)
-  w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('wsTicket', ticket); w.searchParams.set('dpop', up); return seat(w.href, { http, token, bound: true })
+  w.searchParams.set('orchestrationProtocol', '2'); w.searchParams.set('clientCapabilities', 'settingsSecretReferences'); w.searchParams.set('wsTicket', ticket); w.searchParams.set('dpop', up); return seat(w.href, { http, token, bound: true })
 }
 // The newest token for a machine, renewed with the machine itself when it is close to running out.
 async function bound(id, http, theirs) {

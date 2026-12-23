@@ -1,0 +1,203 @@
+/// Settings that reach several machines at once: which ones the page is about, what each holds, and one change sent to all of them.
+/// The machine in use is "own". The others tell their settings and devices over their light connection while the page is open.
+namespace hemo
+
+pub struct Site { id: str, label: str, about: str, link: u64, up: bool }
+
+/// Every machine, the one in use first. A project is on that one alone.
+pub fn App.spots(s: App) -> Vec<Site> {
+    let out: Vec<Site> = [Site { id: "own", label: s.machine.clone(), about: "", link: std.u64.MAX, up: !s.lost && s.shell > 0 }]
+    for m in s.machines.list {
+        if m.on { out[0].about = m.about.clone(); continue }
+        if !s.pages.settings.scope.is_empty() { continue }
+        let k = s.link_of(m.id)
+        out.push(Site { id: m.id.clone(), label: m.label.clone(), about: m.about.clone(), link: k, up: k != std.u64.MAX && s.fleet.links[k].tie == .Up })
+    }
+    // Two of one name are told apart by their address.
+    for i in 0..out.len() { let twins: u64 = 0; for p in out { if p.label == s.spot_name(i) { twins += 1 } }; if twins > 1 && !out[i].about.is_empty() { out[i].label = "${out[i].label} · ${out[i].about}" } }
+    out
+}
+
+/// The plain name of machine `i` in that list.
+priv fn App.spot_name(s: App, i: u64) -> str {
+    if i == 0 { return s.machine.clone() }
+    let n: u64 = 0
+    for m in s.machines.list { if m.on { continue }; n += 1; if n == i { return m.label.clone() } }
+    ""
+}
+
+/// The machine the reader chose, or "*" for all.
+pub fn App.spot_on(s: App) -> str {
+    let on = s.set_data("across:on")
+    if s.pages.settings.scope.is_empty() && !on.is_empty() { for p in s.spots() { if p.id == on { return on } } }
+    "*"
+}
+
+pub fn App.spots_picked(s: App) -> Vec<Site> { let on = s.spot_on(); [p.clone() for p in s.spots() if on == "*" || p.id == on] }
+
+/// Those that answer. A change skips the rest.
+pub fn App.spots_up(s: App) -> Vec<Site> { [p.clone() for p in s.spots_picked() if p.up && !s.spot_sets(p.id).is_empty()] }
+
+/// The one the page reads single values from.
+pub fn App.spot_first(s: App) -> str { let on = s.spot_on(); if on == "*" { "own" } else { on } }
+
+priv fn App.spot_sets(s: App, id: str) -> str { if id == "own" { s.set_data("config") } else { s.set_data("far:sets@$id") } }
+
+/// One setting of a machine, as JSON.
+pub fn App.spot_raw(s: App, id: str, key: str) -> str {
+    if id == "own" { return s.set_raw("s:$key") }
+    let v = json_at(s.set_data("far:sets@$id"), key)
+    if v.is_empty() { set_default("s:$key") } else { v }
+}
+
+/// What a machine says of itself: `featureFlags`, `secretReferences`, `environment`.
+pub fn App.spot_conf(s: App, id: str, key: str) -> str { if id == "own" { s.set_data("config.$key") } else { json_at(s.set_data("far:conf@$id"), key) } }
+
+/// The state of a machine's devices.
+pub fn App.spot_devs(s: App, id: str) -> str { s.set_data(if id == "own" { "devices" } else { "devices@$id" }) }
+
+/// Whether the machines that answer disagree about a setting.
+pub fn App.spot_mixed(s: App, key: str) -> bool {
+    let first = ""
+    for p in s.spots_up() { let v = s.spot_raw(p.id, key); if first.is_empty() { first = v } else if !json_same(first, v) { return true } }
+    false
+}
+
+// Listening
+
+/// Follows the settings and devices of the other machines, and ends what a lost machine will never answer.
+pub fn App.across_needs(mut s: App) {
+    for p in s.spots() {
+        if p.id == "own" || !p.up { continue }
+        for (name, method, load) in [("dconf", "subscribeServerConfig", "{\"omitKeybindings\":true,\"usageLimitSources\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}"), ("devs", "subscribeDeviceState", "{}")] {
+            let what = "set:$name\t${p.id}"
+            if s.pages.settings.wrong.contains("$name@${p.id}") || s.far_asked(p.link, what) { continue }
+            s.pages.settings.data.insert("across:far", "1")
+            s.fleet_ask(p.link, what, method, load)
+        }
+    }
+    let stuck: Vec<(str, str)> = []
+    for k in s.pages.settings.data.keys() {
+        if !k.starts_with("run:") { continue }
+        let op: str = k[4..k.len()].clone()
+        for id in (s.pages.settings.data.get(k) ?? "").split(" ") {
+            if id.is_empty() || id == "own" { continue }
+            let l = s.link_of(id)
+            if l == std.u64.MAX || !s.far_asked(l, "set:dev:$op\t$id") { stuck.push((op.clone(), id.clone())) }
+        }
+    }
+    for (op, id) in stuck { s.run_in(op, id, false, "Environment disconnected") }
+}
+
+priv fn App.far_asked(s: App, link: u64, what: str) -> bool { for (_, w) in s.fleet.links[link].asks.entries() { if w == what { return true } }; false }
+
+/// The window closed: the others need not tell any more.
+pub fn App.across_quiet(mut s: App) {
+    let _ = s.pages.settings.data.remove("across:on")
+    if !s.pages.settings.data.contains("across:far") { return }
+    let _ = s.pages.settings.data.remove("across:far")
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        for (n, w) in s.fleet.links[k].asks.entries() {
+            if !w.starts_with("set:dconf\t") && !w.starts_with("set:devs\t") { continue }
+            let _ = s.fleet.links[k].asks.remove(n)
+            s.dom.tell('J', "fleetSend", "$id\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}")
+        }
+        for name in ["far:sets", "far:conf", "devices"] { let _ = s.pages.settings.data.remove("$name@$id") }
+        for name in ["dconf", "devs"] { let _ = s.pages.settings.wrong.remove("$name@$id") }
+    }
+}
+
+/// What another machine told. True when it was asked here.
+pub fn App.across_far(mut s: App, name: str, id: str, raw: str) -> bool {
+    match name {
+        "devs" => s.pages.settings.data.insert("devices@$id", raw.clone()),
+        "dconf" => {
+            let load = json_at(raw, "payload")
+            match json_text(raw, "type") {
+                "snapshot" | "compactSnapshot" => {
+                    let all = json_at(raw, "config")
+                    let keep = "{}"
+                    for k in ["featureFlags", "secretReferences", "environment"] { let v = json_at(all, k); if !v.is_empty() { keep = json_put(keep, k, v) } }
+                    s.pages.settings.data.insert("far:conf@$id", keep)
+                    s.pages.settings.data.insert("far:sets@$id", json_at(all, "settings"))
+                },
+                "settingsUpdated" => s.pages.settings.data.insert("far:sets@$id", json_at(load, "settings")),
+                "settingsPatched" => {
+                    let now = s.set_data("far:sets@$id")
+                    for (k, v) in json_each(json_at(load, "set")) { now = json_put(now, k, v) }
+                    for (_, k) in json_each(json_at(load, "reset")) { now = json_put(now, unquoted(k), "") }
+                    s.pages.settings.data.insert("far:sets@$id", now)
+                },
+                _ => {},
+            }
+        },
+        _ => {
+            if !name.starts_with("dev:") { return false }
+            let op: str = name[4..name.len()].clone()
+            if op.ends_with("@check") { s.pages.settings.busy.retain { b => b != name }; s.pages.settings.data.insert(name.clone(), raw.clone()) } else { s.run_in(op, id, true, raw) }
+        },
+    }
+    true
+}
+
+pub fn App.across_far_not(mut s: App, name: str, id: str, why: str) -> bool {
+    if name == "devs" || name == "dconf" { s.pages.settings.wrong.insert("$name@$id", why.clone()); return true }
+    if !name.starts_with("dev:") { return false }
+    let op: str = name[4..name.len()].clone()
+    if op.ends_with("@check") { s.pages.settings.busy.retain { b => b != name }; s.pages.settings.wrong.insert(name.clone(), why.clone()) } else { s.run_in(op, id, false, why) }
+    true
+}
+
+// One change for several machines
+
+/// True until every machine that was asked has answered.
+pub fn App.runs(s: App, op: str) -> bool { s.pages.settings.data.contains("run:$op") }
+
+/// Sends each machine its request. When all are in, `run_over` hears of it.
+pub fn App.run(mut s: App, op: str, asks: Vec<(str, str, str)>) {
+    if asks.is_empty() || s.runs(op) { return }
+    let _ = s.pages.settings.data.remove("ran:$op")
+    s.pages.settings.data.insert("run:$op", std.text.join([a.0.clone() for a in asks], " "))
+    for (id, method, load) in asks {
+        if id == "own" { s.set_do("dev:$op", method, load); continue }
+        let k = s.link_of(id)
+        if k == std.u64.MAX || s.fleet.links[k].tie != .Up { s.run_in(op, id, false, "Environment disconnected") } else { s.fleet_ask(k, "set:dev:$op\t$id", method, load) }
+    }
+}
+
+/// One machine answered.
+pub fn App.run_in(mut s: App, op: str, id: str, ok: bool, raw: str) {
+    if !s.runs(op) { return }
+    let left = [w.clone() for w in s.set_data("run:$op").split(" ") if w != id]
+    if !ok { let was = s.set_data("ran:$op"); s.pages.settings.data.insert("ran:$op", "$was$id\t${raw.replace("\n", " ").replace("\t", " ")}\n") }
+    s.device_got(op, id, ok, raw)
+    if left.is_empty() { let _ = s.pages.settings.data.remove("run:$op"); let bad = s.run_bad(op); s.device_over(op, bad) } else { s.pages.settings.data.insert("run:$op", std.text.join(left, " ")) }
+}
+
+/// The machines that refused the last time, by id, with why.
+pub fn App.run_bad(s: App, op: str) -> Vec<(str, str)> {
+    let told: Vec<(str, str)> = []
+    for l in s.set_data("ran:$op").split("\n") { if !l.is_empty() { told.push((field_of(l, 0), field_of(l, 1))) } }
+    // In the order of the page, not of the answers.
+    let out: Vec<(str, str)> = []
+    for p in s.spots() { for (id, why) in told { if id == p.id { out.push((id.clone(), why.clone())) } } }
+    out
+}
+
+pub fn App.spot_label(s: App, id: str) -> str { for p in s.spots() { if p.id == id { return p.label.clone() } }; id.clone() }
+
+// The choice above the page
+
+pub fn App.spot_word(s: App) -> str { let on = s.spot_on(); if on == "*" { "All environments" } else { s.spot_label(on) } }
+
+pub fn App.v_spot_menu(s: App) -> str {
+    let on = s.spot_on()
+    let all = s.spots()
+    let rows = "${v_choice("set-across", "*", on == "*", "<span class=\"flex items-center gap-2\">${icon("layers", "size-3.5 shrink-0")}<span class=\"truncate\">All environments</span></span>")}<div role=\"separator\" class=\"mx-2 my-1 h-px bg-border\"></div>"
+    for p in all {
+        let about = if all.len() < 2 || p.about.is_empty() || p.label.ends_with(p.about) { "" } else { "<span dir=\"ltr\" class=\"truncate text-xs text-muted-foreground\">${esc(p.about)}</span>" }
+        rows.push(v_choice("set-across", p.id, on == p.id, "<span class=\"flex items-center gap-2\">${icon("laptop", "size-3.5 shrink-0")}<span class=\"flex min-w-0 flex-1 flex-col\"><span class=\"truncate\" dir=\"auto\">${esc(p.label)}</span>$about</span>${if p.up { "" } else { "<span class=\"shrink-0 text-xs text-muted-foreground\">Offline</span>" }}</span>"))
+    }
+    s.v_choices(rows, all.len().to_i64() * 44 + 60).replace("right:${s.kit.wide - s.kit.x - s.kit.w}px", "left:${s.kit.x}px")
+}
