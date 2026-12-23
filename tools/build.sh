@@ -2,7 +2,10 @@
 # Builds dist/, the folder T3 Code loads with View > Use Custom Frontend. OUT names another folder, DB another compiler store.
 set -e
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.blood/bin:/opt/homebrew/opt/lld/bin:$PATH" BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang
+export PATH="$HOME/.blood/bin:/opt/homebrew/opt/lld/bin:$PATH" BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm/bin/clang}"
+# On Linux: the clang on the PATH, and Rust's own wasm-ld when no lld is installed.
+[ -x "$BLOOD_CC" ] || BLOOD_CC=$(command -v clang) || { echo "clang is missing" >&2; exit 1; }
+command -v wasm-ld >/dev/null || for d in "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld; do [ ! -x "$d/wasm-ld" ] || PATH="$d:$PATH"; done
 out="${OUT:-dist}"
 mkdir -p "$out/.new"
 blood ${DB:+--db "$DB"} build hemo --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/hemo.wasm" "$@"
