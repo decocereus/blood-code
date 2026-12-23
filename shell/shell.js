@@ -1,7 +1,11 @@
 // Moves bytes between Blood and the browser. What is sent, shown or kept is decided in Blood.
 const SVG = 'http://www.w3.org/2000/svg'
 export async function boot(wasm, { root, send, on = {} }) {
-  const { instance } = await WebAssembly.instantiate(wasm, {}), x = instance.exports, h = x.hemo_open()
+  const { instance } = await WebAssembly.instantiate(wasm, {}), x = { ...instance.exports }
+  // Once Blood stopped, what it holds can not be trusted: nothing calls it again, and `on.dead` puts a new copy in its place.
+  let dead = false
+  for (const k in x) if (k.startsWith('hemo_')) { const f = x[k]; x[k] = (...a) => { if (dead) return 0; try { return f(...a) } catch (e) { if (!dead) { dead = true; on.dead?.(e) } return 0 } } }
+  const h = x.hemo_open()
   const enc = new TextEncoder(), dec = new TextDecoder(), nodes = new Map([[1, root]]), stats = { frames: 0, ms: 0, max: 0, patches: 0 }
   const alloc = n => x.blood_alloc(n || 1, 16) >>> 0, free = (p, n) => x.blood_free(p, n || 1)
   const give = (fn, s) => { const b = typeof s === 'string' ? enc.encode(s) : s, p = alloc(b.length); new Uint8Array(x.memory.buffer).set(b, p); try { return fn(h, p, b.length) } finally { free(p, b.length) } }
@@ -33,6 +37,6 @@ export async function boot(wasm, { root, send, on = {} }) {
   return {
     stats, nodes, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.hemo_start, nonce)), tick: () => timed(() => x.hemo_tick(h, Date.now(), -new Date().getTimezoneOffset())),
     event: (name, id = '', value = '') => timed(() => give(x.hemo_event, `${name}\n${id}\n${value}`)),
-    frame: s => { if (!timed(() => give(x.hemo_frame, s))) on.E?.('bad frame ' + String(s).slice(0, 200)) },
+    frame: s => { if (!dead && !timed(() => give(x.hemo_frame, s))) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)) },
   }
 }

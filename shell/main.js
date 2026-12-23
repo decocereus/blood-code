@@ -44,7 +44,19 @@ const on = {
 // Served by a T3 server, the page is that server's own: its addresses and its sign-in.
 if (await served()) usePaths()
 const front = page.front.name, guest = front === 'guest' ? await import('./guest.js') : undefined
-const app = window.hemo = await boot(await (await fetch('./hemo.wasm')).arrayBuffer(), { root: document.getElementById('root'), send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
+const wasm = await (await fetch('./hemo.wasm')).arrayBuffer(), root = document.getElementById('root')
+let app, over = false
+// Blood stopped: what was being written goes where the next page looks for it, and a new copy of the app draws the page that says so.
+on.dead = e => {
+  over = true; const s = ws, d = draft(), text = (d?.value ?? d?.innerText ?? '').trim(), [, id, thread = ''] = hash().split('?')[0].split('/'); ws = undefined; s?.close(); clearTimeout(timer); errors.push(e)
+  if (text && id) try { const k = 'blood:unsent'; localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${thread}`]: text })) } catch { }
+  const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
+  setTimeout(async () => {
+    root.replaceChildren(); extra['front-reload'] = () => location.reload()
+    app = window.hemo = await boot(wasm, { root, send: () => { }, on: { ...on, dead: undefined } }); app.event('front', 'broken', JSON.stringify({ why: 'Blood Code stopped because of an error.', report, usual: String(bridge?.isCustomFrontend?.() === true), kept: String(!!(text && id)) }))
+  })
+}
+app = window.hemo = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
 const stick = f => { const end = near(); f(); if (end) bottom() }
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 async function look() {
@@ -81,11 +93,13 @@ document.addEventListener('keydown', e => {
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
 let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
 async function pick() {
+  if (over) return
   list = await machines(); const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
   at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
 }
 async function connect() {
+  if (over) return
   clearTimeout(timer); let mine
   try {
     await pick(); if (!at) return; mine = at; app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
