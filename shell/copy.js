@@ -30,6 +30,7 @@ const write = async all => {
 extra['copy-out'] = async v => {
   const o = JSON.parse(v); if (!o.text) return
   const bad = await write(kinds(o.text, o.chip))
-  if (bad) window.hemo.event('menu-uncopied', o.wrong, bad === 'gone' ? `Clipboard API is unavailable while copying ${o.what}.` : `Failed to copy ${o.what} to the clipboard.`)
+  if (bad) window.hemo.event('menu-uncopied', o.wrong, o.short ? '' : bad === 'gone' ? `Clipboard API is unavailable while copying ${o.what}.` : `Failed to copy ${o.what} to the clipboard.`)
+  else if (o.then) window.hemo.event(o.then, o.of)
   else if (o.done) window.hemo.event('menu-copied', o.done, o.note)
 }

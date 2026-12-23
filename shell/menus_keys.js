@@ -56,7 +56,7 @@ addEventListener('popstate', () => {
   try { if (find('[data-r=layer]')?.firstElementChild) app.event('layer-close'); app.event('menus-walk', thread, page) } finally { walks = false }
 })
 Object.assign(extra, {
-  undo,
+  undo, spelled,
   'key-table': v => { table = new Set(v.split('\n').filter(Boolean)) },
   'key-did': c => { did = c },
   'key-do': what => queueMicrotask(() => { if (what === 'sidebar') extra.sidebar?.(); else if (what === 'back') history.back(); else history.forward() }),

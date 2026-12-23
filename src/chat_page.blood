@@ -1,0 +1,405 @@
+/// Pages an agent draws into the thread with T3 Code's html_render, and words it sends with send_to_user while it works. shell/chat_page.js
+/// holds the sandboxed frame and passes on what it says; how tall it is, its colours, and what it may do here is decided in this file.
+namespace hemo
+
+/// A page as its call says it. `highs` is how tall the server found it at some widths, narrowest first.
+pub struct HtmlPage { id: str, title: str, high: i64, highs: Vec<(i64, i64)> }
+
+/// What one page reported. `inner` is how tall it is (0 before it said so); the rest finds a page that chases its own frame.
+pub struct PageSize { frame: str, inner: i64, way: i64, flips: Vec<i64>, held: i64 }
+
+/// `urls` has each page's address and when it ends, "!" for one the server refused. `big` is the item on show in the large window, `zoom` in
+/// quarters, `whole` once that page came in full, and `back` while a picture of it stands in front.
+pub struct PageIn {
+    sizes: Map<str, PageSize>, wide: i64, urls: Map<str, (str, i64)>, opening: str, big: str, zoom: i64, whole: bool, back: bool, link: u64
+    look: str, keys: str, mac: bool, used: bool
+}
+
+pub fn PageIn.new() -> PageIn { PageIn { sizes: Map.new(), wide: 728, urls: Map.new(), opening: "", big: "", zoom: 4, whole: false, back: false, link: 0, look: "", keys: "", mac: true, used: false } }
+
+priv const PAGE_LOW: i64 = 80
+priv const PAGE_HIGH: i64 = 2000
+/// Where fitting the frame to the live page ends.
+priv const PAGE_FIT: i64 = 20000
+priv const PAGE_COLUMN: i64 = 728
+
+priv fn page_clamp(n: i64, most: i64) -> i64 { if n < PAGE_LOW { PAGE_LOW } else if n > most { most } else { n } }
+
+/// A number in JSON as a whole one, or nothing when it is no number.
+priv fn page_number(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() || !("-0123456789".contains(t[0..1])) { return .None }
+    let cut = t.find(".") ?? return .Some(t.parse_i64() ?? 0)
+    let n = t[0..cut].clone().parse_i64() ?? 0
+    .Some(if cut + 1 < t.len() && t.byte(cut + 1) >= '5' && n >= 0 { n + 1 } else { n })
+}
+
+/// Whether this is T3 Code's own tool of that name. OpenCode reports what a script of its called as one item.
+priv fn page_tool(raw: str, tool: str) -> bool { let name = json_text(raw, "toolName"); name == "execute" || tw_tool(name) == tool }
+
+/// The page a finished call made.
+pub fn html_page(raw: str) -> Option<HtmlPage> {
+    if !raw.contains("\"htmlRender\"") || !page_tool(raw, "html_render") { return .None }
+    let out = json_at(raw, "output")
+    let r = json_at(out, "htmlRender")
+    let id = json_text(r, "attachmentId")
+    let .Some(high) = page_number(json_at(r, "height")) else { return .None }
+    if json_at(out, "isError") == "true" || id.is_empty() || id.len() > 256 || !json_at(r, "title").starts_with("\"") { return .None }
+    let title = first_letters(json_text(r, "title").trim(), 200)
+    let highs: Vec<(i64, i64)> = []
+    let all = json_each(json_at(r, "heights"))
+    if all.len() <= 24 {
+        for (_, e) in all {
+            let two = [x.clone() for (_, x) in json_each(e)]
+            if two.len() != 2 || two[0].contains(".") { highs = []; break }
+            let (w, h) = (page_number(two[0]) ?? 0, page_number(two[1]) ?? -1)
+            if w < 1 || w > 10000 || h < 0 { highs = []; break }
+            highs.push((w, page_clamp(h, PAGE_HIGH)))
+            let at = highs.len() - 1
+            while at > 0 && highs[at - 1].0 > highs[at].0 { let low = highs[at - 1]; highs[at - 1] = highs[at]; highs[at] = low; at -= 1 }
+        }
+    }
+    .Some(HtmlPage { id, title: if title.is_empty() { "HTML" } else { title }, high: page_clamp(high, PAGE_HIGH), highs })
+}
+
+priv fn first_letters(t: str, most: u64) -> str { let (out, n) = ("", 0u64); for c in t.chars() { if n == most { break }; out.push_char(c); n += 1 }; out }
+
+/// The words send_to_user showed.
+pub fn sent_words(raw: str) -> str {
+    if !raw.contains("\"sentMessage\"") || !page_tool(raw, "send_to_user") { return "" }
+    let out = json_at(raw, "output")
+    let words = json_text(out, "sentMessage")
+    if json_at(out, "isError") == "true" || words.trim().is_empty() || words.len() > 16000 { "" } else { words }
+}
+
+/// Pages and words of their own stand in the thread like an answer: a folded turn keeps them in sight.
+pub fn page_fact(raw: str, status: str) -> Option<Fact> {
+    let act = if html_page(raw) is .Some(_) { "page" } else if !sent_words(raw).is_empty() { "sent" } else { return .None }
+    .Some(Fact { sort: .Alone, icon: "", tone: "", label: "", after: "", action: act, object: "", names: "", opens: false, status: status.clone(), raw: raw.clone() })
+}
+
+/// How tall the server found the page at this width: the taller of the widths next to it, as a page may change its order in between.
+priv fn page_found(highs: Vec<(i64, i64)>, wide: i64) -> i64 {
+    for i in 0..highs.len() { if highs[i].0 >= wide { let low = if highs[i].0 == wide || i == 0 { i } else { i - 1 }; return std.num.max(highs[low].1, highs[i].1) } }
+    highs[highs.len() - 1].1
+}
+
+/// The frame is as tall as the page, so nothing scrolls in it. What the live page says comes before what the agent asked for.
+pub fn page_high(p: HtmlPage, wide: i64, inner: i64) -> i64 {
+    if inner > 0 { return page_clamp(inner, PAGE_FIT) }
+    if p.highs.is_empty() { return p.high }
+    let most = if page_found(p.highs, PAGE_COLUMN) > p.high { p.high } else { PAGE_HIGH }
+    page_clamp(std.num.min(most, page_found(p.highs, wide)), PAGE_HIGH)
+}
+
+/// A page that sizes itself by its frame can chase it for ever. After four turns within a second it keeps the taller of the last two.
+pub fn PageSize.follow(mut z: PageSize, said: i64, now: i64) {
+    if z.held > 0 { return }
+    let high = page_clamp(said, PAGE_FIT)
+    let way: i64 = if z.inner == 0 || high == z.inner { 0 } else if high > z.inner { 1 } else { -1 }
+    let last = z.inner
+    z.inner = high
+    if way != 0 && way == -z.way {
+        z.flips = [t for t in z.flips if now - t < 1000]
+        z.flips.push(now)
+        if z.flips.len() >= 4 { z.held = std.num.max(high, last); z.inner = z.held }
+    }
+    if way != 0 { z.way = way }
+}
+
+priv fn page_file(title: str) -> str {
+    let out = ""
+    let gap = false
+    for c in title.chars() { let n = c.to_u64(); if n <= 32 || (n >= 127 && n < 160) || n == 34 || n == 42 || n == 47 || n == 58 || n == 60 || n == 62 || n == 63 || n == 92 || n == 124 { gap = true } else { if gap && !out.is_empty() { out.push(" ") }; gap = false; out.push_char(c) } }
+    let name = first_letters(out, 120).trim().clone()
+    "${if name.is_empty() { "Page" } else { name }}.html"
+}
+
+priv fn App.html_at(s: App, item: str) -> Option<HtmlPage> { let .Some(f) = s.talk.facts.get_view(item) else { return .None }; if f.action == "page" { html_page(f.raw) } else { .None } }
+
+/// The colours a page is given, by the names of this page's own: the first is the page's, the second ours.
+priv const PAGE_HUES: str = "background background|foreground foreground|muted muted|muted-foreground muted-foreground|card card|card-foreground foreground|popover popover|popover-foreground foreground|secondary secondary|secondary-foreground secondary-foreground|border border|input input|ring ring|primary message-action|primary-foreground message-action-foreground|accent primary|accent-foreground primary-foreground|accent-surface accent|accent-surface-foreground accent-foreground|destructive destructive|destructive-foreground destructive-foreground|destructive-surface error-surface|warning warning|warning-foreground warning-foreground|warning-surface warning-surface|code-background code-background|code-foreground code-foreground"
+
+priv fn page_rgb(t: str) -> Option<Rgb> {
+    if !t.starts_with("#") || t.len() < 7 { return .None }
+    let low = lower(t)
+    .Some(Rgb { r: hex_pair(low[1..3].clone()), g: hex_pair(low[3..5].clone()), b: hex_pair(low[5..7].clone()) })
+}
+
+/// `ink` moved toward white or black until a line drawn with it stands out from the ground (3 to 1).
+pub fn page_line(ink: str, ground: str) -> str {
+    let .Some(a) = page_rgb(ink) else { return ink.clone() }
+    let .Some(b) = page_rgb(ground) else { return ink.clone() }
+    let on: Vec<f64> = [luminance(b)]
+    if ratio_to(luminance(a), on) >= 3.0 { return ink.clone() }
+    let to = if ratio_to(1.0, on) >= ratio_to(0.0, on) { 255.0 } else { 0.0 }
+    let c = a
+    for step in 1..21 {
+        let k = step.to_f64() / 20.0
+        c = Rgb { r: (a.r + (to - a.r) * k + 0.5).to_u64().to_f64(), g: (a.g + (to - a.g) * k + 0.5).to_u64().to_f64(), b: (a.b + (to - a.b) * k + 0.5).to_u64().to_f64() }
+        if ratio_to(luminance(c), on) >= 3.0 { break }
+    }
+    hex_rgb(c)
+}
+
+/// Names of fonts the reader chose, in front of the usual ones.
+pub fn page_fonts(own: str, usual: str) -> str {
+    let out = ""
+    for f in own.split(",") {
+        let name = f.replace("\"", "").replace("'", "").trim().clone()
+        if name.is_empty() { continue }
+        let plain = true
+        for i in 0..name.len() { let c = name.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || (i > 0 && c >= '0' && c <= '9')) { plain = false } }
+        out.push(if plain { "$name, " } else { "\"${name.replace("\\", "")}\", " })
+    }
+    "$out$usual"
+}
+
+/// The theme for a page, as JSON. `seen` is `{"dark":…,"hues":{name: "#rrggbb"}}` with our own names.
+pub fn App.page_theme(s: App, seen: str) -> str {
+    let dark = json_at(seen, "dark") == "true"
+    let hues = json_at(seen, "hues")
+    let list: Vec<(str, str)> = []
+    let ground = json_text(hues, "background")
+    let accent = page_line(json_text(hues, "primary"), ground)
+    for l in PAGE_HUES.split("|") {
+        let cut = l.find(" ") ?? continue
+        let hue = if l.starts_with("accent ") { accent.clone() } else { json_text(hues, l[cut + 1..l.len()]) }
+        if !hue.is_empty() { list.push((l[0..cut].clone(), hue)) }
+    }
+    let more = if dark { "success #10b981|success-foreground #34d399|info #3b82f6|info-foreground #60a5fa|chart-2 #2dd4bf|chart-3 #fbbf24|chart-4 #c084fc|chart-5 #fb7185|chart-6 #a3e635" } else { "success #10b981|success-foreground #047857|info #3b82f6|info-foreground #1d4ed8|chart-2 #0d9488|chart-3 #d97706|chart-4 #9333ea|chart-5 #e11d48|chart-6 #65a30d" }
+    for l in more.split("|") { let cut = l.find(" ") ?? continue; list.push((l[0..cut].clone(), l[cut + 1..l.len()].clone())) }
+    list.push(("chart-1", accent))
+    list.push(("radius", "0.625rem"))
+    list.push(("font-sans", page_fonts(s.set_text("d:fontFamilySans"), "-apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif")))
+    list.push(("font-mono", page_fonts(s.set_text("d:fontFamilyCode"), "\"SF Mono\", \"SFMono-Regular\", Menlo, Consolas, \"Liberation Mono\", monospace")))
+    "{\"appearance\":\"${if dark { "dark" } else { "light" }}\",\"variables\":{${joined(["${quote("--$k")}:${quote(v)}" for (k, v) in list], ",")}}}"
+}
+
+// Keys
+
+/// Commands a page may pass on. A page can make up a key press, so nothing that types, sends or deletes is among them.
+priv const PAGE_KEYS: str = "commandPalette.toggle filePicker.toggle projectSearch.toggle chat.find preview.find sidebar.toggle rightPanel.toggle rightPanel.toggleMaximized threadPanel.toggle terminal.toggle preview.toggle navigation.back navigation.forward thread.previous thread.next"
+
+priv fn page_command(c: str) -> bool { one_of(PAGE_KEYS, c) || c.starts_with("thread.jump.") || c.starts_with("modelPicker.jump.") }
+
+priv fn page_last(key: str) -> str { if key.ends_with("+") { "+" } else { key[(key.rfind("+") ?? std.u64.MAX).wrapping_add(1)..key.len()].clone() } }
+
+/// `{"shortcuts":[…],"blocked":[…]}` as the page's own script wants it.
+pub fn App.page_shortcuts(s: App) -> str {
+    let may: Vec<str> = []
+    let not: Vec<str> = []
+    for r in s.menus.keys.rules {
+        let key = key_same(r.key, s.talk.page.mac)
+        let last = page_last(key)
+        let mods = "+${key[0..key.len() - last.len()]}"
+        let one = "{\"key\":${quote(if last == "esc" { "escape" } else if last == "space" { " " } else { last })},\"metaKey\":${yes(mods.contains("+meta+"))},\"ctrlKey\":${yes(mods.contains("+ctrl+"))},\"shiftKey\":${yes(mods.contains("+shift+"))},\"altKey\":${yes(mods.contains("+alt+"))}}"
+        if !page_command(r.command) { not.push(one) } else if (mods.contains("+meta+") || mods.contains("+ctrl+")) && !may.contains(one) { may.push(one) }
+    }
+    "{\"shortcuts\":[${joined(may, ",")}],\"blocked\":[${joined(not, ",")}]}"
+}
+
+/// Whether a press a page passed on may do its work here. `named` is the key when it is no letter: it has to be the shortcut's own, not only its place on the board.
+pub fn App.page_press(s: App, named: str, keys: str) -> bool {
+    let (fits, right) = (false, named.is_empty())
+    for k in keys.split("\n") {
+        for r in s.menus.keys.rules {
+            if k.is_empty() || key_same(r.key, s.talk.page.mac) != k { continue }
+            if !page_command(r.command) { return false }
+            if !k.contains("meta+") && !k.contains("ctrl+") { continue }
+            fits = true
+            if page_last(k) == named { right = true }
+        }
+    }
+    fits && right
+}
+
+// The row and the large window
+
+/// A round glass button, and those on the dark ground of the large window.
+priv fn page_look(size: str, look: str) -> str {
+    let c = css("ghost:$size")
+    let from = c.find(" [--control-icon-color") ?? return c
+    let end = c.find_from("]:bg-accent", from) ?? return c
+    "${c[0..from]} $look${c[end + 11..c.len()]}"
+}
+
+priv const PAGE_GLASS: str = "surface-glass [--control-icon-color:var(--contrast-muted-foreground)] rounded-full border-border/60 text-foreground shadow-sm before:rounded-full [:hover,[data-pressed]]:border-border"
+priv const OVERLAY: str = "border-transparent bg-black/70 text-white/65 [:hover,[data-pressed]]:bg-black/90"
+priv const SHUTS: str = "[--control-icon-color:currentColor] border-transparent bg-black/65 text-white shadow-sm ring-1 ring-white/20 [:hover,[data-pressed]]:bg-black/80 focus-visible:ring-white"
+
+priv fn page_button(size: str, look: str, act: str, id: str, name: str, more: str, body: str) -> str { "<button type=\"button\" class=\"${esc(page_look(size, look))}\" data-slot=\"button\" data-act=\"$act\" data-id=\"${esc(id)}\" aria-label=\"$name\" $more>$body</button>" }
+
+priv fn page_frame(p: HtmlPage, item: str, big: bool) -> str {
+    let hues = joined([l[(l.find(" ") ?? 0) + 1..l.len()].clone() for l in PAGE_HUES.split("|")], " ")
+    "<x-html-page class=\"block size-full\" data-k=\"page:${if big { "big:" } else { "" }}${esc(p.id)}\" data-item=\"${esc(item)}\" data-title=\"${esc(p.title)}\" data-hues=\"$hues\"${if big { " data-big=\"\"" } else { "" }}></x-html-page>"
+}
+
+pub fn App.v_html_page(s: App, item: str) -> str {
+    let .Some(p) = s.html_at(item) else { return "" }
+    let calm = s.calm()
+    // What stands on another machine cannot be asked for from here.
+    if calm && s.connect.front.name != "guest" { return "<p class=\"text-xs text-muted-foreground\">Open this thread on ${esc(s.connect.far.now.label)} to see this visual.</p>" }
+    let inner = if s.talk.page.sizes.get_view(p.id) is .Some(z) { z.inner } else { 0 }
+    let bad = if s.talk.page.urls.lookup(p.id) is .Some((u, _)) { u == "!" } else { false }
+    let body = if bad { "<p class=\"flex size-full items-center justify-center text-muted-foreground text-xs\">Unable to load ${esc(p.title)}</p>" } else { "${page_frame(p, item, false)}${if calm { "" } else { "<div class=\"absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100\">${page_button("icon-xs", PAGE_GLASS, "talk-page-open", item, "Open full screen", "data-work-peek=\"say Open full screen\" data-work-side=\"left\"", icon("maximize-2", "size-3.5"))}</div>" }}" }
+    "<div class=\"html-preview-lane min-w-0 px-1\"><div class=\"group/html-render relative\" style=\"height:${page_high(p, s.talk.page.wide, inner)}px\">$body</div></div>"
+}
+
+pub fn v_sent_words(words: str) -> str { "<div class=\"min-w-0 px-1 py-0.5\"><h3 class=\"sr-only select-none\">Blood Code</h3><div data-thread-find-text=\"true\"><div class=\"chat-markdown w-full min-w-0 [overflow-wrap:anywhere] [word-break:break-word] text-sm leading-relaxed text-foreground/[calc(90%+var(--appearance-contrast-boost)/10)]\">${render_reply(words, words)}</div></div></div>" }
+
+/// The page over everything else, at most as wide as the server measures one, with its own zoom.
+pub fn App.v_html_big(s: App) -> str {
+    let item = s.talk.page.big.clone()
+    let .Some(p) = s.html_at(item) else { return "" }
+    let z = s.talk.page.zoom
+    let inner: i64 = if s.talk.page.sizes.get_view("big") is .Some(k) { k.inner } else { 0 }
+    let wide = s.talk.page.sizes_wide()
+    let shut = page_button("icon-xs", SHUTS, "layer-close", "", "Close", "", icon("x", "")).replace("relative inline-flex", "inline-flex absolute right-0 -top-10 z-20")
+    let foot = "<div class=\"mt-2 flex min-w-0 items-center justify-center gap-3 text-xs text-white/80\"><span class=\"truncate\" dir=\"auto\">${esc(p.title)}</span><div class=\"flex shrink-0 items-center gap-1\">${page_button("icon-sm", OVERLAY, "talk-page-out", "", "Zoom out", if z == 2 { "disabled=\"\"" } else { "" }, icon("minus", ""))}${page_button("sm", OVERLAY, "talk-page-fit", "", "Reset zoom", "", "${z * 25}%")}${page_button("icon-sm", OVERLAY, "talk-page-in", "", "Zoom in", if z == 8 { "disabled=\"\"" } else { "" }, icon("plus", ""))}</div></div>"
+    let zoom = match z { 2 => "0.5", 3 => "0.75", 4 => "1", 5 => "1.25", 6 => "1.5", 7 => "1.75", _ => "2" }
+    "<div data-page-big=\"\"><div class=\"fixed inset-0 z-[60] bg-black/75\" data-act=\"layer-close\"></div><div class=\"pointer-events-none fixed inset-0 z-[60] grid grid-rows-1 place-items-center px-4 max-[8rem]:px-0 pb-6 [-webkit-app-region:no-drag]\" style=\"padding-top:calc(var(--native-titlebar-height,0px) + 1.5rem)\"><div role=\"dialog\" aria-modal=\"true\" aria-label=\"Expanded ${esc(p.title)} preview\" class=\"pointer-events-auto relative row-start-1 flex max-h-[92vh] min-h-0 w-auto min-w-0 max-w-[92vw] flex-col overflow-visible border border-transparent text-popover-foreground outline-none\"><div class=\"relative w-[min(92vw,1176px)]\">$shut<div class=\"max-h-[min(86vh,calc(100vh-160px))] scrollbar-gutter-stable overflow-y-auto overscroll-contain rounded-lg bg-background p-4 shadow-2xl ring-1 ring-border/70\"><div data-page-wide=\"\"><div style=\"zoom:$zoom;height:${page_high(p, wide * 4 / z, inner)}px\">${page_frame(p, item, true)}</div></div></div>$foot</div></div></div></div>"
+}
+
+/// How wide the large window's page is. It is kept with what that page reported.
+priv fn PageIn.sizes_wide(p: PageIn) -> i64 { if p.sizes.get_view("big-wide") is .Some(z) { z.inner } else { PAGE_COLUMN } }
+
+// What happens
+
+priv fn App.page_stale(mut s: App) { let ids: Vec<str> = []; for i in s.items { if s.talk.facts.get_view(i.id) is .Some(f) { if f.action == "page" { ids.push(i.id.clone()) } } }; for id in ids { s.stale.push(id.clone()) } }
+
+/// An address lasts a while; one with less than five minutes left is asked for again.
+priv fn App.page_fresh(s: App, id: str) -> str { let .Some((url, ends)) = s.talk.page.urls.lookup(id) else { return "" }; if url == "!" || ends - s.now <= 300000 { "" } else { url.clone() } }
+
+priv fn App.page_ask(mut s: App, p: HtmlPage, item: str) {
+    let what = if s.calm() { "{\"_tag\":\"html-render\",\"itemId\":${quote(item)}}" } else { "{\"_tag\":\"attachment\",\"attachmentId\":${quote(p.id)},\"fileName\":${quote(page_file(p.title))},\"mimeType\":\"text/html\",\"disposition\":\"inline\"}" }
+    let _ = s.ask("talk:page:${p.id}", "assets.createUrl", "{\"resource\":$what}")
+}
+
+priv fn App.page_give(mut s: App, id: str, big: bool) {
+    let .Some((url, _)) = s.talk.page.urls.lookup(id) else { return }
+    s.dom.tell('J', "htmlPage", "{\"id\":${quote(id)},\"big\":${yes(big)},\"url\":${quote(url)}}")
+}
+
+priv fn App.page_open(mut s: App, item: str) {
+    s.talk.page.opening = ""
+    let _ = s.talk.page.sizes.remove("big")
+    s.talk.page.big = item.clone()
+    s.talk.page.zoom = 4
+    s.talk.page.whole = false
+    s.show_layer("talk:page", item)
+}
+
+/// The end of a question for an address.
+pub fn App.page_told(mut s: App, id: str, gave: str) {
+    let url = json_text(gave, "relativeUrl")
+    let opening = s.talk.page.opening.clone()
+    let mine = if s.html_at(opening) is .Some(p) { p.id == id } else { false }
+    if url.is_empty() {
+        if mine { s.talk.page.opening = ""; s.work_tell("Page unavailable\nReconnect to the environment and try again.", "error") } else { s.talk.page.urls.insert(id.clone(), ("!", 0)); s.page_stale() }
+        return
+    }
+    s.talk.page.urls.insert(id.clone(), (url, json_i64(gave, "expiresAt")))
+    if mine { s.page_open(opening) } else { s.page_give(id, false); if s.kit.layer == "talk:page" { s.page_give(id, true) } }
+}
+
+/// `value` of a size is the frame's number, how wide its box is, and how tall its page is or 0.
+pub fn App.page_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !name.starts_with("talk-page-") { return false }
+    match name {
+        "talk-page-look" => { s.talk.page.used = true; s.talk.page.mac = json_at(value, "mac") == "true"; let look = s.page_theme(value); s.talk.page.look = value.clone(); s.dom.tell('J', "htmlPageLook", look) },
+        "talk-page-want" => {
+            let .Some(p) = s.html_at(id) else { return true }
+            if s.page_fresh(p.id).is_empty() { s.page_ask(p, id) } else { s.page_give(p.id, value == "big") }
+        },
+        "talk-page-size" => {
+            let n = [x.parse_i64() ?? 0 for x in value.split(" ")]
+            let .Some(p) = s.html_at(id) else { return true }
+            if n.len() != 4 { return true }
+            let big = n[3] == 1
+            let key: str = if big { "big" } else { p.id.clone() }
+            let frame = "${n[0]}"
+            let was = page_high(p, if big { s.talk.page.sizes_wide() } else { s.talk.page.wide }, if s.talk.page.sizes.get_view(key) is .Some(z) { z.inner } else { 0 })
+            if n[1] > 0 && !big && n[1] != s.talk.page.wide { s.talk.page.wide = n[1]; s.page_stale() }
+            if n[1] > 0 && big { s.talk.page.sizes.insert("big-wide", PageSize { frame: "", inner: n[1], way: 0, flips: [], held: 0 }) }
+            if n[2] > 0 {
+                let z = if s.talk.page.sizes.get_view(key) is .Some(k) { PageSize { frame: k.frame.clone(), inner: k.inner, way: k.way, flips: k.flips.clone(), held: k.held } } else { PageSize { frame: frame.clone(), inner: 0, way: 0, flips: [], held: 0 } }
+                // A frame that is new starts from what its page says, and keeps the height of the last one until then.
+                if z.frame != frame { z = PageSize { frame, inner: 0, way: 0, flips: [], held: 0 } }
+                z.follow(n[2], s.now)
+                let now = z.inner
+                s.talk.page.sizes.insert(key, z)
+                if !big && page_high(p, s.talk.page.wide, now) != was { s.stale.push(id.clone()) }
+            }
+        },
+        "talk-page-whole" => { s.talk.page.whole = true },
+        "talk-page-open" => {
+            let .Some(p) = s.html_at(id) else { return true }
+            if s.page_fresh(p.id).is_empty() { s.talk.page.opening = id.clone(); s.page_ask(p, id) } else { s.page_open(id) }
+        },
+        "talk-page-out" => { if s.talk.page.zoom > 2 { s.talk.page.zoom -= 1 } },
+        "talk-page-in" => { if s.talk.page.zoom < 8 { s.talk.page.zoom += 1 } },
+        "talk-page-fit" => { s.talk.page.zoom = 4 },
+        "talk-page-key" => { if s.page_press(id, value) { s.dom.tell('J', "htmlPageKey", "") } },
+        "talk-page-link" => { if is_web(value) { if s.calm() || id == "out" { s.dom.tell('J', "panel-url", value) } else if s.set_raw("d:pullRequestLinksOpenInApp") == "false" || !s.desk_pull(value) { s.link_go(value, false) } } },
+        "talk-page-pics" => s.page_pics(value),
+        _ => {},
+    }
+    true
+}
+
+/// Whether a page may show this in the viewer: a web address, or a picture in the address itself.
+pub fn page_pic(src: str) -> bool {
+    let low = lower(src[0..std.num.min(src.len(), 64)].clone())
+    if low.starts_with("https://") || low.starts_with("http://") { return true }
+    if !low.starts_with("data:") { return false }
+    let end = std.num.min(low.find(";") ?? low.len(), low.find(",") ?? low.len())
+    if end == low.len() { return false }
+    let kind = low[5..end].trim().clone()
+    kind.starts_with("image/") || kind.is_empty() || one_of("application/octet-stream binary/octet-stream application/unknown", kind)
+}
+
+/// Shows the picture that was pressed in a page, with the others of that page before and after it.
+priv fn App.page_pics(mut s: App, raw: str) {
+    let src = json_text(raw, "src")
+    if !src.is_char_boundary(std.num.min(src.len(), 64)) || !page_pic(src) { return }
+    let list: Vec<(str, str)> = []
+    let at = std.u64.MAX
+    let want = json_text(raw, "index")
+    let i: u64 = 0
+    for (_, x) in json_each(json_at(raw, "images")) {
+        let one = json_text(x, "src")
+        if one.is_char_boundary(std.num.min(one.len(), 64)) && page_pic(one) { if "$i" == want && one == src { at = list.len() }; list.push((one, json_text(x, "name"))) }
+        i += 1
+    }
+    if at == std.u64.MAX { list = [(src, json_text(raw, "name"))]; at = 0 }
+    s.media.list = []
+    s.media.names = []
+    for (one, name) in list {
+        let key = "page ${short_key(one)}"
+        if !s.media.keys.contains(key) { s.media.keys.insert(key.clone(), s.media.all.len()); s.media.all.push(Asset.own(one, name)) }
+        s.media.list.push(key)
+        let said = first_letters(name.trim(), 200)
+        s.media.names.push(if said.is_empty() { "Image" } else { said })
+    }
+    s.media.at = at
+    s.media.menu = ""
+    s.media.told = ""
+    s.talk.page.back = s.kit.layer == "talk:page"
+    s.show_layer("media:view", s.media.list[at].clone())
+}
+
+/// Runs with every paint: the keys a page may pass on, and what waits for a connection that is back.
+pub fn App.page_paint(mut s: App) {
+    if s.talk.page.back && s.kit.layer.is_empty() { s.talk.page.back = false; let item = s.talk.page.big.clone(); s.page_open(item) } else if s.kit.layer != "media:view" { s.talk.page.back = false }
+    if !s.talk.page.used { return }
+    let keys = s.page_shortcuts()
+    if keys != s.talk.page.keys { s.talk.page.keys = keys.clone(); s.dom.tell('J', "htmlPageKeys", keys) }
+    if s.talk.page.link == s.shell { return }
+    s.talk.page.link = s.shell
+    let bad: Vec<str> = []
+    for k in s.talk.page.urls.keys() { if s.talk.page.urls.lookup(k) is .Some((u, _)) { if u == "!" { bad.push(k.clone()) } } }
+    for k in bad { let _ = s.talk.page.urls.remove(k) }
+    if !bad.is_empty() { s.page_stale() }
+    if s.kit.layer == "talk:page" && !s.talk.page.whole { let item = s.talk.page.big.clone(); if s.html_at(item) is .Some(p) { s.page_ask(p, item) } }
+}

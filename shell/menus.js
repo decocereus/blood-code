@@ -42,9 +42,13 @@ let sent
 export { held, shrink, take }
 document.addEventListener('paste', e => { if (e.target.closest?.('[data-input=draft]') && e.clipboardData.files.length && !carries(e.clipboardData)) { e.preventDefault(); hold(e.clipboardData.files) } }, true)
 const files = e => e.dataTransfer?.types.includes('Files'), over_ = on => find('[data-chat-composer-surface]')?.classList[on ? 'add' : 'remove']('bg-accent/45', 'ring-1', 'ring-inset', 'ring-primary/70')
-document.addEventListener('dragover', e => { if (files(e)) { e.preventDefault(); over_(true) } })
-document.addEventListener('dragleave', e => { if (!e.relatedTarget) over_(false) })
-document.addEventListener('drop', e => { if (files(e)) { e.preventDefault(); over_(false); hold(e.dataTransfer.files) } })
+// Files over the message box light it up; anywhere else over the conversation a frame says where they go.
+const veil = on => { const box = find('[data-chat-canvas]'), had = find('[data-chat-workspace-drop-overlay]'); if (!on) return had?.remove(); if (box && !had) { const e = document.createElement('div'); e.innerHTML = DROP; box.append(e.firstElementChild) } }
+const DROP = '<div class="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary/60 bg-primary/[0.035]" data-chat-workspace-drop-overlay="true"><div role="status" class="flex items-center gap-2 rounded-full border border-primary/25 bg-background/95 px-4 py-2.5 text-sm font-medium text-foreground shadow-lg"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-paperclip size-4 text-primary" aria-hidden="true"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"></path></svg>Drop files to attach</div></div>'
+const lit = e => { const on = e && e.target.closest?.('[data-chat-composer-surface]'); over_(!!on); veil(!!e && !on && !!e.target.closest?.('[data-chat-canvas]')) }
+document.addEventListener('dragover', e => { if (files(e)) { e.preventDefault(); lit(e) } })
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) lit() })
+document.addEventListener('drop', e => { if (files(e)) { e.preventDefault(); lit(); hold(e.dataTransfer.files) } })
 const draft = () => find('[data-input=draft]')
 const caret = edited => {
   const p = pen(); if (!p || document.activeElement !== draft()) return; const { start, end } = p.range(); if (start !== end) return

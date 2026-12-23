@@ -35,7 +35,8 @@ const look = () => {
   const top = s.getBoundingClientRect(), turns = [...list.querySelectorAll('[data-message-role=user]')]
   let a = -1, b = -1; turns.forEach((e, i) => { const r = e.getBoundingClientRect(), end = turns[i + 1]?.getBoundingClientRect().top ?? list.getBoundingClientRect().bottom; if (end > top.top + 52 && r.top < top.bottom - 140) { if (a < 0) a = i; b = i } })
   const lane = list.querySelector('.chat-content-lane'), left = lane ? Math.round(lane.getBoundingClientRect().left + parseFloat(getComputedStyle(lane).paddingLeft) - top.left) : 0
-  const gone = s.scrollHeight - s.scrollTop - s.clientHeight, said = [a, b, moved && gone > 40 ? 1 : 0, left].join(' ')
+  let now = -1; turns.forEach((e, i) => { const r = e.getBoundingClientRect(); if (r.top < top.bottom - 140 && (now < 0 || turns[now].getBoundingClientRect().bottom <= top.top + 52)) now = i })
+  const gone = s.scrollHeight - s.scrollTop - s.clientHeight, said = [a, b, moved && gone > 40 ? 1 : 0, left, Math.round(find('[data-map-rail]')?.offsetHeight ?? 0), now, gone <= 40 ? 1 : 0].join(' ')
   if (gone <= 40) moved = false
   if (said !== told) app.event('talk-seen', '', told = said)
   if (s.scrollTop < 400 && moved) app.event('talk-older')
@@ -57,8 +58,22 @@ document.addEventListener('keydown', e => { if (/^(Page|Home|Arrow(Up|Down))/.te
 // The map follows the pointer; a press goes to that turn.
 let over = -1
 const at = e => { const m = e.target.closest?.('[data-talk-map]'); if (!m) return -1; const r = m.getBoundingClientRect(), n = +m.dataset.talkMap; return Math.max(0, Math.min(n - 1, Math.round((e.clientY - r.top) / r.height * (n - 1)))) }
-document.addEventListener('pointermove', e => { const i = at(e); if (i !== over) app.event('talk-over', '', String(over = i)) })
-document.addEventListener('click', e => { const i = at(e); if (i >= 0) { moved = true; app.event('talk-goto', '', String(i)) } })
+// A button held down before it came here selects text, which the map leaves alone.
+let held = false
+const part = t => t?.closest?.('[data-map-part]')?.dataset.mapPart ?? ''
+document.addEventListener('pointermove', e => { if (e.buttons && !held) return; const i = at(e); if (i !== over) app.event('talk-over', '', String(over = i)) })
+document.addEventListener('mousedown', e => { held = !!part(e.target); if (held) e.preventDefault() })
+document.addEventListener('mouseup', () => { held = false })
+document.addEventListener('mouseover', e => { const p = part(e.target); if (p !== part(e.relatedTarget)) app.event('talk-map-hot', p) })
+document.addEventListener('focusin', e => { const p = part(e.target); if (p) app.event('talk-map-on', p, e.target.matches(':focus-visible') ? '1' : '') })
+document.addEventListener('focusout', e => { if (part(e.target) && !part(e.relatedTarget)) { app.event('talk-map-on', ''); over = -1 } })
+document.addEventListener('keydown', e => {
+  if (part(e.target) !== 'rail' || (e.key === 'Escape' && (!find('[data-map-card]') || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) || !/^(Arrow(Up|Down)|Home|End|Enter|Escape| )$/.test(e.key)) return
+  e.preventDefault(); e.stopPropagation(); if (/Enter| /.test(e.key)) moved = true; app.event('talk-map-key', '', e.key === ' ' ? 'Enter' : e.key)
+}, true)
+document.addEventListener('click', e => { if (e.target.closest?.('[data-act=talk-map-step]')) moved = true; const i = at(e); if (i >= 0) { moved = true; app.event('talk-goto', '', String(i)) } })
+// The map lies over the conversation, which goes on scrolling under it.
+document.addEventListener('wheel', e => { if (e.target.closest?.('[data-map-rail]') && !e.ctrlKey) { moved = true; scroller()?.scrollBy({ top: e.deltaMode ? e.deltaY * 16 : e.deltaY, behavior: 'instant' }) } }, { passive: true })
 // Another machine is in use: what it was told about the page is told again.
 hello.push(() => { base = told = ''; look() })
 

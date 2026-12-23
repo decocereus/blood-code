@@ -147,6 +147,7 @@ const peekShow = html => {
   peek.style.left = Math.max(pad, Math.min(x, innerWidth - pad - w)) + 'px'; peek.style.top = Math.max(pad, Math.min(y, innerHeight - pad - h)) + 'px'
   if (fresh) { box.setAttribute('data-starting-style', ''); requestAnimationFrame(() => requestAnimationFrame(() => box.removeAttribute('data-starting-style'))) }
 }
+extra['peek-open'] = s => { const e = find(s); if (e) { pressed = undefined; clearTimeout(peekDue); peekAsk(e) } }
 const peekAsk = e => { peekFor = e; app.event('work-peek', peekId(e)) }
 document.addEventListener('pointerover', e => {
   if (e.pointerType === 'touch') return
