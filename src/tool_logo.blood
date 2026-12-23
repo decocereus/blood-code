@@ -3,9 +3,21 @@ namespace hemo
 
 fn logo_url(v: str) -> str { let t: str = v.trim().clone(); if t.len() <= 4096 && (t.starts_with("https://") || t.starts_with("http://") || t.starts_with("data:image/")) { t } else { "" } }
 
+/// A program on the machine, as its server is asked for the icon. An odd name is none.
+fn logo_app(app: str) -> str {
+    let (id, name) = (field(app, "appId"), field(app, "displayName").trim())
+    if field(app, "_tag") == "app-id" {
+        if id.is_empty() || id.len() > 512 { return "" }
+        for i in 0..id.len() { let c = id[i..i + 1].clone(); if !(c >= "a" && c <= "z") && !(c >= "A" && c <= "Z") && !(c >= "0" && c <= "9") && !one_of(". _ -", c) { return "" } }
+        return "{\"_tag\":\"app-id\",\"appId\":${quote(id)}}"
+    }
+    if name.is_empty() || name.len() > 640 { "" } else { "{\"_tag\":\"display-name\",\"displayName\":${quote(name)}}" }
+}
+
 /// What the call itself brings along: its page's icon or a logo.
 fn logo_of(icon: str, dark: bool) -> str {
     match field(icon, "_tag") {
+        "native-app" => { let app = logo_app(inner(icon, "app")); if app.is_empty() { "" } else { "app:$app" } },
         "themed-logo" => { let own = if dark { logo_url(field(icon, "logoUrlDark")) } else { "" }; if own.is_empty() { logo_url(field(icon, "logoUrl")) } else { own } },
         "website" => {
             let page = field(icon, "pageUrl")
@@ -46,18 +58,54 @@ pub fn App.with_logo(s: App, html: str, facts: Vec<Fact>) -> str {
     for f in facts { if f.action != "think" && f.action != "notice" { raws.push(f.raw.clone()) } }
     if !(raws.any { r => r.contains("\"toolIcon\"") || r.contains("\"toolSource\"") }) { return html.clone() }
     let at = logo_for(raws, s.pages.gate.icons, !s.menus.keys.light)
+    // Programs are shown a little larger, their stand-in too.
+    let app = at.starts_with("app:")
+    let html = if app { html.replace("size-4", "size-5") } else { html.clone() }
+    if app { at = s.pages.gate.apps.get("${s.machine_id()} ${at[4..at.len()]}") ?? "" }
     if at.is_empty() || s.panel.net.broken.contains(at) { return html.clone() }
-    swap_icon(html, "<span class=\"inline-block size-4 shrink-0 overflow-hidden rounded-xs bg-background dark:opacity-70\"><img src=\"${esc(at)}\" alt=\"\" aria-hidden=\"true\" decoding=\"async\" referrerpolicy=\"no-referrer\" data-web-icon=\"${esc(at)}\" class=\"block size-full object-contain light:brightness-70\"></span>")
+    swap_icon(html, "<span class=\"inline-block ${if app { "size-5" } else { "size-4" }} shrink-0 overflow-hidden rounded-xs bg-background dark:opacity-70\"><img src=\"${esc(at)}\" alt=\"\" aria-hidden=\"true\" decoding=\"async\" referrerpolicy=\"no-referrer\" data-web-icon=\"${esc(at)}\" class=\"block size-full object-contain light:brightness-70\"></span>")
 }
 
 /// The servers' own icons, asked for once per machine and only while T3 Code serves them.
 pub fn App.logo_want(mut s: App) {
+    s.logo_apps()
     if s.lost || s.near_on("mcpGatewayEnabled") != "true" { return }
     let key = "${s.machine_id()} ${s.pages.gate.round}"
     if s.pages.gate.asked == key { return }
     s.pages.gate.asked = key
     let _ = s.ask("flow:gate:icons", "mcpGateway.serverIcons", "{}")
 }
+
+/// A call that came in: the program it worked in is remembered, so its icon is asked for.
+pub fn App.logo_note(mut s: App, raw: str) {
+    if !raw.contains("\"native-app\"") { return }
+    for icon in [inner(raw, "toolIcon"), inner(inner(raw, "toolSource"), "icon")] {
+        let at = logo_of(icon, false)
+        if !at.starts_with("app:") { continue }
+        let key = "${s.machine_id()} ${at[4..at.len()]}"
+        if !s.pages.gate.apps.contains(key) { s.pages.gate.apps.insert(key, "") }
+    }
+}
+
+/// Asks for the icons of programs on this machine, and draws the rows again once one is there.
+priv fn App.logo_apps(mut s: App) {
+    if s.lost || s.pages.gate.apps.is_empty() { return }
+    let lead = "${s.machine_id()} "
+    let news = false
+    for (key, had) in s.pages.gate.apps.entries() {
+        if !key.starts_with(lead) { continue }
+        let fresh = Asset.own("", "")
+        fresh.wants = "{\"_tag\":\"native-app-icon\",\"app\":${key[lead.len()..key.len()]}}"
+        let i = s.keep("app-icon:$key", fresh)
+        s.want("app-icon:$key", i)
+        let now = s.address(s.media.all[i])
+        if !now.is_empty() && now != had { s.pages.gate.apps.insert(key.clone(), now.clone()); news = true }
+    }
+    if news { s.logo_redraw() }
+}
+
+/// The rows of the work done are drawn again: a picture came, or one could not be loaded.
+pub fn App.logo_redraw(mut s: App) { for r in s.rows() { if !(r.kind is .User) && !(r.kind is .Reply) { s.stale.push(r.id.clone()) } } }
 
 pub fn App.logo_heard(mut s: App, raw: str) {
     s.pages.gate.icons = Map.new()
@@ -74,4 +122,11 @@ test "a server's icon stands on its rows, a call's own picture before it" {
     assert logo_for(["{\"toolIcon\":{\"_tag\":\"website\",\"pageUrl\":\"https://a.dev/x?y\"}}"], icons, false) == "https://a.dev/favicon.ico"
     assert logo_for(["{\"toolSource\":{\"key\":\"mcp:other\"}}"], icons, true) == ""
     assert logo_for(["{\"toolIcon\":{\"_tag\":\"themed-logo\",\"logoUrl\":\"javascript:x\"}}"], icons, true) == ""
+}
+
+test "a program's icon is asked for by its id or its name" {
+    let none: Map<str, str> = Map.new()
+    assert logo_for(["{\"toolIcon\":{\"_tag\":\"native-app\",\"app\":{\"_tag\":\"app-id\",\"appId\":\"com.example.Notes\"}}}"], none, true) == "app:{\"_tag\":\"app-id\",\"appId\":\"com.example.Notes\"}"
+    assert logo_for(["{\"toolIcon\":{\"_tag\":\"native-app\",\"app\":{\"_tag\":\"display-name\",\"displayName\":\"Notes\"}}}"], none, true) == "app:{\"_tag\":\"display-name\",\"displayName\":\"Notes\"}"
+    assert logo_for(["{\"toolIcon\":{\"_tag\":\"native-app\",\"app\":{\"_tag\":\"app-id\",\"appId\":\"../x y\"}}}"], none, true) == ""
 }
