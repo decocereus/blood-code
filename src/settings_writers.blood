@@ -1,0 +1,316 @@
+/// Text generators: model APIs that write titles, commit messages and other short text without an agent.
+/// A generator is added in two steps: its models are listed first, which proves the address and the key, then each text task can switch to it.
+/// What is typed is kept under "writer:" until the window closes: `about` the one being changed, `id` the saved one, `step`.
+namespace hemo
+
+priv const SERVICES: str = "openai\tOpenAI\topenaiCompatible\thttps://api.openai.com/v1\nopenrouter\tOpenRouter\topenaiCompatible\thttps://openrouter.ai/api/v1\nanthropic\tAnthropic\tanthropic\thttps://api.anthropic.com/v1\ncustom\tCustom (OpenAI-compatible)\topenaiCompatible\t"
+
+priv const TASKS: str = "s:textGenerationModelSelection\tThread titles and other generated text\ns:sourceControlWriterModelSelection\tCommit messages, pull requests, and branch names\ns:speechPostProcessingModelSelection\tVoice transcript cleanup"
+
+/// The host of an address with its port, "" when it is none.
+pub fn writer_host(url: str) -> str {
+    let at = url.find("://") ?? return ""
+    let rest: str = url[at + 3..url.len()].clone()
+    for mark in ["/", "?", "#"] { let cut = rest.find(mark) ?? rest.len(); rest = rest[0..cut].clone() }
+    let who = rest.rfind("@") ?? std.u64.MAX
+    lower(if who == std.u64.MAX { rest } else { rest[who + 1..rest.len()].clone() })
+}
+
+/// Whether a generator can live at this address: http or https, without a name, a question or a mark in it.
+pub fn writer_url(url: str) -> bool {
+    if !(lower(url).starts_with("http://") || lower(url).starts_with("https://")) || url.len() > 2048 || writer_host(url).is_empty() { return false }
+    for mark in ["?", "#", "@", " ", "\t", "\\"] { if url.contains(mark) { return false } }
+    let host = writer_host(url)
+    !host.starts_with(":") && !host.starts_with(".")
+}
+
+pub fn writer_name(x: str) -> str {
+    let own = json_text(x, "label")
+    if !own.is_empty() { return own }
+    let url = json_text(x, "baseUrl")
+    for l in SERVICES.split("\n") { if field_of(l, 3) == url && field_of(l, 2) == json_text(x, "kind") && !url.is_empty() { return field_of(l, 1) } }
+    let host = writer_host(url)
+    if host.is_empty() { url } else { host }
+}
+
+/// The service behind it, for its mark.
+pub fn writer_brand(x: str) -> str {
+    if json_text(x, "kind") == "anthropic" { return "anthropic" }
+    let host = writer_host(json_text(x, "baseUrl"))
+    let port = ""
+    let cut = host.rfind(":") ?? host.len()
+    if cut < host.len() { port = host[cut + 1..host.len()].clone(); host = host[0..cut].clone() }
+    if host == "openrouter.ai" || host.ends_with(".openrouter.ai") { "openrouter" } else if host == "api.openai.com" { "openai" } else if port == "11434" || host.contains("ollama") { "ollama" } else { "openaiCompatible" }
+}
+
+/// Its mark. One without a brand shows the first letters of its name; `ground` is the colour around the small sign on it.
+pub fn writer_mark(brand: str, name: str, size: str, ground: str) -> str {
+    if brand != "openaiCompatible" { return set_logo(if brand == "openai" { "codex" } else { brand.clone() }, "$size shrink-0 fill-current") }
+    let all = face_initials(name)
+    let first = face_letters(all, 1)
+    let rest: str = if first.len() < all.len() { all[first.len()..all.len()].clone() } else { "" }
+    "<span class=\"@container relative flex shrink-0 items-center justify-center rounded-md border bg-card text-4xs font-semibold leading-none text-foreground $size\" aria-hidden=\"true\">${esc(first)}<span class=\"@max-[1.1rem]:hidden\">${esc(rest)}</span><span class=\"pointer-events-none absolute right-[-0.3125rem] bottom-[-0.3125rem] z-10 flex size-3 items-center justify-center rounded-full border bg-card text-foreground shadow-sm @max-[1.1rem]:hidden\" style=\"border-color:$ground\">${set_logo("codex", "size-2")}</span></span>"
+}
+
+// As agents of the model window
+
+/// Asks for the models of every generator that is on, once.
+pub fn App.writers_want(mut s: App) {
+    if s.lost { return }
+    for (id, x) in json_each(s.set_raw("s:textGenerators")) { if json_at(x, "enabled") != "false" { s.set_need("writers:$id", "server.listTextGeneratorModels", "{\"id\":${quote(id)}}") } }
+}
+
+pub fn writer_agent(id: str, x: str, models: str, wrong: str) -> Agent {
+    let name = writer_name(x)
+    let a = Agent { limits: "", plan: "", id: id.clone(), driver: "writer:${writer_brand(x)}", name, enabled: json_at(x, "enabled") != "false", ready: wrong.is_empty(), modes: [], cards: [], hears: [] }
+    for (_, m) in json_each(json_at(models, "models")) { let n = json_text(m, "name"); a.cards.push(Card { agent: id.clone(), slug: json_text(m, "id"), name: n.clone(), short: n, sub: "", fresh: false, old: false, usual: false, traits: [] }) }
+    a
+}
+
+pub fn App.writer_agents(s: App) -> Vec<Agent> {
+    let out: Vec<Agent> = []
+    for (id, x) in json_each(s.set_raw("s:textGenerators")) {
+        if json_at(x, "enabled") == "false" { continue }
+        let a = writer_agent(id, x, s.set_data("writers:$id"), let_wrong(s, "writers:$id"))
+        // A model in use stays there while the list loads, or when the service no longer names it.
+        for l in TASKS.split("\n") {
+            let raw = s.set_raw(field_of(l, 0))
+            let slug = json_text(raw, "model")
+            if json_text(raw, "instanceId") == id && !slug.is_empty() && !a.cards.any({ c => c.slug == slug }) { a.cards.push(Card { agent: id.clone(), slug: slug.clone(), name: slug.clone(), short: slug, sub: "", fresh: false, old: false, usual: false, traits: [] }) }
+        }
+        out.push(a)
+    }
+    out
+}
+
+pub fn App.writer_card(s: App, agent: str, slug: str) -> Option<Card> {
+    if json_at(s.set_raw("s:textGenerators"), agent).is_empty() { return .None }
+    for a in s.writer_agents() { if a.id == agent { for c in a.cards { if c.slug == slug { return .Some(c.clone()) } } } }
+    .None
+}
+
+/// The mark of a generator where an agent would have its face; "" when it is none.
+pub fn App.writer_face(s: App, id: str, box: str, look: str, ground: str) -> str {
+    let x = json_at(s.set_raw("s:textGenerators"), id)
+    if x.is_empty() { return "" }
+    "<span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible $box\">${writer_mark(writer_brand(x), writer_name(x), look, ground)}</span>"
+}
+
+// The section
+
+pub fn App.v_writers(s: App) -> str {
+    let rows = ""
+    let may = s.set_data("access").is_empty() || s.set_can("settings:write")
+    for (id, x) in json_each(s.set_raw("s:textGenerators")) {
+        let name = writer_name(x)
+        let on = json_at(x, "enabled") != "false"
+        let control = if !may { "" } else { "<div class=\"flex items-center gap-2\">${v_button("ghost-muted:icon-sm", "menu-set-writer-more", id, "aria-haspopup=\"menu\" aria-label=\"More actions for ${esc(name)}\"", icon("ellipsis-vertical", ""))}${v_switch(on, "Enable $name", "set-writer-flip", id, false)}</div>" }
+        rows.push(v_line("", "<span class=\"inline-flex items-center gap-2.5\"><span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible\">${writer_mark(writer_brand(x), name, "size-5", "var(--card)")}</span>${esc(name)}</span>", "", "<span class=\"block truncate ps-7.5\">${if on { "" } else { "Off · " }}${esc(json_text(x, "baseUrl").replace("https://", "").replace("http://", ""))}</span>", control, "", false))
+    }
+    if rows.is_empty() { rows = v_line("", "No text generators yet", "", "Add a model API to write thread titles, commit messages, and other short text without starting a coding agent.", "", "", false) }
+    v_part("text-generators", "Text generators", if may { v_button("outline:xs", "menu-set-writer", "", "", "${icon("plus", "size-3")}Add generator") } else { "" }, rows, false)
+}
+
+// The window
+
+priv fn App.writer_line(s: App) -> str { for l in SERVICES.split("\n") { if field_of(l, 0) == s.typed("writer:kind", "openai") { return l.clone() } }; "" }
+
+/// The generator as the fields have it.
+pub fn App.writer_cfg(s: App) -> str {
+    let old = json_at(s.set_raw("s:textGenerators"), s.typed("writer:about", ""))
+    let l = s.writer_line()
+    let label = s.typed("writer:label", json_text(old, "label")).trim()
+    let url = s.writer_place()
+    "{\"kind\":${quote(if old.is_empty() { field_of(l, 2) } else { json_text(old, "kind") })}${if label.is_empty() { "" } else { ",\"label\":${quote(label)}" }},\"baseUrl\":${quote(url)},\"apiKey\":${s.secret_said("writer:key", if old.is_empty() { "\"\"" } else { json_at(old, "apiKey") })},\"enabled\":${yes(json_at(old, "enabled") != "false")}}"
+}
+
+/// The address: a service has its own, only another place is typed.
+priv fn App.writer_place(s: App) -> str {
+    let old = json_at(s.set_raw("s:textGenerators"), s.typed("writer:about", ""))
+    if !old.is_empty() { return s.typed("writer:url", json_text(old, "baseUrl")).trim().clone() }
+    let own = field_of(s.writer_line(), 3)
+    if own.is_empty() { s.typed("writer:url", "").trim().clone() } else { own }
+}
+
+/// Whether the one in hand was taken away meanwhile, here or elsewhere.
+priv fn App.writer_gone(s: App) -> bool { let id = s.typed("writer:id", ""); !id.is_empty() && json_at(s.set_raw("s:textGenerators"), id).is_empty() }
+
+pub fn App.writer_ready(s: App) -> bool {
+    let about = s.typed("writer:about", "")
+    let need = about.is_empty() && s.typed("writer:kind", "openai") != "custom"
+    s.secret_ok("writer:key") && writer_url(s.writer_place()) && (!need || s.secret_state("writer:key") == "new") && !s.writer_gone() && !s.set_busy("writer")
+}
+
+pub fn App.v_writer_form(s: App, about: str) -> str {
+    let old = json_at(s.set_raw("s:textGenerators"), about)
+    let second = s.typed("writer:step", "0") == "1"
+    let now: i64 = if second { 1 } else { 0 }
+    let busy = s.set_busy("writer")
+    let steps = "${wizard_step(0, now, "Connect", "", false)}${wizard_step(1, now, "Use it", "", !second)}".replace("data-act=\"new-step\"", "data-act=\"set-writer-step\"")
+    let title = if about.is_empty() { "Add a text generator" } else { "Edit ${writer_name(old)}" }
+    let what = "Writes thread titles, commit messages, and other short text without starting a coding agent. Your API key is stored on this environment."
+    if second { return v_wizard(title, what, steps, s.v_writer_use(), false, "<div class=\"me-auto\">${v_button("ghost:default", "set-writer-step", "0", "", "Back")}</div>${v_button("default:default", "layer-close", "", "autofocus=\"\"", "Done")}") }
+    let which = s.typed("writer:kind", "openai")
+    let tiles = ""
+    for l in SERVICES.split("\n") {
+        let k = field_of(l, 0)
+        let mark = if k == "custom" { icon("server", "size-5") } else { "<span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible\">${writer_mark(k, "", "size-5", "var(--card)")}</span>" }
+        tiles.push(writer_tile(k, k == which, busy, mark, if k == "custom" { "Custom" } else { field_of(l, 1) }))
+    }
+    let open = if about.is_empty() { which == "custom" } else { !one_of("openai anthropic openrouter", writer_brand(old)) }
+    let need = about.is_empty() && which != "custom"
+    let name = writer_name(if about.is_empty() { s.writer_cfg() } else { old.clone() })
+    let hint = if !about.is_empty() { name } else if which == "custom" { "e.g. My local model" } else { field_of(s.writer_line(), 1) }
+    let off = if busy { "disabled=\"\"" } else { "" }
+    let wrong = let_wrong(s, "writer")
+    let body = ""
+    if about.is_empty() { body.push("<div class=\"grid gap-1.5\"><span class=\"text-sm font-medium\">Service</span><div role=\"radiogroup\" aria-label=\"Service\" class=\"grid grid-cols-2 gap-2 sm:grid-cols-4\">$tiles</div></div>") }
+    if open { body.push(v_labeled("Base URL", s.v_typed("writer:url", json_text(old, "baseUrl"), "http://localhost:11434/v1", false).replace("data-slot=\"input\"", "data-slot=\"input\" $off aria-label=\"Base URL\""))) }
+    body.push(v_labeled(if need { "API key" } else { "API key (optional)" }, s.v_secret_from("writer:key", "API key", "", s.spot_secrets("own"), false, busy)))
+    body.push(v_labeled("Name (optional)", s.v_typed("writer:label", json_text(old, "label"), hint, false).replace("data-slot=\"input\"", "data-slot=\"input\" $off aria-label=\"Name (optional)\"")))
+    if s.writer_gone() { body.push("<p role=\"alert\" class=\"text-sm text-destructive\">This text generator no longer exists.</p>") }
+    if !wrong.is_empty() && !busy { body.push("<p role=\"alert\" class=\"text-sm text-destructive\">${esc(wrong)}</p>") }
+    let go = if busy { "${icon("loader-circle", "animate-spin")}Connecting" } else if about.is_empty() { "Connect" } else { "Save and continue" }
+    v_wizard(title, what, steps, "<form data-submit=\"set-writer-save\" class=\"grid gap-4\">$body</form>", false, "${v_button("outline:default", "layer-close", "", "", "Cancel")}${v_button("default:default", "set-writer-save", "", if s.writer_ready() { "" } else { "disabled=\"\"" }, go)}")
+}
+
+/// A field of a window under its name.
+pub fn v_labeled(name: str, inner: str) -> str { "<div class=\"grid gap-1.5\"><label class=\"inline-flex items-center gap-2 font-medium text-base/4.5 text-foreground sm:text-sm/4\" data-slot=\"label\">$name</label>$inner</div>" }
+
+/// Whether an address holds a name or a password.
+priv fn hub_named(url: str) -> bool { let rest: str = url[(url.find("://") ?? 0) + 3..url.len()].clone(); let cut = rest.find("/") ?? rest.len(); rest[0..cut].contains("@") }
+
+/// Whether quotas can be read from this address.
+pub fn hub_url(url: str) -> bool { (lower(url).starts_with("http://") || lower(url).starts_with("https://")) && !writer_host(url).is_empty() && !url.contains(" ") && !hub_named(url) }
+
+priv fn writer_tile(k: str, on: bool, off: bool, mark: str, name: str) -> str { "<button type=\"button\" role=\"radio\" aria-checked=\"${yes(on)}\" data-act=\"set-writer-kind\" data-id=\"$k\" ${if off { "disabled=\"\"" } else { "" }} class=\"flex flex-col items-center gap-2 rounded-lg border px-2 py-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset cursor-pointer disabled:pointer-events-none disabled:opacity-64 ${if on { "border-primary bg-primary/5 font-medium text-foreground ring-1 ring-primary ring-inset" } else { "bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground" }}\">$mark${esc(name)}</button>" }
+
+/// The second step: what each text task writes with, and a try for those that use a generator.
+priv fn App.v_writer_use(s: App) -> str {
+    let id = s.typed("writer:id", "")
+    let n = s.typed("writer:count", "0")
+    let name = writer_name(json_at(s.set_raw("s:textGenerators"), id))
+    let rows = ""
+    for l in TASKS.split("\n") {
+        let key = field_of(l, 0)
+        let pick = if s.set_pick_of(key) is .Some(p) { p } else { Pick { agent: "", model: "", ids: [], values: [] } }
+        let probe = "writer:test:$key"
+        let busy = s.set_busy(probe)
+        let tried = !busy && s.typed("writer:tried:$key", "") == pick.key()
+        let wrong = if tried { let_wrong(s, probe) } else { "" }
+        let note = if !wrong.is_empty() { "<span role=\"alert\" class=\"text-xs text-destructive\">${esc(wrong)}</span>" } else if tried { "<span role=\"status\" class=\"text-xs text-muted-foreground\">${esc(pick.model)} answered. It works.</span>" } else if !s.set_raw(key).starts_with("{") { "<span class=\"text-xs text-muted-foreground\">Follows the text generation model</span>" } else { "" }
+        let try_it = if json_at(s.set_raw("s:textGenerators"), pick.agent).is_empty() { "" } else { v_button("outline:xs", "set-writer-test", key, if busy { "disabled=\"\" aria-busy=\"true\"" } else { "aria-busy=\"false\"" }, "<span class=\"relative\"><span class=\"${if busy { "invisible" } else { "" }}\">Test</span>${if busy { "<span class=\"absolute inset-0 flex items-center justify-center\">${icon("loader-circle", "animate-spin")}</span>" } else { "" }}</span>") }
+        rows.push("<div class=\"grid min-w-0 gap-0.5 pe-2\"><span class=\"text-sm\">${field_of(l, 1)}</span>$note</div><div class=\"justify-self-end\">${s.v_model_button(key, field_of(l, 1))}</div><div class=\"justify-self-end\">$try_it</div>")
+    }
+    "<div class=\"grid gap-4\"><p class=\"text-sm text-muted-foreground\">${esc(name)} is connected and lists $n ${if n == "1" { "model" } else { "models" }}. Switch any of these to it, or keep what they use now.</p><div class=\"grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-4\">$rows</div></div>"
+}
+
+/// The models of a saved generator.
+pub fn App.v_writer_list(s: App, id: str) -> str {
+    let name = writer_name(json_at(s.set_raw("s:textGenerators"), id))
+    let raw = s.set_data("writers:$id")
+    let wrong = let_wrong(s, "writers:$id")
+    let list = json_each(json_at(raw, "models"))
+    let n = list.len()
+    let find = lower(s.typed("writer:find", "").trim())
+    let about = if !wrong.is_empty() { "The model list couldn't load." } else if raw.is_empty() { "Loading the model list." } else { "$n ${if n == 1 { "model" } else { "models" }} available. Pick one in a text generation model picker." }
+    let rows = ""
+    for (_, m) in list {
+        let (who, slug) = (json_text(m, "name"), json_text(m, "id"))
+        if !find.is_empty() && !lower(who).contains(find) && !lower(slug).contains(find) { continue }
+        rows.push("<li data-k=\"${esc(slug)}\"><div class=\"flex items-center gap-2 px-3 py-2 text-sm\"><span class=\"grid min-w-0 flex-1\"><span class=\"truncate\">${esc(who)}</span>${if who == slug { "" } else { "<span class=\"truncate font-mono text-xs text-muted-foreground\">${esc(slug)}</span>" }}</span></div></li>")
+    }
+    let body = if !wrong.is_empty() { "<p role=\"alert\" class=\"text-sm text-destructive\">${esc(wrong)}</p>" } else if raw.is_empty() { icon("loader-circle", "size-4 animate-spin text-muted-foreground") } else {
+        let seek = if n > 8 { s.v_typed("writer:find", "", "Search models", false).replace("data-slot=\"input\"", "data-slot=\"input\" role=\"searchbox\" aria-label=\"Search models\" data-escape=\"set-writer-find\"") } else { "" }
+        "<div class=\"grid gap-2\">$seek<div class=\"max-h-80 overflow-y-auto rounded-lg border divide-y divide-border/60\">${if rows.is_empty() { "<p class=\"px-3 py-2 text-sm text-muted-foreground\">No models match.</p>" } else { "<ul role=\"list\" aria-label=\"Models\">$rows</ul>" }}</div></div>"
+    }
+    let busy = s.set_busy("writer:again:$id")
+    v_form("$name models", about, body, "${v_button("outline:default", "set-writer-again", id, if busy { "disabled=\"\" aria-busy=\"true\"" } else { "aria-busy=\"false\"" }, "${icon("refresh-cw", if busy { "animate-spin" } else { "" })}Refresh")}${v_button("default:default", "layer-close", "", "", "Done")}")
+}
+
+// What the reader did
+
+pub fn App.writer_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-set-writer" => {
+            s.type_off("writer:")
+            let _ = s.pages.settings.wrong.remove("writer")
+            s.type_put("writer:about", id)
+            if !id.is_empty() { s.type_put("writer:id", id) }
+            s.secret_begin("writer:key", json_at(json_at(s.set_raw("s:textGenerators"), id), "apiKey"))
+            s.show_layer("menu:set-writer", id)
+            if id.is_empty() { s.dom.tell('J', "set-focus", "writer:key") }
+        },
+        "menu-set-writer-more" => s.show_layer("menu:set-writer-more", id),
+        "set-writer-kind" => { s.type_put("writer:kind", id); let _ = s.pages.settings.wrong.remove("writer"); if id == "custom" { s.dom.tell('J', "set-focus", "writer:url") } },
+        "set-writer-step" => { if id == "0" { s.type_put("writer:step", "0") } },
+        "set-writer-models" => {
+            s.type_off("writer:find")
+            if !let_wrong(s, "writers:$id").is_empty() { s.set_again("writers:$id"); let _ = s.pages.settings.wrong.remove("writers:$id"); let _ = s.pages.settings.data.remove("writers:$id") }
+            s.set_need("writers:$id", "server.listTextGeneratorModels", "{\"id\":${quote(id)}}")
+            s.show_layer("menu:set-writer-list", id)
+        },
+        "set-writer-find" => s.type_off("writer:find"),
+        "set-writer-again" => s.set_do("writer:again:$id", "server.listTextGeneratorModels", "{\"id\":${quote(id)},\"refresh\":true}"),
+        "set-writer-flip" => {
+            let x = json_at(s.set_raw("s:textGenerators"), id)
+            let next = json_put(x, "enabled", yes(json_at(x, "enabled") == "false"))
+            s.set_save("textGenerators", json_put(s.set_raw("s:textGenerators"), id, next), "{\"textGenerators\":{${quote(id)}:${s.writer_new(next, false)}}}")
+        },
+        "set-writer-drop" => { s.close_layer(); let all = json_put(s.set_raw("s:textGenerators"), id, ""); s.set_save("textGenerators", all, "{\"textGenerators\":{${quote(id)}:null}}") },
+        "set-writer-save" => {
+            if !s.writer_ready() { return true }
+            let cfg = s.writer_cfg()
+            let me = s.typed("writer:id", "")
+            if me.is_empty() { me = s.writer_free(field_of(s.writer_line(), 0)) }
+            s.type_put("writer:cfg", cfg)
+            s.type_put("writer:as", me)
+            s.set_do("writer", "server.listTextGeneratorModels", "{\"id\":${quote(me)},\"config\":$cfg}")
+        },
+        "set-writer-test" => {
+            let .Some(p) = s.set_pick_of(id) else { return true }
+            s.type_put("writer:tried:$id", p.key())
+            s.set_do("writer:test:$id", "server.listTextGeneratorModels", "{\"id\":${quote(p.agent)},\"test\":true,\"model\":${quote(p.model)}}")
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// How a changed generator is told to the server. An older one takes it plainly.
+priv fn App.writer_new(s: App, cfg: str, fresh: bool) -> str { if !fresh && json_at(s.set_data("config.environment"), "capabilities.textGeneratorUpdates") == "true" { "{\"update\":$cfg}" } else { cfg.clone() } }
+
+/// A name that no agent and no other generator has.
+priv fn App.writer_free(s: App, base: str) -> str {
+    let out = base.clone()
+    let n = 2u64
+    while !json_at(s.set_raw("s:providerInstances"), out).is_empty() || !json_at(s.set_raw("s:textGenerators"), out).is_empty() || s.agent_at(out) != std.u64.MAX { out = "$base-$n"; n += 1 }
+    out
+}
+
+pub fn App.writer_did(mut s: App, name: str, raw: str) -> bool {
+    if name.starts_with("writer:test:") { return true }
+    if name.starts_with("writer:again:") { let id: str = name[13..name.len()].clone(); let _ = s.pages.settings.wrong.remove("writers:$id"); s.pages.settings.data.insert("writers:$id", raw.clone()); return true }
+    if name != "writer" { return false }
+    let (id, cfg) = (s.typed("writer:as", ""), s.typed("writer:cfg", ""))
+    if id.is_empty() || s.writer_gone() { return true }
+    let fresh = s.typed("writer:id", "").is_empty()
+    // The key itself is not kept here, only that there is one.
+    let shown = if json_at(cfg, "apiKey").starts_with("{") || json_text(cfg, "apiKey").is_empty() { cfg.clone() } else { json_put(cfg, "apiKey", "\"set\"") }
+    s.set_save("textGenerators", json_put(s.set_raw("s:textGenerators"), id, shown), "{\"textGenerators\":{${quote(id)}:${s.writer_new(cfg, fresh)}}}")
+    s.pages.settings.data.insert("writers:$id", raw.clone())
+    if s.kit.layer != "menu:set-writer" { s.type_off("writer:"); return true }
+    s.type_put("writer:cfg", "")
+    s.type_put("writer:id", id)
+    s.type_put("writer:count", "${json_each(json_at(raw, "models")).len()}")
+    s.type_put("writer:step", "1")
+    s.writers_want()
+    true
+}
+
+/// What the reader hears when a list could not be asked for again.
+pub fn App.writer_not(mut s: App, name: str, why: str) {
+    if !name.starts_with("writer:again:") { return }
+    let id: str = name[13..name.len()].clone()
+    s.work_tell("Couldn't load ${writer_name(json_at(s.set_raw("s:textGenerators"), id))} models\n$why", "error")
+}
