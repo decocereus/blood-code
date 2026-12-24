@@ -506,6 +506,43 @@ const SUITES = {
     return { ...res, ok: Boolean(res?.ok) && calledMetaRpc, calledMetaRpc }
   },
 
+  async appearance(cdp, baseUrl) {
+    await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
+    const before = await cdp.eval(`(async () => {
+      for (let i = 0; i < 60 && !document.querySelector('[data-input=draft]')?.pen; i++) await new Promise(r => setTimeout(r, 50))
+      const pen = document.querySelector('[data-input=draft]').pen
+      const draft = pen.said()
+      pen.edit(0, draft.length, 'keep my draft')
+      return { draft, blood: document.documentElement.dataset.themeId === 'blood', origin: performance.timeOrigin, path: location.pathname }
+    })()`)
+    const states = []
+    for (const blood of [!before.blood, before.blood]) {
+      const point = await cdp.eval(`(() => {
+        const r = document.querySelector('[data-brand-drop]').getBoundingClientRect()
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      })()`)
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await cdp.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 })
+      }
+      states.push(await cdp.eval(`(async () => {
+        const root = document.documentElement
+        for (let i = 0; i < 60; i++) {
+          if (!root.dataset.lookShift && (root.dataset.themeId === 'blood') === ${blood}) break
+          await new Promise(r => setTimeout(r, 35))
+        }
+        return { blood: root.dataset.themeId === 'blood', settled: !root.dataset.lookShift,
+          origin: performance.timeOrigin, path: location.pathname, brand: document.querySelector('[data-act=look]')?.innerText,
+          kept: document.querySelector('[data-input=draft]')?.pen?.said() === 'keep my draft', errors: window.hemoErrors.length }
+      })()`))
+    }
+    await cdp.eval(`(() => {
+      const pen = document.querySelector('[data-input=draft]').pen
+      pen.edit(0, pen.said().length, ${JSON.stringify(before.draft)})
+    })()`)
+    return { ok: states.every((s, i) => s.blood === (i === 1 ? before.blood : !before.blood) && s.settled &&
+      s.origin === before.origin && s.path === before.path && s.brand === 'Blood Code' && s.kept && !s.errors), states }
+  },
+
   async auth(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/connect-agent?client_id=e2e-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&response_type=code&scope=read&state=s1`)
     const res = await cdp.eval(`(async () => {

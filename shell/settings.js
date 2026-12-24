@@ -1,11 +1,12 @@
 // What the settings window needs from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
 import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
 import './share.js'
+import { changeLook } from './mark.js'
 import './here.js'
 const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const app = window.hemo, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
 // Settings T3 keeps beside its client settings.
-const OWN = { '@pins': 'blood:pins', '@repos': 't3code:worktree-repository-choices:v1', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1' }
+const OWN = { '@pins': 'blood:pins', '@repos': 't3code:worktree-repository-choices:v1', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1', '@tactile': 'blood:tactile-sounds' }
 const parse = v => { try { return JSON.parse(v) } catch { return v } }, own = k => { const v = localStorage.getItem(OWN[k]); return v === null ? undefined : parse(v) }
 // What this browser took over from each machine, kept as T3 keeps it.
 const ADOPT = { theme: 't3code:default-theme-applied:v2:', mode: 't3code:default-appearance-applied:v1:' }
@@ -42,6 +43,9 @@ Object.assign(extra, {
     // Storage that is full or closed keeps none of a change, and the page takes back what it showed.
     try { for (const k in all) if (OWN[k]) { was[k] = localStorage.getItem(OWN[k]); if (all[k] === null) localStorage.removeItem(OWN[k]); else localStorage.setItem(OWN[k], typeof all[k] === 'string' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(OWN[k]) ? all[k] : JSON.stringify(all[k])) } else rest[k] = all[k] }
     catch (e) { lost = true; for (const k in was) try { was[k] === null ? localStorage.removeItem(OWN[k]) : localStorage.setItem(OWN[k], was[k]) } catch { } return void setTimeout(async () => { lost = false; await read(); if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) app.event('set-theme-lost'); else unsaved(e); dress() }) }
+    if ('@look' in all && (was['@look'] === 't3') !== (all['@look'] === 't3') && !Object.keys(rest).length) {
+      return changeLook(() => { bare(); return dress() })
+    }
     if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) bare()
     if (Object.keys(rest).length) write(rest).catch(unsaved); else dress()
   },

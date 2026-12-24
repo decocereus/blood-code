@@ -23,11 +23,50 @@ extra.title = t => { document.title = t }
 // Sounds. A browser plays them only after the reader touched the page once.
 let ear, playing = {}; const sounds = {}
 const loud = m => m === 'sound' || m === 'notifications-and-sound', seen = m => m === 'notifications' || m === 'notifications-and-sound'
-const load = k => sounds[k] ??= fetch(`./note-${k}.mp3`).then(r => r.arrayBuffer()).then(b => ear.decodeAudioData(b)).catch(e => { delete sounds[k]; throw e })
-const wake = () => { if (typeof AudioContext === 'undefined') return; const first = !ear; ear ??= new AudioContext(); ear.resume().catch(() => { }); if (first) for (const k of ['done', 'input']) load(k).catch(() => { }) }
-const ring = async k => { if (ear?.state !== 'running') return; try { const b = await load(k); if (!loud(now.notificationMode) || ear.state !== 'running' || ear.currentTime < (playing[k] ?? 0)) return; const s = ear.createBufferSource(); s.buffer = b; s.connect(ear.destination); s.start(); playing[k] = ear.currentTime + b.duration; window.hemoRang = k } catch { } }
+const load = k => sounds[k] ??= fetch(new URL(`./${k}.mp3`, import.meta.url)).then(r => r.arrayBuffer()).then(b => ear.decodeAudioData(b)).catch(e => { delete sounds[k]; throw e })
+const tactileMode = () => {
+  if (doc.dataset.themeId === 'blood') {
+    try {
+      const level = JSON.parse(localStorage.getItem('blood:tactile-sounds'))
+      if (level === 'soft' || level === 'regular') return level
+    } catch { }
+  }
+  return 'off'
+}
+// Collapse simultaneous finishes into one release. Never queue a sound for later.
+const tactile = async cue => {
+  if (tactileMode() === 'off' || !ear) return
+  try {
+    const buffer = await load('tactile-' + cue)
+    const level = tactileMode()
+    if (level === 'off' || ear.state !== 'running' || ear.currentTime < (playing['tactile-' + cue] ?? 0)) return
+    const gain = ear.createGain(), node = ear.createBufferSource()
+    node.buffer = buffer
+    gain.gain.value = level === 'regular' ? 0.24 : 0.11
+    node.connect(gain); gain.connect(ear.destination); node.start()
+    playing['tactile-' + cue] = ear.currentTime + buffer.duration
+  } catch { }
+}
+extra.tactile = tactile
+const wake = () => {
+  if (typeof AudioContext === 'undefined') return
+  if (ear?.state === 'running') return
+  ear ??= new AudioContext()
+  ear.resume().catch(() => {})
+  if (loud(now.notificationMode)) for (const k of ['note-done', 'note-input']) load(k).catch(() => {})
+  if (tactileMode() !== 'off') for (const k of ['tactile-dispatch', 'tactile-approval', 'tactile-done']) load(k).catch(() => {})
+}
+const ring = async k => { if (ear?.state !== 'running') return; try { const b = await load('note-' + k); if (!loud(now.notificationMode) || ear.state !== 'running' || ear.currentTime < (playing[k] ?? 0)) return; const s = ear.createBufferSource(); s.buffer = b; s.connect(ear.destination); s.start(); playing[k] = ear.currentTime + b.duration; window.hemoRang = k } catch { } }
 let mode = null
-const modes = () => { const m = now.notificationMode ?? 'off'; if (m === mode) return; mode = m; clear(); for (const n of ['pointerdown', 'keydown']) { document.removeEventListener(n, wake); if (loud(m)) document.addEventListener(n, wake) } if (loud(m) && bridge) wake() }
+const modes = () => {
+  const m = now.notificationMode ?? 'off', wantsAudio = loud(m) || tactileMode() !== 'off'
+  if (m !== mode) { mode = m; clear() }
+  for (const event of ['pointerdown', 'keydown']) {
+    document.removeEventListener(event, wake)
+    if (wantsAudio) document.addEventListener(event, wake)
+  }
+  if (wantsAudio && (bridge || navigator.userActivation?.isActive)) wake()
+}
 // Notes of the system, one for each thread, gone once the reader is back.
 const out = new Map()
 const badge = () => bridge?.setNotificationBadge?.({ count: out.size, image: null })?.catch?.(() => { })
@@ -51,7 +90,8 @@ const show = v => {
 }
 extra.note = v => {
   const n = JSON.parse(v), here = document.visibilityState === 'visible' && document.hasFocus()
-  if (loud(n.mode)) ring(n.kind === 'completion' ? 'done' : 'input')
+  if (n.tactile && tactileMode() !== 'off') tactile(n.tactile)
+  else if (loud(n.mode)) ring(n.kind === 'completion' ? 'done' : 'input')
   if (here) { if (n.in && !n.here) show(n); return }
   if (!seen(n.mode) || typeof Notification === 'undefined' || Notification.permission !== 'granted') return
   try { const key = `${n.place}/${n.id}`, o = new Notification(n.title, { body: n.text, tag: key, silent: true }); out.get(key)?.close(); out.set(key, o); badge(); o.addEventListener('click', () => { o.close(); window.focus(); bridge?.revealWindow?.()?.catch?.(() => { }); go(n) }) } catch { }

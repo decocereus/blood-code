@@ -22,7 +22,7 @@ const canvas = () => find('canvas[data-fleet-flow]'), scroller = () => find('[da
 let gpu, opening, running = false, last = 0, frames = 0, spent = 0, plain = false
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
-  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch('./fleet.wgsl')).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = x.hemo_flow_size() >>> 0, half = 'rgba16float'
+  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl', import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = x.hemo_flow_size() >>> 0, half = 'rgba16float'
   const page = d.createBuffer({ size: 32, usage: 72 }), nums = d.createBuffer({ size: n * 4, usage: 136 }), one = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
   const pipe = (vs, fs, topology, targets) => d.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: vs }, fragment: { module, entryPoint: fs, targets }, primitive: { topology } }), strip = 'triangle-strip', full = 'triangle-list', melt = [{ format: half, blend: { color: one, alpha: one } }, { format: half, blend: { color: one, alpha: one } }]
   const [tube, drop, cell, body, shrink, halve, across, down, show] = await Promise.all([pipe('tube', 'field', strip, melt), pipe('drop', 'field', strip, melt), pipe('cell', 'disc', strip, [{ format: half, blend: { color: over, alpha: over } }]), ...['body', 'shrink', 'halve', 'across', 'down'].map(f => pipe('all', f, full, [{ format: half }])), pipe('all', 'show', full, [{ format }])])
@@ -50,9 +50,10 @@ function draw(t) {
   const w = Math.max(1, Math.round(wide * k)), h = Math.max(1, Math.round(deep * k)), f = new Float32Array(x.memory.buffer, out, n), [nv, nb, nc] = f; ratio = k
   if (!gpu) sketch(c, f, k, w, h, nv, nb, B); else {
     fit(c, w, h); const { d } = gpu, put = (o, size) => size && d.queue.writeBuffer(gpu.nums, o * 4, x.memory.buffer, out + o * 4, size * 4)
-    d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, doc.classList.contains('dark') ? 0 : 1, f[3], f[4], f[5], 0])); put(V, nv * 28 * 8); put(B, nb * 8); put(C, nc * 8)
+    const flesh = doc.dataset.themeId === 'blood'
+    d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, doc.classList.contains('dark') ? 0 : 1, f[3], f[4], f[5], flesh ? 1 : 0])); put(V, nv * 28 * 8); put(B, nb * 8); put(C, nc * 8)
     const e = d.createCommandEncoder(), clear = view => ({ view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }), pass = (p, group, into) => { const r = e.beginRenderPass({ colorAttachments: [clear(into)] }); r.setPipeline(p); r.setBindGroup(0, group); r.draw(3); r.end() }
-    let p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[0]), clear(gpu.views[1])] }); p.setPipeline(gpu.tube); p.setBindGroup(0, gpu.groups[0]); if (nv) p.draw(56, nv); p.setPipeline(gpu.drop); p.setBindGroup(0, gpu.groups[1]); if (nb) p.draw(4, nb); p.end()
+    let p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[0]), clear(gpu.views[1])] }); p.setPipeline(gpu.tube); p.setBindGroup(0, gpu.groups[0]); if (nv) p.draw(56, nv * (flesh ? 3 : 1)); p.setPipeline(gpu.drop); p.setBindGroup(0, gpu.groups[1]); if (nb) p.draw(4, nb); p.end()
     p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[2])] }); p.setPipeline(gpu.cell); p.setBindGroup(0, gpu.groups[2]); if (nc) p.draw(4, nc); p.end()
     for (const s of gpu.steps) pass(...s); pass(gpu.show, gpu.last, gpu.ctx.getCurrentTexture().createView()); d.queue.submit([e.finish()])
   }
@@ -122,7 +123,7 @@ Object.assign(extra, {
   fleetTake: id => { const s = socks.get(id); socks.delete(id); if (s?.readyState === 1) return s; s?.close() },
 })
 export const fleet = window.fleet = { get frames() { return frames }, get spent() { return spent }, get running() { return running }, get plain() { return plain }, socks }
-document.addEventListener('visibilitychange', () => { app.event('fleet-away', '', document.hidden ? '1' : ''); wake() }); calm.addEventListener('change', wake); new MutationObserver(wake).observe(doc, { attributes: true, attributeFilter: ['class'] })
+document.addEventListener('visibilitychange', () => { app.event('fleet-away', '', document.hidden ? '1' : ''); wake() }); calm.addEventListener('change', wake); new MutationObserver(wake).observe(doc, { attributes: true, attributeFilter: ['class', 'data-theme-id'] })
 let over; document.addEventListener('pointerover', e => { const k = e.target.closest?.('[data-fleet-key]')?.dataset.fleetKey ?? ''; if (canvas() && k !== over) { over = k; app.event('fleet-over', k) } })
 document.addEventListener('pointerdown', () => { held = '' }, true)
 document.addEventListener('click', e => { const at = canvas() && e.target.closest?.(LINES); if (at) { tap = at.matches('.f-usage,.f-cold') ? at.className : name(at); tapped = document.timeline.currentTime ?? performance.now() } }, true)

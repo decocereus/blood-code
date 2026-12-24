@@ -93,7 +93,8 @@ document.addEventListener('click', e => {
   if (!b || (any !== b && b.contains(any))) return app.event('missing', (any.getAttribute('aria-label') ?? any.textContent).trim().slice(0, 40))
   const a = b.dataset.act, box = b.closest('[data-code-block], .chat-markdown-codeblock') ?? b.parentElement?.parentElement
   if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
-  else if (a === 'look') { e.preventDefault(); localStorage.setItem('blood:look', localStorage.getItem('blood:look') === 't3' ? 'blood' : 't3'); location.reload() } else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '') }
+  else if (a === 'look') { e.preventDefault(); app.event('toggle-look') }
+  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '') }
   shade()
 })
 document.addEventListener('input', e => { const k = e.target.dataset?.input; if (k) app.event(k, '', e.target.pen?.said() ?? e.target.value ?? e.target.innerText.replace(/\n$/, '')) })

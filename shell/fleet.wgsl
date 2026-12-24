@@ -1,33 +1,89 @@
 // Draws what src/fleet_flow.blood computed. Every tube and drop first adds its thickness to a field, so they melt
 // together where they meet. The field is then lit once as one body: a wet, clear wall, blood that swallows light,
 // and the cells inside it. Last come its shadow on the page and the light it throws around.
-struct Page { size: vec2f, scale: f32, light: f32, time: f32, beat: f32, trunks: f32, spare: f32 }
+struct Page { size: vec2f, scale: f32, light: f32, time: f32, beat: f32, trunks: f32, flesh: f32 }
 @group(0) @binding(0) var<uniform> page: Page;
 @group(0) @binding(1) var<storage, read> s: array<f32>;
 const M = 28u; const HEAD = 24u; const VEINS = 88u; const BLOBS = 120u;
 const EDGE = 0.5625;
 
-struct Mark { @builtin(position) at: vec4f, @location(0) q: vec2f, @location(1) r: f32, @location(2) tone: vec4f, @location(3) fade: f32 }
+const CHAMBER_LOBES = 5u; // FLOW_MASS in fleet_flow.blood
+struct Mark { @builtin(position) at: vec4f, @location(0) q: vec2f, @location(1) r: f32, @location(2) tone: vec4f, @location(3) fade: f32, @location(4) fibre: vec2f }
 struct Field { @location(0) sum: vec4f, @location(1) size: vec4f }
 fn spot(o: u32) -> vec4f { return vec4f(s[o], s[o + 1u], s[o + 2u], s[o + 3u]); }
 fn put(p: vec2f) -> vec4f { let c = p * page.scale / page.size * 2.0 - 1.0; return vec4f(c.x, -c.y, 0, 1); }
 
-@vertex fn tube(@builtin(vertex_index) v: u32, @builtin(instance_index) n: u32) -> Mark {
+@vertex fn tube(@builtin(vertex_index) v: u32, @builtin(instance_index) instance: u32) -> Mark {
+  let fibres = select(1u, 3u, page.flesh > 0.5);
+  let n = instance / fibres;
+  let layer = instance % fibres;
   let i = v / 2u; let side = f32(v % 2u) * 2.0 - 1.0; let base = HEAD + n * M * 8u; let o = base + i * 8u;
   let a = spot(o); let b = spot(o + 4u); let back = spot(base + max(i, 1u) * 8u - 8u).xy; let on = spot(base + min(i + 1u, M - 1u) * 8u).xy;
   var d = on - back; d = d / max(length(d), 0.001); let r = max(a.z, 0.01); let t = f32(i) / f32(M - 1u);
-  var m: Mark; m.at = put(a.xy + vec2f(-d.y, d.x) * side * r * 2.0); m.q = vec2f(side, 0.0); m.r = r; m.tone = vec4f(a.w, b.xyz);
-  // Both ends lie inside a drop, so they fade there instead of being cut.
+  // Extend each trunk past the edge and taper the muscle into its moving centreline.
+  // Keep its cross-section vertical at the sidebar, even for steep branches.
   let trunk = f32(n) < page.trunks;
-  m.fade = smoothstep(0.0, select(0.05, 0.14, trunk), t) * smoothstep(1.0, b.w, t) * smoothstep(0.35, 0.9, r); return m;
+  var center = a.xy;
+  var normal = vec2f(-d.y, d.x);
+  var radius = r;
+  var start = smoothstep(0.0, select(0.05, 0.14, trunk), t);
+  if (page.flesh > 0.5) {
+    let root = pow(1.0 - t, 1.88);
+    if (trunk) {
+      let heart = spot(HEAD + VEINS * M * 8u);
+      center.x -= (spot(base).x + 6.0) * root;
+      normal = mix(vec2f(0.0, 1.0), normal, smoothstep(0.40, 0.95, t));
+      radius += heart.z * 0.86 * root * smoothstep(0.0, 1.0, r);
+      start = 1.0;
+    } else {
+      radius *= 1.0 + smoothstep(3.5, 5.8, r) * (0.28 + 0.65 * root);
+    }
+    radius *= 1.0 + 0.038 * sin(19.0 * t + f32(n)) + 0.023 * sin(33.0 * t + f32(n) * 0.8);
+  }
+  // Two hairline fibres bow away from the wall and rejoin at the tips.
+  // Only broad vessels need them. Thin branches collapse to a degenerate strip.
+  if (layer > 0u) {
+    let sign = select(-1.0, 1.0, layer == 2u);
+    let seed = f32(n) * 7.0 + sign * 4.0;
+    let arc = sin(t * 10.0 + seed) + 0.55 * sin(t * 19.0 - seed);
+    center += normal * sign * (radius * 0.86 + 2.9 * arc);
+    radius = (0.54 + 0.15 * sin(40.0 * t - seed)) * smoothstep(4.0, 6.5, radius)
+      * smoothstep(0.0, 0.13, t) * smoothstep(1.0, 0.80, t);
+  }
+  var m: Mark;
+  m.fibre = vec2f(t * select(170.0, 124.0, trunk), side * 2.0 * radius);
+  m.at = put(center + normal * side * radius * 2.0); m.q = vec2f(side, 0.0); m.r = radius; m.tone = vec4f(a.w, b.xyz);
+  // Both ends lie inside a drop, so they fade there instead of being cut.
+  m.fade = start * smoothstep(1.0, b.w, t) * smoothstep(0.35, 0.9, r); return m;
 }
 @vertex fn drop(@builtin(vertex_index) v: u32, @builtin(instance_index) n: u32) -> Mark {
   let o = HEAD + VEINS * M * 8u + n * 8u; let a = spot(o); let b = spot(o + 4u); let q = vec2f(f32(v % 2u), f32(v / 2u)) * 2.0 - 1.0; let r = max(a.z, 0.01);
-  var m: Mark; m.at = put(a.xy + q * r * 2.0); m.q = q; m.r = r; m.tone = vec4f(a.w, b.xyz); m.fade = smoothstep(0.2, 1.2, r); return m;
+  var m: Mark;
+  // In the wide view the flared trunks themselves form the reservoir.
+  let hidden = page.flesh > 0.5 && page.trunks > 0.0 && n < CHAMBER_LOBES;
+  m.fibre = vec2f((q.x - 1.0) * r - 1.0, q.y * 2.0 * r);
+  m.at = put(a.xy + q * r * 2.0); m.q = q; m.r = r; m.tone = vec4f(a.w, b.xyz); m.fade = select(smoothstep(0.2, 1.2, r), 0.0, hidden); return m;
 }
 @fragment fn field(m: Mark) -> Field {
-  let k = 1.0 - dot(m.q, m.q); if (k <= 0.0) { discard; } let w = k * k * m.fade;
-  var f: Field; f.sum = vec4f(w, w * m.tone.x, w * m.tone.y, w * m.tone.z); f.size = vec4f(w * m.r, w * m.tone.w, 0, 0); return f;
+  // Interpolate the signed distance first. Interpolating the normalized
+  // coordinates of a tapered strip gives a sawtooth at each triangle.
+  let strand = vec2f(m.fibre.x, m.fibre.y / max(m.r, 0.01));
+  var k = 1.0 - dot(m.q, m.q);
+  if (page.flesh > 0.5 && m.r > 3.0) {
+    // Slight fraying at the silhouette, in material space so it tracks each pulse.
+    if (m.fibre.x >= 0.0) { k = 1.0 - 0.25 * strand.y * strand.y; }
+    let ridge = mist(strand * vec2f(0.117, 3.1)) + 0.33 * mist(strand * vec2f(0.58, 7.1));
+    k += (ridge - 0.67) * 0.041;
+  }
+  if (k <= 0.0 || m.fade <= 0.0) { discard; }
+  let w = k * k * m.fade;
+  var f: Field;
+  f.sum = vec4f(w, w * m.tone.x, w * m.tone.y, w * m.tone.z);
+  // Blend the actual strands at junctions. Mixing their UVs causes a crawling seam.
+  var tissue = vec2f(0.0);
+  if (page.flesh > 0.5 && m.r > 1.5) { tissue = fascia(strand, m.r); }
+  f.size = vec4f(w * m.r, w * m.tone.w, w * tissue);
+  return f;
 }
 
 // The cells: solid discs with a dimple on both sides, tumbling as they go.
@@ -63,6 +119,21 @@ fn grain(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.06711
 
 fn hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453); }
 fn mist(p: vec2f) -> f32 { let i = floor(p); let f = p - i; let u = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2f(1, 0)), u.x), mix(hash(i + vec2f(0, 1)), hash(i + vec2f(1, 1)), u.x), u.y); }
+// Longitudinal bundles separate into finer wet strands. The coordinates travel
+// with the surface rather than sliding on screen when a project moves.
+fn fascia(uv: vec2f, radius: f32) -> vec2f {
+  let p = vec2f(uv.x, uv.y * (7.5 + 0.28 * radius));
+  let cross = p.y + 4.5 * mist(p * vec2f(0.032, 0.058)) + 1.4 * mist(p * vec2f(0.098, 0.19));
+  let q = vec2f(p.x, cross);
+  let ribbon = mist(q * vec2f(0.060, 0.49));
+  let strand = mist(q * vec2f(0.14, 1.65));
+  let thread = mist(q * vec2f(0.32, 3.40));
+  let wet = smoothstep(0.66, 0.95, ribbon * 0.27 + strand * 0.48 + thread * 0.25);
+  let vein = abs(sin(0.75 * cross + 4.1 * mist(q * 0.038)));
+  let lip = exp(-vein * 12.0) * smoothstep(0.39, 0.75, ribbon);
+  return vec2f(0.08 + ribbon * ribbon * 1.1 + 0.68 * strand * strand + 0.20 * thread, wet + 0.34 * lip);
+}
+
 @fragment fn body(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let px = 1.0 / page.size; let uv = at.xy * px; let f = textureSampleLevel(sum_, soft, uv, 0.0);
   let slope = length(vec2f(dpdx(f.x), dpdy(f.x))) + 0.0005; if (f.x < 0.2) { return vec4f(0.0); }
@@ -87,13 +158,23 @@ fn mist(p: vec2f) -> f32 { let i = floor(p); let f = p - i; let u = f * f * (3.0
   // The cells swim in it, seen through the curved wall, each with a shadow behind it.
   let bend = n.xy * e * (1.4 + 2.4 * big); let k = textureSampleLevel(cells_, soft, uv - bend, 0.0); let under = textureSampleLevel(cells_, soft, uv - bend - vec2f(1.6, 2.4) * e, 0.0).a;
   c *= 1.0 - 0.42 * under * (1.0 - k.a); c = mix(c, k.rgb / max(k.a, 0.001) * mix(1.25, 1.45, big), k.a * mix(0.60, 0.94, big));
+  if (page.flesh > 0.5 && r0 > 1.5) {
+    let fibre = g.zw / w;
+    let mask = smoothstep(1.5, 5.8, r0) * (1.0 - max(warm, hurt));
+    let lamp = 0.37 + 0.63 * max(dot(n, KEY), 0.0);
+    let shade = (0.40 + 0.60 * ripe) * lamp;
+    let meat = vec3f(0.245, 0.0055, 0.010) * shade * fibre.x * fibre.x;
+    let dew = vec3f(0.59, 0.29, 0.26) * fibre.y * lamp * lamp;
+    let flow = k.rgb * vec3f(0.078, 0.02, 0.028);
+    c = mix(c, meat + dew + flow + 0.1 * c, mask);
+  }
   // A big one lights up from its wall inwards, not all at once.
   c += own * lit * mix(0.85, 0.12 + 1.5 * pow(1.0 - clamp(round_ * 1.6, 0.0, 1.0), 2.0), hall);
   // The wall: clear, wet, brighter where it turns away.
   let fr = 0.97 * pow(1.0 - n.z, 4.6) + 0.02 * (1.0 - hall); let r = reflect(vec3f(0, 0, -1), n);
   let key = lamp(r.xy, vec2f(-0.36, -0.70), vec2f(0.46, 0.060), mix(0.34, 0.10, big)) * mix(0.62, 1.0, big); let side = lamp(r.xy, vec2f(0.80, 0.30), vec2f(0.03, 0.36), 0.08); let point_ = pow(max(dot(r, normalize(vec3f(-0.30, -0.52, 0.80))), 0.0), 220.0);
   let room = mix(vec3f(0.34, 0.09, 0.10), vec3f(0.95, 0.72, 0.68), smoothstep(0.5, -0.9, r.y)); let wet = smoothstep(0.02, 0.20, f.x - EDGE) * mix(0.42, 1.0, big);
-  c += room * fr * mix(0.38, 0.62, page.light) + wet * (vec3f(1.0, 0.92, 0.88) * (key * (0.52 + fr) + point_ * 2.6) + vec3f(1.0, 0.62, 0.56) * side * (0.09 + fr * 0.5));
+  c += (1.0 - 0.84 * page.flesh) * (room * fr * mix(0.38, 0.62, page.light) + wet * (vec3f(1.0, 0.92, 0.88) * (key * (0.52 + fr) + point_ * 2.6) + vec3f(1.0, 0.62, 0.56) * side * (0.09 + fr * 0.5)));
   return vec4f(c * edge, edge);
 }
 
@@ -124,11 +205,11 @@ fn blur(at: vec2f, d: vec2f) -> vec4f {
   let shade = clamp(drop_ * 0.34 + thrown * 0.26, 0.0, 1.0) * (1.0 - b.a);
   if (page.light > 0.5) {
     // On paper: a warm shadow, and a blush where the blood shines through.
-    let blush = clamp(near.r * 0.30 + wide.r * 0.42, 0.0, 0.5) * (1.0 - b.a);
-    let a = shade * 0.85; let under = vec4f(vec3f(0.20, 0.035, 0.040) * a, a); let red = vec4f(vec3f(0.95, 0.20, 0.17) * blush * 0.55, blush * 0.55);
+    let blush = (1.0 - 0.65 * page.flesh) * clamp(near.r * 0.30 + wide.r * 0.42, 0.0, 0.5) * (1.0 - b.a);
+    let a = shade * mix(0.85, 0.29, page.flesh); let under = vec4f(vec3f(0.20, 0.035, 0.040) * a, a); let red = vec4f(vec3f(0.95, 0.20, 0.17) * blush * 0.55, blush * 0.55);
     let back = red + under * (1.0 - red.a); return vec4f(o + back.rgb, b.a + back.a) + (grain(at.xy) - 0.5) / 255.0 * step(0.004, b.a + back.a);
   }
-  let glow = pow(max(near.rgb * 0.34 + wide.rgb * 0.62, vec3f(0.0)), vec3f(0.80)) * (1.0 - b.a) * (0.9 + 0.25 * page.beat);
+  let glow = (1.0 - 0.56 * page.flesh) * pow(max(near.rgb * 0.34 + wide.rgb * 0.62, vec3f(0.0)), vec3f(0.80)) * (1.0 - b.a) * (0.9 + 0.25 * page.beat);
   let a = shade * 0.8; let back = vec4f(glow, max(a, clamp(glow.r * 0.55, 0.0, 1.0)));
   return vec4f(o + back.rgb, b.a + back.a) + (grain(at.xy) - 0.5) / 255.0 * step(0.004, b.a + back.a);
 }
