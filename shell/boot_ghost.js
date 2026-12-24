@@ -1,0 +1,48 @@
+// CSP-safe instant first-paint shell ghost. Paints only sanitized sidebar/header layout chrome
+// from tab-scoped sessionStorage at t < 15ms while WASM compiles and WS connects underneath.
+(() => {
+  const KEY = 'blood:boot-ghost:v1', TTL = 10 * 60 * 1000
+  const skip = () => /^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname) || location.search.includes('pop=')
+  const wantDark = () => {
+    try {
+      const t = JSON.parse(localStorage.getItem('t3code:theme') || '"system"')
+      if (t === 'dark') return true
+      if (t === 'light') return false
+    } catch { }
+    return matchMedia('(prefers-color-scheme: dark)').matches
+  }
+  const clear = () => { document.getElementById('blood-boot-ghost')?.remove() }
+  window.__bloodGhostClear = clear
+  window.__bloodGhostSave = () => {
+    if (skip()) return
+    const wrap = document.querySelector('[data-slot="sidebar-wrapper"]')
+    if (!wrap || !wrap.querySelector('[data-slot="sidebar"]')) return
+    try {
+      const clone = wrap.cloneNode(true)
+      // Never persist chat messages, inputs, drafts, scripts, or interactive hooks — only layout chrome.
+      clone.querySelectorAll('script,iframe,input,textarea,[contenteditable],[data-r="rows"],[data-r="layer"],[data-r="panel"],[data-r="comp"]').forEach(n => n.remove())
+      clone.querySelectorAll('*').forEach(el => {
+        for (const a of [...el.attributes]) {
+          if (/^on/i.test(a.name) || a.name === 'data-act' || a.name === 'data-id' || a.name === 'data-menu') el.removeAttribute(a.name)
+        }
+      })
+      const html = clone.outerHTML
+      if (html.length > 98304) return
+      sessionStorage.setItem(KEY, JSON.stringify({ t: Date.now(), dark: document.documentElement.classList.contains('dark'), html }))
+    } catch { }
+  }
+  if (skip()) return
+  try {
+    const raw = sessionStorage.getItem(KEY)
+    if (!raw) return
+    const saved = JSON.parse(raw)
+    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== wantDark()) return
+    const host = document.createElement('div')
+    host.id = 'blood-boot-ghost'
+    host.setAttribute('aria-hidden', 'true')
+    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--background,#110a0a)'
+    host.innerHTML = saved.html
+    document.body.appendChild(host)
+    setTimeout(clear, 2500)
+  } catch { }
+})()

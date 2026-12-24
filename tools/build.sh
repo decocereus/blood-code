@@ -15,6 +15,8 @@ opt="${OPT:-z}"
 lto="${LTO:-thin}"
 mkdir -p "$out/.new"
 blood ${DB:+--db "$DB"} build hemo --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/hemo.wasm" "$@"
+if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$out/.new/hemo.wasm"; fi
+if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$out/.new/hemo.wasm"; fi
 cp shell/* "$out/.new/"
 find "$out" -mindepth 1 -maxdepth 1 ! -name .new -exec rm -rf {} +
 mv "$out"/.new/* "$out/" && rmdir "$out/.new"
