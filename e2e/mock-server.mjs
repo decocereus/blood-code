@@ -76,6 +76,9 @@ const THREADS = [
 
 // A list that is longer than its place, a turn that failed, and files on the first message, each asked for by the suite that needs it.
 let crowd = 0, low = false, fault = null, files = []
+// Groups by thread, for the suite that asks for them. They stay through a reload, as on a real server.
+let groups = null
+const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
 const sockets = new Set()
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
 // Threads that a first message made: the turn runs until /e2e/finish.
@@ -194,6 +197,7 @@ const server = Bun.serve({
       return Response.json({ok:true})
     }
     if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/groups' && req.method === 'POST') return req.json().then(all => { groups = all; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/finish' && req.method === 'POST') {
@@ -289,7 +293,7 @@ const server = Bun.serve({
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()] } }]))
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
@@ -313,11 +317,12 @@ const server = Bun.serve({
         }
         case 'orchestration.dispatchCommand': {
           if (payload.type === 'thread.group.set') {
-            const src = THREADS.find(t => t.id === payload.threadId)
+            const at = [...THREADS, ...crowdThreads()].find(t => t.id === payload.threadId), src = at && grouped(at)
             if (!src || JSON.stringify(src.group ?? null) !== JSON.stringify(payload.expectedGroup)) {
               sendJson(ws, failExit(id, 'The group changed'))
               return
             }
+            if (groups) groups[src.id] = payload.group
             sendJson(ws, chunk(ws.data.shellId, [{kind:'thread.updated', thread:{...src,group:payload.group}}]))
             sendJson(ws, okExit(id, {}))
             return

@@ -850,6 +850,153 @@ const SUITES = {
     return {ok, emptyDisabled, appeared, count:calls.length}
   },
 
+  // Blood and Motion for the icon of one group: the picker, its list, and every place that shows the group, after a reload too.
+  async groupIconControls(cdp, baseUrl) {
+    const {click, waitFor, press, move} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const media = (motion, scheme = 'dark') => cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:scheme}, {name:'prefers-reduced-motion', value:motion}]})
+    const KEY = 'blood:group-marks', BAR = '[data-icon-preview]', BLOOD = BAR + ' [role=switch][aria-label=Blood]', MOTION = BAR + ' [role=switch][aria-label=Motion]', PICK = n => `[data-act=menus-grp-icon][data-id="${n}"]`
+    const q = s => `document.querySelector(${JSON.stringify(s)})`, art = s => q(s + ' .blood-icon:not(.lucide-chevron-down)')
+    const playing = s => `(${art(s)}?.getAnimations({subtree:true}) ?? []).filter(a => a.animationName && a.playState === 'running').length`
+    const kept = () => cdp.eval(`JSON.parse(localStorage.getItem('${KEY}') ?? '{}')`)
+    const away = () => cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:1430, y:890})
+    const load = async (path = '/env-e2e-local/e2e-thread-main') => { await away(); await cdp.goto(baseUrl + path); return waitFor(path === '/agents' ? `!!${q('.f-nest,.f-cold')}` : `!!${q('[data-input=draft]')}?.pen`) }
+    const row = g => `[data-group="active:${g}"]`, head = g => row(g) + ' [data-act=fold-group]'
+    // The heading's own button shows when the heading is pointed at, then Edit group.
+    const edit = async g => { await move(row(g)); await click(row(g) + ' [data-act=menu-group]'); if (!await waitFor(`!!${q('[data-r=layer] [data-id=edit]')}`)) return false; await click('[data-r=layer] [data-id=edit]'); await away(); return waitFor(`!!${q('[data-act=menus-grp-kind]')}`) }
+    const save = async () => { await click('[data-act=menus-grp-save]'); return waitFor(`!${q('[data-act=menus-grp-save]')}`) }
+    const tab = id => click(`[data-act=menus-grp-kind][data-id=${id}]`)
+    const wet = s => `(e => !!e && !e.classList.contains('blood-icon-dry') && [...e.querySelectorAll('.bi-blood,.bi-wet')].some(b => getComputedStyle(b).display !== 'none'))(${art(s)})`
+    const dry = s => `(e => !!e && e.classList.contains('blood-icon-dry') && !e.querySelector('.bi-blood,.bi-wet,[clip-path]'))(${art(s)})`
+    const still = s => `!!${art(s)}?.classList.contains('blood-icon-still')`, checked = (s, on) => `${q(s)}?.ariaChecked === '${on}'`
+    const icon = (name, color) => ({kind:'lucide', name, color})
+    const groups = {'e2e-crowd-0':{id:'ga', name:'Alpha group', icon:icon('folder', 'sky')}, 'e2e-crowd-1':{id:'gb', name:'Beta group', icon:icon('folder', 'sky')}, 'e2e-crowd-2':{id:'gc', name:'Odd group', icon:icon('no-such-icon', 'sky')}, 'e2e-crowd-3':{id:'gd', name:'Bell group', icon:icon('bell', 'gray')}}
+    await post(baseUrl + '/e2e/crowd?n=4&old=1'); await post(baseUrl + '/e2e/groups', groups); await media('no-preference')
+    try {
+      await cdp.eval(`['${KEY}', 'blood:unsent', 'blood:lucide-marks'].forEach(k => localStorage.removeItem(k))`).catch(() => {})
+      if (!await load() || !await waitFor(`!!${q(head('ga'))} && !!${q(head('gd'))}`)) return {ok:false, reason:'No groups'}
+      await want('nothing chosen follows the lists', `${dry(head('ga'))} && ${still(head('ga'))} && ${wet(head('gd'))} && !${still(head('gd'))}`)
+
+      // The switches are on the Blood tab and on no other.
+      if (!await edit('ga')) return {ok:false, reason:'No picker', bad}
+      await want('switches on Blood', `(() => { const l = [...document.querySelectorAll('${BAR} button[role=switch]')], r = ${art(BAR)}?.getBoundingClientRect(); return l.map(e => e.ariaLabel).join() === 'Blood,Motion' && l.every(e => !e.disabled && e.ariaChecked === 'false' && e.checkVisibility()) && r.width >= 32 && r.width <= 40 })()`)
+      for (const id of ['lucide', 'emoji', 'monogram']) { await tab(id); await want('none on ' + id, `${q(`[data-act=menus-grp-kind][data-id=${id}]`)}.ariaPressed === 'true' && !${q(BAR)} && !${q('[data-r=layer] [role=switch]')}`) }
+      await tab('blood'); await want('back on Blood', `!!${q(BLOOD)}`)
+      await want('the pack is here', `!!${art(PICK('kanban'))} && !document.querySelector('[data-act=menus-grp-icon] svg:not(.blood-icon)')`)
+      await cdp.screenshot('group-icon-dry')
+
+      // From the keyboard: Tab from the last tab, then Space and Enter. The window stays.
+      await cdp.eval(`${q('[data-act=menus-grp-kind][data-id=monogram]')}.focus()`); await press('Tab')
+      await want('Tab reaches Blood', `document.activeElement === ${q(BLOOD)}`)
+      const all = on => `[...document.querySelectorAll('[data-act=menus-grp-icon] .blood-icon')].every(e => e.classList.contains('blood-icon-dry') === ${!on} && !!e.querySelector('.bi-blood,.bi-wet') === ${on} && !e.classList.contains('blood-icon-still'))`
+      await want('the list is dry', all(false))
+      await press(' '); await want('Space fills', `${checked(BLOOD, true)} && ${wet(BAR)} && ${all(true)} && document.activeElement === ${q(BLOOD)}`)
+      await press('Enter'); await want('Enter empties', `${checked(BLOOD, false)} && ${dry(BAR)} && ${all(false)} && !!${q('[data-act=menus-grp-save]')}`)
+      await press(' '); await want('Space fills again', checked(BLOOD, true))
+      await cdp.screenshot('group-icon-filled')
+
+      // The list moves when pointed at or focused, with Motion off, and the preview does not.
+      await want('Motion is off and quiet', `${checked(MOTION, false)} && ${still(BAR)} && ${playing(BAR)} === 0`)
+      await move(PICK('kanban')); await want('pointing plays', `${playing(PICK('kanban'))} > 0 && ${playing(PICK('trophy'))} === 0`); await away()
+      await cdp.eval(`${q(PICK('briefcase'))}.focus()`); await press('Tab')
+      await want('focus plays', `(e => e?.matches(':focus-visible') && e.dataset.act === 'menus-grp-icon' && e.querySelector('.blood-icon').getAnimations({subtree:true}).some(a => a.animationName))(document.activeElement)`)
+      await move(BAR + ' .blood-icon'); await pause(120); if (await cdp.eval(playing(BAR))) bad.push('the preview moved with Motion off'); await away()
+
+      // Motion on plays the preview at once, and it can be played again.
+      await cdp.eval(`${q(BLOOD)}.focus()`); await press('Tab'); await want('Tab reaches Motion', `document.activeElement === ${q(MOTION)}`)
+      await press('Enter'); await want('Motion plays at once', `${checked(MOTION, true)} && ${playing(BAR)} > 0`)
+      await want('and ends', `${playing(BAR)} === 0 && !${art(BAR)}.classList.contains('blood-icon-go')`)
+      await move(BAR + ' [data-act=menus-grp-play]'); await want('pointing plays the preview', `${playing(BAR)} > 0`); await want('that ends too', `${playing(BAR)} === 0`)
+      await click(BAR + ' [data-act=menus-grp-play]'); await want('a click plays it again', `${playing(BAR)} > 0`); await away()
+
+      // With less motion nothing moves, whatever is on.
+      await media('reduce'); await want('nothing runs', `${playing(BAR)} === 0`)
+      const watch = async (name, s, act) => { await act(); for (let i = 0; i < 5; i++) { if (await cdp.eval(playing(s))) { bad.push('reduced: ' + name); return } await pause(30) } }
+      await watch('list', PICK('kanban'), () => move(PICK('kanban'))); await watch('preview', BAR, () => move(BAR + ' [data-act=menus-grp-play]')); await watch('click', BAR, () => click(BAR + ' [data-act=menus-grp-play]'))
+      await click(MOTION); await watch('switch', BAR, () => click(MOTION)); await want('Motion is on', checked(MOTION, true))
+      await media('no-preference'); await away()
+
+      // Every color on every surface: the blood stands out from what is behind it, and is not the color of the line.
+      const seen = {}
+      const colors = async look => {
+        const list = []
+        for (const color of await cdp.eval(`[...document.querySelectorAll('[data-act=menus-grp-color]')].map(e => e.dataset.id)`)) {
+          await click(`[data-act=menus-grp-color][data-id=${color}]`); await want(look + ' ' + color, `${q(`[data-act=menus-grp-color][data-id=${color}]`)}.ariaPressed === 'true'`)
+          list.push([color, ...await cdp.eval(`(() => {
+            const c = document.createElement('canvas').getContext('2d', {willReadFrequently:true}); c.canvas.width = c.canvas.height = 1
+            const over = l => { c.clearRect(0, 0, 1, 1); for (const f of l) { c.fillStyle = f; c.fillRect(0, 0, 1, 1) } return [...c.getImageData(0, 0, 1, 1).data].slice(0, 3).map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4) }
+            const light = ([r, g, b]) => .2126 * r + .7152 * g + .0722 * b, ratio = (a, b) => { const [x, y] = [light(a), light(b)].sort((m, n) => n - m); return (x + .05) / (y + .05) }
+            const lab = ([r, g, b]) => { const [l, m, s] = [.4122 * r + .5363 * g + .0515 * b, .2119 * r + .6807 * g + .1074 * b, .0883 * r + .2817 * g + .63 * b].map(Math.cbrt); return [.2105 * l + .7936 * m - .0041 * s, 1.978 * l - 2.4286 * m + .4506 * s, .0259 * l + .7828 * m - .8087 * s] }, apart = (a, b) => Math.hypot(...lab(a).map((v, i) => v - lab(b)[i]))
+            const under = e => { const l = []; for (; e; e = e.parentElement) l.unshift(getComputedStyle(e).backgroundColor); return [document.documentElement.classList.contains('dark') ? '#000' : '#fff', ...l] }
+            return ['${BAR}', '[data-act=menus-grp-icon][aria-pressed=true]'].flatMap(s => { const e = document.querySelector(s + ' .blood-icon'), b = under(e), blood = over([...b, getComputedStyle(e.querySelector('.bi-blood')).fill]), line = over([...b, getComputedStyle(e.querySelector('.bi-ink')).fill]); return [ratio(blood, over(b)), apart(blood, over(b)), apart(blood, line)] }).map(n => Math.round(n * 100) / 100)
+          })()`)])
+        }
+        seen[look] = list; await click(`[data-act=menus-grp-color][data-id=sky]`); await cdp.screenshot('group-icon-' + look)
+        if (list.length !== 18) bad.push(look + ' has not all colors')
+        // The preview, then the chosen icon in the list on its own surface: contrast with the surface, and how far apart the colors are.
+        for (const [color, ...n] of list) if (n[0] < 1.5 || n[3] < 1.3 || [n[1], n[2], n[4], n[5]].some(v => v < .1)) bad.push(`${look} ${color} ${n}`)
+      }
+      for (const scheme of ['dark', 'light']) { await media('no-preference', scheme); await want(scheme + ' look', `document.documentElement.classList.contains('dark') === ${scheme === 'dark'}`); await pause(250); await colors(scheme) }
+      await media('no-preference'); await click('[data-act=menus-grp-color][data-id=sky]')
+      if (!await save()) return {ok:false, reason:'Not saved', bad}
+      // Dark Blood, where the chosen icon in the list lies on red.
+      await cdp.eval(`localStorage.setItem('blood:palette', JSON.stringify('mode'))`); if (!await load() || !await edit('ga')) return {ok:false, reason:'No picker in Dark Blood', bad}
+      await want('Dark Blood', `document.documentElement.dataset.themeId === 'blood' && ${checked(BLOOD, true)} && ${checked(MOTION, true)}`); await colors('dark-blood')
+      await press('Escape'); await cdp.eval(`localStorage.removeItem('blood:palette')`); if (!await load()) return {ok:false, reason:'Reload after Dark Blood', bad}
+
+      // The other group has the same icon and says no to both.
+      if (!await edit('gb')) return {ok:false, reason:'No picker for the second', bad}
+      await want('the second starts as its icon', `${checked(BLOOD, false)} && ${checked(MOTION, false)}`)
+      for (const s of [BLOOD, MOTION]) { await click(s); await want('on', checked(s, true)); await click(s); await want('off', checked(s, false)) }
+      if (!await save()) return {ok:false, reason:'Second not saved', bad}
+      const marks = await kept(); if (JSON.stringify(marks) !== '{"ga":{"blood":true,"motion":true},"gb":{"blood":false,"motion":false}}') bad.push('kept ' + JSON.stringify(marks))
+      // An icon nobody drew can do neither.
+      if (!await edit('gc')) return {ok:false, reason:'No picker for the odd one', bad}
+      await want('both disabled', `[...document.querySelectorAll('${BAR} [role=switch]')].filter(e => e.disabled && e.ariaChecked === 'false').length === 2`); await press('Escape'); await want('closed', `!${q(BAR)}`)
+
+      const differ = async (where, at, point) => {
+        await want(where + ': first is filled', `${wet(at('ga'))} && !${still(at('ga'))}`); await want(where + ': second is dry', `${dry(at('gb'))} && ${still(at('gb'))}`)
+        await want(where + ' is at rest', `${playing(at('ga'))} === 0 && !document.getAnimations().some(a => a.animationName?.startsWith('bi-'))`)
+        await pause(560); await move(point('gb')); await pause(120); if (await cdp.eval(playing(at('gb')))) bad.push(where + ': second moved')
+        await move(point('ga')); await want(where + ': first moves', `${playing(at('ga'))} > 0`); await want(where + ': once', `${playing(at('ga'))} === 0`); await away()
+      }
+      const name = g => `.f-over h2 button[data-id$="/g:${g}"]`, nest = g => name(g) + ' .f-organ'
+      await differ('sidebar', head, head); if (!await load()) return {ok:false, reason:'Reload', bad}; await want('groups again', `!!${q(head('ga'))}`)
+      await differ('sidebar after a reload', head, head); await cdp.screenshot('group-icon-sidebar')
+      if (!await load('/agents')) return {ok:false, reason:'No agents page', bad}
+      if (!await cdp.eval(`!!${q(nest('ga'))}`)) await click('[data-act=fleet-rest]')
+      await want('groups among agents', `!!${q(nest('ga'))} && !!${q(nest('gb'))}`)
+      await differ('all agents', nest, name); await cdp.eval(`${q(name('ga'))}.focus({focusVisible:true})`); await want('all agents: focus moves', `${playing(nest('ga'))} > 0`); await cdp.screenshot('group-icon-agents')
+
+      // A new group has its choice from the draft on: through a reload and the first message.
+      if (!await load()) return {ok:false, reason:'Reload for the draft', bad}
+      await click('[aria-label="New thread group"]'); await click('[data-input=menus-grp-name]'); await cdp.send('Input.insertText', {text:'Fresh group'})
+      await cdp.eval(`(e => { e.value = 'proj-alpha'; e.dispatchEvent(new Event('input', {bubbles:true})); e.dispatchEvent(new Event('change', {bubbles:true})) })(${q('[data-input=menus-grp-project]')})`)
+      await click(PICK('folder-code')); await click(BLOOD); await click(MOTION); await want('new: both on', `${checked(BLOOD, true)} && ${checked(MOTION, true)} && !${q('[data-act=menus-grp-save]')}.disabled`)
+      if (!await save()) return {ok:false, reason:'New group not saved', bad}
+      const DRAFT = '[data-draft-group]', filled = `${wet(DRAFT)} && !${still(DRAFT)}`
+      await want('the draft shows it', filled); await want('the draft is kept', `(localStorage.getItem('blood:unsent') ?? '').includes('Fresh group')`)
+      if (!await load()) return {ok:false, reason:'Reload of the draft', bad}
+      const sheet = '[data-act=menu-unsent-open][data-id^="group-draft-"]'; if (!await waitFor(`!!${q(sheet)}`)) return {ok:false, reason:'No draft after the reload', bad}
+      await pause(560); await click(sheet); await want('the draft shows it again', filled)
+      await click('[data-input=draft]'); await cdp.send('Input.insertText', {text:'Begin'}); await want('can send', `!!${q('button[type=submit]:enabled')}`); await click('button[type=submit]')
+      await want('launched', `[...document.querySelectorAll('[data-act=fold-group]')].some(e => e.innerText.includes('Fresh group'))`)
+      const {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json(), sent = rpcLog.filter(r => r.tag === 'orchestration.launchThread').at(-1)?.payload?.group
+      if (sent?.name !== 'Fresh group' || JSON.stringify((await kept())[sent.id]) !== '{"blood":true,"motion":true}') bad.push('launched as ' + JSON.stringify(sent))
+      if (sent?.id) await want('its heading shows it', `${wet(head(sent.id))} && !${still(head(sent.id))}`)
+
+      // What is broken on the device does no harm, and Lucide's look has no switches.
+      await cdp.eval(`localStorage.setItem('${KEY}', '{"ga":{"blood":true')`); if (!await load()) return {ok:false, reason:'Broken choice', bad}
+      await want('a broken choice is left out', `${dry(head('gb'))}`)
+      await cdp.eval(`localStorage.setItem('blood:icons', JSON.stringify('lucide'))`); await load(); await want('groups in Lucide', `!!${q(head('ga'))}`)
+      if (!await edit('ga')) return {ok:false, reason:'No picker in Lucide', bad}
+      await want('no switches in Lucide', `!${q(BAR)} && !${q('[data-r=layer] [role=switch]')}`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad, contrast:seen}
+    } finally {
+      await cdp.eval(`['${KEY}', 'blood:icons', 'blood:unsent', 'blood:palette'].forEach(k => localStorage.removeItem(k))`).catch(() => {})
+      await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await post(baseUrl + '/e2e/groups', null); await post(baseUrl + '/e2e/crowd?n=0')
+    }
+  },
+
   // A first message leaves the sidebar where it is; a thread that is looked for still comes into view.
   async firstSend(cdp, baseUrl) {
     const {click, waitFor, press} = controls(cdp)

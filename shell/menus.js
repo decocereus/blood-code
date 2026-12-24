@@ -1,7 +1,14 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
 import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import './menus_focus.js'; import './side_frame.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
+let plays = 0
 Object.assign(extra, {
+  // Plays the motion of the icon in the picker once more, also while it is pointed at. The class goes when it ends, so pointing at it plays it again.
+  'icon-play': () => requestAnimationFrame(() => {
+    const e = find('[data-icon-preview] .blood-icon'); if (!e || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    e.classList.add('blood-icon-still'); e.classList.remove('blood-icon-go'); e.getBoundingClientRect(); e.classList.remove('blood-icon-still'); e.classList.add('blood-icon-go')
+    const n = ++plays; Promise.allSettled(e.getAnimations({ subtree: true }).filter(a => a.animationName).map(a => a.finished)).then(() => { if (n === plays) e.classList.remove('blood-icon-go') })
+  }),
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
   reveal: () => requestAnimationFrame(() => { find('[data-r=layer] [data-highlighted]')?.scrollIntoView({ block: 'nearest' }); tip() }),
   press: q => find(q)?.click(),
@@ -36,6 +43,7 @@ Object.assign(extra, {
   'keep-hides': v => localStorage.setItem('blood:hides', v),
   'keep-editor': v => localStorage.setItem('blood:editor', v),
   'keep-marks': v => localStorage.setItem('blood:lucide-marks', v),
+  'keep-group-marks': v => localStorage.setItem('blood:group-marks', v),
   'keep-model': v => localStorage.setItem('blood:model', v),
 })
 // What was picked, pasted or dropped for the next message.
@@ -174,6 +182,9 @@ document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app
 const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
 const scopes = localStorage.getItem('blood:scopes'); if (scopes) app.event('menus-scopes', '', scopes)
 const hides = localStorage.getItem('blood:hides'); if (hides) app.event('menus-hides', '', hides)
+const dresses = localStorage.getItem('blood:group-marks'); if (dresses) app.event('menus-grp-marks', '', dresses)
+// Another window of this device changed them.
+addEventListener('storage', e => { if (e.key === 'blood:group-marks') app.event('menus-grp-marks', '', e.newValue ?? '') })
 const folds = localStorage.getItem('blood:folds'); if (folds) app.event('menus-folds', '', folds)
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
