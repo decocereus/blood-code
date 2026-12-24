@@ -651,6 +651,26 @@ const SUITES = {
       }
       await click('.f-report [data-act=set-use-metric][data-id=limits]')
       if (!await waitFor("!!document.querySelector('.f-report [data-id=limits][aria-pressed=true]')")) return {ok:false, metric, reason:'Limits'}
+      if (!await waitFor("!!document.querySelector('.f-report [data-act=menu-set-use-limit]') && !document.querySelector('.rv, [data-tube]')")) {
+        return {ok:false, metric, reason:'Native provider limits'}
+      }
+      if (metric === 'tokens') {
+        await click('.f-report [data-act=menu-set-use-limit]')
+        if (!await waitFor("!!document.querySelector('[data-slot=popover-popup]')")) return {ok:false, reason:'Limit detail'}
+        for (const type of ['keyDown','keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27})
+        }
+        if (!await waitFor("!!document.querySelector('.f-report') && !document.querySelector('[data-slot=popover-popup]')")) {
+          return {ok:false, reason:'Escape should close just the account details'}
+        }
+        const mute = '[data-act=fleet-mute]'
+        await click(mute)
+        if (!await waitFor("localStorage.getItem('blood:agent-ambience-muted')==='true'")) return {ok:false, reason:'Mute preference'}
+        await cdp.goto(baseUrl+'/agents')
+        if (!await waitFor("document.querySelector('[data-act=fleet-mute]')?.ariaLabel==='Unmute agent ambience'")) return {ok:false, reason:'Mute on reload'}
+        await click(mute)
+        if (!await waitFor("document.querySelector('[data-act=fleet-mute]')?.ariaLabel==='Mute agent ambience'")) return {ok:false, reason:'Unmute'}
+      }
       await click('.f-report [data-act=set-use-metric][data-id=' + metric + ']')
       const failure = await check(metric, 30)
       if (failure) return failure

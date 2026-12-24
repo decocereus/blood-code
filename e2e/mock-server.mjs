@@ -307,7 +307,11 @@ const server = Bun.serve({
             label,
             environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, attachmentUploads: true } },
             providers: [
-              { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, status: 'ready', models: [{ id: 'claude-opus-5-6', name: 'Opus 5.6', default: true }] },
+              { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, installed:true, auth:{}, status: 'ready',
+                usageLimits:{checkedAt:new Date().toISOString(),windows:[
+                  {id:'five_hour',kind:'session',label:'Session',usedPercent:23,windowDurationMins:300,resetsAt:new Date(Date.now()+7200000).toISOString()},
+                  {id:'seven_day',kind:'weekly',label:'Weekly',usedPercent:100,windowDurationMins:10080,resetsAt:new Date(Date.now()+172800000).toISOString()},
+                ]}, models: [{ id: 'claude-opus-5-6', name: 'Opus 5.6', default: true }] },
             ],
             settings: serverSettings,
             capabilities: { storageCleanupRun: true, attachmentUploads: true },

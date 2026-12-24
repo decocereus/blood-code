@@ -108,7 +108,28 @@ let eyes = '', moved = -1e9, inside = false
 const look = () => { const now = scroller()?.scrollTop > 60 || (inside && performance.now() - moved < 30000) || !!document.activeElement?.closest?.('.f-write,.f-form') ? '1' : ''; if (canvas() && now !== eyes) { eyes = now; app.event('fleet-eyes', '', now) } }
 document.addEventListener('pointermove', e => { if (!canvas()) return; moved = performance.now(); inside = !!e.target.closest?.('.f-col'); look() }, { passive: true })
 doc.addEventListener('pointerleave', () => { inside = false; look() })
+// Blood decides whether an agent is working. The browser owns one looping
+// voice and pauses it when the document leaves the screen.
+let ambience, requested = false, blocked = false
+function playAmbience() {
+  if (!requested || document.hidden) { ambience?.pause(); return }
+  if (!ambience) {
+    ambience = new Audio(new URL('./agent-drips.mp3', import.meta.url).href)
+    ambience.loop = true
+    ambience.volume = 0.48
+  }
+  if (!ambience.paused) return
+  blocked = false
+  ambience.play().catch(error => { blocked = error.name === 'NotAllowedError' })
+}
+function unlockAmbience() { if (blocked && requested) playAmbience() }
+window.addEventListener('click', unlockAmbience)
+window.addEventListener('keydown', unlockAmbience)
+window.addEventListener('pagehide', () => ambience?.pause())
+window.addEventListener('pageshow', playAmbience)
+document.addEventListener('visibilitychange', playAmbience)
 Object.assign(extra, {
+  'fleet-ambience': v => { requested = v === 'play'; playAmbience() },
   fleetDial: id => { dial(id) }, fleetHang: hang, fleetSend: v => { const i = v.indexOf('\n'), s = socks.get(v.slice(0, i)); if (s?.readyState === 1) s.send(v.slice(i + 1)) },
   fleetWake: v => {
     const c = canvas(); if (c && c !== watched) { sizes.disconnect(); sizes.observe(watched = scroller()); watched = c; sizes.observe(find('.f-col')); laid = new Map(); eyes = ''; scroller().addEventListener('scroll', () => { was.view = scroller()?.scrollTop ?? 0; look(); wake() }, { passive: true }) }
@@ -130,7 +151,8 @@ document.addEventListener('click', e => { const at = canvas() && e.target.closes
 document.addEventListener('focusin', e => { const k = e.target.closest?.('[data-fleet-key]')?.dataset.fleetKey; held = k ?? ''; if (k && k !== over) { over = k; app.event('fleet-over', k) } })
 document.addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'e' && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey) && !e.shiftKey && !e.altKey && !e.target.closest?.('[data-panel-term],.xterm')) { e.preventDefault(); return app.event('fleet-toggle') }
-  if (!canvas() || e.isComposing || find('[data-r=layer]')?.firstElementChild || find('[data-machines]')) return
+  // An earlier handler can close the popover before this listener runs.
+  if (e.defaultPrevented || !canvas() || e.isComposing || find('[data-r=layer]')?.firstElementChild || find('[data-machines]')) return
   if (e.key === 'Enter' && !e.shiftKey && e.target.matches('[data-fleet-say]')) { e.preventDefault(); e.target.form.requestSubmit() }
   else if (e.key === 'Escape' && find('[data-r=window]')?.firstElementChild == null) { e.preventDefault(); app.event('fleet-escape') }
   // Up and down go from line to line, left folds and right unfolds; from what is folded already, left goes to what it is in.
