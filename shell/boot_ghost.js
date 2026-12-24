@@ -2,7 +2,7 @@
 // from tab-scoped sessionStorage at t < 15ms while WASM compiles and WS connects underneath.
 (() => {
   const KEY = 'blood:boot-ghost:v1', TTL = 10 * 60 * 1000
-  const skip = () => /^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname) || location.search.includes('pop=')
+  const skip = () => /^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname) || /[?&](pop|one)=/.test(location.search)
   const wantDark = () => {
     try {
       const t = JSON.parse(localStorage.getItem('t3code:theme') || '"system"')

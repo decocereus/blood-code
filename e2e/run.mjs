@@ -218,6 +218,8 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 // ⌘ on a Mac and Ctrl elsewhere, as the page sees it.
 const modKey = async cdp => await cdp.eval('/mac/i.test(navigator.platform)') ? 4 : 2
+// Real T3 delegated-task ids carry literal `%3A` segments; keeping one here catches double-decoding regressions in frames and links.
+const THREAD_SUB = 'thread:delegated-task:command%3Amcp%3Ae2e-subagent'
 
 const SUITES = {
   async cite(cdp, baseUrl) {
@@ -384,14 +386,35 @@ const SUITES = {
   async subagent(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
+      const subId = ${JSON.stringify(THREAD_SUB)}
       for (let i = 0; i < 60 && !document.querySelector('[data-r=list] [data-act=open]'); i++) await new Promise(r => setTimeout(r, 100))
       if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Verify sidebar thread row <li> elements inside side:* regions have non-zero height & sidebar-section metadata (menus_drag compatibility)
       const listEl = document.querySelector('ul[data-r=list]')
       const rowLis = [...(listEl?.children ?? [])].filter(e => e.dataset?.r?.startsWith('side:')).flatMap(e => [...e.children]).filter(e => e.tagName === 'LI')
       const dragRowsValid = rowLis.length > 0 && rowLis.every(li => li.getBoundingClientRect().height > 0 && !!li.dataset.sidebarSection)
+
+      // Open the %3A subagent in a right-panel tab and verify its frame loads the agent's own conversation and shares the compiled WASM program.
+      const pt0 = performance.now()
+      window.bloodCode.event('panel-tab', 'chat:' + subId, '')
+      let frame = null, frameText = ''
+      for (let i = 0; i < 120; i++) {
+        frame = document.querySelector('[data-side-chat-pane] iframe')
+        frameText = frame?.contentDocument?.body?.textContent ?? ''
+        if (frameText.includes('Independent Audit Complete')) break
+        await new Promise(r => setTimeout(r, 25))
+      }
+      const panelTabMs = Math.round((performance.now() - pt0) * 10) / 10
+      const panelTabLoaded = frameText.includes('Independent Audit Complete')
+      const panelTabNotParent = !frameText.includes('Here are the three next steps:')
+      const panelTabNotGone = !frameText.includes('This thread is no longer available.')
+      const panelTabSharedWasm = !!frame?.contentWindow && frame.contentWindow.bloodCodeProgram === window.bloodCodeProgram
+      const panelTabErrors = [...(frame?.contentWindow?.bloodCodeErrors ?? [])]
+      window.bloodCode.event('panel-close', 'chat:' + subId, '')
+      await new Promise(r => setTimeout(r, 60))
+
       const t0 = performance.now()
-      window.bloodCode.event('open', 'e2e-thread-subagent', '')
+      window.bloodCode.event('open', subId, '')
       for (let i = 0; i < 80; i++) {
         if (document.body.textContent.includes('Independent Audit Complete')) break
         await new Promise(r => setTimeout(r, 25))
@@ -400,7 +423,11 @@ const SUITES = {
       const loaded = document.body.textContent.includes('Independent Audit Complete')
       const rows = document.querySelectorAll('.messages-timeline-row-frame').length
       const crashed = document.body.textContent.includes('Blood Code stopped') || document.body.textContent.includes('Something went wrong.')
-      return { ok: loaded && dragRowsValid && !crashed && loadMs < 1500 && window.bloodCodeErrors.length === 0, loaded, dragRowsValid, loadMs, rows, crashed, errors: window.bloodCodeErrors }
+      return {
+        ok: panelTabLoaded && panelTabNotParent && panelTabNotGone && panelTabSharedWasm && panelTabErrors.length === 0 && loaded && dragRowsValid && !crashed && loadMs < 1500 && window.bloodCodeErrors.length === 0,
+        panelTabLoaded, panelTabNotParent, panelTabNotGone, panelTabSharedWasm, panelTabMs, panelTabErrors,
+        loaded, dragRowsValid, loadMs, rows, crashed, errors: window.bloodCodeErrors,
+      }
     })()`)
     await cdp.screenshot('subagent-loaded')
     return res
@@ -532,7 +559,7 @@ const SUITES = {
       await new Promise(r => setTimeout(r, 80))
       draft.focus({ preventScroll: true })
       const dt = new DataTransfer()
-      dt.setData('text/plain', 'https://app.t3.codes/threads/env-e2e-local/e2e-thread-subagent')
+      dt.setData('text/plain', 'https://app.t3.codes/threads/env-e2e-local/' + encodeURIComponent(${JSON.stringify(THREAD_SUB)}))
       draft.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
       await new Promise(r => setTimeout(r, 200))
       const pastedRaw = draft.pen.said()
@@ -977,7 +1004,7 @@ const SUITES = {
       await click('[data-r=alert] [aria-label="Dismiss error"]')
       if (!await waitFor(`!${lane}`)) return {ok:false, reason:'Not put away'}
       // Another thread and back: it stays away. The same words from another turn are new.
-      await cdp.eval(`bloodCode.event('open', 'e2e-thread-subagent', '')`)
+      await cdp.eval(`bloodCode.event('open', ${JSON.stringify(THREAD_SUB)}, '')`)
       await pause(300)
       await cdp.eval(`bloodCode.event('open', 'e2e-thread-main', '')`)
       await waitFor(`!!document.querySelector('[data-r=rows]')?.textContent.includes('Overloaded')`)

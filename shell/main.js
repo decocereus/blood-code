@@ -62,9 +62,11 @@ const on = {
 }
 // Kick off EVERY independent boot fetch, IPC, discovery, and WebSocket handshake in parallel at t=0.
 const front = page.front.name
-const wasmPromise = WebAssembly.compileStreaming
+// A chat beside this one is the same app in a frame: it takes the program this page already has.
+const one = parent !== window && new URLSearchParams(location.search).get('one'), lent = () => { try { return one ? parent.bloodCodeProgram : undefined } catch { } }
+const wasmPromise = window.bloodCodeProgram = lent() ?? (WebAssembly.compileStreaming
   ? WebAssembly.compileStreaming(fetch('./blood-code.wasm')).catch(async () => WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer()))
-  : WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer())
+  : WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer()))
 const servedPromise = served()
 const initialSettingsPromise = window.desktopBridge?.getClientSettings?.().catch(() => null) ?? Promise.resolve(null)
 const marksPromise = fetch('./marks.svg').then(r => r.ok ? r.text() : '').catch(() => '')
@@ -128,6 +130,8 @@ if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classLi
 extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
 if (front) app.event('front', front, JSON.stringify(await page.about(extra)))
 if (isServed) app.event('talk-paths', '1', '')
+// A chat beside this one says so before anything is drawn. shell/panel.js does the rest.
+if (one) app.event('panel-one', '', one)
 app.tick(); await look()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
 setInterval(() => stick(app.tick), 1000)

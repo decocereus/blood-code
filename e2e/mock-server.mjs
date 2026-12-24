@@ -50,7 +50,7 @@ let widgets = [
 
 const NOW = '2026-12-24T04:00:00.000Z'
 const THREAD_MAIN = 'e2e-thread-main'
-const THREAD_SUB = 'e2e-thread-subagent'
+const THREAD_SUB = 'thread:delegated-task:command%3Amcp%3Ae2e-subagent'
 const MSG_ASSIST_ID = 'item-assist-1'
 
 const PROJECTS = [
@@ -138,10 +138,10 @@ function makeMainProjection() {
     providerSessions: [{ id: 'ps-1', providerInstanceId: 'claudeAgent', status: 'idle', capabilities: { turns: { supportsActiveSteering: true, supportsInterrupt: true }, threads: { canRollbackThread: true } } }],
     providerThreads: [], providerTurns: [], runtimeRequests: [], messages: [], plans: [], checkpoints: [],
     turnItems: [
-      { id: 'item-user-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 1, type: 'user_message', status: 'completed', text: `Summarize the three next steps for Blood Code. Related: https://app.t3.codes/threads/${envId}/${THREAD_SUB}`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: 'item-user-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 1, type: 'user_message', status: 'completed', text: `Summarize the three next steps for Blood Code. Related: https://app.t3.codes/threads/${envId}/${encodeURIComponent(THREAD_SUB)}`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
       { id: 'item-cmd-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 2, type: 'command_execution', status: 'completed', title: 'Check build size', input: 'ls -lh dist/blood-code.wasm', outputOmitted: true, exitCode: 0, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
       { id: 'item-reason-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 3, type: 'reasoning', status: 'completed', text: 'Checking parity metrics and binary breakdown…', textOmitted: true, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
-      { id: MSG_ASSIST_ID, threadId: THREAD_MAIN, runId: 'run-1', ordinal: 4, messageId: 'msg-assist-1', type: 'assistant_message', status: 'completed', text: `Here are the three next steps:\n\n1. Verify Highlight and Cite preserves full comments.\n2. Run automated browser parity suites.\n3. Optional perf/size pass: shrink blood-code.wasm and speed up subagent thread loading.\n\nSee [Perf Audit](t3-thread://v2/${envId}/${THREAD_SUB}) and https://app.t3.codes/threads/${envId}/e2e-thread-archived for details.`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: MSG_ASSIST_ID, threadId: THREAD_MAIN, runId: 'run-1', ordinal: 4, messageId: 'msg-assist-1', type: 'assistant_message', status: 'completed', text: `Here are the three next steps:\n\n1. Verify Highlight and Cite preserves full comments.\n2. Run automated browser parity suites.\n3. Optional perf/size pass: shrink blood-code.wasm and speed up subagent thread loading.\n\nSee [Perf Audit](t3-thread://v2/${envId}/${encodeURIComponent(THREAD_SUB)}) and https://app.t3.codes/threads/${envId}/e2e-thread-archived for details.`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
     ],
   }
 }
@@ -293,6 +293,10 @@ const server = Bun.serve({
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
+          if (!launched.has(tid) && tid !== THREAD_MAIN && tid !== THREAD_SUB && !String(tid).startsWith('e2e-crowd-')) {
+            sendJson(ws, failExit(id, `ProjectionStoreThreadNotFoundError: ${tid}`))
+            return
+          }
           ;(ws.data.threads ??= new Map()).set(tid, id)
           const proj = launched.has(tid) ? launchedProjection(launched.get(tid)) : tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : activitySnapshot()
           sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshotSequence: 1, projection: proj }]))
