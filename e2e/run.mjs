@@ -165,6 +165,29 @@ class CDP {
   close() { try { this.ws?.close() } catch { } }
 }
 
+function controls(cdp) {
+  const waitFor = async condition => {
+    for (let i = 0; i < 60; i++) {
+      if (await cdp.eval(condition)) return true
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    return false
+  }
+  const click = async selector => {
+    const point = await cdp.eval(`(() => {
+      const e = document.querySelector(${JSON.stringify(selector)})
+      if (!e?.offsetWidth) throw Error('Missing visible control: ' + ${JSON.stringify(selector)})
+      e.scrollIntoView({block:'nearest', behavior:'instant'})
+      const r = e.getBoundingClientRect()
+      return {x:r.x + r.width / 2, y:r.y + r.height / 2}
+    })()`)
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await cdp.send('Input.dispatchMouseEvent', {type, ...point, button:'left', clickCount:1})
+    }
+  }
+  return {click, waitFor}
+}
+
 const SUITES = {
   async cite(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
@@ -506,41 +529,217 @@ const SUITES = {
     return { ...res, ok: Boolean(res?.ok) && calledMetaRpc, calledMetaRpc }
   },
 
+  async activity(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp)
+    const set = async value => {
+      const response = await fetch(baseUrl+'/e2e/activity?view='+value,{method:'POST'})
+      if (!response.ok) throw Error('Fixture refused')
+    }
+    const results = {}
+    const toggle = '[data-pill-toggle]'
+    try {
+      for (const state of ['working', 'approval', 'question', 'secret']) {
+        await set(state)
+        await cdp.goto(baseUrl+'/env-e2e-local/e2e-thread-main')
+        if (!await waitFor("!!document.querySelector('[data-pill-toggle]')?.offsetWidth")) {
+          results[state] = 'missing'
+          continue
+        }
+        const open = "document.querySelector('[data-pill-toggle]')?.ariaExpanded === 'true'"
+        const initially = await cdp.eval(open)
+        const password = '[data-pill] input[type=password]'
+        if (state === 'secret') {
+          await click(password)
+          await cdp.send('Input.insertText',{text:'fixture-only'})
+        }
+        await click(toggle)
+        const toggled = await waitFor('('+open+') !== '+initially)
+        const command = state !== 'working' || await waitFor("document.querySelector('[data-pill-step]')?.textContent.includes('bun test')")
+        await click(toggle)
+        const restored = await waitFor('('+open+') === '+initially)
+        const value = state !== 'secret' || await cdp.eval(`document.querySelector('${password}')?.value === 'fixture-only' && !document.body.innerText.includes('fixture-only')`)
+        const one = await cdp.eval("document.querySelectorAll('[data-pill]').length === 1 && !window.bloodCodeErrors.length")
+        results[state] = initially === (state !== 'working') && toggled && command && restored && value && one
+        await cdp.screenshot('activity-'+state)
+      }
+    } finally {
+      await set('')
+    }
+    return {ok:Object.values(results).every(v=>v===true),results}
+  },
+
   async appearance(cdp, baseUrl) {
-    await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
-    const before = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !document.querySelector('[data-input=draft]')?.pen; i++) await new Promise(r => setTimeout(r, 50))
+    const {click, waitFor} = controls(cdp)
+    const url = baseUrl + '/env-e2e-local/e2e-thread-main'
+    const media = value => cdp.send('Emulation.setEmulatedMedia', {features: [
+      {name:'prefers-color-scheme', value:'dark'}, {name:'prefers-reduced-motion', value},
+    ]})
+    await media('no-preference')
+    await cdp.goto(url)
+    await waitFor("!!document.querySelector('[data-input=draft]')?.pen")
+    const before = await cdp.eval(`(() => {
       const pen = document.querySelector('[data-input=draft]').pen
       const draft = pen.said()
       pen.edit(0, draft.length, 'keep my draft')
-      return { draft, blood: document.documentElement.dataset.themeId === 'blood', origin: performance.timeOrigin, path: location.pathname }
+      window.reveals = 0
+      new MutationObserver(mutations => {
+        for (const m of mutations) for (const node of m.addedNodes) {
+          if (node.classList?.contains('bv')) window.reveals++
+        }
+      }).observe(document.body, {childList:true})
+      return {draft, origin:performance.timeOrigin, path:location.pathname}
     })()`)
     const states = []
-    for (const blood of [!before.blood, before.blood]) {
-      const point = await cdp.eval(`(() => {
-        const r = document.querySelector('[data-brand-drop]').getBoundingClientRect()
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
-      })()`)
-      for (const type of ['mousePressed', 'mouseReleased']) {
-        await cdp.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 })
-      }
-      states.push(await cdp.eval(`(async () => {
-        const root = document.documentElement
-        for (let i = 0; i < 60; i++) {
-          if (!root.dataset.lookShift && (root.dataset.themeId === 'blood') === ${blood}) break
-          await new Promise(r => setTimeout(r, 35))
-        }
-        return { blood: root.dataset.themeId === 'blood', settled: !root.dataset.lookShift,
-          origin: performance.timeOrigin, path: location.pathname, brand: document.querySelector('[data-act=look]')?.innerText,
-          kept: document.querySelector('[data-input=draft]')?.pen?.said() === 'keep my draft', errors: window.bloodCodeErrors.length }
-      })()`))
+    for (const red of [true, false, true, false]) {
+      await click('[data-act=look]')
+      const settled = await waitFor(`!document.querySelector('.bv') && document.documentElement.style.backgroundColor === '${red ? 'rgb(24, 16, 16)' : 'rgb(16, 16, 16)'}'`)
+      const state = await cdp.eval(`({
+        blood: document.documentElement.dataset.themeId === 'blood',
+        seen: localStorage.getItem('blood:mode-seen') === 'true', reveals:window.reveals,
+        origin:performance.timeOrigin, path:location.pathname, brand:document.querySelector('[data-act=look]')?.innerText,
+        kept:document.querySelector('[data-input=draft]')?.pen?.said() === 'keep my draft', errors:window.bloodCodeErrors.length
+      })`)
+      states.push({...state, settled})
     }
     await cdp.eval(`(() => {
       const pen = document.querySelector('[data-input=draft]').pen
       pen.edit(0, pen.said().length, ${JSON.stringify(before.draft)})
+      localStorage.removeItem('blood:mode-seen')
     })()`)
-    return { ok: states.every((s, i) => s.blood === (i === 1 ? before.blood : !before.blood) && s.settled &&
-      s.origin === before.origin && s.path === before.path && s.brand === 'Blood Code' && s.kept && !s.errors), states }
+    await media('reduce')
+    await cdp.goto(url)
+    await waitFor("!!document.querySelector('[data-input=draft]')?.pen")
+    await click('[data-act=look]')
+    const reduced = await waitFor("document.documentElement.style.backgroundColor === 'rgb(24, 16, 16)'") &&
+      await cdp.eval("!document.querySelector('.bv') && localStorage.getItem('blood:mode-seen') === 'true'")
+    await click('[data-act=look]')
+    await cdp.send('Emulation.setEmulatedMedia', {features:[]})
+    return {ok:reduced && states.every(s => s.blood && s.settled && s.seen && s.reveals === 1 &&
+      s.origin === before.origin && s.path === before.path && s.brand === 'Blood Code' && s.kept && !s.errors), states, reduced}
+  },
+
+  async usage(cdp, baseUrl) {
+    const url = baseUrl + '/env-e2e-local/e2e-thread-main'
+    const {click, waitFor} = controls(cdp)
+    const open = async () => {
+      await cdp.goto(url)
+      if (!await cdp.eval("!!document.querySelector('[data-fleet]')")) await click('[data-act=fleet-toggle]')
+      return waitFor("!!document.querySelector('.f-report [data-use-plot]')")
+    }
+    const check = async (metric, days) => {
+      const points = days === 1 ? 24 : days
+      const ready = await waitFor(`document.querySelector('.f-report [data-act=set-use-days][aria-pressed=true]')?.dataset.id === '${days}' &&
+        document.querySelector('.f-report [data-act=set-use-metric][aria-pressed=true]')?.dataset.id === '${metric}' &&
+        document.querySelector('.f-report [data-use-plot]')?.dataset.n === '${points}'`)
+      const {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json()
+      const req = rpcLog.filter(r => r.tag === 'server.getUsageSummary').at(-1)?.payload
+      const span = req?.resolution === 'hour'
+        ? (Date.parse(req.untilTime) - Date.parse(req.sinceTime)) / 86400000
+        : (Date.parse(req?.untilDay) - Date.parse(req?.sinceDay)) / 86400000 + 1
+      if (!ready || req?.resolution !== (days === 1 ? 'hour' : 'day') || span !== days) {
+        const selected = await cdp.eval("document.querySelector('.f-report [data-act=set-use-days][aria-pressed=true]')?.innerText")
+        return {ok:false, metric, days, selected, req}
+      }
+    }
+    if (!await open()) return {ok:false, reason:'Usage did not open'}
+    for (const metric of ['tokens', 'cost']) {
+      await click('.f-report [data-act=set-use-metric][data-id=' + metric + ']')
+      for (const days of [7, 30, 90, 1, 30]) {
+        await click('.f-report [data-act=set-use-days][data-id="' + days + '"]')
+        const failure = await check(metric, days)
+        if (failure) return failure
+      }
+      await click('.f-report [data-act=set-use-metric][data-id=limits]')
+      if (!await waitFor("!!document.querySelector('.f-report [data-id=limits][aria-pressed=true]')")) return {ok:false, metric, reason:'Limits'}
+      await click('.f-report [data-act=set-use-metric][data-id=' + metric + ']')
+      const failure = await check(metric, 30)
+      if (failure) return failure
+    }
+    if (cdp.pageErrors.length || !await open()) return {ok:false, reason:'Usage reload'}
+    const failure = await check('cost', 30)
+    await cdp.screenshot('usage-30-days')
+    return failure ?? {ok:await cdp.eval('window.bloodCodeErrors.length === 0'), days:[1, 7, 30, 90], metrics:['tokens','cost'], reloaded:true}
+  },
+
+  async groups(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp)
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    const create = '[aria-label="New thread group"]'
+    const name = '[data-input=menus-grp-name]'
+    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+    await click(create)
+    const ready = await waitFor(`document.activeElement?.dataset.input === 'menus-grp-name' &&
+      document.querySelectorAll('[data-input=menus-grp-project]').length === 1 &&
+      document.querySelector('[data-act=menus-grp-save]')?.disabled`)
+    if (!ready) return {ok:false, reason:'Group dialog'}
+    await click(name)
+    await cdp.send('Input.insertText', {text:'Release checks'})
+    await click('[data-act=menus-grp-save]')
+    const draft = await waitFor(`document.querySelector('[data-draft-group]')?.textContent.includes('Release checks') &&
+      !!document.querySelector('[data-input=draft]')?.pen`)
+    if (!draft) return {ok:false, reason:'Group draft'}
+    // No message or attachment yet. A named group is enough to persist the sheet.
+    const saved = await waitFor(`JSON.parse(localStorage.getItem('blood:unsent') || '{}').sheets?.some(s =>
+      s.join && JSON.parse(s.join).name === 'Release checks')`)
+    if (!saved || cdp.pageErrors.length) return {ok:false, reason:'Empty group draft persistence'}
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    const row = '[data-act=menu-unsent-open][data-id^="group-draft-"]'
+    if (!await waitFor(`!!document.querySelector(${JSON.stringify(row)})`)) return {ok:false, reason:'Group missing after reload'}
+    // The sidebar deliberately blocks clicks on rows moved by a snapshot for 500 ms.
+    await new Promise(resolve => setTimeout(resolve, 550))
+    await click(row)
+    if (!await waitFor(`document.querySelector('[data-draft-group]')?.textContent.includes('Release checks')`)) {
+      return {ok:false, reason:'Restored group draft'}
+    }
+    const launches = async () => {
+      const {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json()
+      return rpcLog.filter(r => r.tag === 'orchestration.launchThread')
+    }
+    const before = (await launches()).length
+    await click('[data-input=draft]')
+    await cdp.send('Input.insertText', {text:'Check the release'})
+    if (!await waitFor("!!document.querySelector('button[type=submit]:enabled')")) return {ok:false, reason:'Cannot send draft'}
+    await click('button[type=submit]')
+    const appeared = await waitFor(`[...document.querySelectorAll('[data-act=fold-group]')].some(e => e.innerText.includes('Release checks'))`)
+    const calls = (await launches()).slice(before)
+    const payload = calls[0]?.payload
+    const ok = appeared && calls.length === 1 && payload?.group?.name === 'Release checks' &&
+      !!payload.group.id && payload.projectId === 'proj-alpha' && payload.initialMessage?.text === 'Check the release'
+    await cdp.screenshot('thread-group')
+    return {ok, appeared, count:calls.length}
+  },
+
+  async existingGroups(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp)
+    const moves = async () => {
+      const {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json()
+      return rpcLog.filter(r => r.payload?.type === 'thread.group.set' || r.tag === 'orchestration.launchThread')
+    }
+    const before = (await moves()).length
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    const opened = await waitFor("!!document.querySelector('[data-input=draft]')?.pen")
+    if (!opened) return {ok:false, reason:'Thread did not open'}
+    await click('[aria-label="New thread group"]')
+    await click('[data-input=menus-grp-name]')
+    await cdp.send('Input.insertText', {text:'Design review'})
+    await click('[data-act=menus-grp-source][data-id=existing]')
+    const emptyDisabled = await cdp.eval("document.querySelector('[data-act=menus-grp-save]').disabled")
+    await click('[data-input=menus-grp-query]')
+    await cdp.send('Input.insertText', {text:'Highlight'})
+    const option = '[data-act=menus-grp-check][data-id=e2e-thread-main]'
+    if (!await waitFor(`!!document.querySelector('${option}')`)) return {ok:false, reason:'Search failed'}
+    await click(option)
+    await click('[data-act=menus-grp-source][data-id=new]')
+    await click('[data-act=menus-grp-source][data-id=existing]')
+    if (!await cdp.eval(`document.querySelector('${option}').ariaChecked === 'true'`)) return {ok:false, reason:'Lost selection'}
+    if ((await moves()).length !== before) return {ok:false, reason:'Moved before save'}
+    await click('[data-act=menus-grp-save]')
+    const appeared = await waitFor(`[...document.querySelectorAll('[data-act=fold-group]')].some(e => e.innerText.includes('Design review'))`)
+    const calls = (await moves()).slice(before)
+    const data = calls[0]?.payload
+    const ok = emptyDisabled && appeared && calls.length === 1 && data?.type === 'thread.group.set' &&
+      data.threadId === 'e2e-thread-main' && data.expectedGroup === null && data.group?.name === 'Design review'
+    return {ok, emptyDisabled, appeared, count:calls.length}
   },
 
   async auth(cdp, baseUrl) {
@@ -589,7 +788,7 @@ try {
   process.exitCode = failed > 0 ? 1 : 0
 } finally {
   cdp?.close()
-  if (browser?.proc) { try { browser.proc.kill('SIGTERM') } catch { } }
+  if (browser?.proc) { try { browser.proc.kill('SIGTERM'); browser.proc.stderr.destroy(); browser.proc.stdout.destroy() } catch { } }
   if (browser?.profileDir) { try { rmSync(browser.profileDir, { recursive: true, force: true }) } catch { } }
-  if (mock?.proc) { try { mock.proc.kill('SIGTERM') } catch { } }
+  if (mock?.proc) { try { mock.proc.kill('SIGTERM'); mock.proc.stderr.destroy(); mock.proc.stdout.destroy() } catch { } }
 }

@@ -1,6 +1,5 @@
 // Draws what src/live_*.blood computed. The vessel is a field: every tube and drop adds its thickness, so they melt
-// together where they meet, and the sum is lit once as one wet body. The water keeps its pigment in a texture that the
-// flow from Blood carries along; light goes through it as through real ink: thin is red, deep is nearly black.
+// together where they meet, and the sum is lit once as one wet body.
 struct Page { size: vec2f, scale: f32, light: f32, off: vec2f, up: f32, pad: f32, from_: vec2f, mid: vec2f }
 @group(0) @binding(0) var<uniform> page: Page;
 @group(0) @binding(1) var<storage, read> s: array<f32>;
@@ -98,51 +97,6 @@ fn blood(at: vec2f, uv: vec2f) -> vec4f {
   let fr = 0.028 + 0.97 * pow(1.0 - n.z, 5.0); let key = lamp(r.xy, vec2f(-0.56, -0.36), vec2f(0.13, 0.60), 0.16); let inner = smoothstep(0.02, 0.25, f.x - EDGE) * smoothstep(0.9, 3.2, r_);
   c += inner * vec3f(1.0, 0.86, 0.82) * key * (0.34 + fr) + vec3f(0.5, 0.05, 0.07) * fr * 0.20;
   return vec4f(ink(c) * edge, edge) + halo * (1.0 - edge);
-}
-
-// The water. `s` is another buffer here: a head, what is poured in, then the flow.
-struct Stones { head: vec4f, at: array<vec4f, 8> }
-@group(0) @binding(6) var<uniform> stones: Stones;
-const POURS = 16u; const FLOW = 240u; const WIDE = 132;
-fn flow(p: vec2f) -> vec2f {
-  // A smooth curve through nine cells, so the coarse grid never shows.
-  let g = p / s[2] + 0.5; let i = floor(g + 0.5); let t = g - i; let a = 0.5 * (0.5 - t) * (0.5 - t); let m = 0.75 - t * t; let z = 0.5 * (0.5 + t) * (0.5 + t); let wx = vec3f(a.x, m.x, z.x); let wy = vec3f(a.y, m.y, z.y); var v = vec2f(0.0);
-  for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) { let c = vec2i(i) + vec2i(x - 1, y - 1); let o = FLOW + u32(clamp(c.y, 0, i32(s[1]) - 1) * WIDE + clamp(c.x, 0, i32(s[0]) - 1)) * 2u; v += wx[x] * wy[y] * vec2f(s[o], s[o + 1u]); } } return v * s[2];
-}
-fn solid(p: vec2f) -> f32 { var d = s[6] - p.y; for (var i = 0u; i < u32(stones.head.x); i++) { let r = stones.at[i]; let q = abs(p - r.xy - r.zw * 0.5) - r.zw * 0.5 + 18.0; d = min(d, min(max(q.x, q.y), 0.0) + length(max(q, vec2f(0.0))) - 18.0); } return d; }
-// Keeps threads thin while they are carried: a cubic through sixteen texels, in nine reads.
-fn dye(uv: vec2f) -> vec4f {
-  let size = vec2f(textureDimensions(sum_)); let p = uv * size; let c = floor(p - 0.5) + 0.5; let f = p - c; let w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); let w1 = 1.0 + f * f * (-2.5 + 1.5 * f); let w2 = f * (0.5 + f * (2.0 - 1.5 * f)); let w3 = f * f * (-0.5 + 0.5 * f);
-  let m = w1 + w2; let a = (c - 1.0) / size; let b = (c + w2 / m) / size; let d = (c + 2.0) / size;
-  var o = textureSampleLevel(sum_, soft, b, 0.0) * m.x * m.y + textureSampleLevel(sum_, soft, vec2f(b.x, a.y), 0.0) * m.x * w0.y + textureSampleLevel(sum_, soft, vec2f(a.x, b.y), 0.0) * w0.x * m.y + textureSampleLevel(sum_, soft, vec2f(d.x, b.y), 0.0) * w3.x * m.y + textureSampleLevel(sum_, soft, vec2f(b.x, d.y), 0.0) * m.x * w3.y;
-  return max(o / (m.x * m.y + m.x * w0.y + w0.x * m.y + w3.x * m.y + m.x * w3.y), vec4f(0.0));
-}
-@fragment fn carry(@builtin(position) at: vec4f) -> @location(0) vec4f {
-  let size = vec2f(textureDimensions(sum_)); let p = at.xy / size * page.size; let dt = s[4]; let mid = flow(p); let v = flow(p - mid * dt * 0.5);
-  var o = dye((p - v * dt) / page.size) * exp(-dt * s[8]);
-  for (var i = 0u; i < u32(s[3]); i++) { let k = POURS + i * 8u; let q = p - vec2f(s[k], s[k + 1u]); let g = exp(-dot(q, q) / (s[k + 2u] * s[k + 2u])) * s[k + 3u]; o += vec4f(1.0, s[k + 4u], s[k + 5u], s[k + 6u]) * g; }
-  return o * smoothstep(-3.0, 2.0, solid(p));
-}
-// The same pigment in a texture of another size, when the page around it changed.
-struct Whole { @builtin(position) at: vec4f, @location(0) uv: vec2f }
-@vertex fn whole(@builtin(vertex_index) i: u32) -> Whole { let p = array(vec2f(-1, -3), vec2f(-1, 1), vec2f(3, 1)); var w: Whole; w.at = vec4f(p[i], 0, 1); w.uv = vec2f(p[i].x + 1.0, 1.0 - p[i].y) * 0.5; return w; }
-@fragment fn spread(w: Whole) -> @location(0) vec4f { return dye(w.uv); }
-fn rough(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))); }
-@fragment fn show(@builtin(position) at: vec4f) -> @location(0) vec4f {
-  let uv = at.xy / (page.size * page.scale); let px = 1.35 / (page.size * page.scale); let d = textureSampleLevel(sum_, soft, uv, 0.0);
-  let l = textureSampleLevel(sum_, soft, uv - vec2f(px.x, 0.0), 0.0).x; let r = textureSampleLevel(sum_, soft, uv + vec2f(px.x, 0.0), 0.0).x; let t = textureSampleLevel(sum_, soft, uv - vec2f(0.0, px.y), 0.0).x; let b = textureSampleLevel(sum_, soft, uv + vec2f(0.0, px.y), 0.0).x;
-  let thick = d.x; if (thick < 0.0008) { return vec4f(0.0); } let w = max(d.x, 0.0001); let fresh = clamp(d.y / w, 0.0, 1.0); let warm = clamp(d.z / w, 0.0, 1.0); let hurt = clamp(d.w / w, 0.0, 1.0);
-  let away = smoothstep(0.0, 16.0, solid(uv * page.size) + 1.0) * step(0.5, stones.head.x + 1.0) * (1.0 + s[3] * 0.0); let n = normalize(vec3f(l - r, t - b, 0.16)); let grain = (rough(at.xy) - 0.5) / 255.0;
-  if (page.light > 0.5) {
-    // On paper it takes light away.
-    let take = mix(mix(mix(vec3f(0.62, 2.7, 2.35), vec3f(0.24, 3.1, 2.7), fresh), vec3f(0.12, 0.85, 3.4), warm), vec3f(0.10, 1.5, 3.4), hurt); let left = exp(-take * thick * 1.15); let paper = vec3f(0.992, 0.976, 0.973); var c = paper * left;
-    c += vec3f(1.0, 0.9, 0.88) * pow(max(dot(n, normalize(vec3f(-0.5, -0.7, 0.75))), 0.0), 26.0) * smoothstep(0.15, 1.1, thick) * 0.20; let a = clamp(1.0 - min(left.x, min(left.y, left.z)), 0.0, 1.0); return vec4f(max(c - paper * (1.0 - a), vec3f(0.0)) + grain, a) * away;
-  }
-  // In the dark it is lit from within: a veil glows, a deep fold keeps its light.
-  let veil = 1.0 - exp(-thick * 2.4); let hue = mix(mix(mix(vec3f(0.42, 0.010, 0.030), vec3f(1.0, 0.020, 0.035), fresh), vec3f(1.0, 0.52, 0.045), warm), vec3f(1.0, 0.27, 0.03), hurt);
-  let side = clamp(dot(n, normalize(vec3f(-0.60, -0.70, 0.40))), 0.0, 1.0); let bend = smoothstep(0.02, 0.30, length(vec2f(l - r, t - b))); let through = exp(-thick * 0.95);
-  var c = hue * veil * (0.10 + 1.05 * through) * (0.34 + 0.80 * side) + hue * bend * veil * (0.10 + 0.34 * side); c += vec3f(1.0, 0.30, 0.24) * pow(side, 9.0) * bend * 0.20 + vec3f(1.0, 0.78, 0.72) * pow(side, 42.0) * smoothstep(0.12, 0.9, thick) * 0.34; c = c / (1.0 + c * 0.22);
-  return vec4f(pow(max(c, vec3f(0.0)), vec3f(1.0 / 1.9)) + grain, veil * 0.82) * away;
 }
 
 // Inside a vessel for a third of a second: its wall comes past as a ring, and the page is seen through the middle.

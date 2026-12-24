@@ -20,14 +20,15 @@ priv struct Pen { out: std.bytes.Bytes, next: u32, born: Vec<str>, born_id: Vec<
 
 /// `places` are the regions whose name starts with `media:`. Two of them may ask for the same medium, so each
 /// name ends with the number of its element.
-pub struct Dom { pen: Pen, regions: Map<str, Region>, places: Vec<str> }
+/// With `ours`, icons are drawn as Blood Icons, whatever Lucide drawing the HTML holds.
+pub struct Dom { pen: Pen, regions: Map<str, Region>, places: Vec<str>, ours: bool }
 
 priv fn place_name(name: str, id: u32) -> str { if name.starts_with("media:") { "$name#$id" } else { name.clone() } }
 
 pub fn Dom.new() -> Dom {
     let regions: Map<str, Region> = Map.new()
     regions.insert("root", Region { id: 1u32, html: "", fixed: 0, kids: [] })
-    Dom { pen: Pen { out: std.bytes.Bytes.new(), next: 1u32, born: [], born_id: [], gone: [] }, regions, places: [] }
+    Dom { pen: Pen { out: std.bytes.Bytes.new(), next: 1u32, born: [], born_id: [], gone: [] }, regions, places: [], ours: true }
 }
 
 @inline
@@ -56,7 +57,7 @@ priv fn Dom.show(mut s: Dom, name: str, html: str, keep: bool) {
     let .Some(r) = s.regions.remove(name) else { return }
     if r.html != html || keep {
         let fixed = r.fixed
-        patch_kids(mut s.pen, r.id, mut r.kids, fixed, parse(html))
+        patch_kids(mut s.pen, r.id, mut r.kids, fixed, parse_as(html, s.ours))
         r.html = html.clone()
         if keep { r.fixed = r.kids.len(); r.html = "" }
     }
@@ -197,10 +198,13 @@ priv fn is_void(t: str) -> bool { t == "br" || t == "hr" || t == "img" || t == "
 @inline
 priv fn is_name_end(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '>' || c == '/' || c == '=' }
 
-pub fn parse(t: str) -> Vec<Node> {
+pub fn parse(t: str) -> Vec<Node> { parse_as(t, false) }
+
+pub fn parse_as(t: str, ours: bool) -> Vec<Node> {
     let b: [u8] = t
     let stack: Vec<Node> = [Node.element("")]
     let at: u64 = 0
+    let inside: u64 = 0
     let n = b.len()
     while at < n {
         if b[at] != '<' {
@@ -214,6 +218,7 @@ pub fn parse(t: str) -> Vec<Node> {
         if at + 1 < n && b[at + 1] == '/' {
             if stack.len() > 1 {
                 let done = stack.pop() ?? Node.element("")
+                if ours && inside > 0 && inside <= at && done.tag == "svg" { done.redraw(t[inside..at]) }
                 let top = stack.len() - 1
                 stack[top].kids.push(move done)
             }
@@ -240,6 +245,7 @@ pub fn parse(t: str) -> Vec<Node> {
             node.attrs.push(Attr { name, value })
         }
         at = i + 1
+        if node.tag == "svg" { inside = at }
         if is_void(node.tag) { let top = stack.len() - 1; stack[top].kids.push(move node) } else { stack.push(move node) }
     }
     while stack.len() > 1 {
@@ -248,6 +254,65 @@ pub fn parse(t: str) -> Vec<Node> {
         stack[top].kids.push(move done)
     }
     std.mem.replace(mut stack[0].kids, [])
+}
+
+/// The icon an `<svg>` is, by the class Lucide gives it, or nothing.
+priv fn Node.icon_name(n: Node) -> str {
+    for a in n.attrs {
+        if a.name != "class" { continue }
+        let at = a.value.find("lucide-") ?? return ""
+        let end = a.value.find_from(" ", at) ?? a.value.len()
+        return a.value[at + 7..end].clone()
+    }
+    ""
+}
+
+priv fn Node.give(mut n: Node, name: str, value: str) {
+    for i in 0..n.attrs.len() { if n.attrs[i].name == name { n.attrs[i].value = value.clone(); return } }
+    n.attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+priv fn Node.has(n: Node, name: str, value: str) -> bool { for a in n.attrs { if a.name == name { return a.value == value } }; false }
+
+/// Our drawing in place of the one between the tags, and our pen for Lucide's.
+priv fn Node.redraw(mut n: Node, inner: str) {
+    let name = n.icon_name()
+    if name.is_empty() { return }
+    let art = blood_icons.dress(name, inner)
+    if art != inner { n.kids = parse(art); n.give("data-blood-icon", name) }
+    if n.has("stroke-width", "2") { n.give("stroke-width", blood_icons.PEN) }
+}
+
+/// Lucide's drawing again, for the look of T3 Code.
+priv fn Node.restore(mut n: Node, name: str) {
+    if n.has("data-blood-icon", name) {
+        n.kids = parse(blood_icons.lucide(name))
+        n.attrs.retain { a => a.name != "data-blood-icon" }
+    }
+    if n.has("stroke-width", blood_icons.PEN) { n.give("stroke-width", "2") }
+}
+
+/// Changes the icons already on the page, those in settled parts too, which no paint would reach.
+pub fn Dom.wear_icons(mut s: Dom, ours: bool) {
+    if s.ours == ours { return }
+    s.ours = ours
+    let names: Vec<str> = [k.clone() for k in s.regions.keys_view()]
+    for name in names {
+        let .Some(r) = s.regions.remove(name) else { continue }
+        for i in 0..r.kids.len() { rewear(mut s.pen, mut r.kids[i], ours) }
+        s.regions.insert(name.clone(), move r)
+    }
+}
+
+priv fn rewear(mut p: Pen, mut n: Node, ours: bool) {
+    if n.tag != "svg" { for i in 0..n.kids.len() { rewear(mut p, mut n.kids[i], ours) }; return }
+    let name = n.icon_name()
+    if name.is_empty() { return }
+    let drawn = blood_icons.lucide(name)
+    if drawn.is_empty() { return }
+    let next = Node { id: 0u32, tag: "svg", key: n.key.clone(), text: "", attrs: [Attr { name: a.name.clone(), value: a.value.clone() } for a in n.attrs], kids: parse(drawn) }
+    if ours { next.redraw(drawn) } else { next.restore(name) }
+    patch(mut p, mut n, move next)
 }
 
 pub fn esc_into(mut b: std.bytes.Bytes, t: str) {

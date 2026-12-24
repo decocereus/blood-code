@@ -135,9 +135,15 @@ document.addEventListener('keydown', e => {
     else if (/^(Arrow(Up|Down)|Enter|Tab)$/.test(e.key) && (e.shiftKey || !some)) e.stopImmediatePropagation()
     return
   }
+  if (box && e.target.matches('select') && /^(ArrowUp|ArrowDown|Enter)$/.test(e.key)) return e.stopImmediatePropagation()
+  if (box && e.target.matches('[data-input=menus-grp-query]') && e.key === 'Enter') {
+    e.stopImmediatePropagation()
+    if (!e.isComposing) { e.preventDefault(); box.querySelector('[data-act=menus-grp-check]')?.focus() }
+    return
+  }
   if (box && (e.key === 'Tab' || (e.key === 'Enter' && e.target.closest('button')))) {
     e.stopImmediatePropagation(); if (e.key === 'Enter') return
-    const all = [...box.querySelectorAll('button:not([tabindex="-1"]),input,textarea,[role=switch]:not([data-disabled])')].filter(x => !x.disabled), i = all.indexOf(document.activeElement); e.preventDefault(); all[(i + (e.shiftKey ? all.length - 1 : 1)) % all.length]?.focus(); return
+    const all = [...box.querySelectorAll('button:not([tabindex="-1"]),input,select,textarea,[role=switch]:not([data-disabled])')].filter(x => !x.disabled), i = all.indexOf(document.activeElement); e.preventDefault(); all[(i + (e.shiftKey ? all.length - 1 : 1)) % all.length]?.focus(); return
   }
   if (/^Arrow(Left|Right)$/.test(e.key) && layer.querySelector('[data-context-menu]')) { e.preventDefault(); app.event('layer-key', e.key); return }
   if (e.key !== 'Escape') return

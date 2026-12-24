@@ -113,6 +113,6 @@ Object.assign(extra, {
   rekey: v => { const [from, to] = v.split(' '), f = held.get(from); held.delete(from); drop([from]); if (f) { held.set(to, f); stow(to, f) } },
 'peek-url': k => { const f = held.get(k); setTimeout(() => app.event('comp-peek-url', k, f ? URL.createObjectURL(f) : '')) },
   // A file the machine does not take is named by where it lies, if this computer is that machine.
-  'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('say', '', no.join('\n'))) },
+  'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('talk-note-pill-wrong', no.join('\n'), '')) },
 })
 const draft = () => find('[data-input=draft]'), chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))

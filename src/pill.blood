@@ -1,0 +1,301 @@
+/// The one status above the message box: what waits for the reader, what went wrong, or what the agent does now. It shows one
+/// of these at a time and keeps the others in the panel it opens. The cards and their events are those of the files they
+/// come from: src/chat_allow.blood, src/talk_ask.blood, src/chat_asks.blood, src/chat_news.blood and src/connect.blood.
+namespace blood_code
+
+/// `key` is what `open` was chosen for: anything else starts as it does by itself. `front` is the request chosen among several,
+/// `held` the items whose cards stand here instead of in the conversation, and `wrong` an error about the box of the thread `wrong_at`.
+pub struct Pill { key: str, open: bool, front: str, held: Vec<str>, wrong: str, wrong_at: str }
+
+pub fn Pill.new() -> Pill { Pill { key: "", open: false, front: "", held: [], wrong: "", wrong_at: "" } }
+
+/// A request the reader can answer here. `kind` is the kind of its item.
+pub struct PillAsk { id: str, kind: str, label: str, icon: str }
+
+// What there is
+
+priv fn pill_link(raw: str) -> str {
+    let url = field(raw, "url")
+    if url.is_empty() { return "Link a machine?" }
+    let (_, host) = ask_page(url)
+    "Link ${if host.is_empty() { url } else { host }}?"
+}
+
+/// Whether the card of an item is one this reader can answer in this thread.
+priv fn App.pill_takes(s: App, it: Item) -> bool {
+    if it.kind == "approval_request" { return s.allow_waits(it) }
+    if !one_of("secret_request link_request handoff_request feedback_request", it.kind) || s.talk.asks.theirs.contains(it.id) { return false }
+    let .Some(f) = s.talk.facts.get_view(it.id) else { return false }
+    if f.status != "pending" && f.status != "waiting" { return false }
+    match it.kind { "feedback_request" => s.may_here("orchestration:operate"), "link_request" => s.may_here("access:write"), _ => true }
+}
+
+/// The requests that wait here, in the order they were made.
+pub fn App.pill_asks(s: App) -> Vec<PillAsk> {
+    let out: Vec<PillAsk> = []
+    for it in s.items {
+        if s.asking() && it.id == s.talk.ask.item { out.push(PillAsk { id: it.id.clone(), kind: it.kind.clone(), label: "Question waiting", icon: "message-circle-question-mark" }); continue }
+        if !s.pill_takes(it) { continue }
+        let raw = s.fact_raw(it.id)
+        let (label, look) = match it.kind {
+            "approval_request" => { let (title, _) = s.allow_said(it); (title, "shield") },
+            "secret_request" => ("Secret waiting", "key-round"),
+            "feedback_request" => ("Feedback report waiting", "message-square"),
+            "handoff_request" => { let to = field(raw, "label"); (if to.is_empty() { "Move this thread?" } else { "Move this thread to $to?" }, "monitor-up") },
+            _ => (pill_link(raw), "link"),
+        }
+        out.push(PillAsk { id: it.id.clone(), kind: it.kind.clone(), label, icon: look })
+    }
+    out
+}
+
+/// The request in front: the one that was chosen, else the question, as the message box belongs to it, else the first.
+priv fn App.pill_first(s: App, all: Vec<PillAsk>) -> u64 {
+    for i in 0..all.len() { if all[i].id == s.talk.news.pill.front { return i } }
+    for i in 0..all.len() { if s.asking() && all[i].id == s.talk.ask.item { return i } }
+    0
+}
+
+/// The approval the reader looks at, which is the one that words from the message box decline.
+pub fn App.pill_approval(s: App) -> Option<str> {
+    let all = s.pill_asks()
+    if all.is_empty() { return .None }
+    let id = all[s.pill_first(all)].id.clone()
+    for it in s.items { if it.id == id && it.kind == "approval_request" { return .Some(it.request.clone()) } }
+    .None
+}
+
+/// True while the card of an item stands above the message box, so the conversation only says that it waits.
+pub fn App.pill_holds(s: App, id: str) -> bool {
+    if !s.dom.has("comp-pill") { return false }
+    for it in s.items { if it.id == id { return s.pill_takes(it) } }
+    false
+}
+
+/// Speaking into the message box takes this place, until its last words about that are gone.
+pub fn App.pill_rests(s: App) -> bool { !s.v_mic_said().is_empty() }
+
+/// What there is to say about the thread or its machine, most urgent first. Each is a banner.
+priv fn App.pill_notices(s: App) -> Vec<(str, str)> {
+    let p: view Pill = s.talk.news.pill
+    let all: Vec<(str, str)> = [("conn", s.v_conn())]
+    if !p.wrong.is_empty() && p.wrong_at == s.open { all.push(("wrong", v_banner("error", icon("circle-alert", ""), "Error", p.wrong, note_close("pill-wrong", "Dismiss error")))) }
+    for n in s.news_list() { all.push(n.clone()) }
+    all.push(("ups", s.v_comp_ups()))
+    let out: Vec<(str, str)> = []
+    for n in all { if !n.1.is_empty() { out.push(n.clone()) } }
+    out
+}
+
+/// Whether the panel is open: as the reader left it, else only for something that waits for an answer.
+priv fn App.pill_open(s: App, key: str, ask: bool) -> bool {
+    if s.asking() && key == s.talk.ask.item { return !s.talk.ask.shut }
+    if s.talk.news.pill.key == key { s.talk.news.pill.open } else { ask }
+}
+
+/// Says what is wrong with something for the message box, next to it.
+pub fn App.pill_wrong(mut s: App, what: str) {
+    if s.open.is_empty() { s.say(what); return }
+    s.talk.news.pill.wrong = what.clone()
+    s.talk.news.pill.wrong_at = s.open.clone()
+}
+
+// What the agent does
+
+/// The turn that runs in the open thread and its words. Nothing when none does, or when the conversation has its own card for
+/// it: both ask `App.pill_on` (src/talk_quiet.blood), so the time is told once.
+priv fn App.pill_work(s: App) -> Option<(str, str)> {
+    if !s.pill_on() { return .None }
+    let t = s.thread_at(s.open)
+    let run = s.running()
+    let at = s.run_at(run)
+    let from = if at != std.u64.MAX && s.runs[at].started > 0 { s.runs[at].started } else { s.threads[t].started }
+    let stops = s.comp.stop_for == s.open && (s.comp.stop == "pending" || s.comp.stop == "late")
+    let what = if stops { "Stopping" } else if s.squeeze_from(run) > 0 { "Compacting" } else { "Working" }
+    let time = if from > 0 && s.now >= from { "<span data-pill-time=\"\">${span(s.now - from)}</span>" } else { "" }
+    .Some((run, "${icon("loader-circle", "visible-animate-spin")}<span>$what</span>$time"))
+}
+
+priv fn pill_step(look: str, words: str, mono: bool) -> str { "<div data-pill-step=\"\" title=\"${esc(words)}\">${icon(look, "")}${if mono { "<code dir=\"ltr\">${esc(words)}</code>" } else { "<span dir=\"auto\">${esc(words)}</span>" }}</div>" }
+
+/// The task of the turn with how many are done, and the command or step it is at.
+priv fn App.pill_steps(s: App, run: str) -> str {
+    let (task, step) = ("", "")
+    let i = s.items.len()
+    while i > 0 && (task.is_empty() || step.is_empty()) {
+        i -= 1
+        let it: view Item = s.items[i]
+        if it.run != run || it.input == "Preparing workspace" { continue }
+        if it.kind == "todo_list" {
+            if !task.is_empty() { continue }
+            let .Some(f) = s.talk.facts.get_view(it.id) else { continue }
+            if members(inner(f.raw, "steps")).any({ x => field(x, "status") != "completed" }) { task = pill_step("activity", f.label, false) }
+            continue
+        }
+        if !step.is_empty() || (it.status != "running" && !it.live) { continue }
+        if it.kind == "command_execution" { let command = bare_command(it.input.trim().clone()); if !command.is_empty() { step = pill_step("square-terminal", command, true) } }
+        else if it.kind == "reasoning" { step = pill_step("activity", "Thinking", false) }
+        else if it.kind == "assistant_message" { step = pill_step("activity", "Writing", false) }
+        else if s.talk.facts.get_view(it.id) is .Some(f) { if !f.label.is_empty() && !(f.sort is .Hidden) { step = pill_step("activity", f.label, false) } }
+    }
+    if task.is_empty() && step.is_empty() { "<p data-pill-note=\"\">No task or command right now.</p>" } else { "$task$step" }
+}
+
+// Drawing
+
+/// An approval with the words it will run, all of them, and the answers its provider offers.
+priv fn App.v_pill_allow(s: App, it: Item) -> str {
+    let id: view str = it.request
+    let raw = s.talk.allow.raws.get(id) ?? ""
+    let (title, what) = s.allow_said(it)
+    let (hooks, app, reason) = (inner(raw, "pushHooks"), field(raw, "appName"), field(raw, "reason"))
+    let h = "<div role=\"group\" aria-label=\"$title\" data-v2-item-type=\"approval_request\" data-pill-approval=\"\">"
+    if !app.is_empty() || !field(raw, "fullAccessOverride").is_empty() {
+        h.push("<div data-pill-head=\"\"><span>${esc(app)}</span>${if field(raw, "fullAccessOverride").is_empty() { "" } else { now_btn("menus-why", id, ALLOW_WHY, " aria-haspopup=\"dialog\" aria-expanded=\"${yes(s.kit.layer == "menus:why")}\" data-hover-opens=\"menus:why\"") }}</div>")
+    }
+    h.push(if hooks.is_empty() { "<div data-pill-words=\"\">${v_allow_text(if it.text.is_empty() { title } else { it.text }, what, it.title == "command")}</div>" } else { "<div data-pill-words=\"\"><span>Run this repository's push hooks?</span>${v_allow_hooks(hooks)}</div>" })
+    if !reason.is_empty() { h.push("<p data-pill-note=\"\">${esc(reason)}</p>") }
+    let (_, how) = s.talk.allow.stands.get(id) ?? ("pending", "live")
+    h.push(if how != "live" { "<p data-pill-note=\"gone\">Provider process is gone. Interrupt or restart the run to respond.</p>" } else { "<div data-pill-acts=\"\">${s.v_allow_acts(id, s.lost || !s.may_here("orchestration:operate"))}</div>" })
+    "$h</div>"
+}
+
+/// The question with its numbered choices. Its words go in the message box, whose own draft is put aside until then.
+priv fn App.v_pill_ask(s: App) -> str {
+    let a: view Asking = s.talk.ask
+    let title = if a.list[a.at].head.is_empty() { "Question" } else { a.list[a.at].head }
+    let kept = if s.menus.aid.boxes.get_view(s.open_box_key()) is .Some(_) { "<p data-pill-note=\"\">Your draft is kept and comes back after this.</p>" } else { "" }
+    "<div data-pending-user-input-options=\"${a.list[a.at].choices.len()}\"><div data-pill-head=\"\"><span dir=\"auto\">${esc(title)}</span>${s.v_ask_step()}${s.v_ask_drop()}</div>${s.v_ask_panel()}$kept</div>"
+}
+
+priv fn App.v_pill_card(s: App, a: PillAsk) -> str {
+    if a.kind == "user_input_request" { return s.v_pill_ask() }
+    for it in s.items {
+        if it.id != a.id { continue }
+        let raw = s.fact_raw(it.id)
+        return match it.kind { "approval_request" => s.v_pill_allow(it), "secret_request" => s.v_ask_secret(it.id, raw), "link_request" => s.v_ask_link(it.id, raw), "handoff_request" => s.v_move_card(it.id), _ => s.v_ask_report(it.id, raw) }
+    }
+    ""
+}
+
+priv fn pill_toggle(key: str, open: bool, face: str, more: u64, arrow: bool) -> str {
+    let rest = if more == 0 { "" } else { "<span data-pill-more=\"\" aria-label=\"and $more more\">+$more</span>" }
+    "<button type=\"button\" data-pill-toggle=\"\" data-act=\"talk-note-pill\" data-id=\"${esc(key)}\" aria-expanded=\"${yes(open)}\" aria-controls=\"pill-panel\">$face$rest${if arrow { icon(if open { "chevron-down" } else { "chevron-up" }, "") } else { "" }}</button>"
+}
+
+/// The title of a banner, for who listens. What follows it may count down, which is not worth hearing every second.
+priv fn pill_said(banner: str) -> str {
+    let from = banner.find("data-slot=\"composer-banner-content\"") ?? return ""
+    let at = banner.find_from("<span", from) ?? return ""
+    let start = banner.find_from(">", at) ?? return ""
+    let end = banner.find_from("</span>", start) ?? return ""
+    if end <= start { "" } else { banner[start + 1..end].clone() }
+}
+
+/// Everything above the message box of an open thread. What is said aloud is said whether or not the panel is open.
+pub fn App.v_pill(s: App) -> str {
+    if s.open.is_empty() { return "" }
+    let asks = s.pill_asks()
+    let notices = s.pill_notices()
+    let said = ""
+    if !asks.is_empty() { said.push("<p>${esc(asks[s.pill_first(asks)].label)}</p>") }
+    // A warning in front says itself.
+    for i in 0..notices.len() { if i > 0 || !asks.is_empty() || !notices[i].1.contains("role=\"alert\"") { said.push("<p data-k=\"said:${notices[i].0}\">${pill_said(notices[i].1)}</p>") } }
+    let aloud = "<div data-k=\"pill-said\" role=\"status\" class=\"sr-only\">$said</div>${s.v_alert_said()}"
+    let rests = s.pill_rests()
+    let work = s.pill_work()
+    if asks.is_empty() && (rests || (notices.is_empty() && work is .None)) { return aloud }
+    let (kind, key, face) = ("", "", "")
+    let open = false
+    let (cards, below) = ("", "")
+    let more: u64 = 0
+    if !asks.is_empty() {
+        let first = s.pill_first(asks)
+        kind = "request"
+        key = asks[first].id.clone()
+        open = s.pill_open(key, true)
+        for i in 0..asks.len() {
+            let a: view PillAsk = asks[i]
+            let on = i == first && open
+            // A card with fields stays on the page while it is not shown, so nothing that was typed on it is lost.
+            if on || (a.kind != "approval_request" && a.kind != "user_input_request") { cards.push("<div data-k=\"card:${esc(a.id)}\" data-pill-card=\"${a.kind}\"${if on { "" } else { " hidden=\"\"" }}>${s.v_pill_card(a)}</div>") }
+            if i != first { more += 1; below.push("<button type=\"button\" data-pill-row=\"\" data-act=\"talk-note-pill-pick\" data-id=\"${esc(a.id)}\">${icon(a.icon, "")}<span>${esc(a.label)}</span></button>") }
+        }
+        for n in notices { more += 1; below.push("<div data-k=\"note:${n.0}\" data-pill-notice=\"${n.0}\">${n.1}</div>") }
+        if work is .Some((_, words)) { below.push("<div data-pill-row=\"\">$words</div>") }
+        face = pill_toggle(key, open, "${icon(asks[first].icon, "text-warning")}<span>${esc(asks[first].label)}</span>", if open { 0 } else { more }, true)
+    } else if !notices.is_empty() {
+        kind = "notice"
+        key = "note:${notices[0].0}"
+        for i in 1..notices.len() { more += 1; below.push("<div data-k=\"note:${notices[i].0}\" data-pill-notice=\"${notices[i].0}\">${notices[i].1}</div>") }
+        if work is .Some((run, words)) { more += 1; below.push("<div data-pill-row=\"\">$words</div>${s.pill_steps(run)}") }
+        open = more > 0 && s.pill_open(key, false)
+        face = "<div data-k=\"note:${notices[0].0}\" data-pill-notice=\"${notices[0].0}\">${notices[0].1}</div>${if more == 0 { "" } else { pill_toggle(key, open, "<span class=\"sr-only\">${if open { "Hide details" } else { "Show details" }}</span>", if open { 0 } else { more }, true) }}"
+    } else if work is .Some((run, words)) {
+        kind = "work"
+        key = run.clone()
+        open = s.pill_open(key, false)
+        if open { below = s.pill_steps(run) }
+        face = pill_toggle(key, open, words, 0, false)
+    }
+    let panel = if cards.is_empty() && !open { "" } else { "<div id=\"pill-panel\" data-k=\"pill-panel\" data-pill-panel=\"\"${if open { "" } else { " hidden=\"\"" }}>$cards${if below.is_empty() { "" } else { "<div data-k=\"pill-below\" data-pill-below=\"\">$below</div>" }}</div>" }
+    let bar = if rests { "" } else { "<div data-k=\"pill-bar\" data-pill-bar=\"\">$face</div>" }
+    if rests && panel.is_empty() { return aloud }
+    // Suggestions for what is typed open in the same place.
+    let parked = if s.kit.layer == "menus:fill" { " data-pill-parked=\"\"" } else { "" }
+    "$aloud<div data-k=\"pill\" data-pill=\"$kind\" data-open=\"${yes(open)}\"${if !rests { "" } else if open { " data-pill-under=\"\"" } else { " hidden=\"\"" }}$parked><div data-pill-box=\"\">$panel$bar</div></div>"
+}
+
+/// The line that stands in the conversation for a card above the message box.
+pub fn App.v_pill_line(s: App, it: Item) -> str {
+    let (look, label) = ("circle-dot", "Request")
+    for a in s.pill_asks() { if a.id == it.id { look = a.icon.clone(); label = if it.kind == "secret_request" { field(s.fact_raw(it.id), "label") } else { a.label.clone() } } }
+    "<button type=\"button\" data-v2-item-type=\"${it.kind}\" data-pill-line=\"\" class=\"group/timeline-row relative w-full min-w-0 px-0.5 text-left transition-colors rounded-md py-0.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70\" data-act=\"talk-note-pill-pick\" data-id=\"${esc(it.id)}\">${bar(icon(look, "size-3.5 text-warning"), "${esc(label)} · Waiting above the message box", "", true, "")}</button>"
+}
+
+/// An approval in the conversation: the card, or the line that says it waits above the message box.
+pub fn App.v_allow_row(s: App, it: Item, close: bool) -> str {
+    if !s.pill_holds(it.id) { return s.v_allow(it, close) }
+    "<div data-timeline-row-kind=\"work\" data-k=\"${esc(it.request)}\" class=\"${if close { "pb-0" } else { "pb-2" }}\">${s.v_pill_line(it)}</div>"
+}
+
+/// Draws it, and has the conversation draw what came here or went back.
+pub fn App.pill_paint(mut s: App) {
+    let now: Vec<str> = []
+    if s.dom.has("comp-pill") { for it in s.items { if s.pill_takes(it) { now.push(it.id.clone()) } } }
+    if now != s.talk.news.pill.held {
+        for id in now { if !s.talk.news.pill.held.contains(id) { s.stale.push(id.clone()) } }
+        for id in s.talk.news.pill.held { if !now.contains(id) { s.stale.push(id.clone()) } }
+        s.talk.news.pill.held = move now
+    }
+    if !s.talk.news.pill.wrong.is_empty() && s.talk.news.pill.wrong_at != s.open { s.talk.news.pill.wrong = "" }
+    let html = s.v_pill()
+    s.dom.paint("comp-pill", html)
+}
+
+// What the reader did
+
+/// Puts a request in front and opens it.
+pub fn App.pill_show(mut s: App, id: str) {
+    s.talk.news.pill.front = id.clone()
+    if s.asking() && id == s.talk.ask.item { s.talk.ask.shut = false } else { s.talk.news.pill.key = id.clone(); s.talk.news.pill.open = true }
+}
+
+/// The events of this file, by what follows "talk-note-". True when it was one.
+pub fn App.pill_event(mut s: App, what: str, id: str) -> bool {
+    match what {
+        "pill" => {
+            if s.asking() && id == s.talk.ask.item { s.talk.ask.shut = !s.talk.ask.shut; return true }
+            let asks = s.pill_asks().any({ a => a.id == id })
+            let open = s.pill_open(id, asks)
+            s.talk.news.pill.key = id.clone()
+            s.talk.news.pill.open = !open
+        },
+        "pill-pick" => { s.pill_show(id); s.dom.tell('J', "panel-focus", "[data-pill-toggle]") },
+        // A press elsewhere closes what was only opened to look at, never a request.
+        "pill-away" => { if !s.pill_asks().any({ a => a.id == s.talk.news.pill.key }) { s.talk.news.pill.open = false } },
+        "pill-wrong" => s.pill_wrong(id),
+        _ => { return false },
+    }
+    true
+}

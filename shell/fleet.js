@@ -73,12 +73,12 @@ function sketch(c, f, k, w, h, nv, nb, B) {
 // A line that has a new place glides there by the rule the vessels follow (FLOW_GLIDE), and the line being read stays where it is.
 let dirty = true, laid = new Map(), was = { view: 0, wide: 0 }, tap = '', tapped = 0
 const GLIDE = 95.6, LONG = GLIDE * 5, EASE = `linear(${Array.from({ length: 33 }, (_, i) => ((1 - Math.exp(-5 * i / 32)) / (1 - Math.exp(-5))).toFixed(4)).join()})`
-const LINES = '.f-usage,.f-over,.f-soul,.f-more,.f-away,.f-cold', name = e => e.dataset.fleetKey ?? e.className + '|' + (e.querySelector('[data-id^="#"]')?.dataset.id ?? e.querySelector('b')?.textContent ?? '')
+const LINES = '.f-over,.f-soul,.f-more,.f-away,.f-cold', name = e => e.dataset.fleetKey ?? e.className + '|' + (e.querySelector('[data-id^="#"]')?.dataset.id ?? e.querySelector('b')?.textContent ?? '')
 const high = (e, col) => { let y = 0; for (; e && e !== col; e = e.offsetParent) y += e.offsetTop; return y }
 function lay() {
   const c = canvas(), list = scroller(), col = find('.f-col'); if (!c || !list || !col) return; dirty = false
   const now = document.timeline.currentTime ?? performance.now(), wide = list.clientWidth, tall = list.clientHeight, still = calm.matches || was.wide !== wide || !laid.size, next = new Map()
-  for (const e of col.querySelectorAll(LINES)) { next.set(e.matches('.f-usage,.f-cold') ? e.className : name(e), { e, y: high(e, col), off: 0, t: now }) }
+  for (const e of col.querySelectorAll(LINES)) { next.set(e.matches('.f-cold') ? e.className : name(e), { e, y: high(e, col), off: 0, t: now }) }
   // What the reader pressed keeps its place, or else the first line in sight.
   let view = list.scrollTop, jump = 0; if (view > 0 && laid.size) {
     const seen = k => { const o = laid.get(k); return o && next.has(k) && o.y >= was.view - 20 && o.y < was.view + tall }, at = now - tapped < 1500 && seen(tap) ? tap : [...laid.keys()].find(seen); if (at !== undefined) { const by = next.get(at).y - laid.get(at).y; if (by) { list.scrollTop = view + by; jump = list.scrollTop - view; view += jump } }
@@ -126,7 +126,7 @@ export const fleet = window.fleet = { get frames() { return frames }, get spent(
 document.addEventListener('visibilitychange', () => { app.event('fleet-away', '', document.hidden ? '1' : ''); wake() }); calm.addEventListener('change', wake); new MutationObserver(wake).observe(doc, { attributes: true, attributeFilter: ['class', 'data-theme-id'] })
 let over; document.addEventListener('pointerover', e => { const k = e.target.closest?.('[data-fleet-key]')?.dataset.fleetKey ?? ''; if (canvas() && k !== over) { over = k; app.event('fleet-over', k) } })
 document.addEventListener('pointerdown', () => { held = '' }, true)
-document.addEventListener('click', e => { const at = canvas() && e.target.closest?.(LINES); if (at) { tap = at.matches('.f-usage,.f-cold') ? at.className : name(at); tapped = document.timeline.currentTime ?? performance.now() } }, true)
+document.addEventListener('click', e => { const at = canvas() && e.target.closest?.(LINES); if (at) { tap = at.matches('.f-cold') ? at.className : name(at); tapped = document.timeline.currentTime ?? performance.now() } }, true)
 document.addEventListener('focusin', e => { const k = e.target.closest?.('[data-fleet-key]')?.dataset.fleetKey; held = k ?? ''; if (k && k !== over) { over = k; app.event('fleet-over', k) } })
 document.addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'e' && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey) && !e.shiftKey && !e.altKey && !e.target.closest?.('[data-panel-term],.xterm')) { e.preventDefault(); return app.event('fleet-toggle') }

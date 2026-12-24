@@ -2,7 +2,7 @@
 // What is shown, where and why is decided in src/live_*.blood; here are the measuring, the card and the pointer.
 import { extra } from './main.js'
 const app = window.bloodCode, x = app.exports, doc = document.documentElement, find = s => document.querySelector(s), slow = matchMedia('(prefers-reduced-motion: reduce)')
-const V = { M: 72, T: 3, B: 1200, C: 120, HEAD: 32 }, blobs = V.HEAD + V.T * V.M * 8, cells = blobs + V.B * 8, cols = cells + V.C * 8, ends = cols + 24, I = { HEAD: 16, S: 28, W: 132, H: 100 }, flow = I.HEAD + I.S * 8, inks = flow + I.W * I.H * 2
+const V = { M: 72, T: 3, B: 1200, C: 120, HEAD: 32 }, blobs = V.HEAD + V.T * V.M * 8, cells = blobs + V.B * 8, cols = cells + V.C * 8, ends = cols + 24
 let scene = '', mode = '', lines = false, gpu, opening, plain = false, running = false, last = 0, dirty = true, frames = 0, spent = 0, worst = 0, out = 0, size = 0
 const still = () => mode === 'calm' || slow.matches
 // Numbers for Blood.
@@ -17,7 +17,7 @@ async function open() {
   const bad = (await module.getCompilationInfo()).messages.find(m => m.type === 'error'); if (bad) throw Error(`live_stage.wgsl:${bad.lineNum} ${bad.message}`)
   d.onuncapturederror = e => { console.warn('living', e.error.message); d.onuncapturederror = null; plain = true; gpu = null; doc.dataset.living = 'plain'; d.destroy(); renew(); wake() }
   const buf = (floats, usage) => d.createBuffer({ size: floats * 4, usage: usage | 8 })
-  const g = { d, module, format, page: buf(12, 64), over: buf(12, 64), nums: buf(ends, 128), water: buf(inks, 128), stones: buf(36, 64), soft: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }), pipes: {}, on: new Map() }
+  const g = { d, module, format, page: buf(12, 64), over: buf(12, 64), nums: buf(ends, 128), soft: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }), pipes: {}, on: new Map() }
   d.lost.then(() => { if (gpu === g) { gpu = null; wake() } })
   return g
 }
@@ -25,8 +25,7 @@ const pipe = (name, vs, fs, topology, targets) => gpu.pipes[name] ??= gpu.d.crea
 const melt = [{ format: half, blend: { color: add, alpha: add } }, { format: half, blend: { color: add, alpha: add } }]
 const bind = (p, list) => gpu.d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: list.map(([binding, resource]) => ({ binding, resource })) })
 const clear = view => ({ view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' })
-// The pigment of the water outlives its canvas: water() pours it into the next one.
-const drop = tex => { if (tex && tex !== gpu.pigment?.tex) for (const t of tex) t.destroy() }
+const drop = tex => { if (tex) for (const t of tex) t.destroy() }
 // A canvas with the textures it needs, made again when its size changes.
 function fit(c, w, h, k, kinds) {
   const W = Math.max(1, Math.round(w * k)), H = Math.max(1, Math.round(h * k)); let s = gpu.on.get(c)
@@ -53,29 +52,11 @@ function body(c, w, h, k, up, f) {
   p = e.beginRenderPass({ colorAttachments: [clear(s.views[2])] }); if (nc) { p.setPipeline(cell); p.setBindGroup(0, g.cell); p.draw(4, nc) } p.end()
   p = e.beginRenderPass({ colorAttachments: [clear(s.ctx.getCurrentTexture().createView())] }); p.setPipeline(all); p.setBindGroup(0, g.last); p.draw(3); p.end(); d.queue.submit([e.finish()])
 }
-// The water: its pigment is moved on, then lit.
-let fresh = false
-function water(c, w, h, k, f, times, seen = true) {
-  const { d } = gpu, s = fit(c, w, h, k, `${half}/1.35 ${half}/1.35`)
-  if (gpu.pigment?.tex !== s.tex) {
-    const old = gpu.pigment; gpu.pigment = { tex: s.tex, views: s.views, turn: 0 }
-    if (old && !fresh) { const p = pipe('spread', 'whole', 'spread', 'triangle-list', [{ format: half }]), e = d.createCommandEncoder(), q = e.beginRenderPass({ colorAttachments: [clear(s.views[0])] }); q.setPipeline(p); q.setBindGroup(0, bind(p, [[2, old.views[old.turn]], [5, gpu.soft]])); q.draw(3); q.end(); d.queue.submit([e.finish()]) }
-    drop(old?.tex)
-  }
-  const now = gpu.pigment; fresh = false
-  d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, paper(), still() ? 1 : 0, 0, 0, 0]))
-  const move = pipe('carry', 'all', 'carry', 'triangle-list', [{ format: half }]), show = pipe('show', 'all', 'show', 'triangle-list', [{ format: gpu.format }]), g = s.groups
-  g.move ??= [0, 1].map(i => bind(move, [[0, { buffer: gpu.page }], [1, { buffer: gpu.water }], [2, s.views[i]], [5, gpu.soft], [6, { buffer: gpu.stones }]])); g.show ??= [0, 1].map(i => bind(show, [[0, { buffer: gpu.page }], [1, { buffer: gpu.water }], [2, s.views[i]], [5, gpu.soft], [6, { buffer: gpu.stones }]]))
-  const e = d.createCommandEncoder(), from = now.turn; let p
-  if (times) { p = e.beginRenderPass({ colorAttachments: [clear(s.views[1 - from])] }); p.setPipeline(move); p.setBindGroup(0, g.move[from]); p.draw(3); p.end(); now.turn = 1 - from }
-  if (!seen) return d.queue.submit([e.finish()])
-  p = e.beginRenderPass({ colorAttachments: [clear(s.ctx.getCurrentTexture().createView())] }); p.setPipeline(show); p.setBindGroup(0, g.show[now.turn]); p.draw(3); p.end(); d.queue.submit([e.finish()])
-}
 const put = (to, at, n) => n > 0 && gpu.d.queue.writeBuffer(to, at * 4, x.memory.buffer, out + at * 4, n * 4)
 
 // Where things are
 const canvas = () => find('canvas[data-living]')
-let area, hears = false, quiet, cx = 0, cy = 0, stones = []
+let area, hears = false, quiet, cx = 0, cy = 0
 function measure() {
   const c = canvas(); if (!c) return; const r = (area = c.parentElement).getBoundingClientRect(), o = find('[data-slot=composer-shell]')?.getBoundingClientRect(); if (!o || !r.width) return
   cx = r.x; cy = r.y; dirty = false
@@ -84,18 +65,15 @@ function measure() {
     // The last line of the last row: where the agent is.
     for (let e = list?.lastElementChild; e; e = e.previousElementSibling) if (e.classList.contains('messages-timeline-row-frame')) { const b = e.getBoundingClientRect(); if (b.height > 4) { const t = e.querySelector('[data-r^="text:"]')?.getBoundingClientRect(); y = (t?.height > 8 ? t.bottom - 12 : b.y + Math.min(b.height / 2, 16)) - r.y; has = 1; break } }
     lay([1, r.width, r.height, o.x - r.x, o.y - r.y, o.width, o.height, v ? v.x - r.x : 0, v ? v.y - r.y : 0, v ? v.width : 0, v ? v.height : 0, y, has, 0]); area.w = Math.max(24, Math.ceil(o.x - r.x + (hears ? o.width : 3))); area.h = r.height; area.box = o
-  } else if (scene === 'ink') {
-    const top = area.getBoundingClientRect(), all = [find('[data-r=hero]')?.firstElementChild, find('[data-slot=composer-host]') ?? find('[data-slot=composer-shell]'), find('[data-slot=composer-context-strip]'), find('[data-r=aside]')?.firstElementChild].map((e, i) => { const b = e?.getBoundingClientRect(); return b?.width ? [b.x - top.x - [26, 7, 4, 7][i], b.y - top.y - [14, 7, 4, 7][i], b.width + [52, 14, 8, 14][i], b.height + [28, 14, 8, 14][i]].map(Math.round) : null }).filter(Boolean)
-    stones = all; lay([2, r.width, r.height, ...all.flat()]); area.w = r.width; area.h = r.height
+
   }
 }
 
 // The one loop
-let held = 0
 function frame(t) {
   const c = canvas(); if (!c || !area || document.hidden || !scene || scene === 'fleet') { running = false; return }
   const from = performance.now(), dt = Math.min(.1, Math.max(.001, (t - last) / 1000)); last = t
-  if (dirty || lines || scene === 'ink' && frames % 20 === 0) measure()
+  if (dirty || lines) measure()
   let more = x.blood_code_living(app.handle, still() ? -1 : dt, out, size), f = new Float32Array(x.memory.buffer, out, size)
   if (scene === 'vein') {
     if (still()) more = false
@@ -103,15 +81,10 @@ function frame(t) {
       put(gpu.nums, 0, V.HEAD + f[0] * V.M * 8); put(gpu.nums, blobs, f[1] * 8); put(gpu.nums, cells, f[2] * 8); put(gpu.nums, cols, 24)
       body(c, area.w, area.h, Math.min(devicePixelRatio, 2), null, f); send(f)
     }
-  } else if (gpu) {
-    // Without motion the water is shown as it has settled.
-    if (still()) { for (let i = 0; i < 4; i++) { if (i) { x.blood_code_living(app.handle, .0333, out, size); f = new Float32Array(x.memory.buffer, out, size) } push(f); water(c, area.w, area.h, 1, f, 1, held >= 148) } held += 4; more = held < 152; if (!more) held = 0 }
-    else { push(f); water(c, area.w, area.h, Math.min(devicePixelRatio, 1.5), f, 1) }
-  } else more = false
+  }
   frames++; const ms = performance.now() - from; spent += ms; if (ms > worst) worst = ms
   c.dataset.drawn = ''; if (more) requestAnimationFrame(frame); else running = false
 }
-function push(f) { const n = new Float32Array(36); n[0] = Math.min(8, stones.length); stones.slice(0, 8).forEach((r, i) => n.set(r, 4 + i * 4)); gpu.d.queue.writeBuffer(gpu.stones, 0, n); put(gpu.water, 0, I.HEAD + f[3] * 8); put(gpu.water, flow, f[1] * I.W * 2) }
 // A canvas that has had one kind of drawing cannot take the other.
 const renew = () => { const c = canvas(); if (c) c.replaceWith(c.cloneNode()) }
 export async function wake() {
@@ -177,24 +150,13 @@ const sizes = new ResizeObserver(again); let watched, inner
 Object.assign(extra, {
   'living-css': css => { document.head.appendChild(document.createElement('style')).textContent = css },
   living: v => {
-    const [s, m, l, go] = v.split('\n'); if (s !== scene) dirty = fresh = true; scene = s; mode = m; lines = !!l; const c = canvas()
+    const [s, m, l, go] = v.split('\n'); if (s !== scene) dirty = true; scene = s; mode = m; lines = !!l; const c = canvas()
     if (c && c !== watched) { sizes.disconnect(); sizes.observe((watched = c).parentElement) } const o = find('[data-slot=composer-shell]'); if (o && (o !== inner || c)) sizes.observe(inner = o)
     dirty = true; queueMicrotask(wake); if (go) travel(go === 'out')
   },
   livingVoice: v => { if (scene !== 'vein' || mode !== 'full') return; lay([5, v]); clearTimeout(quiet); if (v < 0) quiet = setTimeout(() => { hears = false; again() }, 1500); else if (!hears) { hears = true; dirty = true } wake() },
 })
 document.addEventListener('scroll', e => { if (lines && !running && scene === 'vein' && e.target.contains?.(find('[data-r=rows]'))) again() }, { capture: true, passive: true })
-let px = 0, py = 0, pt = 0
-addEventListener('pointermove', e => {
-  const dt = Math.max(8, e.timeStamp - pt) / 1000, dx = e.clientX - px, dy = e.clientY - py; px = e.clientX; py = e.clientY; pt = e.timeStamp
-  if (scene !== 'ink' || !gpu || mode !== 'full' || slow.matches || dt > .1 || Math.hypot(dx, dy) < 1.5 || e.clientX < cx || e.clientY < cy) return
-  lay([3, px - cx, py - cy, dx / dt * .5, dy / dt * .5]); wake()
-}, { passive: true })
-addEventListener('input', e => {
-  if (e.target.dataset?.input !== 'draft' || scene !== 'ink' || !gpu || mode !== 'full' || slow.matches || e.inputType?.startsWith('delete')) return
-  const s = getSelection(), o = find('[data-slot=composer-context-strip]')?.getBoundingClientRect() ?? find('[data-slot=composer-shell]').getBoundingClientRect(), g = s.rangeCount ? s.getRangeAt(0).getBoundingClientRect() : null, b = e.target.getBoundingClientRect()
-  lay([4, (g?.x || b.x) - cx, o.bottom - cy + 13, 0]); wake()
-})
 addEventListener('resize', again); document.addEventListener('visibilitychange', wake); slow.addEventListener('change', again); new MutationObserver(again).observe(doc, { attributes: true, attributeFilter: ['class', 'style'] })
 export const living = window.living = { get frames() { return frames }, get spent() { return spent }, get worst() { return worst }, reset() { frames = spent = worst = 0 }, get running() { return running }, get plain() { return plain }, get scene() { return scene } }
 lay([0, 0])

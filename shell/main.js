@@ -111,10 +111,10 @@ app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(
 const stick = f => { const end = near(); f(); if (end) bottom() }
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 let firstLook = true
-async function look() {
+async function look({ clientSettings } = {}) {
   const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
-  const settings = firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null)
-  app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
+  const settings = clientSettings ?? (firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null))
+  app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', bloodPalette: get('blood:palette') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
   const w = get('chat_thread_sidebar_width'); if (w > 180) document.querySelector('[data-slot=sidebar-wrapper]').style.setProperty('--sidebar-width', w + 'px')
 }
 if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
@@ -141,7 +141,7 @@ document.addEventListener('click', e => {
   const a = b.dataset.act, box = b.closest('[data-code-block], .chat-markdown-codeblock') ?? b.parentElement?.parentElement
   if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
   else if (a === 'look') { e.preventDefault(); app.event('toggle-look') }
-  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '') }
+  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '', a === 'new' ? 'click' : '') }
   shade()
 })
 document.addEventListener('input', e => { const k = e.target.dataset?.input; if (k) app.event(k, '', e.target.pen?.said() ?? e.target.value ?? e.target.innerText.replace(/\n$/, '')) })
@@ -255,7 +255,7 @@ hello.push(look, () => app.event('panel-server', '', window.bloodCodeServer ?? '
 if (front) { for (const f of ['talk', 'media', 'chat_page']) import(`./${f}.js`); fetch('./panel_icons.svg').then(r => r.text()).then(t => { const e = document.createElement('div'); e.innerHTML = t; e.firstElementChild.style.position = 'absolute'; document.body.append(e.firstElementChild) }).catch(() => {}); page.open({ pair, extra }) } else {
 connect()
 const core = Promise.allSettled([
-  import('./talk.js'), import('./menus.js'), import('./comp.js'), import('./snap.js'), import('./comp_mic.js'),
+  import('./talk.js'), import('./status_pill.js'), import('./menus.js'), import('./comp.js'), import('./snap.js'), import('./comp_mic.js'),
   import('./panel.js'), import('./settings.js'), import('./work.js'), import('./git.js'), import('./fleet.js'),
 ])
 core.then(() => { import('./desktop.js'); import('./browser.js') })

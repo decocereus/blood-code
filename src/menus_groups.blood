@@ -5,10 +5,12 @@ namespace blood_code
 pub struct Grp {
     id: str, was: str, name: str, bare: bool, kind: str, icon: str, saved: str, color: str, emoji: str, own: str, letters: str, find: str
     /// Threads that a custom snooze time is for, and the group a new thread starts in, as JSON.
-    many: Vec<str>, join: str
+    many: Vec<str>, join: str, home: str
+    /// For each checked thread remember its machine and the group the reader saw.
+    existing: bool, query: str, limit: u64, checked: Vec<(str, str, str)>
 }
 
-pub fn Grp.new() -> Grp { Grp { id: "", was: "", name: "", bare: true, kind: "lucide", icon: "folder-code", saved: "", color: "gray", emoji: "💻", own: "", letters: "", find: "", many: [], join: "" } }
+pub fn Grp.new() -> Grp { Grp { id: "", was: "", name: "", bare: true, kind: "lucide", icon: "folder-code", saved: "", color: "gray", emoji: "💻", own: "", letters: "", find: "", many: [], join: "", home: "", existing: false, query: "", limit: 24, checked: [] } }
 
 priv fn shelf_of(name: str) -> Shelf { match name { "pinned" => .Pinned, "active" => .Active, "snoozed" => .Snoozed, _ => .Settled } }
 
@@ -77,6 +79,104 @@ pub fn App.v_group_head(s: App, want: Shelf, list: Vec<u64>) -> str {
 /// The group a thread is in, as JSON.
 pub fn App.group_was(s: App, id: str) -> str { let i = s.thread_at(id); if i == std.u64.MAX || s.threads[i].group.is_empty() { "null" } else { group_json(s.threads[i]) } }
 
+/// Place the group action next to New thread without taking over that button's shortcut.
+pub fn group_button(side: str) -> str {
+    let at = side.find("aria-label=\"New thread\"") ?? return side.clone()
+    let start = side[0..at].rfind("<button ") ?? return side.clone()
+    let end = side.find_from("</button>", at) ?? return side.clone()
+    let art = r#"<svg viewBox="0 0 24 24" class="size-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 7V5.8A1.8 1.8 0 0 1 4.8 4h4L11 6.5h8.2A1.8 1.8 0 0 1 21 8.3V11M3 7v10.8A2.2 2.2 0 0 0 5.2 20H12"></path><path class="bc-add" d="M18 13v8m-4-4h8"></path></svg>"#
+    let button = swap_icon(side[start..end + 9].clone(), art).replace("aria-label=\"New thread\" data-act=\"new\"", "aria-label=\"New thread group\" title=\"New thread group\" data-act=\"menus-grp-new\"")
+    "${side[0..start]}$button${side[start..side.len()]}"
+}
+
+/// A group lives on its threads. Start with a draft, or assign the same new group to the selected threads.
+priv fn App.grp_new(mut s: App) {
+    if !s.menus.grouping { s.event("set-go", "labs\tthread-groups", ""); return }
+    let home = s.project_open()
+    let options = [p.id.clone() for p in s.projects if !p.archived && p.host.is_empty()]
+    let g = Grp.new()
+    g.existing = options.is_empty()
+    g.home = if options.contains(home) { home } else if options.len() == 1 { options[0].clone() } else { "" }
+    g.join = s.menus.grp.join.clone()
+    s.menus.grp = move g
+    s.show_layer("menus:grp-edit", "new-group")
+    s.menus.focus = "menus-grp-name"
+}
+
+priv fn App.grp_problem(s: App, g: Grp) -> str {
+    let name = lower(g.name.trim())
+    if !name.is_empty() {
+        for t in s.threads {
+            if !t.archived && !t.group.is_empty() && lower(t.group_name) == name { return "A group with this name already exists." }
+        }
+        for x in s.menus.unsent.list {
+            if x.id.starts_with("group-draft-") && lower(json_text(x.join, "name")) == name { return "A draft group with this name already exists." }
+        }
+    }
+    if g.existing {
+        if g.checked.is_empty() { return "Select at least one thread." }
+        for (id, host, was) in g.checked {
+            let i = s.group_candidate(id)
+            if i == std.u64.MAX || s.threads[i].host != host || s.group_was(id) != was {
+                return "A selected thread changed or disconnected. Clear the selection and choose again."
+            }
+        }
+        return ""
+    }
+    if g.home.is_empty() { return "Choose a project for the first thread." }
+    if !s.projects.any({ p => p.id == g.home && !p.archived && p.host.is_empty() }) { return "Choose an available project." }
+    ""
+}
+
+priv fn App.grp_start(mut s: App, g: Grp) {
+    if !s.menus.grouping || !s.grp_problem(g).is_empty() || s.pop_is() { return }
+    // Make the new group visible when the sidebar is still using the default
+    // order. An explicit choice to stay in the status view takes precedence.
+    if s.inbox_on() && s.set_text("d:@inbox").is_empty() { let _ = s.inbox_choose("=groups") }
+    let id = s.new_id("g")
+    let join = "{\"id\":${quote(id)},\"name\":${quote(g.name.trim())}${icon_json(g.mark())}}"
+    if g.existing {
+        s.menus_close()
+        for (thread, _, was) in g.checked {
+            s.command("thread.group.set", thread, ",\"expectedGroup\":$was,\"group\":$join")
+        }
+        s.menus.grp.checked = []
+        return
+    }
+    s.page_off()
+    s.start_in(g.home)
+    s.menus.grp.join = join.clone()
+    let sheet = s.unsent_sheet("group-draft-$id", join)
+    s.menus.unsent.open = sheet.id.clone()
+    s.unsent_keep(sheet)
+    s.tactile("click")
+}
+
+/// Thread commands route by id. Never pick a hidden, disconnected or ambiguous target.
+priv fn App.group_candidate(s: App, id: str) -> u64 {
+    let at = std.u64.MAX
+    for i in 0..s.threads.len() {
+        if s.threads[i].id != id { continue }
+        if at != std.u64.MAX { return std.u64.MAX }
+        at = i
+    }
+    if at == std.u64.MAX || s.threads[at].shelf(s.now) is .Hidden { return std.u64.MAX }
+    let host = s.threads[at].host.clone()
+    if host.is_empty() { return if !s.lost && s.may_here("orchestration:operate") { at } else { std.u64.MAX } }
+    let link = s.link_of(host)
+    if link == std.u64.MAX || s.fleet.links[link].tie != .Up { std.u64.MAX } else { at }
+}
+
+priv fn App.grp_check(mut s: App, id: str) {
+    let n = s.menus.grp.checked.len()
+    s.menus.grp.checked.retain { x => x.0 != id }
+    if n != s.menus.grp.checked.len() { return }
+    let i = s.group_candidate(id)
+    if i == std.u64.MAX { return }
+    let was = s.group_was(id)
+    s.menus.grp.checked.push((id.clone(), s.threads[i].host.clone(), was))
+}
+
 /// Puts a thread into a group that is there. A thread that changed its group meanwhile keeps the newer one.
 pub fn App.group_join(mut s: App, id: str, group: str) {
     let was = s.group_was(id)
@@ -131,6 +231,7 @@ priv fn App.grp_do(mut s: App, what: str, id: str) {
         let to = if what == "new" { "" } else { what[4..what.len()].clone() }
         for t in s.threads { if to.is_empty() && t.group == group && !t.archived && s.project(t.project) != std.u64.MAX { to = t.project.clone() } }
         let join = group_json(s.threads[at])
+        s.tactile("click")
         s.start_in(to)
         s.menus.grp.join = join
         return
@@ -190,6 +291,7 @@ priv fn App.grp_put(mut s: App, group: str, next: str) {
 
 pub fn App.grp_event(mut s: App, name: str, id: str, value: str) -> bool {
     match name {
+        "menus-grp-new" => { s.grp_new(); return true },
         "menu-group" => { s.menus.right = false; s.menus_open("menus:grp", id); s.menus.focus = ""; s.list_old = true; return true },
         "menu-group-at" => { s.show_layer("menus:grp", id); s.menus.sub = ""; s.menus.hover = ""; s.menus.right = true; s.list_old = true; return true },
         "menus-do" => { if s.kit.layer != "menus:grp" { return false }; let about = s.kit.about.clone(); s.grp_do(id, about); return true },
@@ -198,6 +300,12 @@ pub fn App.grp_event(mut s: App, name: str, id: str, value: str) -> bool {
     if !name.starts_with("menus-grp-") { return false }
     match name {
         "menus-grp-name" => { s.menus.grp.name = value.clone() },
+        "menus-grp-project" => { s.menus.grp.home = value.clone() },
+        "menus-grp-source" => { s.menus.grp.existing = id == "existing" },
+        "menus-grp-query" => { s.menus.grp.query = value.clone(); s.menus.grp.limit = 24 },
+        "menus-grp-more" => { s.menus.grp.limit += 24 },
+        "menus-grp-check" => { if s.menus.grp.existing { s.grp_check(id) } },
+        "menus-grp-clear" => { s.menus.grp.checked = [] },
         "menus-grp-kind" => { s.menus.grp.kind = id.clone(); s.menus.grp.bare = false },
         "menus-grp-bare" => { s.menus.grp.bare = true },
         "menus-grp-color" => { s.menus.grp.color = id.clone(); s.menus.grp.bare = false },
@@ -207,7 +315,11 @@ pub fn App.grp_event(mut s: App, name: str, id: str, value: str) -> bool {
         "menus-grp-letters" => { s.menus.grp.letters = value.clone(); s.menus.grp.bare = false },
         "menus-grp-save" => {
             let g = s.menus.grp.clone()
-            if !g.ok() { return true }
+            if !g.ok() || s.kit.layer != "menus:grp-edit" { return true }
+            if g.id.is_empty() {
+                if s.kit.about == "new-group" { s.grp_start(g) }
+                return true
+            }
             let title: str = g.name.trim()
             s.grp_put(g.id, "{\"id\":${quote(g.id)},\"name\":${quote(title)}${icon_json(g.mark())}}")
         },
@@ -319,13 +431,77 @@ pub fn v_mark_picker(g: Grp) -> str {
     body
 }
 
+/// Keep the picker bounded even on machines with a long settled history.
+priv fn App.v_group_threads(s: App, g: Grp) -> str {
+    let find = lower(g.query.trim())
+    let rows: Vec<(u64, str)> = []
+    for i in 0..s.threads.len() {
+        let t: view Thread = s.threads[i]
+        if t.shelf(s.now) is .Hidden { continue }
+        let detail = ""
+        for p in s.projects { if p.id == t.project && p.host == t.host { detail = p.title.clone(); break } }
+        if !t.host.is_empty() { detail.push(" · ${s.machine_name(t.host)}") }
+        if !t.group.is_empty() { detail.push(" · ${t.group_name}") }
+        if t.settled { detail.push(" · Settled") } else if t.sleeps(s.now) { detail.push(" · Snoozed") }
+        if !find.is_empty() && !lower("${t.title} $detail").contains(find) { continue }
+        rows.push((i, detail))
+    }
+    rows.sort_by { a, b => s.threads[b.0].updated.cmp(s.threads[a.0].updated) }
+    let list = ""
+    let count = g.checked.len()
+    let moved: u64 = 0
+    for (_, _, was) in g.checked { if was != "null" { moved += 1 } }
+    let clear = if count == 0 { "" } else { "<button type=\"button\" class=\"cursor-pointer text-xs text-muted-foreground hover:text-foreground\" data-act=\"menus-grp-clear\">Clear</button>" }
+    let summary = if moved == 0 { "$count selected" } else { "$count selected · $moved will move from other groups" }
+    let shown: u64 = 0
+    for (i, detail) in rows {
+        if shown == g.limit {
+            list.push("<button type=\"button\" class=\"w-full cursor-pointer p-2 text-sm text-muted-foreground hover:bg-accent\" data-act=\"menus-grp-more\">Show more</button>")
+            break
+        }
+        let t: view Thread = s.threads[i]
+        if s.group_candidate(t.id) != i { continue }
+        let on = g.checked.any { x => x.0 == t.id && x.1 == t.host }
+        let mark = if on { icon("check", "size-3.5") } else { "" }
+        let box = if on { "bg-primary text-primary-foreground border-primary" } else { "border-input" }
+        let title = if t.title.is_empty() { "Untitled thread" } else { esc(t.title) }
+        let key = esc(t.id)
+        list.push("<button type=\"button\" role=\"checkbox\" aria-checked=\"${yes(on)}\" data-k=\"pick:$key\" data-act=\"menus-grp-check\" data-id=\"$key\" class=\"flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-start hover:bg-accent focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring\"><span aria-hidden=\"true\" class=\"inline-flex size-4 shrink-0 items-center justify-center rounded border $box\">$mark</span><span class=\"flex min-w-0 flex-col\"><span class=\"truncate text-sm text-foreground\">$title</span><span class=\"truncate text-xs text-muted-foreground\">${esc(detail)}</span></span></button>")
+        shown += 1
+    }
+    if list.is_empty() {
+        let empty = if find.is_empty() { "No available threads to group" } else { "No matching threads" }
+        list = "<p class=\"p-4 text-center text-sm text-muted-foreground\">$empty</p>"
+    }
+    "<div class=\"min-w-0 space-y-1.5\"><div class=\"flex min-w-0 items-center justify-between gap-2\"><span role=\"status\" class=\"text-xs text-muted-foreground\">$summary</span>$clear</div><div class=\"overflow-hidden rounded-lg border border-input bg-background\"><input type=\"search\" autocomplete=\"off\" data-input=\"menus-grp-query\" aria-label=\"Search threads to group\" placeholder=\"Search threads, projects or groups\" value=\"${esc(g.query)}\" class=\"h-9 w-full border-b border-border bg-transparent px-3 text-sm outline-none focus-visible:ring-inset focus-visible:ring-2 focus-visible:ring-ring\"><div class=\"overflow-y-auto overscroll-contain p-1\" style=\"max-height:10.5rem\" role=\"group\" aria-label=\"Existing threads\" data-k=\"group-options\">$list</div></div></div>"
+}
+
 priv fn App.v_group_form(s: App) -> str {
     let g: view Grp = s.menus.grp
     let body = v_mark_picker(g)
-    let title: str = if g.name.trim().is_empty() { g.was.clone() } else { g.name.trim() }
+    let create = g.id.is_empty() && s.kit.about == "new-group"
+    let problem = if create { s.grp_problem(g) } else { "" }
+    let title: str = if !g.name.trim().is_empty() { g.name.trim() } else if create { "New group" } else { g.was.clone() }
     let n: i64 = 0
-    for t in s.threads { if t.group == g.id && !t.archived && !t.beside() { n += 1 } }
-    "<div>${p_menus_back()}${marked(p_gaps_group_form(g.was, yes(g.name.trim().is_empty()), title, "$n", icon_mark(g.mark(), "size-4 shrink-0"), if g.bare { "" } else { p_gaps_group_remove() }, body, "@"), if g.ok() { "" } else { "disabled=\"\"" })}</div>"
+    if create && g.existing { n = g.checked.len().to_i64() }
+    if !create { for t in s.threads { if t.group == g.id && !t.archived && !t.beside() { n += 1 } } }
+    let form = p_gaps_group_form(g.was, yes(g.name.trim().is_empty()), title, "$n", icon_mark(g.mark(), "size-4 shrink-0"), if g.bare { "" } else { p_gaps_group_remove() }, body, "@")
+    if create {
+        let source = v_toggles("Group source", "menus-grp-source", if g.existing { "existing" } else { "new" }, [("new", "New thread", "Start a new thread"), ("existing", "Existing threads", "Group existing threads")])
+        let field = if g.existing { s.v_group_threads(g) } else {
+            let opts = if g.home.is_empty() { "<option value=\"\">Choose project</option>" } else { "" }
+            for p in s.projects {
+                if !p.host.is_empty() || p.archived { continue }
+                opts.push("<option value=\"${esc(p.id)}\"${if p.id == g.home { " selected=\"\"" } else { "" }}>${esc(p.title)}</option>")
+            }
+            "<label class=\"flex flex-col gap-1.5 text-sm font-medium\">Project<select aria-label=\"Project\" data-input=\"menus-grp-project\" class=\"h-9 min-w-0 w-full cursor-pointer rounded-lg border border-input bg-background px-2 text-sm font-normal text-foreground\">$opts</select></label>"
+        }
+        let warn = if problem.is_empty() || (g.existing && g.checked.is_empty()) || (!g.existing && g.home.is_empty()) { "" } else { "<p role=\"alert\" class=\"text-xs text-destructive-foreground\">${esc(problem)}</p>" }
+        let picker = "<div class=\"flex flex-col gap-3\">$source$field$warn</div>"
+        let help = if g.existing { "Choose the threads to move into this group." } else { "Start with a draft. Sending its first message saves the group." }
+        form = form.replace(">Edit group</span>", ">New thread group</span>").replace("Change the group's name, icon, and color.", help).replace(">Save</button>", ">Create group</button>").replace("</span></div><div class=\"space-y-4\">", "</span></div>$picker<div class=\"space-y-4\">")
+    }
+    "<div>${p_menus_back()}${marked(form, if g.ok() && problem.is_empty() { "" } else { "disabled=\"\"" })}</div>"
 }
 
 priv fn v_choice_icon(name: str, g: Grp) -> str {

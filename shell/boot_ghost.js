@@ -40,7 +40,7 @@
     const host = document.createElement('div')
     host.id = 'blood-boot-ghost'
     host.setAttribute('aria-hidden', 'true')
-    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--background,#110a0a)'
+    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--background,#101010)'
     host.innerHTML = saved.html
     document.body.appendChild(host)
     setTimeout(clear, 2500)

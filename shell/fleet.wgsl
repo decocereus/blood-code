@@ -163,9 +163,11 @@ fn fascia(uv: vec2f, radius: f32) -> vec2f {
     let mask = smoothstep(1.5, 5.8, r0) * (1.0 - max(warm, hurt));
     let lamp = 0.37 + 0.63 * max(dot(n, KEY), 0.0);
     let shade = (0.40 + 0.60 * ripe) * lamp;
-    let meat = vec3f(0.245, 0.0055, 0.010) * shade * fibre.x * fibre.x;
+    // Lift the midtones under the membrane, preserving dark grooves and amber status tips.
+    let exposure = mix(1.60, 1.12, page.light);
+    let meat = vec3f(0.245, 0.007, 0.012) * shade * fibre.x * fibre.x * exposure;
     let dew = vec3f(0.59, 0.29, 0.26) * fibre.y * lamp * lamp;
-    let flow = k.rgb * vec3f(0.078, 0.02, 0.028);
+    let flow = k.rgb * vec3f(0.11, 0.026, 0.032);
     c = mix(c, meat + dew + flow + 0.1 * c, mask);
   }
   // A big one lights up from its wall inwards, not all at once.

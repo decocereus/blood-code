@@ -216,53 +216,364 @@ test "theme review fixes: complete array validation, invalid keep refusal, vsx_r
 
 priv fn theme_told(mut s: App) -> str { let out: Vec<u8> = []; for _ in 0..s.dom.pending() { out.push(0u8) }; s.dom.drain(mut out); std.text.from_utf8_lossy(out) }
 
-test "the wordmark toggles only the look and keeps the preferred T3 themes" {
-    let s = wardrobe()
-    let halves = "{\"light\":\"iris\",\"dark\":\"ocean\"}"
-    s.event("settings-device", "", "{\"@look\":\"t3\",\"@mode\":\"system\",\"@halves\":$halves}")
-    assert s.v_frame().contains("data-brand-drop")
-    assert !s.wears_blood()
-    let _ = theme_told(mut s)
-    s.event("toggle-look", "", "")
-    assert s.wears_blood() && theme_told(mut s).contains("{\"@look\":null}")
-    s.event("toggle-look", "", "")
-    assert !s.wears_blood() && theme_told(mut s).contains("{\"@look\":\"t3\"}")
-    assert s.theme_mode() == "system"
-    assert s.theme_half("light") == "iris" && s.theme_half("dark") == "ocean"
+/// What the shell answers after a change: the stored look, read again.
+priv fn redress(mut s: App, dark: bool) {
+    let all = "{\"dark\":${yes(dark)}"
+    for (k, name) in [("@look", "look"), ("@bloodPalette", "bloodPalette"), ("@theme", "theme"), ("@mode", "mode"), ("@halves", "halves")] { let v = s.set_raw("d:$k"); if v != "null" { all.push(",${quote(name)}:$v") } }
+    s.event("look", "", "$all}")
 }
 
-test "tactile signals require opt in and respect muted completions" {
+test "the drop enters Blood Mode over any look and the next click gives back exactly that look" {
+    let halves = "{\"light\":\"iris\",\"dark\":\"ocean\"}"
+    for before in ["{\"@look\":\"t3\",\"@mode\":\"system\",\"@halves\":$halves}", r#"{"@look":"t3","@theme":"grove","@mode":"light"}"#, r#"{"@look":"t3","@theme":"dark","@mode":"dark"}"#, r#"{"@mode":"light"}"#, r#"{}"#] {
+        let s = wardrobe()
+        s.event("settings-device", "", before)
+        redress(mut s, true)
+        assert s.v_frame().contains("data-brand-drop")
+        s.draft = "half a thought"
+        let page = s.kit.page.clone()
+        let (blood, light, dark, mode, night) = (s.blood, s.theme_half("light"), s.theme_half("dark"), s.theme_mode(), s.pages.settings.night)
+        let look = s.set_raw("d:@look")
+        assert !s.in_blood_mode() && !s.red_blood
+        for _ in 0..2 {
+            s.toggle_blood()
+            redress(mut s, true)
+            assert s.in_blood_mode() && s.wears_blood() && s.blood && s.red_blood
+            // Only the overlay changed: the choice under it is still what Appearance shows.
+            assert s.set_raw("d:@look") == look && s.theme_half("dark") == dark && s.pages.settings.night == night
+            s.toggle_blood()
+            redress(mut s, true)
+            assert !s.in_blood_mode() && !s.red_blood && s.blood == blood && s.pages.settings.night == night
+            assert s.theme_half("light") == light && s.theme_half("dark") == dark && s.theme_mode() == mode && s.set_raw("d:@look") == look
+        }
+        assert s.draft == "half a thought" && s.kit.page == page
+    }
+}
+
+test "the full transformation plays on the first click only, right before the theme" {
+    let s = wardrobe()
+    s.event("settings-device", "", "{}")
+    // Loading, also straight into Blood Mode, plays nothing.
+    s.event("look", "", r#"{"look":"","bloodPalette":"mode","dark":true}"#)
+    assert s.red_blood && !theme_told(mut s).contains("blood-transition")
+    s.toggle_blood()
+    let first = theme_told(mut s)
+    let (cue, put) = (first.find("blood-transition") ?? 999999, first.find("set-device") ?? 0)
+    assert cue < put && first.split("blood-transition").len() == 2 && first.split("set-device").len() == 2
+    assert first.contains(r#"{"@bloodPalette":"mode","@bloodSeen":true}"#)
+    for _ in 0..3 {
+        s.toggle_blood()
+        let out = theme_told(mut s)
+        assert !out.contains("blood-transition") && out.contains(r#"{"@bloodPalette":null}"#)
+        s.toggle_blood()
+        let again = theme_told(mut s)
+        assert !again.contains("blood-transition") && again.contains(r#"{"@bloodPalette":"mode"}"#)
+    }
+    // The device remembers it.
+    let later = wardrobe()
+    later.event("settings-device", "", r#"{"@bloodSeen":true}"#)
+    let _ = theme_told(mut later)
+    later.toggle_blood()
+    assert later.in_blood_mode() && !theme_told(mut later).contains("blood-transition")
+}
+
+test "the transformation can be skipped, turned on again and replayed" {
+    let s = wardrobe()
+    s.event("settings-device", "", "{}")
+    s.event("set-blood-scare", "", "")
+    assert s.set_text("d:@bloodScare") == "off" && theme_told(mut s).contains(r#"{"@bloodScare":"off"}"#)
+    s.toggle_blood()
+    assert s.in_blood_mode() && !theme_told(mut s).contains("blood-transition") && s.set_raw("d:@bloodSeen") != "true"
+    s.toggle_blood()
+    s.event("set-blood-scare", "", "")
+    assert s.set_text("d:@bloodScare").is_empty()
+    let _ = theme_told(mut s)
+    s.toggle_blood()
+    assert theme_told(mut s).contains("blood-transition")
+    // Asked for by name, it plays from either look and also while it is off.
+    s.event("set-blood-scare", "", "")
+    for _ in 0..2 {
+        let _ = theme_told(mut s)
+        s.event("set-blood-replay", "", "")
+        assert s.in_blood_mode() && theme_told(mut s).contains("blood-transition")
+        s.toggle_blood()
+        assert !theme_told(mut s).contains("blood-transition")
+    }
+    let html = s.v_themes()
+    assert html.contains("data-act=\"set-blood-replay\"") && html.contains("data-act=\"set-blood-scare\"")
+}
+
+test "the theme editor keeps its draft on the page and the first transformation for later" {
+    let s = wardrobe()
+    s.event("settings-device", "", "{}")
+    s.themer_open("", "blood", "")
+    let _ = theme_told(mut s)
+    s.toggle_blood()
+    assert !theme_told(mut s).contains("blood-transition") && s.set_raw("d:@bloodSeen") != "true"
+    redress(mut s, true)
+    assert !s.blood && !s.red_blood
+    s.themer_close()
+    redress(mut s, true)
+    assert s.in_blood_mode() && s.red_blood
+}
+
+test "tactile sounds leave visual completion notices and reserve the sound for settle" {
     let s = wardrobe()
     s.event("look", "", r#"{"look":"blood","dark":true}"#)
     assert !s.tactile_on()
-    s.event("settings-device", "", r#"{"@tactile":"soft","notificationsOnlyWhenNeeded":true}"#)
+    s.event("settings-device", "", r#"{"@tactile":"soft","notificationMode":"notifications-and-sound","notificationsOnlyWhenNeeded":false}"#)
     assert s.tactile_on()
     let t = Thread { id: "t1", title: "Task", ..Thread.default() }
     let _ = theme_told(mut s)
     s.live_note("input", "approval", "", t)
     assert theme_told(mut s).contains(r#""tactile":"approval""#)
     s.live_note("completion", "done", "", t)
-    assert theme_told(mut s).contains(r#""tactile":"""#)
-    s.event("settings-device", "", r#"{"@tactile":"regular"}"#)
-    s.live_note("completion", "done", "", t)
-    assert theme_told(mut s).contains(r#""tactile":"done""#)
+    let note = theme_told(mut s)
+    assert note.contains(r#""tactile":"""#) && note.contains(r#""mode":"notifications""#)
     s.event("look", "", r#"{"look":"t3","dark":true}"#)
     assert !s.tactile_on()
+    let _ = theme_told(mut s)
+    s.act_worked("thread.settle")
+    assert !theme_told(mut s).contains("tactile")
 }
 
-test "the first completion after enabling tactile sounds plays once" {
+test "an attention request plays once and ordinary completion stays quiet" {
     let s = wardrobe()
     s.event("look", "", r#"{"look":"blood","dark":true}"#)
     s.event("settings-device", "", r#"{"notificationMode":"off","inAppNotificationsEnabled":false}"#)
     let thread = Thread { id: "one", status: "running", ..Thread.default() }
     s.live_heard("", thread, std.json.Cursor.new("{}"))?
-    assert !theme_told(mut s).contains("Thread completed")
     s.set_put("d:@tactile", quote("soft"))
     let _ = theme_told(mut s)
+    thread.request = "user_input"
+    s.live_heard("", thread, std.json.Cursor.new("{}"))?
+    assert theme_told(mut s).contains(r#""tactile":"approval""#)
+    s.live_heard("", thread, std.json.Cursor.new("{}"))?
+    assert !theme_told(mut s).contains("tactile")
+    thread.request = ""
     thread.status = "completed"
     thread.finished = 100
     s.live_heard("", thread, std.json.Cursor.new("{}"))?
-    assert theme_told(mut s).contains(r#""tactile":"done""#)
-    s.live_heard("", thread, std.json.Cursor.new("{}"))?
     assert !theme_told(mut s).contains("Thread completed")
+}
+
+test "manual thread sounds follow successful responses only" {
+    let s = wardrobe()
+    s.event("look", "", r#"{"look":"blood","dark":true}"#)
+    s.event("settings-device", "", r#"{"@tactile":"regular"}"#)
+    let _ = theme_told(mut s)
+    for kind in ["thread.settle", "thread.pin", "thread.unpin", "thread.snooze", "thread.unsnooze", "thread.unsettle", "thread.auto-settle.set"] {
+        s.command(kind, "t1", "")
+        let id = s.next
+        assert !theme_told(mut s).contains("tactile")
+        let reply = "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}"
+        s.frame(std.bytes.of_str(reply))?
+        let result = theme_told(mut s)
+        if kind == "thread.settle" { assert result.contains("tactile") && result.contains("done") }
+        else if kind == "thread.auto-settle.set" { assert !result.contains("tactile") }
+        else { assert result.contains("tactile") && result.contains("click") }
+    }
+    s.act_failed("thread.settle", "no")
+    assert s.pages.work.said == "Failed to settle thread" && !theme_told(mut s).contains("tactile")
+}
+
+test "undo settle clicks on restore alone even when the thread was pinned" {
+    let s = wardrobe()
+    s.event("look", "", r#"{"look":"blood","dark":true}"#)
+    s.event("settings-device", "", r#"{"@tactile":"soft"}"#)
+    s.threads.push(Thread { id: "t1", pinned: true, ..Thread.default() })
+    s.event("settle", "t1", "")
+    let _ = theme_told(mut s)
+    let restore = s.next + 1
+    assert s.undo_last()
+    assert s.next == restore + 1
+    let sent = theme_told(mut s)
+    assert sent.contains("thread.unsettle") && sent.contains("thread.pin") && !sent.contains("tactile")
+    for id in [restore, restore + 1] {
+        let reply = "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}"
+        s.frame(std.bytes.of_str(reply))?
+        let result = theme_told(mut s)
+        if id == restore { assert result.contains("tactile") && result.contains("click") }
+        else { assert !result.contains("tactile") }
+    }
+    s.act_failed("thread.undo-settle", "no")
+    assert s.pages.work.said == "Failed to undo settle" && !theme_told(mut s).contains("tactile")
+}
+
+test "thread groups click both ways and windows click when opened" {
+    let s = wardrobe()
+    s.event("look", "", r#"{"look":"blood","dark":true}"#)
+    s.event("settings-device", "", r#"{"@tactile":"soft"}"#)
+    let _ = theme_told(mut s)
+    s.event("fold-group", "group:g", "")
+    assert theme_told(mut s).contains("tactile")
+    s.event("fold-group", "group:g", "")
+    assert theme_told(mut s).contains("tactile")
+    s.event("fold-group", "group:settled:g", "")
+    assert theme_told(mut s).contains("tactile")
+    s.event("fold-group", "group:settled:g", "")
+    assert theme_told(mut s).contains("tactile")
+    s.page_to("settings")
+    assert theme_told(mut s).contains("click")
+    s.page_to("settings/appearance")
+    assert !theme_told(mut s).contains("tactile")
+    s.page_to("usage")
+    assert theme_told(mut s).contains("click")
+}
+
+test "Blood sidebar buttons are individually optional and leave the T3 sidebar alone" {
+    let s = wardrobe()
+    s.event("look", "", r#"{"look":"blood","dark":true}"#)
+    s.event("settings-device", "", r#"{"@nav":["issues"]}"#)
+    assert s.nav_hidden().len() == 4
+    for id in ["pullRequests", "issues", "usage", "brush"] {
+        assert s.nav_hidden().contains(id)
+        s.event("set-nav", id, "")
+        assert !s.nav_hidden().contains(id)
+    }
+    assert s.nav_hidden().is_empty()
+    s.event("look", "", r#"{"look":"t3","dark":true}"#)
+    assert s.nav_hidden().len() == 1 && s.nav_hidden().contains("issues")
+    s.event("look", "", r#"{"look":"blood","dark":true}"#)
+    s.set_reset(s.nav_key())
+    assert s.nav_hidden().len() == 4
+}
+
+test "All agents shares Usage preferences and group close sounds" {
+    let s = wardrobe()
+    s.event("look", "", r#"{"look":"blood","dark":true}"#)
+    s.event("settings-device", "", r#"{"@tactile":"soft"}"#)
+    s.page_to(FLEET_PAGE)
+    assert s.use_metric() == "tokens" && s.use_days() == 1
+    s.event("set-use-metric", "cost", "")
+    s.event("set-use-days", "7", "")
+    let _ = theme_told(mut s)
+    for _ in 0..2 {
+        s.event("fleet-fold", "#demo", "")
+        assert theme_told(mut s).contains("tactile")
+    }
+    s.page_to("usage")
+    assert s.use_metric() == "cost" && s.use_days() == 7
+    s.page_off()
+    assert s.kit.page == FLEET_PAGE && s.use_metric() == "cost"
+}
+
+test "all Usage periods survive metric changes and moving between All agents and Usage" {
+    let s = wardrobe()
+    s.page_to(FLEET_PAGE)
+    assert s.use_days() == 1
+    s.page_to("usage")
+    assert s.use_days() == 30
+    s.page_off()
+    for days in [7i64, 30i64, 90i64, 1i64, 30i64] {
+        s.event("set-use-days", "$days", "")
+        assert s.use_days() == days
+        for metric in ["cost", "limits", "tokens"] {
+            s.event("set-use-metric", metric, "")
+            assert s.use_days() == days
+            assert json_i64(s.set_raw("d:@usage"), "windowDays") == days
+        }
+        s.page_to("usage")
+        assert s.use_days() == days
+        s.page_off()
+        assert s.kit.page == FLEET_PAGE && s.use_days() == days
+    }
+    s.event("settings-device", "", r#"{"@usage":{"windowDays":30,"metric":"tokens"}}"#)
+    assert s.use_days() == 30
+}
+
+test "Blood Code is one palette whose sides are its appearance, beside T3's themes" {
+    let s = wardrobe()
+    s.event("settings-device", "", r#"{"@theme":"grove","@mode":"system"}"#)
+    assert s.theme_half("dark") == "blood" && s.theme_half("light") == "blood"
+    assert json_text(s.theme_of("blood"), "label") == "Blood Code" && theme_reserved("red-blood")
+    let html = s.v_themes()
+    assert html.contains("data-theme-library-card=\"blood\"") && html.contains("data-theme-library-card=\"default\"") && html.contains("data-theme-library-card=\"grove\"")
+    assert html.contains("Use Dark Blood") && html.contains("Use Light Blood") && !html.contains("red-blood") && !html.contains("Red Blood")
+    let ids: Vec<str> = [r.id.clone() for r in s.pal_themes()]
+    assert ids.contains("theme:blood") && ids.contains("theme:grove") && !ids.contains("theme:red-blood")
+    s.theme_wear("light", "blood")
+    redress(mut s, true)
+    assert s.theme_mode() == "light" && s.blood && !s.pages.settings.night
+    s.event("set-mode", "dark", "")
+    redress(mut s, false)
+    assert s.pages.settings.night && s.theme_half("light") == "blood"
+    // T3's own choice is kept under it, and choosing a theme leaves Blood Mode.
+    assert s.set_text("d:@theme") == "grove"
+    s.toggle_blood()
+    s.theme_use("ember")
+    assert !s.in_blood_mode() && !s.wears_blood() && s.theme_half("dark") == "ember"
+    s.toggle_blood()
+    s.theme_use("blood")
+    assert !s.in_blood_mode() && s.chose_blood()
+}
+
+test "Blood Code follows its appearance also beside an older light or dark theme of T3" {
+    let s = wardrobe()
+    for (theme, mode, system, night) in [("light", "dark", false, true), ("dark", "light", true, false), ("light", "system", true, true), ("dark", "system", false, false), ("light", "", true, false), ("dark", "", false, true)] {
+        s.event("look", "", "{\"theme\":${quote(theme)},\"mode\":${quote(mode)},\"dark\":${yes(system)}}")
+        assert s.blood && s.pages.settings.night == night
+    }
+}
+
+test "a stored Red Blood stays as it was seen, and is written anew only by a click" {
+    let s = wardrobe()
+    s.event("settings-device", "", r#"{"@bloodPalette":"red","@theme":"grove"}"#)
+    redress(mut s, true)
+    assert s.in_blood_mode() && s.red_blood && s.theme_half("dark") == "blood"
+    let told = theme_told(mut s)
+    assert !told.contains("set-device") && !told.contains("blood-transition")
+    s.toggle_blood()
+    redress(mut s, true)
+    assert !s.in_blood_mode() && s.blood && !s.red_blood
+    // Beside T3's look it was not worn.
+    let t = wardrobe()
+    t.event("settings-device", "", r#"{"@look":"t3","@bloodPalette":"red","@theme":"grove"}"#)
+    redress(mut t, true)
+    assert !t.in_blood_mode() && !t.blood && t.theme_half("dark") == "grove"
+    t.toggle_blood()
+    assert t.in_blood_mode()
+    t.toggle_blood()
+    assert !t.wears_blood() && t.theme_half("dark") == "grove"
+}
+
+test "a machine's default theme changes the look under Blood Mode and never starts or ends it" {
+    for (saved, on) in [(r#"{"@bloodPalette":"red","@adopted":{"theme":{"m1":"grove@2026-01-01"},"mode":{}}}"#, true), (r#"{"@bloodPalette":"mode","@adopted":{"theme":{"m1":"grove@2026-01-01"},"mode":{}}}"#, true), (r#"{"@look":"t3","@bloodPalette":"red","@adopted":{"theme":{"m1":"grove@2026-01-01"},"mode":{}}}"#, false)] {
+        let s = wardrobe()
+        s.event("settings-device", "", saved)
+        s.looks_heard("{\"defaultTheme\":\"ember\",\"defaultThemeSetAt\":\"2026-01-05\"}")
+        assert s.in_blood_mode() == on && s.theme_half("dark") == "ember"
+        s.looks_heard("{\"defaultTheme\":\"red-blood\",\"defaultThemeSetAt\":\"2026-01-06\"}")
+        assert s.in_blood_mode() == on && s.theme_half("dark") == "blood"
+        assert !theme_told(mut s).contains("blood-transition")
+    }
+}
+
+test "restoring the theme ends Blood Mode and brings the transformation back" {
+    let s = wardrobe()
+    s.event("settings-device", "", r#"{"@bloodPalette":"mode","@bloodScare":"off","@bloodSeen":true}"#)
+    let names = s.restore_names()
+    assert names.contains("Theme") && names.contains("Blood Mode transformation")
+    s.restore_all()
+    assert !s.in_blood_mode() && s.set_text("d:@bloodScare").is_empty() && s.set_raw("d:@bloodSeen") == "true"
+    assert !s.restore_names().contains("Theme")
+}
+
+test "Blood palettes agree with their preview in both appearances and icons leave the sidebar intact" {
+    let s = wardrobe()
+    for night in [true, false] {
+        s.event("look", "", "{\"dark\":${yes(night)}}")
+        assert s.blood && !s.red_blood
+        let preview = theme_side(plain_theme("blood"), if night { "dark" } else { "light" })
+        for k in ["canvas", "sidebar", "surface"] { assert (s.media.worn.get(k) ?? "") == json_text(preview, k) }
+        s.event("look", "", "{\"bloodPalette\":\"mode\",\"dark\":${yes(night)}}")
+        assert s.red_blood && (s.media.worn.get("sidebar") ?? "") == (if night { "oklch(.217 .058 17)" } else { "oklch(.245 .088 18)" })
+    }
+    let frame = s.page_frame(s.v_frame())
+    assert frame.contains("bc-write") && frame.contains("bc-branches") && frame.contains("bc-gear")
+    // The DOM reader needs explicit closing tags, including for SVG geometry.
+    let art = blood_sidebar(r#"<button aria-label="New thread"><svg></svg></button><button data-act="fleet-toggle"><svg></svg></button><button aria-label="Settings"><svg></svg></button>"#)
+    assert !art.contains("/>") && art.contains("</circle></g></svg></button>")
+    s.event("look", "", r#"{"look":"t3","dark":true}"#)
+    assert !s.page_frame(s.v_frame()).contains("bc-gear")
 }

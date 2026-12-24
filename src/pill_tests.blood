@@ -1,0 +1,142 @@
+namespace blood_code
+
+priv fn pill_say(mut s: App, v: str) fails { std.json.Bad } { s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"${s.sub}\",\"values\":[$v]}"))? }
+
+priv fn pill_item(mut s: App, item: str) fails { std.json.Bad } { pill_say(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":$item}}")? }
+
+/// A turn that has run for 65 seconds, on a page with the place for the pill.
+priv fn pill_on_page() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:01:05.000Z"), 330)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"T\",\"status\":\"running\",\"activeRunId\":\"r\"}]}}]}"))?
+    s.event("open", "t", "")
+    pill_say(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T08:00:00.000Z\"}],\"turnItems\":[{\"id\":\"m\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"}]}}")?
+    s.threads[s.thread_at("t")].run = "r"
+    s.dom.paint("root", "<div data-r=\"comp-pill\"></div>")
+    s
+}
+
+priv fn pill_shown(s: App) -> str { let r = s.dom.regions.get("comp-pill") ?? return ""; r.html.clone() }
+
+priv fn pill_told(mut s: App) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..s.dom.pending() { out.push(0u8) }
+    s.dom.drain(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn pill_allow(id: str, command: str) -> str { "{\"id\":\"i-$id\",\"runId\":\"r\",\"type\":\"approval_request\",\"ordinal\":4,\"requestId\":\"$id\",\"requestKind\":\"command\",\"prompt\":${quote(command)},\"status\":\"waiting\"}" }
+
+priv const PILL_SECRET: str = "{\"id\":\"key\",\"runId\":\"r\",\"type\":\"secret_request\",\"ordinal\":5,\"label\":\"API_KEY\",\"reason\":\"To deploy\",\"secretStatus\":\"pending\"}"
+
+test "a turn shows its time, and its command and task on demand" {
+    let s = pill_on_page()?
+    pill_item(mut s, "{\"id\":\"todo\",\"runId\":\"r\",\"type\":\"todo_list\",\"ordinal\":2,\"status\":\"running\",\"steps\":[{\"text\":\"Read it\",\"status\":\"completed\"},{\"text\":\"Fix <it>\",\"status\":\"running\"}]}")?
+    pill_item(mut s, "{\"id\":\"c\",\"runId\":\"r\",\"type\":\"command_execution\",\"ordinal\":3,\"status\":\"running\",\"input\":\"bun test <x>\"}")?
+    let shut = s.v_pill()
+    assert shut.contains("Working") && shut.contains(span(65000)) && shut.contains("aria-expanded=\"false\"") && !shut.contains("bun test")
+    s.event("talk-note-pill", "r", "")
+    let open = s.v_pill()
+    assert open.contains("bun test &lt;x&gt;") && open.contains("1/2") && !open.contains("Fix <it>")
+    // A press beside it closes it.
+    s.event("talk-note-pill-away", "", "")
+    assert !s.v_pill().contains("bun test")
+}
+
+test "an approval opens with its exact command, folds, and only answers when it is pressed" {
+    let s = pill_on_page()?
+    let _ = pill_told(mut s)
+    pill_item(mut s, pill_allow("a1", "rm -rf  build && echo \"<done>\""))?
+    let card = s.v_pill()
+    assert card.contains("data-act=\"talk-allow-accept\"") && card.contains("data-act=\"talk-allow-decline\"") && card.contains("rm -rf  build") && card.contains("&lt;done&gt;")
+    s.event("talk-note-pill", "i-a1", "")
+    let shut = s.v_pill()
+    assert shut.contains("aria-expanded=\"false\"") && !shut.contains("talk-allow-accept")
+    // A press beside it neither closes an open request nor answers it.
+    s.event("talk-note-pill", "i-a1", "")
+    s.event("talk-note-pill-away", "", "")
+    assert s.v_pill().contains("talk-allow-accept") && !pill_told(mut s).contains("respond")
+}
+
+test "the conversation keeps a line for what waits in the pill, and the card where there is no pill" {
+    let s = pill_on_page()?
+    pill_item(mut s, pill_allow("a1", "ls"))?
+    let i: u64 = s.items.len() - 1
+    let line = s.v_allow_row(s.items[i], false)
+    assert line.contains("Waiting above the message box") && !line.contains("talk-allow-accept")
+    s.dom.paint("root", "<p></p>")
+    assert s.v_allow_row(s.items[i], false) == s.v_allow(s.items[i], false)
+}
+
+test "of two approvals the one in front is the one words decline" {
+    let s = pill_on_page()?
+    pill_item(mut s, pill_allow("a1", "first command"))?
+    pill_item(mut s, pill_allow("a2", "second command").replace("\"ordinal\":4", "\"ordinal\":5"))?
+    assert (s.pill_approval() ?? "") == "a1" && s.v_pill().contains("first command") && !s.v_pill().contains("second command")
+    s.event("talk-note-pill-pick", "i-a2", "")
+    assert (s.pill_approval() ?? "") == "a2" && s.v_pill().contains("second command") && !s.v_pill().contains("first command")
+}
+
+test "a secret stays in its field, folded or not, and out of the page" {
+    let s = pill_on_page()?
+    pill_item(mut s, PILL_SECRET)?
+    assert s.v_pill().contains("Secret waiting") && s.v_pill().contains("data-submit=\"talk-ask-save:key\"") && s.v_pill().contains("To deploy")
+    s.event("talk-ask-text:key|0", "", "hunter2-value")
+    assert !s.v_pill().contains("hunter2-value")
+    s.event("talk-note-pill", "key", "")
+    let shut = s.v_pill()
+    assert shut.contains("data-pill-card=\"secret_request\" hidden") && shut.contains("data-ask=\"key\"") && !shut.contains("hunter2-value")
+    // Another request in front leaves the field where it is as well.
+    pill_item(mut s, pill_allow("a1", "ls"))?
+    s.event("talk-note-pill-pick", "i-a1", "")
+    assert s.v_pill().contains("data-ask=\"key\"") && s.v_pill().contains("talk-allow-accept")
+    s.pill_paint()
+    assert !pill_shown(s).contains("hunter2-value")
+}
+
+test "a question folds and keeps the draft of the thread" {
+    let s = pill_on_page()?
+    s.event("draft", "", "my own words")
+    pill_item(mut s, "{\"id\":\"q\",\"runId\":\"r\",\"type\":\"user_input_request\",\"ordinal\":6,\"status\":\"waiting\",\"requestId\":\"rq\",\"responseMode\":\"message\",\"questions\":[{\"id\":\"a\",\"question\":\"Which?\",\"options\":[{\"label\":\"One\"},{\"label\":\"Two\"}]},{\"id\":\"b\",\"question\":\"Where?\",\"options\":[]}]}")?
+    let card = s.v_pill()
+    assert card.contains("Which?") && card.contains("One") && card.contains("1/2") && card.contains("data-pending-user-input-options") && card.contains("Your draft is kept")
+    s.event("talk-note-pill", "q", "")
+    assert s.talk.ask.shut && s.v_pill().contains("Question waiting") && !s.v_pill().contains("data-pending-user-input-options")
+}
+
+test "an error about the box is told once, stays with its thread and can be put away" {
+    let s = pill_on_page()?
+    s.event("talk-note-pill-wrong", "a.zip is too large <b>", "")
+    let html = s.v_pill()
+    assert html.contains("a.zip is too large &lt;b&gt;") && !html.contains("<b>") && html.contains("Dismiss error") && s.notice.is_empty()
+    // The turn is still there, behind it.
+    assert html.contains("+1")
+    s.event("talk-note-close", "pill-wrong", "")
+    assert !s.v_pill().contains("a.zip")
+}
+
+test "a request comes before a lost connection, which stays in reach" {
+    let s = pill_on_page()?
+    pill_item(mut s, pill_allow("a1", "ls"))?
+    s.event("talk-note-pill-wrong", "Too large", "")
+    let html = s.v_pill()
+    assert (html.find("data-pill-card") ?? 9999) < (html.find("data-pill-notice=\"wrong\"") ?? 0)
+}
+
+test "nothing stands there without a thread, and speaking takes the place" {
+    let s = pill_on_page()?
+    s.menus.mic.state = "on"
+    s.menus.mic.thread = s.box_here()
+    assert !s.v_pill().contains("data-pill=\"work\"")
+    s.menus.mic.state = ""
+    assert s.v_pill().contains("data-pill=\"work\"")
+    s.open = ""
+    assert s.v_pill().is_empty()
+}
+
+test "a failure told by its row is not told again above, except to who listens" {
+    let s = pill_on_page()?
+    pill_say(mut s, "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"failed\",\"startedAt\":\"2026-12-23T08:00:00.000Z\",\"completedAt\":\"2026-12-23T08:01:00.000Z\"}],\"turnItems\":[{\"id\":\"e\",\"runId\":\"r\",\"type\":\"error\",\"ordinal\":2,\"status\":\"failed\",\"failure\":{\"class\":\"provider_error\",\"message\":\"Overloaded\"}}]}}")?
+    assert s.v_alert().is_empty() && s.v_alert_said().contains("Overloaded") && s.v_alert_said().contains("role=\"alert\"")
+}

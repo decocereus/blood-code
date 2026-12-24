@@ -32,6 +32,7 @@ const MIME = {
 
 let rpcLog = []
 let serverSettings = {
+  threadGroupsEnabled: true,
   defaultModelSelection: { instanceId: 'claudeAgent', model: 'claude-opus-5-6' },
   defaultRuntimeMode: 'auto-accept-edits',
   theme: 'system',
@@ -72,6 +73,31 @@ const THREADS = [
     createdAt: NOW, updatedAt: NOW, lastVisitedAt: NOW, archivedAt: null, settledAt: null,
   },
 ]
+
+// Scoped to the isolated mock. Always restore the ordinary thread after this suite.
+let activity = ''
+function activitySnapshot() {
+  const projection = makeMainProjection()
+  if (!activity) return projection
+  const startedAt = new Date(Date.now() - 76000).toISOString()
+  const thread = {...THREADS[0], status:'running', activeRunId:'run-1', latestRunStartedAt:startedAt}
+  projection.thread = thread
+  projection.subagents = []
+  Object.assign(projection.runs[0], {startedAt, completedAt:null, status:'running'})
+  const next = {id:'request-1', ordinal:12, threadId:thread.id, runId:thread.activeRunId, startedAt}
+  if (activity === 'working') {
+    projection.turnItems.push({...next, type:'command_execution', input:'bun test --filter login', status:'running'})
+    return projection
+  }
+  const approval = activity === 'approval'
+  thread.pendingRuntimeRequest = {id:'request-id', kind:approval?'command':'user_input', createdAt:startedAt}
+  const item = {...next, requestId:'request-id', status:'waiting'}
+  const request = approval ? {type:'approval_request', requestKind:'command', prompt:'bun test', command:'bun test'} :
+    activity === 'secret' ? {type:'secret_request', label:'Test credential', reason:'Check the masked field', delivery:'file', secretStatus:'pending'} :
+    {type:'user_input_request', responseMode:'message', questions:[{id:'chart',question:'Which chart?',options:[{label:'Line'},{label:'Bar'}]}]}
+  projection.turnItems.push({...item,...request})
+  return projection
+}
 
 function makeMainProjection() {
   return {
@@ -128,8 +154,14 @@ const server = Bun.serve({
   fetch(req, srv) {
     const u = new URL(req.url)
     if (u.pathname === '/ws' || u.pathname === '/rpc') {
-      if (srv.upgrade(req)) return undefined
+      if (srv.upgrade(req, { data: {} })) return undefined
       return new Response('upgrade failed', { status: 400 })
+    }
+    if (u.pathname === '/e2e/activity' && req.method === 'POST') {
+      const view = u.searchParams.get('view')
+      if (!['','working','approval','secret','question'].includes(view)) return new Response(null,{status:400})
+      activity = view
+      return Response.json({ok:true})
     }
     if (u.pathname === '/e2e/health') {
       return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, rpcCount: rpcLog.length })
@@ -149,7 +181,7 @@ const server = Bun.serve({
       })
     }
     if (u.pathname === '/api/auth/session') {
-      return Response.json({ authenticated: true, role: 'owner', auth: { policy: 'local', bootstrapMethods: [] } })
+      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate'], auth: { policy: 'local', bootstrapMethods: [] } })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
       return req.json().then(body => {
@@ -203,12 +235,20 @@ const server = Bun.serve({
       rpcLog.push({ id, tag, payload, at: Date.now() })
 
       switch (tag) {
+        case 'orchestration.launchThread': {
+          const thread = {...THREADS[0], id: 'e2e-draft-' + id, projectId: payload.projectId,
+            title: payload.title, group: payload.group, status: 'completed'}
+          sendJson(ws, chunk(ws.data.shellId, [{kind:'thread.updated', thread}]))
+          sendJson(ws, okExit(id, {threadId:thread.id}))
+          return
+        }
         case 'orchestration.subscribeShell':
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: THREADS } }]))
+          ws.data.shellId = id
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : THREADS } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
-          const proj = tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : makeMainProjection()
+          const proj = tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : activitySnapshot()
           sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshotSequence: 1, projection: proj }]))
           return
         }
@@ -222,6 +262,16 @@ const server = Bun.serve({
           return
         }
         case 'orchestration.dispatchCommand': {
+          if (payload.type === 'thread.group.set') {
+            const src = THREADS.find(t => t.id === payload.threadId)
+            if (!src || JSON.stringify(src.group ?? null) !== JSON.stringify(payload.expectedGroup)) {
+              sendJson(ws, failExit(id, 'The group changed'))
+              return
+            }
+            sendJson(ws, chunk(ws.data.shellId, [{kind:'thread.updated', thread:{...src,group:payload.group}}]))
+            sendJson(ws, okExit(id, {}))
+            return
+          }
           const text = payload?.text ?? payload?.message?.text ?? ''
           if (String(text).includes('FORCE_REFUSAL')) {
             sendJson(ws, failExit(id, 'E2E simulated server refusal'))
@@ -238,6 +288,14 @@ const server = Bun.serve({
             else if (tid === 'e2e-thread-archived') out[tid] = { title: 'Archived Design Thread', projectId: 'proj-beta' }
           }
           sendJson(ws, okExit(id, out))
+          return
+        }
+        case 'server.getUsageSummary': {
+          const day = payload.sinceDay
+          const bucket = { day, hourStart: payload.sinceTime, provider: 'claude', model: 'demo',
+            costUsd: 1, totals: { uncachedInputTokens: 100, outputTokens: 25 } }
+          const source = { fingerprint: { provider: 'claude', resolvedHomePath: '/demo' }, status: 'ok', distinctSessions: 1 }
+          sendJson(ws, okExit(id, { contractVersion: 6, readAt: new Date().toISOString(), sources: [source], buckets: [bucket] }))
           return
         }
         case 'server.getConfig':

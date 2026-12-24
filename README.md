@@ -4,7 +4,9 @@ An unofficial custom frontend for [T3 Code](https://t3.codes), written in [Blood
 
 Blood owns the WebSocket RPC client, application state, multi-machine fleet coordination, Markdown renderer, syntax highlighter, diff viewer, terminal emulator, theme engine, and incremental virtual DOM diffing. `shell/` holds the JavaScript boundary that moves bytes across WebAssembly memory and calls browser APIs that WASM cannot reach directly.
 
-Blood Code matches T3 Code's layout and behavior while defaulting to Blood Code's own visual theme (`src/look.blood`). Click the blood drop in the header to switch between the Blood look and your T3 Code theme without losing your draft. Optional tactile audio lives under Settings, Appearance, Tactile sounds.
+Blood Code follows your system appearance or your choice of Dark Blood or Light Blood. Click the drop in the sidebar to enter Blood Mode. Click it again to return to your previous theme. The first reveal on a device includes a jump scare and sound. You can disable it beforehand or replay it in **Settings → Appearance → Blood Mode transformation**. Reduce Motion skips the effect and its sound. Everyday tactile sounds have a separate setting.
+
+Use the sidebar filter to switch between **By status** and **By group**. The workspace card shows session and weekly limits when available, plus the current context usage. **All agents** includes the full usage report. The [Blood Icons library](blood-icons/README.md) includes an offline gallery and attribution for original, adapted and inherited drawings.
 
 ## What is inside
 
@@ -105,7 +107,7 @@ node tools/boot.mjs dist smoke "verify"
 node e2e/run.mjs --dist dist
 ```
 
-`e2e/run.mjs` runs 9 real Chromium suites covering Highlight and Cite save/cancel/fenced-code isolation, composer optimistic send and refusal recovery, subagent loading, all 28 settings pages, work and command palette flows, prompt links, 1:1 thread link rendering and paste, blood-drop theme switching with draft preservation, and agent OAuth screens.
+The 13 Chromium suites in `e2e/run.mjs` cover Highlight and Cite, composer recovery, subagents, settings navigation, the command palette, prompt and thread links, approval and question cards, masked requests, Blood Mode and draft preservation, usage periods, both ways to create a thread group, and agent OAuth. The runner uses an isolated local server by default.
 
 For read-only regression sweeps against a live T3 Code server or offline corpus export, `e2e/corpus-sweep.mjs` injects a fail-closed WebSocket and `fetch` read-only firewall that blocks any mutating RPC or HTTP request before navigating across threads.
 

@@ -1,12 +1,12 @@
-// What the settings window needs from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
+// What the settings need from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
 import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
 import './share.js'
-import { changeLook } from './mark.js'
+import { changeLook, prepareReveal } from './mark.js'
 import './here.js'
 const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const app = window.bloodCode, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
 // Settings T3 keeps beside its client settings.
-const OWN = { '@pins': 'blood:pins', '@repos': 't3code:worktree-repository-choices:v1', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1', '@tactile': 'blood:tactile-sounds' }
+const OWN = { '@pins': 'blood:pins', '@repos': 't3code:worktree-repository-choices:v1', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@bloodNav': 'blood:hidden-navigation', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@bloodPalette': 'blood:palette', '@bloodSeen': 'blood:mode-seen', '@bloodScare': 'blood:mode-scare', '@inbox': 'blood:inbox', '@living': 'blood:living', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1', '@tactile': 'blood:tactile-sounds' }
 const parse = v => { try { return JSON.parse(v) } catch { return v } }, own = k => { const v = localStorage.getItem(OWN[k]); return v === null ? undefined : parse(v) }
 // What this browser took over from each machine, kept as T3 keeps it.
 const ADOPT = { theme: 't3code:default-theme-applied:v2:', mode: 't3code:default-appearance-applied:v1:' }
@@ -23,33 +23,48 @@ const unsaved = e => app.event('say', '', `That could not be saved on this devic
 const bare = () => { const d = document.documentElement; for (const k of [...d.style]) if (k.startsWith('--app-theme-')) d.style.removeProperty(k); d.style.removeProperty('background-color'); document.body.style.backgroundColor = ''; d.removeAttribute('data-theme-id'); d.removeAttribute('data-theme-selected'); document.adoptedStyleSheets[0]?.replaceSync('') }
 // Fonts, as T3's appearanceFonts.ts sets them.
 const names = v => String(v ?? '').split(',').map(n => n.trim()).filter(Boolean).map(n => /^(['"]).*\1$/.test(n) || /^[a-zA-Z][a-zA-Z0-9-]*$/.test(n) ? n : `"${n.replaceAll('"', '')}"`).join(', ')
-const fonts = async () => {
-  const s = document.documentElement.style, all = await stored(), many = own('@separate') === true
+const fonts = async settings => {
+  const s = document.documentElement.style, all = settings ?? await stored(), many = own('@separate') === true
   for (const [k, v, base] of [['--font-sans', all.fontFamilySans, '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif'], ['--font-mono', all.fontFamilyCode, '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace'], ['--font-composer', many ? all.fontFamilyComposer : '', 'var(--font-sans)']]) { const n = names(v); if (n) s.setProperty(k, `${n}, ${base}`); else s.removeProperty(k) }
   s.setProperty('--font-size-prompt', many ? `${all.fontSizePrompt ?? 14}px` : 'var(--text-sm)')
   if (all.fontSizeCode) s.setProperty('--diffs-font-size', all.fontSizeCode + 'px')
   wear(all)
   if (all.fontSmoothing === false) s.removeProperty('-webkit-font-smoothing'); else s.setProperty('-webkit-font-smoothing', 'antialiased')
 }
-const dress = async () => { await extra.look?.(); await fonts() }
-let notices = [], lost = false
+// Use one desktop settings read for both the palette and fonts. Keep the
+// current colours in place until the replacement is ready to paint.
+const dress = async (reset = false) => {
+  const clientSettings = await stored()
+  if (reset) bare()
+  await extra.look?.({ clientSettings })
+  await fonts(clientSettings)
+}
+let notices = [], lost = false, door = null
 const page = () => find('[data-app-modal]'), input = () => find('[data-input=settings-find]'), layer = () => find('[data-r=layer]')?.firstElementChild
 Object.assign(extra, {
   'set-read': read,
+  'blood-transition': prepareReveal,
   'look-adopted': v => { const { what, id, mark } = JSON.parse(v); try { localStorage.setItem(ADOPT[what] + id, mark) } catch { } },
   'set-device': v => {
     if (lost) return
     const all = JSON.parse(v), rest = {}, was = {}
     // Storage that is full or closed keeps none of a change, and the page takes back what it showed.
     try { for (const k in all) if (OWN[k]) { was[k] = localStorage.getItem(OWN[k]); if (all[k] === null) localStorage.removeItem(OWN[k]); else localStorage.setItem(OWN[k], typeof all[k] === 'string' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(OWN[k]) ? all[k] : JSON.stringify(all[k])) } else rest[k] = all[k] }
-    catch (e) { lost = true; for (const k in was) try { was[k] === null ? localStorage.removeItem(OWN[k]) : localStorage.setItem(OWN[k], was[k]) } catch { } return void setTimeout(async () => { lost = false; await read(); if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) app.event('set-theme-lost'); else unsaved(e); dress() }) }
-    if ('@look' in all && (was['@look'] === 't3') !== (all['@look'] === 't3') && !Object.keys(rest).length) {
-      return changeLook(() => { bare(); return dress() })
+    catch (e) { lost = true; for (const k in was) try { was[k] === null ? localStorage.removeItem(OWN[k]) : localStorage.setItem(OWN[k], was[k]) } catch { } return void setTimeout(async () => { lost = false; await read(); if (Object.keys(all).some(k => /^@(look|bloodPalette|theme|mode|follow|halves|themes|published)$/.test(k))) app.event('set-theme-lost'); else unsaved(e); dress() }) }
+    if (('@bloodPalette' in all || '@look' in all) && !Object.keys(rest).length) {
+      return changeLook(() => dress(true))
     }
-    if (Object.keys(all).some(k => /^@(look|theme|mode|follow|halves|themes|published)$/.test(k))) bare()
+    if (Object.keys(all).some(k => /^@(look|bloodPalette|theme|mode|follow|halves|themes|published)$/.test(k))) bare()
     if (Object.keys(rest).length) write(rest).catch(unsaved); else dress()
   },
   'set-clear': () => { const e = input(); if (e) { e.value = ''; e.focus() } },
+  // Settings took the place of `from`: the focus goes in with the reader, or to the row of the page they come back from.
+  'set-enter': from => { if (!from.startsWith('settings')) door = document.activeElement
+    setTimeout(() => { const p = page(), on = document.activeElement; if (!p || layer()) return
+      const row = p.dataset.setPane === 'home' && p.querySelector(`[data-pane-link][data-id="${CSS.escape(from)}"]`)
+      if (row) { row.focus({ preventScroll: true }); row.scrollIntoView({ block: 'nearest' }) } else if (!p.contains(on) || !on.checkVisibility()) p.focus({ preventScroll: true }) }) },
+  'set-leave': () => { const to = door; door = null; setTimeout(() => { if (!page() && to?.isConnected && to !== document.body && to.checkVisibility()) to.focus({ preventScroll: true }) }) },
+  'set-find-focus': () => setTimeout(() => { const e = input(); e?.focus(); e?.select() }),
   'set-near': () => requestAnimationFrame(() => find('[data-set-hot]')?.scrollIntoView({ block: 'nearest' })),
   // Brings a found setting into view and marks it for a moment.
   'set-show': id => setTimeout(() => { const e = document.getElementById(id); if (!e) return; e.scrollIntoView({ block: 'center' }); e.focus({ preventScroll: true }); e.animate([{ backgroundColor: 'color-mix(in srgb, currentColor 12%, transparent)' }, { backgroundColor: 'transparent' }], 1600) }, 60),
@@ -84,13 +99,15 @@ document.addEventListener('pointerdown', e => { if (e.target.hasAttribute?.('dat
 document.addEventListener('keydown', e => {
   if (!page() || e.defaultPrevented || (layer() && !find('[data-set-record]'))) return
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) || e.target.isContentEditable, box = input()
+  // The sidebar beside the settings keeps the keys of its own fields.
+  if (typing && page().matches('[data-set-pane]') && e.target.closest('[data-app-sidebar]')) return
   // The field of a shortcut takes every key, but Tab leaves it when it does not listen.
   const own = e.target.dataset?.record
   if (find('[data-set-record]') || (own !== undefined && e.key !== 'Tab')) { e.preventDefault(); e.stopPropagation(); return app.event('set-keys-press', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac, !!e.getModifierState?.('AltGraph')]), own ?? '') }
   if (e.target === box && box) { if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); app.event('set-find-key', e.key) } return }
   if (e.target.dataset?.age && !e.isComposing && e.keyCode !== 229 && age(e)) { e.preventDefault(); e.stopPropagation(); return }
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return typing ? e.target.blur() : app.event('page-close') }
-  if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); box.focus(); box.select() }
+  if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); if (box.checkVisibility()) { box.focus(); box.select() } else app.event('set-find-open') }
   if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
   if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }
   if ((e.key === ' ' || e.key === 'Enter') && e.target.getAttribute?.('role') === 'switch') { e.preventDefault(); e.target.click() }
