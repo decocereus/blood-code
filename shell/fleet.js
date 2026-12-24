@@ -18,7 +18,11 @@ async function dial(id) {
 
 // Drawing. Nothing runs while the page is closed, hidden or still. The picture lies in the scrolled page, a little higher
 // than the window, so the browser moves it together with the words; every frame draws the part that is in view.
-const canvas = () => find('canvas[data-fleet-flow]'), scroller = () => find('[data-fleet-scroll]'), OVER = 128, HEAD = 24, V = HEAD, B = HEAD + 88 * 28 * 8, C = B + 120 * 8
+// Avoid searching the entire thread tree in the frame and scroll handlers.
+let surface, viewport
+const canvas = () => surface?.isConnected ? surface : (surface = find('canvas[data-fleet-flow]'))
+const scroller = () => viewport?.isConnected ? viewport : (viewport = find('[data-fleet-scroll]'))
+const OVER = 128, HEAD = 24, V = HEAD, B = HEAD + 88 * 28 * 8, C = B + 120 * 8
 let gpu, opening, running = false, last = 0, frames = 0, spent = 0, plain = false
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
@@ -28,7 +32,7 @@ async function open() {
   const [tube, drop, cell, body, shrink, halve, across, down, show] = await Promise.all([pipe('tube', 'field', strip, melt), pipe('drop', 'field', strip, melt), pipe('cell', 'disc', strip, [{ format: half, blend: { color: over, alpha: over } }]), ...['body', 'shrink', 'halve', 'across', 'down'].map(f => pipe('all', f, full, [{ format: half }])), pipe('all', 'show', full, [{ format }])])
   const base = p => d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: page } }, { binding: 1, resource: { buffer: nums } }] })
   d.lost.then(() => { gpu = null; wake() })
-  return { d, format, page, nums, n, tube, drop, cell, body, shrink, halve, across, down, show, groups: [base(tube), base(drop), base(cell)], soft: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }), at: x.blood_alloc(n * 4, 16) >>> 0 }
+  return { d, queued: 0, format, page, nums, n, tube, drop, cell, body, shrink, halve, across, down, show, groups: [base(tube), base(drop), base(cell)], soft: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }), at: x.blood_alloc(n * 4, 16) >>> 0 }
 }
 function fit(c, w, h) {
   if (gpu.c === c && c.width === w && c.height === h) return
@@ -44,9 +48,12 @@ function fit(c, w, h) {
 let at2, ink, ratio = 0
 function draw(t) {
   const c = canvas(), list = scroller(); if (!c || !list || document.hidden) { running = false; return }
+  // Do not let an expensive frame leave a trail of obsolete scroll positions.
+  // The compositor continues to scroll the overscanned layer in the meantime.
+  if (gpu?.queued >= 2) { requestAnimationFrame(draw); return }
   const from = performance.now(), n = x.blood_code_flow_size() >>> 0, out = gpu ? gpu.at : at2 ??= x.blood_alloc(n * 4, 16) >>> 0, dt = Math.min(.1, (t - last) / 1000 || .016); last = t
-  const k = Math.min(devicePixelRatio, 2), view = list.scrollTop, wide = c.clientWidth, deep = list.clientHeight + 2 * OVER, top = Math.round((view - OVER) * devicePixelRatio) / devicePixelRatio, step = s => x.blood_code_flow(app.handle, s, view, top, deep, out, n)
-  let more = step(dt); if (calm.matches) { for (let i = 0; i < 90; i++) step(.0999); more = false }
+  const k = Math.min(devicePixelRatio, 2), view = list.scrollTop, wide = c.clientWidth, deep = list.clientHeight + 2 * OVER, top = Math.round(view / OVER) * OVER - OVER, step = s => x.blood_code_flow(app.handle, s, view, top, deep, out, n)
+  const more = calm.matches ? (step(-1), false) : step(dt)
   const w = Math.max(1, Math.round(wide * k)), h = Math.max(1, Math.round(deep * k)), f = new Float32Array(x.memory.buffer, out, n), [nv, nb, nc] = f; ratio = k
   if (!gpu) sketch(c, f, k, w, h, nv, nb, B); else {
     fit(c, w, h); const { d } = gpu, put = (o, size) => size && d.queue.writeBuffer(gpu.nums, o * 4, x.memory.buffer, out + o * 4, size * 4)
@@ -56,8 +63,15 @@ function draw(t) {
     let p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[0]), clear(gpu.views[1])] }); p.setPipeline(gpu.tube); p.setBindGroup(0, gpu.groups[0]); if (nv) p.draw(56, nv * (flesh ? 3 : 1)); p.setPipeline(gpu.drop); p.setBindGroup(0, gpu.groups[1]); if (nb) p.draw(4, nb); p.end()
     p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[2])] }); p.setPipeline(gpu.cell); p.setBindGroup(0, gpu.groups[2]); if (nc) p.draw(4, nc); p.end()
     for (const s of gpu.steps) pass(...s); pass(gpu.show, gpu.last, gpu.ctx.getCurrentTexture().createView()); d.queue.submit([e.finish()])
+    const frame = gpu
+    frame.queued++
+    const done = () => { frame.queued-- }
+    d.queue.onSubmittedWorkDone().then(done, done)
   }
-  c.style.transform = `translate3d(0,${top}px,0)`; c.style.height = deep + 'px'
+  // Keep at least half the overscan on each side. Moving the layer only
+  // when crossing that band avoids invalidating its transform every frame.
+  if (c.flowTop !== top) { c.flowTop = top; c.style.transform = `translate3d(0,${top}px,0)` }
+  if (c.flowHeight !== deep) { c.flowHeight = deep; c.style.height = deep + 'px' }
   const m = c.closest('[data-fleet]'); if (nv + nb && !('drawn' in m.dataset)) m.dataset.drawn = ''
   frames++; spent += performance.now() - from; if (more) requestAnimationFrame(draw); else running = false
 }
@@ -132,7 +146,7 @@ Object.assign(extra, {
   'fleet-ambience': v => { requested = v === 'play'; playAmbience() },
   fleetDial: id => { dial(id) }, fleetHang: hang, fleetSend: v => { const i = v.indexOf('\n'), s = socks.get(v.slice(0, i)); if (s?.readyState === 1) s.send(v.slice(i + 1)) },
   fleetWake: v => {
-    const c = canvas(); if (c && c !== watched) { sizes.disconnect(); sizes.observe(watched = scroller()); watched = c; sizes.observe(find('.f-col')); laid = new Map(); eyes = ''; scroller().addEventListener('scroll', () => { was.view = scroller()?.scrollTop ?? 0; look(); wake() }, { passive: true }) }
+    const c = canvas(); if (c && c !== watched) { sizes.disconnect(); sizes.observe(scroller()); watched = c; sizes.observe(find('.f-col')); laid = new Map(); eyes = ''; scroller().addEventListener('scroll', () => { was.view = scroller()?.scrollTop ?? 0; look(); wake() }, { passive: true }) }
     if (v) { dirty = true; if (held && document.activeElement === document.body) requestAnimationFrame(() => document.activeElement === document.body && row(held)?.querySelector('h3 button')?.focus({ preventScroll: true })) }
     look(); queueMicrotask(wake)
   },

@@ -59,7 +59,8 @@ const syncWatch = () => {
   soon()
 }
 new MutationObserver(() => { watchDue ||= requestAnimationFrame(syncWatch) }).observe(document.body, { childList: true, subtree: true })
-document.addEventListener('scroll', soon, true); addEventListener('resize', soon)
+// An All agents scroll never changes the geometry of the hidden transcript.
+document.addEventListener('scroll', e => { if (!e.target.hasAttribute?.('data-fleet-scroll')) soon() }, true); addEventListener('resize', soon)
 for (const k of ['wheel', 'touchmove']) document.addEventListener(k, e => { if (rows()?.contains(e.target)) { moved = true; soon(); if (e.deltaY < 0 && scroller()?.scrollTop <= 1) app.event('talk-older') } }, { passive: true, capture: true })
 document.addEventListener('keydown', e => { if (/^(Page|Home|Arrow(Up|Down))/.test(e.key)) moved = true })
 // The map follows the pointer; a press goes to that turn.

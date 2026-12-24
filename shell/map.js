@@ -7,6 +7,7 @@ let seen = null, eye = null
 const watch = () => {
   const c = canvas(); if (!c || c === seen) return
   eye?.disconnect(); seen = c
+  c.addEventListener('wheel', mapWheel, { passive: false, capture: true })
   eye = new ResizeObserver(([r]) => { if (c.isConnected) app.event('map-wide', '', String(r.contentRect.width)); else { eye.disconnect(); seen = null } }); eye.observe(c)
 }
 Object.assign(extra, {
@@ -69,12 +70,12 @@ addEventListener('click', e => {
 }, true)
 // Plain scrolling stays the page's; a pinch, or the wheel with Control or Command, zooms.
 let turn = 1, at = null
-document.addEventListener('wheel', e => {
+function mapWheel(e) {
   const c = inside(e); if (!c || (!e.ctrlKey && !e.metaKey)) return
   e.preventDefault(); const b = c.getBoundingClientRect(); turn *= Math.exp(-e.deltaY * 0.01)
   if (at) at = [e.clientX - b.left, e.clientY - b.top]
   else { at = [e.clientX - b.left, e.clientY - b.top]; requestAnimationFrame(() => { const v = [turn, ...at]; turn = 1; at = null; app.event('map-zoom', '', v.join(' ')) }) }
-}, { passive: false, capture: true })
+}
 // What is under the pointer, or has the focus, is lit.
 let near = ''
 const light = k => { if (k !== near) { near = k; app.event('map-hover', k) } }

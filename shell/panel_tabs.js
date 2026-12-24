@@ -34,9 +34,9 @@ document.addEventListener('click', e => {
 }, true)
 document.addEventListener('dblclick', e => { const t = tabOf(e); if (t && !e.shiftKey) app.event('panel-tab-keep', t.dataset.panelTab) })
 // A wheel turned up or down rolls the tabs sideways.
-document.addEventListener('wheel', e => { const v = strip(); if (!v || !v.contains(e.target) || e.ctrlKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return; const was = v.scrollLeft; v.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? v.clientWidth : 1); if (v.scrollLeft !== was) e.preventDefault() }, { passive: false })
+function rollWheel(e) { const v = strip(); if (!v || !v.contains(e.target) || e.ctrlKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return; const was = v.scrollLeft; v.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? v.clientWidth : 1); if (v.scrollLeft !== was) e.preventDefault() }
 extra['panel-tabs-roll'] = to => { const v = strip(); v?.scrollBy({ left: to * Math.max(120, v.clientWidth * .75), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }) }
 let seen, told = ''
 const room = () => { const v = strip(); if (!v) return; const bar = v.parentElement.parentElement.clientWidth, more = v.scrollWidth - bar > 1, now = !more ? '' : `+${v.scrollLeft > 1 ? 'l' : ''}${v.scrollLeft + v.clientWidth < v.scrollWidth - 1 ? 'r' : ''}`; if (now === told) return; const grew = !told && now; told = now; app.event('panel-tabs-room', '', now); if (grew) extra['panel-near']('') }
 const watch = new ResizeObserver(() => queueMicrotask(room))
-extra['panel-tabs-seen'] = () => requestAnimationFrame(() => { const v = strip(); if (v && v !== seen) { watch.disconnect(); seen = v; watch.observe(v); watch.observe(v.firstElementChild); watch.observe(v.parentElement.parentElement); v.addEventListener('scroll', room, { passive: true }) } told = v ? told : ''; room() })
+extra['panel-tabs-seen'] = () => requestAnimationFrame(() => { const v = strip(); if (v && v !== seen) { watch.disconnect(); seen = v; watch.observe(v); watch.observe(v.firstElementChild); watch.observe(v.parentElement.parentElement); v.addEventListener('scroll', room, { passive: true }); v.addEventListener('wheel', rollWheel, { passive: false }) } told = v ? told : ''; room() })

@@ -91,6 +91,7 @@ let zoom = 1, drag, moved = false, pressed = false
 const room = () => ({ w: innerWidth * .92 - (innerWidth >= 640 ? 96 : 0), h: Math.max(1, Math.min(innerHeight * .86, innerHeight - 160 - (drawing() && innerWidth < 768 ? 128 : 0))) })
 function fit(img) {
   const b = img.closest('[data-media-zoom]'); if (!b) return
+  b.addEventListener('wheel', zoomWheel, { passive: false })
   const w = img.naturalWidth || 1, h = img.naturalHeight || 1, r = room(), f = Math.min(b.dataset.mediaZoom === 'vector' ? Infinity : 1, r.w / w, r.h / h) * zoom
   for (const e of [b, img]) { e.style.width = w * f + 'px'; e.style.height = h * f + 'px' }
   b.style.maxHeight = r.h + 'px'; b.style.cursor = zoom > 1 ? drag ? 'grabbing' : 'grab' : 'zoom-in'
@@ -104,7 +105,7 @@ function grow(to, x, y) {
 const pan = k => { const b = box(); if (!b || zoom <= 1 || (/Left|Right/.test(k) && b.scrollWidth <= b.offsetWidth)) return false; if (k === 'ArrowLeft') b.scrollLeft -= 40; else if (k === 'ArrowRight') b.scrollLeft += 40; else if (k === 'ArrowUp') b.scrollTop -= 40; else if (k === 'ArrowDown') b.scrollTop += 40; else return false; return true }
 const refit = () => { zoom = 1; const i = box()?.firstElementChild; if (i) fit(i) }
 addEventListener('resize', refit); extra.refit = refit
-document.addEventListener('wheel', e => { const b = e.target.closest?.('[data-media-zoom]'); if (!b || !e.ctrlKey || !e.deltaY) return; e.preventDefault(); grow(zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? b.clientHeight : 1) * .01), e.clientX, e.clientY) }, { passive: false })
+function zoomWheel(e) { const b = e.target.closest?.('[data-media-zoom]'); if (!b || !e.ctrlKey || !e.deltaY) return; e.preventDefault(); grow(zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? b.clientHeight : 1) * .01), e.clientX, e.clientY) }
 document.addEventListener('pointerdown', e => {
   pressed = e.target.matches?.('[data-media-empty]'); const b = e.target.closest?.('[data-media-zoom]'); if (!b) return; moved = false
   if (e.pointerType !== 'mouse' || e.button || zoom <= 1) return

@@ -70,7 +70,9 @@ Object.assign(extra, {
   'panel-save': v => { const at = v.indexOf('\n'); save(v.slice(0, at), new Blob([v.slice(at + 1)])) },
   'panel-fetch': async v => { const at = v.indexOf('\n'); try { const r = await fetch(v.slice(at + 1)); if (!r.ok) throw 0; save(v.slice(0, at), await r.blob()) } catch { app.event('panel-file-unsaved') } },
   // After a terminal was drawn: watch its size, and stay at the end unless the reader went up.
-  'panel-term-drawn': v => { const w = find(`[data-watch="panel-term:${v.slice(1)}"]`); if (!w) return; if (!watched.has(w)) { watched.add(w); sizes.observe(w) } if (v[0] === '+') { w.pin = true; w.scrollTop = w.scrollHeight } },
+  'panel-term-drawn': v => { const w = find(`[data-watch="panel-term:${v.slice(1)}"]`); if (!w) return
+    w.closest('[data-term]')?.addEventListener('wheel', termWheel, { passive: false })
+    if (!watched.has(w)) { watched.add(w); sizes.observe(w) } if (v[0] === '+') { w.pin = true; w.scrollTop = w.scrollHeight } },
   'panel-term-later': v => { const [ms, about, id] = v.split(' '); setTimeout(() => app.event('panel-term-waited', id, about), +ms) },
   'panel-term-next': () => requestAnimationFrame(() => app.event('panel-term-tick')),
   'panel-top': v => { const [name, y] = v.split(' '), w = deep(`[data-watch="${name}"]`); if (w) w.scrollTop = +y },
@@ -138,7 +140,7 @@ let over = ''
 document.addEventListener('mousemove', e => { if (e.buttons) return; const p = spot(e); if (!p) { if (over) { const id = over.split('\n')[0]; over = ''; app.event('panel-term-over', id, '999999 0') } return } const at = `${p.id}\n${Math.floor((e.clientY - p.page.getBoundingClientRect().top) / 18)} ${p.col}`; if (at !== over) { over = at; app.event('panel-term-over', p.id, at.split('\n')[1]) } })
 document.addEventListener('click', e => { const p = spot(e); if (p && !dragged && (p.page.dataset.mouse === '0' || e.metaKey || e.ctrlKey)) app.event('panel-term-link', p.id, e.metaKey || e.ctrlKey ? 'out' : '') })
 let turned = 0
-document.addEventListener('wheel', e => { const p = spot(e); if (!p || p.page.dataset.alt !== 'true' && p.page.dataset.mouse === '0') return; e.preventDefault(); turned += e.deltaY; const n = Math.trunc(turned / 18); if (!n) return; turned -= n * 18; if (p.page.dataset.mouse !== '0') for (let i = 0; i < Math.min(5, Math.abs(n)); i++) poke(p, n < 0 ? 64 : 65); else app.event('panel-term-wheel', p.id, String(Math.max(-10, Math.min(10, n)))) }, { passive: false })
+function termWheel(e) { const p = spot(e); if (!p || p.page.dataset.alt !== 'true' && p.page.dataset.mouse === '0') return; e.preventDefault(); turned += e.deltaY; const n = Math.trunc(turned / 18); if (!n) return; turned -= n * 18; if (p.page.dataset.mouse !== '0') for (let i = 0; i < Math.min(5, Math.abs(n)); i++) poke(p, n < 0 ? 64 : 65); else app.event('panel-term-wheel', p.id, String(Math.max(-10, Math.min(10, n)))) }
 // Dragging an edge. The page follows the pointer; Blood hears where it ended.
 document.addEventListener('pointerdown', e => {
   const wide = e.target.closest?.('[data-workspace-area=panel] > [role=separator]'), tall = e.target.closest?.('[data-drag=panel-drawer]'), pane = e.target.closest?.('[data-drag=panel-pane]'); if (e.button || !(wide || tall || pane)) return
