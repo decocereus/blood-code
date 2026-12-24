@@ -1,7 +1,7 @@
 // "Add a theme": reads files, asks Open VSX, and unpacks what it gives within limits. What is a theme is decided in
 // src/settings_themeadd.blood. The order of checks and the limits are T3 Code's (openVsxThemes.ts).
-import { extra } from './main.js'
-const app = window.bloodCode, find = s => document.querySelector(s), here = () => find('[data-theme-add]'), KB = 1024, FILE = 256 * KB
+import { extra, aside } from './main.js'
+const app = window.bloodCode, find = s => document.querySelector(s), here = () => aside('[data-theme-add]'), KB = 1024, FILE = 256 * KB
 const say = (...all) => setTimeout(() => app.event(...all))
 const SITE = 'https://open-vsx.org/'
 

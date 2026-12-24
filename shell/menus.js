@@ -1,5 +1,5 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import './menus_focus.js'; import './side_frame.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
+import { extra, hello, within, aside } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import './menus_focus.js'; import './side_frame.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 let plays = 0
 Object.assign(extra, {
@@ -58,17 +58,17 @@ const lit = e => { const on = e && e.target.closest?.('[data-chat-composer-surfa
 document.addEventListener('dragover', e => { if (files(e)) { e.preventDefault(); lit(e) } })
 document.addEventListener('dragleave', e => { if (!e.relatedTarget) lit() })
 document.addEventListener('drop', e => { if (files(e)) { e.preventDefault(); lit(); hold(e.dataTransfer.files) } })
-const draft = () => find('[data-input=draft]')
+const draft = () => aside('[data-input=draft]')
 const caret = edited => {
   const p = pen(); if (!p || document.activeElement !== draft()) return; const { start, end } = p.range(); if (start !== end) return
-  const t = p.mute() ? '' : p.said(), after = t.slice(start), b = find('[data-chat-composer-main-surface]').getBoundingClientRect()
+  const t = p.mute() ? '' : p.said(), after = t.slice(start), b = aside('[data-chat-composer-main-surface]').getBoundingClientRect()
   app.event('menus-caret', [edited, after.trim() ? 1 : 0, ...[b.x, b.y, b.width, innerHeight].map(v => Math.round(v * 100)), after.match(/^\S*/)[0]].join(' '), t.slice(0, start))
 }
-const fill = () => find('[data-r=layer] [data-fill]')
+const fill = () => aside('[data-r=layer] [data-fill]')
 document.addEventListener('input', e => { if (e.target !== draft()) return; if (held.size) app.event('menus-check'); caret(1) })
 document.addEventListener('pen-moved', () => { if (fill()) caret(0) })
 // Tab or → takes the suggested prompt, Escape puts it away.
-window.addEventListener('keydown', e => { if (e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !find('[data-r=hint] [data-act=menus-tip]') || find('[data-r=layer]')?.firstElementChild) return; const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (to) { e.preventDefault(); e.stopImmediatePropagation(); app.event(to) } }, true)
+window.addEventListener('keydown', e => { if (e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !aside('[data-r=hint] [data-act=menus-tip]') || aside('[data-r=layer]')?.firstElementChild) return; const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (to) { e.preventDefault(); e.stopImmediatePropagation(); app.event(to) } }, true)
 addEventListener('resize', () => { if (fill()) caret(0) })
 document.addEventListener('mousedown', e => { if (e.target.closest('[data-fill]')) e.preventDefault() }, true)
 // The whole description of the row the highlight is on, when the row cuts it.
@@ -128,14 +128,14 @@ window.addEventListener('keydown', e => {
 // The palette's keys, before anything else sees them.
 window.addEventListener('keydown', e => {
   const cmd = e.metaKey || e.ctrlKey, stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
-  const box = find('[data-command-palette]'); if (!box || e.isComposing) return
+  const box = aside('[data-command-palette]'); if (!box || e.isComposing) return
   if (e.key === 'Enter') { if (e.target.closest?.('button')) return e.stopImmediatePropagation(); stop(); return app.event('menus-pal-key', cmd ? 'Go' : 'Enter') }
   if (e.key === 'Backspace') { if (e.target.value === '') { stop(); app.event('menus-pal-key', 'Backspace') } return }
   if (['Escape', 'Tab', 'ArrowUp', 'ArrowDown'].includes(e.key) && !e.shiftKey) { stop(); app.event('menus-pal-key', e.key) }
 }, true)
 // Escape closes a menu inside a layer before the layer, and typing goes on where it was.
 document.addEventListener('keydown', e => {
-  const layer = find('[data-r=layer]'), box = layer?.querySelector('[role=dialog],[role=alertdialog]')
+  const layer = aside('[data-r=layer]'), box = layer?.querySelector('[role=dialog],[role=alertdialog]')
   if (!layer?.firstElementChild) return
   if (fill()) {
     const some = layer.querySelector('[role=option]'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
@@ -201,7 +201,7 @@ const area = v => {
   const thumb = bar.firstElementChild, room = bar.clientHeight, size = Math.max(16, room * v.clientHeight / v.scrollHeight); if (!thumb) return
   thumb.style.height = size + 'px'; thumb.style.transform = `translate3d(0, ${(room - size) * v.scrollTop / Math.max(1, v.scrollHeight - v.clientHeight)}px, 0)`
 }, areas = '[data-r=layer] [data-slot=scroll-area-viewport],[data-slot=sidebar] [data-slot=scroll-area-viewport]'
-new MutationObserver(all => { if (all.some(m => m.target.closest?.('[data-r=layer]'))) document.querySelectorAll(areas).forEach(area) }).observe(document.getElementById('root'), { childList: true, subtree: true })
+new MutationObserver(all => { if (within(all, '[data-r=layer]')) document.querySelectorAll(areas).forEach(area) }).observe(document.getElementById('root'), { childList: true, subtree: true })
 document.addEventListener('scroll', e => { const v = e.target; if (!v.matches?.(areas)) return; area(v); const bar = v.parentElement.querySelector(':scope > [data-slot=scroll-area-scrollbar]'); bar?.setAttribute('data-scrolling', ''); clearTimeout(moving); moving = setTimeout(() => bar?.removeAttribute('data-scrolling'), 500) }, true)
 
 // A chip in the message box that was clicked stays marked until the caret goes elsewhere.

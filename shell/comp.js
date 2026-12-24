@@ -1,6 +1,6 @@
 // What the message box needs from the browser: ⌘ held or not, the stash in localStorage, the arrows at the edge of the draft, long pastes. Decisions are in src/comp*.blood.
-import { extra, hello, beyond } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'; import { link } from './desktop.js'; import './comp_drop.js'
-const app = window.bloodCode, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
+import { extra, hello, beyond, aside } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'; import { link } from './desktop.js'; import './comp_drop.js'
+const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
 // Send shows what a click would do while ⌘ is held, over it or on the keyboard.
 let other = false; const mod = on => { if (on !== other) { other = on; app.event('comp-other', '', on ? '1' : '') } }
 for (const n of ['keydown', 'keyup']) addEventListener(n, e => mod(e[key] && !/^(c|v|x|a|z|s)$/i.test(e.key)), true)
@@ -54,7 +54,7 @@ const cut = (t, id) => t.replace(new RegExp(`!?\\[[^\\]]*\\]\\(t3-context://v1/i
 addEventListener('storage', e => { if (e.key === KEY || e.key === null) tell() }); hello.push(tell); tell()
 
 // The open stash hears the keys before the message box does.
-const drawer = () => find('[data-composer-stash-drawer]')
+const drawer = () => aside('[data-composer-stash-drawer]')
 addEventListener('keydown', e => {
   const d = drawer(); if (!d || e.isComposing || !(e.target === document.body || d.contains(e.target) || box()?.contains(e.target) || e.target.closest?.('[data-prompt-stash-badge]') || (e.key === 'Escape' && e.target.closest?.('form')))) return
   const bare = !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey

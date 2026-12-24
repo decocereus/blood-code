@@ -1,5 +1,9 @@
 import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
+// How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
+// are told: on the root element every line typed would restyle the whole page.
+const below = new CSSStyleSheet(), high = {}; document.adoptedStyleSheets.push(below)
+export const under = (name, px) => { if (high[name] === px) return; high[name] = px; below.replaceSync(`[data-r=rows] [style*="--chat-tail"],[data-r=end]>*{${Object.entries(high).map(([k, n]) => `${k}:${n}px;`).join('')}}`) }
 const errors = window.bloodCodeErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 let scCache = null
 const draft = () => find('[data-input=draft]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
@@ -49,6 +53,7 @@ Object.assign(extra, {
   },
   // The older part of a thread.
   past: async v => { const [id, from, env = '', gen = ''] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', gen ? `${env}\t${id}\t${gen}` : id, raw)) },
+  'past-on': () => setTimeout(() => stick(() => app.event('past-on'))),
 })
 let beat
 const old = path => request(path, '', 'GET')
@@ -115,7 +120,7 @@ app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(
 // Most of what comes in, and every tick, leaves the conversation alone. Going to its end then would lay out the whole page for nothing.
 const timeline = new MutationObserver(() => {})
 const stick = f => {
-  const end = near(), was = find('[data-r=rows]'); if (end && was) timeline.observe(was, { childList: true, subtree: true, characterData: true, attributes: true })
+  const end = near(), was = aside('[data-r=rows]'); if (end && was) timeline.observe(was, { childList: true, subtree: true, characterData: true, attributes: true })
   try { f() } finally { const grew = timeline.takeRecords().length; timeline.disconnect(); if (end && (grew || find('[data-r=rows]') !== was)) bottom() }
 }
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
@@ -136,10 +141,25 @@ app.tick(); await look()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
 setInterval(() => stick(app.tick), 1000)
 /** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
+// Whether something changed inside `place`. Hundreds of changes in a row are often to the same element, which is asked once.
+export function within(records, place) { let was; for (const { target: t } of records) { if (t === was) continue; was = t; if (t.closest?.(place)) return true } return false }
 export function beyond(records) { let was, at; for (const { target: t } of records) { if (t === was) continue; was = t; at = (t.nodeType === 1 ? t : t.parentElement)?.closest('[data-r=list],[data-r=fleet]'); if (!at) return true } return false }
+// The page without its two long lists. With thousands of rows they are most of it, and to search them for something that is never there takes longer than the change that asked.
+let threads, agents
+const within1 = (parts, s) => { for (const [e, whole] of parts) { if (e.matches(s)) return e; const got = whole && e.firstElementChild && e.querySelector(s); if (got) return got } return null }
+function walk(at, skip, out) { for (const e of at.children) if (e !== skip) { const part = !!skip && e.contains(skip); out.push([e, !part]); if (part) walk(e, skip, out) } return out }
+function places() {
+  if (!threads?.isConnected) threads = document.querySelector('[data-r=list]')
+  const parts = walk(document.body, threads, []); if (!agents?.isConnected) agents = within1(parts, '[data-r=fleet]')
+  return agents ? parts.flatMap(p => p[0] === agents ? [] : p[1] && p[0].contains(agents) ? [[p[0]], ...walk(p[0], agents, [])] : [p]) : parts
+}
+/** Every element outside the lists that `s` names, in the page's order. */
+export function around(s) { const out = []; for (const [e, whole] of places()) { if (e.matches(s)) out.push(e); if (whole && e.firstElementChild) out.push(...e.querySelectorAll(s)) } return out }
+/** The first of them. */
+export function aside(s) { return within1(places(), s) }
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
-const layer = () => find('[data-r=layer]')?.firstElementChild
+const layer = () => aside('[data-r=layer]')?.firstElementChild
 document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
 document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })
 document.addEventListener('click', e => {

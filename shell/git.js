@@ -1,8 +1,8 @@
 // What a folder's git needs from the browser: the keys and the focus of its dialogs, the running seconds, and a fresh look when the window comes back. Decisions are in src/git*.blood.
-import { extra, beyond } from './main.js'
+import { extra, beyond, aside } from './main.js'
 import('./guide.js'); import('./cite.js'); import('./follow.js'); import('./work_focus.js')
 const app = window.bloodCode, find = (s, e = document) => e.querySelector(s)
-const dialog = () => find('[data-r=layer] [data-git-dialog] :is([role=dialog],[role=alertdialog])')
+const dialog = () => aside('[data-r=layer] [data-git-dialog] :is([role=dialog],[role=alertdialog])')
 const stops = d => [...d.querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),[role=checkbox],[role=radio][tabindex="0"]:not([data-disabled])')].filter(e => e.offsetParent)
 extra.gitFocus = q => requestAnimationFrame(() => { const e = find(q); e?.focus({ preventScroll: true }); e?.setSelectionRange?.(e.value.length, e.value.length) })
 extra.gitSelect = q => requestAnimationFrame(() => { const e = find(q); e?.focus({ preventScroll: true }); e?.select() })
@@ -29,11 +29,11 @@ const tick = () => { const e = find('[data-git-since]'); if (!e) { clearInterval
 const tall = new ResizeObserver(l => { for (const x of l) { const b = x.target.parentElement; if (b) b.style.height = `${x.target.offsetHeight}px` } })
 new MutationObserver(list => {
   if (!beyond(list)) return
-  const d = dialog(), b = find('[data-git-tall]>div')
+  const d = dialog(), b = aside('[data-git-tall]>div')
   if (b && !b.dataset.seen) { b.dataset.seen = ''; tall.observe(b) }
   if (d && !open) { open = true; requestAnimationFrame(() => { const n = dialog(); if (n && !n.contains(document.activeElement)) (stops(n)[0] ?? n).focus({ preventScroll: true }) }) }
   else if (!d && open) { open = false; requestAnimationFrame(() => { if (!document.activeElement || document.activeElement === document.body) find('button[aria-label="Git action options"]')?.focus({ preventScroll: true }) }) }
-  if (!ticking && find('[data-git-since]')) { ticking = setInterval(tick, 1000) }
+  if (!ticking && aside('[data-git-since]')) { ticking = setInterval(tick, 1000) }
 }).observe(document.body, { childList: true, subtree: true })
 // Commits made elsewhere are not told about: ask when the window comes back, and when the options are empty.
 let soon; const wake = () => { clearTimeout(soon); soon = setTimeout(() => document.visibilityState === 'visible' && app.event('work-git-wake'), 250) }

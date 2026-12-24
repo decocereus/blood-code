@@ -1,8 +1,8 @@
 // What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
-import { extra, hello, beyond } from './main.js'
-const app = window.bloodCode, find = s => document.querySelector(s), box = () => find('[data-input=draft]')
+import { extra, hello, beyond, under, aside } from './main.js'
+const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]')
 let scCache = null
-const rows = () => find('[data-r=rows]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
+const rows = () => aside('[data-r=rows]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 1000) }
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 let later, stay
@@ -29,6 +29,8 @@ document.addEventListener('keydown', e => {
 document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role=button][data-act]')) { e.preventDefault(); e.target.click() } })
 // Which turns are on screen, whether the end is far, and how much room there is left of the text.
 let told = '', due = 0, moved = false
+// Older turns are drawn between two frames, well before the reader gets to the top.
+let olderDue = 0; const older = () => { olderDue = 0; app.event('talk-older') }
 let base = ''
 const look = () => {
   due = 0; if (base !== extra.base()) app.event('talk-base', '', base = extra.base()); const s = scroller(), list = rows(); if (!s || !list) return
@@ -39,7 +41,7 @@ const look = () => {
   const gone = s.scrollHeight - s.scrollTop - s.clientHeight, said = [a, b, moved && gone > 40 ? 1 : 0, left, Math.round(find('[data-map-rail]')?.offsetHeight ?? 0), now, gone <= 40 ? 1 : 0].join(' ')
   if (gone <= 40) moved = false
   if (said !== told) app.event('talk-seen', '', told = said)
-  if (s.scrollTop < 400 && moved) app.event('talk-older')
+  if (s.scrollTop < 1200 && moved) olderDue ||= setTimeout(older)
 }
 const soon = () => { due ||= requestAnimationFrame(look) }
 // The reader stays at the end while a picture loads or the message box grows: the space under the last row is as tall as the box.
@@ -47,7 +49,7 @@ let tail = true, high = 0
 const end = () => { const s = scroller(); if (s && tail) s.scrollTop = s.scrollHeight }
 document.addEventListener('scroll', e => { const s = e.target; if (s === scroller()) tail = s.scrollHeight - s.scrollTop - s.clientHeight < 80 }, true)
 document.addEventListener('load', e => { if (e.target.localName === 'img' && scroller()?.contains(e.target)) end() }, true)
-const boxes = new ResizeObserver(all => { const n = all.at(-1).contentRect.height; if (!n || n === high) return; high = n; document.documentElement.style.setProperty('--chat-tail', `${n + 44}px`); end() })
+const boxes = new ResizeObserver(all => { const n = all.at(-1).contentRect.height; if (!n || n === high) return; high = n; under('--chat-tail', n + 44); end() })
 // So does opening the terminal or the panel: it makes the conversation lower or narrower.
 // The conversation's own margin gives back what the scrollbar takes.
 const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) document.documentElement.style.setProperty('--chat-timeline-gutter', `${(s.offsetWidth - s.clientWidth) / 2}px`); end(); soon() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }

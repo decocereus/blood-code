@@ -1,11 +1,11 @@
 // What only the browser knows about the conversation: which text is cut off, and where a running command's output is scrolled to.
-import { beyond } from './main.js'; import { art } from './icon_art.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
-const all = s => document.querySelectorAll(s)
+import { beyond, around } from './main.js'; import { art } from './icon_art.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
+const all = around
 // Output stays at its end while the reader is there.
 const left = new WeakSet(), high = new WeakMap(), SLACK = 8
 document.addEventListener('scroll', e => { const o = e.target; if (o.dataset?.echo === undefined || o.clientHeight !== high.get(o)) return; if (o.scrollHeight - o.scrollTop - o.clientHeight <= SLACK) left.delete(o); else left.add(o) }, true)
 const heights = new ResizeObserver(() => soon())
-let due = 0, whole = false
+let due = 0, whole = false, rows = true
 const soon = () => { whole = true; later() }, later = () => { due ||= requestAnimationFrame(() => { due = 0; if (whole || card) { whole = false; measure() } else { clocks(); moves() } }) }
 const watch = new WeakSet(), seen = e => { if (!watch.has(e)) { watch.add(e); heights.observe(e) } }
 function measure() {
@@ -18,7 +18,10 @@ function measure() {
   clocks(); moves(); if (card) { const t = onRow.isConnected && onRow.querySelector(':scope > [data-card-of]'); if (t) fillCard(t); else uncard() }
   for (const l of all('[data-thread-now-line]')) { const t = l.children[1]; if (t) { seen(t); l.toggleAttribute('data-text-cut-off', t.scrollWidth > t.clientWidth) } }
 }
-new MutationObserver(l => beyond(l) ? soon() : later()).observe(document.body, { childList: true, subtree: true, characterData: true }); addEventListener('resize', soon); soon()
+// Signs of life are in the lists too: those are looked through when something in them changed, a class included.
+const LISTS = '[data-r=list],[data-r=fleet]', inLists = l => { let was; for (const { target: t } of l) if (t !== was) { was = t; if ((t.nodeType === 1 ? t : t.parentElement)?.closest(LISTS)) return true; if (t.querySelector?.(LISTS)) return true } return false }
+new MutationObserver(l => { if (!rows && inLists(l)) { rows = true; later() } }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] })
+new MutationObserver(l => { rows ||= inLists(l); beyond(l) ? soon() : later() }).observe(document.body, { childList: true, subtree: true, characterData: true }); addEventListener('resize', soon); soon()
 // The grip under output makes it taller or lower: by pointer, by arrow keys, and back with a double click or Enter.
 const least = o => 16 + o.offsetHeight - o.clientHeight, most = () => Math.min(640, Math.floor(innerHeight * 0.6))
 const size = (o, h) => { o.style.height = h === undefined ? '' : `${Math.max(least(o), Math.min(most(), h))}px`; o.style.maxHeight = h === undefined ? '' : '60dvh'; soon() }
@@ -62,7 +65,8 @@ const move = e => { const on = inView.has(e) && !document.hidden && !calm.matche
 const sight = new IntersectionObserver(list => { for (const { target: e, isIntersecting: on } of list) { if (on) inView.add(e); else inView.delete(e); move(e) } }), known = new Set()
 function moves() {
   for (const e of known) if (!e.isConnected) { known.delete(e); inView.delete(e); sight.unobserve(e) }
-  for (const e of all(MOVING)) if (!known.has(e)) { known.add(e); sight.observe(e) } else if (!e.style.getPropertyValue('--visible-animation-state')) move(e)
+  const those = rows ? document.querySelectorAll(MOVING) : all(MOVING); rows = false
+  for (const e of those) if (!known.has(e)) { known.add(e); sight.observe(e) } else if (!e.style.getPropertyValue('--visible-animation-state')) move(e)
 }
 const again = () => known.forEach(move); document.addEventListener('visibilitychange', again); calm.addEventListener('change', again)
 // A card beside a row while the pointer rests on it, as T3's tooltip: the row carries it in a hidden box.

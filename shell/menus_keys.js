@@ -1,5 +1,5 @@
 // Keys that work everywhere. Which key does what is in src/menus_keys.blood; this says what was pressed and where the caret is, does the few things only a page can do, and keeps the way back.
-import { extra } from './main.js'; import { hash } from './address.js'
+import { extra, aside } from './main.js'; import { hash } from './address.js'
 const app = window.bloodCode, find = s => document.querySelector(s), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const SIGNS = { Backquote: '`', Backslash: '\\', BracketLeft: '[', BracketRight: ']', Comma: ',', Equal: '=', Minus: '-', Period: '.', Quote: "'", Semicolon: ';', Slash: '/' }, WRITES = 'input,textarea,select,[contenteditable=""],[contenteditable=true],[contenteditable=plaintext-only],[role=textbox]'
 let table = new Set(), did = '', claims = false, ends = 0
@@ -16,7 +16,7 @@ const spelled = e => {
   return [...new Set(all)].map(x => [...mods, x].join('+')).filter(x => table.has(x))
 }
 const first = () => { const p = extra.pen?.(), r = p?.range(); return !!r && !r.start && !r.end }
-const here = e => { const on = deep(), box = on?.dataset?.input === 'draft'; return [e.repeat && 'again', mac && 'isMac', find(ASKS) && 'modalOpen', window.desktopBridge ? 'isDesktop' : 'isWeb', on?.closest('[data-term]') && 'terminalFocus', (on?.localName === 'webview' || on?.closest('[data-preview-panel-mode]') && !on.closest('x-chat')) && 'previewFocus', (on?.closest(WRITES) || on?.getRootNode().host?.closest(WRITES)) && 'editableFocus', box && 'composerFocus', claims && 'undoMine', box && first() && 'caretFirst'].filter(Boolean).join(' ') }
+const here = e => { const on = deep(), box = on?.dataset?.input === 'draft'; return [e.repeat && 'again', mac && 'isMac', aside(ASKS) && 'modalOpen', window.desktopBridge ? 'isDesktop' : 'isWeb', on?.closest('[data-term]') && 'terminalFocus', (on?.localName === 'webview' || on?.closest('[data-preview-panel-mode]') && !on.closest('x-chat')) && 'previewFocus', (on?.closest(WRITES) || on?.getRootNode().host?.closest(WRITES)) && 'editableFocus', box && 'composerFocus', claims && 'undoMine', box && first() && 'caretFirst'].filter(Boolean).join(' ') }
 /// True when the key was one of the table's and did something. Asked twice about the same press, it answers for the first time only.
 export const take = e => {
   if (seen.has(e) || e.isComposing || e.keyCode === 229) return false
@@ -28,7 +28,7 @@ export const take = e => {
 // The word that something can be taken back stays five seconds. ⌘Z is its own until another key or an edit.
 const undo = v => { if (!v) { clearTimeout(ends); claims = false; setTimeout(() => app.event('menus-undo-gone'), 250); return } if (v === 'new') { claims = true; clearTimeout(ends); ends = setTimeout(() => { app.event('menus-undo-over'); undo('') }, 5000) } }
 window.addEventListener('beforeinput', () => { claims = false }, true)
-const own = e => e.target.closest?.('[data-set-record],[data-keys]') || find('[data-set-record]')
+const own = e => e.target.closest?.('[data-set-record],[data-keys]') || aside('[data-set-record]')
 // An editor keeps the keys of its own search; everything else in the table comes before what has the focus.
 const editor = e => /^panel-(pen|find|file)/.test(e.composedPath()[0]?.dataset?.input ?? '') && !e.shiftKey && e.code === 'KeyF'
 window.addEventListener('keydown', e => { if (extra.recentKey?.(e, here, spelled)) return; if (e.key !== 'Escape' && !own(e) && !editor(e)) take(e) }, true)

@@ -14,9 +14,11 @@ const measure = () => {
   if (now !== told) { told = now; app.event('talk-card-fit', all.dataset.cardKey, `${all.dataset.cardFit} ${high} ${room}`) }
 }
 const touchesCard = records => {
+  let was
   for (const m of records) {
     const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
-    if (!el) continue
+    if (!el || (el === was && m.type === 'childList')) continue
+    was = el
     if (m.type === 'attributes') { if (el.closest?.('[data-thread-details-card]')) return true; continue }
     if (el.id === 'root' || el.closest?.(CARD_HOST)) return true
   }

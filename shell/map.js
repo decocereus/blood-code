@@ -1,6 +1,6 @@
 // The map of machines in Settings: how wide its canvas is, and what the pointer and the keys do on it. What it means is in src/map_state.blood.
-import { extra, hello } from './main.js'
-const app = window.bloodCode, find = s => document.querySelector(s), canvas = () => find('[data-map-canvas]'), scene = () => find('[data-fleet-scene]')
+import { extra, hello, aside } from './main.js'
+const app = window.bloodCode, find = s => document.querySelector(s), canvas = () => aside('[data-map-canvas]'), scene = () => find('[data-fleet-scene]')
 const node = id => find(`[data-map-node="${CSS.escape(id)}"]`), inside = e => e.target.closest?.('[data-map-canvas]')
 // The canvas is measured for as long as it stands.
 let seen = null, eye = null
@@ -90,7 +90,7 @@ document.addEventListener('focusout', e => { if (e.target.dataset?.mapNear && do
 const own = e => { e.preventDefault(); e.stopImmediatePropagation() }
 const WAYS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' }
 addEventListener('keydown', e => {
-  const t = e.target; if (find('[data-r=layer]')?.childElementCount || !t?.dataset) return
+  const t = e.target; if (aside('[data-r=layer]')?.childElementCount || !t?.dataset) return
   const text = t.dataset.mapFind !== undefined ? 'map:find' : t.dataset.mapFilter !== undefined ? 'map:filter' : ''
   if (text) {
     // Enter and Escape that belong to an input method must not drive the map or close the page.

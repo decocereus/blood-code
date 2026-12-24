@@ -15,6 +15,8 @@ for(const p of parts){try{const d=docs[p.from]??=new DOMParser().parseFromString
  for(const s of p.drop??[])for(const x of e.querySelectorAll(s))x.remove();
  const jobs=(p.holes??[]).map(h=>{const els=pick(h[0]);if(!els.length)missing.push(h[0]);return[h,h[1]==='text'||h[1]==='html'||h[1]==='outer'?els.slice(0,1):els]});
  const slots=(p.slots??[]).map(([s,n])=>{const x=pick(s)[0];if(!x)missing.push(s);return[x,n]});
+ // What an open menu puts around its button to hold the keyboard. Left in a list, each one, fixed to the window, makes the browser sort the whole page into layers anew.
+ for(const x of e.querySelectorAll('span[style*="clip-path: inset(50%)"][style*="position: fixed"]'))if(!x.childNodes.length)x.remove();
  for(const x of [e,...e.querySelectorAll('*')])for(const a of [...x.attributes])if(junk.test(a.name)||a.name==='id'&&!/^_r_/.test(a.value)||a.name==='style'&&/--scroll-area/.test(a.value))x.removeAttribute(a.name);
  const names=[],use=n=>{if(n&&!names.includes(n))names.push(n)};
  for(const [x,n] of slots)if(x){x.innerHTML='';if(n[0]==='{'){use(n.slice(1,-1));x.setAttribute('data-r',M('attr',n.slice(1,-1)))}else x.setAttribute('data-r',n)}

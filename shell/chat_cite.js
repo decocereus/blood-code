@@ -7,8 +7,9 @@ const pane = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.t
 let clip, watch, field, bar, picked, asked
 // What is selected in an answer, when some of it can be seen.
 function read(release) {
+  const picks = getSelection(); if (!field || !picks || picks.isCollapsed) return
   for (const e of all('[data-r^="text:"], [data-cite-source]')) e.dataset.assistantCitationSource = e.dataset.citeSource ?? e.dataset.r.slice(5)
-  const got = field && clip.capture(field, getSelection()); if (!got) return
+  const got = clip.capture(field, picks); if (!got) return
   const bounds = field.getBoundingClientRect(), rect = got.range.getBoundingClientRect(); if (!clip.seen(rect, [bounds])) return
   const common = got.range.commonAncestorContainer, walk = document.createTreeWalker(common, NodeFilter.SHOW_TEXT)
   for (let n = common.nodeType === 3 ? common : walk.nextNode(); n; n = walk.nextNode()) {

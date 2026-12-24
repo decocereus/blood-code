@@ -1,6 +1,6 @@
 // The frame of a page an agent drew into the thread. It is a stranger's page: sandboxed, without this page's origin, and only what
 // src/chat_page.blood decides comes of what it says. Here: the frame, its messages, the focus, and how wide the lane may be.
-import { extra } from './main.js'; import { baseAt } from './link.js'
+import { extra, aside } from './main.js'; import { baseAt } from './link.js'
 const app = window.bloodCode, mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), all = new Set(), root = document.documentElement
 const say = (name, id, v = '') => app.event('talk-page-' + name, id, String(v)), rpc = (method, params) => ({ jsonrpc: '2.0', method, params })
 let count = 0, theme, keys, opener
@@ -79,7 +79,7 @@ addEventListener('message', e => { if (e.source) for (const x of all) if (x.fram
 document.addEventListener('click', e => { const b = e.target.closest?.('[data-act=talk-page-open]'); if (b) opener = b }, true)
 
 // The large window keeps the focus. Out of the page, Tab goes round its buttons.
-const large = () => document.querySelector('[data-page-big]')
+const large = () => aside('[data-page-big]')
 addEventListener('keydown', e => {
   const b = large(); if (!b || e.isComposing) return; const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
   if (e.key === 'Escape') { stop(); return app.event('layer-close') }

@@ -1,5 +1,5 @@
 // What pull requests and issues need from the browser. Decisions are in src/work*.blood.
-import { extra, hello, beyond } from './main.js'
+import { extra, hello, beyond, aside } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), all = (s, e = document) => [...e.querySelectorAll(s)]
 const at = e => { const r = e.getBoundingClientRect(); app.event('at', '', [Math.round(r.x), Math.round(r.y), Math.ceil(r.right) - Math.round(r.x), Math.round(r.height), innerWidth, innerHeight].join(' ')) }
 const menus = () => all('[data-r=layer] [data-work-menu]'), rows = m => all('[role^=menuitem]:not([data-disabled])', m).filter(e => e.closest('[data-work-menu]') === m)
@@ -118,7 +118,7 @@ addEventListener('focusin', e => { if (writes(e.target)) held(false) }); for (co
 const marks = new IntersectionObserver(l => { for (const m of l) if (m.target.isConnected) app.event('work-marker', m.target.dataset.workMarker, m.isIntersecting ? '1' : '') }), marked = new WeakSet(), mark = () => { const m = find('[data-work-marker]'); if (m && !marked.has(m)) { marked.add(m); marks.observe(m) } }
 document.addEventListener('focusout', e => { if (e.target.dataset?.input === 'work-search' && e.target.closest('header')) app.event('work-find-shut') })
 document.addEventListener('keydown', e => {
-  const f = e.target.dataset?.input, on = find('[data-r=work-list]'); if (!on || e.defaultPrevented || find('[data-r=layer]')?.firstElementChild) return
+  const f = e.target.dataset?.input, on = aside('[data-r=work-list]'); if (!on || e.defaultPrevented || aside('[data-r=layer]')?.firstElementChild) return
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { const i = find('[data-workspace-area] [data-input$=search]'); e.preventDefault(); if (i) { i.focus(); i.select() } else app.event('work-find-open') }
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
   if (/^work-.*search$/.test(f) && e.target.value) { e.preventDefault(); return app.event(f + '-clear') }
@@ -216,7 +216,7 @@ const WORK_ANY = '[data-work-page],[data-work-focus],[data-work-rest],[data-work
 let workDue = 0, workAdded = []
 const flushWork = () => {
   workDue = 0; const added = workAdded; workAdded = []
-  if (!find(WORK_ANY)) return
+  if (!aside(WORK_ANY)) return
   mark(); first(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen()
   const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) }
   for (const n of added) {

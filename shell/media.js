@@ -1,7 +1,7 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
-import { extra, hello } from './main.js'; import { art } from './icon_art.js'
+import { extra, hello, aside } from './main.js'; import { art } from './icon_art.js'
 const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
@@ -120,7 +120,7 @@ document.addEventListener('pointermove', e => { if (!drag || drag.id !== e.point
 for (const k of ['pointerup', 'pointercancel']) document.addEventListener(k, () => { if (drag) { drag.b.style.cursor = zoom > 1 ? 'grab' : 'zoom-in'; drag = undefined } })
 document.addEventListener('click', e => { if (e.target.closest?.('[data-media-zoom]')) { if (!drawing() && !moved && e.detail < 2) grow(zoom > 1 ? 1 : 2, e.clientX, e.clientY) } else if (pressed && e.target.matches?.('[data-media-empty]')) app.event('media-close') })
 addEventListener('keydown', e => {
-  const view = find('[data-media-view]'); if (!view || e.isComposing) return
+  const view = aside('[data-media-view]'); if (!view || e.isComposing) return
   const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }, plain = !e.ctrlKey && !e.metaKey && !e.altKey
   if (e.key === 'Escape') { stop(); return app.event('layer-close') }
   if (e.key === 'Tab') { stop(); const all = [...view.querySelectorAll('button:not(:disabled),a,input,[data-media-zoom]')], i = all.indexOf(document.activeElement); return all.at((i + (e.shiftKey ? i < 0 ? 0 : -1 : 1)) % all.length)?.focus() }

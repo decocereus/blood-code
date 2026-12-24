@@ -1,5 +1,5 @@
 // Notes on lines: the + beside a number, a drag over numbers, and the bar over selected text. What they lead to is in src/panel_note.blood.
-import { extra } from './main.js'
+import { extra, aside } from './main.js'
 import { code, all, lines, span } from './panel_pen.js'
 const app = window.bloodCode, find = s => document.querySelector(s), WATCH = '[data-watch="panel-file"],[data-watch="panel-diff"],[data-watch="work-diff"],[data-watch="work-guide"]'
 const plus = document.createElement('div'); plus.dataset.gutterUtilitySlot = ''; plus.innerHTML = '<button type="button" data-utility-button><svg width="16" height="16" viewBox="0 0 16 16" data-icon><use href="#diffs-icon-plus"></use></svg></button>'
@@ -61,7 +61,7 @@ addEventListener('keydown', e => {
 }, true)
 // The bar over selected text of an open file.
 const bar = document.createElement('div'); bar.style.display = 'contents'; document.body.append(bar)
-const field = () => find('[data-watch="panel-file"] [data-pen]')
+const field = () => aside('[data-watch="panel-file"] [data-pen]')
 let down = false, off = true, again = false, timer = 0, picked = ''
 const hide = () => { clearTimeout(timer); timer = 0; picked = ''; bar.replaceChildren() }
 /** Lines `a` to `b` that hold the selected text. One that ends before a line's first letter leaves that line out. */

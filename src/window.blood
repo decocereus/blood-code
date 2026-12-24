@@ -14,9 +14,11 @@ pub struct Window {
     /// Until when a part that did not come is not asked for again: the wheel asks many times a second.
     hold: i64
     wrong: str
+    /// An older part while it is read: its items, how far, what was made of them, the cursor after it, and how many facts there were before.
+    part: Vec<str>, part_at: u64, news: Vec<Item>, next: str, facts: u64
 }
 
-pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, env: "", thread: "", gen: 0, cursor: "", loading: false, hold: 0, wrong: "" } }
+pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, env: "", thread: "", gen: 0, cursor: "", loading: false, hold: 0, wrong: "", part: [], part_at: 0, news: [], next: "", facts: 0 } }
 
 pub const LIST_ASK: str = "{\"omitIdleSubagents\":true,\"omitOlderSettled\":true}"
 /// What this client can do with a long thread, sent with every request to follow one.
@@ -188,6 +190,8 @@ pub fn App.window_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } 
     s.window.loading = false
     s.window.wrong = ""
     s.window.hold = 0
+    s.window.part = []
+    s.window.news = []
     s.window.cursor = ""
     if v.bool_or("hasMoreHistory", false)? { text(v, "historyCursor", mut s.window.cursor)? }
 }
@@ -232,26 +236,59 @@ pub fn App.window_past_failed(mut s: App, tag: str) {
 
 /// `tag` is `"env\tthread\tgen"` (or bare `thread` in direct unit tests); nothing in `raw` when it did not come.
 pub fn App.window_came(mut s: App, tag: str, raw: str) fails { std.json.Bad } {
-    if !s.window.loading || !s.window_past_match(tag) { return }
-    s.window.loading = false
-    if raw.is_empty() { s.window.hold = s.now + 3000; s.window.wrong = "Could not load earlier activity."; return }
+    if !s.window.loading || !s.window.part.is_empty() || !s.window_past_match(tag) { return }
+    if raw.is_empty() { s.window.loading = false; s.window.hold = s.now + 3000; s.window.wrong = "Could not load earlier activity."; return }
     let c = std.json.Cursor.new(raw)
-    let next = ""
-    if c.bool_or("hasMoreHistory", false)? { text(c, "nextCursor", mut next)? }
-    s.window.cursor = next
+    s.window.next = ""
+    if c.bool_or("hasMoreHistory", false)? { text(c, "nextCursor", mut s.window.next)? }
     if c.opt_field("subagents")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_helper(std.text.from_utf8_lossy(x.raw()?)) } } }
+    s.window.facts = s.talk.facts.len()
+    s.window.news = []
+    let part: Vec<str> = []
     let list = c.field("items")?
-    let turns: u64 = 0
-    while list.next_elem()? is .Some(v) {
+    while list.next_elem()? is .Some(v) { part.push(std.text.from_utf8_lossy(v.raw()?)) }
+    s.window.part = move part
+    s.window.part_at = 0
+    // A thousand items take several frames to read, so the page stays free in between.
+    if s.window.part.is_empty() { s.window_joined() } else if s.window.part.len() > PART_STEP { s.dom.tell('J', "past-on", "") } else { s.window_read()? }
+}
+
+/// How many items of an older part are read before the page gets its turn.
+const PART_STEP: u64 = 80
+
+/// How many facts there were before an older part came. What is drawn does not change until all of it was read.
+pub fn App.window_facts(s: App) -> u64 { if s.window.part.is_empty() { s.talk.facts.len() } else { s.window.facts } }
+
+/// Reads on in the older part that came. The last step puts it in its place.
+pub fn App.window_read(mut s: App) fails { std.json.Bad } {
+    let part = std.mem.replace(mut s.window.part, [])
+    if part.is_empty() { return }
+    let to = std.num.min(s.window.part_at + PART_STEP, part.len())
+    for k in s.window.part_at..to {
+        let v = std.json.Cursor.new(part[k])
         let theirs = v.str_or("visibility", "local")? != "local"
         let raw = std.text.from_utf8_lossy(v.field("item")?.raw()?)
         s.hear_item(std.json.Cursor.new(raw))?
         let i = read_item(std.json.Cursor.new(raw))?
         // What a fork took over stands before everything of its own.
         if theirs { i.order -= 1000000000; s.asks_theirs(raw) }
-        if i.kind == "user_message" { turns += 1 }
-        s.put_item(i)
+        s.window.news.push(i)
     }
-    s.talk.turns += if turns < 20 { 20 } else { turns }
+    s.window.part_at = to
+    if to < part.len() { s.window.part = move part; s.dom.tell('J', "past-on", ""); return }
+    s.window_joined()
+}
+
+/// The older part is here whole, also when nothing was in it.
+priv fn App.window_joined(mut s: App) {
+    s.window.loading = false
+    s.window.cursor = s.window.next.clone()
+    let shown: u64 = 0
+    for i in s.first_item()..s.items.len() { if s.items[i].kind == "user_message" { shown += 1 } }
+    s.items_join(move std.mem.replace(mut s.window.news, []))
+    s.talk.turns = shown + TURNS_STEP
     s.dom.tell('J', "talk-stay", "")
 }
+
+/// How many older turns are drawn at a time. The reader who scrolls on gets the next ones before the top is reached.
+pub const TURNS_STEP: u64 = 2

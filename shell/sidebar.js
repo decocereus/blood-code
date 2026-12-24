@@ -1,5 +1,5 @@
 // The sidebar's search box: its keys, its focus, the pause after typing, and what was searched for before. What happens is decided in src/seek_side.blood.
-import { extra } from './main.js'; import { hash } from './address.js'
+import { extra, within } from './main.js'; import { hash } from './address.js'
 import './faces.js'
 const app = window.bloodCode, PAST = 't3code:thread-search-history:v1', box = () => document.querySelector('[data-input=search]'), soon = {}
 extra['seek-soon'] = v => { const [w, ms] = v.split(' '); clearTimeout(soon[w]); soon[w] = setTimeout(() => app.event('menus-seek-ask', w), +ms) }
@@ -47,7 +47,7 @@ const inside = () => {
     over = m.getBoundingClientRect()
   }
 }
-new MutationObserver(all => { if (all.some(m => m.target.closest?.('[data-r=layer]'))) { document.querySelectorAll(LISTS).forEach(faded); inside() } }).observe(document.getElementById('root'), { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
+new MutationObserver(all => { if (within(all, '[data-r=layer]')) { document.querySelectorAll(LISTS).forEach(faded); inside() } }).observe(document.getElementById('root'), { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
 document.addEventListener('scroll', e => { if (e.target.matches?.(LISTS)) faded(e.target) }, true)
 document.addEventListener('click', e => { const b = e.target.closest?.('[data-act=new][aria-label="New thread"]'); if (b) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-new', e.shiftKey ? 'here' : '') } }, true)
 // The filter closed with a key gives the focus back to its button.

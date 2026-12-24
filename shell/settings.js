@@ -1,5 +1,5 @@
 // What the settings need from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
-import { extra, hello } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
+import { extra, hello, aside } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
 import './share.js'
 import { changeLook, prepareReveal } from './mark.js'
 import './here.js'
@@ -40,7 +40,7 @@ const dress = async (reset = false) => {
   await fonts(clientSettings)
 }
 let notices = [], lost = false, door = null
-const page = () => find('[data-app-modal]'), input = () => find('[data-input=settings-find]'), layer = () => find('[data-r=layer]')?.firstElementChild
+const page = () => aside('[data-app-modal]'), input = () => aside('[data-input=settings-find]'), layer = () => aside('[data-r=layer]')?.firstElementChild
 Object.assign(extra, {
   'set-read': read,
   'blood-transition': prepareReveal,
@@ -135,7 +135,7 @@ document.addEventListener('focusout', e => { const r = e.target.closest?.('[data
 // Arrow keys, Home, End, Enter and letters work in an open list, as they do in T3's own.
 let letters = '', lettersAt = 0
 addEventListener('keydown', e => {
-  const list = find('[data-r=layer] [data-set-list],[data-r=layer] [data-set-menu]'); if (!list || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+  const list = aside('[data-r=layer] [data-set-list],[data-r=layer] [data-set-menu]'); if (!list || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
   const rows = [...list.querySelectorAll('[role=option],[role^=menuitem]')], i = rows.findIndex(r => r.hasAttribute('data-highlighted')), typing = e.target.closest?.('input'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
   const go = r => { if (!r) return; for (const o of rows) o.removeAttribute('data-highlighted'); r.setAttribute('data-highlighted', ''); r.scrollIntoView({ block: 'nearest' }) }
   if (e.key === 'ArrowDown') { stop(); go(rows[Math.min(i + 1, rows.length - 1)]) } else if (e.key === 'ArrowUp') { stop(); go(rows[i < 0 ? rows.length - 1 : Math.max(i - 1, 0)]) }
