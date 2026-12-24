@@ -18,7 +18,11 @@ blood ${DB:+--db "$DB"} build blood-code --release --opt "$opt" --lto "$lto" --e
 if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$out/.new/blood-code.wasm"; fi
 if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$out/.new/blood-code.wasm"; fi
 cp shell/* "$out/.new/"
-cp blood-icons/style/icons.css "$out/.new/blood-icons.css"
+icons=$(node tools/icons.mjs --folder)
+cp "$icons/style/icons.css" "$out/.new/blood-icons.css"
+cp "$icons/pack/blood-icons.txt" "$out/.new/"
+cat "$icons/LICENSE" "$icons/NOTICE" > "$out/.new/BLOOD-ICONS-LICENSES"
+if command -v brotli >/dev/null 2>&1; then brotli -f -q 11 -k "$out/.new/blood-icons.txt"; fi
 find "$out" -mindepth 1 -maxdepth 1 ! -name .new -exec rm -rf {} +
 mv "$out"/.new/* "$out/" && rmdir "$out/.new"
 ls -l "$out" | awk '{print $5, $9}'

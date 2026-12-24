@@ -13,7 +13,7 @@ until mkdir "$G/lock" 2>/dev/null; do
   sleep 1
 done
 trap 'rmdir "$G/lock" 2>/dev/null' EXIT
-copy() { rm -rf "$1"; mkdir -p "$1"; cp -R src shell tools blood-icons workspace.blood package.blood package.lock "$1/"; }
+copy() { rm -rf "$1"; mkdir -p "$1"; cp -R src shell tools workspace.blood package.blood package.lock "$1/"; }
 publish() { mkdir -p dist; rsync -a --delete --exclude index.html "$1/" dist/; cp "$1/index.html" dist/.index && mv dist/.index dist/index.html; }
 last() { ls "$G" | grep -E '^[0-9]+$' | sort -n | tail -1; }
 case "$1" in
@@ -40,7 +40,7 @@ undo)
   n=$(last); [ -n "$n" ] && [ -d "$G/$n/dist" ] || fail "there is nothing to undo"
   state=undone
   if [ -s "$G/$n/patch" ]; then
-    if patch -R -p1 -s -f --dry-run < "$G/$n/patch" > "$G/undo.log" 2>&1; then patch -R -p1 -s -f < "$G/$n/patch"; find src shell tools blood-icons -name '*.orig' -newer "$G/undo.log" -delete; else state=stuck; fi
+    if patch -R -p1 -s -f --dry-run < "$G/$n/patch" > "$G/undo.log" 2>&1; then patch -R -p1 -s -f < "$G/$n/patch"; find src shell tools -name '*.orig' -newer "$G/undo.log" -delete; else state=stuck; fi
   fi
   node tools/boot.mjs "$G/$n/dist" "$2" "$(cat "$G/$n/title")" "$state"
   publish "$G/$n/dist"; rm -rf "$G/undone"; mv "$G/$n" "$G/undone"
