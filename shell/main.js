@@ -1,4 +1,4 @@
-import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'
+import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 const errors = window.bloodCodeErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 let scCache = null
@@ -7,13 +7,14 @@ const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight
 // What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
 // Blood may ask for something before the script that does it has loaded: it flushes the exact microtask its handler registers (0ms latency).
 let early = [], earlyScheduled = false
+// One that fails says so and does not take what was asked for after it along.
+const ask = (k, v) => { try { extraBase[k](v) } catch (e) { reportError(e) } }
 const flushEarly = () => {
   earlyScheduled = false
   if (!early?.length) return
   const l = early; early = []
-  for (const [k, v] of l) if (extraBase[k]) extraBase[k](v); else early.push([k, v])
+  for (const [k, v] of l) if (extraBase[k]) ask(k, v); else early.push([k, v])
 }
-setTimeout(() => { early = undefined }, 15000)
 const extraBase = {}
 export const hello = []
 export const extra = new Proxy(extraBase, {
@@ -24,6 +25,7 @@ export const extra = new Proxy(extraBase, {
   },
 })
 Object.assign(extra, {
+  'side-reveal': reveal,
   // The address keeps the open thread, so a reload comes back to it.
   here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + encodeURIComponent(id) : '')) },
   // And the page open in place of it or over it.
@@ -54,7 +56,7 @@ let ws, canvas, code = ''
 async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
 const on = {
   E: e => { errors.push(e); console.warn('blood-code', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
-  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) extra[k](v); else early?.push([k, v]) }, T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
@@ -108,14 +110,19 @@ on.dead = e => {
   })
 }
 app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
-const stick = f => { const end = near(); f(); if (end) bottom() }
+// Most of what comes in, and every tick, leaves the conversation alone. Going to its end then would lay out the whole page for nothing.
+const timeline = new MutationObserver(() => {})
+const stick = f => {
+  const end = near(), was = find('[data-r=rows]'); if (end && was) timeline.observe(was, { childList: true, subtree: true, characterData: true, attributes: true })
+  try { f() } finally { const grew = timeline.takeRecords().length; timeline.disconnect(); if (end && (grew || find('[data-r=rows]') !== was)) bottom() }
+}
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 let firstLook = true
 async function look({ clientSettings } = {}) {
   const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
   const settings = clientSettings ?? (firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null))
   app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', bloodPalette: get('blood:palette') ?? '', icons: get('blood:icons') ?? '', iconWeight: get('blood:icon-weight') ?? '', marks: get('blood:lucide-marks') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
-  const w = get('chat_thread_sidebar_width'); if (w > 180) document.querySelector('[data-slot=sidebar-wrapper]').style.setProperty('--sidebar-width', w + 'px')
+  wear()
 }
 if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
 extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
@@ -123,13 +130,7 @@ if (front) app.event('front', front, JSON.stringify(await page.about(extra)))
 if (isServed) app.event('talk-paths', '1', '')
 app.tick(); await look()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
-setInterval(() => {
-  const before = app.stats.patches
-  const s = scCache && scCache.isConnected ? scCache : null
-  const end = !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80
-  app.tick()
-  if (end && s && app.stats.patches !== before) s.scrollTop = s.scrollHeight
-}, 1000)
+setInterval(() => stick(app.tick), 1000)
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
 const layer = () => find('[data-r=layer]')?.firstElementChild
@@ -259,16 +260,19 @@ const core = Promise.allSettled([
   import('./panel.js'), import('./settings.js'), import('./work.js'), import('./git.js'), import('./fleet.js'),
 ])
 core.then(() => { import('./desktop.js'); import('./browser.js') })
-import('./flow.js'); import('./mcp_app.js'); import('./chat_page.js'); import('./mcp_use.js'); import('./graft.js'); import('./media.js'); import('./live_stage.js'); import('./reserve.js'); import('./sidebar.js'); import('./device.js'); import('./chat.js') }
+import('./chat_page.js'); import('./media.js'); import('./sidebar.js'); import('./chat.js') }
+// What the first picture does not need comes when the page has a moment. What Blood asks of it before that waits in `early`.
+const moment = new Promise(ok => window.requestIdleCallback ? requestIdleCallback(ok, { timeout: 2000 }) : setTimeout(ok, 400))
+moment.then(() => Promise.allSettled([import('./update.js'), import('./welcome.js'), import('./home.js'), import('./linked.js'),
+  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./graft.js'), import('./live_stage.js'), import('./reserve.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
 // Blood Code's own Mac app: the bar at the top moves the window.
-if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
+if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[role=separator],[data-drag],[data-work-grip],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 
 addEventListener('pagehide', () => window.__bloodGhostSave?.())
 
 // Marks that are pictures, once for the whole page.
 marksPromise.then(t => { if (t) document.body.insertAdjacentHTML('beforeend', t) }).catch(() => {})
-import('./update.js'); import('./welcome.js')
-import('./home.js'); import('./places.js')
-import('./linked.js')
+// edit_far.js puts its own part around what this one does, so it is here first.
+import('./places.js')
 // The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.
 Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) location.reload() }; l.listen(again); a.start(again) })

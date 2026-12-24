@@ -86,3 +86,138 @@ test "theme rules that could reach the network are refused" {
     assert css_fetches("a{background:\\75rl(https://example.com)}")
     assert css_fetches("@import 'x';")
 }
+
+// What is drawn again
+
+/// Whether the conversation on the page is what a paint of everything would make of it.
+priv fn rows_right(mut s: App) -> bool {
+    let _ = told(mut s)
+    s.rows_dirty = true
+    for r in s.rows() { s.stale.push(r.id.clone()); if r.kind is .Reply { s.stale.push(s.items[r.at].id.clone()) } }
+    s.paint_rows()
+    told(mut s).is_empty()
+}
+
+/// Thread `a` with a turn that began ten seconds ago and still runs.
+priv fn at_work() -> App fails { std.json.Bad } {
+    let s = client("${thread("a", "10", "")},${thread("b", "11", "")}")?
+    s.event("open", "a", "")
+    let of = "${s.sub}"
+    s.frame(std.bytes.of_str(chunk(of, "{\"kind\":\"snapshot\",\"snapshotSequence\":3,\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:50.000Z\"}],\"turnItems\":[{\"id\":\"q\",\"type\":\"user_message\",\"runId\":\"r\",\"ordinal\":1,\"text\":\"Go on\"},{\"id\":\"m\",\"type\":\"assistant_message\",\"runId\":\"r\",\"ordinal\":2,\"text\":\"First\",\"streaming\":true}]}}")))?
+    s
+}
+
+priv fn ticks(mut s: App, n: i64) { for _ in 0..n { s.heard = s.now + 1000; s.tick(s.now + 1000, 330) } }
+
+test "typing draws no row of the conversation again, and still shows what came in between" {
+    let s = at_work()?
+    ticks(mut s, 2)
+    assert !s.rows_dirty && rows_right(mut s)
+    let _ = told(mut s)
+    s.event("draft", "", "H")
+    let typed = told(mut s)
+    assert s.draft == "H" && !s.rows_dirty && !typed.contains("First") && !typed.contains("Go on")
+    assert rows_right(mut s)
+    // The send button follows the first letter and its loss.
+    s.event("draft", "", "")
+    assert !told(mut s).is_empty()
+    s.event("draft", "", "Hi")
+    let of = "${s.sub}"
+    s.frame(std.bytes.of_str(chunk(of, "{\"kind\":\"text-delta\",\"sequence\":4,\"target\":\"turn-item\",\"id\":\"m\",\"offset\":5,\"chunk\":\" words\"}")))?
+    assert told(mut s).contains("First words") && rows_right(mut s)
+    s.event("draft", "", "Hi there")
+    s.frame(std.bytes.of_str(chunk(of, "{\"kind\":\"event\",\"sequence\":5,\"event\":{\"type\":\"turn-item.updated\",\"payload\":{\"id\":\"n\",\"type\":\"assistant_message\",\"runId\":\"r\",\"ordinal\":3,\"text\":\"Second\",\"streaming\":true}}}")))?
+    assert told(mut s).contains("Second") && rows_right(mut s)
+}
+
+test "a second that passes moves the clock of the turn and nothing else of the conversation" {
+    let s = at_work()?
+    ticks(mut s, 3)
+    let _ = told(mut s)
+    ticks(mut s, 1)
+    let said = told(mut s)
+    assert said.contains("14s") && !said.contains("First") && !said.contains("Go on") && rows_right(mut s)
+    // The turn ends: its clock stops, and the seconds after that draw nothing.
+    let of = "${s.sub}"
+    s.frame(std.bytes.of_str(chunk(of, "{\"kind\":\"event\",\"sequence\":4,\"event\":{\"type\":\"run.updated\",\"payload\":{\"id\":\"r\",\"status\":\"completed\",\"startedAt\":\"2026-12-23T07:59:50.000Z\",\"completedAt\":\"2026-12-23T08:00:04.000Z\"}}}")))?
+    assert rows_right(mut s)
+    ticks(mut s, 2)
+    let _ = told(mut s)
+    ticks(mut s, 1)
+    assert !s.rows_dirty && told(mut s).is_empty() && rows_right(mut s)
+}
+
+test "the conversation is right after anything that can change it" {
+    let s = at_work()?
+    let of = "${s.sub}"
+    for (name, id, value) in [("draft", "", "One"), ("room", "", "1200 700"), ("fold-turn", "turn:r", ""), ("talk-more", "row:working:r", ""), ("draft", "", "One two"), ("details", "", ""), ("toggle-look", "", ""), ("search", "", "boat"), ("search", "", ""), ("menus-caret", "1 1 0 0 0 0 0", "One two"), ("open", "b", ""), ("open", "a", ""), ("draft", "", "Three"), ("new", "", ""), ("draft", "", "Four"), ("open", "a", "")] {
+        s.event(name, id, value)
+        assert rows_right(mut s)
+        ticks(mut s, 1)
+        assert rows_right(mut s)
+    }
+    assert of != "${s.sub}" && s.items.len() == 2
+    // The line that says the thread catches up comes with a tick and goes with the answer.
+    ticks(mut s, 2)
+    assert s.talk.sync.shown == "syncing" && s.dom.has("row:sync:") && rows_right(mut s)
+    let sub = "${s.sub}"
+    s.frame(std.bytes.of_str(chunk(sub, "{\"kind\":\"synchronized\"}")))?
+    ticks(mut s, 2)
+    assert !s.dom.has("row:sync:") && rows_right(mut s)
+    // Settled elsewhere: that comes with the list, not with the thread.
+    s.frame(std.bytes.of_str(chunk("1", "{\"kind\":\"thread.updated\",\"thread\":${thread("a", "10", ",\"settledOverride\":\"settled\",\"settledAt\":\"2026-12-23T07:30:00.000Z\"")}}")))?
+    assert rows_right(mut s)
+    s.event("conn-lost", "", "")
+    assert rows_right(mut s)
+    ticks(mut s, 61)
+    assert rows_right(mut s)
+}
+
+// The skills of a folder
+
+priv fn agent_told(skills: str) -> str { "{\"instanceId\":\"claude\",\"driver\":\"claudeAgent\",\"displayName\":\"Claude\",\"enabled\":true,\"status\":\"ready\",\"models\":[{\"slug\":\"m\",\"name\":\"M\"}],\"slashCommands\":[{\"name\":\"compact\"}],\"skills\":[$skills]}" }
+
+priv fn config_asked(s: App) -> str { "${s.menus.acts.stream}" }
+
+test "the config comes without the lists of every folder, and those of the folder in front are asked for once" {
+    let s = client("${thread("a", "10", "")},${thread("b", "11", "")}")?
+    s.render()
+    let first = told(mut s)
+    assert first.contains("\"tag\":\"subscribeServerConfig\",\"payload\":{\"environmentThemes\":true,\"hostPressure\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}")
+    let of = config_asked(s)
+    s.frame(std.bytes.of_str(chunk(of, "{\"type\":\"snapshot\",\"config\":{\"keybindings\":[{\"key\":\"mod+j\",\"command\":\"terminal.toggle\"}],\"settings\":{},\"providers\":[${agent_told("{\"name\":\"ship\",\"displayName\":\"Ship it\",\"enabled\":true}")}]}}")))?
+    let asked = told(mut s)
+    let spot = "claude\n/tmp/boat"
+    assert s.menus.agents.len() == 1 && s.menus.acts.keys.contains("terminal.toggle")
+    assert asked.contains("\"tag\":\"server.refreshProviders\",\"payload\":{\"instanceId\":\"claude\",\"cwd\":\"/tmp/boat\",\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}")
+    // Until they come the names are known, and the menu does not send for all of it.
+    s.fill_load()
+    assert s.menus.fill.skills.len() == 1 && s.menus.fill.skills[0].label == "Ship it" && !told(mut s).contains("refreshProviders")
+    let n = "${s.next}"
+    assert (s.kit.asks.lookup(n) ?? "") == "menus:acts-spot:$spot"
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$n\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"providers\":[{\"instanceId\":\"claude\",\"driver\":\"claudeAgent\",\"enabled\":true,\"status\":\"ready\",\"models\":[],\"skills\":[],\"slashCommands\":[],\"workspaceSnapshots\":[{\"cwd\":\"/tmp/boat\",\"skills\":[{\"name\":\"ship\",\"displayName\":\"Ship it\",\"description\":\"Sends it out\",\"enabled\":true},{\"name\":\"local\",\"description\":\"Only here\",\"enabled\":true}],\"slashCommands\":[{\"name\":\"compact\",\"description\":\"Shorter\"}]}]}]}}}"))?
+    s.fill_load()
+    assert s.menus.fill.skills.len() == 2 && s.menus.fill.skills.any { k => k.about == "Sends it out" }
+    // The agent itself is as it was: the answer leaves its models out.
+    assert s.menus.agents.len() == 1 && s.menus.agents[0].cards.len() == 1
+    let _ = told(mut s)
+    ticks(mut s, 2)
+    s.event("draft", "", "x")
+    assert !told(mut s).contains("refreshProviders")
+    // A skill was added everywhere: this folder's list is old.
+    let live = config_asked(s)
+    s.frame(std.bytes.of_str(chunk(live, "{\"type\":\"providerStatuses\",\"payload\":{\"providers\":[${agent_told("{\"name\":\"ship\",\"enabled\":true},{\"name\":\"new\",\"enabled\":true}")}]}}")))?
+    assert told(mut s).split("server.refreshProviders").len() == 2
+}
+
+test "a server that refuses the skills of a folder tells nobody, and the menu asks its own way" {
+    let s = client(thread("a", "10", ""))?
+    let of = config_asked(s)
+    s.frame(std.bytes.of_str(chunk(of, "{\"type\":\"snapshot\",\"config\":{\"settings\":{},\"providers\":[${agent_told("")}]}}")))?
+    let n = "${s.next}"
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$n\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"No such thing\"}}]}}"))?
+    assert s.notice.is_empty()
+    let _ = told(mut s)
+    s.fill_load()
+    assert told(mut s).contains("\"tag\":\"server.refreshProviders\",\"payload\":{\"instanceId\":\"claude\",\"cwd\":\"/tmp/boat\"}")
+}

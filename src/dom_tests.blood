@@ -118,3 +118,175 @@ test "a region that leaves takes the ones drawn inside it along" {
     d.paint("row:a", "<div data-r=\"text:a\"></div>")
     assert d.is_blank("text:a")
 }
+
+test "a region with a name taken over by another place stays alive there, and nothing of the old place is left" {
+    let d = Dom.new()
+    d.paint("root", "<div data-r=\"a\"></div><div data-r=\"b\"></div>")
+    for i in 0..50 {
+        d.paint("a", "<div data-r=\"send\"></div>")
+        d.paint("send", "<div data-r=\"in$i\"></div>")
+        d.paint("in$i", "<p data-r=\"media:x\"></p>")
+        // The new place is painted before the old one goes.
+        d.paint("b", "<section><div data-r=\"send\"></div></section>")
+        assert d.is_blank("send") && !d.has("in$i") && d.places.is_empty()
+        d.paint("a", "")
+        assert d.has("send")
+        let n = d.pending()
+        d.paint("send", "<b>here</b>")
+        assert d.pending() > n && !d.is_blank("send")
+        d.paint("b", "")
+        assert d.regions.all.len() == 3 && !d.has("send")
+    }
+}
+
+test "threads that open and close leave no region behind" {
+    let d = Dom.new()
+    let p = page()
+    d.paint("root", "<main data-r=\"rows\"></main>")
+    let _ = apply(mut p, mut d)
+    for t in 0..12 {
+        let rows = ""
+        for i in 0..20 { rows.push("<div data-k=\"q\" data-r=\"row:$t-$i\"></div>") }
+        d.paint("rows", rows)
+        for i in 0..20 {
+            d.paint("row:$t-$i", "<div data-r=\"text:$t-$i\"></div>")
+            d.settle("text:$t-$i", "<p><span data-r=\"media:x\"></span></p>")
+            d.paint("text:$t-$i", "<p><span data-r=\"media:x\"></span></p>")
+        }
+        for m in d.places.clone() { d.paint(m, "<img src=\"/x.png\">") }
+        // root, rows, and for each row itself, its text and two pictures.
+        assert d.regions.all.len() == 2 + 20 * 4 && d.places.len() == 40
+        // Every other one leaves a row at a time, as when a thread is folded.
+        if t % 2 == 0 { d.paint("rows", "<div data-k=\"q\" data-r=\"row:$t-3\"></div>"); assert d.regions.all.len() == 2 + 4 && d.places.len() == 2 }
+        let _ = apply(mut p, mut d)
+    }
+    d.paint("rows", "")
+    let _ = apply(mut p, mut d)
+    assert html(p, 1u32) == "<root><main data-r=rows>"
+    let left = d.regions.keys()
+    left.sort()
+    assert left == ["root", "rows"] && d.places.is_empty() && d.pen.gone.is_empty() && d.pen.born.is_empty()
+}
+
+test "a region is one wherever its key is written" {
+    let d = Dom.new()
+    d.paint("root", "<div data-r=\"a\" data-k=\"x\"></div><div data-k=\"y\" data-r=\"b\"></div>")
+    for name in ["a", "b"] { d.paint(name, "<i>in</i>") }
+    let n = d.pending()
+    d.paint("root", "<div data-r=\"a\" data-k=\"x\" class=\"on\"></div><div data-k=\"y\" data-r=\"b\"></div>")
+    // One attribute, and what is drawn inside stays.
+    assert d.pending() == n + 1 + 4 + 4 + 5 + 4 + 2 && !d.is_blank("a") && !d.is_blank("b")
+    d.paint("root", "")
+    assert d.regions.keys() == ["root"]
+}
+
+test "the print of HTML changes with every byte of it, and none is kept" {
+    assert Print.of("") == Print { a: 0, b: 0, len: 0 }
+    let t = "<p class=\"a\">The page follows what the view says</p>"
+    let texts: Set<str> = Set.new()
+    for cut in 0..t.len() { for more in ["", " ", "\u{0}", "x", "y"] { let _ = texts.insert("${t[0..cut]}$more${t[cut..t.len()]}"); let _ = texts.insert("${t[0..cut]}$more") } }
+    let prints: Set<str> = Set.new()
+    for one in texts.items() { let p = Print.of(one); let _ = prints.insert("${p.a}"); let _ = prints.insert("b${p.b}") }
+    // Each lane tells all of them apart by itself.
+    assert texts.len() > 300 && prints.len() == texts.len() * 2
+    // Eight bytes that change places with the next eight.
+    let (one, two) = (Print.of("aaaaaaaabbbbbbbb"), Print.of("bbbbbbbbaaaaaaaa"))
+    assert one.a != two.a && one.b != two.b && one.len == two.len
+    // Blank, painted, painted with nothing, settled and loosened.
+    let d = Dom.new()
+    assert d.is_blank("root")
+    d.paint("root", ""); assert d.is_blank("root") && d.pending() == 0
+    d.paint("root", t); assert !d.is_blank("root")
+    d.settle("root", "<i>1</i>"); d.paint("root", "")
+    let n = d.pending()
+    d.paint("root", "<i>2</i>"); assert d.pending() > n
+    d.loosen("root"); d.paint("root", "<i>3</i>")
+    let p = page()
+    let _ = apply(mut p, mut d)
+    assert html(p, 1u32) == "<root><i>3"
+    assert (d.regions.get("root")?).html == "<i>3</i>"
+}
+
+/// What `patch_kids` has to write for a list, told in the plainest way: the first one in the old list, from the last match on, that is alike and free.
+priv fn list_ops(old: Vec<(u32, str)>, new: Vec<str>, parent: u32, born: u32) -> (Vec<str>, Vec<(u32, str)>) {
+    let used: Vec<bool> = [false for _ in old]
+    let pick: Vec<u64> = []
+    let start: u64 = 0
+    for k in new {
+        let found = std.u64.MAX
+        for step in 0..old.len() { let j = (start + step) % old.len(); if !used[j] && old[j].1 == k { found = j; break } }
+        if found != std.u64.MAX { used[found] = true; start = found + 1 }
+        pick.push(found)
+    }
+    let ops: Vec<str> = []
+    for j in 0..old.len() { if !used[j] { ops.push("r ${old[j].0}") } }
+    let now: Vec<(u32, str)> = []
+    let next = born
+    let prev: u32 = 0u32
+    let reach: u64 = 0
+    for i in 0..new.len() {
+        let id = next
+        if pick[i] == std.u64.MAX { next += 1u32; id = next; ops.push("n $id $parent $prev") }
+        else { id = old[pick[i]].0; if pick[i] < reach { ops.push("m $id $parent $prev") } else { reach = pick[i] } }
+        now.push((id, new[i].clone()))
+        prev = id
+    }
+    (move ops, move now)
+}
+
+priv fn list_wire(mut d: Dom) -> Vec<str> {
+    let buf: Vec<u8> = []
+    for _ in 0..d.pending() { buf.push(0) }
+    d.drain(mut buf)
+    let ops: Vec<str> = []
+    let at: u64 = 0
+    while at < buf.len() {
+        let tag = buf[at]
+        at += 1
+        let id = num(buf, mut at)
+        if tag == 'r' { ops.push("r $id"); continue }
+        let parent = num(buf, mut at)
+        let prev = num(buf, mut at)
+        ops.push("${if tag == 'n' { "n" } else { "m" }} $id $parent $prev")
+        if tag == 'n' { let _ = word(buf, mut at) }
+    }
+    ops
+}
+
+test "a long list with keys is matched exactly as by looking at every row" (seed: u64) {
+    let dice = Dice { n: seed * 6700417 + 5 }
+    let d = Dom.new()
+    d.paint("root", "<ul></ul>")
+    let _ = list_wire(mut d)
+    let was: Vec<(u32, str)> = []
+    let born: u32 = 2u32
+    for _ in 0..12 {
+        let keys = ["k$i" for i in 0..24 + dice.roll(12)]
+        for i in 0..keys.len() { if dice.roll(3) == 0 { let j = dice.roll(keys.len()); let a = keys[i].clone(); keys[i] = keys[j].clone(); keys[j] = move a } }
+        keys.retain { _ => dice.roll(7) != 0 }
+        // Some are there twice, and some have no key at all.
+        for i in 0..keys.len() { let r = dice.roll(20); if r == 0 { keys[i] = "twice" } else if r == 1 { keys[i] = "" } }
+        let rows = ""
+        for k in keys { rows.push(if k.is_empty() { "<li></li>" } else { "<li data-k=\"$k\"></li>" }) }
+        d.paint("root", "<ul>$rows</ul>")
+        let (ops, now) = list_ops(was, keys, 2u32, born)
+        assert list_wire(mut d) == ops
+        for (id, _) in now { if id > born { born = id } }
+        was = move now
+    }
+}
+
+test "24 rows turned around are 23 moves, and nothing is made or removed" {
+    let d = Dom.new()
+    let p = page()
+    let rows: Vec<str> = ["<li data-k=\"k$i\">$i</li>" for i in 0..24]
+    d.paint("root", std.text.join(rows, ""))
+    let _ = apply(mut p, mut d)
+    rows.reverse()
+    d.paint("root", std.text.join(rows, ""))
+    // The last row, now first, keeps its place. Each of the others goes behind the one before it.
+    let from = d.pen.next - 48u32 + 1u32
+    let ops: Vec<str> = []
+    for i in 1u32..24u32 { ops.push("m ${from + (23u32 - i) * 2u32} 1 ${from + (24u32 - i) * 2u32}") }
+    assert list_wire(mut d) == ops
+}

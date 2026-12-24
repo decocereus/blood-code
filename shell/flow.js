@@ -1,5 +1,5 @@
 // What Workflows needs from the browser: which part of the page has the keyboard, its keys, what scrolls, and the field a file is typed in. What each does is decided in src/flow*.blood.
-import { extra } from './main.js'; import { api, apiAt } from './link.js'
+import { extra } from './main.js'; import { api, apiAt } from './link.js'; import { isWide, setWide } from './side_frame.js'
 const app = window.bloodCode, page = () => document.querySelector('[data-flow]'), find = s => page()?.querySelector(s), field = e => e.matches('input,textarea,select,[contenteditable=true],[contenteditable=""]')
 const LETTERS = '[role=combobox],[role=listbox],[role=menu],[role=menubar],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=grid],[role=tree],[role=treegrid],[role=slider],[role=spinbutton],[role=textbox],[role=searchbox],[role=application]'
 // The list, a page that is read, a control in it or beside it, a field, or elsewhere.
@@ -57,9 +57,8 @@ document.addEventListener('contextmenu', e => { if (!e.target.closest?.('[data-f
 let held = false; addEventListener('beforeunload', e => { if (held) e.preventDefault() })
 // The page takes the width of the sidebar, and leaving gives it back.
 let took = false
-const shown = () => document.querySelector('[data-sidebar-state]')?.dataset.sidebarState === 'expanded'
 Object.assign(extra, {
-  flowSide: on => { if (on ? !took && shown() && innerWidth >= 768 : took && !shown()) extra.sidebar?.(), took = !!on; if (!on) took = false },
+  flowSide: on => { if (on ? !took && isWide() && innerWidth >= 768 : took && !isWide()) setWide(!on), took = !!on; if (!on) took = false },
   flowFocus: q => requestAnimationFrame(() => { const e = find(q); if (e) e.focus({ preventScroll: true }); else if (q === '[role=listbox]') document.activeElement?.blur(); moved() }),
   flowShow: q => requestAnimationFrame(() => find(q)?.scrollIntoView({ block: 'nearest' })),
   flowHold: v => { held = !!v },

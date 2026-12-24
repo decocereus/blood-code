@@ -25,6 +25,9 @@ export async function boot(wasm, { root, send, on = {} }) {
     }
     const p = alloc(b.length); new Uint8Array(x.memory.buffer).set(b, p); try { return fn(h, p, b.length) } finally { free(p, b.length) }
   }
+  // The drawings of the icon library, parsed once each and copied for every place that shows one. They are Blood's for as long as `h` is:
+  // a new `Dom` sends them again. A copy and not a <use>: that costs the browser more, and no rule reaches into it from around the icon.
+  const icons = new Map()
   const drop = n => { if (n._id) nodes.delete(n._id); for (let c = n.firstChild; c; c = c.nextSibling) drop(c) }
   const put = (n, parent, prev) => { const p = nodes.get(parent), before = prev ? nodes.get(prev).nextSibling : p.firstChild; if (n !== before) p.insertBefore(n, before) }
   // Text from a model reaches the page through here, so nothing that runs code may pass.
@@ -32,16 +35,13 @@ export async function boot(wasm, { root, send, on = {} }) {
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
   const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.() } } finally { busy = false } }
+  // Nothing else writes in here while patches are read: `busy` sees to it.
+  const page = new Uint8Array(SCRATCH * 4), pageView = new DataView(page.buffer)
   function apply() {
     const n = x.blood_code_poll(h) >>> 0; if (!n) return false
-    let u
-    if (n <= SCRATCH) {
-      x.blood_code_read(h, outPtr, n)
-      u = new Uint8Array(x.memory.buffer, outPtr, n).slice()
-    } else {
-      const p = alloc(n); x.blood_code_read(h, p, n); u = new Uint8Array(x.memory.buffer, p, n).slice(); free(p, n)
-    }
-    const v = new DataView(u.buffer)
+    // Everything is copied out of Blood's memory first: what is called below may make it grow, and then no view of it is good any more.
+    const p = n <= SCRATCH ? outPtr : alloc(n), u = n <= page.length ? page : new Uint8Array(n), v = u === page ? pageView : new DataView(u.buffer)
+    x.blood_code_read(h, p, n); u.set(new Uint8Array(x.memory.buffer, p, n)); if (p !== outPtr) free(p, n)
     let i = 0; const num = () => { const k = v.getUint32(i, true); i += 4; return k }, str = () => { const l = num(), s = dec.decode(u.subarray(i, i + l)); i += l; return s }
     while (i < n) {
       const tag = String.fromCharCode(u[i++]); stats.patches++
@@ -49,8 +49,9 @@ export async function boot(wasm, { root, send, on = {} }) {
       else if (tag === 't') { const id = num(), parent = num(), prev = num(), e = document.createTextNode(str()); e._id = id; nodes.set(id, e); put(e, parent, prev) }
       else if (tag === 'x') { const id = num(); nodes.get(id).data = str() }
       else if (tag === 'a') { const id = num(), name = str(); set(nodes.get(id), name, str()) }
-      // A drawing of the icon library, by its name in Blood: never words from outside.
-      else if (tag === 'h') { const e = nodes.get(num()); e.innerHTML = str() }
+      // A drawing of the icon library and its name in Blood, never words from outside. It comes before anything shows it.
+      else if (tag === 'I') { const name = str(), g = document.createElementNS(SVG, 'g'); g.innerHTML = str(); icons.set(name, g.firstChild) }
+      else if (tag === 'h') { const e = nodes.get(num()), art = icons.get(str()); if (art) e.replaceChildren(art.cloneNode(true)); else e.replaceChildren() }
       else if (tag === 'd') { const id = num(); nodes.get(id).removeAttribute(str()) }
       else if (tag === 'r') { const e = nodes.get(num()); drop(e); e.remove() }
       else if (tag === 'm') { const id = num(), parent = num(); put(nodes.get(id), parent, num()) }

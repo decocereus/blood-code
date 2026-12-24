@@ -8,7 +8,12 @@ pub enum Sort { Work, Alone, Event, Agent, Plan, Hidden, Asked }
 
 /// What a row needs to know about one item. `raw` is the item as the server sent it, read again when it is opened.
 /// `after` is an answer, or what a tool is called among others and while it runs when that is not its label. `names` is a thread it is about, and its title.
-pub struct Fact { sort: Sort, icon: str, tone: str, label: str, after: str, action: str, object: str, names: str, opens: bool, status: str, raw: str }
+pub struct Fact { sort: Sort, icon: str, tone: str, label: str, after: str, action: str, object: str, names: str, opens: bool, status: str, raw: str, hot: Hot = Hot { run: "", outcome: "", source: "", sender: "", child: "", steers: false, limited: false } }
+
+/// What the rows ask of `raw` whenever they are drawn, read once when the item is heard.
+/// A notice: the turn it starts, how the work ended, the kind of its source and the turn that sent that off. `child` is the
+/// thread of a subagent, `steers` a message that went into a running turn, `limited` an error about a usage limit.
+pub struct Hot { run: str, outcome: str, source: str, sender: str, child: str, steers: bool, limited: bool }
 
 pub struct Talk {
     facts: Map<str, Fact>
@@ -49,6 +54,60 @@ pub fn inner(raw: str, key: str) -> str {
     try { if std.json.Cursor.new(raw).opt_field(key)? is .Some(v) { if v.kind()? is .Str { v.as_str()? } else { std.text.from_utf8_lossy(v.raw()?) } } else { "" } } catch { std.json.Bad { .. } => "" }
 }
 
+/// Where the members of an object stand in its text, found in one pass: for a reader whose fields depend on the kind.
+/// `field` and `inner` give what the functions of the same name give for the text.
+pub struct Members { text: [u8], at: Vec<Member> }
+
+priv struct Member { name: str, from: u64, to: u64 }
+
+pub fn Members.of(c: std.json.Cursor) -> Members fails { std.json.Bad } {
+    let text = c.raw()?
+    let at: Vec<Member> = Vec.with_capacity(32)
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let (name, long) = (member_name(f)?, f.value.raw()?.len)
+        let to = all.offset()
+        at.push(Member { name, from: to - long, to })
+    }
+    // The object may stand behind others in what the cursor was made of.
+    let lead = all.offset() - text.len
+    if lead > 0 { for m in mut at { m.from -= lead; m.to -= lead } }
+    Members { text, at }
+}
+
+pub fn Members.get(x: Members, key: str) -> Option<std.json.Cursor> {
+    for m in x.at { if m.name == key { return .Some(std.json.Cursor.new(x.text[m.from..m.to])) } }
+    .None
+}
+
+/// The same object with its short members first, so that a lookup does not pass the long ones on its way.
+/// Of two members with one name, which the server never writes, the shorter would come first.
+pub fn Members.short_first(x: Members) -> std.bytes.Bytes {
+    let order: Vec<u64> = [i for i in 0..x.at.len()]
+    order.sort_by { a, b => (x.at[a].to - x.at[a].from).cmp(x.at[b].to - x.at[b].from) }
+    let out = std.bytes.Bytes.with_capacity(x.text.len + 2)
+    for i in order {
+        let m: view Member = x.at[i]
+        out.push_byte(if out.len() == 0 { '{' } else { ',' })
+        out.push_str(quote(m.name))
+        out.push_byte(':')
+        out.push_bytes(x.text[m.from..m.to])
+    }
+    if out.len() == 0 { out.push_byte('{') }
+    out.push_byte('}')
+    out
+}
+
+pub fn Members.field(x: Members, key: str) -> str {
+    let .Some(v) = x.get(key) else { return "" }
+    try { if v.kind()? is .Str { v.as_str()? } else { "" } } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn Members.inner(x: Members, key: str) -> str {
+    let .Some(v) = x.get(key) else { return "" }
+    try { match v.kind()? { .Null => "", .Str => v.as_str()?, _ => std.text.from_utf8_lossy(v.raw()?) } } catch { std.json.Bad { .. } => "" }
+}
+
 /// The members of a list, each as JSON or plain text.
 pub fn members(raw: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -80,41 +139,10 @@ pub fn App.short_path(s: App, path: str) -> str {
 pub fn App.talk_heard(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     let kind = v.str_or("kind", "")?
     if kind == "snapshot" {
-        let p = v.field("projection")?
-        let here_key = s.open_box_key()
-        if s.talk.thread != s.open || s.talk.thread_key != here_key { s.talk_leave() }
-        s.leash_shot_cur(p)?
-        s.talk.setup.runs = Map.new()
-        s.tries_shot(p)?
-        s.card_shot(p)?
-        s.talk.squeezes = Map.new()
-        s.allow_shot_cur(p)?
-        s.kid_shot_cur(p)?
-        s.repos_shot_cur(p)?
-        s.talk.facts = Map.new()
-        s.talk.cite.names = Map.new()
-        s.talk.queue = []
-        s.queue_shot()
-        s.talk.letters = Map.new()
-        s.talk.marks = []
-        s.talk.wakes = []
-        s.talk.rolls = false
-        if p.opt_field("checkpoints")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.hear_mark(m)? } } }
-        s.talk.steers = false
-        s.comp.pi = ""
-        if p.opt_field("providerSessions")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_session(x)? } } }
-        s.panel.helpers.all = []
-        s.talk.kin.rosters = Map.new()
-        s.talk.kin.dirty = true
-        s.talk.kin.provider = if p.opt_field("thread")? is .Some(x) { x.str_or("activeProviderThreadId", "")? } else { "" }
-        if p.opt_field("providerThreads")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_roster(x)? } } }
-        if p.opt_field("subagents")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.hear_helper(std.text.from_utf8_lossy(x.raw()?)) } } }
-        if p.opt_field("runtimeRequests")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { s.ask_heard(std.text.from_utf8_lossy(x.raw()?)) } } }
-        let runs = p.field("runs")?
-        while runs.next_elem()? is .Some(r) { s.hear_run(r)? }
-        if p.opt_field("messages")? is .Some(sent) { if sent.kind()? is .Array { while sent.next_elem()? is .Some(m) { if s.talk_waits(m.str_or("runId", "")?) { s.hear_letter(m)? } } } }
-        let list = p.field("turnItems")?
-        while list.next_elem()? is .Some(t) { s.hear_item(t)? }
+        // A member taken in passing is known to be sound; `Cursor.field` gives one that is checked again at every question.
+        let all = v
+        while all.next_field()? is .Some(f) { if member_name(f)? == "projection" { s.talk_shot(f.value)?; return } }
+        let _ = v.field("projection")?
         return
     }
     if kind != "event" { return }
@@ -135,6 +163,47 @@ pub fn App.talk_heard(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     else if what == "subagent.updated" { s.hear_helper(std.text.from_utf8_lossy(e.field("payload")?.raw()?)) }
     else if what == "message.updated" { s.hear_letter(e.field("payload")?)? }
     else if what == "run.updated" || what == "run.created" { s.hear_run(e.field("payload")?)? }
+}
+
+/// Everything the server says about a thread that is opened. `whole` is its projection, most of which is the items.
+priv fn App.talk_shot(mut s: App, whole: std.json.Cursor) fails { std.json.Bad } {
+    let x = Members.of(whole)?
+    let short = x.short_first()
+    let p = std.json.Cursor.new(short.view_of())
+    let here_key = s.open_box_key()
+    if s.talk.thread != s.open || s.talk.thread_key != here_key { s.talk_leave() }
+    s.leash_shot_cur(p)?
+    s.talk.setup.runs = Map.new()
+    s.tries_shot(p)?
+    s.card_shot(p)?
+    s.talk.squeezes = Map.new()
+    s.allow_shot_cur(p)?
+    s.kid_shot_cur(p)?
+    s.repos_shot_cur(p)?
+    s.talk.facts = Map.new()
+    s.talk.cite.names = Map.new()
+    s.talk.queue = []
+    s.queue_shot()
+    s.talk.letters = Map.new()
+    s.talk.marks = []
+    s.talk.wakes = []
+    s.talk.rolls = false
+    if x.get("checkpoints") is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.hear_mark(m)? } } }
+    s.talk.steers = false
+    s.comp.pi = ""
+    if x.get("providerSessions") is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.hear_session(m)? } } }
+    s.panel.helpers.all = []
+    s.talk.kin.rosters = Map.new()
+    s.talk.kin.dirty = true
+    s.talk.kin.provider = if x.get("thread") is .Some(t) { if t.kind()? is .Null { "" } else { t.str_or("activeProviderThreadId", "")? } } else { "" }
+    if x.get("providerThreads") is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.hear_roster(m)? } } }
+    if x.get("subagents") is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.hear_helper(std.text.from_utf8_lossy(m.raw()?)) } } }
+    if x.get("runtimeRequests") is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(m) { s.ask_heard(std.text.from_utf8_lossy(m.raw()?)) } } }
+    let .Some(runs) = x.get("runs") else { let _ = p.field("runs")?; return }
+    while runs.next_elem()? is .Some(r) { s.hear_run(r)? }
+    if x.get("messages") is .Some(sent) { if sent.kind()? is .Array { while sent.next_elem()? is .Some(m) { if s.talk_waits(m.str_or("runId", "")?) { s.hear_letter(m)? } } } }
+    let .Some(list) = x.get("turnItems") else { let _ = p.field("turnItems")?; return }
+    while list.next_elem()? is .Some(t) { s.hear_item(t)? }
 }
 
 /// Another thread was opened: what was typed as an answer or an edit stays behind.
@@ -237,14 +306,17 @@ pub fn App.inherited(mut s: App, p: std.json.Cursor) -> Vec<Item> fails { std.js
 
 pub fn App.hear_item(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
     let id = c.str_or("id", "")?
+    let kind = c.str_or("type", "")?
     let raw = std.text.from_utf8_lossy(c.raw()?)
+    let x = Members.of(c)?
     s.media_heard(raw)
-    s.allow_heard(raw)
-    s.squeeze_heard(raw)
-    if mcp_card(raw) { s.mcp_wants() }
-    if c.str_or("type", "")? == "assistant_message" { let m = c.str_or("messageId", "")?; if !m.is_empty() { s.talk.cite.names.insert(id.clone(), m) }; s.tries_reply(id, raw) }
-    if c.str_or("type", "")? == "user_message" { s.want_urls(raw); s.sender_heard(raw); let run = c.str_or("runId", "")?; for i in s.items { if i.run == run && i.kind == "user_message" { s.stale.push(i.id.clone()) } } }
-    if s.fact_of(raw) is .Some(f) { s.logo_note(raw); s.talk.facts.insert(id, f) }
+    // Each of these reads the item again, so only what has a say in it is asked.
+    if kind == "approval_request" { s.allow_heard(raw) }
+    if kind == "user_message" { s.squeeze_heard(raw) }
+    if x.get("mcpSignIn") is .Some(_) { if mcp_card(raw) { s.mcp_wants() } }
+    if kind == "assistant_message" { let m = c.str_or("messageId", "")?; if !m.is_empty() { s.talk.cite.names.insert(id.clone(), m) }; s.tries_reply(id, raw) }
+    if kind == "user_message" { s.want_urls(raw); s.sender_heard(raw); let run = c.str_or("runId", "")?; for i in s.items { if i.run == run && i.kind == "user_message" { s.stale.push(i.id.clone()) } } }
+    if s.fact_in(raw, x) is .Some(f) { s.logo_note(raw); s.talk.facts.insert(id, f) }
 }
 
 pub fn first_upper(t: str) -> str {
@@ -272,20 +344,37 @@ priv fn also(f: Option<Fact>, after: str, object: str) -> Option<Fact> {
 
 /// Reads an item. `.None` for the kinds the base draws itself.
 pub fn App.fact_of(s: App, raw: str) -> Option<Fact> {
-    let kind = field(raw, "type")
-    let status = field(raw, "status")
-    let title = field(raw, "title")
+    let x = try { Members.of(std.json.Cursor.new(raw))? } catch { std.json.Bad { .. } => Members { text: raw, at: [] } }
+    s.fact_in(raw, x)
+}
+
+priv fn App.fact_in(s: App, raw: str, x: Members) -> Option<Fact> {
+    let .Some(f) = s.fact_said(raw, x) else { return .None }
+    match x.field("type") {
+        "notification" => { f.hot.run = x.field("runId"); f.hot.outcome = x.field("outcome"); f.hot.source = field(x.inner("source"), "kind"); f.hot.sender = x.field("sourceRunId") },
+        "subagent" => { f.hot.child = x.field("childThreadId") },
+        "user_message" => { f.hot.steers = x.field("inputIntent").contains("steer") },
+        "error" => { f.hot.limited = field(x.inner("failure"), "class") == "usage_limit" },
+        _ => {},
+    }
+    .Some(f)
+}
+
+priv fn App.fact_said(s: App, raw: str, m: Members) -> Option<Fact> {
+    let kind = m.field("type")
+    let status = m.field("status")
+    let title = m.field("title")
     match kind {
         "assistant_message" => .None,
         "approval_request" => .None,
-        "user_message" => { if inner(raw, "attachments").len() > 2 || !inner(raw, "context").is_empty() || !inner(raw, "modelSwitch").is_empty() || field(raw, "inputIntent").contains("steer") || status == "failed" || !sender_of(raw).kind.is_empty() || inner(raw, "freshContext") == "true" || field(raw, "creationSource") == "provider" || raw.contains("](t3-c") { other(.Hidden, "", "", false, status, raw) } else { .None } },
+        "user_message" => { if m.inner("attachments").len() > 2 || !m.inner("context").is_empty() || !m.inner("modelSwitch").is_empty() || m.field("inputIntent").contains("steer") || status == "failed" || !sender_of(raw).kind.is_empty() || m.inner("freshContext") == "true" || m.field("creationSource") == "provider" || raw.contains("](t3-c") { other(.Hidden, "", "", false, status, raw) } else { .None } },
         "checkpoint" => other(.Hidden, "", "", false, status, raw),
         "run_interrupt_request" => other(.Hidden, "", "", false, status, raw),
         "command_execution" => {
-            let command = field(raw, "input")
+            let command = m.field("input")
             if command == "Preparing workspace" { return other(.Hidden, "", "", false, status, raw) }
             let state = tool_state(raw, status)
-            let what = field(raw, "description").trim().clone()
+            let what = m.field("description").trim().clone()
             let live = if what.is_empty() && !command.trim().is_empty() { cmd_live(command, state) } else { "" }
             if (state == "completed" || state == "idle") && cmd_failed(raw) { state = "failed" }
             let label = if !what.is_empty() { "${match state { "running" => "Running · ", "failed" => "Failed · ", "declined" => "Declined · ", "stopped" => "Stopped · ", _ => "" }}$what" }
@@ -296,11 +385,11 @@ pub fn App.fact_of(s: App, raw: str) -> Option<Fact> {
         },
         "file_change" => {
             let state = tool_state(raw, status)
-            let all = members(inner(raw, "changes"))
+            let all = members(m.inner("changes"))
             let paths: Vec<str> = []
             for x in all { let p = field(x, "path"); if !paths.contains(p) { paths.push(p) } }
-            if paths.is_empty() { paths.push(field(raw, "fileName")) }
-            let made = if all.is_empty() { field(raw, "operation") } else if all.len() > 1 { "" } else { match field(all[0], "operation") { "add" => "create", "added" => "create", "create" => "create", "modify" => "edit", "modified" => "edit", "update" => "edit", "edit" => "edit", _ => "" } }
+            if paths.is_empty() { paths.push(m.field("fileName")) }
+            let made = if all.is_empty() { m.field("operation") } else if all.len() > 1 { "" } else { match field(all[0], "operation") { "add" => "create", "added" => "create", "create" => "create", "modify" => "edit", "modified" => "edit", "update" => "edit", "edit" => "edit", _ => "" } }
             if made == "edit" && !all.is_empty() { let was = field(all[0], "oldPath"); if !was.is_empty() && was != paths[0] { made = "" } }
             let shown = s.short_path(paths[0])
             if made != "create" && made != "edit" {
@@ -317,41 +406,40 @@ pub fn App.fact_of(s: App, raw: str) -> Option<Fact> {
             work("square-pen", label, "edit", paths[0], state, raw)
         },
         "file_search" => {
-            let said = search_said(raw)
-            let glob = "Searched files ${field(raw, "pattern")}"
-            work("search", if !title.is_empty() { title } else if said.is_empty() { "Searched files" } else { said }, if !field(raw, "pattern").is_empty() && (title == glob || title.starts_with("$glob in ")) { "files" } else { "code" }, "", tool_state(raw, status), raw)
+            let glob = "Searched files ${m.field("pattern")}"
+            work("search", if !title.is_empty() { title } else { let said = search_said(raw); if said.is_empty() { "Searched files" } else { said } }, if !m.field("pattern").is_empty() && (title == glob || title.starts_with("$glob in ")) { "files" } else { "code" }, "", tool_state(raw, status), raw)
         },
         "web_search" => {
             let name = if title.is_empty() { "Web search" } else { title }
-            let words = std.text.join(members(inner(raw, "patterns")), ", ").trim().clone()
+            let words = std.text.join(members(m.inner("patterns")), ", ").trim().clone()
             also(work("globe", name, "web", "", tool_state(raw, status), raw), if words.is_empty() || words.contains("\n") { "" } else { words }, "")
         },
         "reasoning" => {
-            let running = status == "running" || inner(raw, "streaming") == "true"
-            let text = field(raw, "text")
+            let running = status == "running" || m.inner("streaming") == "true"
+            let text = m.field("text")
             // A thought nobody has read yet says nothing, and one that comes later says so.
-            if text.trim().is_empty() && inner(raw, "textOmitted") != "true" { return other(.Hidden, "", "", false, status, raw) }
+            if text.trim().is_empty() && m.inner("textOmitted") != "true" { return other(.Hidden, "", "", false, status, raw) }
             let said = thought_said(text)
             also(work("brain", if !said.is_empty() { said } else if running { "Thinking" } else { "Thought" }, "think", "", if running { "running" } else { "completed" }, raw), "", thought_now(text))
         },
-        "dynamic_tool" => s.fact_of_tool(raw, status, title),
+        "dynamic_tool" => s.fact_of_tool(raw, m, status, title),
         "thread_created" => {
             let f = other(.Work, "thread", "Created thread", false, status, raw)
             if f is .Some(x) { let y = x.clone(); y.action = "thread-create"; y.object = "?"; return .Some(y) }
             f
         },
         "notification" => {
-            let commands = field(inner(raw, "source"), "kind") == "command"
-            let done = field(raw, "outcome") == "completed"
-            let from = inner(raw, "source")
-            let y = Fact { sort: if commands && done { .Work } else { .Alone }, icon: notice_icon(field(raw, "outcome"), field(from, "kind")), tone: "text-foreground/80", label: field(raw, "summary"), after: "", action: "notice", object: std.text.join(members(inner(from, "taskIds")), "\n"), names: field(from, "childThreadId"), opens: !field(raw, "detail").is_empty(), status, raw: raw.clone() }
+            let commands = field(m.inner("source"), "kind") == "command"
+            let done = m.field("outcome") == "completed"
+            let from = m.inner("source")
+            let y = Fact { sort: if commands && done { .Work } else { .Alone }, icon: notice_icon(m.field("outcome"), field(from, "kind")), tone: "text-foreground/80", label: m.field("summary"), after: "", action: "notice", object: std.text.join(members(inner(from, "taskIds")), "\n"), names: field(from, "childThreadId"), opens: !m.field("detail").is_empty(), status, raw: raw.clone() }
             .Some(y)
         },
         "user_input_request" => {
             if status == "waiting" || status == "pending" { return work("message-circle", if title.is_empty() { "Input requested" } else { title }, "tool", "", "running", raw) }
-            let given = inner(raw, "questionAnswer")
+            let given = m.inner("questionAnswer")
             if given.is_empty() { return if status == "completed" { other(.Asked, "message-circle", "Input requested", false, status, raw) } else { other(.Alone, "message-circle", "Question dismissed", false, status, raw) } }
-            let asked = members(inner(raw, "questions"))
+            let asked = members(m.inner("questions"))
             let words: Vec<str> = []
             let said: Vec<str> = []
             for q in asked { words.push(field(q, "question")); let a = answer_text(inner(inner(given, "answers"), field(q, "id"))); if !a.is_empty() { said.push(a) } }
@@ -359,53 +447,53 @@ pub fn App.fact_of(s: App, raw: str) -> Option<Fact> {
             .Some(y)
         },
         "todo_list" => {
-            let steps = members(inner(raw, "steps"))
+            let steps = members(m.inner("steps"))
             let done: u64 = 0
             for x in steps { if field(x, "status") == "completed" { done += 1 } }
             let y = Fact { sort: .Alone, icon: "list-todo", tone: "", label: "Tasks $done/${steps.len()}${now_on(steps)}", after: "", action: "", object: "", names: "", opens: !steps.is_empty(), status, raw: raw.clone() }
             .Some(y)
         },
-        "proposed_plan" => other(.Plan, "", plan_title(field(raw, "markdown")), false, status, raw),
+        "proposed_plan" => other(.Plan, "", plan_title(m.field("markdown")), false, status, raw),
         "system_notice" => {
-            let warns = field(raw, "level") == "warning" || field(raw, "level") == "error"
-            .Some(Fact { sort: .Alone, icon: if field(raw, "level") == "info" { "zap" } else { "circle-alert" }, tone: if warns { "font-medium text-warning-foreground" } else { "text-foreground/80" }, label: field(raw, "message"), after: "", action: "", object: "", names: "", opens: false, status, raw: raw.clone() })
+            let warns = m.field("level") == "warning" || m.field("level") == "error"
+            .Some(Fact { sort: .Alone, icon: if m.field("level") == "info" { "zap" } else { "circle-alert" }, tone: if warns { "font-medium text-warning-foreground" } else { "text-foreground/80" }, label: m.field("message"), after: "", action: "", object: "", names: "", opens: false, status, raw: raw.clone() })
         },
         "error" => {
-            let retry = inner(raw, "retry")
+            let retry = m.inner("retry")
             if !retry.is_empty() {
-                let said = retry_said(status, retry, field(inner(raw, "failure"), "class"))
+                let said = retry_said(status, retry, field(m.inner("failure"), "class"))
                 return if status == "failed" { other(.Alone, "circle-alert", said, false, "failed", raw) } else { work("hammer", said, "retry", "", tool_state(raw, status), raw) }
             }
-            let limit = field(inner(raw, "failure"), "class") == "usage_limit"
+            let limit = field(m.inner("failure"), "class") == "usage_limit"
             other(.Alone, "circle-alert", if limit { "Usage limit reached" } else if !title.is_empty() { title } else { "Provider error" }, false, "failed", raw)
         },
         "compaction" => other(.Alone, "minimize-2", match tool_state(raw, status) { "running" => "Compacting context", "failed" => "Context compaction failed", "stopped" => "Context compaction stopped", "declined" => "Context compaction stopped", _ => "Context compacted" }, false, status, raw),
         "run_interrupt_result" => other(.Event, "circle-stop", "Run interrupted", false, status, raw),
         "handoff" => other(.Event, "arrow-right-left", "Context handoff", false, status, raw),
         "fork" => other(.Event, "git-fork", "Forked from conversation", false, status, raw),
-        "subagent" => also(other(.Agent, "bot", helper_name(title), false, status, raw), "", field(raw, "subagentId")),
-        "secret_request" => other(.Event, "key-round", field(raw, "label"), false, field(raw, "secretStatus"), raw),
-        "link_request" => other(.Event, "link", "Link a machine to this environment", false, field(raw, "linkStatus"), raw),
-        "handoff_request" => other(.Event, "arrow-right-left", "Move this thread to another machine?", false, field(raw, "handoffStatus"), raw),
-        "feedback_request" => other(.Event, "message-square-warning", field(inner(raw, "preview"), "title"), false, field(raw, "feedbackStatus"), raw),
+        "subagent" => also(other(.Agent, "bot", helper_name(title), false, status, raw), "", m.field("subagentId")),
+        "secret_request" => other(.Event, "key-round", m.field("label"), false, m.field("secretStatus"), raw),
+        "link_request" => other(.Event, "link", "Link a machine to this environment", false, m.field("linkStatus"), raw),
+        "handoff_request" => other(.Event, "arrow-right-left", "Move this thread to another machine?", false, m.field("handoffStatus"), raw),
+        "feedback_request" => other(.Event, "message-square-warning", field(m.inner("preview"), "title"), false, m.field("feedbackStatus"), raw),
         // A kind this client does not know still says that something happened.
         _ => { let y = Fact { sort: .Alone, icon: "circle-dot", tone: "", label: if title.is_empty() { first_upper(kind.replace("_", " ")) } else { title }, after: "", action: "", object: "", names: "", opens: false, status, raw: raw.clone() }; .Some(y) },
     }
 }
 
-priv fn App.fact_of_tool(s: App, raw: str, said: str, title: str) -> Option<Fact> {
+priv fn App.fact_of_tool(s: App, raw: str, x: Members, said: str, title: str) -> Option<Fact> {
     let status = tool_state(raw, said)
-    let name = field(raw, "toolName")
+    let name = x.field("toolName")
     if status == "completed" && home_widget_in(raw) { return .Some(Fact { sort: .Alone, icon: "layout-grid", tone: "", label: "Home Screen widget", after: "", action: "widget", object: "", names: "", opens: false, status, raw: raw.clone() }) }
     if status == "completed" { if page_fact(raw, status) is .Some(f) { return .Some(f) } }
     if tw_fact(if name.is_empty() { title } else { name }, status, raw) is .Some(f) { return .Some(f) }
-    let given = inner(raw, "input")
+    let given = x.inner("input")
     let low = if name.contains("__") || name.contains(".") || name.contains("/") { "" } else { lower(name).replace("_", "").replace("-", "").replace(" ", "") }
     let label = first_upper(tw_heading(if !title.is_empty() { title } else if name.is_empty() { "Tool" } else { name }))
-    let from = inner(raw, "toolSource")
+    let from = x.inner("toolSource")
     let source = field(from, "name")
     let kind = field(from, "kind")
-    let surface = field(raw, "toolSurface")
+    let surface = x.field("toolSurface")
     let icon = "wrench"
     let scripted = name == "js" || name == "cua_repl.js" || name == "node_repl.js"
     if scripted {
@@ -421,10 +509,10 @@ priv fn App.fact_of_tool(s: App, raw: str, said: str, title: str) -> Option<Fact
     if name == "Skill" && !field(given, "skill").trim().is_empty() { label = "Skill: ${field(given, "skill").trim()}" }
     let act = "tool"
     let object = ""
-    if low == "read" || low == "readfile" || !field(raw, "viewedImagePath").is_empty() {
+    if low == "read" || low == "readfile" || !x.field("viewedImagePath").is_empty() {
         act = "read"
         let paths = given_paths("{\"input\":${if given.is_empty() { "null" } else { given }}}")
-        if paths.is_empty() { if field(raw, "viewedImagePath").is_empty() { label = "Read file" } }
+        if paths.is_empty() { if x.field("viewedImagePath").is_empty() { label = "Read file" } }
         else { label = "Read ${s.near_path(paths[0])}${if paths.len() > 1 { " +${paths.len() - 1} more" } else { "" }}" }
         object = std.text.join(paths, "\n")
         if icon == "wrench" { icon = "eye" }
@@ -517,7 +605,7 @@ pub fn App.resumable(s: App) -> str {
     if at == std.u64.MAX { return "" }
     if s.runs[at].status == "interrupted" { return run }
     if s.runs[at].status != "failed" { return "" }
-    for i in s.items { if i.run == run && i.kind == "error" && s.talk.facts.get_view(i.id) is .Some(f) { if field(inner(f.raw, "failure"), "class") == "usage_limit" { return run } } }
+    for i in s.items { if i.run == run && i.kind == "error" && s.talk.facts.get_view(i.id) is .Some(f) { if f.hot.limited { return run } } }
     ""
 }
 

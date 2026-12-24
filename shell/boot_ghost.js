@@ -26,6 +26,9 @@
           if (/^on/i.test(a.name) || a.name === 'data-act' || a.name === 'data-id' || a.name === 'data-menu') el.removeAttribute(a.name)
         }
       })
+      // A sheet that was open is not when the page comes back.
+      clone.querySelectorAll('[data-slot="sidebar"][data-mobile]').forEach(n => { for (const k of ['data-mobile', 'role', 'aria-modal', 'aria-label']) n.removeAttribute(k) })
+      clone.querySelectorAll('[data-slot="sheet-backdrop"]').forEach(n => n.remove()); clone.removeAttribute('data-sidebar-sheet')
       const html = clone.outerHTML
       if (html.length > 98304) return
       sessionStorage.setItem(KEY, JSON.stringify({ t: Date.now(), dark: document.documentElement.classList.contains('dark'), html }))

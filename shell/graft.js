@@ -2,9 +2,9 @@
 import { extra } from './main.js'
 const app = window.bloodCode, KEPT = 'blood:graft', kept = () => { try { return JSON.parse(localStorage.getItem(KEPT)) } catch { return null } }, find = s => document.querySelector(s)
 const css = new CSSStyleSheet(); document.adoptedStyleSheets.push(css); css.replaceSync(`
-[data-r=graft]{position:fixed;z-index:140;left:50%;top:4rem;translate:-50% 0;max-width:min(36rem,calc(100vw - 2rem));-webkit-app-region:no-drag}
-[data-r=graft]:has([data-graft-box]){position:static;translate:none}[data-graft-box]{z-index:140}
-body:has([data-r=notice]>*) [data-r=graft]{top:7.25rem}
+[data-graft]{position:fixed;z-index:140;left:50%;top:4rem;translate:-50% 0;max-width:min(36rem,calc(100vw - 2rem))}
+[data-r=notice]:not(:empty)~[data-r=graft]>[data-graft]{top:7.25rem}
+[data-r=graft]{-webkit-app-region:no-drag}[data-graft-box]{z-index:140}
 [data-graft]>i{flex:none;width:9px;height:9px;border-radius:50%;background:oklch(.64 .23 24)}[data-graft=off]>i,[data-graft=wait]>i{background:oklch(.78 .16 75)}
 [data-graft-box] :is(textarea,input){display:block;width:100%;margin:8px 0;padding:8px 10px;resize:none;border-radius:8px;border:1px solid var(--input);background:var(--background);color:var(--foreground);line-height:1.45}
 [data-graft-box] :is(textarea,input,button):focus-visible{outline:2px solid var(--ring);outline-offset:0}[data-graft-box] ::placeholder{color:var(--placeholder)}

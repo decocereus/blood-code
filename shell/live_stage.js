@@ -135,7 +135,7 @@ let ride, from = [innerWidth / 2, innerHeight / 2]
 addEventListener('pointerdown', e => { from = [e.clientX, e.clientY]; ride = null }, true); addEventListener('keydown', () => { ride = null }, true)
 async function travel(out_) {
   if (still() || document.hidden) return; if (!gpu) { await wake(); if (!gpu) return }
-  const mine = ride = { t: performance.now() }, m = find('main:not([style*="display:none"])')?.getBoundingClientRect() ?? { x: 0, y: 0, width: innerWidth, height: innerHeight }, x0 = 0, c = top(), w = innerWidth, h = innerHeight; c.style.left = c.style.top = '0'; c.style.zIndex = 70
+  const mine = ride = { t: performance.now() }, m = find('main:not([style*="display:none"]),[data-set-pane]')?.getBoundingClientRect() ?? { x: 0, y: 0, width: innerWidth, height: innerHeight }, x0 = 0, c = top(), w = innerWidth, h = innerHeight; c.style.left = c.style.top = '0'; c.style.zIndex = 70
   const p = pipe('ride', 'all', 'ride', 'triangle-list', [{ format: gpu.format }]), mid = [m.x + m.width / 2, m.y + m.height / 2]; let group
   const go = t => {
     const k = Math.min(1, (t - mine.t) / 330); if (ride !== mine || k >= 1) { if (ride === mine || !ride) { veil(false); c.style.zIndex = ''; ride = null } return }

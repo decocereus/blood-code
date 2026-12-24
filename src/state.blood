@@ -9,7 +9,10 @@ pub struct Project { id: str, title: str, root: str, icon: Icon, pinned: bool, h
 
 /// Which repository a project is, when the server has found that out.
 pub fn Project.learn(mut p: Project, c: std.json.Cursor) fails { std.json.Bad } {
-    let .Some(r) = c.opt_field("repositoryIdentity")? else { return }
+    if c.opt_field("repositoryIdentity")? is .Some(r) { p.found(r)? }
+}
+
+priv fn Project.found(mut p: Project, r: std.json.Cursor) fails { std.json.Bad } {
     if !(r.kind()? is .Object) { return }
     p.key = r.str_or("canonicalKey", "")?
     p.tag = r.str_or("displayName", "")?
@@ -58,10 +61,27 @@ pub fn text(c: std.json.Cursor, key: str, mut into: str) fails { std.json.Bad } 
     if v.kind()? is .Str { into = v.as_str()? } else { into = "" }
 }
 
-priv fn when(c: std.json.Cursor, key: str, mut into: i64) fails { std.json.Bad } {
-    let .Some(v) = c.get_field(key)? else { return }
-    into = if v.kind()? is .Str { iso_ms(v.as_str()?) } else { 0 }
+// `Cursor.field` starts at the first member each time it is asked. What has many fields is walked once instead, and each
+// member is taken by its name. The server writes no name twice.
+
+/// What a member is called. Only a name with an escape in it needs decoding.
+pub fn member_name(f: std.json.Field) -> str fails { std.json.Bad } {
+    let name = std.text.from_utf8_lossy(f.key_raw)
+    if name.contains("\\") { std.json.decode<str>("\"$name\"")? } else { name }
 }
+
+/// Text, and empty for anything else.
+priv fn text_in(v: std.json.Cursor) -> str fails { std.json.Bad } { if v.kind()? is .Str { v.as_str()? } else { "" } }
+
+/// Text, and empty for null. Anything else is refused.
+priv fn text_or_null(v: std.json.Cursor) -> str fails { std.json.Bad } { if v.kind()? is .Null { "" } else { v.as_str()? } }
+
+priv fn time_in(v: std.json.Cursor) -> i64 fails { std.json.Bad } { if v.kind()? is .Str { iso_ms(v.as_str()?) } else { 0 } }
+
+/// An object as the server wrote it, and empty for anything else.
+priv fn object_in(v: std.json.Cursor) -> str fails { std.json.Bad } { if v.kind()? is .Object { std.text.from_utf8_lossy(v.raw()?) } else { "" } }
+
+priv fn text_is(v: std.json.Cursor, want: str) -> bool fails { std.json.Bad } { v.kind()? is .Str && v.as_str()? == want }
 
 priv fn read_icon(c: std.json.Cursor) -> Icon fails { std.json.Bad } {
     let i = Icon.none()
@@ -74,9 +94,25 @@ priv fn read_icon(c: std.json.Cursor) -> Icon fails { std.json.Bad } {
 }
 
 pub fn read_project(c: std.json.Cursor) -> Project fails { std.json.Bad } {
-    let icon: Icon = if c.opt_field("projectIcon")? is .Some(i) { read_icon(i)? } else { Icon.none() }
-    let p = Project { id: c.str_or("id", "")?, title: c.str_or("title", "")?, root: c.str_or("workspaceRoot", "")?, icon, pinned: !c.str_or("pinnedAt", "")?.is_empty(), host: "", raw: std.text.from_utf8_lossy(c.raw()?), archived: !c.str_or("archivedAt", "")?.is_empty(), custom: c.bool_or("hasCustomTitle", false)?, key: "", tag: "", name: "", top: "", made: iso_ms(c.str_or("createdAt", "")?), touched: iso_ms(c.str_or("updatedAt", "")?), favicon: c.str_or("faviconPath", "")?, face: "", lent: Icon.none() }
-    p.learn(c)?
+    let p = Project { raw: std.text.from_utf8_lossy(c.raw()?), ..Project.default() }
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let v = f.value
+        match member_name(f)? {
+            "id" => { p.id = text_or_null(v)? },
+            "title" => { p.title = text_or_null(v)? },
+            "hasCustomTitle" => { p.custom = !(v.kind()? is .Null) && v.as_bool()? },
+            "workspaceRoot" => { p.root = text_or_null(v)? },
+            "repositoryIdentity" => { p.found(v)? },
+            "faviconPath" => { p.favicon = text_or_null(v)? },
+            "projectIcon" => { p.icon = read_icon(v)? },
+            "pinnedAt" => { p.pinned = !text_or_null(v)?.is_empty() },
+            "archivedAt" => { p.archived = !text_or_null(v)?.is_empty() },
+            "createdAt" => { p.made = iso_ms(text_or_null(v)?) },
+            "updatedAt" => { p.touched = iso_ms(text_or_null(v)?) },
+            _ => {},
+        }
+    }
     p
 }
 
@@ -87,67 +123,105 @@ priv fn read_picks(o: std.json.Cursor) -> Vec<SeekPick> fails { std.json.Bad } {
 }
 
 /// Reads the fields that are there, so the same function takes a whole thread and a patch.
+/// It fills `word`, `woe` and `facts` as `Word.read`, `Woe.read` and `Facts.read` do, which would each walk the thread again.
 pub fn Thread.read(mut t: Thread, c: std.json.Cursor) fails { std.json.Bad } {
-    text(c, "projectId", mut t.project)?
-    t.word.read(c)?
-    t.woe.read(c)?
-    t.facts.read(c)?
-    text(c, "title", mut t.title)?
-    text(c, "creationSource", mut t.maker)?
-    text(c, "providerInstanceId", mut t.agent)?
-    text(c, "runtimeMode", mut t.access)?
-    text(c, "branch", mut t.branch)?
-    text(c, "worktreePath", mut t.worktree)?
-    text(c, "status", mut t.status)?
-    text(c, "activeRunId", mut t.run)?
-    text(c, "pinOrderKey", mut t.pin_key)?
-    text(c, "activeOrderKey", mut t.active_key)?
-    when(c, "createdAt", mut t.created)?
-    when(c, "updatedAt", mut t.updated)?
-    when(c, "unsettledAt", mut t.unsettled)?
-    when(c, "activeOrderAt", mut t.moved)?
-    when(c, "settledAt", mut t.settled_at)?
-    when(c, "snoozedUntil", mut t.snoozed_until)?
-    when(c, "lastVisitedAt", mut t.visited)?
-    when(c, "latestUserMessageAt", mut t.said)?
-    when(c, "latestRunRequestedAt", mut t.asked)?
-    when(c, "latestRunStartedAt", mut t.started)?
-    when(c, "latestRunCompletedAt", mut t.finished)?
-    let at: i64 = if t.pinned { 1 } else { 0 }
-    when(c, "pinnedAt", mut at)?
-    t.pinned = at != 0
-    at = if t.archived { 1 } else { 0 }
-    when(c, "archivedAt", mut at)?
-    t.archived = at != 0
-    if c.get_field("settledOverride")? is .Some(v) { t.settled = v.kind()? is .Str && v.as_str()? == "settled" }
-    if c.opt_field("modelSelection")? is .Some(m) {
-        text(m, "model", mut t.model)?
-        text(m, "instanceId", mut t.agent)?
-        t.effort = ""
-        if m.opt_field("options")? is .Some(o) {
-            if o.kind()? is .Array { while o.next_elem()? is .Some(x) { if x.str_or("id", "")? == "reasoningEffort" || x.str_or("id", "")? == "effort" { text(x, "value", mut t.effort)? } } } else { text(o, "effort", mut t.effort)?; text(o, "reasoningEffort", mut t.effort)? }
-        }
-        t.selection = std.text.from_utf8_lossy(m.raw()?)
-    }
-    if c.get_field("titleRegeneration")? is .Some(v) { t.titling = !(v.kind()? is .Null) }
-    if c.opt_field("lastTitleRegeneration")? is .Some(v) { if v.kind()? is .Object { t.retitled = "${v.str_or("requestId", "")?}\t${v.str_or("status", "")?}\t${v.str_or("message", "")?}" } }
-    if c.get_field("autoSettleDisabledAt")? is .Some(v) { t.stays = !(v.kind()? is .Null) }
-    when(c, "latestUserAuthoredMessageAt", mut t.wrote)?
-    if t.wrote == 0 && c.get_field("latestUserAuthoredMessageAt")? is .Some(_) { t.wrote = -1 }
-    if c.opt_field("opens")? is .Some(o) { if o.kind()? is .Object { t.looked = o.f64_or("openedAt", 0.0)?.to_i64(); t.picks = read_picks(o)?; t.opens = o.f64_or("score", 0.0)?; t.opened = o.f64_or("scoredAt", o.f64_or("openedAt", 0.0)?)?.to_i64() } }
-    if c.opt_field("lineage")? is .Some(l) { text(l, "relationshipToParent", mut t.relation)?; text(l, "parentThreadId", mut t.parent)?; if l.bool_or("sideChat", false)? { t.relation = "side" } }
-    if c.get_field("pendingRuntimeRequest")? is .Some(r) { t.request = if r.kind()? is .Object { r.str_or("kind", "approval")? } else { "" } }
-    t.guests = c.i64_or("pendingGuestMessageCount", t.guests)?
-    if c.get_field("pendingBackgroundTasks")? is .Some(v) { t.pending = if v.kind()? is .Array { std.text.from_utf8_lossy(v.raw()?) } else { "" }; if t.pending == "[]" { t.pending = "" } }
-    if c.get_field("goal")? is .Some(v) { t.goal = if v.kind()? is .Object { std.text.from_utf8_lossy(v.raw()?) } else { "" } }
-    t.waits = c.bool_or("blockedOnThreadWait", t.waits)?
-    t.plan = c.bool_or("hasActionableProposedPlan", t.plan)?
-    if c.get_field("group")? is .Some(g) {
-        t.group = ""
-        if g.kind()? is .Object {
-            text(g, "id", mut t.group)?
-            text(g, "name", mut t.group_name)?
-            t.group_icon = if g.opt_field("icon")? is .Some(i) { read_icon(i)? } else { Icon.none() }
+    // The agent the model was chosen with counts, wherever it stands.
+    let chosen = false
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let v = f.value
+        match member_name(f)? {
+            "projectId" => { t.project = text_in(v)? },
+            "title" => { t.title = text_in(v)? },
+            "creationSource" => { t.maker = text_in(v)?; t.facts.native = t.maker == "provider" },
+            "providerInstanceId" => { if !chosen { t.agent = text_in(v)? } },
+            "runtimeMode" => { t.access = text_in(v)? },
+            "interactionMode" => { t.facts.planning = text_is(v, "plan")? },
+            "branch" => { t.branch = text_in(v)? },
+            "worktreePath" => { t.worktree = text_in(v)? },
+            "status" => { t.status = text_in(v)? },
+            "pinOrderKey" => { t.pin_key = text_in(v)? },
+            "activeOrderKey" => { t.active_key = text_in(v)? },
+            "createdAt" => { t.created = time_in(v)? },
+            "updatedAt" => { t.updated = time_in(v)? },
+            "unsettledAt" => { t.unsettled = time_in(v)? },
+            "activeOrderAt" => { t.moved = time_in(v)? },
+            "settledAt" => { t.settled_at = time_in(v)? },
+            "snoozedUntil" => { t.snoozed_until = time_in(v)? },
+            "snoozedAt" => { t.facts.snoozed_at = time_in(v)? },
+            "lastVisitedAt" => { t.visited = time_in(v)? },
+            "pinnedAt" => { t.pinned = time_in(v)? != 0 },
+            "archivedAt" => { t.archived = time_in(v)? != 0 },
+            "settledOverride" => { t.settled = text_is(v, "settled")? },
+            "autoSettleDisabledAt" => { t.stays = !(v.kind()? is .Null) },
+            "titleRegeneration" => { t.titling = !(v.kind()? is .Null) },
+            "lastTitleRegeneration" => { if v.kind()? is .Object { t.retitled = "${v.str_or("requestId", "")?}\t${v.str_or("status", "")?}\t${v.str_or("message", "")?}" } },
+            "modelSelection" => {
+                if v.kind()? is .Null { continue }
+                text(v, "model", mut t.model)?
+                if v.get_field("instanceId")? is .Some(a) { t.agent = text_in(a)?; chosen = true }
+                t.effort = ""
+                if v.opt_field("options")? is .Some(o) {
+                    if o.kind()? is .Array { while o.next_elem()? is .Some(x) { let id = x.str_or("id", "")?; if id == "reasoningEffort" || id == "effort" { text(x, "value", mut t.effort)? } } } else { text(o, "effort", mut t.effort)?; text(o, "reasoningEffort", mut t.effort)? }
+                }
+                t.selection = std.text.from_utf8_lossy(v.raw()?)
+            },
+            "lineage" => { if !(v.kind()? is .Null) { text(v, "relationshipToParent", mut t.relation)?; text(v, "parentThreadId", mut t.parent)?; if v.bool_or("sideChat", false)? { t.relation = "side" } } },
+            "delegatedFrom" => {
+                t.woe.from = object_in(v)?
+                t.facts.from = if t.woe.from.is_empty() { "" } else { "${v.str_or("environmentId", "")?}\t${v.str_or("threadId", "")?}" }
+            },
+            "linkOrigin" => { t.woe.origin = object_in(v)? },
+            "handoff" => { t.woe.handoff = object_in(v)? },
+            "limitRecovery" => { t.woe.recovery = object_in(v)? },
+            "providerInstanceHistory" => { t.woe.agents = if v.kind()? is .Array { std.text.from_utf8_lossy(v.raw()?) } else { "" } },
+            "activeRunId" => { t.run = text_in(v)? },
+            "latestRunId" => { t.woe.latest = text_in(v)? },
+            "latestRunRequestedAt" => { t.asked = time_in(v)? },
+            "latestRunStartedAt" => { t.started = time_in(v)? },
+            "latestRunCompletedAt" => { t.finished = time_in(v)? },
+            "latestRunQuiet" => { if !(v.kind()? is .Null) { t.facts.quiet = v.as_bool()? } },
+            "activityRunStatus" => { t.facts.ran = if v.kind()? is .Str { v.as_str()? } else { "-" } },
+            "activityRunStartedAt" => { t.facts.ran_at = time_in(v)?; t.facts.dated = true },
+            "blockedOnThreadWait" => { if !(v.kind()? is .Null) { t.waits = v.as_bool()? } },
+            "hasActionableProposedPlan" => { if !(v.kind()? is .Null) { t.plan = v.as_bool()? } },
+            "lastError" => { t.woe.error = text_or_null(v)?; t.word.error = t.woe.error.clone() },
+            "lastErrorClass" => { t.woe.class = text_in(v)? },
+            "lastErrorCode" => { t.woe.code = text_in(v)? },
+            "usageLimitResetAt" => { t.woe.reset = text_in(v)? },
+            "pendingRuntimeRequest" => {
+                let asks = v.kind()? is .Object
+                t.request = if asks { v.str_or("kind", "approval")? } else { "" }
+                t.word.ask = if asks { v.str_or("id", "")? } else { "" }
+                t.word.asked = if asks { iso_ms(v.str_or("createdAt", "")?) } else { 0 }
+                t.facts.only = asks && v.bool_or("userOnly", false)?
+            },
+            "pendingGuestMessageCount" => { if !(v.kind()? is .Null) { t.guests = v.as_i64()? } },
+            "pendingBackgroundTasks" => {
+                t.pending = if v.kind()? is .Array { std.text.from_utf8_lossy(v.raw()?) } else { "" }
+                if t.pending == "[]" { t.pending = "" }
+                t.facts.act_at = 0
+                if !t.pending.is_empty() { while v.next_elem()? is .Some(x) { if x.bool_or("needsUserAction", false)? { let at = iso_ms(x.str_or("needsUserActionAt", "")?); if at > t.facts.act_at { t.facts.act_at = at } } } }
+            },
+            "goal" => { t.goal = object_in(v)? },
+            "itemCount" => { if !(v.kind()? is .Null) { t.word.count = v.as_i64()? } },
+            "latestVisibleMessage" => {
+                let spoke = v.kind()? is .Object
+                t.word.said = if spoke { v.str_or("text", "")? } else { "" }
+                t.word.by = if spoke { v.str_or("role", "")? } else { "" }
+            },
+            "latestUserMessageAt" => { t.said = time_in(v)? },
+            "latestUserAuthoredMessageAt" => { t.wrote = time_in(v)?; if t.wrote == 0 { t.wrote = -1 } },
+            "opens" => { if v.kind()? is .Object { t.looked = v.f64_or("openedAt", 0.0)?.to_i64(); t.picks = read_picks(v)?; t.opens = v.f64_or("score", 0.0)?; t.opened = v.f64_or("scoredAt", v.f64_or("openedAt", 0.0)?)?.to_i64() } },
+            "group" => {
+                t.group = ""
+                if v.kind()? is .Object {
+                    text(v, "id", mut t.group)?
+                    text(v, "name", mut t.group_name)?
+                    t.group_icon = if v.opt_field("icon")? is .Some(i) { read_icon(i)? } else { Icon.none() }
+                }
+            },
+            _ => {},
         }
     }
 }
@@ -237,30 +311,61 @@ pub fn order_by(threads: Vec<Thread>, now: i64, want: Shelf, rule: Rule) -> Vec<
 
 /// The fields a row needs, from any kind of turn item.
 pub fn read_item(c: std.json.Cursor) -> Item fails { std.json.Bad } {
-    let i = Item { id: c.str_or("id", "")?, run: "", kind: c.str_or("type", "")?, title: "", text: "", input: "", output: "", status: c.str_or("status", "")?, request: "", live: false, order: 0, at: 0, end: 0, drawn: 0 }
-    text(c, "runId", mut i.run)?
-    text(c, "title", mut i.title)?
-    text(c, "text", mut i.text)?
-    when(c, "startedAt", mut i.at)?
-    when(c, "completedAt", mut i.end)?
-    i.live = c.bool_or("streaming", false)?
-    i.order = c.i64_or("ordinal", 0)?
+    let i = Item { id: "", run: "", kind: "", title: "", text: "", input: "", output: "", status: "", request: "", live: false, order: 0, at: 0, end: 0, drawn: 0 }
+    // What only some kinds have. The kind comes before it, or is not known yet.
+    let (request, about, tool, given) = ("", "", "", "")
+    let asks: Option<str> = .None
+    let prompt: Option<str> = .None
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let v = f.value
+        match member_name(f)? {
+            "id" => { i.id = text_or_null(v)? },
+            "type" => { i.kind = text_or_null(v)? },
+            "status" => { i.status = text_or_null(v)? },
+            "runId" => { i.run = text_in(v)? },
+            "title" => { i.title = text_in(v)? },
+            "text" => { i.text = text_in(v)? },
+            "startedAt" => { i.at = time_in(v)? },
+            "completedAt" => { i.end = time_in(v)? },
+            "streaming" => { i.live = !(v.kind()? is .Null) && v.as_bool()? },
+            "ordinal" => { i.order = if v.kind()? is .Null { 0 } else { v.as_i64()? } },
+            "requestId" => { request = text_in(v)? },
+            "requestKind" => { asks = .Some(text_in(v)?) },
+            "prompt" => { if i.kind.is_empty() || i.kind == "approval_request" { prompt = .Some(text_in(v)?) } },
+            "description" => { about = text_in(v)? },
+            "toolName" => { tool = text_in(v)? },
+            "input" => { given = match v.kind()? { .Null => "", .Str => v.as_str()?, _ => std.text.from_utf8_lossy(v.raw()?) } },
+            _ => {},
+        }
+    }
     if i.kind == "approval_request" {
-        text(c, "requestId", mut i.request)?
-        text(c, "requestKind", mut i.title)?
-        text(c, "prompt", mut i.text)?
+        i.request = request
+        if asks is .Some(k) { i.title = k.clone() }
+        if prompt is .Some(p) { i.text = p.clone() }
         return i
     }
-    if i.kind == "command_execution" && i.title.is_empty() { text(c, "description", mut i.title)? }
-    if i.kind == "dynamic_tool" && i.title.is_empty() { text(c, "toolName", mut i.title)? }
-    if c.opt_field("input")? is .Some(v) { i.input = if v.kind()? is .Str { v.as_str()? } else { std.text.from_utf8_lossy(v.raw()?) } }
+    if i.kind == "command_execution" && i.title.is_empty() { i.title = about }
+    if i.kind == "dynamic_tool" && i.title.is_empty() { i.title = tool }
+    i.input = given
     i
 }
 
 pub fn read_run(c: std.json.Cursor) -> Run fails { std.json.Bad } {
-    let r = Run { id: c.str_or("id", "")?, status: c.str_or("status", "")?, started: 0, finished: 0 }
-    when(c, "startedAt", mut r.started)?
-    if r.started == 0 { when(c, "requestedAt", mut r.started)? }
-    when(c, "completedAt", mut r.finished)?
+    let r = Run { id: "", status: "", started: 0, finished: 0 }
+    let asked: i64 = 0
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let v = f.value
+        match member_name(f)? {
+            "id" => { r.id = text_or_null(v)? },
+            "status" => { r.status = text_or_null(v)? },
+            "requestedAt" => { asked = time_in(v)? },
+            "startedAt" => { r.started = time_in(v)? },
+            "completedAt" => { r.finished = time_in(v)? },
+            _ => {},
+        }
+    }
+    if r.started == 0 { r.started = asked }
     r
 }

@@ -10,9 +10,9 @@ const pen = document.createElement('canvas').getContext('2d', { willReadFrequent
 const hex = c => { pen.clearRect(0, 0, 1, 1); pen.fillStyle = '#0000'; pen.fillStyle = c; pen.fillRect(0, 0, 1, 1); const [r, g, b, a] = pen.getImageData(0, 0, 1, 1).data; return '#' + [r, g, b, ...(a < 255 ? [a] : [])].map(n => n.toString(16).padStart(2, '0')).join('') }
 let seen = ''
 const look = names => {
-  const probe = document.createElement('i'), hues = {}; probe.style.display = 'none'; document.body.append(probe)
-  for (const n of new Set(names.split(' '))) { probe.style.color = `var(--${n})`; hues[n] = hex(getComputedStyle(probe).color) } probe.remove()
-  const css = getComputedStyle(root), now = JSON.stringify({ dark: root.classList.contains('dark'), mac, hues, fonts: css.getPropertyValue('--font-sans') + css.getPropertyValue('--font-mono') }); if (now === seen) return
+  // One reading of the page's own values: an element that wore each colour in turn had the whole page styled again for every one.
+  const css = getComputedStyle(document.body), hues = {}; for (const n of new Set(names.split(' '))) hues[n] = hex(css.getPropertyValue('--' + n).trim() || css.color)
+  const now = JSON.stringify({ dark: root.classList.contains('dark'), mac, hues, fonts: css.getPropertyValue('--font-sans') + css.getPropertyValue('--font-mono') }); if (now === seen) return
   seen = now; say('look', '', now)
 }
 let due

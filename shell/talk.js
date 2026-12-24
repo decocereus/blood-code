@@ -33,10 +33,9 @@ let base = ''
 const look = () => {
   due = 0; if (base !== extra.base()) app.event('talk-base', '', base = extra.base()); const s = scroller(), list = rows(); if (!s || !list) return
   if (stay !== undefined) { s.scrollTop = s.scrollHeight - stay; stay = undefined }
-  const top = s.getBoundingClientRect(), turns = [...list.querySelectorAll('[data-message-role=user]')]
-  let a = -1, b = -1; turns.forEach((e, i) => { const r = e.getBoundingClientRect(), end = turns[i + 1]?.getBoundingClientRect().top ?? list.getBoundingClientRect().bottom; if (end > top.top + 52 && r.top < top.bottom - 140) { if (a < 0) a = i; b = i } })
+  const top = s.getBoundingClientRect(), turns = Array.from(list.querySelectorAll('[data-message-role=user]'), e => e.getBoundingClientRect()), last = list.getBoundingClientRect().bottom
+  let a = -1, b = -1, now = -1; turns.forEach((r, i) => { if (r.top >= top.bottom - 140) return; if ((turns[i + 1]?.top ?? last) > top.top + 52) { if (a < 0) a = i; b = i } if (now < 0 || turns[now].bottom <= top.top + 52) now = i })
   const lane = list.querySelector('.chat-content-lane'), left = lane ? Math.round(lane.getBoundingClientRect().left + parseFloat(getComputedStyle(lane).paddingLeft) - top.left) : 0
-  let now = -1; turns.forEach((e, i) => { const r = e.getBoundingClientRect(); if (r.top < top.bottom - 140 && (now < 0 || turns[now].getBoundingClientRect().bottom <= top.top + 52)) now = i })
   const gone = s.scrollHeight - s.scrollTop - s.clientHeight, said = [a, b, moved && gone > 40 ? 1 : 0, left, Math.round(find('[data-map-rail]')?.offsetHeight ?? 0), now, gone <= 40 ? 1 : 0].join(' ')
   if (gone <= 40) moved = false
   if (said !== told) app.event('talk-seen', '', told = said)
@@ -51,14 +50,16 @@ document.addEventListener('load', e => { if (e.target.localName === 'img' && scr
 const boxes = new ResizeObserver(all => { const n = all.at(-1).contentRect.height; if (!n || n === high) return; high = n; document.documentElement.style.setProperty('--chat-tail', `${n + 44}px`); end() })
 // So does opening the terminal or the panel: it makes the conversation lower or narrower.
 // The conversation's own margin gives back what the scrollbar takes.
-const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) document.documentElement.style.setProperty('--chat-timeline-gutter', `${(s.offsetWidth - s.clientWidth) / 2}px`); end() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }
+const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) document.documentElement.style.setProperty('--chat-timeline-gutter', `${(s.offsetWidth - s.clientWidth) / 2}px`); end(); soon() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }
 let watched, watchDue = 0
 const syncWatch = () => {
   watchDue = 0; sized()
   const f = box()?.closest('form'); if (f && f !== watched) { if (watched) boxes.unobserve(watched); boxes.observe(watched = f) }
   soon()
 }
-new MutationObserver(() => { watchDue ||= requestAnimationFrame(syncWatch) }).observe(document.body, { childList: true, subtree: true })
+// Only what is in the conversation, the message box or the map, or brings one of them, moves what is looked at here. The list of threads does not, and of a panel `sizes` hears.
+const ours = all => { const own = [rows(), box(), find('[data-r=map]')].filter(Boolean); let was; return all.some(({ target: t }) => t !== was && own.some(e => e.contains(was = t) || t.contains(e))) }
+new MutationObserver(all => { if (!watchDue && (base !== extra.base() || ours(all))) watchDue = requestAnimationFrame(syncWatch) }).observe(document.body, { childList: true, subtree: true })
 // An All agents scroll never changes the geometry of the hidden transcript.
 document.addEventListener('scroll', e => { if (!e.target.hasAttribute?.('data-fleet-scroll')) soon() }, true); addEventListener('resize', soon)
 for (const k of ['wheel', 'touchmove']) document.addEventListener(k, e => { if (rows()?.contains(e.target)) { moved = true; soon(); if (e.deltaY < 0 && scroller()?.scrollTop <= 1) app.event('talk-older') } }, { passive: true, capture: true })

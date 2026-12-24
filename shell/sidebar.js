@@ -36,7 +36,18 @@ const LISTS = '[data-r=layer] [data-slot=combobox-list] > .overscroll-y-contain'
   on(v, 'scrollbar-gutter-stable', cut); on(v, 'virtualized-scroll-fade', up || down); on(v, '[--fade-size:1.5rem]', up || down); FADE.forEach((c, i) => on(v, c, i === (up && down ? 2 : up ? 0 : down ? 1 : -1)))
   on(in_, 'ps-1', cut); on(in_, 'pe-0', cut); on(in_, 'px-1', !cut)
 }
-new MutationObserver(all => { if (all.some(m => m.target.closest?.('[data-r=layer]'))) document.querySelectorAll(LISTS).forEach(faded) }).observe(document.getElementById('root'), { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
+// A right click's menu stays 4px inside the window, and one that opens from it goes to the side with more room, as in T3 Code. Only here is it known how wide they are.
+const inside = () => {
+  let over
+  for (const m of document.querySelectorAll('[data-r=layer] [data-context-menu]')) {
+    const b = m.parentElement; if (b.style.width !== 'max-content') continue
+    const by = parseFloat(b.style.translate) || 0, r = m.getBoundingClientRect(), w = r.width; let x = r.left - by
+    if (over) { const right = innerWidth - over.right, left = over.left - 4; if (w > right && left > right) x = Math.min(x, over.left + 1 - w) }
+    const to = Math.min(Math.max(4, x), Math.max(4, innerWidth - w - 4)) - (r.left - by); if (Math.abs(to - by) > .5) b.style.translate = to ? `${to}px` : ''
+    over = m.getBoundingClientRect()
+  }
+}
+new MutationObserver(all => { if (all.some(m => m.target.closest?.('[data-r=layer]'))) { document.querySelectorAll(LISTS).forEach(faded); inside() } }).observe(document.getElementById('root'), { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] })
 document.addEventListener('scroll', e => { if (e.target.matches?.(LISTS)) faded(e.target) }, true)
 document.addEventListener('click', e => { const b = e.target.closest?.('[data-act=new][aria-label="New thread"]'); if (b) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-new', e.shiftKey ? 'here' : '') } }, true)
 // The filter closed with a key gives the focus back to its button.
@@ -56,8 +67,6 @@ let ready = ''
 document.addEventListener('pointerdown', () => { ready = '' }, true)
 document.addEventListener('click', e => { const r = e.target.closest?.('[data-slot=sidebar] [data-act=open][data-id]'); ready = r && decodeURIComponent(hash()).endsWith('/' + r.dataset.id) && (e.target.closest('button,a,input,[role=button]') ?? r) === r ? r.dataset.id : '' }, true)
 document.addEventListener('keydown', e => { const id = ready; ready = ''; if (e.key !== 'F2' || !id || e.defaultPrevented) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', id) }, true)
-// The row of the thread that was opened comes into view, unless the pointer is on it.
-extra['side-reveal'] = id => requestAnimationFrame(() => { const r = document.querySelector(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(id)}"]`); if (r?.getClientRects().length && !r.matches(':hover')) (r.closest('li') ?? r).scrollIntoView({ block: 'nearest' }) })
 // The list's ends fade as soon as it is longer than its place, not only once it moves.
 const sized = new ResizeObserver(all => { for (const e of all) e.target.closest('[data-slot=scroll-area-viewport]')?.dispatchEvent(new Event('scroll', { bubbles: false })) })
 const size = () => { const v = document.querySelector('ul[data-r=list]')?.closest('[data-slot=scroll-area-viewport]'); if (!v) return false; for (const e of [v, v.querySelector('ul[data-r=list]')]) sized.observe(e); return true }

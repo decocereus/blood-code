@@ -74,10 +74,40 @@ const THREADS = [
   },
 ]
 
+// A list that is longer than its place, a turn that failed, and files on the first message, each asked for by the suite that needs it.
+let crowd = 0, low = false, fault = null, files = []
+const sockets = new Set()
+const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
+// Threads that a first message made: the turn runs until /e2e/finish.
+const launched = new Map()
+function launchedProjection({ thread, text }) {
+  const live = thread.status === 'running', at = thread.createdAt, run = { id: thread.runId, threadId: thread.id, ordinal: 1, providerInstanceId: 'claudeAgent', status: live ? 'running' : 'completed', requestedAt: at, startedAt: at, completedAt: live ? null : new Date().toISOString() }
+  return { ...makeMainProjection(), thread, subagents: [], runs: [run], turnItems: [
+    { id: thread.id + '-u', threadId: thread.id, runId: run.id, ordinal: 1, type: 'user_message', status: 'completed', text, createdAt: at, updatedAt: at },
+    ...(live ? [] : [{ id: thread.id + '-a', threadId: thread.id, runId: run.id, ordinal: 2, messageId: thread.id + '-m', type: 'assistant_message', status: 'completed', text: 'Done.', createdAt: at, updatedAt: at }]),
+  ] }
+}
+// Says a thread again to whoever has it open, and to every list.
+function tellThread(id) {
+  const one = launched.get(id)
+  for (const ws of sockets) {
+    if (one && ws.data.shellId) sendJson(ws, chunk(ws.data.shellId, [{ kind: 'thread.updated', thread: one.thread }]))
+    if (ws.data.threads?.has(id)) sendJson(ws, chunk(ws.data.threads.get(id), [{ kind: 'snapshot', snapshotSequence: ++said, projection: one ? launchedProjection(one) : activitySnapshot() }]))
+  }
+}
+let said = 1
+
 // Scoped to the isolated mock. Always restore the ordinary thread after this suite.
 let activity = ''
 function activitySnapshot() {
   const projection = makeMainProjection()
+  if (files.length) projection.turnItems[0].attachments = files.map((name, i) => ({ type: 'file', id: `file-${i}`, name, mimeType: 'application/octet-stream', sizeBytes: 2048 }))
+  if (fault) {
+    Object.assign(projection.runs[0], { id: fault.run, status: 'failed' })
+    projection.thread = { ...THREADS[0], status: 'failed', latestRunId: fault.run }
+    for (const item of projection.turnItems) item.runId = fault.run
+    projection.turnItems.push({ id: 'item-error-' + fault.run, threadId: THREAD_MAIN, runId: fault.run, ordinal: 30, type: 'error', status: 'failed', completedAt: NOW, createdAt: NOW, updatedAt: NOW, failure: { class: fault.class, code: fault.code, message: fault.message } })
+  }
   if (!activity) return projection
   const startedAt = new Date(Date.now() - 76000).toISOString()
   const thread = {...THREADS[0], status:'running', activeRunId:'run-1', latestRunStartedAt:startedAt}
@@ -163,6 +193,13 @@ const server = Bun.serve({
       activity = view
       return Response.json({ok:true})
     }
+    if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
+    if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
+    if (u.pathname === '/e2e/finish' && req.method === 'POST') {
+      for (const [id, one] of launched) { one.thread = { ...one.thread, status: 'completed', activeRunId: null, updatedAt: low ? one.thread.updatedAt : new Date().toISOString() }; tellThread(id) }
+      return Response.json({ ok: true, finished: launched.size })
+    }
     if (u.pathname === '/e2e/health') {
       return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, rpcCount: rpcLog.length })
     }
@@ -181,7 +218,7 @@ const server = Bun.serve({
       })
     }
     if (u.pathname === '/api/auth/session') {
-      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate'], auth: { policy: 'local', bootstrapMethods: [] } })
+      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate'], auth: { policy: 'local', bootstrapMethods: [] } })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
       return req.json().then(body => {
@@ -226,6 +263,8 @@ const server = Bun.serve({
     return new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' } })
   },
   websocket: {
+    open(ws) { sockets.add(ws) },
+    close(ws) { sockets.delete(ws) },
     message(ws, raw) {
       let msg
       try { msg = JSON.parse(String(raw)) } catch { return }
@@ -238,17 +277,24 @@ const server = Bun.serve({
         case 'orchestration.launchThread': {
           const thread = {...THREADS[0], id: 'e2e-draft-' + id, projectId: payload.projectId,
             title: payload.title, group: payload.group, status: 'completed'}
+          // In a crowd it runs until it is told to end; the older suites get one that has ended.
+          if (crowd) {
+            const at = new Date().toISOString(), run = 'run-' + id
+            Object.assign(thread, {title: payload.title ?? payload.initialMessage?.text, status: 'running', activeRunId: run, runId: run, latestRunStartedAt: at, createdAt: low ? '2026-12-01T00:00:00.000Z' : at, updatedAt: low ? '2026-12-01T00:00:00.000Z' : at})
+            launched.set(thread.id, {thread, text: payload.initialMessage?.text ?? ''})
+          }
           sendJson(ws, chunk(ws.data.shellId, [{kind:'thread.updated', thread}]))
           sendJson(ws, okExit(id, {threadId:thread.id}))
           return
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : THREADS } }]))
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()] } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
-          const proj = tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : activitySnapshot()
+          ;(ws.data.threads ??= new Map()).set(tid, id)
+          const proj = launched.has(tid) ? launchedProjection(launched.get(tid)) : tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : activitySnapshot()
           sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshotSequence: 1, projection: proj }]))
           return
         }
@@ -314,6 +360,7 @@ const server = Bun.serve({
                 ]}, models: [{ id: 'claude-opus-5-6', name: 'Opus 5.6', default: true }] },
             ],
             settings: serverSettings,
+            keybindings: [{ command: 'sidebar.toggle', shortcut: { key: 'b', modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } }],
             capabilities: { storageCleanupRun: true, attachmentUploads: true },
           }
           sendJson(ws, tag === 'server.getConfig' ? okExit(id, cfg) : chunk(id, [{ type: 'snapshot', config: cfg }]))

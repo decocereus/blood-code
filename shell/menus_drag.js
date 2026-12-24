@@ -71,8 +71,10 @@ const changed = l => {
   if (now === order && !released) return
   guard(l); settle(l, order !== '' && shut === shelves); order = now; shelves = shut
 }
-let watched; const watch = () => { const l = ul(); if (!l || l === watched) return; watched = l; rest(); order = ''; new MutationObserver(() => { if (watched === l) changed(l) }).observe(l, { childList: true }); view(l)?.addEventListener('scroll', () => { const v = view(l), t = v.scrollTop; if (t < scrolled) unpad(l); scrolled = t }, { passive: true }); changed(l) }
-new MutationObserver(watch).observe(document.body, { childList: true, subtree: true }); queueMicrotask(watch)
+// The rows are measured once a frame, between layout and paint: nothing is laid out twice, and no row is seen at its new place before it slides there.
+let watched; const frame = new ResizeObserver(() => { frame.disconnect(); if (watched?.isConnected) changed(watched) }), soon = () => { frame.disconnect(); frame.observe(watched) }
+const watch = () => { const l = ul(); if (!l || l === watched) return; watched = l; rest(); order = ''; new MutationObserver(() => { if (watched === l) soon() }).observe(l, { childList: true }); view(l)?.addEventListener('scroll', () => { const v = view(l), t = v.scrollTop; if (t < scrolled) unpad(l); scrolled = t }, { passive: true }); soon() }
+let due = 0; new MutationObserver(() => { if (!due && !watched?.isConnected) due = requestAnimationFrame(() => { due = 0; watch() }) }).observe(document.body, { childList: true, subtree: true }); queueMicrotask(watch)
 
 // The drag. Only the window's own blur ends it, not that of a field in it.
 const HERE = ['blur', 'resize', 'pagehide']

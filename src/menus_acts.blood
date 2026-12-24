@@ -13,11 +13,13 @@ pub struct Acts {
     at: str
     /// The script a project ran last, which its button runs again.
     last: Map<str, str>, stream: u64, socket: u64
+    /// The agent and folder in front, and when the skills and commands of each such pair were asked for.
+    spot: str, spots: Map<str, i64>
 }
 
 pub fn blank_act() -> Act { Act { id: "", name: "", command: "", icon: "play", setup: false, wait: false, settle: false, stop: false, url: "", auto: false, keys: "" } }
 
-pub fn Acts.new() -> Acts { Acts { own: "{}", shared: "[]", keys: "[]", was: blank_act(), now: blank_act(), wrong: "", saving: 0, picks: false, sure: false, at: "", last: Map.new(), stream: 0, socket: 0 } }
+pub fn Acts.new() -> Acts { Acts { own: "{}", shared: "[]", keys: "[]", was: blank_act(), now: blank_act(), wrong: "", saving: 0, picks: false, sure: false, at: "", last: Map.new(), stream: 0, socket: 0, spot: "", spots: Map.new() } }
 
 pub fn read_act(raw: str) -> Act {
     let setup = json_at(raw, "runOnWorktreeCreate") == "true"
@@ -112,6 +114,7 @@ priv fn App.acts_keys(mut s: App, raw: str) {
 
 pub fn App.acts_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
     let raw = std.text.from_utf8_lossy(v.raw()?)
+    if kind.starts_with(SPOT_ASK) { s.spot_heard(kind[SPOT_ASK.len()..kind.len()].clone(), raw); return }
     match kind {
         "menus:acts-live" => {
             let here = s.machine_id()
@@ -125,7 +128,7 @@ pub fn App.acts_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
                 "settingsUpdated" => s.acts_settings(json_at(load, "settings")),
                 "settingsPatched" => s.acts_settings(json_at(load, "set")),
                 "keybindingsUpdated" => { s.acts_keys(json_at(load, "keybindings")); s.life_keys(json_at(load, "issues"), "", true) },
-                "providerStatuses" => { if v.opt_field("payload")? is .Some(now) { s.menus_config(now)? } },
+                "providerStatuses" => { if v.opt_field("payload")? is .Some(now) { let was = s.spot_lists(); s.menus_config(now)?; s.spot_moved(was) } },
                 "environmentThemesUpdated" => s.themes_heard(load),
                 _ => {},
             }
@@ -269,16 +272,85 @@ pub fn App.acts_key(mut s: App, key: str) {
         "ArrowDown" => { s.menus.hover = ids[if at == std.u64.MAX { 0 } else { (at + 1) % ids.len() }].clone() },
         "ArrowUp" => { s.menus.hover = ids[if at == std.u64.MAX || at == 0 { ids.len() - 1 } else { at - 1 }].clone() },
         "Enter" => { let id = s.menus.hover.clone(); if id == "+" { s.act_open("") } else if at != std.u64.MAX { let _ = s.acts_event("menus-act-run", id, "") } },
+        "Tab" => s.menus_close(),
         _ => {},
     }
 }
 
+/// What is left out of the server's config: the lists of every folder an agent was ever used in, and what each skill and command is for.
+/// Names and labels still come, so the text of a conversation shows them. The rest is asked for by folder, in `spot_ask`.
+priv const SLIM: str = ",\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true"
+
 /// Follows the server's settings and shortcuts as they change.
 pub fn App.acts_paint(mut s: App) {
-    if s.lost || s.shell == 0 || s.menus.acts.socket == s.shell { return }
+    if s.lost || s.shell == 0 { return }
+    if s.menus.acts.socket == s.shell { s.spot_ask(); return }
     s.menus.acts.socket = s.shell
-    s.menus.acts.stream = s.ask("menus:acts-live", "subscribeServerConfig", "{\"environmentThemes\":true,\"hostPressure\":true}")
+    s.menus.acts.stream = s.ask("menus:acts-live", "subscribeServerConfig", "{\"environmentThemes\":true,\"hostPressure\":true$SLIM}")
+    s.menus.acts.spots = Map.new()
     s.life_ask()
+}
+
+// The skills and commands of the folder in front
+
+priv const SPOT_ASK: str = "menus:acts-spot:"
+/// A list this old is asked for again when the reader comes back to its folder or opens the menu that shows it.
+priv const SPOT_OLD: i64 = 60000
+
+/// Asks for them once for each agent and folder, before the reader types `/` or `$$`. The messages of a thread that opens go first.
+priv fn App.spot_ask(mut s: App) {
+    if s.menus.agents.is_empty() || s.lk_on() || (!s.open.is_empty() && !s.talk.sync.heard) { return }
+    let (agent, root) = (s.pick_now().agent.clone(), s.root())
+    if agent.is_empty() || root.is_empty() { return }
+    let here = "$agent\n$root"
+    let came = s.menus.acts.spot != here
+    s.menus.acts.spot = here.clone()
+    if s.menus.acts.spots.lookup(here) is .Some(at) { if s.now - at < SPOT_OLD || !(came || s.kit.layer == "menus:fill") { return } }
+    s.menus.acts.spots.insert(here.clone(), s.now)
+    // The menu itself need not ask for it too.
+    if !s.menus.fill.asked.contains(here) { s.menus.fill.asked.push(here.clone()) }
+    let _ = s.ask("$SPOT_ASK$here", "server.refreshProviders", "{\"instanceId\":${quote(agent)},\"cwd\":${quote(root)}$SLIM}")
+}
+
+/// They came. The answer has nothing else of the agent, so it is not read as its state.
+priv fn App.spot_heard(mut s: App, here: str, raw: str) {
+    let cut = here.find("\n") ?? return
+    let (agent, root) = (here[0..cut].clone(), here[cut + 1..here.len()].clone())
+    for p in members(json_at(raw, "providers")) {
+        if field(p, "instanceId") != agent { continue }
+        for w in members(inner(p, "workspaceSnapshots")) {
+            if field(w, "cwd") != root { continue }
+            let list = offers(w)
+            if (s.menus.fill.raw.lookup(here) ?? "") == list { return }
+            s.menus.fill.raw.insert(here.clone(), list)
+            s.menus.fill.key = ""
+            if s.kit.layer == "menus:fill" { s.fill_load() }
+            return
+        }
+    }
+    s.spot_failed(here)
+}
+
+/// They did not come: the menu asks for them its own way when it opens.
+pub fn App.spot_failed(mut s: App, here: str) { s.menus.fill.asked.retain { k => k != here }; s.menus.fill.key = "" }
+
+/// Whether a request that ended was for them. Nobody asked for it by hand, so nobody is told.
+pub fn App.spot_ended(mut s: App, kind: str) -> bool {
+    if !kind.starts_with(SPOT_ASK) { return false }
+    s.spot_failed(kind[SPOT_ASK.len()..kind.len()].clone())
+    true
+}
+
+/// What each agent offers everywhere.
+priv fn App.spot_lists(s: App) -> Vec<(str, str)> { [(a.id.clone(), s.menus.fill.raw.get(a.id) ?? "") for a in s.menus.agents] }
+
+/// An agent that has other skills than before can have others in every folder.
+priv fn App.spot_moved(mut s: App, was: Vec<(str, str)>) {
+    for (id, list) in was {
+        if (s.menus.fill.raw.lookup(id) ?? "") == list { continue }
+        let old = [k.clone() for k in s.menus.acts.spots.keys() if k.starts_with("$id\n")]
+        for k in old { let _ = s.menus.acts.spots.remove(k) }
+    }
 }
 
 // Drawing

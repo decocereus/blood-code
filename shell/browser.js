@@ -71,10 +71,22 @@ document.addEventListener('fullscreenchange', () => { if (tabs.size) place() })
 let until = 0, going = 0
 const follow = (ms = 500) => { if (!tabs.size) return; until = Math.max(until, performance.now() + ms); if (going) return; const step = () => { place(); going = performance.now() < until ? requestAnimationFrame(step) : 0 }; going = requestAnimationFrame(step) }
 
-let room, roomSaid = ''
+const WEB_HOST = '[data-web-room],[data-browser-surface-slot],[data-r=panel],[data-r=panel-body],[data-r=panel-float],[data-r=layer]'
+const WEB_STYLE = '[data-browser-surface-slot],[data-web-room],[data-k^="float:"],[data-workspace-area=panel],[data-slot=sidebar-wrapper],[data-slot=sidebar],[data-slot=sidebar-gap]'
+let room, roomSaid = '', lookDue = 0
 const measure = () => { const e = find('[data-web-room]'); if (!e) { roomSaid = ''; return } const v = [Math.round(e.clientWidth), Math.round(e.clientHeight), Math.round(zoom() * 100)].join(' '); if (v !== roomSaid) app.event('web-room', '', roomSaid = v) }
 const sizes = new ResizeObserver(() => { measure(); follow() })
-const look = () => { const e = find('[data-web-room]'); if (e !== room) { if (room) sizes.unobserve(room); room = e; if (e) sizes.observe(e) } measure(); follow() }
+const look = () => { const e = find('[data-web-room]'); if (e !== room) { if (room) sizes.unobserve(room); room = e; if (e) sizes.observe(e) } measure(); if (tabs.size) follow() }
+const lookSoon = () => { lookDue ||= requestAnimationFrame(() => { lookDue = 0; look() }) }
+const touchesWeb = records => {
+  for (const m of records) {
+    const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
+    if (!el) continue
+    if (m.type === 'attributes') { if (m.attributeName !== 'style' || el.matches?.(WEB_STYLE)) return true; continue }
+    if (el.id === 'root' || el.closest?.(WEB_HOST)) return true
+  }
+  return false
+}
 
 // A handle at the edge of a page that is shown as on a device.
 let pull = null
@@ -168,6 +180,9 @@ const dress = () => {
   const now = JSON.stringify(t); if (now === theme) return; theme = now; bridge.setAnnotationTheme?.(t)?.catch?.(() => { theme = '' })
 }
 
+let dressDue = 0
+const dressSoon = () => { dressDue ||= requestAnimationFrame(() => { dressDue = 0; dress() }) }
+
 if (bridge?.createTab) {
   const on = (name, f) => { try { bridge[name]?.(f) } catch (e) { console.warn('browser', name, e) } }
   on('onStateChange', (id, state) => { const t = tabs.get(id); if (!t) return; t.state = state; if (state.webContentsId === null) t.lost?.(); if (state.favicon && t.env === env) mark(state.favicon); if (t.env === env) app.event('web-state', id, JSON.stringify(state)); follow(100) })
@@ -175,9 +190,9 @@ if (bridge?.createTab) {
   on('onFindResult', e => app.event('web-found', e.tabId, `${e.activeMatchOrdinal} ${e.matches}`))
   on('onOpenLink', e => app.event('web-link', '', JSON.stringify(e)))
   on('onTunnelAccessRequest', ({ requestId, environmentId }) => { Promise.race([way(environmentId), new Promise(ok => setTimeout(ok, 10000, null))]).catch(() => null).then(u => bridge.resolveTunnelAccess(requestId, u ?? null)) })
-  requestAnimationFrame(dress); new MutationObserver(dress).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] }); new MutationObserver(dress).observe(document.head, { childList: true, subtree: true, characterData: true })
-  new MutationObserver(look).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-browser-surface-slot', 'style', 'data-scale'] }); addEventListener('resize', look); addEventListener('transitionrun', () => follow(), true); setInterval(() => { if (tabs.size && find('[data-browser-surface-slot]')) place() }, 1000)
-  try { main.onWindowZoomFactorChange?.(look) } catch { }
+  dressSoon(); new MutationObserver(dressSoon).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] }); new MutationObserver(dressSoon).observe(document.head, { childList: true, subtree: true, characterData: true })
+  new MutationObserver(records => { if (touchesWeb(records)) lookSoon() }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-browser-surface-slot', 'style', 'data-scale'] }); addEventListener('resize', lookSoon); addEventListener('transitionrun', e => { if (tabs.size && e.target?.closest?.('[data-workspace-area=panel],[data-slot=sidebar],[data-slot=sidebar-gap],[data-chat-header],[data-k^="float:"]')) follow() }, true); setInterval(() => { if (tabs.size && find('[data-browser-surface-slot]')) place() }, 1000)
+  try { main.onWindowZoomFactorChange?.(lookSoon) } catch { }
   Object.assign(extra, {
     'web-pages': v => {
       const d = JSON.parse(v), was = env === d.env ? wants : new Set(); env = d.env; wants = new Set(d.pages.map(p => p.id))
@@ -191,9 +206,9 @@ if (bridge?.createTab) {
   })
 } else {
   // Only the room for a page counts here: nothing is laid over it.
-  new MutationObserver(look).observe(document.body, { childList: true, subtree: true }); addEventListener('resize', look)
+  new MutationObserver(records => { if (touchesWeb(records)) lookSoon() }).observe(document.body, { childList: true, subtree: true }); addEventListener('resize', lookSoon)
 }
-new MutationObserver(tidy).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['value'] })
+new MutationObserver(records => { if (records.some(m => m.target.matches?.('[data-preview-url-input]'))) tidy() }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['value'] })
 Object.assign(extra, {
   'web-select': select, 'web-blur': () => document.activeElement?.blur?.(), 'web-save': v => save(JSON.parse(v)).catch(() => { }), 'web-past': v => quiet(past(JSON.parse(v))),
   'web-later': v => { const [name, ms] = v.split(' '); clearTimeout(later[name]); later[name] = setTimeout(() => app.event(name), +ms) },

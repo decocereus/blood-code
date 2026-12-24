@@ -8,6 +8,26 @@ Blood Code follows your system appearance or your choice of Dark Blood or Light 
 
 The sidebar uses T3 Code’s normal thread groups in every theme. The workspace card shows session and weekly limits when available, plus the current context usage. **All agents** includes the full usage report. The icons are [Blood Icons](https://github.com/decocereus/blood-icons), a package of their own. The build holds the ones the interface uses (`node tools/icons.mjs` writes that list); the rest are in `blood-icons.txt`, which loads when an icon picker opens or a group or project uses one of them.
 
+## Install
+
+Install a prebuilt release from [t3extensions.com](https://t3extensions.com/decocereus/blood-code) without installing the Blood compiler:
+
+```sh
+# Public release
+npx t3extensions install @decocereus/blood-code
+
+# Nightly release (for T3 Code Nightly)
+npx t3extensions install @decocereus/blood-code --channel nightly
+```
+
+You can also copy the agent install prompt directly from the [Blood Code listing on t3extensions](https://t3extensions.com/decocereus/blood-code), or follow the [T3 Code connection guide](https://t3extensions.com/docs#connect-t3-code) to point T3 Code at `npx t3extensions path`.
+
+To update later on whichever channel you installed:
+
+```sh
+npx t3extensions update
+```
+
 ## What is inside
 
 - **Production Blood.** 115,202 lines across 402 files in `src/`.
@@ -23,7 +43,7 @@ The sidebar uses T3 Code’s normal thread groups in every theme. The workspace 
 - Bun (for the local E2E mock server and asset generators)
 - Optional: `brotli` and `gzip` (used by `tools/build.sh` to write pre-compressed `blood-code.wasm.br` and `blood-code.wasm.gz`)
 
-## Build and run
+## Build from source
 
 Clone the repository and build `dist/`:
 

@@ -46,11 +46,43 @@ addEventListener('pagehide', () => app.event('panel-pen-flush'))
 // A right click on a file or folder of the tree opens its menu there.
 document.addEventListener('contextmenu', e => { const n = e.composedPath().find(n => n.dataset?.act === 'panel-node'); if (!n || e.target.localName !== 'file-tree-container') return; e.preventDefault(); e.stopImmediatePropagation(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-panel-node', n.dataset.id) }, true)
 const deep = q => find(q) ?? [...document.querySelectorAll('diffs-container,file-tree-container')].map(e => e.shadowRoot?.querySelector(q)).find(Boolean)
-// A hundred letters of the code font tell how many fit on a line.
-const letter = w => { const p = document.createElement('span'); p.textContent = '0'.repeat(100); p.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:13px/20px var(--font-mono)'; const f = w.querySelector('diffs-container')?.shadowRoot?.querySelector('pre'); if (f) { const c = getComputedStyle(f); p.style.fontFamily = c.fontFamily; p.style.fontSize = c.fontSize } document.body.append(p); const n = p.getBoundingClientRect().width; p.remove(); return n }
-const sizes = new ResizeObserver(all => { for (const { target: w } of all) if (w.isConnected && w.clientWidth) tell('panel-room', w, w.dataset.watch.startsWith('panel-term:') ? w.offsetWidth : w.clientWidth, w.clientHeight, letter(w)) }), watched = new WeakSet()
+// A hundred letters of the code font tell how many fit on a line. Cached so mousemove and ResizeObserver never thrash document.body.
+let monoLetter = 0
+const diffLetters = new Map()
+const clearLetterCache = () => { monoLetter = 0; diffLetters.clear() }
+const measureSpan = (fontFamily, fontSize) => {
+  const p = document.createElement('span')
+  p.textContent = '0'.repeat(100)
+  p.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:13px/20px var(--font-mono)'
+  if (fontFamily) p.style.fontFamily = fontFamily
+  if (fontSize) p.style.fontSize = fontSize
+  document.body.append(p)
+  const n = p.getBoundingClientRect().width
+  p.remove()
+  return n
+}
+const letter = w => {
+  const f = w && w !== document.body ? w.querySelector('diffs-container')?.shadowRoot?.querySelector('pre') : null
+  if (!f) return (monoLetter ||= measureSpan('', ''))
+  const c = getComputedStyle(f), k = `${c.fontFamily}\n${c.fontSize}`
+  let n = diffLetters.get(k)
+  if (!n) { n = measureSpan(c.fontFamily, c.fontSize); diffLetters.set(k, n) }
+  return n
+}
+new MutationObserver(clearLetterCache).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] })
+const roomQueue = new Set(), watched = new WeakSet()
+let roomRaf = 0
+const flushRooms = () => {
+  roomRaf = 0
+  for (const w of roomQueue) {
+    if (w.isConnected && w.clientWidth) tell('panel-room', w, w.dataset.watch.startsWith('panel-term:') ? w.offsetWidth : w.clientWidth, w.clientHeight, letter(w))
+  }
+  roomQueue.clear()
+}
+const sizes = new ResizeObserver(all => { for (const { target: w } of all) if (w.isConnected) roomQueue.add(w); if (roomQueue.size && !roomRaf) roomRaf = requestAnimationFrame(flushRooms) })
 // A font that arrives late has other widths than the one that stood in for it.
-document.fonts.addEventListener('loadingdone', () => { for (const w of document.querySelectorAll('[data-watch]')) if (watched.has(w)) { sizes.unobserve(w); sizes.observe(w) } })
+document.fonts.addEventListener('loadingdone', () => { clearLetterCache(); for (const w of document.querySelectorAll('[data-watch]')) if (watched.has(w)) { sizes.unobserve(w); sizes.observe(w) } })
+const drawnDue = new Map()
 Object.assign(extra, {
   'panel-keep': v => popped ? main.say('pop-side', popped, v) : localStorage.setItem('blood:panel', v),
   'panel-focus': q => requestAnimationFrame(() => deep(q)?.focus({ preventScroll: true })),
@@ -59,9 +91,14 @@ Object.assign(extra, {
     const w = deep(`[data-watch="${name}"]`); if (!w) return
     if (!watched.has(w)) { watched.add(w); sizes.observe(w) }
     const f = w.querySelector('[data-pen]'); if (f) lay(f); drawn(w)
-    const off = []
-    for (const h of w.querySelectorAll('diffs-container')) for (const pre of h.shadowRoot?.querySelectorAll('pre[data-overflow=wrap][data-file]') ?? []) for (const r of pre.querySelectorAll('[data-row]')) { const tall = r.offsetHeight; if (tall && Math.abs(tall - (r.dataset.tall ?? 20)) > 1) off.push(`${pre.dataset.file} ${r.dataset.row} ${tall}`) }
-    if (off.length && off.join() !== w.off) { w.off = off.join(); queueMicrotask(() => app.event('panel-tall', name, off.join(';'))) }
+    if (drawnDue.has(name)) cancelAnimationFrame(drawnDue.get(name))
+    drawnDue.set(name, requestAnimationFrame(() => {
+      drawnDue.delete(name)
+      if (!w.isConnected) return
+      const off = []
+      for (const h of w.querySelectorAll('diffs-container')) for (const pre of h.shadowRoot?.querySelectorAll('pre[data-overflow=wrap][data-file]') ?? []) for (const r of pre.querySelectorAll('[data-row]')) { const tall = r.offsetHeight; if (tall && Math.abs(tall - (r.dataset.tall ?? 20)) > 1) off.push(`${pre.dataset.file} ${r.dataset.row} ${tall}`) }
+      if (off.length && off.join() !== w.off) { w.off = off.join(); app.event('panel-tall', name, off.join(';')) }
+    }))
   },
   // Blood asks to be woken: "ms key". A new wish for the same key replaces the old one.
   'panel-url': u => window.open(u, '_blank', 'noopener'),
@@ -133,11 +170,37 @@ Object.assign(extra, {
 })
 const poke = (p, what, up) => app.event('panel-term-mouse', p.id, `${what} ${p.col} ${p.row} ${up ? 1 : 0}`)
 document.addEventListener('mousedown', e => { const p = spot(e); if (!p) return; if (p.page.dataset.mouse !== '0' && !e.shiftKey) { e.preventDefault(); held = { ...p, b: e.button }; poke(p, e.button); p.box.querySelector('textarea').focus() } else { p.box.querySelector('textarea').focus({ preventScroll: true }); if (!e.button) { e.preventDefault(); const at = cell(p, e); pull = { ...p, at, x: e.clientX, y: e.clientY }; app.event('panel-term-hand', p.id, `down ${e.detail} ${at}`) } } })
-document.addEventListener('mousemove', e => { if (!held && !e.target.closest?.('[data-term]')) return; const p = spot(e); if (!p || p.page.dataset.mouse < 1002) return; if (held ? p.col !== held.col || p.row !== held.row : p.page.dataset.mouse === '1003') { if (held) Object.assign(held, { col: p.col, row: p.row }); poke(p, 32 + (held ? held.b : 3)) } })
 document.addEventListener('mouseup', e => { if (held) { poke({ ...held, ...(spot(e) ?? {}) }, held.b, true); held = null } if (pull) { roll(0); dragged = !!pull.went; pull = null } })
-// Which cell of the text the mouse rests on: Blood knows whether a link is there. A click without a selection opens it.
-let over = ''
-document.addEventListener('mousemove', e => { if (e.buttons) return; const p = spot(e); if (!p) { if (over) { const id = over.split('\n')[0]; over = ''; app.event('panel-term-over', id, '999999 0') } return } const at = `${p.id}\n${Math.floor((e.clientY - p.page.getBoundingClientRect().top) / 18)} ${p.col}`; if (at !== over) { over = at; app.event('panel-term-over', p.id, at.split('\n')[1]) } })
+// Coalesce mouse-tracking and link-hover checks over terminals to one measurement per frame (zero DOM mutation).
+let over = '', termMoveRaf = 0, termMoveEv = null
+const flushTermMove = () => {
+  termMoveRaf = 0
+  const e = termMoveEv; termMoveEv = null
+  if (!e) return
+  const p = spot(e)
+  if (held || (p && p.page.dataset.mouse >= 1002)) {
+    if (p && p.page.dataset.mouse >= 1002 && (held ? p.col !== held.col || p.row !== held.row : p.page.dataset.mouse === '1003')) {
+      if (held) Object.assign(held, { col: p.col, row: p.row })
+      poke(p, 32 + (held ? held.b : 3))
+    }
+  }
+  if (e.buttons) return
+  if (!p) {
+    if (over) { const id = over.split('\n')[0]; over = ''; app.event('panel-term-over', id, '999999 0') }
+    return
+  }
+  const at = `${p.id}\n${Math.floor((e.clientY - p.page.getBoundingClientRect().top) / 18)} ${p.col}`
+  if (at !== over) { over = at; app.event('panel-term-over', p.id, at.split('\n')[1]) }
+}
+document.addEventListener('mousemove', e => {
+  if (!held && !e.target.closest?.('[data-term]')) {
+    if (termMoveRaf) { cancelAnimationFrame(termMoveRaf); termMoveRaf = 0; termMoveEv = null }
+    if (over && !e.buttons) { const id = over.split('\n')[0]; over = ''; app.event('panel-term-over', id, '999999 0') }
+    return
+  }
+  termMoveEv = { target: e.target, clientX: e.clientX, clientY: e.clientY, buttons: e.buttons }
+  if (!termMoveRaf) termMoveRaf = requestAnimationFrame(flushTermMove)
+})
 document.addEventListener('click', e => { const p = spot(e); if (p && !dragged && (p.page.dataset.mouse === '0' || e.metaKey || e.ctrlKey)) app.event('panel-term-link', p.id, e.metaKey || e.ctrlKey ? 'out' : '') })
 let turned = 0
 function termWheel(e) { const p = spot(e); if (!p || p.page.dataset.alt !== 'true' && p.page.dataset.mouse === '0') return; e.preventDefault(); turned += e.deltaY; const n = Math.trunc(turned / 18); if (!n) return; turned -= n * 18; if (p.page.dataset.mouse !== '0') for (let i = 0; i < Math.min(5, Math.abs(n)); i++) poke(p, n < 0 ? 64 : 65); else app.event('panel-term-wheel', p.id, String(Math.max(-10, Math.min(10, n)))) }

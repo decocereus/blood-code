@@ -1,41 +1,207 @@
-/// The threads read last stay in memory, so one whose machine is away shows what was read before instead of nothing.
+/// The threads read last stay in memory. Coming back to one shows it at once, and only what was missed is asked for;
+/// one whose machine is away shows what was read before instead of nothing.
 /// What the server said about a thread is kept as it came and heard again, so everything in it is there.
 namespace blood_code
 
-pub struct KeptThread { id: str, said: Vec<str>, size: u64 }
+/// `id` is what `kept_key` says. `seq` is the server's number of the last thing in it: 0 when the server gives none, -1 when it cannot be gone on from.
+/// `tail` names the message whose text is still growing at the end of `said`: that entry has no end yet.
+pub struct KeptThread { id: str, said: Vec<str>, size: u64, seq: i64, tail: str }
+
+/// What the page holds of the open thread. It counts only while `sub` is the stream the page follows.
+/// `base` is what it began from, and `seq` how far it was heard, numbered as in `KeptThread`.
+@derive(Default)
+pub struct Warm {
+    key: str, open: str, sub: u64, base: i64, seq: i64
+    /// Only what was missed was asked for, at `since`, and whether anything was heard after that.
+    missed: bool, since: i64, live: bool
+}
 
 const KEPT_MOST: u64 = 8
 const KEPT_ROOM: u64 = 3000000
+/// How long a server may take to say what was missed before the whole thread is asked for.
+const WARM_WAIT: i64 = 10000
+/// Before the name of a thread that is read through a linked machine: it is not the one this app reads itself, even under the same id.
+priv const KEPT_LINKED: str = "linked\t"
+
+/// What the open thread is kept under: its machine and its id. Empty when the machine has not said which one it is and there are others:
+/// two of them can use the same id.
+priv fn App.kept_key(s: App) -> str {
+    if s.open.is_empty() || (s.box_env_here().is_empty() && (s.machines.list.len() > 1 || !s.fleet.links.is_empty())) { return "" }
+    if s.lk_on() { "$KEPT_LINKED${s.open_box_key()}" } else { s.open_box_key() }
+}
+
+priv fn App.kept_at(s: App, key: str) -> u64 {
+    if key.is_empty() { return std.u64.MAX }
+    for i in 0..s.connect.kept.len() { if s.connect.kept[i].id == key { return i } }
+    std.u64.MAX
+}
+
+/// Whether `warm` is about what the page shows now. A machine can say late which one it is; its stream goes on, so what is kept gets the new name.
+priv fn App.warm_on(mut s: App) -> bool {
+    if s.warm.key.is_empty() || s.warm.sub != s.sub || s.warm.open != s.open { return false }
+    let key = s.kept_key()
+    if key == s.warm.key { return true }
+    if key.is_empty() || key.starts_with(KEPT_LINKED) || s.warm.key.starts_with(KEPT_LINKED) { return false }
+    s.connect.kept.retain { k => k.id != key }
+    let at = s.kept_at(s.warm.key)
+    if at != std.u64.MAX { s.connect.kept[at].id = key.clone() }
+    s.warm.key = key
+    true
+}
 
 /// Called with everything the stream of the open thread brings (scoped by environment + thread via `open_box_key()`).
 pub fn App.kept_hear(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     if s.connect.replays || s.open.is_empty() { return }
-    let key = s.open_box_key()
-    let fresh = v.str_or("kind", "")? == "snapshot"
-    let at = std.u64.MAX
-    for i in 0..s.connect.kept.len() { if s.connect.kept[i].id == key { at = i } }
-    if at == std.u64.MAX && !fresh { return }
-    let raw: str = std.text.from_utf8_lossy(v.raw()?)
-    let size = raw.len() + if at == std.u64.MAX || fresh { 0 } else { s.connect.kept[at].size }
-    // Too much to hold: better none of it than half.
-    if size > KEPT_ROOM || fresh { s.connect.kept.retain { k => k.id != key } }
-    if size > KEPT_ROOM { return }
-    if fresh {
-        if s.connect.kept.len() >= KEPT_MOST { let first = s.connect.kept[0].id.clone(); s.connect.kept.retain { k => k.id != first } }
-        s.connect.kept.push(KeptThread { id: key, said: [raw], size })
-    } else {
-        s.connect.kept[at].said.push(raw)
-        s.connect.kept[at].size = size
+    let kind = v.str_or("kind", "")?
+    if kind == "snapshot" { s.kept_new(v)?; return }
+    if !s.warm_on() {
+        // What is kept would have a hole here.
+        let was = s.warm.key.clone()
+        if !was.is_empty() && s.warm.sub == s.sub { s.connect.kept.retain { k => k.id != was } }
+        s.warm = Warm.default()
+        return
     }
+    let n = v.i64_or("sequence", 0)?
+    if (kind != "event" && kind != "text-delta") || (kind == "event" && starts_over(v.field("event")?)?) { s.warm.seq = -1 }
+    else if s.warm.seq > 0 { s.warm.seq = if n <= 0 { -1 } else if n > s.warm.seq { n } else { s.warm.seq } }
+    let at = s.kept_at(s.warm.key)
+    if at == std.u64.MAX { return }
+    let seq = s.warm.seq
+    s.connect.kept[at].seq = seq
+    if kind == "text-delta" { s.connect.kept[at].grow(v)? } else { s.connect.kept[at].add(std.text.from_utf8_lossy(v.raw()?)) }
+    // Too much to hold: better none of it than half.
+    if s.connect.kept[at].size > KEPT_ROOM { let key = s.warm.key.clone(); s.connect.kept.retain { k => k.id != key } }
 }
 
-/// Shows the open thread as it was read last, when its machine is away and nothing of it is here.
-pub fn App.kept_show(mut s: App) {
-    if !s.lost || !s.items.is_empty() || s.open.is_empty() { return }
-    let key = s.open_box_key()
-    let said: Vec<str> = []
-    for k in s.connect.kept { if k.id == key { said = k.said.clone() } }
-    s.connect.replays = true
-    for raw in said { let _ = try { s.on_thread(std.json.Cursor.new(raw))?; true } catch { std.json.Bad { .. } => false } }
-    s.connect.replays = false
+/// The thread told whole takes the place of all that was kept of it.
+priv fn App.kept_new(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    let key = s.kept_key()
+    let seq = v.i64_or("snapshotSequence", 0)?
+    s.warm = Warm { key: key.clone(), open: s.open.clone(), sub: s.sub, base: seq, seq, missed: false, since: s.now, live: true }
+    s.connect.kept.retain { k => k.id != key }
+    let raw: str = std.text.from_utf8_lossy(v.raw()?)
+    if key.is_empty() || raw.len() > KEPT_ROOM { return }
+    if s.connect.kept.len() >= KEPT_MOST { let first = s.connect.kept[0].id.clone(); s.connect.kept.retain { k => k.id != first } }
+    let size = raw.len()
+    s.connect.kept.push(KeptThread { id: key, said: [raw], size, seq, tail: "" })
 }
+
+/// Events after which only the whole thread says what is left of it.
+priv fn starts_over(e: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let what = e.str_or("type", "")?
+    if one_of("thread.created thread.deleted checkpoint.rollback-requested", what) { return true }
+    if what != "run.updated" { return false }
+    let .Some(p) = e.opt_field("payload")? else { return false }
+    p.str_or("status", "")? == "rolled_back"
+}
+
+priv fn KeptThread.add(mut k: KeptThread, raw: str) {
+    k.close()
+    k.size += raw.len()
+    k.said.push(raw.clone())
+}
+
+/// Text that goes on where the last piece ended joins it: a long reply comes in thousands of pieces, and is heard again as one.
+priv fn KeptThread.grow(mut k: KeptThread, v: std.json.Cursor) fails { std.json.Bad } {
+    let id = if v.str_or("target", "")? == "turn-item" { v.str_or("id", "")? } else { v.str_or("mirrorItemId", "")? }
+    let from = v.u64_or("offset", 0)?
+    let quoted: str = if v.opt_field("chunk")? is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "" }
+    // A piece from the start can be one that is here already, so it stands alone.
+    if from == 0 || id.is_empty() || !quoted.starts_with("\"") || quoted.len() < 2 { k.add(std.text.from_utf8_lossy(v.raw()?)); return }
+    let last = k.said.len()
+    if k.tail != id || last == 0 {
+        k.add("{\"kind\":\"text-delta\",\"target\":\"turn-item\",\"id\":${quote(id)},\"offset\":$from,\"chunk\":\"")
+        k.tail = id
+        last = k.said.len()
+    }
+    k.said[last - 1].push(quoted[1..quoted.len() - 1])
+    k.size += quoted.len() - 2
+    if v.bool_or("done", false)? { k.said[last - 1].push("\",\"done\":true}"); k.tail = "" }
+}
+
+priv fn KeptThread.close(mut k: KeptThread) {
+    if k.tail.is_empty() || k.said.is_empty() { return }
+    k.said[k.said.len() - 1].push("\"}")
+    k.tail = ""
+}
+
+/// Puts the open thread back as it was read last, when it is kept and nothing of it is here. Draws nothing. True when it did.
+pub fn App.kept_back(mut s: App) -> bool {
+    if !s.items.is_empty() || s.open.is_empty() { return false }
+    let key = s.kept_key()
+    let at = s.kept_at(key)
+    if at == std.u64.MAX { return false }
+    s.connect.kept[at].close()
+    // Looked at last, let go last.
+    let k = s.connect.kept.remove(at) ?? return false
+    s.connect.replays = true
+    let whole = true
+    for raw in k.said { if !(try { s.on_thread(std.json.Cursor.new(raw))?; true } catch { std.json.Bad { .. } => false }) { whole = false } }
+    s.connect.replays = false
+    if !whole { k.seq = -1 }
+    s.warm = Warm { key, open: s.open.clone(), sub: s.sub, base: k.seq, seq: k.seq, missed: false, since: s.now, live: false }
+    s.connect.kept.push(move k)
+    // Its messages are here: from now on they catch up. One without any still loads, as far as the reader can tell.
+    if !s.items.is_empty() { s.talk.sync.loaded = s.open.clone() }
+    true
+}
+
+/// Draws a thread that was put back.
+pub fn App.kept_draw(mut s: App) { s.render(); s.dom.tell('B', "", "") }
+
+/// Shows the open thread as it was read last, when its machine is away and nothing of it is here.
+pub fn App.kept_show(mut s: App) { if s.lost && s.kept_back() { s.kept_draw() } }
+
+/// The open thread is about to be followed anew. What asks for no more than was missed since, when the page holds the rest.
+pub fn App.warm_ask(mut s: App) -> str {
+    if !s.warm_on() || s.talk.thread != s.open { s.warm = Warm.default(); return "" }
+    s.warm.live = false
+    s.warm.missed = false
+    s.warm.since = s.now
+    if s.warm.seq <= 0 { return "" }
+    s.warm.base = s.warm.seq
+    if s.lk_on() { return "" }
+    s.warm.missed = true
+    ",\"afterSequence\":${s.warm.seq},\"requestCompletionMarker\":true"
+}
+
+/// The stream that was asked for goes on from what the page holds.
+pub fn App.warm_sub(mut s: App) { if !s.warm.key.is_empty() { s.warm.sub = s.sub } }
+
+/// The stream broke. Whatever went wrong, the next one brings the whole thread.
+pub fn App.warm_broke(mut s: App) { if s.warm.missed && s.warm.sub == s.sub { s.warm.seq = -1 } }
+
+/// A server that never says that nothing was missed is asked for the whole thread.
+pub fn App.warm_tick(mut s: App) {
+    if !s.warm.missed || s.warm.live || s.lost || s.warm.sub != s.sub || s.now - s.warm.since < WARM_WAIT { return }
+    s.warm.seq = -1
+    s.follow()
+}
+
+/// True when what came says nothing the page does not show already: the thread as it was read last, or that nothing more was missed.
+pub fn App.warm_told(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if s.connect.replays { return false }
+    let kind = v.str_or("kind", "")?
+    if kind == "synchronized" { s.warm.live = true; s.warm_sent()?; return true }
+    if !s.warm_on() { return false }
+    s.warm.live = true
+    // A stream can begin with something the page began from.
+    if kind != "snapshot" { let n = v.i64_or("sequence", 0)?; return n > 0 && n <= s.warm.base }
+    if !s.warm_same(v)? { return false }
+    s.lk_heard(v)?
+    s.warm_sent()?
+    true
+}
+
+/// Whether a thread told whole is the one the page holds: heard just as far, or word for word the same where nothing is numbered.
+priv fn App.warm_same(s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let n = v.i64_or("snapshotSequence", 0)?
+    if n > 0 || s.warm.seq != 0 { return n > 0 && n == s.warm.seq }
+    let at = s.kept_at(s.warm.key)
+    if at == std.u64.MAX || s.connect.kept[at].said.len() != 1 { return false }
+    let raw: str = std.text.from_utf8_lossy(v.raw()?)
+    raw == s.connect.kept[at].said[0]
+}
+
+/// All of the thread is here, so a message without an answer from before the connection broke did not arrive.
+priv fn App.warm_sent(mut s: App) fails { std.json.Bad } { s.sent_shot(std.json.Cursor.new("{}"))? }

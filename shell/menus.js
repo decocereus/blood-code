@@ -1,5 +1,5 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import './menus_focus.js'; import './side_frame.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 Object.assign(extra, {
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
@@ -178,15 +178,6 @@ const folds = localStorage.getItem('blood:folds'); if (folds) app.event('menus-f
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
 document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && find('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
-// The main sidebar slides away. The page may be drawn again, so the state is put back each time.
-let slim = localStorage.getItem('blood:sidebar') === 'closed'
-const slide = () => {
-  const w = find('[data-sidebar-state]'), b = w?.querySelector('[data-slot=sidebar][data-collapsible-mode]'), is = slim ? 'collapsed' : 'expanded'; if (!b || w.dataset.sidebarState === is) return
-  w.dataset.sidebarState = b.dataset.state = is; b.dataset.collapsible = slim ? 'offcanvas' : ''; for (const t of document.querySelectorAll('[aria-label="Toggle main sidebar"]')) t.setAttribute('aria-pressed', !slim)
-}, toggle = () => { slim = !slim; localStorage.setItem('blood:sidebar', slim ? 'closed' : 'open'); slide() }
-new MutationObserver(slide).observe(document.getElementById('root'), { childList: true }); slide()
-document.addEventListener('click', e => { if (e.target.closest?.('[aria-label="Toggle main sidebar"]')) { e.stopImmediatePropagation(); toggle() } }, true)
-extra.sidebar = toggle
 const editor = localStorage.getItem('blood:editor'); if (editor) app.event('menus-editor-is', editor)
 // Said again to a machine that is in use from now on.
 hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })

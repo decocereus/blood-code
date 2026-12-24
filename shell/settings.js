@@ -96,6 +96,13 @@ Object.assign(extra, {
   'set-allow': async mode => { if (typeof Notification === 'undefined' || !isSecureContext) return answer('set-allowed', mode, 'none'); try { answer('set-allowed', mode, await Notification.requestPermission() === 'granted' ? 'yes' : 'no') } catch { answer('set-allowed', mode, 'failed') } },
 })
 document.addEventListener('pointerdown', e => { if (e.target.hasAttribute?.('data-set-back') && !layer()) app.event('page-close') })
+// Tab and Shift+Tab stay in the page: past its last control comes its first. The browser takes the steps between.
+const round = e => {
+  const p = page(), on = document.activeElement, seen = x => x.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })
+  const all = [...p.querySelectorAll('a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable=true]')].filter(x => x.tabIndex >= 0 && !x.matches(':disabled') && !x.closest('[inert]') && seen(x) && !(x.type === 'radio' && !x.checked && p.querySelector(`input[type=radio][name="${CSS.escape(x.name)}"]:checked`)))
+  if (p.contains(on) && all.some(x => x !== on && on.compareDocumentPosition(x) & (e.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING) && !x.contains(on))) return
+  e.preventDefault(); (all.at(e.shiftKey ? -1 : 0) ?? p).focus()
+}
 document.addEventListener('keydown', e => {
   if (!page() || e.defaultPrevented || (layer() && !find('[data-set-record]'))) return
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) || e.target.isContentEditable, box = input()
@@ -104,9 +111,10 @@ document.addEventListener('keydown', e => {
   // The field of a shortcut takes every key, but Tab leaves it when it does not listen.
   const own = e.target.dataset?.record
   if (find('[data-set-record]') || (own !== undefined && e.key !== 'Tab')) { e.preventDefault(); e.stopPropagation(); return app.event('set-keys-press', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac, !!e.getModifierState?.('AltGraph')]), own ?? '') }
+  if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) return round(e)
   if (e.target === box && box) { if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); app.event('set-find-key', e.key) } return }
   if (e.target.dataset?.age && !e.isComposing && e.keyCode !== 229 && age(e)) { e.preventDefault(); e.stopPropagation(); return }
-  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); return typing ? e.target.blur() : app.event('page-close') }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!typing) return app.event('page-close'); e.target.blur(); return page()?.focus({ preventScroll: true }) }
   if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); if (box.checkVisibility()) { box.focus(); box.select() } else app.event('set-find-open') }
   if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
   if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }

@@ -42,7 +42,12 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => { if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && e.target.closest?.('[data-menu="menu-media"]')) { e.preventDefault(); const b = e.target.closest('[data-menu="menu-media"]'), r = b.getBoundingClientRect(); app.event('at', '', [r.left, r.bottom, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-media', b.dataset.id) } })
 
 // A message at least twice as tall as its folded form folds. This is told between layout and paint.
-const tallness = new ResizeObserver(all => { for (const x of all) { const e = x.target, b = e.parentElement, id = b?.dataset.tall, tall = (x.borderBoxSize?.[0]?.blockSize ?? e.offsetHeight) >= 22 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) ? '1' : ''; if (!id || !e.isConnected || (e._tall ?? '') === tall) continue; e._tall = tall; held(() => app.event('media-tall', id, tall)) } })
+// All heights are read before the first is told, and the reader's place is put back once for all of them.
+const tallness = new ResizeObserver(all => {
+  const most = 22 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16), told = []
+  for (const x of all) { const e = x.target, id = e.parentElement?.dataset.tall, tall = (x.borderBoxSize?.[0]?.blockSize ?? e.offsetHeight) >= most ? '1' : ''; if (!id || !e.isConnected || (e._tall ?? '') === tall) continue; e._tall = tall; told.push([id, tall]) }
+  if (told.length) held(() => { for (const [id, tall] of told) app.event('media-tall', id, tall) })
+})
 const measure = n => { for (const b of n.matches('[data-tall]') ? [n] : n.querySelectorAll('[data-tall]')) if (b.firstElementChild) tallness.observe(b.firstElementChild) }
 new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes) if (n.nodeType === 1) measure(n) }).observe(document.body, { childList: true, subtree: true }); measure(document.body)
 

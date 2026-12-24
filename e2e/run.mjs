@@ -185,8 +185,39 @@ function controls(cdp) {
       await cdp.send('Input.dispatchMouseEvent', {type, ...point, button:'left', clickCount:1})
     }
   }
-  return {click, waitFor}
+  // Real keys, so a button is pressed by Enter and Tab moves the focus as they do for a person.
+  const press = async (key, modifiers = 0) => {
+    const [code, text] = {Enter:[13, '\r'], ' ':[32, ' '], Tab:[9], Escape:[27], ArrowUp:[38], ArrowDown:[40], ArrowRight:[39], ArrowLeft:[37], b:[66]}[key]
+    const all = {key, code:key === ' ' ? 'Space' : key === 'b' ? 'KeyB' : key, windowsVirtualKeyCode:code, modifiers}
+    await cdp.send('Input.dispatchKeyEvent', {type:text ? 'keyDown' : 'rawKeyDown', ...all, ...(text ? {text} : {})})
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', ...all})
+    await new Promise(resolve => setTimeout(resolve, 40))
+  }
+  const move = async (selector, off = 0) => {
+    const point = await cdp.eval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return {x:r.x + r.width / 2 + ${off}, y:r.y + r.height / 2} })()`)
+    await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...point})
+  }
+  // A press at a place, whatever is there.
+  const tap = async (x, y, button = 'left', clickCount = 1) => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, x, y, button:type === 'mouseMoved' ? 'none' : button, clickCount}); await pause(40) }
+  // A real drag of an edge. `during` looks at the page before the pointer is let go. Without a way to go it is a click, or a double one.
+  const drag = async (selector, dx, dy = 0, during, clicks = 1) => {
+    const {x, y} = await cdp.eval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return {x:r.x + r.width / 2, y:r.y + r.height / 2} })()`), send = (type, x, y, clickCount = 0, buttons = 1) => cdp.send('Input.dispatchMouseEvent', {type, x, y, buttons, clickCount, button:type === 'mouseMoved' && !buttons ? 'none' : 'left'})
+    await send('mouseMoved', x, y, 0, 0)
+    for (let n = 1; n <= clicks; n++) { await send('mousePressed', x, y, n); if (dx || dy) for (let i = 1; i <= 8; i++) { await send('mouseMoved', x + dx * i / 8, y + dy * i / 8); await pause(12) } await during?.(); await send('mouseReleased', x + dx, y + dy, n, 0) }
+    await pause(80)
+  }
+  // What the first condition that does not hold is called, or nothing.
+  const failing = async checks => {
+    for (const [name, condition] of checks) if (!await waitFor(condition)) return name
+    return ''
+  }
+  return {click, waitFor, press, move, failing, tap, drag}
 }
+const post = (url, body) => fetch(url, {method:'POST', ...(body === undefined ? {} : {body:JSON.stringify(body)})})
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+// ⌘ on a Mac and Ctrl elsewhere, as the page sees it.
+const modKey = async cdp => await cdp.eval('/mac/i.test(navigator.platform)') ? 4 : 2
 
 const SUITES = {
   async cite(cdp, baseUrl) {
@@ -790,6 +821,382 @@ const SUITES = {
     const ok = emptyDisabled && appeared && calls.length === 1 && data?.type === 'thread.group.set' &&
       data.threadId === 'e2e-thread-main' && data.expectedGroup === null && data.group?.name === 'Design review'
     return {ok, emptyDisabled, appeared, count:calls.length}
+  },
+
+  // A first message leaves the sidebar where it is; a thread that is looked for still comes into view.
+  async firstSend(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp)
+    const list = `document.querySelector('ul[data-r=list]').closest('[data-slot=scroll-area-viewport]')`
+    const row = id => `document.querySelector('[data-slot=sidebar] [data-act=open][data-id="${id}"]')`
+    const inView = id => `(() => { const r = ${row(id)}?.getBoundingClientRect(), v = ${list}.getBoundingClientRect(); return !!r && r.height > 0 && r.top >= v.top - 1 && r.bottom <= v.bottom + 1 })()`
+    const seen = []
+    await post(baseUrl + '/e2e/crowd?n=60')
+    try {
+      for (const [name, from, old] of [['row below the fold', 0, 1], ['row above', 400, 0]]) {
+        await post(baseUrl + '/e2e/crowd?n=60&old=' + old)
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen") || !await waitFor(`${list}.scrollHeight > ${list}.clientHeight + 900`)) return {ok:false, reason:'No long list'}
+        await click('[data-act=new][aria-label^="New thread in"]')
+        if (!await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`)) return {ok:false, reason:'No new thread'}
+        await click('[data-input=draft]')
+        await cdp.send('Input.insertText', {text:'First words ' + name})
+        await cdp.eval(`${list}.scrollTop = ${from}`)
+        await pause(150)
+        // Every place the list was in, from before the message until after its turn.
+        await cdp.eval(`(() => { const v = ${list}; window.moved = { tops: [v.scrollTop], on: true }; const look = () => { if (v.scrollTop !== moved.tops.at(-1)) moved.tops.push(v.scrollTop); if (moved.on) requestAnimationFrame(look) }; look() })()`)
+        const before = (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').length
+        await press('Enter')
+        await pause(200)
+        const calls = (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread')
+        if (calls.length !== before + 1) return {ok:false, reason:'Not sent', name}
+        const id = 'e2e-draft-' + calls.at(-1).id
+        if (!await waitFor(`!!${row(id)} && !!document.querySelector('[data-r="row:${id}-u"]')`)) return {ok:false, reason:'New thread did not open', name}
+        await pause(400)
+        const during = await cdp.eval('moved.tops.slice()'), hidden = !await cdp.eval(inView(id))
+        await post(baseUrl + '/e2e/finish')
+        if (!await waitFor(`document.querySelector('[data-r=rows]').textContent.includes('Done.')`)) return {ok:false, reason:'Turn did not end', name}
+        await pause(400)
+        const {tops} = await cdp.eval('(moved.on = false, moved)')
+        seen.push({name, from, during, tops, hidden})
+        await cdp.screenshot('first-send-' + (old ? 'below' : 'above'))
+      }
+      // The palette and an address still bring a thread into view.
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`)
+      if (!await waitFor(`document.activeElement?.dataset.input === 'menus-pal'`)) return {ok:false, reason:'No palette', seen}
+      await cdp.send('Input.insertText', {text:'Crowd thread 55'})
+      if (!await waitFor(`document.querySelector('[data-command-palette] [data-id="open:e2e-crowd-55"]')?.ariaSelected === 'true'`)) return {ok:false, reason:'Palette did not find it', seen}
+      await press('Enter')
+      const byPalette = await waitFor(inView('e2e-crowd-55'))
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-crowd-40')
+      const byAddress = await waitFor(`${list}.scrollTop > 0 && ${inView('e2e-crowd-40')}`)
+      // What to look at when it is not there: a script that failed, a list that is not drawn, or a row that has no place.
+      const page = byAddress ? undefined : await cdp.eval(`(() => { const r = ${row('e2e-crowd-40')}?.getBoundingClientRect(), v = ${list}; return {top:v?.scrollTop, room:v?.clientHeight, high:v?.scrollHeight, row:r && [r.top, r.height], rows:document.querySelectorAll('[data-slot=sidebar] [data-act=open]').length, at:Math.round(performance.now()), errors:window.bloodCodeErrors} })()`).then(p => ({...p, uncaught:cdp.pageErrors.slice(0, 3)}))
+      // Hidden: the row is out of view, so a list that looked for it would have moved.
+      const still = seen.every(s => s.tops.length === 1 && s.tops[0] === s.from && s.hidden)
+      return {ok:still && byPalette && byAddress, still, byPalette, byAddress, ...(page && {page}), seen}
+    } finally { await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
+  // Permissions and right-click menus from the keyboard and the pointer, with the focus where Base UI puts it.
+  async menuKeys(cdp, baseUrl) {
+    const {click, waitFor, press, move, failing} = controls(cdp)
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+    await click('[data-act=new][aria-label^="New thread in"]')
+    if (!await waitFor(`!location.pathname.includes('e2e-thread-main')`)) return {ok:false, reason:'No new thread'}
+    const button = '[data-act=menu-access]', on = 'document.activeElement', menu = `document.querySelector('[data-r=layer] [role=menu]')`, lit = `document.querySelectorAll('[data-r=layer] [data-highlighted]')`
+    const label = said => `document.querySelector('${button}')?.ariaLabel === 'Permissions: ${said}'`
+    if (!await waitFor(`!!document.querySelector('${button}')?.offsetWidth`)) return {ok:false, reason:'No permissions button'}
+    await click(button)
+    const pointer = await failing([['pointer: focus on the menu', `!!${menu} && ${on} === ${menu}`], ['pointer: nothing lit', `${lit}.length === 0`]])
+    if (pointer) return {ok:false, reason:pointer}
+    // The pointer lights its row, and rests where the menu will open again.
+    await move('[data-r=layer] [data-hover=full-access]')
+    if (!await waitFor(`${on}.dataset.hover === 'full-access' && ${on}.hasAttribute('data-highlighted')`)) return {ok:false, reason:'pointer: focus on the row under it'}
+    await click('[data-r=layer] [data-hover=full-access]')
+    const picked = await failing([['picked by pointer', label('Full access')], ['closed', `!${menu}`]])
+    if (picked) return {ok:false, reason:picked}
+    await cdp.eval(`document.querySelector('${button}').focus()`)
+    await press('Enter')
+    const opened = await failing([['name of the menu', `${menu}?.ariaLabel === 'Permissions: Full access'`], ['first row has the focus', `${on}.role === 'menuitemradio' && ${on}.ariaLabel === 'Supervised' && ${on}.hasAttribute('data-highlighted')`]])
+    if (opened) return {ok:false, reason:opened, on:await cdp.eval(`${on}.outerHTML.slice(0, 200)`)}
+    await cdp.screenshot('menu-keys')
+    await press('ArrowDown')
+    if (!await waitFor(`${on}.ariaLabel === 'Auto-accept edits' && ${lit}.length === 1`)) return {ok:false, reason:'Focus did not follow'}
+    await press('Enter')
+    const second = await failing([['Enter, ArrowDown, Enter picks Auto-accept edits', label('Auto-accept edits')], ['closed after the pick', `!${menu}`]])
+    if (second) return {ok:false, reason:second, said:await cdp.eval(`document.querySelector('${button}').ariaLabel`)}
+    // A pointer that picked a row and has not moved since leaves the light to the keys. Moved, it lights the row it is on.
+    const auto = '[data-r=layer] [data-hover=auto-accept-edits]'
+    await click(button)
+    if (!await waitFor(`!!document.querySelector('${auto}')`)) return {ok:false, reason:'No Auto-accept edits row'}
+    await click(auto)
+    await waitFor(`!${menu}`)
+    await cdp.eval(`document.querySelector('${button}').focus()`)
+    await press('Enter')
+    await pause(200)
+    const rest = await failing([['resting pointer: first row lit', `${on}.ariaLabel === 'Supervised' && ${lit}.length === 1`]])
+    if (rest) return {ok:false, reason:rest, on:await cdp.eval(`${on}.outerHTML.slice(0, 200)`)}
+    await move(auto, 6)
+    if (!await waitFor(`${on}.ariaLabel === 'Auto-accept edits' && ${lit}.length === 1`)) return {ok:false, reason:'A moved pointer does not light its row'}
+    await press('Escape')
+    await waitFor(`!${menu}`)
+    // Escape gives the focus back to the button; the arrow keys open it at either end; Space picks.
+    await cdp.eval(`document.querySelector('${button}').focus()`)
+    await press('ArrowUp')
+    if (!await waitFor(`${on}.ariaLabel === 'Full access'`)) return {ok:false, reason:'ArrowUp does not open at the last'}
+    await press('Escape')
+    const back = await failing([['Escape closes', `!${menu}`], ['Escape returns the focus', `${on} === document.querySelector('${button}')`]])
+    if (back) return {ok:false, reason:back, on:await cdp.eval(`${on}.outerHTML.slice(0, 200)`)}
+    await press('ArrowDown')
+    await press(' ')
+    if (!await waitFor(`${label('Supervised')} && !${menu}`)) return {ok:false, reason:'Space does not pick'}
+    // The shortcut opens it on what is set.
+    await click(button)
+    await press('ArrowDown')
+    if (!await waitFor(`${on}.ariaLabel === 'Supervised'`)) return {ok:false, reason:'ArrowDown after a click does not start at the first'}
+    await click(button)
+    // A right click: a name, the focus inside, along with the rows, into the menu beside it, and back.
+    const thread = '[data-slot=sidebar] [data-act=open][data-id=e2e-thread-main]'
+    await pause(550)
+    await cdp.eval(`document.querySelector('[data-input=draft]').focus()`)
+    const {x, y} = await cdp.eval(`(() => { const r = document.querySelector('${thread}').getBoundingClientRect(); return {x:r.x + 60, y:r.y + r.height / 2} })()`)
+    for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, x, y, button:'right', buttons:type === 'mousePressed' ? 2 : 0, clickCount:1})
+    const right = await failing([['right click: name', `${menu}?.ariaLabel === 'Context menu'`], ['right click: focus inside', `${on} === ${menu}`]])
+    if (right) return {ok:false, reason:right, on:await cdp.eval(`${on}.outerHTML.slice(0, 200)`)}
+    await press('ArrowDown')
+    const walked = await failing([['right click: focus on the lit row', `${on}.role === 'menuitem' && ${on} === ${lit}[0] && ${lit}.length === 1`]])
+    if (walked) return {ok:false, reason:walked}
+    await cdp.screenshot('context-menu-keys')
+    for (let i = 0; i < 20 && !await cdp.eval(`${on}.ariaHasPopup === 'menu'`); i++) await press('ArrowDown')
+    const parent = await cdp.eval(`${on}.ariaHasPopup === 'menu' ? ${on}.ariaLabel : ''`)
+    if (parent) {
+      await press('ArrowRight')
+      const beside = await failing([['menu beside: name and focus', `${on}.closest('[role=menu]')?.ariaLabel === ${JSON.stringify(parent)}`]])
+      if (beside) return {ok:false, reason:beside, parent}
+      await press('Escape')
+      if (!await waitFor(`document.querySelectorAll('[data-r=layer] [role=menu]').length === 1 && ${on}.closest('[role=menu]') === ${menu}`)) return {ok:false, reason:'Escape in the menu beside'}
+    }
+    await press('Escape')
+    const closed = await failing([['right click: closed', `!${menu}`], ['right click: focus out of the menu', `${on} !== document.body`]])
+    return {ok:!closed, reason:closed, parent, after:await cdp.eval(`${on}.dataset.act ?? ${on}.dataset.input ?? ${on}.localName`)}
+  },
+
+  // A failed turn floats over the conversation until it is put away; a new one comes back.
+  async errorBanner(cdp, baseUrl) {
+    const {click, waitFor, failing} = controls(cdp)
+    const lane = `document.querySelector('[data-r=alert] [role=alert]')`, main = baseUrl + '/env-e2e-local/e2e-thread-main'
+    const busy = {run:'run-f1', class:'provider_error', message:JSON.stringify({error:{message:'Overloaded <now>', type:'busy'}})}
+    try {
+      await post(baseUrl + '/e2e/fault', busy)
+      await cdp.goto(main)
+      const shown = await failing([['shown', `${lane}?.dataset.variant === 'error'`], ['words inside the JSON', `${lane}.textContent.includes('Overloaded <now>') && !${lane}.textContent.includes('busy')`], ['button', `!!${lane}.querySelector('[aria-label="Dismiss error"]')?.offsetWidth`]])
+      if (shown) return {ok:false, reason:shown}
+      const floats = await cdp.eval(`(() => { const a = ${lane}.getBoundingClientRect(), t = document.elementFromPoint(a.x + a.width / 2, a.y + a.height / 2); return !!t.closest('[role=alert]') && getComputedStyle(document.querySelector('[data-r=alert]')).position === 'absolute' && document.querySelectorAll('[role=alert]').length === 1 })()`)
+      await cdp.screenshot('error-banner')
+      await click('[data-r=alert] [aria-label="Dismiss error"]')
+      if (!await waitFor(`!${lane}`)) return {ok:false, reason:'Not put away'}
+      // Another thread and back: it stays away. The same words from another turn are new.
+      await cdp.eval(`bloodCode.event('open', 'e2e-thread-subagent', '')`)
+      await pause(300)
+      await cdp.eval(`bloodCode.event('open', 'e2e-thread-main', '')`)
+      await waitFor(`!!document.querySelector('[data-r=rows]')?.textContent.includes('Overloaded')`)
+      await pause(300)
+      if (await cdp.eval(`!!${lane}`)) return {ok:false, reason:'Came back by itself'}
+      await post(baseUrl + '/e2e/fault', {...busy, run:'run-f2'})
+      if (!await waitFor(`${lane}?.textContent.includes('Overloaded')`)) return {ok:false, reason:'A new failure is not shown'}
+      await post(baseUrl + '/e2e/fault', {run:'run-f3', class:'usage_limit', message:'Out of turns'})
+      const limit = await failing([['limit warns', `${lane}?.dataset.variant === 'warning' && ${lane}.textContent.includes('Out of turns')`]])
+      await cdp.screenshot('error-banner-limit')
+      return {ok:floats && !limit, floats, reason:limit}
+    } finally { await post(baseUrl + '/e2e/fault', null) }
+  },
+
+  async downloads(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), names = ['day1.md', 'paper.pdf', 'people.csv', 'a "b" <c> & d.md']
+    await post(baseUrl + '/e2e/files', names)
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      await waitFor(`document.querySelectorAll('[data-act=talk-download]').length === 4`)
+      const said = await cdp.eval(`[...document.querySelectorAll('[data-act=talk-download]')].map(e => e.getAttribute('aria-label'))`)
+      await cdp.screenshot('downloads')
+      return {ok:JSON.stringify(said) === JSON.stringify(names.map(n => 'Download ' + n)), said}
+    } finally { await post(baseUrl + '/e2e/files', []) }
+  },
+
+  // Settings as a dialog, wide and narrow: Tab stays inside, Escape gives the focus back.
+  async settingsKeys(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp)
+    const pane = `document.querySelector('[data-set-pane]')`, opener = '[data-slot=sidebar] [data-act=page][data-id=settings]', out = []
+    try {
+      for (const [name, width, height, page] of [['wide', 1440, 900, 'settings/chat'], ['narrow list', 480, 800, 'settings'], ['narrow page', 480, 800, 'settings/chat']]) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false})
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', name}
+        const from = await cdp.eval(`(() => { const b = document.querySelector('${opener}'), e = b?.checkVisibility() && ${width} > 1000 ? b : document.querySelector('[data-input=draft]'); e.focus(); window.opener_ = e; return e.dataset.act ?? e.dataset.input })()`)
+        if (from === 'page') await press('Enter'); else await cdp.eval(`bloodCode.event('page', 'settings', '')`)
+        if (!await waitFor(`${pane}?.role === 'dialog' && ${pane}.ariaModal === 'true' && ${pane}.ariaLabel === 'Settings' && ${pane}.contains(document.activeElement)`)) return {ok:false, reason:'Not a dialog with the focus in it', name, from}
+        if (page !== 'settings') { await cdp.eval(`bloodCode.event('page', '${page}', '')`); await pause(200) }
+        const walk = async back => {
+          const places = []
+          for (let i = 0; i < 90; i++) { await press('Tab', back ? 8 : 0); const at = await cdp.eval(`(() => { const e = document.activeElement; if (!${pane}.contains(e) || e === ${pane}) return ''; window.stops ??= new Map(); if (!stops.has(e)) stops.set(e, stops.size + 1); return stops.get(e) })()`); if (!at) return {left:i}; if (places.includes(at) && at === places[0]) return {stops:places.length}; places.push(at) }
+          return {stops:places.length, whole:false}
+        }
+        await cdp.eval('window.stops = undefined'); const ahead = await walk(false), back = await walk(true)
+        if (ahead.left !== undefined || back.left !== undefined || ahead.stops < 2) return {ok:false, reason:'Tab left Settings', name, ahead, back}
+        await cdp.screenshot('settings-' + name.replace(' ', '-'))
+        await cdp.eval(`${pane}.focus()`)
+        await press('Escape')
+        if (!await waitFor(`!${pane}`)) return {ok:false, reason:'Escape does not close', name}
+        const home = await waitFor('document.activeElement === opener_')
+        out.push({name, from, ahead:ahead.stops, back:back.stops, home})
+      }
+      return {ok:out.every(o => o.home), out}
+    } finally { await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false}) }
+  },
+
+  // In a narrow window the sidebar is a sheet over the page. Its button, ⌘B, Escape, a press beside it and going somewhere close it, and the wide sidebar never hears of it.
+  async mobileSidebar(cdp, baseUrl) {
+    const {click:hit, waitFor, press, move, tap} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0])), mod = await modKey(cdp)
+    const size = (width, height = 844) => cdp.send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false})
+    const SIDE = '#root [data-slot=sidebar]', OUTER = '[data-sidebar-control] [aria-label="Toggle main sidebar"]', INNER = SIDE + ' [aria-label="Toggle main sidebar"]'
+    const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const wrap = `document.querySelector('#root [data-slot=sidebar-wrapper]').dataset.sidebarState`, side = `document.querySelector('${SIDE}')`
+    const opened = `(() => { const s = ${side}, r = s.getBoundingClientRect(), b = document.querySelector('${INNER}'); return ${wrap} === 'expanded' && s.dataset.mobile === 'true' && s.role === 'dialog' && s.ariaModal === 'true' && s.ariaLabel === 'Sidebar' && r.x === 0 && Math.abs(r.width - innerWidth + 12) < 1 && r.height === innerHeight && b.ariaPressed === 'true' && b.ariaExpanded === 'true' && s.contains(document.activeElement) && !document.querySelector('[data-slot=sheet-backdrop]').hidden && !document.querySelector('${OUTER}').checkVisibility() })()`
+    const closed = `(() => { const b = document.querySelector('${OUTER}'); return ${wrap} === 'collapsed' && !${side}.checkVisibility() && document.querySelector('[data-slot=sheet-backdrop]').hidden && b.checkVisibility() && b.ariaPressed === 'false' && b.ariaExpanded === 'false' && !document.querySelector('main').inert })()`
+    const onButton = `document.activeElement === document.querySelector('${OUTER}')`, unkept = `localStorage.getItem('blood:sidebar') === null`
+    const shown = `(() => { const s = ${side}, r = s.querySelector('[data-slot=sidebar-container]').getBoundingClientRect(); return ${wrap} === 'expanded' && !s.dataset.mobile && !s.role && !s.ariaModal && r.x === 0 && r.width >= 208 && r.width < 400 && !document.querySelector('main').inert })()`
+    const load = async (width, thread = 'e2e-thread-main') => { await size(width); await cdp.goto(baseUrl + '/env-e2e-local/' + thread); await want(width + ' loads', "!!document.querySelector('[data-input=draft]')?.pen && document.querySelectorAll('[data-slot=sidebar] [data-act=open]').length > 40") }
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await cdp.eval(`localStorage.removeItem('blood:sidebar')`); await post(baseUrl + '/e2e/crowd?n=60')
+    try {
+      for (const width of [390, 720, 767]) {
+        await load(width); await want(width + ' begins closed', closed)
+        const at = await cdp.eval(`(() => { const r = document.querySelector('${OUTER}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2] })()`)
+        await tap(...at); await want(width + ' button opens', opened)
+        await cdp.screenshot('mobile-sidebar-' + width)
+        await tap(...at); await want(width + ' button closes', `${closed} && ${onButton}`)
+        await press('b', mod); await want(width + ' keys open', opened)
+        await press('b', mod); await want(width + ' keys close', `${closed} && ${onButton}`)
+        await press('b', mod); await want(width + ' keys open again', opened)
+        await press('Escape'); await want(width + ' Escape closes', `${closed} && ${onButton}`)
+        await want(width + ' is not kept', unkept)
+      }
+      // The keyboard stays inside, both ways round.
+      await load(390); await click(OUTER); await want('opens', opened)
+      const inside = `${side}.contains(document.activeElement)`, first = 'document.activeElement === document.querySelector(' + JSON.stringify(INNER) + ')'
+      await press('Tab', 8); if (!await cdp.eval(`${inside} && !(${first})`)) bad.push('Shift+Tab goes round')
+      await press('Tab'); if (!await cdp.eval(first)) bad.push('Tab goes round')
+      for (let i = 0; i < 12; i++) { await press('Tab'); if (!await cdp.eval(inside)) { bad.push('Tab left after ' + i); break } }
+      // The open thread is in view once there is a list to see, and a row's menu lies over the sheet: Escape and a press beside it take the menu alone.
+      await load(390, 'e2e-crowd-40'); await click(OUTER); await want('opens on a long list', opened)
+      const row = id => `document.querySelector('${SIDE} [data-act=open][data-id="${id}"]')`
+      await want('open thread in view', `(() => { const r = ${row('e2e-crowd-40')}.getBoundingClientRect(), v = ${row('e2e-crowd-40')}.closest('[data-slot=scroll-area-viewport]').getBoundingClientRect(); return r.height > 0 && r.top >= v.top - 1 && r.bottom <= v.bottom + 1 })()`)
+      const menu = `(() => { const m = document.querySelector('[data-r=layer] [role=menu]'); if (!m) return false; const r = m.getBoundingClientRect(); return m.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 20)) })()`, noMenu = `!document.querySelector('[data-r=layer]').firstElementChild`
+      const right = async () => { const [x, y] = await cdp.eval(`(() => { const r = ${row('e2e-crowd-40')}.getBoundingClientRect(); return [r.x + 60, r.y + r.height / 2] })()`); await tap(x, y, 'right') }
+      const whole = n => `(() => { const all = [...document.querySelectorAll('[data-r=layer] [role=menu]')].map(e => e.getBoundingClientRect()); return all.length === ${n} && all.every(r => r.left >= 4 && r.right <= innerWidth - 4 && r.bottom <= innerHeight) })()`
+      await right(); await want('menu over the sheet', menu); await want('menu is whole', whole(1)); await cdp.screenshot('mobile-sidebar-menu')
+      await move('[data-r=layer] [role=menu] [aria-haspopup=menu]'); await want('a menu beside it is whole', whole(2)); await cdp.screenshot('mobile-sidebar-menu-2'); await press('Escape'); await want('Escape takes the second menu first', whole(1))
+      await press('Escape'); await want('Escape takes the menu alone', `${noMenu} && ${wrap} === 'expanded'`)
+      await right(); await want('menu again', menu); await tap(385, 500); await want('a press beside takes the menu alone', `${noMenu} && ${wrap} === 'expanded'`)
+      await tap(385, 500); await want('a press beside closes', closed)
+      // Search keeps Escape while it has words.
+      await click(OUTER); await click(SIDE + ' [data-input=search]'); await cdp.send('Input.insertText', {text:'Crowd'}); await pause(150)
+      const box = `document.querySelector('${SIDE} [data-input=search]').value`, found = `!!document.querySelector('#sidebar-thread-search-results')`
+      await want('search finds', found); await press('Escape'); await want('Escape empties the search first', `${box} === '' && ${wrap} === 'expanded'`)
+      await press('Escape'); await want('then puts its list away', `!${found} && ${wrap} === 'expanded'`); await press('Escape'); await want('then closes the sheet', closed)
+      // Going somewhere closes it.
+      await click(OUTER); await want('opens for a row', opened); await click(`${SIDE} [data-act=open][data-id="e2e-crowd-41"]`); await want('a row opens and closes', `${closed} && location.pathname.endsWith('/e2e-crowd-41')`)
+      await click(OUTER); await want('opens for the same row', opened); await click(`${SIDE} [data-act=open][data-id="e2e-crowd-41"]`); await want('the open row closes too', closed)
+      await click(OUTER); await want('opens for a new thread', opened); await click(`${SIDE} [data-act=new][aria-label^="New thread"]`); await pause(150)
+      if (await cdp.eval(`!!document.querySelector('[data-r=layer]').firstElementChild`)) { await press('Enter') }
+      await want('a new thread closes', `${closed} && !location.pathname.includes('crowd-41')`)
+      await load(390); await click(OUTER); await want('opens for Settings', opened); await click(SIDE + ' [data-act=page][data-id=settings]'); await want('Settings opens and closes', `${closed} && !!document.querySelector('[data-set-pane]')?.checkVisibility()`)
+      await want('nothing was kept', unkept)
+      // Wide and narrow again. The sheet stays as it was left.
+      await load(1000); await want('1000 shows', shown); await size(740); await want('740 is closed', closed); await click(OUTER); await want('740 opens', opened); await press('Escape'); await want('740 closes', closed); await size(1000); await want('1000 shows again', shown)
+      await size(740); await click(OUTER); await want('740 opens again', opened); await size(1000); await want('1000 shows beside', shown); await size(740); await want('740 still open', opened); await size(768); await want('768 is wide', shown); await size(767); await want('767 is a sheet', opened)
+      await size(1000); await want('1000 once more', shown); await press('b', mod); await want('1000 keys put away', `${wrap} === 'collapsed' && ${side}.dataset.collapsible === 'offcanvas' && localStorage['blood:sidebar'] === 'closed'`)
+      await size(740); await want('740 keeps its own', opened); await press('Escape'); await want('740 closes its own', `${closed} && localStorage['blood:sidebar'] === 'closed'`)
+      await size(1000); await press('b', mod); await want('1000 keys bring back', `${shown} && localStorage['blood:sidebar'] === 'open'`)
+      for (const width of [768, 1000]) { await load(width); await want(width + ' begins wide', shown); await click(OUTER); await want(width + ' button puts away', `${wrap} === 'collapsed'`); await click(OUTER); await want(width + ' button brings back', shown) }
+      return {ok:!bad.length, bad}
+    } finally { await cdp.eval(`localStorage.removeItem('blood:sidebar')`).catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0'); await size(1440, 900) }
+  },
+
+  // The button of the thread's details closes what it opened, and says so, wherever they lie over the page. With room they are a card beside the conversation.
+  async narrowDetails(cdp, baseUrl) {
+    const {click:hit, waitFor, press, tap} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0])), B = '[aria-label="Toggle thread details panel"]'
+    const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const pop = open => `(() => { const all = [...document.querySelectorAll('${B}')].filter(e => e.checkVisibility()), b = all[0], l = document.querySelector('[data-r=layer]'); return all.length === 1 && b.ariaExpanded === '${open}' && b.ariaPressed === '${open}' && !!l.querySelector('[data-thread-details-block-id]')?.checkVisibility() === ${open} && !!l.firstElementChild === ${open} })()`
+    const card = open => `(() => { const b = [...document.querySelectorAll('${B}')].find(e => e.checkVisibility()); return b.ariaPressed === '${open}' && b.dataset.act === 'details' && !!document.querySelector('[data-r=aside]').firstElementChild?.checkVisibility() === ${open} && !document.querySelector('[data-r=layer]').firstElementChild })()`
+    try {
+      for (const [width, away] of [[390], [700], [900], [1000], [1200], [1200, true]]) {
+        const name = width + (away ? ' without the sidebar' : '')
+        await cdp.send('Emulation.setDeviceMetricsOverride', {width, height:844, deviceScaleFactor:1, mobile:false})
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await cdp.eval(`localStorage.setItem('blood:sidebar', '${away ? 'closed' : 'open'}')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', name}
+        if (away) { await want(name + ' card', card(true)); await click(B); await want(name + ' card put away', card(false)); await click(B); await want(name + ' card back', card(true)); continue }
+        await want(name + ' begins closed', pop(false))
+        for (const round of [1, 2]) { await click(B); await want(`${name} opens ${round}`, pop(true)); if (round === 1) await cdp.screenshot('details-' + width); await click(B); await want(`${name} closes ${round}`, pop(false)) }
+        await click(B); await want(name + ' opens for Escape', pop(true)); await press('Escape'); await want(name + ' Escape closes', pop(false))
+        await click(B); await want(name + ' opens for a press', pop(true)); await tap(20, 420); await want(name + ' a press beside closes', pop(false))
+      }
+      // Beside an open right panel the button stands in the conversation's header, and does the same.
+      await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false})
+      await cdp.eval(`localStorage.removeItem('blood:sidebar')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('1440 card', `!!document.querySelector('[data-input=draft]')?.pen && ${card(true)}`)
+      await click('[data-right-panel-toggle]'); await want('panel opens', `!!document.querySelector('[data-workspace-area=panel]')?.checkVisibility() && ${pop(false)}`)
+      await click(B); await want('beside the panel opens', pop(true)); await click(B); await want('beside the panel closes', pop(false)); await click('[data-right-panel-toggle]'); await want('card is back', card(true))
+      return {ok:!bad.length, bad}
+    } finally { await cdp.eval(`localStorage.removeItem('blood:sidebar')`).catch(() => {}); await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false}) }
+  },
+
+  // Every edge that can be dragged, with a real pointer: the main sidebar with its bounds, its handle and its double click, the right panel and the terminal drawer.
+  async panelResize(cdp, baseUrl) {
+    const {click:hit, waitFor, press, drag} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0]))
+    const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const size = width => cdp.send('Emulation.setDeviceMetricsOverride', {width, height:900, deviceScaleFactor:1, mobile:false})
+    const load = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('loads', "!!document.querySelector('[data-input=draft]')?.pen && document.querySelectorAll('[data-slot=sidebar] [data-act=open]').length > 20 && !!document.querySelector('[data-slot=sidebar-rail]')") }
+    const box = `document.querySelector('[data-slot=sidebar-container]').getBoundingClientRect()`, own = `document.querySelector('[data-slot=sidebar-wrapper]').style.getPropertyValue('--sidebar-width')`, state = `document.querySelector('[data-slot=sidebar-wrapper]').dataset`
+    const RAIL = '[data-slot=sidebar-rail]', HANDLE = '[data-slot=sidebar-restore-handle]', KEY = 'chat_thread_sidebar_width'
+    // The whole page agrees on where the sidebar ends, and nothing in it is cut or runs over.
+    const wide = w => `(() => { const b = ${box}, c = document.querySelector('[data-slot=sidebar-container]'), m = document.querySelector('main').getBoundingClientRect(), k = document.querySelector('[data-sidebar-control] button').getBoundingClientRect(), rows = [...c.querySelectorAll('[data-act=open],[data-stage-head] a,[data-stage-head] button')].filter(e => e.checkVisibility()); return b.x === 0 && Math.abs(b.width - ${w}) < 1 && ${own} === '${w}px' && Math.abs(m.x - ${w}) < 1 && !${state}.sidebarDragState && Math.abs(k.right - ${w} + 8) < 1 && rows.length > 20 && rows.every(e => e.getBoundingClientRect().right <= ${w} + .5) && (i => i.scrollWidth <= i.clientWidth)(c.querySelector('[data-slot=sidebar-inner]')) })()`
+    const kept = w => `localStorage['${KEY}'] === '${w}'`
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await cdp.eval(`['${KEY}', 'blood:sidebar', 'blood:panel'].forEach(k => localStorage.removeItem(k))`); await post(baseUrl + '/e2e/crowd?n=30')
+    try {
+      await size(1440); await load(); await want('begins at 256', wide(256))
+      await want('the edge is 16px and shows its line', `(() => { const r = document.querySelector('${RAIL}').getBoundingClientRect(), e = document.querySelector('${RAIL}'); return r.width === 16 && Math.abs(r.x + 8 - 256) <= 1 && e.tabIndex === -1 && getComputedStyle(e).cursor === 'col-resize' && document.elementFromPoint(262, 450) === e && document.elementFromPoint(250, 450) === e })()`)
+      // Until it is let go only the two boxes change.
+      await drag(RAIL, 90, 0, async () => { await want('follows the pointer', `(() => { const g = document.querySelector('[data-slot=sidebar-gap]'); return Math.abs(${box}.width - 346) < 1 && Math.abs(g.getBoundingClientRect().width - 346) < 1 && ${own} === '256px' && localStorage['${KEY}'] === undefined && ${state}.sidebarDragState === 'expanded' && document.body.style.cursor === 'col-resize' })()`) })
+      await want('346 after +90', `${wide(346)} && ${kept(346)} && document.body.style.cursor === ''`); await load(); await want('346 after a reload', wide(346))
+      await drag(RAIL, 0, 0, null, 2); await want('double click is 256', `${wide(256)} && ${kept(256)}`); await load(); await want('256 after a reload', wide(256))
+      await drag(RAIL, 900); await want('at most 800', `${wide(800)} && ${kept(800)}`)
+      // The width that was chosen comes back with the room for it.
+      await size(1000); await want('1000 has room for 360', `${wide(360)} && ${kept(800)}`); await size(1440); await want('800 again', wide(800))
+      await drag(RAIL, -300); await want('500', wide(500)); await cdp.screenshot('sidebar-500')
+      await drag(RAIL, -420); await want('at least 208', `${wide(208)} && ${kept(208)}`); await cdp.screenshot('sidebar-208')
+      await size(1000); await drag(RAIL, 900); await want('at most 360 at 1000', wide(360)); await size(1440)
+      // Escape lets a drag go on. The window losing the focus takes it back.
+      await drag(RAIL, -60, 0, async () => { await press('Escape') }); await want('Escape does not stop it', wide(300))
+      await drag(RAIL, 80, 0, async () => { await cdp.eval(`dispatchEvent(new Event('blur'))`); await want('back after blur', `${wide(300)} && ${kept(300)}`) }); await want('and it stays', `${wide(300)} && ${kept(300)}`)
+      // Far enough in, it goes away and its handle takes its place.
+      await drag(RAIL, -240, 0, async () => { await want('60 is not far enough', `${state}.sidebarDragState === 'expanded' && Math.abs(${box}.width - 208) < 1`) }); await want('208 from 60', wide(208))
+      const away = `(() => { const s = document.querySelector('#root [data-slot=sidebar]'); return ${state}.sidebarState === 'collapsed' && s.inert && ${box}.right <= 0 && document.querySelector('main').getBoundingClientRect().x === 0 && localStorage['blood:sidebar'] === 'closed' })()`, show = o => `(() => { const e = document.querySelector('${HANDLE}'), r = e.getBoundingClientRect(); return r.x === 8 && r.width === 16 && r.height === 64 && Math.abs(r.y + 32 - innerHeight / 2) < 1 && getComputedStyle(e).opacity === '${o}' })()`
+      await drag(RAIL, -170, 0, async () => { await want('says it will go', `${state}.sidebarDragState === 'collapsed' && ${box}.right <= 0`) }); await want('goes away', `${away} && ${kept(208)}`)
+      await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:700, y:300}); await want('handle is not seen', show(0)); await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:16, y:450}); await want('handle is seen when near', show(1)); await cdp.screenshot('sidebar-handle')
+      await drag(HANDLE, 40); await want('40 is not enough', away)
+      await drag(HANDLE, 300, 0, async () => { await want('comes with the pointer', `${state}.sidebarDragState === 'expanded' && ${box}.x === 0`) }); await want('300 from the handle', `${wide(300)} && ${kept(300)} && localStorage['blood:sidebar'] === 'open'`)
+      await drag(RAIL, -290); await want('away again', away); await drag(HANDLE, 0); await want('a click brings it back', `${state}.sidebarState === 'expanded' && ${wide(208)}`)
+      // Settings use the same sidebar.
+      await click('[data-slot=sidebar] [data-act=page][data-id=settings]'); await want('Settings', `!!document.querySelector('[data-set-pane]')`)
+      await cdp.screenshot('sidebar-settings-208'); await cdp.eval(`bloodCode.event('page-close', '', '')`)
+      // The right panel.
+      const PANEL = '[data-workspace-area=panel]', EDGE = PANEL + ' > [role=separator]', wideOf = q => cdp.eval(`Math.round(document.querySelector('${q}').getBoundingClientRect().width)`)
+      await drag(RAIL, 0, 0, null, 2); await click('[data-right-panel-toggle]'); await want('panel opens', `!!document.querySelector('${EDGE}')?.checkVisibility()`)
+      await want('its edge is 8px', `(() => { const e = document.querySelector('${EDGE}'), r = e.getBoundingClientRect(); return r.width === 8 && [1, 4, 7].every(x => e.contains(document.elementFromPoint(r.x + x, 450)) && e.contains(document.elementFromPoint(r.x + x, 20))) })()`)
+      const was = await wideOf(PANEL); await drag(EDGE, -90); const now = await wideOf(PANEL); if (now !== was + 90) bad.push(`panel ${was} to ${now}`)
+      await load(); await want('panel after a reload', `Math.round(document.querySelector('${PANEL}')?.getBoundingClientRect().width) === ${now}`); await click('[data-right-panel-toggle]')
+      // The terminal drawer.
+      const DRAWER = '[data-drag=panel-drawer]', tall = () => cdp.eval(`Math.round(document.querySelector('${DRAWER}').parentElement.getBoundingClientRect().height)`)
+      await click('[aria-label="Toggle terminal drawer"]'); await want('drawer opens', `!!document.querySelector('${DRAWER}')?.checkVisibility()`)
+      const low = await tall(); await drag(DRAWER, 0, -90); const high = await tall(); if (high !== low + 90) bad.push(`drawer ${low} to ${high}`)
+      await load(); await want('drawer after a reload', `Math.round(document.querySelector('${DRAWER}')?.parentElement.getBoundingClientRect().height) === ${high}`)
+      return {ok:!bad.length, bad, panel:[was, now], drawer:[low, high]}
+    } finally { await cdp.eval(`['${KEY}', 'blood:sidebar', 'blood:panel'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0'); await size(1440) }
+  },
+
+  async paletteNames(cdp, baseUrl) {
+    const {waitFor, press} = controls(cdp)
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+    await cdp.eval(`bloodCode.event('menu-palette', '', '')`)
+    const read = () => cdp.eval(`(() => { const f = document.querySelector('[data-input=menus-pal]'), l = document.getElementById(f.getAttribute('aria-controls')), r = document.getElementById(f.getAttribute('aria-activedescendant')), on = [...document.querySelectorAll('[data-command-palette] [role=option][aria-selected=true]')]; return {field:f.role, open:f.ariaExpanded, focus:document.activeElement === f, list:l?.role, row:r?.id, right:on.length === 1 && on[0] === r && l.contains(r), rows:l?.querySelectorAll('[role=option][id^=palette-item-]').length} })()`)
+    if (!await waitFor(`!!document.querySelector('#palette-item-1') && document.activeElement?.dataset.input === 'menus-pal'`)) return {ok:false, reason:'No rows'}
+    const steps = [await read()]
+    for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp']) { await press(key); steps.push(await read()) }
+    await cdp.screenshot('palette-names')
+    const ok = steps.every(s => s.field === 'combobox' && s.open === 'true' && s.focus && s.list === 'listbox' && s.right) && steps.map(s => s.row).join() === [0, 1, 2, 1].map(i => 'palette-item-' + i).join()
+    await press('Escape')
+    return {ok, steps}
   },
 
   async auth(cdp, baseUrl) {

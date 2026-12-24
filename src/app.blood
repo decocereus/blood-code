@@ -24,6 +24,13 @@ pub struct App {
     update: Update, load: Load, places: Places, peers: Peers, map: MapUi, routing: Routing
     frame_key: str, aside_dirty: bool, aside_min: i64, aside_shown: bool
     side_stale: Vec<str>, side_slots: Map<str, (u64, Shelf, str)>
+    warm: Warm
+    /// The conversation may have other rows than those drawn last. Set by everything that happens but the clock and the message box.
+    rows_dirty: bool
+    /// The next tick looks at all of them once more: a few things learn of a change only after the rows were drawn.
+    rows_again: bool
+    /// The rows drawn last, and what else decided on them.
+    rows_were: Vec<Row>, rows_end: str
 }
 
 pub fn App.new() -> App {
@@ -32,6 +39,7 @@ pub fn App.new() -> App {
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
         update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_min: -1, aside_shown: false, side_stale: [], side_slots: Map.new(),
+        warm: Warm.default(), rows_dirty: true, rows_again: false, rows_were: [], rows_end: "",
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), shader: "", now: 0, zone: 0, list_old: true, stale: [], blood: true, red_blood: false, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), graft: Graft.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), reserve: Reserve.new(), connect: Connect.new(), comp: Comp.new(),
     }
 }
@@ -104,6 +112,8 @@ pub fn App.start(mut s: App, nonce: str) {
     s.talk.names.tmeta_fail = Map.new()
     s.comp_again()
     s.shell = s.request("orchestration.subscribeShell", LIST_ASK)
+    // The old stream went with its socket. What it brought is still on the page.
+    if s.warm.sub == s.sub { s.warm.sub = 0 }
     s.sub = 0
     s.vcs = 0
     s.echo_again(); s.setup_again()
@@ -113,13 +123,16 @@ pub fn App.start(mut s: App, nonce: str) {
     s.held_wake_pending()
     if !s.open.is_empty() { s.follow() }
     s.aside_dirty = true
+    s.rows_changed()
     s.render()
 }
 
 pub fn App.follow(mut s: App) {
     s.quit(s.sub)
-    if s.lk_follow() { return }
-    s.sub = s.request("orchestration.subscribeThread", "{\"threadId\":${quote(s.open)}$THREAD_ASK}")
+    let missed = s.warm_ask()
+    if s.lk_follow() { s.warm_sub(); return }
+    s.sub = s.request("orchestration.subscribeThread", "{\"threadId\":${quote(s.open)}$THREAD_ASK$missed}")
+    s.warm_sub()
     s.window_find(s.open.clone())
     s.watch_branch()
 }
@@ -205,9 +218,11 @@ pub fn App.select_opened(mut s: App, id: str, was_lk: bool) {
     }
     s.dom.tell('T', id, "")
     s.dom.tell('J', "here", id)
+    s.warm = Warm.default()
+    let back = s.kept_back()
     s.follow()
     s.seen(true)
-    s.kept_show()
+    if back { s.kept_draw() }
 }
 
 /// Tells the server the reader has seen the open thread, so "Done" goes away here and on every other client.
@@ -343,11 +358,13 @@ pub fn App.event(mut s: App, name: str, id: str, value: str) {
         "look" => { let _ = try { s.dress(with_themes(value))?; s.themer_show(); s.theme_art(); true } catch { std.json.Bad { .. } => false } },
         // The width of the conversation's area, and how wide its text may get.
         "room" => { let gap = value.find(" ") ?? value.len(); s.room = std.num.parse_i64(value[0..gap]) ?? 0; s.lane = std.num.parse_i64(value[if gap < value.len() { gap + 1 } else { gap }..value.len()]) ?? 0 },
-        "details" => { if s.roomy() { s.details = !s.details } else { let _ = s.kit_event("menu-panel-details", id, value) } },
+        "details" => { if s.details_dock() { s.details = !s.details } else { let _ = s.kit_event("menu-panel-details", id, value) } },
         _ => { let _ = s.route_event(name, id, value) || s.front_event(name, id, value) || s.connect_event(name, id, value) || s.machines_event(name, id, value) || s.kit_event(name, id, value) || s.theme_event(name, id, value) },
     }
     s.sit_home()
     if !one_of("draft talk-seen talk-over talk-map-hot talk-map-on talk-box talk-cite-note talk-later", name) { s.aside_dirty = true }
+    // Both come with every key that is typed, and the conversation shows nothing of the message box.
+    if name != "draft" && name != "menus-caret" { s.rows_changed() }
     s.render()
 }
 
@@ -360,6 +377,7 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
     if s.notice_until < now { s.notice = "" }
     s.zone = zone
     if first { s.heard = now; s.aside_dirty = true; s.render(); return }
+    if s.rows_again { s.rows_again = false; s.rows_dirty = true }
     s.fleet_tick()
     s.account_tick()
     s.window_tick()
@@ -369,10 +387,11 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
     s.route_tick()
     let _ = try { s.route_flush()?; true } catch { std.json.Bad { .. } => false }
     if s.shell > 0 && !s.lost {
-        if now - s.heard > 15000 { s.lost = true; s.aside_dirty = true; s.dom.tell('R', "", "") }
+        if now - s.heard > 15000 { s.lost = true; s.aside_dirty = true; s.rows_dirty = true; s.dom.tell('R', "", "") }
         else if now - s.heard >= 5000 && now - s.pinged >= 5000 { s.pinged = now; s.dom.tell('S', "{\"_tag\":\"Ping\"}", "") }
     }
-    if minute { s.list_old = true; s.aside_dirty = true }
+    s.warm_tick()
+    if minute { s.list_old = true; s.aside_dirty = true; s.rows_dirty = true }
     else {
         // A clock tick changes neither membership nor order. Even the Working
         // shelf and project folders have their own per-thread regions.
@@ -396,9 +415,16 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
         }
     }
     if !s.aside_dirty && (!s.pages.work.git.jobs.is_empty() || !s.pages.work.git.done.is_empty() || (s.panel.helpers.all.any { h => agent_busy(h.status) })) { s.aside_dirty = true }
-    for r in s.runs { if r.finished == 0 && !s.setup_waits(r.id) && s.squeeze_from(r.id) == 0 { s.stale.push("working:${r.id}") } }
+    for r in s.runs {
+        // The clock of a long turn stands still for a minute at a time.
+        let moves = s.rows_dirty || (r.started > 0 && span(previous - r.started) != span(now - r.started))
+        if moves && r.finished == 0 && !s.setup_waits(r.id) && s.squeeze_from(r.id) == 0 { s.stale.push("working:${r.id}") }
+    }
     s.render()
 }
+
+/// The conversation may read differently now.
+priv fn App.rows_changed(mut s: App) { s.rows_dirty = true; s.rows_again = true }
 
 // What the server said
 
@@ -415,6 +441,7 @@ pub fn App.route_flush(mut s: App) fails { std.json.Bad } {
     for _ in 0..8 {
         let list = s.route_out()
         if list.is_empty() { return }
+        s.rows_changed()
         for one in list {
             if one.origin.is_empty() {
                 if !s.kit.asks.contains("${one.n}") { continue }
@@ -433,6 +460,8 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
     let tag = m.str_or("_tag", "")?
     let of = m.str_or("requestId", "")?
     if !(tag == "Chunk" && of == "${s.sub}") { s.aside_dirty = true }
+    // What comes of the open thread says itself whether it changed anything.
+    if tag == "Exit" || (tag == "Chunk" && of != "${s.sub}") { s.rows_changed() }
     if tag == "Exit" {
         let told = refusal_told(std.text.from_utf8_lossy(m.field("exit")?.raw()?))
         let exit = if told.is_empty() { m.field("exit")? } else { std.json.Cursor.new(told) }
@@ -455,6 +484,7 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
             if std.text.from_utf8_lossy(exit.raw()?).contains("\"_tag\":\"Interrupt\"") { return }
             if of == "${s.vcs}" { s.git_broke(git_refusal(exit, false)?); return }
             // Nobody asked for these by hand, so nobody is told.
+            if s.spot_ended(kind) { return }
             if kind.starts_with("talk:tlink:") { s.thread_links_heard(kind[11..kind.len()].clone(), "", false); return }
             if kind.starts_with("window:") || kind.starts_with("fleet:window:") || kind.starts_with("fleet:tale:") || kind.starts_with("talk:url:") { s.window_ended(kind); return }
             if s.edit_refused(kind) { return }
@@ -463,7 +493,7 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
             if kind.contains("up:peer:") { s.peer_refused(kind, std.text.from_utf8_lossy(exit.raw()?)); return }
             let limited = std.text.from_utf8_lossy(exit.raw()?).contains("\"EnvironmentAuthorizationError\"")
             s.dom.tell('E', std.text.from_utf8_lossy(exit.raw()?), "")
-            if of == "${s.sub}" { s.sync_broke(limited); if !limited { return } }
+            if of == "${s.sub}" { s.warm_broke(); s.sync_broke(limited); if !limited { return } }
             if kind.starts_with("settings:did:dev:") { s.device_refused(kind, device_why(std.text.from_utf8_lossy(exit.raw()?))); return }
             let why = ""
             if exit.opt_field("cause")? is .Some(causes) {
@@ -663,7 +693,11 @@ priv fn App.on_branch(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     s.branch_sum(l)?
 }
 
-pub fn App.on_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+pub fn App.on_thread(mut s: App, said: std.json.Cursor) fails { std.json.Bad } {
+    if s.warm_told(said)? { return }
+    s.rows_changed()
+    let whole = thread_whole(said)?
+    let v = if whole.is_empty() { said } else { std.json.Cursor.new(whole) }
     s.talk_heard(v)?
     s.living_heard(v)?
     s.guest_heard(v)?
@@ -686,8 +720,8 @@ pub fn App.on_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
         for i in move inh { s.put_item_fast(move i, mut seen_idx) }
         let list = p.field("turnItems")?
         while list.next_elem()? is .Some(t) { s.put_item_fast(read_item(t)?, mut seen_idx) }
-        s.render()
-        s.dom.tell('B', "", "")
+        // One that is put back from memory is drawn when all of it was heard.
+        if !s.connect.replays { s.render(); s.dom.tell('B', "", "") }
     } else if kind == "text-delta" {
         // A message and the row that shows it both get the text. The row is what is drawn.
         let id = if v.str_or("target", "")? == "turn-item" { v.str_or("id", "")? } else { v.str_or("mirrorItemId", "")? }
@@ -777,7 +811,7 @@ pub fn App.render(mut s: App) {
     s.graft_paint()
     s.dom.paint("hero", s.v_hero())
     s.dom.paint("strip", s.v_strip())
-    if s.list_old { s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.paint_sidebar(); { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
+    if s.list_old { s.rows_dirty = true; s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.paint_sidebar(); { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
     else if !s.side_stale.is_empty() { s.paint_side_stale() }
     s.dom.paint("controls", s.v_controls())
     s.dom.paint("send", s.v_send())
@@ -791,7 +825,7 @@ pub fn App.render(mut s: App) {
     s.dom.paint("hint", s.v_hint())
     s.kit_paint()
     s.dom.paint("themer", s.v_themer())
-    s.paint_rows()
+    s.paint_rows_due()
     s.thread_links_want()
     s.setup_paint()
     s.echo_paint()
@@ -801,10 +835,34 @@ pub fn App.render(mut s: App) {
     s.living_paint()
 }
 
+/// What decides on the rows besides the conversation itself: the clock, the connection, and how much of it is here.
+priv fn App.rows_told(s: App) -> str {
+    let end: Vec<Row> = []
+    s.talk_end(mut end)
+    let ids = joined([r.id.clone() for r in end], " ")
+    let sizes = "${s.items.len()} ${s.runs.len()} ${s.talk.turns} ${s.talk.queue.len()} ${s.talk.facts.len()} ${s.unfolded.len()} ${s.setup_shown().len()}"
+    "${s.open}|$sizes|$ids|${s.sync_phase()} ${s.talk.sync.shown}|${s.has_status()} ${s.sent_any()} ${s.v_alert().is_empty()}|${s.pages.near.step}|${s.pages.settings.live.tools}"
+}
+
+/// While only a clock moved or the reader types, the rows are those drawn last, and at most a few of them are drawn again.
+priv fn App.paint_rows_due(mut s: App) {
+    if s.rows_dirty || s.dom.is_blank("rows") || s.rows_end != s.rows_told() { s.paint_rows(); return }
+    let rows = std.mem.replace(mut s.rows_were, [])
+    s.paint_each(rows)
+    s.rows_were = move rows
+}
+
 /// Draws the rows of the conversation that changed.
 pub fn App.paint_rows(mut s: App) {
     let rows = s.rows()
     s.dom.paint("rows", s.talk_top(v_row_frames(rows)))
+    s.paint_each(rows)
+    s.rows_were = move rows
+    s.rows_end = s.rows_told()
+    s.rows_dirty = false
+}
+
+priv fn App.paint_each(mut s: App, rows: Vec<Row>) {
     for r in rows {
         let place = "row:${r.id}"
         if s.dom.is_blank(place) || s.stale.contains(r.id) { let html = s.code_wrap(s.v_row(r)); s.dom.paint(place, if s.calm() { calm_row(html) } else { html }) }
