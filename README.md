@@ -119,9 +119,9 @@ For read-only regression sweeps against a live T3 Code server or offline corpus 
 - `native/mac/`: macOS `WKWebView` app wrapper (`main.swift`, `build.sh`).
 - `AGENTS.md` and `.agents/skills/`: codebase invariants, performance rules, and local verification skills.
 
-## Credits and third-party notices
+## License and third-party notices
 
-Blood Code is an independent, unofficial client for T3 Code and is not affiliated with T3 Tools Inc.
+Blood Code is licensed under the [MIT License](LICENSE). It is an independent, unofficial client for T3 Code and is not affiliated with T3 Tools Inc.
 
 - T3 Code stylesheet, layout conventions, and icons: MIT License, T3 Tools Inc. (see `shell/T3-LICENSE`).
 - Rich text editor and vendored browser viewers: see `shell/PEN-LICENSES`.
