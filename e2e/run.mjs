@@ -642,6 +642,23 @@ const SUITES = {
       }
     }
     if (!await open()) return {ok:false, reason:'Usage did not open'}
+    // Exercise the same pointer targets across all tabs. Looking up the button
+    // afresh for each click would hide a layout jump when the period disappears.
+    const targets = await cdp.eval(`[...document.querySelectorAll('.f-report [data-act=set-use-metric]')].map(b => {
+      const r = b.getBoundingClientRect()
+      return {id:b.dataset.id, x:r.left+r.width/2, y:r.top+r.height/2}
+    })`)
+    for (const id of ['tokens','limits','cost']) {
+      const point = targets.find(t => t.id === id)
+      if (!point) return {ok:false, reason:'Missing metric '+id}
+      const {x,y} = point
+      for (const type of ['mousePressed','mouseReleased']) {
+        await cdp.send('Input.dispatchMouseEvent', {type,x,y,button:'left',clickCount:1})
+      }
+      const fixed = await waitFor(`document.querySelector('.f-report [data-act=set-use-metric][aria-pressed=true]')?.dataset.id === '${id}' &&
+        ${JSON.stringify(targets)}.every(t => document.elementFromPoint(t.x,t.y)?.closest('[data-act=set-use-metric]')?.dataset.id === t.id)`)
+      if (!fixed) return {ok:false, reason:'Metric targets shifted on '+id}
+    }
     for (const metric of ['tokens', 'cost']) {
       await click('.f-report [data-act=set-use-metric][data-id=' + metric + ']')
       for (const days of [7, 30, 90, 1, 30]) {
