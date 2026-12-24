@@ -8,7 +8,7 @@ const host = process.env.HOST ?? Object.values(networkInterfaces()).flat().find(
 if (!existsSync(file)) { mkdirSync(join(root, '.lab'), { recursive: true }); writeFileSync(file, generateKeyPairSync('ml-dsa-44').privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 }) }
 const key = createPrivateKey(readFileSync(file)), pub = createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64url'), instance = randomUUID(), sha = b => createHash('sha256').update(b).digest('hex')
 const seal = (...v) => sign(null, Buffer.from(JSON.stringify(['t3code-frontend-v1', ...v])), key).toString('base64url'), H = 'x-t3code-desktop-frontend', P = 'x-t3code-frontend-proof'
-const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg', '.png': 'image/png', '.json': 'application/json; charset=utf-8', '.wgsl': 'text/plain; charset=utf-8' }, watchers = new Set(), cache = new Map()
+const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm', '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg', '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json; charset=utf-8', '.wgsl': 'text/plain; charset=utf-8' }, watchers = new Set(), cache = new Map()
 // Cache file bytes, SHA-256 hash, and pre-compressed .br/.gz buffers by mtime so reloads over Wi-Fi never re-hash or block on gzipSync(24 MB).
 const load = at => {
   const m = statSync(at).mtimeMs, had = cache.get(at)

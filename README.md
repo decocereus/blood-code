@@ -127,5 +127,6 @@ Blood Code is licensed under the [MIT License](LICENSE). It is an independent, u
 
 - T3 Code stylesheet, layout conventions, and icons: MIT License, T3 Tools Inc. (see `shell/T3-LICENSE`).
 - Rich text editor and vendored browser viewers: see `shell/PEN-LICENSES`.
+- Blood Mono (`shell/BloodMono.woff2`), used for the title and as an optional code font: drawn for Blood Code, under the same MIT License.
 - Icons and syntax assets: Lucide (ISC) and Pierre (Apache-2.0).
 - Language and standard packages: [Blood](https://github.com/anomalyco/blood).

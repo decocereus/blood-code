@@ -104,6 +104,7 @@ const ink = {}, behind = new CSSStyleSheet(); behind.replaceSync(`[data-code]{po
 if (CSS.highlights) { for (const n of ['match', 'current', 'text']) try { CSS.registerProperty({ name: `--diffs-search-${n}-color`, syntax: '<color>', inherits: true, initialValue: 'transparent' }) } catch { } for (const [k, n] of [['match', 'diffs-search-match'], ['current', 'diffs-search-current']]) CSS.highlights.set(n, ink[k] = new Highlight()); ink.current.priority = 1 }
 export function span(line, a, b) { const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT), r = document.createRange(); let o = 0, on = false, n; r.selectNodeContents(line); r.collapse(true); while (n = w.nextNode()) { const e = o + n.data.length; if (!on && a <= e) { r.setStart(n, a - o); on = true } if (b <= e) { r.setEnd(n, b - o); return r } o = e } if (on) r.setEnd(line, line.childNodes.length); return r }
 const ruler = document.createElement('canvas').getContext('2d'); let ruled = '', letter = 8
+document.fonts.addEventListener('loadingdone', () => { ruled = ''; const f = now(); if (f) draw(f) })
 const at = (x, y) => `transform:translate(${x}px,${y}px)`
 function draw(f) {
   for (const k in ink) ink[k].clear(); const root = code(f), h = f.hunt, list = all(f); if (!root) return; const box = root.querySelector('[data-code]'); if (!box) return

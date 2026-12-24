@@ -10,6 +10,8 @@
 
 `blood_icons.origin(name)` tells you which one you have, and the gallery labels every icon.
 
+A picker can show the two sources apart: `ours(name)` is true for the original and adapted icons, `SETS` holds sections of ours, and `LUCIDE_SETS` sections of Lucide's.
+
 ## Use it
 
 Copy this folder next to your package, name it in `package.blood`, and list both in a `workspace.blood` above them:
@@ -62,4 +64,10 @@ bun blood-icons/tools/lucide.ts <lucide-react/dist/esm/icons>   # refresh Lucide
 
 ## Licence
 
-MIT, see `LICENSE`. The inherited and adapted icons come from Lucide and keep its ISC licence, see `NOTICE`.
+Copyright (c) 2026 decocereus, under the MIT licence in `LICENSE`. You may use, change and sell these icons, as long as that notice stays with them.
+
+- **Original**: owned by decocereus.
+- **Adapted**: our part is owned by decocereus, the rest by Lucide's authors.
+- **Inherited**: owned by Lucide's authors.
+
+Lucide's ISC licence and Feather's MIT licence are in `NOTICE`. Keep that file too.

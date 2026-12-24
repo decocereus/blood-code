@@ -49,6 +49,8 @@ const deep = q => find(q) ?? [...document.querySelectorAll('diffs-container,file
 // A hundred letters of the code font tell how many fit on a line.
 const letter = w => { const p = document.createElement('span'); p.textContent = '0'.repeat(100); p.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font:13px/20px var(--font-mono)'; const f = w.querySelector('diffs-container')?.shadowRoot?.querySelector('pre'); if (f) { const c = getComputedStyle(f); p.style.fontFamily = c.fontFamily; p.style.fontSize = c.fontSize } document.body.append(p); const n = p.getBoundingClientRect().width; p.remove(); return n }
 const sizes = new ResizeObserver(all => { for (const { target: w } of all) if (w.isConnected && w.clientWidth) tell('panel-room', w, w.dataset.watch.startsWith('panel-term:') ? w.offsetWidth : w.clientWidth, w.clientHeight, letter(w)) }), watched = new WeakSet()
+// A font that arrives late has other widths than the one that stood in for it.
+document.fonts.addEventListener('loadingdone', () => { for (const w of document.querySelectorAll('[data-watch]')) if (watched.has(w)) { sizes.unobserve(w); sizes.observe(w) } })
 Object.assign(extra, {
   'panel-keep': v => popped ? main.say('pop-side', popped, v) : localStorage.setItem('blood:panel', v),
   'panel-focus': q => requestAnimationFrame(() => deep(q)?.focus({ preventScroll: true })),

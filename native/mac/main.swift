@@ -3,7 +3,7 @@ import AppKit
 import WebKit
 
 let web = Bundle.main.resourceURL!.appendingPathComponent("web").standardizedFileURL
-let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8", "wasm": "application/wasm", "svg": "image/svg+xml", "wgsl": "text/plain; charset=utf-8"]
+let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8", "wasm": "application/wasm", "svg": "image/svg+xml", "woff2": "font/woff2", "wgsl": "text/plain; charset=utf-8"]
 let policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http: https:; media-src 'self' blob: http: https:; font-src 'self' data:; connect-src 'self' blob: http: https: ws: wss:; frame-src blob: http: https:; object-src 'none'; base-uri 'none'; form-action 'none'"
 
 final class Files: NSObject, WKURLSchemeHandler {
