@@ -1,7 +1,7 @@
 // Ties T3 Code's editor (comp_pen.js) to the page: it takes the message box over as soon as there is one, asks Blood what chips
 // and code look like (src/comp_rich.blood), and is what every other script reads and writes the draft through.
 import { mount } from './comp_pen.js'; import { extra, hello } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), MIME = 'web application/x-t3-context-fragment+json'
+const app = window.bloodCode, find = s => document.querySelector(s), MIME = 'web application/x-t3-context-fragment+json'
 let mode = 'rich', offer = { skills: [], models: [] }, turned = '', plain = 0, brought = '', linked = '', copied = '', inks = 0, fresh = 0
 const waits = new Map(), layer = () => !!find('[data-r=layer]')?.firstElementChild
 const page = {

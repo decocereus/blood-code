@@ -11,7 +11,7 @@ export const front = { name: PAGES.includes(path) ? path : inHash ? hash[1] : ''
 const url = inHash ? new URL(hash[2] || '/', location.origin) : new URL(location.href)
 const secret = () => new URLSearchParams(url.hash.slice(1)).get('token')?.trim() || url.searchParams.get('token')?.trim() || ''
 const home = () => location.assign(new URL('./', location.href).href.replace(/\/(pair|guest|approve-agent|connect-agent)\/?$/, '/'))
-const say = (...a) => window.hemo.event(...a)
+const say = (...a) => window.bloodCode.event(...a)
 let token = '', guest
 
 const ARM_DELAY_MS = 700
@@ -311,8 +311,8 @@ export async function open({ pair, extra }) {
     if (framed) return
 
     // Mirror Clerk session state from account.js into Blood; Blood owns generations and initiates loads via `agentLoad`.
-    const prevEvent = window.hemo.event
-    window.hemo.event = (name, id, value) => {
+    const prevEvent = window.bloodCode.event
+    window.bloodCode.event = (name, id, value) => {
       prevEvent(name, id, value)
       if (name === 'acct') {
         let acctId = ''

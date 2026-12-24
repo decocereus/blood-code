@@ -7,16 +7,16 @@ import './panel_tabs.js'
 import './panel_review.js'
 import './panel_given.js'; import { popped, main } from './popped.js'
 // One chat in a frame of the panel: files and menus belong to the page around it.
-const alone = parent !== window && new URLSearchParams(location.search).get('one'); if (alone) window.hemo.event('panel-one', '', alone)
+const alone = parent !== window && new URLSearchParams(location.search).get('one'); if (alone) window.bloodCode.event('panel-one', '', alone)
 // It is narrow, but it is part of a wide window: rules about the window's width go by the page around it.
 if (alone) {
   const rules = [], look = list => { for (const r of list) { if (r instanceof CSSMediaRule && /width/.test(r.media.mediaText)) rules.push([r, r.media.mediaText]); if (r.cssRules) look(r.cssRules) } }, fit = () => { for (const [r, q] of rules) { const to = parent.matchMedia(q).matches ? 'all' : 'not all'; if (r.media.mediaText !== to) r.media.mediaText = to } }
   for (const s of document.styleSheets) look(s.cssRules); fit(); parent.addEventListener('resize', fit); addEventListener('pagehide', () => parent.removeEventListener('resize', fit))
 }
 extra['panel-near'] = () => requestAnimationFrame(() => find('[data-r="panel-tabs"] [data-active-tab="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
-extra['panel-up'] = tab => parent.hemo?.event('panel-tab', tab)
-if (alone) window.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && /^Key[KP]$/.test(e.code) && !e.altKey && !e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); parent.focus(); parent.hemo?.event(e.code === 'KeyK' ? 'menu-palette' : 'menu-files') } }, true)
-const soon = new Map(), app = window.hemo, find = s => document.querySelector(s), text = u => fetch(u).then(r => r.text())
+extra['panel-up'] = tab => parent.bloodCode?.event('panel-tab', tab)
+if (alone) window.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && /^Key[KP]$/.test(e.code) && !e.altKey && !e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); parent.focus(); parent.bloodCode?.event(e.code === 'KeyK' ? 'menu-palette' : 'menu-files') } }, true)
+const soon = new Map(), app = window.bloodCode, find = s => document.querySelector(s), text = u => fetch(u).then(r => r.text())
 const [codeCss, treeCss, codeIcons, fileIcons, findCss, findIcons] = await Promise.all(['./panel_code.css', './panel_tree.css', './panel_code.svg', './panel_icons.svg', './panel_find.css', './panel_find.svg'].map(text))
 const sheet = css => { const s = new CSSStyleSheet(); s.replaceSync(css); return s }, svg = t => { const d = document.createElement('div'); d.innerHTML = t; return d.firstElementChild }
 const looks = { 'diffs-container': [sheet(codeCss), svg(codeIcons)], 'file-tree-container': [sheet(treeCss), svg(fileIcons)], 'x-find': [sheet(findCss), svg(findIcons)] }
@@ -153,7 +153,7 @@ document.addEventListener('keydown', e => {
   const cmd = /Mac/.test(navigator.platform) ? e.metaKey : e.ctrlKey, go = (a, id = '') => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id) }
   if (e.target.closest?.('[data-surface-launcher-keys]') && !cmd && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) go('panel-key', e.key)
 }, true)
-app.event('panel-server', '', window.hemoServer ?? '')
+app.event('panel-server', '', window.bloodCodeServer ?? '')
 const recall = () => { const last = localStorage.getItem('blood:panel'); if (last) app.event('panel-last', '', last); if (popped) app.event('pop-bare') }; recall(); hello.push(recall)
 // Over the page, the panel closes with Escape unless something inside it used the key.
 document.addEventListener('keydown', e => { if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || !find('[data-panel-sheet]')?.getClientRects().length || find('[data-r=layer]')?.childElementCount) return; e.preventDefault(); app.event('panel-toggle') })

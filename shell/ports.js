@@ -1,7 +1,7 @@
 // Ports of other machines on this computer, through the desktop app, and `localhost` links that mean another machine. What a link means is decided in src/ports.blood.
 // Every call is made only when the installed app has it. In a plain browser a machine's port is reached at the machine's own address, when that is a private one.
 import { extra } from './main.js'; import { baseAt } from './link.js'
-const app = window.hemo, bridge = window.desktopBridge?.preview, words = e => String(e?.message ?? e ?? '')
+const app = window.bloodCode, bridge = window.desktopBridge?.preview, words = e => String(e?.message ?? e ?? '')
 const can = ['forwardPort', 'stopPortForward', 'listPortForwards', 'sharesLoopback', 'onPortForwards'].every(n => typeof bridge?.[n] === 'function')
 const local = u => { try { const { protocol: p, hostname: h, origin } = new URL(u); return /^https?:$/.test(p) && origin !== location.origin && (/^(?:.*\.)?localhost$|^127\.|^0\.0\.0\.0$/.test(h) || h === '[::1]' || h === '[::]') } catch { return false } }
 const near = h => /^(?:localhost|127\.[\d.]+|\[::1\])$/.test(h)

@@ -101,7 +101,7 @@ for (const f of readdirSync(shellDir)) {
   }
   const lines = text.split('\n')
   lines.forEach((line, idx) => {
-    for (const m of line.matchAll(/\b(?:app|hemo)\.event\(\s*['"]([a-z][a-zA-Z0-9_:-]+)['"]/g)) {
+    for (const m of line.matchAll(/\b(?:app|bloodCode)\.event\(\s*['"]([a-z][a-zA-Z0-9_:-]+)['"]/g)) {
       const k = m[1]
       if (!jsEvents.has(k)) jsEvents.set(k, [])
       jsEvents.get(k).push(`${f}:${idx + 1}`)

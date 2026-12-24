@@ -1,6 +1,6 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
 import { extra, hello } from './main.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
-const app = window.hemo, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
+const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 Object.assign(extra, {
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
   reveal: () => requestAnimationFrame(() => { find('[data-r=layer] [data-highlighted]')?.scrollIntoView({ block: 'nearest' }); tip() }),
@@ -18,7 +18,7 @@ Object.assign(extra, {
   'keep-file': async k => { const f = await stow(k); if (f) held.set(k, f); app.event('menus-keep-file', k, f ? URL.createObjectURL(f) : '') },
   'caret-end': () => pen()?.end(),
   // Files of a message that came back to the draft are read again, so they can leave with it once more.
-  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.hemoServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return null } })); app.event('menus-held-back', '', JSON.stringify(all.filter(Boolean))) },
+  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return null } })); app.event('menus-held-back', '', JSON.stringify(all.filter(Boolean))) },
   // The draft with its links drawn as chips.
   'draft-chips': h => { const p = pen(); if (!p) return; p.set(p.known(h)); extra['chips-again'](); p.tell(); p.end() },
   // A message that waits elsewhere now: its files are kept for it.

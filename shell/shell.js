@@ -6,8 +6,8 @@ export async function boot(wasm, { root, send, on = {} }) {
   const x = { ...instance.exports }
   // Once Blood stopped, what it holds can not be trusted: nothing calls it again, and `on.dead` puts a new copy in its place.
   let dead = false
-  for (const k in x) if (k.startsWith('hemo_')) { const f = x[k]; x[k] = (...a) => { if (dead) return 0; try { return f(...a) } catch (e) { if (!dead) { dead = true; on.dead?.(e) } return 0 } } }
-  const h = x.hemo_open()
+  for (const k in x) if (k.startsWith('blood_code_')) { const f = x[k]; x[k] = (...a) => { if (dead) return 0; try { return f(...a) } catch (e) { if (!dead) { dead = true; on.dead?.(e) } return 0 } } }
+  const h = x.blood_code_open()
   const enc = new TextEncoder(), dec = new TextDecoder(), nodes = new Map([[1, root]]), stats = { frames: 0, ms: 0, max: 0, patches: 0 }
   const alloc = n => x.blood_alloc(n || 1, 16) >>> 0, free = (p, n) => x.blood_free(p, n || 1)
   // Persistent JS<->WASM scratch buffers avoid 2 FFI alloc/free calls on every keystroke, event, and small patch.
@@ -33,13 +33,13 @@ export async function boot(wasm, { root, send, on = {} }) {
   let busy = false, ghostCleared = false
   const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.() } } finally { busy = false } }
   function apply() {
-    const n = x.hemo_poll(h) >>> 0; if (!n) return false
+    const n = x.blood_code_poll(h) >>> 0; if (!n) return false
     let u
     if (n <= SCRATCH) {
-      x.hemo_read(h, outPtr, n)
+      x.blood_code_read(h, outPtr, n)
       u = new Uint8Array(x.memory.buffer, outPtr, n).slice()
     } else {
-      const p = alloc(n); x.hemo_read(h, p, n); u = new Uint8Array(x.memory.buffer, p, n).slice(); free(p, n)
+      const p = alloc(n); x.blood_code_read(h, p, n); u = new Uint8Array(x.memory.buffer, p, n).slice(); free(p, n)
     }
     const v = new DataView(u.buffer)
     let i = 0; const num = () => { const k = v.getUint32(i, true); i += 4; return k }, str = () => { const l = num(), s = dec.decode(u.subarray(i, i + l)); i += l; return s }
@@ -58,8 +58,8 @@ export async function boot(wasm, { root, send, on = {} }) {
   }
   const timed = f => { const t = performance.now(), r = f(); drain(); const d = performance.now() - t; stats.frames++; stats.ms += d; stats.max = Math.max(stats.max, d); return r }
   return {
-    stats, nodes, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.hemo_start, nonce)), tick: () => timed(() => x.hemo_tick(h, Date.now(), -new Date().getTimezoneOffset())),
-    event: (name, id = '', value = '') => timed(() => give(x.hemo_event, `${name}\n${id}\n${value}`)),
-    frame: s => { if (!dead && !timed(() => give(x.hemo_frame, s))) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)) },
+    stats, nodes, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.blood_code_start, nonce)), tick: () => timed(() => x.blood_code_tick(h, Date.now(), -new Date().getTimezoneOffset())),
+    event: (name, id = '', value = '') => timed(() => give(x.blood_code_event, `${name}\n${id}\n${value}`)),
+    frame: s => { if (!dead && !timed(() => give(x.blood_code_frame, s))) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)) },
   }
 }

@@ -1,6 +1,6 @@
 // Threads in windows of their own, both sides of it: the page that opens and closes the windows, and what a page in one asks of it. Decisions are in src/popout.blood.
 import { extra } from './main.js'; import { popped, main } from './popped.js'
-const app = window.hemo, bridge = window.desktopBridge, doc = document.documentElement, find = s => document.querySelector(s)
+const app = window.bloodCode, bridge = window.desktopBridge, doc = document.documentElement, find = s => document.querySelector(s)
 
 if (!popped && bridge?.allowThreadPopout && bridge.revealThreadPopout) {
   const outs = new Map(), later = f => setTimeout(f), quiet = p => p?.catch?.(() => { }); let n = 0
@@ -32,7 +32,7 @@ if (!popped && bridge?.allowThreadPopout && bridge.revealThreadPopout) {
     'pop-close': key => { const w = outs.get(key)?.w; later(() => { gone(key); w?.close() }) },
     'pop-show': key => { const o = outs.get(key); if (o) quiet(bridge.revealThreadPopout(o.name)) },
     'pop-reveal': () => { quiet(bridge.revealWindow?.()) },
-    'pop-box': v => { const cut = v.indexOf('\n'), f = outs.get(v.slice(0, cut))?.f; later(() => { f?.contentWindow?.hemo?.event('pop-box', '', v.slice(cut + 1)); if (f) { f.style.visibility = ''; f.contentWindow.focus() } }) },
+    'pop-box': v => { const cut = v.indexOf('\n'), f = outs.get(v.slice(0, cut))?.f; later(() => { f?.contentWindow?.bloodCode?.event('pop-box', '', v.slice(cut + 1)); if (f) { f.style.visibility = ''; f.contentWindow.focus() } }) },
     // The reader is in one of the windows, so news shows there.
     'pop-note': v => { const w = outs.get(front)?.f?.contentWindow; (w?.bloodNote ?? extra.note)(v) },
   })

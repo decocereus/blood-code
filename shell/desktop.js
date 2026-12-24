@@ -1,7 +1,7 @@
 // What T3 Code's desktop app tells the page inside it, and what the page asks of it. What it means is decided in src/desktop.blood.
 // The app may be older than this page, so everything is looked for before it is used. In a plain browser nothing here runs but the folders on the sidebar.
 import { extra, hello } from './main.js'; import { machines } from './link.js'
-const app = window.hemo, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge, on = (name, f) => { try { return bridge?.[name]?.(f) } catch (e) { console.warn('desktop', name, e) } }
+const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge, on = (name, f) => { try { return bridge?.[name]?.(f) } catch (e) { console.warn('desktop', name, e) } }
 const say = t => app.event('desk-cannot', '', t), quiet = p => { p?.catch?.(e => console.warn('desktop', e)) }
 if (bridge) app.event('desk-on')
 

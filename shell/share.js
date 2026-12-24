@@ -1,6 +1,6 @@
 // Copies a pairing link or its code and tells Blood how it went. src/share.blood decides what.
 import { extra } from './main.js'
-const app = window.hemo, able = () => window.isSecureContext && navigator.clipboard?.writeText != null
+const app = window.bloodCode, able = () => window.isSecureContext && navigator.clipboard?.writeText != null
 Object.assign(extra, {
   'share-start': () => app.event('share-can', able() ? '1' : ''),
   'share-copy': async v => {

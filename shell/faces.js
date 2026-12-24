@@ -1,7 +1,7 @@
 // Pictures of projects: fetched from the machine they are on, made small, and kept in this browser, so the list has them before any server answers. src/faces.blood decides which.
 import { extra } from './main.js'
 import { baseAt } from './link.js'
-const app = window.hemo, SIZE = 96, MOST = 128, BIG = 4 * 1024 * 1024
+const app = window.bloodCode, SIZE = 96, MOST = 128, BIG = 4 * 1024 * 1024
 const db = new Promise((ok, no) => { const r = indexedDB.open('blood:faces', 1); r.onupgradeneeded = () => r.result.createObjectStore('faces', { keyPath: 'key' }); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
 const store = async (mode, use) => { const t = (await db).transaction('faces', mode), r = use(t.objectStore('faces')); return new Promise((ok, no) => { t.oncomplete = () => ok(r?.result); t.onerror = t.onabort = () => no(t.error) }) }
 const have = new Map(), show = (key, last, blob) => { const was = have.get(key), url = URL.createObjectURL(blob); have.set(key, { last, url }); app.event('menus-face', key, url); if (was) setTimeout(() => URL.revokeObjectURL(was.url), 5000) }

@@ -1,6 +1,6 @@
 // Links in messages, descriptions and comments. Where one leads is decided in src/work_follow.blood; here is only what needs the browser.
 import { extra } from './main.js'
-const app = window.hemo, find = (s, e = document) => e.querySelector(s)
+const app = window.bloodCode, find = (s, e = document) => e.querySelector(s)
 const TEXT = '.chat-markdown a[href], a[data-slot=inline-button][target=_blank]'
 const web = a => a && !a.dataset.act && /^https?:/i.test(a.getAttribute('href') ?? '') ? a.getAttribute('href') : ''
 let took = false

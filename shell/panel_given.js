@@ -1,6 +1,6 @@
 // Files that came with a message or stand in the draft: brings their bytes to save them or to put them into the draft. Decisions are in src/panel_given.blood.
 import { extra } from './main.js'; import { held, take } from './menus.js'
-const app = window.hemo, local = new Map(); let ready = null
+const app = window.bloodCode, local = new Map(); let ready = null
 const bytes = async url => { let r; try { r = await fetch(url) } catch { throw Error('The file could not be loaded. Try again.') } if (!r.ok) throw Error('The file could not be loaded. Try again.'); return r.blob() }
 Object.assign(extra, {
   'given-save': async v => { const { name, url } = JSON.parse(v); try { const a = document.createElement('a'), b = await bytes(url); a.href = URL.createObjectURL(b); setTimeout(() => URL.revokeObjectURL(a.href), 30000); a.download = name; a.click(); app.event('panel-given-saved') } catch (e) { app.event('panel-given-saved', '', e.message) } },

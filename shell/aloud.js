@@ -1,6 +1,6 @@
 // Reads replies aloud, with a voice of this device or one a machine makes, and marks the word that is spoken. What the buttons say is in src/settings_aloud.blood.
 import { extra } from './main.js'; import { api, apiAt, baseAt } from './link.js'
-const app = window.hemo, doc = document.documentElement, find = s => document.querySelector(s), tick = 50, SAMPLE = 'read-aloud-preview'
+const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), tick = 50, SAMPLE = 'read-aloud-preview'
 const later = f => queueMicrotask(f), tell = (n, id, v) => later(() => app.event(n, id ?? '', v ?? ''))
 export const want = { set: null, here: '' }
 // How the words are said.
@@ -227,4 +227,4 @@ let page; extra['aloud-window'] = () => { page = window.desktopBridge?.openExter
 extra['aloud-sign'] = v => { const [url] = JSON.parse(v); if (!/^https:/.test(url)) return; if (page) { page.opener = null; page.location = url } else window.desktopBridge?.openExternal?.(url) }
 for (const [on, n] of [[window, 'focus'], [document, 'visibilitychange']]) on.addEventListener(n, () => { if (document.visibilityState === 'visible') app.event('aloud-back-here') })
 document.addEventListener('keydown', e => { const act = e.key === 'Enter' && e.target.dataset?.enter; if (!act) return; e.preventDefault(); app.event(act, e.target.dataset.enterId ?? '') })
-window.hemoAloud = reading
+window.bloodCodeAloud = reading

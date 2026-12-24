@@ -2,7 +2,7 @@
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
 import { extra, hello } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), bridge = window.desktopBridge
+const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
 const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0

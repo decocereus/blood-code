@@ -5,7 +5,7 @@ import { base } from './link.js'
 // The bodies of a few devices are models that belong to Apple. Every T3 server carries them for its own page, so they are read from there and none is in here.
 const lists = new Map()
 async function model(id) {
-  const from = window.hemoServer || base() || location.origin
+  const from = window.bloodCodeServer || base() || location.origin
   if (!lists.has(from)) { const list = fetch(new URL('/.vite/manifest.json', from), { signal: AbortSignal.timeout(20_000) }).then(r => { if (!r.ok) throw Error(`The list of models was not found (${r.status}).`); return r.json() }); lists.set(from, list); list.catch(() => lists.delete(from)) }
   const file = (await lists.get(from))[`src/components/device/models/${id}.glb`]?.file; if (!file) throw Error(`This server has no model for ${id}.`)
   return new URL('/' + file, from).href

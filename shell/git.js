@@ -1,7 +1,7 @@
 // What a folder's git needs from the browser: the keys and the focus of its dialogs, the running seconds, and a fresh look when the window comes back. Decisions are in src/git*.blood.
 import { extra } from './main.js'
 import('./guide.js'); import('./cite.js'); import('./follow.js'); import('./work_focus.js')
-const app = window.hemo, find = (s, e = document) => e.querySelector(s)
+const app = window.bloodCode, find = (s, e = document) => e.querySelector(s)
 const dialog = () => find('[data-r=layer] [data-git-dialog] :is([role=dialog],[role=alertdialog])')
 const stops = d => [...d.querySelectorAll('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),[role=checkbox],[role=radio][tabindex="0"]:not([data-disabled])')].filter(e => e.offsetParent)
 extra.gitFocus = q => requestAnimationFrame(() => { const e = find(q); e?.focus({ preventScroll: true }); e?.setSelectionRange?.(e.value.length, e.value.length) })

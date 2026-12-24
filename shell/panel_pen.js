@@ -1,6 +1,6 @@
 // Typing in a file: a clear field lies over the coloured lines and says which of them changed. What a key does is worked out in src/panel_pen_do.blood; this file knows what is selected, puts the answer in as one step of the browser's undo, and draws extra carets and found places.
 import { extra } from './main.js'
-const app = window.hemo, mac = /Mac/.test(navigator.platform), find = s => document.querySelector(s)
+const app = window.bloodCode, mac = /Mac/.test(navigator.platform), find = s => document.querySelector(s)
 const pen = e => e?.dataset?.pen === undefined ? null : e, now = () => pen(document.activeElement) ?? find('[data-pen]'); export const lines = (t, n) => { let k = 0, i = -1; while ((i = t.indexOf('\n', i + 1)) >= 0 && i < n) k++; return k }
 export const code = f => f.parentElement.querySelector('diffs-container')?.shadowRoot, put = (e, v) => { e.preventDefault(); e.stopImmediatePropagation(); return v }
 // The browser holds one selection. The others are [from, to, backwards] in `f.more`.

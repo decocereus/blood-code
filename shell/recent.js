@@ -1,6 +1,6 @@
 // What the list of recent threads needs from the page: Ctrl let go, the window left, a press outside, and the 200 ms before it shows. The rest is in src/recent.blood.
 import { extra } from './main.js'
-const app = window.hemo, box = e => e.target.closest?.('[data-recent]')
+const app = window.bloodCode, box = e => e.target.closest?.('[data-recent]')
 let state = '', timer = 0
 extra.recent = v => {
   clearTimeout(timer); state = v

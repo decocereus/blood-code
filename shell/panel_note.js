@@ -1,7 +1,7 @@
 // Notes on lines: the + beside a number, a drag over numbers, and the bar over selected text. What they lead to is in src/panel_note.blood.
 import { extra } from './main.js'
 import { code, all, lines, span } from './panel_pen.js'
-const app = window.hemo, find = s => document.querySelector(s), WATCH = '[data-watch="panel-file"],[data-watch="panel-diff"],[data-watch="work-diff"],[data-watch="work-guide"]'
+const app = window.bloodCode, find = s => document.querySelector(s), WATCH = '[data-watch="panel-file"],[data-watch="panel-diff"],[data-watch="work-diff"],[data-watch="work-guide"]'
 const plus = document.createElement('div'); plus.dataset.gutterUtilitySlot = ''; plus.innerHTML = '<button type="button" data-utility-button><svg width="16" height="16" viewBox="0 0 16 16" data-icon><use href="#diffs-icon-plus"></use></svg></button>'
 const room = e => e?.closest?.(WATCH), busy = w => 'still' in w.dataset || !!w.querySelector('[data-note-draft]')
 const numbers = c => c.querySelectorAll('[data-gutter] > [data-column-number]'), side = n => n.closest('[data-deletions]') || n.dataset.lineType === 'change-deletion' ? 'deletions' : 'additions'

@@ -4,7 +4,7 @@ All 26 settings pages and arbitrary/unknown settings slugs render safely without
 
 ## Sub-features
 
-- `settings-all-26-routes`: Navigating through all 26 settings pages completes with zero `hemoErrors` and zero crash screens.
+- `settings-all-26-routes`: Navigating through all 26 settings pages completes with zero `bloodCodeErrors` and zero crash screens.
 - `settings-unknown-slug-guard`: Navigating to unknown slugs (`settings/snapshot`, `settings/nonexistent-slug-guard`) falls back gracefully without triggering a `bounds_check` WASM trap.
 - `settings-maintenance-stream`: Opening `settings/maintenance` subscribes to `server.getStorageCleanupReport` and renders the streamed report.
 

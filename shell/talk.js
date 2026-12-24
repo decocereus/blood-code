@@ -1,6 +1,6 @@
 // What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
 import { extra, hello } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]')
+const app = window.bloodCode, find = s => document.querySelector(s), box = () => find('[data-input=draft]')
 let scCache = null
 const rows = () => find('[data-r=rows]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 1000) }

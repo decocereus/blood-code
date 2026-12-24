@@ -1,6 +1,6 @@
 // The levels of the plans, drawn. src/reserve_tube.blood moves them; a frame is asked for only while one of them moves.
 import { extra } from './main.js'
-const app = window.hemo, x = app.exports, doc = document.documentElement, slow = matchMedia('(prefers-reduced-motion: reduce)'), MAX = 32
+const app = window.bloodCode, x = app.exports, doc = document.documentElement, slow = matchMedia('(prefers-reduced-motion: reduce)'), MAX = 32
 let mode = '', gpu, opening, plain = false, running = false, last = 0, frames = 0, spent = 0, worst = 0, out = 0, touched = -1, all = true, list = [], view
 const still = () => mode === 'calm' || slow.matches, nums = new Float32Array(8)
 async function open() {
@@ -28,7 +28,7 @@ function paint(t, o) {
 function frame(now) {
   if (!gpu || !mode || document.hidden) { running = false; return }
   const from = performance.now(), dt = Math.min(.1, Math.max(.001, (now - last) / 1000)); last = now
-  const more = x.hemo_reserve(app.handle, still() ? -1 : dt, touched, out, MAX * 8), every = all; if (view?.buffer !== x.memory.buffer) view = new Float32Array(x.memory.buffer, out, MAX * 8); touched = -1; all = false
+  const more = x.blood_code_reserve(app.handle, still() ? -1 : dt, touched, out, MAX * 8), every = all; if (view?.buffer !== x.memory.buffer) view = new Float32Array(x.memory.buffer, out, MAX * 8); touched = -1; all = false
   for (const t of list) { const o = +t.c.dataset.tube * 8; if (t.w && (every || view[o + 3])) paint(t, o) }
   frames++; const ms = performance.now() - from; spent += ms; if (ms > worst) worst = ms
   if (more || all) requestAnimationFrame(frame); else running = false

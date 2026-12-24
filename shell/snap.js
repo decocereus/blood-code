@@ -1,6 +1,6 @@
 // Windows the desktop app captures (both Shift keys, or the shortcut chosen in Settings): fetched, given to the message, and told apart from ordinary pictures by their `source`. How they look is in src/snap.blood.
 import { extra } from './main.js'; import { held, shrink, take } from './menus.js'; import { stow } from './menus_keep.js'
-const app = window.hemo, bridge = window.desktopBridge, find = s => document.querySelector(s), alone = /[?&]one=/.test(location.search)
+const app = window.bloodCode, bridge = window.desktopBridge, find = s => document.querySelector(s), alone = /[?&]one=/.test(location.search)
 const wants = async () => { const s = await bridge.getClientSettings?.().catch(() => null) ?? {}; return s.snapShotEnabled ? s : null }
 const paint = () => new Promise(ok => { const t = setTimeout(ok, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); ok() })) })
 const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches

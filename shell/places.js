@@ -1,7 +1,7 @@
 // The machines saved on this device with every address each is reached at. T3 Code's list and Blood Code's own are read and changed here;
 // what an address is called, where it goes in the order and what goes with it is decided in src/places*.blood.
 import { extra } from './main.js'; import { about, apiAt, bootstrapEnvs, catalog, forget, keepCatalog, keepPairs, pair, pairId, pairs, refused, routeId, served, used } from './link.js'
-const app = window.hemo, find = s => document.querySelector(s), say = (...a) => app.event(...a)
+const app = window.bloodCode, find = s => document.querySelector(s), say = (...a) => app.event(...a)
 const text = e => e.why ? JSON.stringify(e.why) : e.message ?? String(e)
 
 export async function places() {

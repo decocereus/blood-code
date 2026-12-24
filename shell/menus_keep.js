@@ -1,6 +1,6 @@
 // Keeps what is written and not sent for the next time the page is loaded: words in localStorage, files in IndexedDB. What it holds is decided in src/menus_keep.blood.
 import { extra } from './main.js'; import { popped, popKey, main } from './popped.js'
-const app = window.hemo, KEY = 'blood:unsent', alone = popped || /[?&]one=/.test(location.search), done = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
+const app = window.bloodCode, KEY = 'blood:unsent', alone = popped || /[?&]one=/.test(location.search), done = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
 let base; const store = async mode => { base ??= (() => { const r = indexedDB.open('blood', 1); r.onupgradeneeded = () => r.result.createObjectStore('held'); return done(r) })(); return (await base).transaction('held', mode).objectStore('held') }
 /** Puts a file away under its key, or gives the one that lies there. */
 export const stow = async (key, file) => { try { if (file) { await done((await store('readwrite')).put(file, key)); app.event('menus-unkept', key, 'ok'); return undefined } return await done((await store('readonly')).get(key)) } catch { if (file) app.event('menus-unkept', key, 'bad'); return undefined } }

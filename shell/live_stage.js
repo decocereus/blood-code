@@ -1,12 +1,12 @@
 // The one renderer behind every living part of the app: one device, one frame loop, asleep while nothing moves.
 // What is shown, where and why is decided in src/live_*.blood; here are the measuring, the card and the pointer.
 import { extra } from './main.js'
-const app = window.hemo, x = app.exports, doc = document.documentElement, find = s => document.querySelector(s), slow = matchMedia('(prefers-reduced-motion: reduce)')
+const app = window.bloodCode, x = app.exports, doc = document.documentElement, find = s => document.querySelector(s), slow = matchMedia('(prefers-reduced-motion: reduce)')
 const V = { M: 72, T: 3, B: 1200, C: 120, HEAD: 32 }, blobs = V.HEAD + V.T * V.M * 8, cells = blobs + V.B * 8, cols = cells + V.C * 8, ends = cols + 24, I = { HEAD: 16, S: 28, W: 132, H: 100 }, flow = I.HEAD + I.S * 8, inks = flow + I.W * I.H * 2
 let scene = '', mode = '', lines = false, gpu, opening, plain = false, running = false, last = 0, dirty = true, frames = 0, spent = 0, worst = 0, out = 0, size = 0
 const still = () => mode === 'calm' || slow.matches
 // Numbers for Blood.
-const lay = nums => { const n = nums.length, p = x.blood_alloc(n * 4, 16) >>> 0; new Float32Array(x.memory.buffer, p, n).set(nums); try { x.hemo_living_lay(app.handle, p, n) } finally { x.blood_free(p, n * 4) } app.drain() }
+const lay = nums => { const n = nums.length, p = x.blood_alloc(n * 4, 16) >>> 0; new Float32Array(x.memory.buffer, p, n).set(nums); try { x.blood_code_living_lay(app.handle, p, n) } finally { x.blood_free(p, n * 4) } app.drain() }
 
 // The card
 const add = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, half = 'rgba16float'
@@ -96,7 +96,7 @@ function frame(t) {
   const c = canvas(); if (!c || !area || document.hidden || !scene || scene === 'fleet') { running = false; return }
   const from = performance.now(), dt = Math.min(.1, Math.max(.001, (t - last) / 1000)); last = t
   if (dirty || lines || scene === 'ink' && frames % 20 === 0) measure()
-  let more = x.hemo_living(app.handle, still() ? -1 : dt, out, size), f = new Float32Array(x.memory.buffer, out, size)
+  let more = x.blood_code_living(app.handle, still() ? -1 : dt, out, size), f = new Float32Array(x.memory.buffer, out, size)
   if (scene === 'vein') {
     if (still()) more = false
     if (!gpu) sketch(c, f); else {
@@ -105,7 +105,7 @@ function frame(t) {
     }
   } else if (gpu) {
     // Without motion the water is shown as it has settled.
-    if (still()) { for (let i = 0; i < 4; i++) { if (i) { x.hemo_living(app.handle, .0333, out, size); f = new Float32Array(x.memory.buffer, out, size) } push(f); water(c, area.w, area.h, 1, f, 1, held >= 148) } held += 4; more = held < 152; if (!more) held = 0 }
+    if (still()) { for (let i = 0; i < 4; i++) { if (i) { x.blood_code_living(app.handle, .0333, out, size); f = new Float32Array(x.memory.buffer, out, size) } push(f); water(c, area.w, area.h, 1, f, 1, held >= 148) } held += 4; more = held < 152; if (!more) held = 0 }
     else { push(f); water(c, area.w, area.h, Math.min(devicePixelRatio, 1.5), f, 1) }
   } else more = false
   frames++; const ms = performance.now() - from; spent += ms; if (ms > worst) worst = ms
@@ -116,7 +116,7 @@ function push(f) { const n = new Float32Array(36); n[0] = Math.min(8, stones.len
 const renew = () => { const c = canvas(); if (c) c.replaceWith(c.cloneNode()) }
 export async function wake() {
   if (!canvas() || !scene || scene === 'fleet') return
-  size ||= x.hemo_living_size() >>> 0; out ||= x.blood_alloc(size * 4, 16) >>> 0
+  size ||= x.blood_code_living_size() >>> 0; out ||= x.blood_alloc(size * 4, 16) >>> 0
   if (!gpu && !plain) { opening ??= open().catch(e => { console.warn('living', e); return null }).finally(() => { opening = null }); gpu = await opening; if (!gpu) { plain = true; doc.dataset.living = 'plain' } if (!canvas()) return }
   if (dirty) measure()
   if (!running && !document.hidden) { running = true; last = performance.now() - 16; requestAnimationFrame(frame) }

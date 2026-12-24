@@ -1,7 +1,7 @@
 // Files on their way into a message: what kind each is, pictures made small enough, and the uploads. What is taken and
 // what is said about it is decided in src/comp_files.blood.
 import { extra, hello } from './main.js'; import { stow, drop } from './menus_keep.js'
-const app = window.hemo, find = q => document.querySelector(q)
+const app = window.bloodCode, find = q => document.querySelector(q)
 export const held = new Map()
 const GENERIC = /^(|application\/octet-stream|binary\/octet-stream|application\/unknown|video\/mp2t|video\/vnd\.dlna\.mpeg-tts)$/
 const PICTURE = { apng: 'image/apng', avif: 'image/avif', bmp: 'image/bmp', heic: 'image/heic', heif: 'image/heif', gif: 'image/gif', ico: 'image/x-icon', jfif: 'image/jpeg', jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', svg: 'image/svg+xml', tif: 'image/tiff', tiff: 'image/tiff', webp: 'image/webp' }
@@ -42,7 +42,7 @@ export const shrink = async f => {
 }
 
 // Which way the bytes go: large files only travel straight.
-const way = () => { try { const h = new URL(window.hemoServer ?? location.origin).hostname.replace(/^\[|\]$/g, ''); if (/^(localhost|127\.[\d.]+|::1)$|\.localhost$/.test(h) || /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|f[cd][0-9a-f]{2}:|fe80:)/i.test(h) || /\.(local|lan|ts\.net)$|^[^.:]+$/.test(h)) return 'direct' } catch { } return 'other' }
+const way = () => { try { const h = new URL(window.bloodCodeServer ?? location.origin).hostname.replace(/^\[|\]$/g, ''); if (/^(localhost|127\.[\d.]+|::1)$|\.localhost$/.test(h) || /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|f[cd][0-9a-f]{2}:|fe80:)/i.test(h) || /\.(local|lan|ts\.net)$|^[^.:]+$/.test(h)) return 'direct' } catch { } return 'other' }
 const same = async (a, b) => { const [x, y] = await Promise.all([a.arrayBuffer(), b.arrayBuffer()]), u = new Uint8Array(x), v = new Uint8Array(y); return u.length === v.length && u.every((n, i) => n === v[i]) }
 const twin = async f => { for (const h of held.values()) if (h.type === f.type && h.size === f.size && h.name === f.name && await same(h, f).catch(() => false)) return true; return false }
 /** Puts files into the message as they are. */
@@ -86,7 +86,7 @@ Object.assign(extra, {
     if (!f) return setTimeout(() => app.event('menus-held-bad', key, 'Original file is no longer available' + tag))
     let shown = -1; going.get(key)?.abort(); going.set(key, x)
     const bad = w => { if (going.get(key) === x) { going.delete(key); app.event('menus-held-bad', key, w + tag) } }
-    x.open('POST', new URL(url, window.hemoServer ?? location.origin)); x.timeout = 30000; x.setRequestHeader('content-type', f.type || 'application/octet-stream')
+    x.open('POST', new URL(url, window.bloodCodeServer ?? location.origin)); x.timeout = 30000; x.setRequestHeader('content-type', f.type || 'application/octet-stream')
     // The time runs from the start; every sign of progress moves its end, so a large file may take as long as it needs.
     x.upload.onprogress = e => { if (going.get(key) !== x) return; x.timeout = Math.ceil(performance.now() - at) + 30000; const n = e.total ? Math.min(99, Math.floor(e.loaded / e.total * 100)) : 0; if (n !== shown && Date.now() - from > 150) { shown = n; app.event('comp-up', key, String(n) + tag) } }
     x.onload = () => { if (going.get(key) !== x) return; if (x.status < 200 || x.status > 299) return bad(`Upload rejected (${x.status})`); going.delete(key); app.event('menus-held-up', key, id + tag) }
@@ -113,6 +113,6 @@ Object.assign(extra, {
   rekey: v => { const [from, to] = v.split(' '), f = held.get(from); held.delete(from); drop([from]); if (f) { held.set(to, f); stow(to, f) } },
 'peek-url': k => { const f = held.get(k); setTimeout(() => app.event('comp-peek-url', k, f ? URL.createObjectURL(f) : '')) },
   // A file the machine does not take is named by where it lies, if this computer is that machine.
-  'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.hemoServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('say', '', no.join('\n'))) },
+  'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('say', '', no.join('\n'))) },
 })
 const draft = () => find('[data-input=draft]'), chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))

@@ -1,19 +1,19 @@
 // Theme CSS comes from files and agents, so nothing in it may load from the network: a url() in a rule can tell another server
 // what is on the page. Lexing and declaration scanning live in src/theme_css_lex.blood; this shim runs the browser CSSOM check.
 const enc = new TextEncoder(), dec = new TextDecoder('utf-8', { ignoreBOM: true })
-const wasm = () => window.hemo?.exports
+const wasm = () => window.bloodCode?.exports
 function themeCssValueFetches(value) {
-  const x = wasm(); if (!x?.hemo_themecss_fetches) return true
+  const x = wasm(); if (!x?.blood_code_themecss_fetches) return true
   const b = enc.encode(value), n = b.length || 1
   const p = x.blood_alloc(n, 16) >>> 0
   if (!p) return true
   try {
     new Uint8Array(x.memory.buffer).set(b, p)
-    return (x.hemo_themecss_fetches(p, b.length) >>> 0) !== 1
+    return (x.blood_code_themecss_fetches(p, b.length) >>> 0) !== 1
   } finally { x.blood_free(p, n) }
 }
 function themeCssWithoutDeclarations(css, drop) {
-  const x = wasm(); if (!x?.hemo_themecss_scan) return ''
+  const x = wasm(); if (!x?.blood_code_themecss_scan) return ''
   const b = enc.encode(css), pSize = b.length || 1
   let p = 0, out = 0, outBytes = 0
   try {
@@ -24,7 +24,7 @@ function themeCssWithoutDeclarations(css, drop) {
     outBytes = cap * 4
     out = x.blood_alloc(outBytes, 16) >>> 0
     if (!out) return ''
-    let n = x.hemo_themecss_scan(p, b.length, out, cap) >>> 0
+    let n = x.blood_code_themecss_scan(p, b.length, out, cap) >>> 0
     if (n === 0 || n % 3 !== 0) return ''
     if (n > cap) {
       const oldOut = out, oldBytes = outBytes
@@ -33,7 +33,7 @@ function themeCssWithoutDeclarations(css, drop) {
       cap = n; outBytes = cap * 4
       out = x.blood_alloc(outBytes, 16) >>> 0
       if (!out) return ''
-      n = x.hemo_themecss_scan(p, b.length, out, cap) >>> 0
+      n = x.blood_code_themecss_scan(p, b.length, out, cap) >>> 0
       if (n === 0 || n > cap || n % 3 !== 0) return ''
     }
     const segs = new Uint32Array(x.memory.buffer, out, n).slice()
@@ -119,4 +119,4 @@ function stripFetches(parent) {
 }
 
 /** Puts a theme's rules into this sheet, without those that would load something. */
-export function wearCss(sheet, css) { try { sheet.replaceSync(withoutFetchingShorthands(css)); stripFetches(sheet) } catch (e) { sheet.replaceSync(''); console.warn('hemo', e) } }
+export function wearCss(sheet, css) { try { sheet.replaceSync(withoutFetchingShorthands(css)); stripFetches(sheet) } catch (e) { sheet.replaceSync(''); console.warn('blood-code', e) } }

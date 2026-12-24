@@ -1,6 +1,6 @@
 // The caret of a comment box, and the list of people or issues that hangs on it. What is offered is decided in src/work_cite.blood.
 import { extra } from './main.js'
-const app = window.hemo, box = () => { const e = document.activeElement; return e?.matches?.('textarea[data-cite]') ? e : null }
+const app = window.bloodCode, box = () => { const e = document.activeElement; return e?.matches?.('textarea[data-cite]') ? e : null }
 let host, field = null, quiet = false, open = false
 const side = r => { const below = innerHeight - r.bottom; return below < 320 && r.top > below ? 'top' : 'bottom' }
 const tell = typed => {

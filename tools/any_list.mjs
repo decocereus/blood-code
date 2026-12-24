@@ -16,6 +16,6 @@ for (const f of readdirSync(join(at, 'src')).filter(f => f.endsWith('.blood') &&
   }
   if (lines.length) tests.push(`test "any: ${f} takes any text" (seed: u64) {\n    let d = Dice { n: seed * 6700417 + ${f.length * 977 + tests.length} }\n    for _ in 0..4 {\n${lines.join('\n')}\n    }\n}\n`)
 }
-const to = join(at, 'src/any_list_tests.blood'), text = `namespace hemo\n\n// Made by tools/any_list.mjs. Do not edit: a reason not to call a function goes into tools/any_skip.txt.\n\n${tests.join('\n')}`
+const to = join(at, 'src/any_list_tests.blood'), text = `namespace blood_code\n\n// Made by tools/any_list.mjs. Do not edit: a reason not to call a function goes into tools/any_skip.txt.\n\n${tests.join('\n')}`
 if (!existsSync(to) || readFileSync(to, 'utf8') !== text) writeFileSync(to, text)
 console.log(count, 'functions in', tests.length, 'files')

@@ -1,7 +1,7 @@
 // What the page of all agents needs from the browser: a socket to every other machine, the graphics card, and where its lines are.
 // Which machine is asked what, and everything that moves, is decided in src/fleet*.blood.
 import { extra } from './main.js'; import { machines } from './link.js'
-const app = window.hemo, x = app.exports, find = s => document.querySelector(s), enc = new TextEncoder(), doc = document.documentElement, calm = matchMedia('(prefers-reduced-motion: reduce)'), KEPT = 'blood:unsent', FOLDS = 'blood:fleet', mac = /Mac|iP/.test(navigator.platform)
+const app = window.bloodCode, x = app.exports, find = s => document.querySelector(s), enc = new TextEncoder(), doc = document.documentElement, calm = matchMedia('(prefers-reduced-motion: reduce)'), KEPT = 'blood:unsent', FOLDS = 'blood:fleet', mac = /Mac|iP/.test(navigator.platform)
 const give = (fn, bytes, n = bytes.length) => { const p = x.blood_alloc(bytes.byteLength || 1, 16) >>> 0; new Uint8Array(x.memory.buffer).set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), p); try { return app.timed(() => fn(app.handle, p, n)) } finally { x.blood_free(p, bytes.byteLength || 1) } }
 
 const socks = new Map(), hang = id => { const s = socks.get(id); socks.delete(id); s?.close() }
@@ -11,7 +11,7 @@ async function dial(id) {
     const m = (await machines()).find(m => m.id === id); if (!m || m.off) throw Error('gone'); app.event('fleet-try', id)
     const url = await m.socket(); if (mine.off) return; const s = new WebSocket(url); socks.set(id, s)
     s.onopen = () => { if (socks.get(id) === s) app.event('fleet-up', id) }
-    s.onmessage = e => { if (socks.get(id) === s) give(x.hemo_far, enc.encode(id + '\n' + e.data)) }
+    s.onmessage = e => { if (socks.get(id) === s) give(x.blood_code_far, enc.encode(id + '\n' + e.data)) }
     s.onclose = () => { if (socks.get(id) === s) { socks.delete(id); app.event('fleet-gone', id) } }
   } catch (e) { if (!mine.off) { socks.delete(id); app.event('fleet-gone', id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message })) } }
 }
@@ -22,7 +22,7 @@ const canvas = () => find('canvas[data-fleet-flow]'), scroller = () => find('[da
 let gpu, opening, running = false, last = 0, frames = 0, spent = 0, plain = false
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
-  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl', import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = x.hemo_flow_size() >>> 0, half = 'rgba16float'
+  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl', import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = x.blood_code_flow_size() >>> 0, half = 'rgba16float'
   const page = d.createBuffer({ size: 32, usage: 72 }), nums = d.createBuffer({ size: n * 4, usage: 136 }), one = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
   const pipe = (vs, fs, topology, targets) => d.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: vs }, fragment: { module, entryPoint: fs, targets }, primitive: { topology } }), strip = 'triangle-strip', full = 'triangle-list', melt = [{ format: half, blend: { color: one, alpha: one } }, { format: half, blend: { color: one, alpha: one } }]
   const [tube, drop, cell, body, shrink, halve, across, down, show] = await Promise.all([pipe('tube', 'field', strip, melt), pipe('drop', 'field', strip, melt), pipe('cell', 'disc', strip, [{ format: half, blend: { color: over, alpha: over } }]), ...['body', 'shrink', 'halve', 'across', 'down'].map(f => pipe('all', f, full, [{ format: half }])), pipe('all', 'show', full, [{ format }])])
@@ -44,8 +44,8 @@ function fit(c, w, h) {
 let at2, ink, ratio = 0
 function draw(t) {
   const c = canvas(), list = scroller(); if (!c || !list || document.hidden) { running = false; return }
-  const from = performance.now(), n = x.hemo_flow_size() >>> 0, out = gpu ? gpu.at : at2 ??= x.blood_alloc(n * 4, 16) >>> 0, dt = Math.min(.1, (t - last) / 1000 || .016); last = t
-  const k = Math.min(devicePixelRatio, 2), view = list.scrollTop, wide = c.clientWidth, deep = list.clientHeight + 2 * OVER, top = Math.round((view - OVER) * devicePixelRatio) / devicePixelRatio, step = s => x.hemo_flow(app.handle, s, view, top, deep, out, n)
+  const from = performance.now(), n = x.blood_code_flow_size() >>> 0, out = gpu ? gpu.at : at2 ??= x.blood_alloc(n * 4, 16) >>> 0, dt = Math.min(.1, (t - last) / 1000 || .016); last = t
+  const k = Math.min(devicePixelRatio, 2), view = list.scrollTop, wide = c.clientWidth, deep = list.clientHeight + 2 * OVER, top = Math.round((view - OVER) * devicePixelRatio) / devicePixelRatio, step = s => x.blood_code_flow(app.handle, s, view, top, deep, out, n)
   let more = step(dt); if (calm.matches) { for (let i = 0; i < 90; i++) step(.0999); more = false }
   const w = Math.max(1, Math.round(wide * k)), h = Math.max(1, Math.round(deep * k)), f = new Float32Array(x.memory.buffer, out, n), [nv, nb, nc] = f; ratio = k
   if (!gpu) sketch(c, f, k, w, h, nv, nb, B); else {
@@ -92,7 +92,7 @@ function lay() {
   }
   laid = next; was = { view, wide }
   const ends = [...col.querySelectorAll('[data-fleet-end]')]
-  give(x.hemo_fleet_lay, new Float32Array([wide, tall, col.offsetLeft, view, jump, ...ends.map(e => high(e, col) + e.offsetHeight / 2)]), ends.length + 5)
+  give(x.blood_code_fleet_lay, new Float32Array([wide, tall, col.offsetLeft, view, jump, ...ends.map(e => high(e, col) + e.offsetHeight / 2)]), ends.length + 5)
 }
 export async function wake() {
   if (!canvas()) return
@@ -138,7 +138,7 @@ document.addEventListener('keydown', e => {
     if (!e.target.closest('[data-fleet],body')) return
     const all = [...document.querySelectorAll('.f-over h2 button,.f-soul h3 button,.f-more button,.f-cold button')], here = e.target.closest('.f-soul')?.querySelector('h3 button') ?? e.target.closest('.f-over')?.querySelector('h2 button') ?? e.target, i = all.indexOf(here); if (!all.length) return
     if (/Up|Down/.test(e.key)) { e.preventDefault(); return all[Math.max(0, Math.min(all.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1)))].focus() }
-    const soul = here.closest('.f-soul'), own = soul ? soul.querySelector('.f-kids') : here.closest('.f-over') ? here : null; if (i < 0) return; e.preventDefault()
+    const soul = here.closest('.f-soul'), own = soul ? soul.querySelector('.f-kids') : here.closest('.f-over,.f-cold') ? here : null; if (i < 0) return; e.preventDefault()
     if (own && (own.getAttribute('aria-expanded') === 'true') === (e.key === 'ArrowLeft')) own.click()
     else if (e.key === 'ArrowLeft' && soul) (row(soul.dataset.helps)?.querySelector('h3 button') ?? soul.closest('.f-nest').querySelector('h2 button')).focus()
   }

@@ -1,6 +1,6 @@
 // Dragging threads and groups in the sidebar, and the rows' way to a new place. Here are the pointer and the measures; where a drop lands and what it writes is decided in src/menus_drag.blood.
 import { extra } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), still = matchMedia('(prefers-reduced-motion: reduce)')
+const app = window.bloodCode, find = s => document.querySelector(s), still = matchMedia('(prefers-reduced-motion: reduce)')
 const unwrap = e => e.dataset?.r?.startsWith('side:') ? [...e.children] : [e]
 const ul = () => find('ul[data-r=list]'), view = l => l.closest('[data-slot=scroll-area-viewport]'), rows = l => [...l.children].flatMap(unwrap).filter(e => !leaving.has(e))
 /** The name Blood knows a row by. */

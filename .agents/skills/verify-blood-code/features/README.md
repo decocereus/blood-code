@@ -1,10 +1,10 @@
 # Blood Code verification map
 
-This directory is the maintained source for verifying user-facing behavior of Blood Code (`hemo`). Read this index before driving the app, then follow the matching feature file.
+This directory is the maintained source for verifying user-facing behavior of Blood Code (`blood-code`). Read this index before driving the app, then follow the matching feature file.
 
 ## Baseline preconditions
 
-- Build `dist/hemo.wasm` from the current checkout (`OUT=dist DB=.db ./tools/build.sh`).
+- Build `dist/blood-code.wasm` from the current checkout (`OUT=dist DB=.db ./tools/build.sh`).
 - Launch `e2e/mock-server.mjs` on an ephemeral localhost port (`--port 0`) serving `dist/`.
 - Run `curl -sf "$BASE_URL/e2e/health"` and confirm `"ok": true`, owned `"pid"`, and matching `"wasmBytes"`.
 - Run `./tools/check-all.sh` and confirm 0 static/bridge/lint errors.
@@ -19,7 +19,7 @@ This directory is the maintained source for verifying user-facing behavior of Bl
 
 ## Proof and skip reporting
 
-- Every proof captures the user action, observable DOM state, zero `window.hemoErrors` / page exceptions, and server RPC side effects from `/e2e/log`.
+- Every proof captures the user action, observable DOM state, zero `window.bloodCodeErrors` / page exceptions, and server RPC side effects from `/e2e/log`.
 - UI proofs include viewport PNG screenshots saved in `$EVIDENCE_DIR`.
 - Any path not covered by the isolated mock server (for example native Electron dialogs or live Clerk sign-in) must be reported explicitly as unverified rather than implied by mock runs.
 

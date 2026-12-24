@@ -1,15 +1,15 @@
 ---
 name: verify-blood-code
-description: "Drive and verify the Blood Code (hemo) web frontend end-to-end in a real browser against an isolated zero-upstream-write T3 RPC server. Use before landing UI, composer, WASM, settings, subagent, or JS-bridge changes to prove user-facing behavior and capture surviving evidence."
+description: "Drive and verify the Blood Code (blood-code) web frontend end-to-end in a real browser against an isolated zero-upstream-write T3 RPC server. Use before landing UI, composer, WASM, settings, subagent, or JS-bridge changes to prove user-facing behavior and capture surviving evidence."
 ---
 
-# Verify Blood Code (`hemo`)
+# Verify Blood Code (`blood-code`)
 
-This skill drives the compiled Blood Code custom frontend (`dist/hemo.wasm` + `dist/*.js`) in a real headless Chromium browser against an isolated, zero-upstream-write local T3 RPC fixture server (`e2e/mock-server.mjs`). It never connects to or mutates `:3773` or `~/.t3/userdata`.
+This skill drives the compiled Blood Code custom frontend (`dist/blood-code.wasm` + `dist/*.js`) in a real headless Chromium browser against an isolated, zero-upstream-write local T3 RPC fixture server (`e2e/mock-server.mjs`). It never connects to or mutates `:3773` or `~/.t3/userdata`.
 
 ## Launch
 
-1. Ensure `dist/hemo.wasm` is built from the current checkout:
+1. Ensure `dist/blood-code.wasm` is built from the current checkout:
    ```sh
    export PATH="$HOME/.blood/bin:$PATH"
    OUT=dist DB=.db ./tools/build.sh
@@ -17,13 +17,13 @@ This skill drives the compiled Blood Code custom frontend (`dist/hemo.wasm` + `d
 2. Start an isolated mock T3 server on an ephemeral localhost port (zero shared state; multiple runs can execute side by side on separate ports):
    ```sh
    RUN_ID="verify-$(date +%s)-$$"
-   EVIDENCE_DIR="/tmp/hemo-evidence-$RUN_ID"
+   EVIDENCE_DIR="/tmp/blood-code-evidence-$RUN_ID"
    mkdir -p "$EVIDENCE_DIR"
-   SERVER_LOG="/tmp/hemo-server-$RUN_ID.log"
+   SERVER_LOG="/tmp/blood-code-server-$RUN_ID.log"
    ~/.bun/bin/bun e2e/mock-server.mjs --dist dist --port 0 >"$SERVER_LOG" 2>&1 &
    SERVER_PID=$!
    ```
-3. Wait for readiness — the server prints a single `READY {...}` JSON line once listening and serving `dist/hemo.wasm`:
+3. Wait for readiness — the server prints a single `READY {...}` JSON line once listening and serving `dist/blood-code.wasm`:
    ```sh
    for _ in $(seq 1 40); do
      grep -q '^READY ' "$SERVER_LOG" && break
@@ -44,7 +44,7 @@ Expected JSON:
 - `"ok": true`
 - `"pid"` matches `$SERVER_PID` (proves we own this port)
 - `"dist"` matches the checkout's `dist/` directory
-- `"wasmBytes"` matches `stat -f%z dist/hemo.wasm` (proves the running server serves the freshly built WASM)
+- `"wasmBytes"` matches `stat -f%z dist/blood-code.wasm` (proves the running server serves the freshly built WASM)
 
 Also verify static JS↔WASM contracts and Blood lints pass before spending browser time:
 
@@ -79,7 +79,7 @@ Stable UI handles used across recipes:
 - Cite popover: `textarea[placeholder*="comment"]`, `[data-cite=save]`, `[data-cite=cancel]`
 - Sidebar & timeline: `[data-r=list]`, `[data-act=open]`, `[data-r=rows]`, `.messages-timeline-row-frame`, `[data-act=fold-turn]`, `[data-act=talk-open]`
 - Overlays & banners: `[data-r=layer]`, `[data-prompt-link-warning]`, `[data-prompt-link-replace]`, `[data-act=pl-replace-draft]`
-- Health invariants checked on every suite: `window.hemoErrors.length === 0`, zero uncaught `Runtime.exceptionThrown` page errors, no `"Blood Code stopped"` or `"Something went wrong."` crash screen.
+- Health invariants checked on every suite: `window.bloodCodeErrors.length === 0`, zero uncaught `Runtime.exceptionThrown` page errors, no `"Blood Code stopped"` or `"Something went wrong."` crash screen.
 
 Read [`features/README.md`](./features/README.md) before driving a feature.
 

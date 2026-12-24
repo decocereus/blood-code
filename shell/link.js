@@ -65,13 +65,13 @@ export async function request(path, body, method = 'POST', id = '') {
 // The same, for what is not JSON: any body goes out and the whole answer comes back.
 export const api = (path, o) => fetchAt(here, path, o)
 // The same machine for a while, also when another one comes into use meanwhile.
-export const pinned = () => { const at = here, go = (path, o) => fetchAt(at, path, o); go.http = (at?.http ?? window.hemoServer ?? location.origin).replace(/\/+$/, ''); return go }
+export const pinned = () => { const at = here, go = (path, o) => fetchAt(at, path, o); go.http = (at?.http ?? window.bloodCodeServer ?? location.origin).replace(/\/+$/, ''); return go }
 // Another machine this device has a connection to, by its id.
 const homes = new Map(), seatOf = id => id ? seats.get(homes.get(id)) : here
 export const apiAt = async (id, path, o) => { const at = seatOf(id); if (!at) throw Error('Connect to the read-aloud environment selected in Settings → Voice.'); return fetchAt(at, path, o) }
-export const baseAt = id => seatOf(id)?.http ?? window.hemoServer ?? location.origin
+export const baseAt = id => seatOf(id)?.http ?? window.bloodCodeServer ?? location.origin
 async function fetchAt(at, path, o = {}) {
-  if (!at) return fetch(new URL(path, window.hemoServer ?? location.origin), { credentials: 'include', ...o })
+  if (!at) return fetch(new URL(path, window.bloodCodeServer ?? location.origin), { credentials: 'include', ...o })
   const url = new URL(path, at.http).href, sign = at.cookie ? {} : at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(o.method ?? 'GET', url, at.token) } : { authorization: 'Bearer ' + at.token }
   return fetch(url, { ...o, headers: { ...o.headers, ...sign, 'x-t3-orchestration-protocol': '2' } })
 }

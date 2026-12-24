@@ -1,6 +1,6 @@
 // The desktop app's side of the SnapShots settings: how capture stands, what macOS allows, and the keys of the shortcut. What follows from it is decided in src/settings_snap.blood.
 import { extra } from './main.js'; import { write } from './settings.js'
-const app = window.hemo, bridge = window.desktopBridge, find = s => document.querySelector(s), LEFT = 't3code:snap-shot-setup-resume:v1'
+const app = window.bloodCode, bridge = window.desktopBridge, find = s => document.querySelector(s), LEFT = 't3code:snap-shot-setup-resume:v1'
 const answer = (...all) => setTimeout(() => app.event(...all)), why = e => e instanceof Error ? e.message : ''
 // Only the newest look counts, so a slow answer cannot bring an old state back.
 let looks = 0

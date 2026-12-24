@@ -12,11 +12,11 @@ const reqPort = Number(arg('--port', '0'))
 const envId = arg('--env-id', 'env-e2e-local')
 const label = arg('--label', 'E2E Local')
 
-if (!existsSync(join(distDir, 'hemo.wasm'))) {
-  console.error(`Missing ${join(distDir, 'hemo.wasm')}. Build dist first with tools/build.sh.`)
+if (!existsSync(join(distDir, 'blood-code.wasm'))) {
+  console.error(`Missing ${join(distDir, 'blood-code.wasm')}. Build dist first with tools/build.sh.`)
   process.exit(1)
 }
-const wasmSize = statSync(join(distDir, 'hemo.wasm')).size
+const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -83,9 +83,9 @@ function makeMainProjection() {
     providerThreads: [], providerTurns: [], runtimeRequests: [], messages: [], plans: [], checkpoints: [],
     turnItems: [
       { id: 'item-user-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 1, type: 'user_message', status: 'completed', text: `Summarize the three next steps for Blood Code. Related: https://app.t3.codes/threads/${envId}/${THREAD_SUB}`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
-      { id: 'item-cmd-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 2, type: 'command_execution', status: 'completed', title: 'Check build size', input: 'ls -lh dist/hemo.wasm', outputOmitted: true, exitCode: 0, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: 'item-cmd-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 2, type: 'command_execution', status: 'completed', title: 'Check build size', input: 'ls -lh dist/blood-code.wasm', outputOmitted: true, exitCode: 0, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
       { id: 'item-reason-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 3, type: 'reasoning', status: 'completed', text: 'Checking parity metrics and binary breakdown…', textOmitted: true, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
-      { id: MSG_ASSIST_ID, threadId: THREAD_MAIN, runId: 'run-1', ordinal: 4, messageId: 'msg-assist-1', type: 'assistant_message', status: 'completed', text: `Here are the three next steps:\n\n1. Verify Highlight and Cite preserves full comments.\n2. Run automated browser parity suites.\n3. Optional perf/size pass: shrink hemo.wasm and speed up subagent thread loading.\n\nSee [Perf Audit](t3-thread://v2/${envId}/${THREAD_SUB}) and https://app.t3.codes/threads/${envId}/e2e-thread-archived for details.`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: MSG_ASSIST_ID, threadId: THREAD_MAIN, runId: 'run-1', ordinal: 4, messageId: 'msg-assist-1', type: 'assistant_message', status: 'completed', text: `Here are the three next steps:\n\n1. Verify Highlight and Cite preserves full comments.\n2. Run automated browser parity suites.\n3. Optional perf/size pass: shrink blood-code.wasm and speed up subagent thread loading.\n\nSee [Perf Audit](t3-thread://v2/${envId}/${THREAD_SUB}) and https://app.t3.codes/threads/${envId}/e2e-thread-archived for details.`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
     ],
   }
 }

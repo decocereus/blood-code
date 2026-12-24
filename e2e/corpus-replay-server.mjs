@@ -11,8 +11,8 @@ const distDir = resolve(arg('--dist', join(import.meta.dir, '..', 'dist')))
 const corpusFile = resolve(arg('--corpus', ''))
 const reqPort = Number(arg('--port', '0'))
 
-if (!existsSync(join(distDir, 'hemo.wasm'))) {
-  console.error(`Missing ${join(distDir, 'hemo.wasm')}. Build dist first with tools/build.sh.`)
+if (!existsSync(join(distDir, 'blood-code.wasm'))) {
+  console.error(`Missing ${join(distDir, 'blood-code.wasm')}. Build dist first with tools/build.sh.`)
   process.exit(1)
 }
 if (!corpusFile || !existsSync(corpusFile)) {
@@ -23,7 +23,7 @@ if (!corpusFile || !existsSync(corpusFile)) {
 const corpus = JSON.parse(readFileSync(corpusFile, 'utf8'))
 const envId = corpus.envId || 'env-corpus-readonly'
 const label = corpus.label || 'Corpus Replay (Read-Only)'
-const wasmSize = statSync(join(distDir, 'hemo.wasm')).size
+const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',

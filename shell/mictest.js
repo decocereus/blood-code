@@ -1,6 +1,6 @@
 // Trying a microphone on the voice page: records ten seconds, shows how loud it is and plays it back. The sound never leaves this page.
 import { extra } from './main.js'; import { openMic } from './desktop.js'
-const app = window.hemo, find = s => document.querySelector(s), MOST = 10, still = matchMedia('(prefers-reduced-motion: reduce)')
+const app = window.bloodCode, find = s => document.querySelector(s), MOST = 10, still = matchMedia('(prefers-reduced-motion: reduce)')
 let take = null, tape = null, state = {}
 const tell = v => { state = v; setTimeout(() => app.event('set-mic-test', '', v.phase || v.wrong ? JSON.stringify(v) : '')) }
 const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`

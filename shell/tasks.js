@@ -1,6 +1,6 @@
 // What scheduled tasks need from the browser: names of time zones, dates in the reader's own time, and the address of a machine.
 import { extra } from './main.js'; import { baseAt } from './link.js'
-const app = window.hemo, two = n => String(n).padStart(2, '0'), local = d => isNaN(d) ? '' : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`
+const app = window.bloodCode, two = n => String(n).padStart(2, '0'), local = d => isNaN(d) ? '' : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`
 // With a moment the zone as it is then ("EST"), without one its name for the whole year ("ET").
 const zoneSaid = (zone, at) => {
   if (/^(?:UTC|Etc\/UTC|GMT|Etc\/GMT)$/.test(zone)) return 'UTC'

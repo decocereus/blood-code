@@ -3,7 +3,7 @@ name: formal-verify-blood-code
 description: "Run Blood's first-party pkg/verify exhaustive state-space model checker and real-App conformance verifier on Blood Code's multi-machine settings scope and colliding-project isolation logic. Use whenever editing settings_scope.blood, settings_across.blood, settings_projects.blood, or multi-machine targeting."
 ---
 
-# Formal verification of Blood Code (`hemo`)
+# Formal verification of Blood Code (`blood-code`)
 
 This skill formally verifies the highest-consequence state-machine promise in Blood Code using Blood's native `pkg/verify` exhaustive BFS model checker and real-code conformance engine (`test_deps: [verify]`, zero WASM footprint).
 
@@ -14,8 +14,8 @@ This skill formally verifies the highest-consequence state-machine promise in Bl
 
 ## Tool & why
 
-- **Tool:** Blood's first-party `pkg/verify` (`verify.Model`, `verify.Spec.explore`, `verify.Spec.conform`, `verify.Sut`, `verify.breaks`) pinned in `package.lock` (`verify 0.1.0`, commit `2d107f137191`, `test_deps` only so zero bytes enter `hemo.wasm`).
-- **Why:** Runs directly against the real compiled `hemo.App` methods in ~2 seconds with zero external runtime setup and zero risk of model-to-code drift (`Spec.conform` replays every reachable edge of the explored graph into a live `hemo.App` instance).
+- **Tool:** Blood's first-party `pkg/verify` (`verify.Model`, `verify.Spec.explore`, `verify.Spec.conform`, `verify.Sut`, `verify.breaks`) pinned in `package.lock` (`verify 0.1.0`, commit `2d107f137191`, `test_deps` only so zero bytes enter `blood-code.wasm`).
+- **Why:** Runs directly against the real compiled `blood_code.App` methods in ~2 seconds with zero external runtime setup and zero risk of model-to-code drift (`Spec.conform` replays every reachable edge of the explored graph into a live `blood_code.App` instance).
 
 ## Coverage record & sync commit
 
@@ -30,7 +30,7 @@ This skill formally verifies the highest-consequence state-machine promise in Bl
 
 - **Verified exhaustively (no sampling, `g.is_exhausted() == true`):**
   - 2 environments (`own` local, `far` remote), 2 colliding projects sharing bare ID `"alpha"` at distinct paths (`/one` vs `/two`), 1 boolean project-scoped setting (`defaultAutoPull`), all 12 legal actions (`PickMach*`, `PickProj*`, `FarDisconnect`/`Reconnect`, `FarDropAlpha`/`RestoreAlpha`, `SaveTrue`/`SaveFalse`).
-  - Covers **144 distinct reachable states** and every reachable transition between them, replayed step-for-step against real `hemo.App`, plus a `verify.breaks` mutation gate proving that explicit-remote fallback to `*` is caught.
+  - Covers **144 distinct reachable states** and every reachable transition between them, replayed step-for-step against real `blood_code.App`, plus a `verify.breaks` mutation gate proving that explicit-remote fallback to `*` is caught.
 - **Not covered by this check:**
   - 3+ remote environments simultaneously, async out-of-order network `Exit` responses (`save_in`), `settings_projects.blood` rename/archive/delete RPC serialization, and browser DOM/JS state (covered separately by `src/settings_scope_tests.blood`, `src/settings_source_tests.blood`, and `.agents/skills/verify-blood-code/`).
 

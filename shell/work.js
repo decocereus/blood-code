@@ -1,6 +1,6 @@
 // What pull requests and issues need from the browser. Decisions are in src/work*.blood.
 import { extra, hello } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), all = (s, e = document) => [...e.querySelectorAll(s)]
+const app = window.bloodCode, find = s => document.querySelector(s), all = (s, e = document) => [...e.querySelectorAll(s)]
 const at = e => { const r = e.getBoundingClientRect(); app.event('at', '', [Math.round(r.x), Math.round(r.y), Math.ceil(r.right) - Math.round(r.x), Math.round(r.height), innerWidth, innerHeight].join(' ')) }
 const menus = () => all('[data-r=layer] [data-work-menu]'), rows = m => all('[role^=menuitem]:not([data-disabled])', m).filter(e => e.closest('[data-work-menu]') === m)
 const light = (m, e) => { for (const o of all('[data-highlighted]', m)) if (o !== e) o.removeAttribute('data-highlighted'); e?.setAttribute('data-highlighted', '') }
@@ -76,7 +76,7 @@ Object.assign(extra, {
   // The changes of a pull request are too big for the socket, so T3 Code reads them over HTTP.
   workDiff: async v => {
     const { key, seat, body } = JSON.parse(v)
-    try { const { api, apiAt } = await import('./link.js'), r = await (seat ? (p, o) => apiAt(seat, p, o) : api ?? ((p, o) => fetch(new URL(p, window.hemoServer ?? location.origin), { credentials: 'include', ...o })))('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
+    try { const { api, apiAt } = await import('./link.js'), r = await (seat ? (p, o) => apiAt(seat, p, o) : api ?? ((p, o) => fetch(new URL(p, window.bloodCodeServer ?? location.origin), { credentials: 'include', ...o })))('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
   },
 })
 document.addEventListener('mouseover', e => {

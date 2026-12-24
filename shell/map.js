@@ -1,6 +1,6 @@
 // The map of machines in Settings: how wide its canvas is, and what the pointer and the keys do on it. What it means is in src/map_state.blood.
 import { extra, hello } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), canvas = () => find('[data-map-canvas]'), scene = () => find('[data-fleet-scene]')
+const app = window.bloodCode, find = s => document.querySelector(s), canvas = () => find('[data-map-canvas]'), scene = () => find('[data-fleet-scene]')
 const node = id => find(`[data-map-node="${CSS.escape(id)}"]`), inside = e => e.target.closest?.('[data-map-canvas]')
 // The canvas is measured for as long as it stands.
 let seen = null, eye = null

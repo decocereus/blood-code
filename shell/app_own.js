@@ -1,7 +1,7 @@
 // Settings of the desktop app itself: its `t3` command, its server on this computer, the network and the frontend it shows. What they mean is decided in src/app_own.blood.
 // Every call is made only when the installed app has it. In a plain browser nothing here runs.
 import { extra, hello } from './main.js'
-const app = window.hemo, bridge = window.desktopBridge, KEPT = 't3code:ui-state:v1', has = (...n) => n.every(n => typeof bridge?.[n] === 'function')
+const app = window.bloodCode, bridge = window.desktopBridge, KEPT = 't3code:ui-state:v1', has = (...n) => n.every(n => typeof bridge?.[n] === 'function')
 const kept = () => { try { return JSON.parse(localStorage.getItem(KEPT)) ?? {} } catch { return {} } }, words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, '')
 const cli = async () => app.event('mac-cli', '', JSON.stringify(await bridge.cliCommand.getState()))
 const net = async () => { const [net, ends] = await Promise.all([bridge.getServerExposureState(), bridge.getAdvertisedEndpoints()]); app.event('mac-heard', '', JSON.stringify({ net, ends })) }

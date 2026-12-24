@@ -7,7 +7,7 @@ const css = new CSSStyleSheet(); css.replaceSync(`/* TextLayer geometry follows 
 [data-pdf-text]>:not(.markedContent),[data-pdf-text] .markedContent span:not(.markedContent){--font-height:0;--scale-x:1;--rotate:0deg;font-size:calc(var(--text-scale-factor) * var(--font-height));transform:rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv))}
 [data-pdf-text] .markedContent{display:contents}[data-pdf-text] ::selection{background:#4a90e266}[data-pdf-text] .found{background:#ffc80066!important}`)
 document.adoptedStyleSheets.push(css)
-const app = window.hemo, all = new Map()
+const app = window.bloodCode, all = new Map()
 export function show(e) {
   const key = e.dataset.key, say = (what, t = '') => app.event('panel-look', key, what + '\n' + t), v = { e, key, zoom: 0, at: 0, find: '', hits: [], hit: 0, boxes: [], sizes: [] }; all.set(key, v)
   const task = lib.getDocument({ url: e.dataset.src, isEvalSupported: false, enableXfa: false }), room = () => Math.max(120, e.clientWidth - 32), scale = i => v.zoom || room() / v.sizes[i].width

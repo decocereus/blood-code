@@ -1,7 +1,7 @@
 // The sidebar's search box: its keys, its focus, the pause after typing, and what was searched for before. What happens is decided in src/seek_side.blood.
 import { extra } from './main.js'; import { hash } from './address.js'
 import './faces.js'
-const app = window.hemo, PAST = 't3code:thread-search-history:v1', box = () => document.querySelector('[data-input=search]'), soon = {}
+const app = window.bloodCode, PAST = 't3code:thread-search-history:v1', box = () => document.querySelector('[data-input=search]'), soon = {}
 extra['seek-soon'] = v => { const [w, ms] = v.split(' '); clearTimeout(soon[w]); soon[w] = setTimeout(() => app.event('menus-seek-ask', w), +ms) }
 extra['seek-lock'] = v => { const [w, ms] = v.split(' '); setTimeout(() => app.event('menus-seek-lock', w), +ms) }
 extra['seek-put'] = v => { const e = box(); if (e) e.value = v }

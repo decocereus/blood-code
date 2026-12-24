@@ -1,6 +1,6 @@
 // The password or code a machine wants while the desktop app connects to it over SSH. The window is drawn by src/ssh_ask.blood; what is typed goes from the field to the app and nowhere else.
 import { extra } from './main.js'
-const app = window.hemo, bridge = window.desktopBridge, find = q => document.querySelector(q), words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, '')
+const app = window.bloodCode, bridge = window.desktopBridge, find = q => document.querySelector(q), words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, '')
 if (typeof bridge?.onSshPasswordPrompt === 'function' && typeof bridge.resolveSshPasswordPrompt === 'function') {
   let clock, before
   const field = () => find('[data-ssh-ask] input'), done = id => app.event('ssh-settled', id)

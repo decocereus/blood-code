@@ -39,5 +39,5 @@ for (const [name, rpc] of [...WsRpcGroup.requests].sort(([a], [b]) => a < b ? -1
   for (const t of kept.slice(0, main ? 90 : name === 'orchestration.getTurnItem' ? 40 : 8)) out.push([name, t])
 }
 const text = out.map(([n, t]) => n + '\t' + t).join('\n')
-writeFileSync('src/any_answers_tests.blood', `namespace hemo\n\n// Answers a T3 server may give, made up from T3's own types by tools/any_answers.mjs. Do not edit.\n// A line each: the call, a tab, the answer.\npub const ANY_ANSWERS: str = r###"${text}"###\n`)
+writeFileSync('src/any_answers_tests.blood', `namespace blood_code\n\n// Answers a T3 server may give, made up from T3's own types by tools/any_answers.mjs. Do not edit.\n// A line each: the call, a tab, the answer.\npub const ANY_ANSWERS: str = r###"${text}"###\n`)
 console.log(out.length, 'answers of', new Set(out.map(o => o[0])).size, 'calls,', text.length, 'letters'); if (missing.length) console.log('without:\n' + missing.join('\n'))

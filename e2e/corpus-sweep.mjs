@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Strictly READ-ONLY real-thread corpus sweep for Blood Code (hemo).
+// Strictly READ-ONLY real-thread corpus sweep for Blood Code (blood-code).
 // Drives ONE headless Chromium tab sequentially across active, subagent, snoozed, and settled threads
 // to measure real load latencies and catch real-world UI/rendering/link-leak/image/WASM regressions.
 //
 // Two modes (zero npm deps):
 //   1. Live read-only mode:
-//        node e2e/corpus-sweep.mjs --url http://127.0.0.1:3909 --limit 20 --evidence /tmp/hemo-corpus
+//        node e2e/corpus-sweep.mjs --url http://127.0.0.1:3909 --limit 20 --evidence /tmp/blood-code-corpus
 //      Injects a strict WebSocket + Fetch read-only firewall BEFORE app boot so no write RPC can ever leave the browser.
 //   2. Replay corpus mode (replays real threads exported via sanctioned t3_thread_list / t3_thread_read):
-//        node e2e/corpus-sweep.mjs --corpus /tmp/real-corpus.json --dist dist --limit 20 --evidence /tmp/hemo-corpus
+//        node e2e/corpus-sweep.mjs --corpus /tmp/real-corpus.json --dist dist --limit 20 --evidence /tmp/blood-code-corpus
 //      Spins up an ephemeral read-only local replay server that refuses any mutating RPC.
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -32,7 +32,7 @@ if (!corpusPath && !externalUrl) {
 }
 
 function findBrowser() {
-  const candidates = [process.env.HEMO_CHROME]
+  const candidates = [process.env.BLOOD_CODE_CHROME]
   const hfDir = join(process.env.HOME ?? '', '.cache/hyperframes/chrome/chrome-headless-shell')
   if (existsSync(hfDir)) {
     try {
@@ -50,18 +50,18 @@ function findBrowser() {
   for (const c of candidates.filter(Boolean)) {
     if (existsSync(c) && statSync(c).isFile()) return c
   }
-  throw new Error('No Chrome/chrome-headless-shell binary found. Set HEMO_CHROME or pass --cdp <wsUrl>.')
+  throw new Error('No Chrome/chrome-headless-shell binary found. Set BLOOD_CODE_CHROME or pass --cdp <wsUrl>.')
 }
 
 function findBun() {
-  const candidates = [process.env.HEMO_BUN, join(process.env.HOME ?? '', '.bun/bin/bun'), 'bun'].filter(Boolean)
+  const candidates = [process.env.BLOOD_CODE_BUN, join(process.env.HOME ?? '', '.bun/bin/bun'), 'bun'].filter(Boolean)
   for (const c of candidates) if (c === 'bun' || existsSync(c)) return c
   return 'bun'
 }
 
 // Strict fail-closed browser-side read-only firewall injected BEFORE any app JS executes.
 // ONLY explicitly allowlisted read-only WebSocket control/RPC frames and read-only HTTP requests may leave the browser.
-// Unknown RPCs, write RPCs, and malformed/non-JSON frames are blocked and recorded in window.__hemoBlockedWrites.
+// Unknown RPCs, write RPCs, and malformed/non-JSON frames are blocked and recorded in window.__bloodCodeBlockedWrites.
 const READ_ONLY_FIREWALL_JS = `(() => {
   const WS_CONTROL_ALLOW = new Set(['Ping', 'Pong', 'Ack', 'Interrupt']);
   const READ_ONLY_ALLOW = new Set([
@@ -126,11 +126,11 @@ const READ_ONLY_FIREWALL_JS = `(() => {
     'vcs.diff',
     'vcs.listRefs',
   ]);
-  window.__hemoBlockedWrites = [];
-  window.__hemoSuppressedVisits = 0;
-  window.__hemoReadOnlyGuard = true;
-  window.__hemoThreadSnapshots = Object.create(null);
-  window.__hemoThreadSnapErrors = Object.create(null);
+  window.__bloodCodeBlockedWrites = [];
+  window.__bloodCodeSuppressedVisits = 0;
+  window.__bloodCodeReadOnlyGuard = true;
+  window.__bloodCodeThreadSnapshots = Object.create(null);
+  window.__bloodCodeThreadSnapErrors = Object.create(null);
   let snapSeq = 0;
   const subByWs = new WeakMap();
   const attachObserver = ws => {
@@ -153,7 +153,7 @@ const READ_ONLY_FIREWALL_JS = `(() => {
               const items = Array.isArray(proj.turnItems) ? proj.turnItems : (Array.isArray(proj.items) ? proj.items : []);
               const visible = Array.isArray(proj.visibleTurnItems) ? proj.visibleTurnItems : [];
               const msgs = Array.isArray(proj.messages) ? proj.messages : [];
-              window.__hemoThreadSnapshots[tid] = {
+              window.__bloodCodeThreadSnapshots[tid] = {
                 seq: ++snapSeq,
                 itemCount: items.length + visible.length + msgs.length,
                 at: Date.now(),
@@ -161,7 +161,7 @@ const READ_ONLY_FIREWALL_JS = `(() => {
             }
           }
         } else if (frame._tag === 'Exit' && frame.exit && frame.exit._tag === 'Failure') {
-          window.__hemoThreadSnapErrors[tid] = { seq: ++snapSeq, at: Date.now() };
+          window.__bloodCodeThreadSnapErrors[tid] = { seq: ++snapSeq, at: Date.now() };
         }
       });
     }
@@ -170,16 +170,16 @@ const READ_ONLY_FIREWALL_JS = `(() => {
   const origSend = WebSocket.prototype.send;
   WebSocket.prototype.send = function (data) {
     if (typeof data !== 'string') {
-      window.__hemoBlockedWrites.push({ kind: 'ws', tag: '(binary-frame)', at: Date.now() });
+      window.__bloodCodeBlockedWrites.push({ kind: 'ws', tag: '(binary-frame)', at: Date.now() });
       return;
     }
     let msg;
     try { msg = JSON.parse(data); } catch {
-      window.__hemoBlockedWrites.push({ kind: 'ws', tag: '(malformed-json)', at: Date.now() });
+      window.__bloodCodeBlockedWrites.push({ kind: 'ws', tag: '(malformed-json)', at: Date.now() });
       return;
     }
     if (!msg || typeof msg !== 'object') {
-      window.__hemoBlockedWrites.push({ kind: 'ws', tag: '(invalid-frame)', at: Date.now() });
+      window.__bloodCodeBlockedWrites.push({ kind: 'ws', tag: '(invalid-frame)', at: Date.now() });
       return;
     }
     if (WS_CONTROL_ALLOW.has(msg._tag)) {
@@ -190,7 +190,7 @@ const READ_ONLY_FIREWALL_JS = `(() => {
       // Passive read receipts (thread.visit) are dropped on the wire so the live server stays 100% untouched,
       // without flagging a test failure; EVERY non-allowlisted RPC is blocked AND fails the sweep.
       if (tag === 'orchestration.dispatchCommand' && msg.payload && msg.payload.type === 'thread.visit') {
-        window.__hemoSuppressedVisits++;
+        window.__bloodCodeSuppressedVisits++;
         return;
       }
       if (READ_ONLY_ALLOW.has(tag)) {
@@ -199,10 +199,10 @@ const READ_ONLY_FIREWALL_JS = `(() => {
         }
         return origSend.call(this, data);
       }
-      window.__hemoBlockedWrites.push({ kind: 'ws', tag, type: msg.payload?.type || '', at: Date.now() });
+      window.__bloodCodeBlockedWrites.push({ kind: 'ws', tag, type: msg.payload?.type || '', at: Date.now() });
       return;
     }
-    window.__hemoBlockedWrites.push({ kind: 'ws', tag: String(msg._tag || '(unknown-tag)'), at: Date.now() });
+    window.__bloodCodeBlockedWrites.push({ kind: 'ws', tag: String(msg._tag || '(unknown-tag)'), at: Date.now() });
   };
   const PERMITTED_AUTH_POST_PATHS = new Set(['/api/auth/websocket-ticket', '/api/auth/session']);
   const origFetch = window.fetch.bind(window);
@@ -218,7 +218,7 @@ const READ_ONLY_FIREWALL_JS = `(() => {
         okPost = false;
       }
       if (!okPost) {
-        window.__hemoBlockedWrites.push({ kind: 'fetch', method, url: urlStr, at: Date.now() });
+        window.__bloodCodeBlockedWrites.push({ kind: 'fetch', method, url: urlStr, at: Date.now() });
         return Promise.reject(new Error('Blocked by Blood Code read-only corpus firewall: ' + method + ' ' + urlStr));
       }
     }
@@ -248,7 +248,7 @@ async function startCorpusReplayServer(corpusFile) {
 
 async function startBrowser() {
   const bin = findBrowser()
-  const profileDir = mkdtempSync(join(tmpdir(), 'hemo-corpus-chrome-'))
+  const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-corpus-chrome-'))
   const proc = spawn(bin, [
     '--headless=new',
     '--disable-gpu',
@@ -393,9 +393,9 @@ async function inspectCurrentThread(cdp) {
       brokenImages: brokenImages.slice(0, 5),
       zeroBoxLis,
       sideLiCount: sideLis.length,
-      hemoErrors: (window.hemoErrors || []).slice(0, 5),
-      blockedWrites: (window.__hemoBlockedWrites || []).slice(0, 10),
-      suppressedVisits: window.__hemoSuppressedVisits || 0,
+      bloodCodeErrors: (window.bloodCodeErrors || []).slice(0, 5),
+      blockedWrites: (window.__bloodCodeBlockedWrites || []).slice(0, 10),
+      suppressedVisits: window.__bloodCodeSuppressedVisits || 0,
       features,
     };
   })()`)
@@ -424,7 +424,7 @@ async function main() {
 
     const bootT0 = Date.now()
     await cdp.send('Page.navigate', { url: baseUrl })
-    await cdp.waitFor(`typeof window.hemo !== 'undefined' && document.querySelector('[data-r="list"]') && document.querySelectorAll('[data-act="open"]').length > 0`, 15000, 'Blood Code boot + sidebar threads')
+    await cdp.waitFor(`typeof window.bloodCode !== 'undefined' && document.querySelector('[data-r="list"]') && document.querySelectorAll('[data-act="open"]').length > 0`, 15000, 'Blood Code boot + sidebar threads')
     const bootMs = Date.now() - bootT0
 
     // Expand Snoozed & Settled shelves (and any collapsed groups) so real historical threads appear in the sidebar!
@@ -535,15 +535,15 @@ async function main() {
     for (let idx = 0; idx < selected.length; idx++) {
       const target = selected[idx]
       cdp.exceptions = []
-      await cdp.eval(`if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0`)
+      await cdp.eval(`if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0`)
       // Capture rendered content signature + last seen snapshot seq STRICTLY excluding URL!
       const before = await cdp.eval(`(() => {
         const r = document.querySelector('[data-r="rows"]');
         const rowIds = r ? [...r.querySelectorAll('[data-r^="row:"]')].map(el => el.getAttribute('data-r')).join(',') : '';
         const textHead = r ? (r.innerText || '').trim().slice(0, 240) : '';
         const frames = r ? r.querySelectorAll('.messages-timeline-row-frame').length : 0;
-        const snapSeq = window.__hemoThreadSnapshots?.[${JSON.stringify(target.id)}]?.seq || 0;
-        const errSeq = window.__hemoThreadSnapErrors?.[${JSON.stringify(target.id)}]?.seq || 0;
+        const snapSeq = window.__bloodCodeThreadSnapshots?.[${JSON.stringify(target.id)}]?.seq || 0;
+        const errSeq = window.__bloodCodeThreadSnapErrors?.[${JSON.stringify(target.id)}]?.seq || 0;
         return { contentSig: frames + '|' + rowIds + '|' + textHead, frames, snapSeq, errSeq };
       })()`)
 
@@ -557,10 +557,10 @@ async function main() {
           return true;
         })()`)
         if (!clicked) {
-          await cdp.eval(`window.hemo.event('open', ${JSON.stringify(target.id)}, '')`)
+          await cdp.eval(`window.bloodCode.event('open', ${JSON.stringify(target.id)}, '')`)
         }
       } else {
-        await cdp.eval(`window.hemo.event('open', ${JSON.stringify(target.id)}, '')`)
+        await cdp.eval(`window.bloodCode.event('open', ${JSON.stringify(target.id)}, '')`)
       }
 
       // Require:
@@ -591,7 +591,7 @@ async function main() {
           const wantTitle = ${JSON.stringify(normTitle)};
           const domTargetMatched = activeId === wantId || (wantTitle.length > 0 && crumb.includes(wantTitle));
           if (!domTargetMatched) return false;
-          const snap = window.__hemoThreadSnapshots?.[wantId];
+          const snap = window.__bloodCodeThreadSnapshots?.[wantId];
           if (!snap || snap.seq <= ${before.snapSeq}) return false;
           const renderedIds = [...r.querySelectorAll('[data-r^="row:"]')].map(el => (el.getAttribute('data-r') || '').slice(4));
           const frames = r.querySelectorAll('.messages-timeline-row-frame').length;
@@ -615,7 +615,7 @@ async function main() {
       const loadMs = Date.now() - t0
 
       const check = await inspectCurrentThread(cdp)
-      const snapInfo = await cdp.eval(`({ snap: window.__hemoThreadSnapshots?.[${JSON.stringify(target.id)}] || null, err: window.__hemoThreadSnapErrors?.[${JSON.stringify(target.id)}] || null })`)
+      const snapInfo = await cdp.eval(`({ snap: window.__bloodCodeThreadSnapshots?.[${JSON.stringify(target.id)}] || null, err: window.__bloodCodeThreadSnapErrors?.[${JSON.stringify(target.id)}] || null })`)
       const gotFreshSnap = Boolean(snapInfo?.snap && snapInfo.snap.seq > before.snapSeq)
       const gotSnapErr = Boolean(snapInfo?.err && snapInfo.err.seq > before.errSeq)
       const routeMatched = routeMatchesThread(check.pathname, check.hash, target.id)
@@ -631,7 +631,7 @@ async function main() {
       if ((expectNonEmpty || (gotFreshSnap && snapInfo.snap.itemCount > 0)) && (check.frames === 0 || check.renderedRowIds.length === 0)) issues.push('empty_detail_thread')
       if (expectNonEmpty && !detailEvidenceOk) issues.push('missing_target_rows')
       if (check.crash) issues.push('crash_screen')
-      if (check.hemoErrors.length) issues.push(`hemoErrors:${check.hemoErrors.length}`)
+      if (check.bloodCodeErrors.length) issues.push(`bloodCodeErrors:${check.bloodCodeErrors.length}`)
       if (cdp.exceptions.length) issues.push(`pageExceptions:${cdp.exceptions.length}`)
       if (check.blockedWrites.length) issues.push(`blockedWrites:${check.blockedWrites.map(w => w.tag || w.url).join(',')}`)
       if (check.rawLeaks.length) issues.push(`rawLinkLeak:${check.rawLeaks[0]}`)
@@ -655,7 +655,7 @@ async function main() {
         features: check.features,
         issues,
         warnings: check.tmplWarnings.length ? [`templateSyntaxInText:${check.tmplWarnings[0]}`] : [],
-        hemoErrors: check.hemoErrors,
+        bloodCodeErrors: check.bloodCodeErrors,
         pageExceptions: cdp.exceptions,
       }
       results.push(rec)

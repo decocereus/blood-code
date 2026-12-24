@@ -8,15 +8,15 @@ export PATH="$HOME/.blood/bin:/opt/homebrew/opt/lld/bin:$PATH" BLOOD_CC="${BLOOD
 command -v wasm-ld >/dev/null || for d in "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld; do [ ! -x "$d/wasm-ld" ] || PATH="$d:$PATH"; done
 REAL_WASM_LD=$(command -v wasm-ld || true)
 if [ -n "$REAL_WASM_LD" ] && [ -x tools/wasm-ld-compress.sh ]; then
-  export HEMO_REAL_WASM_LD="$REAL_WASM_LD" BLOOD_WASM_LD="$(pwd)/tools/wasm-ld-compress.sh"
+  export BLOOD_CODE_REAL_WASM_LD="$REAL_WASM_LD" BLOOD_WASM_LD="$(pwd)/tools/wasm-ld-compress.sh"
 fi
 out="${OUT:-dist}"
 opt="${OPT:-z}"
 lto="${LTO:-thin}"
 mkdir -p "$out/.new"
-blood ${DB:+--db "$DB"} build hemo --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/hemo.wasm" "$@"
-if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$out/.new/hemo.wasm"; fi
-if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$out/.new/hemo.wasm"; fi
+blood ${DB:+--db "$DB"} build blood-code --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/blood-code.wasm" "$@"
+if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$out/.new/blood-code.wasm"; fi
+if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$out/.new/blood-code.wasm"; fi
 cp shell/* "$out/.new/"
 find "$out" -mindepth 1 -maxdepth 1 ! -name .new -exec rm -rf {} +
 mv "$out"/.new/* "$out/" && rmdir "$out/.new"

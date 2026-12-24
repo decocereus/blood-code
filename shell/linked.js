@@ -1,13 +1,13 @@
 // Threads read on a machine the one in use is linked with: the address of such a page, and connecting this device to that machine. src/linked.blood decides.
 import { extra } from './main.js'
 import { pair } from './link.js'; import { hash, write } from './address.js'
-const app = window.hemo
+const app = window.bloodCode
 // Whether the machine that answers there is the one that is meant, so its code never goes to another.
 const reaches = async (url, id) => { try { const r = await fetch(new URL('/.well-known/t3/environment', url), { signal: AbortSignal.timeout(10000) }); return r.ok && (await r.json()).environmentId === id } catch { return false } }
 Object.assign(extra, {
   'lk-here': at => { if (at || hash().startsWith('#/linked/')) write(at ? '#/linked/' + at : '') },
   // A tab is a frame of the page around it.
-  'lk-up': v => { if (parent !== window) parent.hemo?.event(...JSON.parse(v)) },
+  'lk-up': v => { if (parent !== window) parent.bloodCode?.event(...JSON.parse(v)) },
   'lk-pick': () => extra.repick(),
   'lk-pair': async raw => {
     const p = JSON.parse(raw), say = (how, host = '') => app.event('lk-way', p.environmentId, JSON.stringify({ how, host })), tries = p.urls.map(u => reaches(u, p.environmentId)); let host

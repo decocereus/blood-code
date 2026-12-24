@@ -1,7 +1,7 @@
 // Drawing on a picture of the draft: strokes, arrows, words, taking them back, and painting them into the picture. The
 // buttons and what they mean are in src/chat_draw.blood; the curves and sizes are T3 Code's (MIT, see T3-LICENSE).
 import { extra } from './main.js'; import { held, shrink } from './comp_files.js'; import { stow } from './menus_keep.js'
-const app = window.hemo, find = s => document.querySelector(s), NS = 'http://www.w3.org/2000/svg', FONT = 'system-ui, sans-serif'
+const app = window.bloodCode, find = s => document.querySelector(s), NS = 'http://www.w3.org/2000/svg', FONT = 'system-ui, sans-serif'
 let key = '', marks = [], past = [], live = null, label = null, saving = false, failed = false, told = '', ids = 0, layer = null, size = { width: 1, height: 1 }
 export const drawing = () => !!key
 const pad = () => find('[data-ink]'), done = () => find('[data-act="media-ink-done"]'), rest = () => done()?.focus({ preventScroll: true })

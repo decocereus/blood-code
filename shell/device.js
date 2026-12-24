@@ -6,12 +6,12 @@ import { extra } from './main.js'
 import './float.js'
 let streamMod
 const loadStream = () => (streamMod ||= import('./device_stream.js'))
-const app = window.hemo
+const app = window.bloodCode
 
 // Pictures, event streams and sockets cannot carry a sign-in, so a short-lived ticket goes into their address.
 let pass, pass_at = '', pass_until = 0
 async function access(host, fresh) {
-  const http = new URL('/api/device-hub', window.hemoServer || base() || location.origin).href
+  const http = new URL('/api/device-hub', window.bloodCodeServer || base() || location.origin).href
   if (fresh || pass_at !== http || Date.now() > pass_until) {
     pass_at = http; pass_until = Date.now() + 60_000
     pass = (async () => {

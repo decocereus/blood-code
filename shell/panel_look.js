@@ -1,6 +1,6 @@
 // The bytes of files that are more than text: fetches them, opens archives and databases, and hands texts and pictures to Blood (src/panel_look*.blood), which reads and draws them.
 import { extra } from './main.js'
-const app = window.hemo, open = new Map(), say = (key, what, text = '') => app.event('panel-look', key, what + '\n' + text)
+const app = window.bloodCode, open = new Map(), say = (key, what, text = '') => app.event('panel-look', key, what + '\n' + text)
 const wrong = (code, size = 0) => Object.assign(Error(code), { code, size }), PICTURE = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', svg: 'image/svg+xml' }
 const ending = n => n.slice(n.lastIndexOf('.') + 1).toLowerCase()
 async function bytes(url, limit, signal) {

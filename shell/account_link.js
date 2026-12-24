@@ -2,7 +2,7 @@
 // Which steps are due, and the words, are decided in src/link*.blood.
 import { pinned } from './link.js'
 import { account, place, relay, skip } from './account.js'
-const tell = (name, id, v) => setTimeout(() => window.hemo.event(name, id, typeof v === 'string' ? v : JSON.stringify(v)))
+const tell = (name, id, v) => setTimeout(() => window.bloodCode.event(name, id, typeof v === 'string' ? v : JSON.stringify(v)))
 // A refusal of the machine reads "<what failed>: <what it said>".
 const asker = go => async (what, path, body, method = 'POST') => {
   let r; try { r = await go(path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) }) } catch { throw { said: what + '.' } }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Repo-level architectural, performance & safety linter for Blood Code (hemo).
+// Repo-level architectural, performance & safety linter for Blood Code (blood-code).
 // Complements Blood 0.0.19's native `blood lint` (which has no custom plugin DSL yet).
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -59,8 +59,8 @@ for (const m of mainJs.matchAll(/import\(\s*['"](\.\/[a-zA-Z0-9_.-]+\.js)['"]\s*
 for (const [mod, count] of mainImports) {
   if (count > 1) errors.push(`shell/main.js: duplicate dynamic import('${mod}') (${count}x)`)
 }
-if (/fetch\(\s*['"]\.\/hemo\.wasm['"]\s*\)\)\.arrayBuffer\(\)/.test(mainJs) && !mainJs.includes('compileStreaming')) {
-  errors.push(`shell/main.js: fetch('./hemo.wasm').arrayBuffer() skips streaming compilation & retains 24+ MB buffer; use WebAssembly.compileStreaming`)
+if (/fetch\(\s*['"]\.\/blood-code\.wasm['"]\s*\)\)\.arrayBuffer\(\)/.test(mainJs) && !mainJs.includes('compileStreaming')) {
+  errors.push(`shell/main.js: fetch('./blood-code.wasm').arrayBuffer() skips streaming compilation & retains 24+ MB buffer; use WebAssembly.compileStreaming`)
 }
 
 for (const f of readdirSync(shellDir).sort()) {

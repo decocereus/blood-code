@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Automated real-browser E2E UI-state & functional parity runner for Blood Code (hemo).
+// Automated real-browser E2E UI-state & functional parity runner for Blood Code (blood-code).
 // Zero npm dependencies: talks directly to Chrome DevTools Protocol over native WebSocket.
 // Uses ONE browser tab sequentially to keep Mac CPU/RAM minimal, and cleans up ONLY processes it launched.
 import { spawn } from 'node:child_process'
@@ -20,7 +20,7 @@ const externalCdp = arg('--cdp', '')
 const headless = flag('--headless') || !externalCdp
 
 function findBrowser() {
-  const candidates = [process.env.HEMO_CHROME]
+  const candidates = [process.env.BLOOD_CODE_CHROME]
   const hfDir = join(process.env.HOME ?? '', '.cache/hyperframes/chrome/chrome-headless-shell')
   if (existsSync(hfDir)) {
     try {
@@ -38,12 +38,12 @@ function findBrowser() {
   for (const c of candidates.filter(Boolean)) {
     if (existsSync(c) && statSync(c).isFile()) return c
   }
-  throw new Error(`No Chrome/chrome-headless-shell binary found. Set HEMO_CHROME or pass --cdp <wsUrl>.`)
+  throw new Error(`No Chrome/chrome-headless-shell binary found. Set BLOOD_CODE_CHROME or pass --cdp <wsUrl>.`)
 }
 
 function findBun() {
   const candidates = [
-    process.env.HEMO_BUN,
+    process.env.BLOOD_CODE_BUN,
     join(process.env.HOME ?? '', '.bun/bin/bun'),
     'bun',
   ].filter(Boolean)
@@ -73,7 +73,7 @@ async function startMockServer() {
 
 async function startBrowser() {
   const bin = findBrowser()
-  const profileDir = mkdtempSync(join(tmpdir(), 'hemo-e2e-chrome-'))
+  const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-e2e-chrome-'))
   const proc = spawn(bin, [
     '--headless=new',
     '--disable-gpu',
@@ -148,7 +148,7 @@ class CDP {
     const freshUrl = `${base}${sep}_e2e=${++this.navSeq}${hashPart !== undefined ? '#' + hashPart : ''}`
     await this.send('Page.navigate', { url: freshUrl })
     for (let i = 0; i < 100; i++) {
-      const ok = await this.eval(`!!(window.hemo && document.getElementById('root')?.children.length > 0)`).catch(() => false)
+      const ok = await this.eval(`!!(window.bloodCode && document.getElementById('root')?.children.length > 0)`).catch(() => false)
       if (ok) break
       await new Promise(r => setTimeout(r, 80))
     }
@@ -172,7 +172,7 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 100))
       const msgEl = document.querySelector('[data-r^="text:"]')
@@ -182,7 +182,7 @@ const SUITES = {
       const c2 = 'Updated longer comment with [brackets], (parens), and extra detail beyond 64 characters to verify re-edit works!'
 
       // 1. Fresh cite -> Cancel on empty draft must leave empty draft
-      window.hemo.event('talk-cite-put', mid, sel)
+      window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
       document.querySelector('[data-cite=cancel]')?.click()
       await new Promise(r => setTimeout(r, 100))
@@ -191,7 +191,7 @@ const SUITES = {
       // 2. Fresh cite with existing prefix -> Cancel must restore exact prefix (no stray space)
       draft.pen.edit(0, 0, 'prefix')
       await new Promise(r => setTimeout(r, 80))
-      window.hemo.event('talk-cite-put', mid, sel)
+      window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
       document.querySelector('[data-cite=cancel]')?.click()
       await new Promise(r => setTimeout(r, 100))
@@ -200,7 +200,7 @@ const SUITES = {
       // 2b. Fresh cite inserted mid-draft ("a| b") -> Cancel must preserve "a b" (not "ab")
       draft.pen.edit(0, draft.pen.said().length, 'a b', 1, 1)
       await new Promise(r => setTimeout(r, 80))
-      window.hemo.event('talk-cite-put', mid, sel)
+      window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
       document.querySelector('[data-cite=cancel]')?.click()
       await new Promise(r => setTimeout(r, 100))
@@ -209,14 +209,14 @@ const SUITES = {
       // 2c. Duplicate citation inserted before an existing identical citation -> Cancel removes ONLY the new one
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 60))
-      window.hemo.event('talk-cite-put', mid, sel)
+      window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
       document.querySelector('[data-cite=save]')?.click()
       await new Promise(r => setTimeout(r, 120))
       const existingCite = draft.pen.said()
       draft.pen.edit(0, 0, '', 0, 0)
       await new Promise(r => setTimeout(r, 60))
-      window.hemo.event('talk-cite-put', mid, sel)
+      window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
       document.querySelector('[data-cite=cancel]')?.click()
       await new Promise(r => setTimeout(r, 100))
@@ -225,7 +225,7 @@ const SUITES = {
       // 3. Fresh cite -> long comment1 -> Save -> check pen URL + surviving pencil trigger
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 80))
-      window.hemo.event('talk-cite-put', mid, sel)
+      window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
       const ta1 = document.querySelector('textarea[placeholder*="comment"]')
       ta1.value = c1
@@ -279,10 +279,10 @@ const SUITES = {
       await new Promise(r => setTimeout(r, 80))
 
       return {
-        ok: cancelEmpty && cancelPrefix && cancelMidSpace && cancelDupKeep && !!pencil1 && reloadedExact && !!pencil2 && reloaded2 && fencedUntouched && finalText.includes('Follow-up text') && window.hemoErrors.length === 0,
+        ok: cancelEmpty && cancelPrefix && cancelMidSpace && cancelDupKeep && !!pencil1 && reloadedExact && !!pencil2 && reloaded2 && fencedUntouched && finalText.includes('Follow-up text') && window.bloodCodeErrors.length === 0,
         cancelEmpty, cancelPrefix, cancelMidSpace, cancelDupKeep, pencil1: !!pencil1, reloadedExact, pencil2: !!pencil2, reloaded2, fencedUntouched,
         hasFollowUp: finalText.includes('Follow-up text'),
-        errors: window.hemoErrors,
+        errors: window.bloodCodeErrors,
       }
     })()`)
     await cdp.screenshot('cite-verified')
@@ -296,13 +296,13 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'no draft' }
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Test optimistic send + deterministic server refusal -> draft must roll back AND show refusal!
       const msg = 'FORCE_REFUSAL verify optimistic rollback'
       draft.pen.edit(0, draft.pen.said().length, msg)
-      window.hemo.event('draft', '', msg)
+      window.bloodCode.event('draft', '', msg)
       await new Promise(r => setTimeout(r, 80))
-      window.hemo.event('send', '', '')
+      window.bloodCode.event('send', '', '')
       await new Promise(r => setTimeout(r, 450))
       const restoredExact = draft.pen.said().trim() === msg
       const sawRefusal = document.body.textContent.includes('Message not sent') || document.body.textContent.includes('E2E simulated server refusal')
@@ -318,7 +318,7 @@ const SUITES = {
       reasonBtn?.click()
       await new Promise(r => setTimeout(r, 400))
       const expandedReasoning = document.body.textContent.includes('Expanded full reasoning text for item-reason-1')
-      const unexpectedErrors = window.hemoErrors.filter(e => !String(e).includes('E2E simulated server refusal'))
+      const unexpectedErrors = window.bloodCodeErrors.filter(e => !String(e).includes('E2E simulated server refusal'))
       return { ok: restored && expandedReasoning && unexpectedErrors.length === 0, restored, restoredExact, sawRefusal, expandedReasoning, hasFold: !!foldBtn, hasMore: !!moreBtn, hasReasonBtn: !!reasonBtn, errors: unexpectedErrors }
     })()`)
     const log = await (await fetch(`${baseUrl}/e2e/log`)).json()
@@ -331,13 +331,13 @@ const SUITES = {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
       for (let i = 0; i < 60 && !document.querySelector('[data-r=list] [data-act=open]'); i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Verify sidebar thread row <li> elements inside side:* regions have non-zero height & sidebar-section metadata (menus_drag compatibility)
       const listEl = document.querySelector('ul[data-r=list]')
       const rowLis = [...(listEl?.children ?? [])].filter(e => e.dataset?.r?.startsWith('side:')).flatMap(e => [...e.children]).filter(e => e.tagName === 'LI')
       const dragRowsValid = rowLis.length > 0 && rowLis.every(li => li.getBoundingClientRect().height > 0 && !!li.dataset.sidebarSection)
       const t0 = performance.now()
-      window.hemo.event('open', 'e2e-thread-subagent', '')
+      window.bloodCode.event('open', 'e2e-thread-subagent', '')
       for (let i = 0; i < 80; i++) {
         if (document.body.textContent.includes('Independent Audit Complete')) break
         await new Promise(r => setTimeout(r, 25))
@@ -346,7 +346,7 @@ const SUITES = {
       const loaded = document.body.textContent.includes('Independent Audit Complete')
       const rows = document.querySelectorAll('.messages-timeline-row-frame').length
       const crashed = document.body.textContent.includes('Blood Code stopped') || document.body.textContent.includes('Something went wrong.')
-      return { ok: loaded && dragRowsValid && !crashed && loadMs < 1500 && window.hemoErrors.length === 0, loaded, dragRowsValid, loadMs, rows, crashed, errors: window.hemoErrors }
+      return { ok: loaded && dragRowsValid && !crashed && loadMs < 1500 && window.bloodCodeErrors.length === 0, loaded, dragRowsValid, loadMs, rows, crashed, errors: window.bloodCodeErrors }
     })()`)
     await cdp.screenshot('subagent-loaded')
     return res
@@ -355,8 +355,8 @@ const SUITES = {
   async settings(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !window.hemo; i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       const slugs = [
         'general', 'appearance', 'themes', 'threads', 'composer', 'providers', 'models',
         'tools', 'skills', 'keybindings', 'voice', 'notifications', 'projects', 'git',
@@ -366,18 +366,18 @@ const SUITES = {
       ]
       const failed = []
       for (const slug of slugs) {
-        window.hemo.event('page', 'settings/' + slug, '')
+        window.bloodCode.event('page', 'settings/' + slug, '')
         await new Promise(r => setTimeout(r, 35))
-        if (window.hemoErrors.length || document.body.textContent.includes('Blood Code stopped') || document.body.textContent.includes('Something went wrong.')) {
+        if (window.bloodCodeErrors.length || document.body.textContent.includes('Blood Code stopped') || document.body.textContent.includes('Something went wrong.')) {
           failed.push(slug)
           break
         }
       }
       // Verify maintenance cleanup report renders
-      window.hemo.event('page', 'settings/maintenance', '')
+      window.bloodCode.event('page', 'settings/maintenance', '')
       await new Promise(r => setTimeout(r, 150))
       const hasMaint = document.body.textContent.length > 100
-      return { ok: failed.length === 0 && hasMaint && window.hemoErrors.length === 0, checkedSlugs: slugs.length, failed, hasMaint, errors: window.hemoErrors }
+      return { ok: failed.length === 0 && hasMaint && window.bloodCodeErrors.length === 0, checkedSlugs: slugs.length, failed, hasMaint, errors: window.bloodCodeErrors }
     })()`)
     await cdp.screenshot('settings-maint')
     return res
@@ -386,19 +386,19 @@ const SUITES = {
   async work(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !window.hemo; i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       for (const p of ['pull-requests', 'issues', 'workflows', 'agents', 'usage']) {
-        window.hemo.event('page', p, '')
+        window.bloodCode.event('page', p, '')
         await new Promise(r => setTimeout(r, 70))
       }
       // Open & close command palette
-      window.hemo.event('menu-palette', '', '')
+      window.bloodCode.event('menu-palette', '', '')
       await new Promise(r => setTimeout(r, 90))
       const palOpen = !!document.querySelector('[data-r=layer]')?.firstElementChild
-      window.hemo.event('layer-close', '', '')
+      window.bloodCode.event('layer-close', '', '')
       await new Promise(r => setTimeout(r, 60))
-      return { ok: palOpen && window.hemoErrors.length === 0, palOpen, errors: window.hemoErrors }
+      return { ok: palOpen && window.bloodCodeErrors.length === 0, palOpen, errors: window.bloodCodeErrors }
     })()`)
     return res
   },
@@ -408,15 +408,15 @@ const SUITES = {
     const res = await cdp.eval(`(async () => {
       for (let i = 0; i < 60 && !document.querySelector('[data-input=draft]')?.pen; i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Open a new thread draft with existing user text, then open /new?prompt= with hidden zero-width char -> warning AND replace guard
-      window.hemo.event('new', '', '')
+      window.bloodCode.event('new', '', '')
       await new Promise(r => setTimeout(r, 100))
       const newDraft = document.querySelector('[data-input=draft]')
       newDraft.pen.edit(0, newDraft.pen.said().length, 'Existing user work')
-      window.hemo.event('draft', '', 'Existing user work')
+      window.bloodCode.event('draft', '', 'Existing user work')
       await new Promise(r => setTimeout(r, 80))
-      window.hemo.event('page', 'new?prompt=Hello%E2%80%8Bworld', '')
+      window.bloodCode.event('page', 'new?prompt=Hello%E2%80%8Bworld', '')
       await new Promise(r => setTimeout(r, 150))
       const hasWarning = !!document.querySelector('[data-prompt-link-warning]')
       const hasReplace = !!document.querySelector('[data-prompt-link-replace]')
@@ -426,28 +426,28 @@ const SUITES = {
       const replaced = newDraft.pen.said().includes('Helloworld') && !newDraft.pen.said().includes('\\u200B')
 
       // Test standalone new-thread-link actions: Clone, Reopen, Checkout actually transition out of front & open target UI
-      window.hemo.event('front', 'new-thread-link', JSON.stringify({ status: 'missing-repository', search: '?repo=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code&prompt=hi' }))
+      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'missing-repository', search: '?repo=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code&prompt=hi' }))
       await new Promise(r => setTimeout(r, 120))
       document.querySelector('[data-act="pl-clone"]')?.click()
       await new Promise(r => setTimeout(r, 140))
       const cloneOpenedPal = (document.querySelector('[data-input=menus-pal]')?.value ?? '').includes('github.com/decocereus/blood-code')
-      window.hemo.event('layer-close', '', '')
+      window.bloodCode.event('layer-close', '', '')
       await new Promise(r => setTimeout(r, 60))
 
-      window.hemo.event('front', 'new-thread-link', JSON.stringify({ status: 'pull-request-checkout', search: '?pr=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code%2Fpull%2F42' }))
+      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'pull-request-checkout', search: '?pr=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code%2Fpull%2F42' }))
       await new Promise(r => setTimeout(r, 120))
       document.querySelector('[data-act="pl-checkout"]')?.click()
       await new Promise(r => setTimeout(r, 140))
       const checkoutOpenedPr = !document.body.textContent.includes('Check out decocereus/blood-code#42?') && document.body.textContent.includes('Pull requests')
 
-      window.hemo.event('front', 'new-thread-link', JSON.stringify({ status: 'opened', search: '?prompt=reopened' }))
+      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'opened', search: '?prompt=reopened' }))
       await new Promise(r => setTimeout(r, 120))
       history.replaceState(null, '', '/?prompt=reopened')
       document.querySelector('[data-act="pl-reopen"]')?.click()
       await new Promise(r => setTimeout(r, 160))
       const reopenExitedFront = !document.body.textContent.includes('This link is open')
 
-      return { ok: hasWarning && hasReplace && replaced && cloneOpenedPal && checkoutOpenedPr && reopenExitedFront && window.hemoErrors.length === 0, hasWarning, hasReplace, replaced, cloneOpenedPal, checkoutOpenedPr, reopenExitedFront, errors: window.hemoErrors }
+      return { ok: hasWarning && hasReplace && replaced && cloneOpenedPal && checkoutOpenedPr && reopenExitedFront && window.bloodCodeErrors.length === 0, hasWarning, hasReplace, replaced, cloneOpenedPal, checkoutOpenedPr, reopenExitedFront, errors: window.bloodCodeErrors }
     })()`)
     return res
   },
@@ -459,7 +459,7 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.hemoErrors)) window.hemoErrors.length = 0
+      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
 
       // Wait briefly for archived thread metadata lookup (orchestration.getThreadLinkMetadata)
       for (let i = 0; i < 30 && !document.body.textContent.includes('Archived Design Thread'); i++) await new Promise(r => setTimeout(r, 50))
@@ -495,9 +495,9 @@ const SUITES = {
       const clickedNavigated = document.body.textContent.includes('Independent Audit Complete')
 
       return {
-        ok: hasLoadedChips && hasArchivedChip && validHrefs && !rawUrlLeftInMessages && pastedAsChip && clickedNavigated && window.hemoErrors.length === 0,
+        ok: hasLoadedChips && hasArchivedChip && validHrefs && !rawUrlLeftInMessages && pastedAsChip && clickedNavigated && window.bloodCodeErrors.length === 0,
         chipCount: chips.length, hasLoadedChips, hasArchivedChip, validHrefs, rawUrlLeftInMessages, pastedAsChip, composerChipText, clickedNavigated,
-        errors: window.hemoErrors,
+        errors: window.bloodCodeErrors,
       }
     })()`)
     const log = await (await fetch(`${baseUrl}/e2e/log`)).json()
@@ -532,7 +532,7 @@ const SUITES = {
         }
         return { blood: root.dataset.themeId === 'blood', settled: !root.dataset.lookShift,
           origin: performance.timeOrigin, path: location.pathname, brand: document.querySelector('[data-act=look]')?.innerText,
-          kept: document.querySelector('[data-input=draft]')?.pen?.said() === 'keep my draft', errors: window.hemoErrors.length }
+          kept: document.querySelector('[data-input=draft]')?.pen?.said() === 'keep my draft', errors: window.bloodCodeErrors.length }
       })()`))
     }
     await cdp.eval(`(() => {
@@ -548,7 +548,7 @@ const SUITES = {
     const res = await cdp.eval(`(async () => {
       for (let i = 0; i < 40 && !document.body.textContent.includes('E2E MCP Client'); i++) await new Promise(r => setTimeout(r, 100))
       const loaded = document.body.textContent.includes('E2E MCP Client') && document.body.textContent.includes('127.0.0.1:4444')
-      return { ok: loaded && (window.hemoErrors ?? []).length === 0, loaded, text: document.body.textContent.trim().slice(0, 140), errors: window.hemoErrors ?? [] }
+      return { ok: loaded && (window.bloodCodeErrors ?? []).length === 0, loaded, text: document.body.textContent.trim().slice(0, 140), errors: window.bloodCodeErrors ?? [] }
     })()`)
     return res
   },

@@ -1,7 +1,7 @@
 // The pages of the browser tab. T3 Code's desktop app draws a page in a <webview>; this holds one for each, lays it over the place Blood keeps free, and passes on what the app says about it.
 // Which pages there are and what happens to them is decided in src/browser.blood. In a plain browser only the row above a page needs this; its pages are streamed by browser_far.js.
 import { extra, hello } from './main.js'; import './link_in.js'; import { apiAt, baseAt } from './link.js'; import { filmed, onFilm } from './browser_film.js'; import { held, laid, shapes } from './float.js'; import { floats, pass, point } from './browser_far.js'
-const app = window.hemo, main = window.desktopBridge, bridge = main?.preview, find = q => document.querySelector(q), all = q => [...document.querySelectorAll(q)], quiet = p => { p?.catch?.(() => { }) }
+const app = window.bloodCode, main = window.desktopBridge, bridge = main?.preview, find = q => document.querySelector(q), all = q => [...document.querySelectorAll(q)], quiet = p => { p?.catch?.(() => { }) }
 const tabs = new Map(), GONE = -100000
 let env = '', wants = new Set()
 const later = {}, zoom = () => { try { return main?.getWindowZoomFactor?.() || 1 } catch { return 1 } }

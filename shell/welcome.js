@@ -2,7 +2,7 @@
 import { extra } from './main.js'
 import { base } from './link.js'
 import { ways, enter } from './account.js'
-const app = window.hemo, later = (...all) => setTimeout(() => app.event(...all)), SKIP = 't3code:desktop-welcome-sign-in-skipped:v1'
+const app = window.bloodCode, later = (...all) => setTimeout(() => app.event(...all)), SKIP = 't3code:desktop-welcome-sign-in-skipped:v1'
 // T3 keeps the choice by machine, and each folder as a list of machine and path.
 const KEY = 't3code:welcome-import-selection:', path = k => { try { return JSON.parse(k)[1] } catch { return '' } }, keep = f => { try { return f() } catch { return null } }
 Object.assign(extra, {

@@ -1,6 +1,6 @@
 // The browser's profiles in the settings: emptying them, and bringing cookies over from another browser. The app does both; src/browser_who.blood decides.
 import { extra } from './main.js'
-const app = window.hemo, bridge = window.desktopBridge, web = bridge?.preview, words = e => String(e?.message ?? e ?? ''), fresh = () => 'profile-' + crypto.randomUUID()
+const app = window.bloodCode, bridge = window.desktopBridge, web = bridge?.preview, words = e => String(e?.message ?? e ?? ''), fresh = () => 'profile-' + crypto.randomUUID()
 const list = async () => JSON.stringify(await web.listBrowserImportSources()), READ = 'full-disk-access'
 Object.assign(extra, {
   'who-new': () => app.event('who-made', fresh()),

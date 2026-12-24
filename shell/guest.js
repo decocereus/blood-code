@@ -1,7 +1,7 @@
 // A guest has no sign-in, only the guest routes. What the conversation asks its machine for is asked there instead, and the answers
 // go in as the machine's own frames, so the page reads a shared thread like any other. Decisions are in src/guest_page.blood.
 const KEPT = 't3:guest-awaiting-rows', at = (route, more) => `/api/guest/${route}?share=${encodeURIComponent(share)}${Object.entries(more ?? {}).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join('')}`
-const app = () => window.hemo, say = (...a) => app().event(...a), files = new Map(), open_ = new Map()
+const app = () => window.bloodCode, say = (...a) => app().event(...a), files = new Map(), open_ = new Map()
 let code = '', share = '', stream
 const frame = m => app().frame(JSON.stringify(m)), done = (id, value) => frame({ _tag: 'Exit', requestId: id, exit: { _tag: 'Success', value } }), failed = (id, message) => frame({ _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'GuestError', message } }] } }), chunk = (id, value) => frame({ _tag: 'Chunk', requestId: id, values: [value] })
 

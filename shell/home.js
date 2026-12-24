@@ -1,6 +1,6 @@
 // What the page of a project needs from the browser. What it means is decided in src/project_*.blood.
 import { extra } from './main.js'; import { baseAt } from './link.js'
-const app = window.hemo, find = s => document.querySelector(s), tell = (...a) => setTimeout(() => app.event(...a))
+const app = window.bloodCode, find = s => document.querySelector(s), tell = (...a) => setTimeout(() => app.event(...a))
 Object.assign(extra, {
   // A project without a picture of its own gets an address that says so; it keeps its letters, also when a picture does not load.
   'home-pic': v => { const [key, host, path] = v.split('\n'); if (/\/project-favicon-missing([?#]|$)/.test(path)) return; const at = (host ? baseAt(host) : baseAt('')) + path, i = new Image(); i.onload = () => tell('home-pic-at', key, at); i.src = at },

@@ -2,7 +2,7 @@
 // An `x-far` streams while it is on the page. What stands around it, and what the page asks, is drawn by src/browser_far.blood.
 import { createPreviewFramePainter as painter, createPreviewStreamClient as client, previewStreamModifiers as mods, uploadPreviewStreamFiles as upload } from './browser_stream.js'
 import { extra } from './main.js'; import { apiAt, baseAt } from './link.js'; import { shapes } from './float.js'
-const app = window.hemo, all = new Map(), MARK = '\u200b', PATH = '/api/preview-stream'
+const app = window.bloodCode, all = new Map(), MARK = '\u200b', PATH = '/api/preview-stream'
 
 // Pictures and sockets cannot carry a sign-in, so a short-lived ticket goes into their address.
 const ways = new Map()

@@ -1,6 +1,6 @@
 // Pictures and films of a page in the browser tab, and the marks a reader draws on it, as T3 Code makes them. What is said about them is decided in src/browser_film.blood.
 import { extra } from './main.js'
-const app = window.hemo, bridge = window.desktopBridge?.preview, films = new Map(), taken = new Map(), wait = ms => new Promise(ok => setTimeout(ok, ms))
+const app = window.bloodCode, bridge = window.desktopBridge?.preview, films = new Map(), taken = new Map(), wait = ms => new Promise(ok => setTimeout(ok, ms))
 export const filmed = id => films.has(id)
 let moved = () => { }
 export const onFilm = f => { moved = f }

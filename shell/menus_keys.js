@@ -1,6 +1,6 @@
 // Keys that work everywhere. Which key does what is in src/menus_keys.blood; this says what was pressed and where the caret is, does the few things only a page can do, and keeps the way back.
 import { extra } from './main.js'; import { hash } from './address.js'
-const app = window.hemo, find = s => document.querySelector(s), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
+const app = window.bloodCode, find = s => document.querySelector(s), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const SIGNS = { Backquote: '`', Backslash: '\\', BracketLeft: '[', BracketRight: ']', Comma: ',', Equal: '=', Minus: '-', Period: '.', Quote: "'", Semicolon: ';', Slash: '/' }, WRITES = 'input,textarea,select,[contenteditable=""],[contenteditable=true],[contenteditable=plaintext-only],[role=textbox]'
 let table = new Set(), did = '', claims = false, ends = 0
 const ASKS = '[data-slot=dialog-popup],[data-slot=alert-dialog-popup],[data-slot=sheet-popup]'

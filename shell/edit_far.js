@@ -1,6 +1,6 @@
 // Files of another machine in an editor of this computer. Which editor and which link is decided in src/edit_far.blood.
 import { extra } from './main.js'; import { catalog } from './link.js'
-const app = window.hemo, bridge = window.desktopBridge, SEEN = 't3code:remote-open-hint-seen'
+const app = window.bloodCode, bridge = window.desktopBridge, SEEN = 't3code:remote-open-hint-seen'
 const near = (ids, how) => app.event('edit-near', how, JSON.stringify(ids))
 // A phone has no editor that could take the link.
 if (/Android|iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1)) near([], 'none')

@@ -1,6 +1,6 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
 import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { openMic } from './desktop.js'
-const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
+const app = window.bloodCode, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
 const link = import('./link.js')
@@ -13,7 +13,7 @@ const send = (place, path, body, signal) => reach(place, path, { method: 'POST',
 
 // Whether this page can hear at all, whether the Mac can write by itself, and whether the machine in use is this one.
 let tongues = []
-const near = async () => { try { const h = new URL((await link).base() || window.hemoServer || location.origin).hostname; return h === 'localhost' || h === '[::1]' || /^127\./.test(h) } catch { return false } }
+const near = async () => { try { const h = new URL((await link).base() || window.bloodCodeServer || location.origin).hostname; return h === 'localhost' || h === '[::1]' || /^127\./.test(h) } catch { return false } }
 const can = async () => {
   if (!tongues.length && /mac/i.test(navigator.platform)) tongues = await bridge()?.appleSpeech?.supportedLocales().catch(() => []) ?? []
   app.event('menus-mic-can', '', [navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode && 'mic', tongues.length && 'apple', await near() && 'near'].filter(Boolean).join(' '))
@@ -71,7 +71,7 @@ async function speak(m) {
   await m.ready; const s = m.about, can = () => ear === m && !m.over; if (!s || !can() || !(s.supportsStreaming ? m.live : s.supportsBufferedStreaming)) return
   const l = await link, ask = p => m.place ? l.apiAt(m.place, p, { method: 'POST', signal: m.cut.signal }) : l.api(p, { method: 'POST', signal: m.cut.signal }), r = await ask('/api/auth/websocket-ticket/media'); if (!can()) return
   if (!r.ok) return bad(m, wrong('', 'retry', 'Could not prepare voice transcription.'))
-  const u = new URL('/ws/voice', m.place ? l.baseAt(m.place) : l.base() || window.hemoServer || location.origin); u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'; u.searchParams.set('wsTicket', (await r.json()).ticket); if (!can()) return
+  const u = new URL('/ws/voice', m.place ? l.baseAt(m.place) : l.base() || window.bloodCodeServer || location.origin); u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'; u.searchParams.set('wsTicket', (await r.json()).ticket); if (!can()) return
   m.talk = live({ url: u.href, options: m.options, pcm16: s.supportsStreamPcm16, partial: m.field === 'voice-test', heard: t => { if (ear === m) app.event('menus-mic-live', t.tentative, t.committed) }, failed: say => { if (!m.over) bad(m, wrong('', 'retry', say)) } })
   for (const b of m.bits) m.talk.feed(b); m.bits = []
 }

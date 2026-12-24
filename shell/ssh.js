@@ -1,6 +1,6 @@
 // Machines reached over SSH. The desktop app makes the tunnel and speaks through it; here are its calls in T3 Code's order, and T3 Code's own list of machines, where such a machine is kept.
 import { extra } from './main.js'; import { bearerSocket, catalog, keepCatalog, known, wrong } from './link.js'
-const app = window.hemo, bridge = window.desktopBridge, SCOPES = 'orchestration:read orchestration:operate settings:write providers:manage environment:maintain preview:operate diagnostics:read terminal:read terminal:operate source-control:write filesystem:read filesystem:write relay:read access:read access:write relay:write'.split(' ')
+const app = window.bloodCode, bridge = window.desktopBridge, SCOPES = 'orchestration:read orchestration:operate settings:write providers:manage environment:maintain preview:operate diagnostics:read terminal:read terminal:operate source-control:write filesystem:read filesystem:write relay:read access:read access:write relay:write'.split(' ')
 export const canSsh = ['ensureSshEnvironment', 'fetchSshEnvironmentDescriptor', 'bootstrapSshBearerSession', 'fetchSshSessionState'].every(n => typeof bridge?.[n] === 'function')
 const words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^(?:Ssh[A-Za-z]+Error|Error):\s*/, '').trim() || 'Failed to connect SSH host.'
 const key = t => JSON.stringify([t.alias, t.hostname, t.username, t.port]), other = d => Error(`That host reaches ${d.label}, a different machine. Add it as its own environment instead.`)

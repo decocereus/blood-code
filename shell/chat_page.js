@@ -1,7 +1,7 @@
 // The frame of a page an agent drew into the thread. It is a stranger's page: sandboxed, without this page's origin, and only what
 // src/chat_page.blood decides comes of what it says. Here: the frame, its messages, the focus, and how wide the lane may be.
 import { extra } from './main.js'; import { baseAt } from './link.js'
-const app = window.hemo, mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), all = new Set(), root = document.documentElement
+const app = window.bloodCode, mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), all = new Set(), root = document.documentElement
 const say = (name, id, v = '') => app.event('talk-page-' + name, id, String(v)), rpc = (method, params) => ({ jsonrpc: '2.0', method, params })
 let count = 0, theme, keys, opener
 

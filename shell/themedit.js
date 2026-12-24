@@ -2,7 +2,7 @@
 // What a change means is decided in src/settings_themedit.blood.
 import { extra } from './main.js'; import { base } from './link.js'
 import { clearThemeInspectorHighlights as unlight, clearThemeInspectorHover as unhover, showThemeInspectorHover as hover, refreshThemeInspectorSpotlight as follow, highlightThemeRoleUsage as light, inspectThemeRoleAtElement as ask, inspectThemeRoleFromUtilitiesAtElement as glance } from './themeseek.js'
-const app = window.hemo, find = s => document.querySelector(s), later = (...all) => setTimeout(() => app.event(...all))
+const app = window.bloodCode, find = s => document.querySelector(s), later = (...all) => setTimeout(() => app.event(...all))
 const PANEL = '[role=dialog][data-theme-editor-panel]:not([data-slot])', panel = () => find(PANEL), picker = () => find('[data-theme-picker]'), inside = e => !!e.target.closest?.('[data-theme-editor-panel],[data-theme-picker]')
 const between = (n, a, b) => Math.min(Math.max(n, a), b), room = document.querySelector('[data-r=themer]') ?? document.body
 

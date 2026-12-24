@@ -1,6 +1,6 @@
 // The fonts of this computer: asks the browser for their names and measures letters. After T3's appearanceFonts.ts. Which one may be used is decided in src/settings_fonts.blood.
 import { extra } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), SANS = '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif', CODE = '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace'
+const app = window.bloodCode, find = s => document.querySelector(s), SANS = '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif', CODE = '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace'
 const PLAIN = /^(system-ui|sans-serif|serif|monospace|ui-monospace|-apple-system|BlinkMacSystemFont)$/i
 const css = v => v.split(',').map(n => n.trim()).filter(Boolean).map(n => /^(['"]).*\1$/.test(n) || /^[a-zA-Z][a-zA-Z0-9-]*$/.test(n) ? n : `"${n.replaceAll('"', '')}"`).join(', ')
 let pen

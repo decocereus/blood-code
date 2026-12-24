@@ -6,7 +6,7 @@ Opening a busy running subagent thread with hundreds of tool executions and reas
 
 - `subagent-fast-open`: Switching to a 120-tool / 242-item running subagent thread (`e2e-thread-subagent`) renders its final summary in `< 1500 ms` (target `< 500 ms` locally).
 - `compact-wire-opt-in`: `orchestration.subscribeThread` sends `acceptCompactItemBodies: true` so settled reasoning and subagent bodies do not bloat the initial frame.
-- `zero-errors-on-load`: Rendering the full running subagent timeline produces zero `window.hemoErrors` and zero uncaught exceptions.
+- `zero-errors-on-load`: Rendering the full running subagent timeline produces zero `window.bloodCodeErrors` and zero uncaught exceptions.
 
 ## How to get to it (user POV)
 

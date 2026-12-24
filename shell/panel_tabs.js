@@ -1,6 +1,6 @@
 // The panel's tabs under the mouse: dragging, choosing several, closing with the middle button, and rolling when they do not all fit. What happens then is decided in src/panel_tabs.blood.
 import { extra } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), ID = '[data-panel-tab]', tabOf = e => e.target.closest?.(ID), all = () => [...document.querySelectorAll(ID)]
+const app = window.bloodCode, find = s => document.querySelector(s), ID = '[data-panel-tab]', tabOf = e => e.target.closest?.(ID), all = () => [...document.querySelectorAll(ID)]
 const strip = () => find('[data-r="panel-tabs"]')?.closest('[data-slot="scroll-area-viewport"]')
 let held = null, dropped = false
 const clear = () => { for (const t of all()) { t.style.transform = t.style.transition = t.style.zIndex = t.style.position = '' } }

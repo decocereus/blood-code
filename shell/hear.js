@@ -1,6 +1,6 @@
 // The voice page: what only this device knows about languages, and the keys of its small text boxes. What they mean is in src/settings_hear.blood.
 import { extra } from './main.js'
-const app = window.hemo, bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
+const app = window.bloodCode, bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const named = c => { try { return new Intl.DisplayNames([navigator.language], { type: 'language' }).of(c) } catch { return c } }
 const mics = async () => { heard = true; const all = await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? []; app.event('set-mics', '', JSON.stringify(all.filter(d => d.kind === 'audioinput').map(d => ({ id: d.deviceId, name: d.label })))) }
 let heard = false

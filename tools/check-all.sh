@@ -1,5 +1,5 @@
 #!/bin/sh
-# Unified verification & lint gate for Blood Code (hemo).
+# Unified verification & lint gate for Blood Code (blood-code).
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"

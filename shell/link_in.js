@@ -1,6 +1,6 @@
 // Links that open in the browser beside the thread. Whether they do is decided in src/link_in.blood.
 import { extra } from './main.js'
-const app = window.hemo, WHERE = '.chat-markdown a[href],[data-r=chat] a[target=_blank],[data-r=aside] a[target=_blank]'
+const app = window.bloodCode, WHERE = '.chat-markdown a[href],[data-r=chat] a[target=_blank],[data-r=aside] a[target=_blank]'
 let on = false
 extra['link-in'] = v => { on = !!v }
 app.event('linkin-ready')

@@ -1,7 +1,7 @@
 // The page of an MCP app, shown in a thread. It is a stranger's page: it runs in a sandboxed frame without this page's origin,
 // and talks only over a private port its document handed over. What an app may do, and what the reader is asked first, is decided in src/mcp_app.blood.
 import { extra } from './main.js'; import { baseAt } from './link.js'
-const app = window.hemo, VERSION = '2026-01-26', DOC = 't3-mcp-app-document', LOW = 80, FIRST = 320, HIGH = 2000, SOON = 5000, bytesOf = t => new TextEncoder().encode(t)
+const app = window.bloodCode, VERSION = '2026-01-26', DOC = 't3-mcp-app-document', LOW = 80, FIRST = 320, HIGH = 2000, SOON = 5000, bytesOf = t => new TextEncoder().encode(t)
 const is = v => typeof v === 'object' && v !== null && !Array.isArray(v), isId = v => typeof v === 'string' || Number.isFinite(v), full = 'popover' in HTMLElement.prototype
 const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]), make = html => { const t = document.createElement('template'); t.innerHTML = html; return t.content.firstElementChild }
 // A click in the app is not a click in this page: what a page does by itself right after one here is not the reader's wish.

@@ -1,6 +1,6 @@
 // Arranging the sidebar's rows needs the pointer: which lane it is over, and how wide the preview is pulled. src/settings_rowedit.blood decides the rest.
 import { extra } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), root = document.documentElement.style, later = f => setTimeout(f), all = s => [...document.querySelectorAll(s)]
+const app = window.bloodCode, find = s => document.querySelector(s), root = document.documentElement.style, later = f => setTimeout(f), all = s => [...document.querySelectorAll(s)]
 const MIN = 208, stored = () => { const w = parseFloat(localStorage.getItem('chat_thread_sidebar_width')); return w ? Math.max(MIN, w) : 256 }
 const width = w => app.event('set-row-width', String(Math.max(MIN, Math.round(w))))
 Object.assign(extra, {

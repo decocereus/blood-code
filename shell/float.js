@@ -18,7 +18,7 @@ const source = e => {
 const room = c => ({ width: c.clientWidth, height: c.clientHeight })
 const DIRS = { n: 1, s: 2, e: 4, w: 8, ne: 5, nw: 9, se: 6, sw: 10 }
 function callGeom(name, args, outLen) {
-  const x = window.hemo?.exports; if (!x?.[name] || !x.memory) return null
+  const x = window.bloodCode?.exports; if (!x?.[name] || !x.memory) return null
   if (mem !== x.memory) { mem = x.memory; inPtr = 0; outPtr = 0 }
   if (!inPtr) { inPtr = x.blood_alloc(24 * 8, 16) >>> 0; if (!inPtr) return null }
   if (!outPtr) { outPtr = x.blood_alloc(12 * 8, 16) >>> 0; if (!outPtr) return null }
@@ -32,7 +32,7 @@ function lay() {
     const at = c.getBoundingClientRect(), part = q => { const p = [...c.querySelectorAll(q)].find(p => p.getClientRects().length)?.getBoundingClientRect(); return p?.width && p.height ? { left: p.left - at.left, right: p.right - at.left, top: p.top - at.top, bottom: p.bottom - at.top } : null }
     const low = part('[data-chat-composer-stack]') ?? part('[data-chat-composer-surface]'), kept = spots.get(e.dataset.home), size = getComputedStyle(probe), area = room(c)
     const src = grip?.dir ? grip.source : source(e), dc = part('[data-thread-details-card]'), fb = part('[data-thread-find-bar]')
-    const res = callGeom('hemo_float_layout', [
+    const res = callGeom('blood_code_float_layout', [
       area.width, area.height, kept?.width != null ? 1 : 0, kept?.width ?? 0, kept?.at ? 1 : 0, kept?.at?.x ?? 0, kept?.at?.y ?? 0,
       src.width, src.height, matchMedia('(min-width:40rem)').matches ? 48 : 12, parseFloat(size.width), parseFloat(size.minWidth),
       low ? area.height - low.top : 0, dc ? 1 : 0, dc?.left ?? 0, dc?.right ?? 0, dc?.bottom ?? 0,
@@ -55,7 +55,7 @@ function end() {
   const g = grip; if (!g) return null; grip = null; const e = box()
   if (g.dir && e && key(e) === g.key && drawn) {
     const src = source(e), area = room(chat(e))
-    const res = callGeom('hemo_float_settle', [g.dir, drawn.x, drawn.y, drawn.width, drawn.height, g.source.width, g.source.height, src.width, src.height, area.width, area.height], 4)
+    const res = callGeom('blood_code_float_settle', [g.dir, drawn.x, drawn.y, drawn.width, drawn.height, g.source.width, g.source.height, src.width, src.height, area.width, area.height], 4)
     if (res?.code) spots.set(e.dataset.home, { width: res.out[2], at: { x: res.out[0], y: res.out[1] } })
   }
   lay(); return g
@@ -70,7 +70,7 @@ addEventListener('pointerdown', e => {
 addEventListener('pointermove', e => {
   const g = grip, b = box(); if (!g || g.pointerId !== e.pointerId) return; if (!b || key(b) !== g.key) { grip = null; return lay() }
   const area = room(chat(b))
-  const res = callGeom('hemo_float_step', [e.buttons, g.pointerX, g.pointerY, e.clientX, e.clientY, g.moved ? 1 : 0, g.dir, g.frame.x, g.frame.y, g.frame.width, g.frame.height, g.source.width, g.source.height, area.width, area.height], 4)
+  const res = callGeom('blood_code_float_step', [e.buttons, g.pointerX, g.pointerY, e.clientX, e.clientY, g.moved ? 1 : 0, g.dir, g.frame.x, g.frame.y, g.frame.width, g.frame.height, g.source.width, g.source.height, area.width, area.height], 4)
   if (!res || res.code === 0) return; if (res.code === 1) return end()
   g.moved = true; const kept = spots.get(b.dataset.home), o = res.out
   spots.set(b.dataset.home, res.code === 2 ? { width: kept?.width ?? null, at: { x: o[0], y: o[1] } } : { width: o[2], at: { x: o[0], y: o[1] } }); lay()

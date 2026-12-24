@@ -1,6 +1,6 @@
 // Pointing at the page, and starting it again when a change is live. What is asked, shown and sent is in src/graft.blood.
 import { extra } from './main.js'
-const app = window.hemo, KEPT = 'blood:graft', kept = () => { try { return JSON.parse(localStorage.getItem(KEPT)) } catch { return null } }, find = s => document.querySelector(s)
+const app = window.bloodCode, KEPT = 'blood:graft', kept = () => { try { return JSON.parse(localStorage.getItem(KEPT)) } catch { return null } }, find = s => document.querySelector(s)
 const css = new CSSStyleSheet(); document.adoptedStyleSheets.push(css); css.replaceSync(`
 [data-r=graft]{position:fixed;z-index:140;left:50%;top:4rem;translate:-50% 0;max-width:min(36rem,calc(100vw - 2rem));-webkit-app-region:no-drag}
 [data-r=graft]:has([data-graft-box]){position:static;translate:none}[data-graft-box]{z-index:140}

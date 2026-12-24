@@ -1,6 +1,6 @@
 // What "Use in another app" needs from the browser and over HTTP. What to ask, and what is done with it, is in src/mcp_use.blood.
 import { extra } from './main.js'; import { api } from './link.js'
-const app = window.hemo, json = async r => { if (!r.ok) throw Error(`${r.status}`); return r.json() }, post = body => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+const app = window.bloodCode, json = async r => { if (!r.ok) throw Error(`${r.status}`); return r.json() }, post = body => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
 const asks = {
   reach: () => api('/api/connect/reachability', post({})).then(json),
   // Makes a code that works once, for this level and nothing else.

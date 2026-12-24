@@ -1,6 +1,6 @@
 // What Workflows needs from the browser: which part of the page has the keyboard, its keys, what scrolls, and the field a file is typed in. What each does is decided in src/flow*.blood.
 import { extra } from './main.js'; import { api, apiAt } from './link.js'
-const app = window.hemo, page = () => document.querySelector('[data-flow]'), find = s => page()?.querySelector(s), field = e => e.matches('input,textarea,select,[contenteditable=true],[contenteditable=""]')
+const app = window.bloodCode, page = () => document.querySelector('[data-flow]'), find = s => page()?.querySelector(s), field = e => e.matches('input,textarea,select,[contenteditable=true],[contenteditable=""]')
 const LETTERS = '[role=combobox],[role=listbox],[role=menu],[role=menubar],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=grid],[role=tree],[role=treegrid],[role=slider],[role=spinbutton],[role=textbox],[role=searchbox],[role=application]'
 // The list, a page that is read, a control in it or beside it, a field, or elsewhere.
 const areaOf = e => {

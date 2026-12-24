@@ -1,6 +1,6 @@
 // What the review guide of a pull request needs from the browser. Decisions are in src/work_guide.blood.
 import { extra } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), tour = () => find('[data-guide-tour]')
+const app = window.bloodCode, find = s => document.querySelector(s), tour = () => find('[data-guide-tour]')
 // Notes between lines keep to the part of the code one sees, however long its lines are.
 const fit = code => { const n = code.querySelector('[data-gutter],[data-column-number]'); if (!n) return; const all = Math.round(code.clientWidth), own = Math.ceil(n.getBoundingClientRect().width); if (all) for (const [k, v] of [['width', all], ['number-width', own], ['content-width', all - own]]) code.style.setProperty(`--diffs-column-${k}`, `${v}px`) }
 const sizes = new ResizeObserver(all => { for (const e of all) if (e.target.isConnected) fit(e.target) }), seen = new WeakSet()

@@ -16,7 +16,7 @@ const SKIP = 't3code:connect-onboarding-opt-out:v1', skipped = () => { try { ret
 export const skip = id => { const s = skipped(); if (id && !s.includes(id)) localStorage.setItem(SKIP, JSON.stringify({ optOutAccounts: [...s, id] })) }
 const quiet = () => 't3code:host-request-mute-until:' + (clerk?.user?.id ?? '')
 let clerk, state = place ? 'loading' : 'none'
-const tell = () => window.hemo?.event('acct', state, JSON.stringify({ id: clerk?.user?.id ?? '', relay: place?.url ?? '', muted: +(localStorage.getItem(quiet()) ?? 0) || 0, skip: skipped().includes(clerk?.user?.id) })), later = f => setTimeout(f)
+const tell = () => window.bloodCode?.event('acct', state, JSON.stringify({ id: clerk?.user?.id ?? '', relay: place?.url ?? '', muted: +(localStorage.getItem(quiet()) ?? 0) || 0, skip: skipped().includes(clerk?.user?.id) })), later = f => setTimeout(f)
 const script = (path, more = {}) => new Promise((ok, no) => { const s = Object.assign(document.createElement('script'), { src: `https://${place.host}/npm/${path}`, async: true, crossOrigin: 'anonymous', fetchPriority: 'high', onload: ok, onerror: () => { s.remove(); no(Error('T3 Connect sign-in did not load.')) } }); for (const k in more) s.setAttribute(k, more[k]); document.head.append(s) })
 const store = () => window.__clerk_internal_electron?.tokenCache, JWT = '__clerk_client_jwt'
 // The desktop app keeps the sign-in: every request to Clerk carries it, and every answer may bring a newer one.
@@ -55,7 +55,7 @@ function seen({ user }) {
   // Tokens for machines belong to the account they were made for.
   if (id && localStorage.getItem('blood:account') !== id) { localStorage.removeItem('blood:relay'); localStorage.setItem('blood:account', id) }
   // Without an answer from Clerk itself nobody was signed out, so only a sign-out seen here takes machines away.
-  if (before) forget().catch(e => console.warn('hemo', e)).finally(tell); else later(tell)
+  if (before) forget().catch(e => console.warn('blood-code', e)).finally(tell); else later(tell)
 }
 // What a sign-out leaves of the saved machines: nothing opened through T3 Connect, so the next account inherits none.
 async function forget() {
@@ -124,7 +124,7 @@ export const account = () => who ?? ''
 const PAGES = [['mobile-clients', 'Mobile clients', 'smartphone'], ['t3-connect', 'T3 Connect', 'server'], ['t3-chat', 'T3 Chat', 'message-square']]
 const drawn = k => document.querySelector(`[data-r="acct-${k}"]`), shelf = () => document.querySelector('[data-acct-shelf]'), icon = (k, e) => { const i = document.querySelector(`[data-acct-icon="${k}"]`)?.firstElementChild; if (i) e.replaceChildren(i.cloneNode(true)) }
 const custom = () => PAGES.map(([url, label]) => ({
-  url, label, mount: e => { const d = drawn(url); if (d) e.append(d); later(() => window.hemo.event('acct-page', url, 'on')) }, unmount: () => { const d = drawn(url); if (d) shelf()?.append(d); later(() => window.hemo.event('acct-page', url, '')) }, mountIcon: e => icon(url, e), unmountIcon: () => { },
+  url, label, mount: e => { const d = drawn(url); if (d) e.append(d); later(() => window.bloodCode.event('acct-page', url, 'on')) }, unmount: () => { const d = drawn(url); if (d) shelf()?.append(d); later(() => window.bloodCode.event('acct-page', url, '')) }, mountIcon: e => icon(url, e), unmountIcon: () => { },
 }))
 const back = () => { const u = new URL(location.href); if (window.desktopBridge) { u.pathname = '/'; u.search = '' } return u.href }
 // How this window can sign in, in T3's order. First, with a mark, what is likely; then what the service turned on.
@@ -163,7 +163,7 @@ export const acts = {
   acctFace: () => { const e = document.querySelector('[data-acct-face]'); if (face && face !== e) { try { clerk.unmountUserButton(face) } catch { } face = undefined } if (!e || face || state !== 'in') return; face = e; clerk.mountUserButton(e, { appearance: { elements: { avatarBox: 'size-7', userButtonTrigger: 'mb-1! rounded-lg! p-1! hover:bg-sidebar-row-hover!' } }, userProfileProps: { customPages: custom() } }) },
   acctMute: until => localStorage.setItem(quiet(), until),
   // {tag, method, path, body, scopes}: the answer comes back under the same tag.
-  relay: async v => { const q = JSON.parse(v); try { const r = await relay(q.method, q.path, q.body, q.scopes); for (const x of q.path === '/v1/client/host-requests' ? r.requests ?? [] : []) x.code = await matched(x); window.hemo.event('acct-got', q.tag, JSON.stringify(r ?? {})) } catch (e) { later(() => window.hemo.event('acct-no', q.tag, JSON.stringify(e.why ?? { step: 'relay', kind: 'network', detail: e.message ?? String(e) }))) } },
+  relay: async v => { const q = JSON.parse(v); try { const r = await relay(q.method, q.path, q.body, q.scopes); for (const x of q.path === '/v1/client/host-requests' ? r.requests ?? [] : []) x.code = await matched(x); window.bloodCode.event('acct-got', q.tag, JSON.stringify(r ?? {})) } catch (e) { later(() => window.bloodCode.event('acct-no', q.tag, JSON.stringify(e.why ?? { step: 'relay', kind: 'network', detail: e.message ?? String(e) }))) } },
 }
 let recount
-export function start(again) { recount = again; if (!place) return; later(tell); load().catch(e => { console.warn('hemo', e); if (state === 'loading' || state === 'none') { state = 'error'; later(tell) } }) }
+export function start(again) { recount = again; if (!place) return; later(tell); load().catch(e => { console.warn('blood-code', e); if (state === 'loading' || state === 'none') { state = 'error'; later(tell) } }) }

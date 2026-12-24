@@ -1,6 +1,6 @@
 // Quoting a passage of an answer: reads what is selected, places the buttons and the comment box, and marks the passage a quote came from. What they say and what a quote looks like is in src/chat_cite.blood.
 import { extra } from './main.js'
-const app = window.hemo, find = s => document.querySelector(s), all = s => document.querySelectorAll(s), later = f => queueMicrotask(f), node = h => { const t = document.createElement('template'); t.innerHTML = h; return t.content.firstElementChild }
+const app = window.bloodCode, find = s => document.querySelector(s), all = s => document.querySelectorAll(s), later = f => queueMicrotask(f), node = h => { const t = document.createElement('template'); t.innerHTML = h; return t.content.firstElementChild }
 const draft = () => find('[data-input=draft]'), calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches, view = () => ({ width: innerWidth, height: innerHeight })
 const MOST = 8000, answer = id => find(`[data-r="text:${CSS.escape(id)}"], [data-cite-source="${CSS.escape(id)}"]`)
 const pane = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
@@ -217,8 +217,8 @@ addEventListener('pointerdown', e => {
 }, true)
 
 // A chat beside this one gets the quote in its own message box, unsent. That page takes it once it has all its parts.
-window.hemoCite = (to, link) => { const go = n => { if (extra['put-all'] && draft()) app.event('talk-cite-draft', to, link); else if (n) setTimeout(go, 100, n - 1) }; go(100) }
-extra['cite-side'] = v => { const { to, link } = JSON.parse(v), go = n => { const w = [...all('x-chat iframe')].find(f => decodeURIComponent(f.src).endsWith('/' + to))?.contentWindow; if (w?.hemoCite) w.hemoCite(to, link); else if (n) setTimeout(go, 100, n - 1) }; go(150) }
+window.bloodCodeCite = (to, link) => { const go = n => { if (extra['put-all'] && draft()) app.event('talk-cite-draft', to, link); else if (n) setTimeout(go, 100, n - 1) }; go(100) }
+extra['cite-side'] = v => { const { to, link } = JSON.parse(v), go = n => { const w = [...all('x-chat iframe')].find(f => decodeURIComponent(f.src).endsWith('/' + to))?.contentWindow; if (w?.bloodCodeCite) w.bloodCodeCite(to, link); else if (n) setTimeout(go, 100, n - 1) }; go(150) }
 
 // Goes to the passage a quote came from and lets it light up twice.
 const MARK = 't3-assistant-citation', BEAT = 650, HOLD = 1575, FADE = 450, WHOLE = 1.5 * BEAT + HOLD + FADE, INK = '--assistant-citation-highlight-opacity', PEAK = .45

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Strict Blood Code <-> T3 Code parity auditor (prod-only: excludes *_tests.blood, comments, and vendored JS bundles).
-// Usage: node parity-check.mjs <t3code_dir> <hemo_dir> [--json]
+// Usage: node parity-check.mjs <t3code_dir> <blood_code_dir> [--json]
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const [T, O, flag] = process.argv.slice(2);
 if (!T || !O) {
-  console.error('Usage: node parity-check.mjs <t3code_dir> <hemo_dir> [--json]');
+  console.error('Usage: node parity-check.mjs <t3code_dir> <blood_code_dir> [--json]');
   process.exit(2);
 }
 
@@ -40,7 +40,7 @@ function walkTs(dir, out = []) {
   return out;
 }
 
-// Load Hemo production code (strict: no tests, no comments in .blood, no vendored JS)
+// Load Blood Code production code (strict: no tests, no comments in .blood, no vendored JS)
 let prodBlood = '';
 let prodJs = '';
 let prodBloodLines = 0;

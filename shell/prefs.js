@@ -1,6 +1,6 @@
 // Device settings that act in the browser: what the page wears, when Enter sends, the window's title, and sounds and notes about threads. Decisions are in src/settings_live.blood.
 import { extra } from './main.js'; import { warm, want } from './aloud.js'
-const app = window.hemo, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge
+const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge
 let now = {}
 const pace = document.head.appendChild(document.createElement('style'))
 // How this reader's clock writes the 24 hours and a date. "47", "02", "03" and "2001" stand where the numbers go.
@@ -56,7 +56,7 @@ const wake = () => {
   if (loud(now.notificationMode)) for (const k of ['note-done', 'note-input']) load(k).catch(() => {})
   if (tactileMode() !== 'off') for (const k of ['tactile-dispatch', 'tactile-approval', 'tactile-done']) load(k).catch(() => {})
 }
-const ring = async k => { if (ear?.state !== 'running') return; try { const b = await load('note-' + k); if (!loud(now.notificationMode) || ear.state !== 'running' || ear.currentTime < (playing[k] ?? 0)) return; const s = ear.createBufferSource(); s.buffer = b; s.connect(ear.destination); s.start(); playing[k] = ear.currentTime + b.duration; window.hemoRang = k } catch { } }
+const ring = async k => { if (ear?.state !== 'running') return; try { const b = await load('note-' + k); if (!loud(now.notificationMode) || ear.state !== 'running' || ear.currentTime < (playing[k] ?? 0)) return; const s = ear.createBufferSource(); s.buffer = b; s.connect(ear.destination); s.start(); playing[k] = ear.currentTime + b.duration; window.bloodCodeRang = k } catch { } }
 let mode = null
 const modes = () => {
   const m = now.notificationMode ?? 'off', wantsAudio = loud(m) || tactileMode() !== 'off'

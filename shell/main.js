@@ -1,6 +1,6 @@
 import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
-const errors = window.hemoErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
+const errors = window.bloodCodeErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 let scCache = null
 const draft = () => find('[data-input=draft]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
@@ -53,7 +53,7 @@ const old = path => request(path, '', 'GET')
 let ws, canvas, code = ''
 async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
 const on = {
-  E: e => { errors.push(e); console.warn('hemo', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
+  E: e => { errors.push(e); console.warn('blood-code', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
   C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) extra[k](v); else early?.push([k, v]) }, T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
@@ -61,14 +61,14 @@ const on = {
 // Kick off EVERY independent boot fetch, IPC, discovery, and WebSocket handshake in parallel at t=0.
 const front = page.front.name
 const wasmPromise = WebAssembly.compileStreaming
-  ? WebAssembly.compileStreaming(fetch('./hemo.wasm')).catch(async () => WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer()))
-  : WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer())
+  ? WebAssembly.compileStreaming(fetch('./blood-code.wasm')).catch(async () => WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer()))
+  : WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer())
 const servedPromise = served()
 const initialSettingsPromise = window.desktopBridge?.getClientSettings?.().catch(() => null) ?? Promise.resolve(null)
 const marksPromise = fetch('./marks.svg').then(r => r.ok ? r.text() : '').catch(() => '')
 const guestPromise = front === 'guest' ? import('./guest.js') : Promise.resolve(undefined)
 
-// Eagerly discover machines & pre-open the WebSocket while hemo.wasm downloads and compiles!
+// Eagerly discover machines & pre-open the WebSocket while blood-code.wasm downloads and compiles!
 const hintSeat = place()
 let preConnect = null
 if (!front) {
@@ -104,10 +104,10 @@ on.dead = e => {
   const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
   setTimeout(async () => {
     root.replaceChildren(); extra['front-reload'] = () => location.reload()
-    app = window.hemo = await boot(wasm, { root, send: () => { }, on: { ...on, dead: undefined } }); app.event('front', 'broken', JSON.stringify({ why: 'Blood Code stopped because of an error.', report, usual: String(bridge?.isCustomFrontend?.() === true), kept: String(!!(text && id)) }))
+    app = window.bloodCode = await boot(wasm, { root, send: () => { }, on: { ...on, dead: undefined } }); app.event('front', 'broken', JSON.stringify({ why: 'Blood Code stopped because of an error.', report, usual: String(bridge?.isCustomFrontend?.() === true), kept: String(!!(text && id)) }))
   })
 }
-app = window.hemo = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
+app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
 const stick = f => { const end = near(); f(); if (end) bottom() }
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 let firstLook = true
@@ -185,7 +185,7 @@ async function connect() {
         if (!at) return
         mine = at
         if (st.at === at && st.ws && !st.closed) {
-          app.event('conn-try', mine.id); adopt(st.ws); app.event('panel-server', '', window.hemoServer)
+          app.event('conn-try', mine.id); adopt(st.ws); app.event('panel-server', '', window.bloodCodeServer)
           if (st.opened || st.ws.readyState === 1) {
             clearTimeout(st.slow); onSocketReady(st.ws, mine)
             if (st.earlyFrames.length) stick(() => { for (const d of st.earlyFrames) if (ws === st.ws) app.frame(d) })
@@ -198,7 +198,7 @@ async function connect() {
       }
     }
     if (!mine) { await pick(); if (!at) return; mine = at }
-    app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
+    app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.bloodCodeServer)
     s.onopen = () => { clearTimeout(slow); onSocketReady(s, mine) }
   } catch (e) { if (at !== mine) return; on.E(String(e)); if (e.why?.url) app.event('place-failed-url', at?.id ?? '', e.why.url); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
@@ -208,7 +208,7 @@ let wsGen = 0, wsCleanup = null
 function adopt(s) {
   wsCleanup?.()
   const gen = ++wsGen
-  ws = s; s.up ||= s.readyState === 1; sit(s.url); window.hemoServer = new URL(s.url).origin.replace(/^ws/, 'http')
+  ws = s; s.up ||= s.readyState === 1; sit(s.url); window.bloodCodeServer = new URL(s.url).origin.replace(/^ws/, 'http')
   let q = [], raf = 0, hiddenTimer = 0
   const cancel = () => {
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
@@ -251,7 +251,7 @@ function adopt(s) {
 async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); location.reload() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
 addEventListener('online', () => app.event('conn-net', '', 'on')); addEventListener('offline', () => app.event('conn-net', '', 'off')); if (!navigator.onLine) app.event('conn-net', '', 'off')
 document.addEventListener('visibilitychange', () => { if (!document.hidden) app.event('conn-wake') }); window.desktopBridge?.onSystemResume?.(() => app.event('conn-wake'))
-hello.push(look, () => app.event('panel-server', '', window.hemoServer ?? ''))
+hello.push(look, () => app.event('panel-server', '', window.bloodCodeServer ?? ''))
 if (front) { for (const f of ['talk', 'media', 'chat_page']) import(`./${f}.js`); fetch('./panel_icons.svg').then(r => r.text()).then(t => { const e = document.createElement('div'); e.innerHTML = t; e.firstElementChild.style.position = 'absolute'; document.body.append(e.firstElementChild) }).catch(() => {}); page.open({ pair, extra }) } else {
 connect()
 const core = Promise.allSettled([
