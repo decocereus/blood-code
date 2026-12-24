@@ -1,12 +1,12 @@
 // What only the browser knows about the conversation: which text is cut off, and where a running command's output is scrolled to.
-import { art } from './icon_art.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
+import { beyond } from './main.js'; import { art } from './icon_art.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
 const all = s => document.querySelectorAll(s)
 // Output stays at its end while the reader is there.
 const left = new WeakSet(), high = new WeakMap(), SLACK = 8
 document.addEventListener('scroll', e => { const o = e.target; if (o.dataset?.echo === undefined || o.clientHeight !== high.get(o)) return; if (o.scrollHeight - o.scrollTop - o.clientHeight <= SLACK) left.delete(o); else left.add(o) }, true)
 const heights = new ResizeObserver(() => soon())
-let due = 0
-const soon = () => { due ||= requestAnimationFrame(() => { due = 0; measure() }) }
+let due = 0, whole = false
+const soon = () => { whole = true; later() }, later = () => { due ||= requestAnimationFrame(() => { due = 0; if (whole || card) { whole = false; measure() } else { clocks(); moves() } }) }
 const watch = new WeakSet(), seen = e => { if (!watch.has(e)) { watch.add(e); heights.observe(e) } }
 function measure() {
   for (const o of all('[data-echo]')) {
@@ -18,7 +18,7 @@ function measure() {
   clocks(); moves(); if (card) { const t = onRow.isConnected && onRow.querySelector(':scope > [data-card-of]'); if (t) fillCard(t); else uncard() }
   for (const l of all('[data-thread-now-line]')) { const t = l.children[1]; if (t) { seen(t); l.toggleAttribute('data-text-cut-off', t.scrollWidth > t.clientWidth) } }
 }
-new MutationObserver(soon).observe(document.body, { childList: true, subtree: true, characterData: true }); addEventListener('resize', soon); soon()
+new MutationObserver(l => beyond(l) ? soon() : later()).observe(document.body, { childList: true, subtree: true, characterData: true }); addEventListener('resize', soon); soon()
 // The grip under output makes it taller or lower: by pointer, by arrow keys, and back with a double click or Enter.
 const least = o => 16 + o.offsetHeight - o.clientHeight, most = () => Math.min(640, Math.floor(innerHeight * 0.6))
 const size = (o, h) => { o.style.height = h === undefined ? '' : `${Math.max(least(o), Math.min(most(), h))}px`; o.style.maxHeight = h === undefined ? '' : '60dvh'; soon() }

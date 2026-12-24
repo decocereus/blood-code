@@ -1,5 +1,5 @@
 // What a folder's git needs from the browser: the keys and the focus of its dialogs, the running seconds, and a fresh look when the window comes back. Decisions are in src/git*.blood.
-import { extra } from './main.js'
+import { extra, beyond } from './main.js'
 import('./guide.js'); import('./cite.js'); import('./follow.js'); import('./work_focus.js')
 const app = window.bloodCode, find = (s, e = document) => e.querySelector(s)
 const dialog = () => find('[data-r=layer] [data-git-dialog] :is([role=dialog],[role=alertdialog])')
@@ -27,7 +27,8 @@ let open = false, ticking
 const tick = () => { const e = find('[data-git-since]'); if (!e) { clearInterval(ticking); ticking = undefined; return } const n = Math.max(0, Math.floor((Date.now() - e.dataset.gitSince) / 1000)), t = n < 60 ? `${n}s` : `${Math.floor(n / 60)}m ${n % 60}s`; if (e.textContent !== t) e.textContent = t }
 // The wizard grows and shrinks with its step.
 const tall = new ResizeObserver(l => { for (const x of l) { const b = x.target.parentElement; if (b) b.style.height = `${x.target.offsetHeight}px` } })
-new MutationObserver(() => {
+new MutationObserver(list => {
+  if (!beyond(list)) return
   const d = dialog(), b = find('[data-git-tall]>div')
   if (b && !b.dataset.seen) { b.dataset.seen = ''; tall.observe(b) }
   if (d && !open) { open = true; requestAnimationFrame(() => { const n = dialog(); if (n && !n.contains(document.activeElement)) (stops(n)[0] ?? n).focus({ preventScroll: true }) }) }

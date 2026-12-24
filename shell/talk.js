@@ -1,5 +1,5 @@
 // What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
-import { extra, hello } from './main.js'
+import { extra, hello, beyond } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), box = () => find('[data-input=draft]')
 let scCache = null
 const rows = () => find('[data-r=rows]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
@@ -59,7 +59,7 @@ const syncWatch = () => {
 }
 // Only what is in the conversation, the message box or the map, or brings one of them, moves what is looked at here. The list of threads does not, and of a panel `sizes` hears.
 const ours = all => { const own = [rows(), box(), find('[data-r=map]')].filter(Boolean); let was; return all.some(({ target: t }) => t !== was && own.some(e => e.contains(was = t) || t.contains(e))) }
-new MutationObserver(all => { if (!watchDue && (base !== extra.base() || ours(all))) watchDue = requestAnimationFrame(syncWatch) }).observe(document.body, { childList: true, subtree: true })
+new MutationObserver(all => { if (!watchDue && beyond(all) && (base !== extra.base() || ours(all))) watchDue = requestAnimationFrame(syncWatch) }).observe(document.body, { childList: true, subtree: true })
 // An All agents scroll never changes the geometry of the hidden transcript.
 document.addEventListener('scroll', e => { if (!e.target.hasAttribute?.('data-fleet-scroll')) soon() }, true); addEventListener('resize', soon)
 for (const k of ['wheel', 'touchmove']) document.addEventListener(k, e => { if (rows()?.contains(e.target)) { moved = true; soon(); if (e.deltaY < 0 && scroller()?.scrollTop <= 1) app.event('talk-older') } }, { passive: true, capture: true })

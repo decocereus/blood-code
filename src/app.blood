@@ -24,6 +24,8 @@ pub struct App {
     update: Update, load: Load, places: Places, peers: Peers, map: MapUi, routing: Routing
     frame_key: str, aside_dirty: bool, aside_min: i64, aside_shown: bool
     side_stale: Vec<str>, side_slots: Map<str, (u64, Shelf, str)>
+    /// While one is drawn: only rows of the list changed, so what costs more and shows none of them is left alone. `folds` when only what is folded in the list changed. `loud` when something else was heard since the last time.
+    calm: bool, folds: bool, loud: bool
     warm: Warm
     /// The conversation may have other rows than those drawn last. Set by everything that happens but the clock and the message box.
     rows_dirty: bool
@@ -38,7 +40,7 @@ pub fn App.new() -> App {
         dom: Dom.new(), nonce: "", next: 0, shell: 0, sub: 0, vcs: 0, launch: 0, heard: 0, pinged: 0, lost: false,
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
-        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_min: -1, aside_shown: false, side_stale: [], side_slots: Map.new(),
+        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_min: -1, aside_shown: false, side_stale: [], side_slots: Map.new(), calm: false, folds: false, loud: false,
         warm: Warm.default(), rows_dirty: true, rows_again: false, rows_were: [], rows_end: "",
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), shader: "", now: 0, zone: 0, list_old: true, stale: [], blood: true, red_blood: false, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), graft: Graft.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), reserve: Reserve.new(), connect: Connect.new(), comp: Comp.new(),
     }
@@ -312,6 +314,10 @@ priv fn flip(mut list: Vec<str>, key: str) {
 pub fn App.say(mut s: App, what: str) { s.notice = what.clone(); s.notice_until = s.now + 8000 }
 
 pub fn App.event(mut s: App, name: str, id: str, value: str) {
+    // These only keep something for later. The first comes before every click, so it must cost nothing.
+    if name == "at" || name == "fleet-over" { let _ = s.kit_event(name, id, value); return }
+    if s.fleet_only(name) { let _ = s.fleet_event(name, id, value); s.fleet_paint(); return }
+    let folds = (name == "fold-group" || name == "fold-shelf") && !s.list_old
     match name {
         "open" => s.select(id),
         "astray" => { s.menus.astray = Astray { on: true, far: true, why: "" } },
@@ -365,7 +371,11 @@ pub fn App.event(mut s: App, name: str, id: str, value: str) {
     if !one_of("draft talk-seen talk-over talk-map-hot talk-map-on talk-box talk-cite-note talk-later", name) { s.aside_dirty = true }
     // Both come with every key that is typed, and the conversation shows nothing of the message box.
     if name != "draft" && name != "menus-caret" { s.rows_changed() }
+    s.calm = folds
+    s.folds = folds
     s.render()
+    s.calm = false
+    s.folds = false
 }
 
 /// Once a second: running clocks move, and a silent socket is given up.
@@ -429,11 +439,23 @@ priv fn App.rows_changed(mut s: App) { s.rows_dirty = true; s.rows_again = true 
 // What the server said
 
 pub fn App.frame(mut s: App, data: [u8]) fails { std.json.Bad } {
+    s.hear(data)?
+    s.show()
+}
+
+/// Takes in what the server said and draws nothing yet: what comes together is drawn together, by `show`.
+pub fn App.hear(mut s: App, data: [u8]) fails { std.json.Bad } {
     s.heard = s.now
     let c = std.json.Cursor.new(data)
     if c.kind()? is .Array { while c.next_elem()? is .Some(m) { s.message(m)? } } else { s.message(c)? }
     s.route_flush()?
+}
+
+pub fn App.show(mut s: App) {
+    s.calm = !s.loud
+    s.loud = false
     s.render()
+    s.calm = false
 }
 
 /// Hands on what was answered about pull requests, by their own machine or by one in its place. Handing one on can bring another.
@@ -459,6 +481,8 @@ pub fn App.route_flush(mut s: App) fails { std.json.Bad } {
 priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
     let tag = m.str_or("_tag", "")?
     let of = m.str_or("requestId", "")?
+    let was = s.loud
+    s.loud = true
     if !(tag == "Chunk" && of == "${s.sub}") { s.aside_dirty = true }
     // What comes of the open thread says itself whether it changed anything.
     if tag == "Exit" || (tag == "Chunk" && of != "${s.sub}") { s.rows_changed() }
@@ -524,13 +548,16 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
         while values.next_elem()? is .Some(v) { s.answer(kind, v)? }
         return
     }
+    let calm = true
     while values.next_elem()? is .Some(v) {
-        if of == "${s.shell}" { s.on_shell(v)? } else if of == "${s.sub}" {
+        if of == "${s.shell}" { if !s.on_shell(v)? { calm = false } } else if of == "${s.sub}" {
+            if v.str_or("kind", "")? != "text-delta" { calm = false }
             // The present goes on behind the past: news lands in it, and the page stays where the reader is.
             s.sync_heard()
             s.on_thread(v)?
-        } else if of == "${s.vcs}" { s.on_branch(v)? }
+        } else { calm = false; if of == "${s.vcs}" { s.on_branch(v)? } }
     }
+    if calm { s.loud = was }
 }
 
 /// What the server is and can do. It is large, so it comes once, at the head of the stream menus_acts follows.
@@ -599,7 +626,8 @@ priv fn App.put_project(mut s: App, p: Project) {
     if at == std.u64.MAX { s.projects.push(p.clone()) } else { let new = p.clone(); new.keep(s.projects[at]); s.projects[at] = move new }
 }
 
-priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+/// True when at most one row of the list has to be drawn for it.
+priv fn App.on_shell(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
     let kind = v.str_or("kind", "")?
     if kind == "thread.patched" {
         let id = v.str_or("threadId", "")?
@@ -610,7 +638,7 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
             let safe_keys = raw_patch.trim().starts_with("{")
             if safe_keys {
                 for (k, _) in json_each(raw_patch) {
-                    if !one_of("title titleRegeneration lastTitleRegeneration status activeRunId branch lastVisitedAt latestRunStartedAt latestRunCompletedAt latestRunRequestedAt updatedAt", k) {
+                    if !one_of("title titleRegeneration lastTitleRegeneration status activeRunId branch lastVisitedAt latestRunStartedAt latestRunCompletedAt latestRunRequestedAt updatedAt itemCount activityRunStatus activityRunStartedAt latestRunQuiet", k) {
                         safe_keys = false
                         break
                     }
@@ -621,18 +649,25 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
             let b_act = s.threads[i].active_at()
             let b_wrk = s.threads[i].at_work()
             let b_sh = s.threads[i].shelf(s.now)
+            let b_look = status_look(s.threads[i]).0
+            let b_state = (s.threads[i].status.clone(), s.threads[i].started)
             s.put_thread(id.clone(), std.json.Cursor.new(raw_patch))?
             if s.threads[i].title != b_title { s.thread_links_invalidate(id.clone()) }
             if !s.menus.retitles.waits.is_empty() { s.retitle_look() }
             let same_shelf = match (b_sh, s.threads[i].shelf(s.now)) { (.Pinned, .Pinned) => true, (.Active, .Active) => true, (.Snoozed, .Snoozed) => true, (.Settled, .Settled) => true, (.Hidden, .Hidden) => true, _ => false }
-            if safe_keys && b_grp.is_empty() && s.threads[i].group.is_empty() && same_shelf && s.threads[i].active_at() == b_act && s.threads[i].at_work() == b_wrk && !s.pages.settings.live.working && !s.pages.settings.live.folders && s.search.trim().is_empty() && s.dom.has("side:$id") {
-                s.side_dirty_row(id.clone())
+            // The heading of its group, its folder and the places of the others only change with how it stands.
+            let same = safe_keys && s.threads[i].group == b_grp && same_shelf && s.threads[i].active_at() == b_act && s.threads[i].at_work() == b_wrk && s.search.trim().is_empty()
+            let still = same && s.threads[i].status == b_state.0 && s.threads[i].started == b_state.1 && status_look(s.threads[i]).0 == b_look
+            let alone = same && b_grp.is_empty() && !s.pages.settings.live.working && !s.pages.settings.live.folders
+            let shown = s.dom.has("side:$id")
+            if still || (alone && shown) {
+                if shown { s.side_dirty_row(id.clone()) }
                 if id == s.open { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }
-                return
+                return true
             }
         }
         s.list_old = true
-        return
+        return false
     }
     s.list_old = true
     match kind {
@@ -640,7 +675,7 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
             s.connect.hello.told = true
             let snap = v.field("snapshot")?
             // A second snapshot only adds which repository each project is. It lists no threads.
-            if v.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { s.work_homes(v)?; return }
+            if v.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { s.work_homes(v)?; return false }
             s.projects.retain { p => !p.host.is_empty() }
             s.threads.retain { t => !t.host.is_empty() }
             s.window_list(snap)?
@@ -672,6 +707,7 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
         },
         _ => {},
     }
+    false
 }
 
 /// A new page starts on a draft with the settings of the thread used last.

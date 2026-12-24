@@ -48,6 +48,8 @@ function fit(c, w, h) {
 let at2, ink, ratio = 0
 function draw(t) {
   const c = canvas(), list = scroller(); if (!c || !list || document.hidden) { running = false; return }
+  // Everything that changed since the last frame is measured once, here.
+  if (dirty) lay()
   // Do not let an expensive frame leave a trail of obsolete scroll positions.
   // The compositor continues to scroll the overscanned layer in the meantime.
   if (gpu?.queued >= 2) { requestAnimationFrame(draw); return }
@@ -111,15 +113,15 @@ function lay() {
 export async function wake() {
   if (!canvas()) return
   if (!gpu && !plain) { opening ??= open().catch(e => { console.warn('fleet', e); return null }).finally(() => { opening = null }); gpu = await opening; if (!gpu) plain = true; if (!canvas()) return }
-  if (dirty) lay()
   if (!running && !document.hidden) { running = true; last = document.timeline.currentTime ?? performance.now(); requestAnimationFrame(draw) }
 }
 // An agent that moves to another set keeps the focus it had.
 let held = ''; const row = key => [...document.querySelectorAll('[data-fleet-key]')].find(e => e.dataset.fleetKey === key)
 const again = () => { dirty = true; wake() }, sizes = new ResizeObserver(again); let watched
 // While the reader is further down, or points into the list, no line changes places. A pointer that lay still for half a minute is not pointing.
-let eyes = '', moved = -1e9, inside = false
-const look = () => { const now = scroller()?.scrollTop > 60 || (inside && performance.now() - moved < 30000) || !!document.activeElement?.closest?.('.f-write,.f-form') ? '1' : ''; if (canvas() && now !== eyes) { eyes = now; app.event('fleet-eyes', '', now) } }
+// How far down is kept from the scroll itself: asking the list right after it changed would lay the page out once more.
+let eyes = '', moved = -1e9, inside = false, down = false
+const look = () => { const now = down || (inside && performance.now() - moved < 30000) || !!document.activeElement?.closest?.('.f-write,.f-form') ? '1' : ''; if (canvas() && now !== eyes) { eyes = now; app.event('fleet-eyes', '', now) } }
 document.addEventListener('pointermove', e => { if (!canvas()) return; moved = performance.now(); inside = !!e.target.closest?.('.f-col'); look() }, { passive: true })
 doc.addEventListener('pointerleave', () => { inside = false; look() })
 // Blood decides whether an agent is working. The browser owns one looping
@@ -146,7 +148,7 @@ Object.assign(extra, {
   'fleet-ambience': v => { requested = v === 'play'; playAmbience() },
   fleetDial: id => { dial(id) }, fleetHang: hang, fleetSend: v => { const i = v.indexOf('\n'), s = socks.get(v.slice(0, i)); if (s?.readyState === 1) s.send(v.slice(i + 1)) },
   fleetWake: v => {
-    const c = canvas(); if (c && c !== watched) { sizes.disconnect(); sizes.observe(scroller()); watched = c; sizes.observe(find('.f-col')); laid = new Map(); eyes = ''; scroller().addEventListener('scroll', () => { was.view = scroller()?.scrollTop ?? 0; look(); wake() }, { passive: true }) }
+    const c = canvas(); if (c && c !== watched) { sizes.disconnect(); sizes.observe(scroller()); watched = c; sizes.observe(find('.f-col')); laid = new Map(); eyes = ''; down = scroller().scrollTop > 60; scroller().addEventListener('scroll', () => { was.view = scroller()?.scrollTop ?? 0; down = was.view > 60; look(); wake() }, { passive: true }) }
     if (v) { dirty = true; if (held && document.activeElement === document.body) requestAnimationFrame(() => document.activeElement === document.body && row(held)?.querySelector('h3 button')?.focus({ preventScroll: true })) }
     look(); queueMicrotask(wake)
   },

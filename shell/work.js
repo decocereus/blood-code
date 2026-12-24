@@ -1,5 +1,5 @@
 // What pull requests and issues need from the browser. Decisions are in src/work*.blood.
-import { extra, hello } from './main.js'
+import { extra, hello, beyond } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), all = (s, e = document) => [...e.querySelectorAll(s)]
 const at = e => { const r = e.getBoundingClientRect(); app.event('at', '', [Math.round(r.x), Math.round(r.y), Math.ceil(r.right) - Math.round(r.x), Math.round(r.height), innerWidth, innerHeight].join(' ')) }
 const menus = () => all('[data-r=layer] [data-work-menu]'), rows = m => all('[role^=menuitem]:not([data-disabled])', m).filter(e => e.closest('[data-work-menu]') === m)
@@ -226,6 +226,7 @@ const flushWork = () => {
   }
 }
 new MutationObserver(list => {
+  if (!beyond(list)) return
   for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) workAdded.push(n)
   workDue ||= requestAnimationFrame(flushWork)
 }).observe(document.body, { childList: true, subtree: true })

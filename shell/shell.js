@@ -60,9 +60,12 @@ export async function boot(wasm, { root, send, on = {} }) {
     return true
   }
   const timed = f => { const t = performance.now(), r = f(); drain(); const d = performance.now() - t; stats.frames++; stats.ms += d; stats.max = Math.max(stats.max, d); return r }
-  return {
+  const api = {
     stats, nodes, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.blood_code_start, nonce)), tick: () => timed(() => x.blood_code_tick(h, Date.now(), -new Date().getTimezoneOffset())),
     event: (name, id = '', value = '') => timed(() => give(x.blood_code_event, `${name}\n${id}\n${value}`)),
+    // Several that came together are taken in one after another and drawn once.
+    frames: list => { if (list.length === 1) return api.frame(list[0]); if (!dead) timed(() => { for (const s of list) if (!give(x.blood_code_hear, s)) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)); x.blood_code_show(h) }) },
     frame: s => { if (!dead && !timed(() => give(x.blood_code_frame, s))) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)) },
   }
+  return api
 }

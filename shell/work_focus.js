@@ -1,4 +1,5 @@
 // Where the keyboard is on the pages of pull requests and issues.
+import { beyond } from './main.js'
 const find = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)]
 // The keyboard goes where the reader goes, as T3 Code moves it: into the search when the page of pull requests opens, and into what a row or a tab opened beside it.
 // A part of the page the reader comes back to has the keyboard where it was. Any key or press before that keeps it where it is.
@@ -24,4 +25,4 @@ const follow = () => {
   if (last && !last.isConnected && document.activeElement === document.body) { last = undefined; if (now && s === side) { const name = among; enter(() => name === 'panel' ? beside() : find(`[data-r=work-list] [data-workspace-area=${name}]`)) } }
   if (s !== side) { side = s; if (s && performance.now() - acted < 1500) enter(beside) }
 }
-new MutationObserver(follow).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label'] })
+new MutationObserver(l => { if (beyond(l)) follow() }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label'] })

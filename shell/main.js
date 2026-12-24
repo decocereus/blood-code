@@ -131,6 +131,8 @@ if (isServed) app.event('talk-paths', '1', '')
 app.tick(); await look()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
 setInterval(() => stick(app.tick), 1000)
+/** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
+export function beyond(records) { let was, at; for (const { target: t } of records) { if (t === was) continue; was = t; at = (t.nodeType === 1 ? t : t.parentElement)?.closest('[data-r=list],[data-r=fleet]'); if (!at) return true } return false }
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
 const layer = () => find('[data-r=layer]')?.firstElementChild
@@ -219,7 +221,7 @@ function adopt(s) {
     cancel()
     if (ws !== s || gen !== wsGen || !q.length) { q = []; return }
     const batch = q; q = []
-    stick(() => { for (const d of batch) if (ws === s && gen === wsGen) app.frame(d) })
+    stick(() => app.frames(batch))
     if (q.length && ws === s && gen === wsGen) schedule()
   }
   const schedule = () => {

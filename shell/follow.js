@@ -1,5 +1,5 @@
 // Links in messages, descriptions and comments. Where one leads is decided in src/work_follow.blood; here is only what needs the browser.
-import { extra } from './main.js'
+import { extra, beyond } from './main.js'
 const app = window.bloodCode, find = (s, e = document) => e.querySelector(s)
 const TEXT = '.chat-markdown a[href], a[data-slot=inline-button][target=_blank]'
 const web = a => a && !a.dataset.act && /^https?:/i.test(a.getAttribute('href') ?? '') ? a.getAttribute('href') : ''
@@ -49,7 +49,7 @@ const back = () => {
   const step = () => { if (mine !== run || stop || w.workOf !== of || !w.isConnected || performance.now() - start > 2500) return; if (Math.abs(w.scrollTop - to) > 1) w.scrollTop = to; requestAnimationFrame(step) }
   requestAnimationFrame(step)
 }
-new MutationObserver(back).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-work-of'] })
+new MutationObserver(l => { if (beyond(l)) back() }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-work-of'] })
 document.addEventListener('scroll', e => { const w = e.target; if (w.dataset?.workOf && w.workOf === w.dataset.workOf) tops.set(w.workOf, w.scrollTop) }, true)
 extra.followTo = q => {
   led = performance.now()

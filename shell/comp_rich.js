@@ -1,6 +1,6 @@
 // Ties T3 Code's editor (comp_pen.js) to the page: it takes the message box over as soon as there is one, asks Blood what chips
 // and code look like (src/comp_rich.blood), and is what every other script reads and writes the draft through.
-import { mount } from './comp_pen.js'; import { extra, hello } from './main.js'
+import { mount } from './comp_pen.js'; import { extra, hello, beyond } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), MIME = 'web application/x-t3-context-fragment+json'
 let mode = 'rich', offer = { skills: [], models: [] }, turned = '', plain = 0, brought = '', linked = '', copied = '', inks = 0, fresh = 0
 const waits = new Map(), layer = () => !!find('[data-r=layer]')?.firstElementChild
@@ -38,6 +38,6 @@ Object.assign(extra, {
 addEventListener('keydown', e => { if (e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyV') plain = Date.now() }, true)
 /** True when what is pasted came from a message, with its records. */
 export const carries = d => !!d.getData(MIME) || /data-t3-context-fragment=/.test(d.getData('text/html'))
-new MutationObserver(() => { if (find('[data-input=draft]:not([data-composer-rich-text][data-testid])')) pen() }).observe(document.getElementById('root'), { childList: true, subtree: true })
+new MutationObserver(l => { if (beyond(l) && find('[data-input=draft]:not([data-composer-rich-text][data-testid])')) pen() }).observe(document.getElementById('root'), { childList: true, subtree: true })
 const here = () => app.event('pen-here'); hello.push(here); pen(); here()
 // Words pasted while nothing has the keyboard go into the code block the text ends with.

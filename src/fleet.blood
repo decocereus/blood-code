@@ -13,7 +13,7 @@ pub struct Tale { stamp: str, at: i64, said: str }
 pub struct Soul { key: str, link: u64, at: u64, set: u64, first: i64, since: i64, nest: str, host: str }
 
 /// A group of threads on the page: one of the reader's own, or the threads of a project that are in none. `cold` when nothing happened in it for two weeks.
-pub struct Nest { key: str, name: str, mark: Icon, link: u64, asks: bool, need: u64, busy: u64, help: u64, fresh: u64, all: u64, late: i64, cold: bool }
+pub struct Nest { key: str, name: str, mark: Icon, link: u64, asks: bool, need: u64, busy: u64, help: u64, fresh: u64, all: u64, late: i64, cold: bool, from: u64, to: u64 }
 
 pub struct Fleet {
     /// True once shell/fleet.js is there to open sockets.
@@ -91,16 +91,19 @@ priv fn helper_asks(threads: Vec<Thread>, t: Thread) -> bool { t.relation == "su
 /// The threads of one machine that have a place, and the helpers at work for them. A thread whose helpers work is at work itself.
 priv fn gather_from(threads: Vec<Thread>, link: u64, place: str, now: i64, mut out: Vec<Soul>, mut help: Vec<Soul>) {
     let hosts: Map<str, i64> = Map.new()
+    // Where each thread is, once there is a helper that asks for it. The first of two with one name counts.
+    let spot: Map<str, u64> = Map.new()
     for i in 0..threads.len() {
         let t: view Thread = threads[i]
         if (link == std.u64.MAX && !t.host.is_empty()) || t.relation != "subagent" || t.archived || t.parent.is_empty() || !(helper_asks(threads, t) || t.mood() is .Working || t.mood() is .Connecting || t.mood() is .Waiting) { continue }
         // A helper of a helper stands with the thread that began it all.
         let up = t.parent.clone()
         let host = ""
+        if spot.is_empty() { let n = threads.len(); while n > 0 { n -= 1; spot.insert(threads[n].id.clone(), n) } }
         for _turn in 0..6 {
-            let found = false
-            for k in threads { if k.id == up { found = true; if k.relation == "subagent" && !k.parent.is_empty() { up = k.parent.clone() } else { host = k.id.clone() }; break } }
-            if !found || !host.is_empty() { break }
+            let .Some(at) = spot.lookup(up) else { break }
+            let k: view Thread = threads[at]
+            if k.relation == "subagent" && !k.parent.is_empty() { up = k.parent.clone() } else { host = k.id.clone(); break }
         }
         if host.is_empty() { continue }
         let o = soul_of(t, if asks_now(t) { 0 } else { 1 }, link, i, place)
@@ -133,7 +136,7 @@ pub fn App.gather(mut s: App) -> Vec<Soul> {
     let nests: Vec<Nest> = []
     let at: Map<str, u64> = Map.new()
     for o in out {
-        let t = s.soul_thread(o)
+        let t: view Thread = s.soul_view(o)
         let n = at.lookup(o.nest) ?? nests.len()
         if n == nests.len() {
             at.insert(o.nest.clone(), n)
@@ -141,9 +144,10 @@ pub fn App.gather(mut s: App) -> Vec<Soul> {
             let mark = Icon.none()
             if t.group.is_empty() {
                 name = "No project"
-                for p in if o.link == std.u64.MAX { s.projects } else { s.fleet.links[o.link].projects } { if p.id == t.project { name = p.title.clone(); mark = p.icon.clone() } }
+                let list: view Vec<Project> = s.soul_projects(o.link)
+                for i in 0..list.len() { if list[i].id == t.project { name = list[i].title.clone(); mark = list[i].icon.clone() } }
             }
-            nests.push(Nest { key: o.nest.clone(), name, mark, link: o.link, asks: false, need: 0, busy: 0, help: 0, fresh: 0, all: 0, late: 0, cold: false })
+            nests.push(Nest { key: o.nest.clone(), name, mark, link: o.link, asks: false, need: 0, busy: 0, help: 0, fresh: 0, all: 0, late: 0, cold: false, from: 0, to: 0 })
         }
         if !t.group_icon.kind.is_empty() { nests[n].mark = t.group_icon.clone() }
         nests[n].all += 1
@@ -151,13 +155,28 @@ pub fn App.gather(mut s: App) -> Vec<Soul> {
         let late = t.active_at()
         if late > nests[n].late { nests[n].late = late }
     }
-    for h in help { for o in out { if o.key == h.host { let n = at.lookup(o.nest) ?? 0; if h.set == 0 { nests[n].need += 1; nests[n].asks = true } else { nests[n].help += 1 }; break } } }
+    let homes: Map<str, str> = Map.new()
+    for h in help { homes.insert(h.host.clone(), "") }
+    if !help.is_empty() { for o in out { if homes.contains(o.key) { homes.insert(o.key.clone(), o.nest.clone()) } } }
+    for h in help { let home = homes.lookup(h.host) ?? ""; if home.is_empty() { continue }; let n = at.lookup(home) ?? 0; if h.set == 0 { nests[n].need += 1; nests[n].asks = true } else { nests[n].help += 1 } }
     for n in 0..nests.len() { nests[n].cold = nests[n].need + nests[n].busy + nests[n].fresh == 0 }
     nests.sort_by { a, b => match nest_rank(a).cmp(nest_rank(b)) { .Equal => match b.late.cmp(a.late) { .Equal => a.key.cmp(b.key), x => x }, x => x } }
     out.sort_by { a, b => match soul_rank(a.set).cmp(soul_rank(b.set)) { .Equal => match a.first.cmp(b.first) { .Equal => a.key.cmp(b.key), x => x }, x => x } }
     help.sort_by { a, b => match a.since.cmp(b.since) { .Equal => a.key.cmp(b.key), x => x } }
+    let own: Map<str, u64> = Map.new()
+    for n in 0..nests.len() { own.insert(nests[n].key.clone(), n) }
+    let rows: Vec<Vec<u64>> = [[] for _ in nests]
+    for i in 0..out.len() { rows[own.lookup(out[i].nest) ?? 0].push(i) }
     let all: Vec<Soul> = []
-    for n in nests { for o in out { if o.nest != n.key { continue }; let key = o.key.clone(); all.push(o.clone()); for h in help { if h.host == key { let x = h.clone(); x.nest = n.key.clone(); all.push(move x) } } } }
+    for n in 0..nests.len() {
+        nests[n].from = all.len()
+        for i in rows[n] {
+            all.push(out[i].clone())
+            if !homes.contains(out[i].key) { continue }
+            for h in help { if h.host == out[i].key { let x = h.clone(); x.nest = nests[n].key.clone(); all.push(move x) } }
+        }
+        nests[n].to = all.len()
+    }
     s.fleet.nests = move nests
     all
 }
@@ -183,6 +202,13 @@ pub fn App.soul(s: App, key: str) -> Option<Soul> {
     for k in 0..s.fleet.links.len() { if s.fleet.links[k].id == key[0..cut] { let at = s.fleet.links[k].thread_at(id); if at == std.u64.MAX { return .None }; return .Some(Soul { key: key.clone(), link: k, at, set: 0, first: 0, since: 0, nest: "", host: "" }) } }
     .None
 }
+
+/// The same as `soul_thread`, only to look at.
+pub fn App.soul_view(s: App, o: Soul) -> view Thread { let list: view Vec<Thread> = s.soul_list(o.link); list[o.at] }
+
+priv fn App.soul_projects(s: App, link: u64) -> view Vec<Project> { if link == std.u64.MAX { s.projects } else { s.fleet.links[link].projects } }
+
+priv fn App.soul_list(s: App, link: u64) -> view Vec<Thread> { if link == std.u64.MAX { s.threads } else { s.fleet.links[link].threads } }
 
 pub fn App.soul_thread(s: App, o: Soul) -> Thread { if o.link == std.u64.MAX { s.threads[o.at].clone() } else { s.fleet.links[o.link].threads[o.at].clone() } }
 
@@ -509,6 +535,11 @@ pub fn App.fleet_event(mut s: App, name: str, id: str, value: str) -> bool {
     true
 }
 
+/// What only changes what is listed on the page of all agents. Nothing else is drawn for it.
+pub fn App.fleet_only(s: App, name: str) -> bool {
+    s.fleet.shown && s.kit.layer.is_empty() && s.place() == FLEET_PAGE && one_of("fleet-fold fleet-fold-all fleet-rest fleet-more fleet-latest fleet-eyes fleet-away", name)
+}
+
 /// A new thread in a group of the machine in use, in the project its latest thread is in.
 priv fn App.fleet_new(mut s: App, key: str) {
     for i in 0..s.fleet.souls.len() {
@@ -551,15 +582,15 @@ pub fn App.fleet_paint(mut s: App) {
     s.fleet_tales()
     s.fleet_burns()
     s.fleet_note()
-    let html = s.v_fleet()
-    let new_ = !s.fleet.shown || html != s.fleet.html
-    if new_ {
-        s.fleet.shown = true
-        s.dom.paint("fleet", html)
-        s.fleet.html = html
-    }
+    // Every group is a region, so a change in one leaves the others alone.
+    let parts: Vec<(str, str)> = []
+    let html = s.v_fleet_in(mut parts)
+    let new_ = !s.fleet.shown || s.dom.is_blank("fleet") || html != s.fleet.html
+    if new_ { s.dom.paint("fleet", html) }
+    for (name, part) in parts { if s.dom.paints(name, part) { new_ = true } }
+    if new_ { s.fleet.shown = true; s.fleet.html = html }
     // What changes every second has regions of its own, so the lines themselves are left alone.
-    let hush = s.fleet.hush
+    let hush = s.fleet.hush || s.calm
     s.fleet.hush = false
     if new_ || !hush || s.now - s.fleet.told >= 1000 { s.fleet_figures() }
     if new_ || s.now - s.fleet.told >= 1000 {
@@ -575,6 +606,7 @@ priv fn App.fleet_wishes(mut s: App) {
         if s.fleet.souls[i].set > 1 { continue }
         let key = s.fleet.souls[i].key.clone()
         let link = s.fleet.souls[i].link
+        if s.soul_view(s.fleet.souls[i]).word.ask.is_empty() && !s.fleet.wishes.contains(key) { continue }
         let t = s.soul_thread(s.fleet.souls[i])
         let known = if s.fleet.wishes.get_view(key) is .Some(w) { w.request.clone() } else { "" }
         if known == t.word.ask { continue }
@@ -595,17 +627,18 @@ priv fn App.fleet_tales(mut s: App) {
     for i in 0..s.fleet.souls.len() {
         let set = s.fleet.souls[i].set
         if set == 3 || asked >= 4 { continue }
-        let t = s.soul_thread(s.fleet.souls[i])
-        if (set == 0 && !t.request.is_empty()) || t.word.count == 0 { continue }
         let key = s.fleet.souls[i].key.clone()
+        let t: view Thread = s.soul_view(s.fleet.souls[i])
+        if (set == 0 && !t.request.is_empty()) || t.word.count == 0 { continue }
         let stamp = tale_stamp(t, set)
+        let id = t.id.clone()
         let old = Tale { stamp: "", at: 0, said: "" }
         if s.fleet.tales.get_view(key) is .Some(o) { if o.stamp == stamp || (set == 1 && s.now - o.at < 10000) { continue }; old.said = o.said.clone() }
         old.stamp = stamp
         old.at = s.now
         s.fleet.tales.insert(key.clone(), move old)
         let part = if set == 1 { "turnItems" } else { "messages" }
-        s.fleet_ask(s.fleet.souls[i].link, "tale:$key", "orchestration.getThreadProjection", "{\"threadId\":${quote(t.id)},\"fields\":[\"$part\"]}")
+        s.fleet_ask(s.fleet.souls[i].link, "tale:$key", "orchestration.getThreadProjection", "{\"threadId\":${quote(id)},\"fields\":[\"$part\"]}")
         asked += 1
     }
 }
