@@ -682,7 +682,13 @@ const SUITES = {
     const saved = await waitFor(`JSON.parse(localStorage.getItem('blood:unsent') || '{}').sheets?.some(s =>
       s.join && JSON.parse(s.join).name === 'Release checks')`)
     if (!saved || cdp.pageErrors.length) return {ok:false, reason:'Empty group draft persistence'}
+    // Upgrades must ignore a retired status preference, including on reload.
+    await cdp.eval("localStorage.setItem('blood:inbox', JSON.stringify('status'))")
     await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    await cdp.eval("localStorage.removeItem('blood:inbox')")
+    if (await cdp.eval(`!!document.querySelector('[data-k^="shelf:inbox-"]')`)) {
+      return {ok:false, reason:'Status sections returned after reload'}
+    }
     const row = '[data-act=menu-unsent-open][data-id^="group-draft-"]'
     if (!await waitFor(`!!document.querySelector(${JSON.stringify(row)})`)) return {ok:false, reason:'Group missing after reload'}
     // The sidebar deliberately blocks clicks on rows moved by a snapshot for 500 ms.
@@ -706,6 +712,13 @@ const SUITES = {
     const ok = appeared && calls.length === 1 && payload?.group?.name === 'Release checks' &&
       !!payload.group.id && payload.projectId === 'proj-alpha' && payload.initialMessage?.text === 'Check the release'
     await cdp.screenshot('thread-group')
+    if (!ok) return {ok, appeared, count:calls.length}
+    await click('[data-act=menu-scope]')
+    if (!await waitFor(`!!document.querySelector('[data-act=menus-scope]')`) ||
+        await cdp.eval(`!!document.querySelector('[data-act=menus-scope][data-id="=status"], [data-act=menus-scope][data-id="=groups"]')`)) {
+      return {ok:false, reason:'Sidebar filter should only show native choices'}
+    }
+    await click('[data-act=menus-scope][data-id="*"]')
     return {ok, appeared, count:calls.length}
   },
 

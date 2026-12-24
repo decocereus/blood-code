@@ -6,7 +6,7 @@ Blood owns the WebSocket RPC client, application state, multi-machine fleet coor
 
 Blood Code follows your system appearance or your choice of Dark Blood or Light Blood. Click the drop in the sidebar to enter Blood Mode. Click it again to return to your previous theme. The first reveal on a device includes a jump scare and sound. You can disable it beforehand or replay it in **Settings → Appearance → Blood Mode transformation**. Reduce Motion skips the effect and its sound. Everyday tactile sounds have a separate setting.
 
-Use the sidebar filter to switch between **By status** and **By group**. The workspace card shows session and weekly limits when available, plus the current context usage. **All agents** includes the full usage report. The [Blood Icons library](blood-icons/README.md) includes an offline gallery and attribution for original, adapted and inherited drawings.
+The sidebar uses T3 Code’s normal thread groups in every theme. The workspace card shows session and weekly limits when available, plus the current context usage. **All agents** includes the full usage report. The [Blood Icons library](blood-icons/README.md) includes an offline gallery and attribution for original, adapted and inherited drawings.
 
 ## What is inside
 

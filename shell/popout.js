@@ -47,7 +47,7 @@ if (popped) {
   app.event('pop-me', popped); const ready = setInterval(() => { if (!window.ready) return; clearInterval(ready); main.ready() }, 50)
   addEventListener('focus', () => main.front(true)); addEventListener('blur', () => main.front(false)); if (document.hasFocus()) main.front(true)
   // The look and the settings are chosen in the main window.
-  let soon; addEventListener('storage', e => { if (!/^(t3code:|t3code\.|blood:(?:look|palette|mode-seen|mode-scare|inbox))/.test(e.key ?? '')) return; clearTimeout(soon); soon = setTimeout(async () => { const all = await extra['set-read']?.(); await extra.look?.(); return all }, 150) })
+  let soon; addEventListener('storage', e => { if (!/^(t3code:|t3code\.|blood:(?:look|palette|mode-seen|mode-scare))/.test(e.key ?? '')) return; clearTimeout(soon); soon = setTimeout(async () => { const all = await extra['set-read']?.(); await extra.look?.(); return all }, 150) })
   // The window is moved by its top row. The app looks for that in the window's own page, not in a frame, so the row and the holes for its buttons are laid out there again.
   const d = parent.document, bar = d.createElement('div'); bar.style.cssText = 'position:fixed;inset:0;pointer-events:none'; d.body.append(bar)
   const part = (r, what) => { const e = d.createElement('div'); e.style.cssText = `position:absolute;left:${r.x}px;top:${r.y}px;width:${r.width}px;height:${r.height}px;-webkit-app-region:${what}`; return e }
