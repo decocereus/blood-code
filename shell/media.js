@@ -1,7 +1,7 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
-import { extra, hello } from './main.js'
+import { extra, hello } from './main.js'; import { art } from './icon_art.js'
 const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
@@ -49,7 +49,7 @@ new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes)
 // The buttons of a code block. Wrapped lines light the button up; a copy shows a check mark for a moment.
 const CHECK = '<path d="M20 6 9 17l-5-5"/>', ticks = new WeakMap()
 const ticked = b => {
-  const svg = b.querySelector('svg'), was = ticks.get(b) ?? { mark: svg.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); svg.innerHTML = CHECK; b.setAttribute('aria-label', 'Copied')
+  const svg = b.querySelector('svg'), was = ticks.get(b) ?? { mark: svg.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); svg.innerHTML = art('check', CHECK); b.setAttribute('aria-label', 'Copied')
   was.off = setTimeout(() => { ticks.delete(b); svg.innerHTML = was.mark; b.setAttribute('aria-label', was.name) }, 1200); ticks.set(b, was)
 }
 document.addEventListener('click', e => {

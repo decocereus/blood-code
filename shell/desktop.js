@@ -1,6 +1,6 @@
 // What T3 Code's desktop app tells the page inside it, and what the page asks of it. What it means is decided in src/desktop.blood.
 // The app may be older than this page, so everything is looked for before it is used. In a plain browser nothing here runs but the folders on the sidebar.
-import { extra, hello } from './main.js'; import { machines } from './link.js'
+import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import { machines } from './link.js'
 const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge, on = (name, f) => { try { return bridge?.[name]?.(f) } catch (e) { console.warn('desktop', name, e) } }
 const say = t => app.event('desk-cannot', '', t), quiet = p => { p?.catch?.(e => console.warn('desktop', e)) }
 if (bridge) app.event('desk-on')
@@ -41,7 +41,7 @@ let g = null, disc
 const show = () => {
   const back = g.way === 'back', b = g.box, k = Math.min(1, g.far / FAR), off = 100 - k * 50
   if (!disc) { disc = document.createElement('div'); disc.ariaHidden = 'true'; disc.className = 'pointer-events-none fixed z-100 overflow-hidden'; document.body.append(disc) }
-  if (disc.way !== g.way || !disc.firstChild) { disc.way = g.way; disc.innerHTML = `<div class="absolute flex size-14 items-center rounded-full bg-muted text-foreground dark:bg-black dark:text-white ${back ? 'left-0 justify-end pr-2' : 'right-0 justify-start pl-2'}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-4 transition-opacity duration-100">${back ? '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>' : '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>'}</svg></div>` }
+  if (disc.way !== g.way || !disc.firstChild) { disc.way = g.way; disc.innerHTML = `<div class="absolute flex size-14 items-center rounded-full bg-muted text-foreground dark:bg-black dark:text-white ${back ? 'left-0 justify-end pr-2' : 'right-0 justify-start pl-2'}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="${worn()}size-4 transition-opacity duration-100">${back ? art('arrow-left', '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>') : art('arrow-right', '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>')}</svg></div>` }
   Object.assign(disc.style, { left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', height: b.height + 'px' })
   const c = disc.firstChild; c.classList.remove('transition-[opacity,transform]', 'duration-200', 'ease-out'); c.style.cssText = `top:clamp(0px, calc(${g.y - b.top}px - 1.75rem), calc(100% - 3.5rem));opacity:1;transform:translateX(${back ? -off : off}%)`
   c.firstChild.classList.toggle('opacity-100', k >= 1); c.firstChild.classList.toggle('opacity-40', k < 1)

@@ -1,16 +1,8 @@
 # Blood Icons
 
-1,671 line icons, written in Blood. A name goes in and SVG comes out. The package has no state, reads no files and has no dependencies.
+2,234 animated icons, written in Blood. A name goes in and SVG comes out. The package has no state, reads no files, runs no script and has no dependencies.
 
-| Drawn by | Icons | What it means |
-|---|---|---|
-| Original | 91 | Drawn for this set |
-| Adapted | 232 | Lucide's drawing with one part exchanged for ours |
-| Inherited | 1,348 | Lucide's drawing, with our pen |
-
-`blood_icons.origin(name)` tells you which one you have, and the gallery labels every icon.
-
-A picker can show the two sources apart: `ours(name)` is true for the original and adapted icons, `SETS` holds sections of ours, and `LUCIDE_SETS` sections of Lucide's.
+Every icon Lucide has is here under the same name, so this set can stand in for it. Each one is a torn line with blood in it. Point at an icon and it does what the thing does: bells swing, rockets launch, arrows go their way, lids lift. The blood sloshes and stays higher until you leave.
 
 ## Use it
 
@@ -24,31 +16,30 @@ deps: [Dep { name: "blood-icons", source: .Path { path: "blood-icons" } }]
 Workspace { members: [".", "blood-icons"] }
 ```
 
+Put the stylesheet on the page once. It is `blood_icons.STYLE` in Blood, and `style/icons.css` as a file.
+
 ```blood
+"<style>${blood_icons.STYLE}</style>"
 blood_icons.svg("rocket", "size-4")             // decorative, hidden from screen readers
 blood_icons.titled("rocket", "size-4", "Ship")  // announced as "Ship"
-blood_icons.body("rocket")                      // only what goes inside <svg>
+blood_icons.body("rocket")                      // only what goes inside <svg class="blood-icon">
 ```
 
-An unknown name gives an empty string. Old Lucide names (`code-xml`, `earth`, `layers`) and class-name spelling (`trash2`) still work.
+An unknown name gives an empty string. `NAMES` lists every icon. `ALSO` lists 324 other names, new and old, that lead to the same drawings, and class-name spelling (`trash2`) works too. `SETS` and `MORE` are sections for a picker. `lucide(name)` gives Lucide's own drawing.
 
-If a page already holds Lucide's markup, `dress(name, inner)` returns our drawing for it.
+## Colour, weight and motion
 
-## Colour
+| Set this | To get |
+|---|---|
+| `color` | The colour of the line |
+| `--blood-icon-ink` | The colour of the blood. Red by default |
+| `--blood-icon-weight` | `0` light, `.4` regular, `.9` bold |
+| `.blood-icon-full` | An icon full of blood, for something that is on |
+| `.blood-icon-still` | An icon that keeps still |
+| `.blood-icon-go` | The motion, played now |
+| `[data-blood-hover]` | An area that plays its icons when you point at it. Links, buttons, menu items and tabs do so already, also with the keyboard |
 
-Strokes take `currentColor`, and so do the drops. Set `--blood-icon-ink` to colour only the drops:
-
-```css
-.blood-icon-drop { fill: var(--blood-icon-ink, currentColor) }
-.sidebar { --blood-icon-ink: #f0505f }
-```
-
-## How they are drawn
-
-- A grid of 24, a pen of 1.8, round ends and joins.
-- One detail for each original, never two. It is a drop where the thing already has a dot, a hole or a node. Otherwise it is a cut in the outline.
-- A drop hangs straight down.
-- The outline has to read at 14 pixels without the detail.
+Nothing moves for people who ask their system for less motion.
 
 ## Work on it
 
@@ -56,18 +47,22 @@ Run these from the folder that holds `workspace.blood`:
 
 ```sh
 blood test blood-icons/src/icons_tests.blood
-blood build blood_icons.main -o gallery && ./gallery > blood-icons/gallery/index.html
-bun blood-icons/tools/lucide.ts <lucide-react/dist/esm/icons>   # refresh Lucide's drawings
+blood build blood_icons.main -o gallery && ./gallery > gallery.html   # every icon on one page, works offline
+bun blood-icons/tools/lucide.ts <lucide-static>                       # take in Lucide's new icons
+bun blood-icons/tools/draw.ts                                         # draw everything again, half a minute
 ```
 
-`gallery/index.html` works offline. It searches, filters by who drew the icon, and shows each one next to Lucide's.
+| File | What it holds |
+|---|---|
+| `tools/pen.ts` | How a line drawing becomes a torn line, a vessel and loose pieces |
+| `tools/moves.ts` | Which icon does what |
+| `style/icons.css` | The moves themselves |
+| `src/draw.blood` | From a packed drawing to SVG |
+
+Edit those, then run `draw.ts`. `src/art.blood`, `src/style.blood` and `src/lucide.blood` are written by the tools.
 
 ## Licence
 
 Copyright (c) 2026 decocereus, under the MIT licence in `LICENSE`. You may use, change and sell these icons, as long as that notice stays with them.
 
-- **Original**: owned by decocereus.
-- **Adapted**: our part is owned by decocereus, the rest by Lucide's authors.
-- **Inherited**: owned by Lucide's authors.
-
-Lucide's ISC licence and Feather's MIT licence are in `NOTICE`. Keep that file too.
+The shapes start from Lucide's icons, which keep their own ISC licence. Some come from Feather, under MIT. Both are in `NOTICE`. Keep that file too.

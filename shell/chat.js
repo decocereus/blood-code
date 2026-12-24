@@ -1,5 +1,5 @@
 // What only the browser knows about the conversation: which text is cut off, and where a running command's output is scrolled to.
-import './chat_cite.js'; import './chat_asks.js'; import './card.js'
+import { art } from './icon_art.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
 const all = s => document.querySelectorAll(s)
 // Output stays at its end while the reader is there.
 const left = new WeakSet(), high = new WeakMap(), SLACK = 8
@@ -112,7 +112,7 @@ document.addEventListener('click', e => {
   going.then(() => copied(from), why => console.error('[chat-markdown] action failed', { operation: 'copy-table', format: kind }, why))
 }, true)
 const copied = b => {
-  const s = b.querySelector('svg'), was = b._was ??= { mark: s.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); s.innerHTML = '<path d="M20 6 9 17l-5-5"/>'; b.setAttribute('aria-label', 'Copied')
+  const s = b.querySelector('svg'), was = b._was ??= { mark: s.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); s.innerHTML = art('check', '<path d="M20 6 9 17l-5-5"/>'); b.setAttribute('aria-label', 'Copied')
   was.off = setTimeout(() => { s.innerHTML = was.mark; b.setAttribute('aria-label', was.name); delete b._was }, 1200)
 }
 // A thread's chip is a link: with a modifier it opens its own tab, as any link does.

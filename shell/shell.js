@@ -49,6 +49,8 @@ export async function boot(wasm, { root, send, on = {} }) {
       else if (tag === 't') { const id = num(), parent = num(), prev = num(), e = document.createTextNode(str()); e._id = id; nodes.set(id, e); put(e, parent, prev) }
       else if (tag === 'x') { const id = num(); nodes.get(id).data = str() }
       else if (tag === 'a') { const id = num(), name = str(); set(nodes.get(id), name, str()) }
+      // A drawing of the icon library, by its name in Blood: never words from outside.
+      else if (tag === 'h') { const e = nodes.get(num()); e.innerHTML = str() }
       else if (tag === 'd') { const id = num(); nodes.get(id).removeAttribute(str()) }
       else if (tag === 'r') { const e = nodes.get(num()); drop(e); e.remove() }
       else if (tag === 'm') { const id = num(), parent = num(); put(nodes.get(id), parent, num()) }

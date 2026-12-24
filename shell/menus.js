@@ -1,5 +1,5 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello } from './main.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
+import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
 const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
 Object.assign(extra, {
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
@@ -35,6 +35,7 @@ Object.assign(extra, {
   'keep-folds': v => localStorage.setItem('blood:folds', v),
   'keep-hides': v => localStorage.setItem('blood:hides', v),
   'keep-editor': v => localStorage.setItem('blood:editor', v),
+  'keep-marks': v => localStorage.setItem('blood:lucide-marks', v),
   'keep-model': v => localStorage.setItem('blood:model', v),
 })
 // What was picked, pasted or dropped for the next message.
@@ -43,8 +44,8 @@ export { held, shrink, take }
 document.addEventListener('paste', e => { if (e.target.closest?.('[data-input=draft]') && e.clipboardData.files.length && !carries(e.clipboardData)) { e.preventDefault(); hold(e.clipboardData.files) } }, true)
 const files = e => e.dataTransfer?.types.includes('Files'), over_ = on => find('[data-chat-composer-surface]')?.classList[on ? 'add' : 'remove']('bg-accent/45', 'ring-1', 'ring-inset', 'ring-primary/70')
 // Files over the message box light it up; anywhere else over the conversation a frame says where they go.
-const veil = on => { const box = find('[data-chat-canvas]'), had = find('[data-chat-workspace-drop-overlay]'); if (!on) return had?.remove(); if (box && !had) { const e = document.createElement('div'); e.innerHTML = DROP; box.append(e.firstElementChild) } }
-const DROP = '<div class="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary/60 bg-primary/[0.035]" data-chat-workspace-drop-overlay="true"><div role="status" class="flex items-center gap-2 rounded-full border border-primary/25 bg-background/95 px-4 py-2.5 text-sm font-medium text-foreground shadow-lg"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-paperclip size-4 text-primary" aria-hidden="true"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"></path></svg>Drop files to attach</div></div>'
+const veil = on => { const box = find('[data-chat-canvas]'), had = find('[data-chat-workspace-drop-overlay]'); if (!on) return had?.remove(); if (box && !had) { const e = document.createElement('div'); e.innerHTML = dropVeil(); box.append(e.firstElementChild) } }
+const dropVeil = () => '<div class="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary/60 bg-primary/[0.035]" data-chat-workspace-drop-overlay="true"><div role="status" class="flex items-center gap-2 rounded-full border border-primary/25 bg-background/95 px-4 py-2.5 text-sm font-medium text-foreground shadow-lg"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="' + worn() + 'lucide lucide-paperclip size-4 text-primary" aria-hidden="true">' + art('paperclip', '<path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"></path>') + '</svg>Drop files to attach</div></div>'
 const lit = e => { const on = e && e.target.closest?.('[data-chat-composer-surface]'); over_(!!on); veil(!!e && !on && !!e.target.closest?.('[data-chat-canvas]')) }
 document.addEventListener('dragover', e => { if (files(e)) { e.preventDefault(); lit(e) } })
 document.addEventListener('dragleave', e => { if (!e.relatedTarget) lit() })
