@@ -83,7 +83,7 @@ document.addEventListener('click', e => {
 }, true)
 // A link in a message that names a file of the project opens it here, not in a new page.
 document.addEventListener('click', e => {
-  const a = e.target.closest?.('.chat-markdown a[href]'), to = a?.getAttribute('href'); if (!to || /^(https?|mailto|tel|data|blob):|^[#]/i.test(to)) return
+  const a = e.target.closest?.('.chat-markdown a[href]'), to = a?.getAttribute('href'); if (!to || a.hasAttribute('data-act') || a.hasAttribute('data-own-tab') || /^(https?|mailto|tel|data|blob):|^[#]/i.test(to)) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-path', '', decodeURI(to))
 }, true)
 // Terminals. Letters go through a hidden field so accents and other input methods work; every other key is named.

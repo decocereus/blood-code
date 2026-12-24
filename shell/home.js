@@ -10,7 +10,8 @@ Object.assign(extra, {
 // A picture is asked for once its row comes into view.
 const seen = new IntersectionObserver(all => { for (const e of all) if (e.isIntersecting) { seen.unobserve(e.target); tell('home-thumb', e.target.dataset.homeThumb) } })
 const watched = new WeakSet()
-new MutationObserver(() => { for (const e of document.querySelectorAll('[data-home-thumb]')) if (!watched.has(e)) { watched.add(e); seen.observe(e) } }).observe(find('[data-r=layer]'), { childList: true, subtree: true })
+const homeLayer = find('[data-r=layer]')
+if (homeLayer) new MutationObserver(() => { for (const e of document.querySelectorAll('[data-home-thumb]')) if (!watched.has(e)) { watched.add(e); seen.observe(e) } }).observe(homeLayer, { childList: true, subtree: true })
 addEventListener('keydown', e => {
   if (e.isComposing) return
   const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }

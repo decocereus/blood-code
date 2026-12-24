@@ -1,10 +1,11 @@
 // The picture of a simulator or emulator, its touch and its keys. Blood decides what stands around it.
 // An `x-device` streams while it is on the page. What it shows and hears goes to Blood as `panel-dev-live-…` events.
 import './panel_walk.js'
-import { createDeviceStreamClient } from './device_stream.js'
 import { api, base } from './link.js'
 import { extra } from './main.js'
 import './float.js'
+let streamMod
+const loadStream = () => (streamMod ||= import('./device_stream.js'))
 const app = window.hemo
 
 // Pictures, event streams and sockets cannot carry a sign-in, so a short-lived ticket goes into their address.
@@ -83,6 +84,8 @@ customElements.define('x-device', class extends HTMLElement {
     try { this.access = await access(this.host, fresh) } catch (e) { if (turn === this.turn && this.on) this.say({ status: 'error', detail: e.message, input: false }); return }
     if (turn !== this.turn || !this.on) return
     let lost = 0
+    const { createDeviceStreamClient } = await loadStream()
+    if (turn !== this.turn || !this.on) return
     this.client = createDeviceStreamClient({ platform: this.dataset.platform, deviceId: this.device, access: this.access, serveSimOnly: this.dataset.kind === 'simlock' }, { present: (from, w, h) => { const c = this.canvas, x = c.getContext('2d'); if (!x) return false; if (c.width !== w || c.height !== h) { c.width = w; c.height = h } x.drawImage(from, 0, 0, w, h); this.drawn?.(); return true } }, {
       onDuoControl: duo => { if (duo.error && duo.error !== this.state.duo?.error) this.refused?.(); this.say({ duo }); this.solid?.asked() },
       onDuoUnavailable: () => this.say({ solid: false }),

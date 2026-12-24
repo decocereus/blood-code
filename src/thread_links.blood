@@ -1,0 +1,1277 @@
+/// Thread links in messages and pasted into the composer: `https://app.t3.codes/threads/<env>/<thread>`,
+/// `t3-thread://v2/<env>/<thread>`, `t3-thread://v1/<thread>`, and same-origin thread URLs.
+/// Matches upstream T3 Code (`packages/shared/src/threadLinks.ts`, `MarkdownThreadLink.tsx`, `composerInlineTokenPaste.ts`).
+namespace hemo
+
+pub struct ParsedThreadLink { env: str, thread: str, hosted: bool }
+
+priv const HOSTED_THREAD_PREFIX: str = "https://app.t3.codes/threads/"
+priv const V2_THREAD_PREFIX: str = "t3-thread://v2/"
+priv const V1_THREAD_PREFIX: str = "t3-thread://v1/"
+priv const NON_THREAD_ROOTS: str = "api assets attachments draft mcp oauth projects settings"
+
+priv fn has_bad_href_char(t: str) -> bool {
+    let b: [u8] = t
+    for i in 0..b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 127u8 || c == '<' || c == '>' || c == '"' || c == '\'' { return true }
+    }
+    false
+}
+
+priv fn parse_hosted_segments(path: str) -> Option<ParsedThreadLink> {
+    if path.is_empty() || path.contains("?") || path.contains("#") || has_bad_href_char(path) { return .None }
+    let cut = path.find("/") ?? return .None
+    if cut == 0 || cut + 1 >= path.len() { return .None }
+    let raw_env: str = path[0..cut].clone()
+    let raw_thread: str = path[cut + 1..path.len()].clone()
+    if raw_thread.contains("/") { return .None }
+    let env = percent_read(raw_env)
+    let thread = percent_read(raw_thread)
+    if env.trim().is_empty() || thread.trim().is_empty() { return .None }
+    .Some(ParsedThreadLink { env, thread, hosted: true })
+}
+
+/// Parses a hosted, custom-scheme, or same-origin thread link href.
+pub fn parse_thread_href(href: str, origin: str) -> Option<ParsedThreadLink> {
+    let h = href.trim()
+    if h.is_empty() || has_bad_href_char(h) { return .None }
+    if h.starts_with(HOSTED_THREAD_PREFIX) {
+        return parse_hosted_segments(h[HOSTED_THREAD_PREFIX.len()..h.len()].clone())
+    }
+    if h.starts_with(V2_THREAD_PREFIX) {
+        let rest: str = h[V2_THREAD_PREFIX.len()..h.len()].clone()
+        let cut = rest.find("/") ?? return .None
+        let env: str = rest[0..cut].clone()
+        let thread: str = rest[cut + 1..rest.len()].clone()
+        if env.is_empty() || thread.is_empty() { return .None }
+        return .Some(ParsedThreadLink { env, thread, hosted: false })
+    }
+    if h.starts_with(V1_THREAD_PREFIX) {
+        let thread: str = h[V1_THREAD_PREFIX.len()..h.len()].clone()
+        if thread.is_empty() { return .None }
+        return .Some(ParsedThreadLink { env: "", thread, hosted: false })
+    }
+    if !origin.is_empty() && h.starts_with(origin) && h.len() > origin.len() && h.byte(origin.len()) == '/' {
+        let path: str = h[origin.len() + 1..h.len()].clone()
+        if path.starts_with("threads/") {
+            return parse_hosted_segments(path[8..path.len()].clone())
+        }
+        let first_end = path.find("/") ?? return .None
+        if one_of(NON_THREAD_ROOTS, path[0..first_end].clone()) { return .None }
+        return parse_hosted_segments(path)
+    }
+    .None
+}
+
+/// True when `href` is a canonical hosted or `t3-thread://` link (used by `tidy_lines` to suppress external globe favicons).
+pub fn is_thread_href(href: str) -> bool { parse_thread_href(href, "") is .Some(_) }
+
+/// Current server HTTP origin for same-origin thread URL matching.
+pub fn App.thread_link_origin(s: App) -> str {
+    let b: view str = s.talk.base
+    if !b.starts_with("http://") && !b.starts_with("https://") { return "" }
+    let from = (b.find("://") ?? return "") + 3
+    let end = b.find_from("/", from) ?? b.len()
+    b[0..end].clone()
+}
+
+priv fn hosted_seg(id: str) -> str {
+    percent(id).replace(".", "%2E").replace("!", "%21").replace("~", "%7E").replace("*", "%2A").replace("'", "%27").replace("(", "%28").replace(")", "%29")
+}
+
+pub fn hosted_thread_url(env: str, thread: str) -> str {
+    "$HOSTED_THREAD_PREFIX${hosted_seg(env)}/${hosted_seg(thread)}"
+}
+
+/// Maps an environment ID (descriptor ID or machine ID) to its fleet host ID, or empty when local/unknown.
+pub fn App.host_for_env(s: App, env: str) -> str {
+    if env.is_empty() || s.is_here(env) { return "" }
+    for l in s.fleet.links {
+        if l.id == env || s.env_of(l.id) == env { return l.id.clone() }
+    }
+    for m in s.machines.list {
+        if !m.on && (m.id == env || s.env_of(m.id) == env) { return m.id.clone() }
+    }
+    ""
+}
+
+/// Environment-scoped thread lookup so colliding thread IDs on two machines never resolve to the wrong machine.
+pub fn App.thread_at_in(s: App, env: str, id: str) -> u64 {
+    if id.is_empty() { return std.u64.MAX }
+    let want_local = env.is_empty() || s.is_here(env)
+    for i in 0..s.threads.len() {
+        if s.threads[i].id != id { continue }
+        if want_local {
+            if s.threads[i].host.is_empty() { return i }
+        } else if !s.threads[i].host.is_empty() && (s.threads[i].host == env || s.env_of(s.threads[i].host) == env) {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+/// Browser/desktop href for a thread chip (`/<machine>/<thread>` in path mode, `#/<machine>/<thread>` in hash mode)
+/// so Ctrl/Cmd/Shift-click opens the actual environment-scoped thread address.
+pub fn App.thread_href(s: App, env: str, tid: str) -> str {
+    let machine = if env.is_empty() || s.is_here(env) {
+        let mid = s.machine_id()
+        if mid.is_empty() { s.menus.place.clone() } else { mid }
+    } else {
+        let h = s.host_for_env(env)
+        if h.is_empty() { env.clone() } else { h }
+    }
+    let lead = if s.talk.names.paths { "/" } else { "#/" }
+    if machine.is_empty() { return "$lead${percent(tid)}" }
+    "$lead${percent(machine)}/${percent(tid)}"
+}
+
+/// Browser/desktop href for a linked read-only thread (`#/linked/<via>/<env>/<thread>` or `/linked/...`).
+pub fn App.linked_thread_href(s: App, env: str, tid: str) -> str {
+    let via = s.machine_id()
+    let lead = if s.talk.names.paths { "/linked/" } else { "#/linked/" }
+    if via.is_empty() { return hosted_thread_url(env, tid) }
+    "$lead${percent(via)}/${percent(env)}/${percent(tid)}"
+}
+
+priv fn clean_thread_label(label: str) -> str {
+    let s = label.replace("[", " ").replace("]", " ").replace("\\", " ").replace("\r", " ").replace("\n", " ")
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_space = true
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' {
+            if !prev_space { out.push_byte(' '); prev_space = true }
+        } else {
+            out.push_byte(c)
+            prev_space = false
+        }
+    }
+    let built = out.to_str() ?? ""
+    let trimmed = built.trim().clone()
+    if trimmed.is_empty() { "Thread" } else { trimmed }
+}
+
+priv fn App.env_saved(s: App, env: str) -> bool {
+    env.is_empty() || s.is_here(env) || !s.host_for_env(env).is_empty()
+}
+
+/// True when `id` is already loaded in `s.threads` OR in a connected remote tether's thread list for `env`.
+pub fn App.thread_known_in(s: App, env: str, id: str) -> bool {
+    if id.is_empty() { return false }
+    if s.thread_at_in(env, id) != std.u64.MAX { return true }
+    if !env.is_empty() && !s.is_here(env) {
+        let host = s.host_for_env(env)
+        let k = if host.is_empty() { std.u64.MAX } else { s.link_of(host) }
+        if k != std.u64.MAX && s.fleet.links[k].thread_at(id) != std.u64.MAX { return true }
+    }
+    false
+}
+
+/// Environment-scoped thread lookup returning `(found, title, project_id)` across `s.threads` and connected remote tethers
+/// (so colliding remote IDs deduplicated by `far_mirror` still resolve accurately).
+priv fn App.thread_info_in(s: App, env: str, id: str) -> (bool, str, str) {
+    let i = s.thread_at_in(env, id)
+    if i != std.u64.MAX { return (true, s.threads[i].title.clone(), s.threads[i].project.clone()) }
+    if !env.is_empty() && !s.is_here(env) {
+        let host = s.host_for_env(env)
+        let k = if host.is_empty() { std.u64.MAX } else { s.link_of(host) }
+        if k != std.u64.MAX {
+            let fi = s.fleet.links[k].thread_at(id)
+            if fi != std.u64.MAX {
+                return (true, s.fleet.links[k].threads[fi].title.clone(), s.fleet.links[k].threads[fi].project.clone())
+            }
+        }
+    }
+    (false, "", "")
+}
+
+/// Candidate thread IDs for lookup: written ID first, plus percent-decoded fallback for non-hosted `t3-thread://` links.
+priv fn thread_id_candidates(link: ParsedThreadLink) -> (str, str) {
+    if !link.hosted {
+        let dec = percent_read(link.thread.clone())
+        if !dec.is_empty() && dec != link.thread { return (link.thread.clone(), dec) }
+    }
+    (link.thread.clone(), "")
+}
+
+/// Resolves a parsed thread link against loaded threads (local + remote tethers) or cached `orchestration.getThreadLinkMetadata`.
+/// For v1 links (`env` empty), defers cross-environment fallback until local metadata establishes absence
+/// (matching upstream `MarkdownThreadLink.tsx`).
+/// Returns `(loaded, resolved_env, resolved_thread_id, title, project_id, settled_missing)`.
+priv fn App.resolve_thread_link(s: App, link: ParsedThreadLink) -> (bool, str, str, str, str, bool) {
+    let eff_env = if link.env.is_empty() { s.menus.place.clone() } else { link.env.clone() }
+    let (raw_cand, dec_cand) = thread_id_candidates(link)
+    let cands: Vec<str> = [raw_cand.clone()]
+    if !dec_cand.is_empty() { cands.push(dec_cand.clone()) }
+    // 1. Direct match in loaded threads (or remote tether list) for the exact target environment.
+    for cand in cands {
+        let (ok, title, proj) = s.thread_info_in(eff_env, cand)
+        if ok { return (true, eff_env, cand.clone(), title, proj, false) }
+    }
+    // 2. Cached metadata from `orchestration.getThreadLinkMetadata`.
+    // Only settle missing when ALL candidates for this link have settled missing (or none is pending).
+    let missing_count = 0u64
+    for cand in cands {
+        let mkey = "$eff_env/$cand"
+        if s.talk.names.tmeta.get_view(mkey) is .Some(m) {
+            if m.0 == "\u{0}" { missing_count += 1; continue }
+            return (false, eff_env, cand.clone(), m.0.clone(), m.1.clone(), false)
+        }
+    }
+    let settled_missing = missing_count == cands.len()
+    // 3. Unique cross-environment fallback for v1 links ONLY after local lookup established absence (or local is unreachable).
+    let local_absent = settled_missing || !s.env_saved(eff_env) || s.lost || s.shell == 0
+    if link.env.is_empty() && local_absent {
+        for cand in cands {
+            let hit_env = ""
+            let hit_title = ""
+            let hit_proj = ""
+            let count = 0u64
+            let seen_hosts: Vec<str> = []
+            for i in 0..s.threads.len() {
+                if s.threads[i].id == cand && !s.threads[i].host.is_empty() {
+                    let h = s.threads[i].host.clone()
+                    if !seen_hosts.contains(h) {
+                        seen_hosts.push(h.clone())
+                        hit_env = s.env_of(h)
+                        hit_title = s.threads[i].title.clone()
+                        hit_proj = s.threads[i].project.clone()
+                        count += 1
+                    }
+                }
+            }
+            for k in 0..s.fleet.links.len() {
+                let h = s.fleet.links[k].id.clone()
+                if seen_hosts.contains(h) { continue }
+                let fi = s.fleet.links[k].thread_at(cand)
+                if fi != std.u64.MAX {
+                    seen_hosts.push(h.clone())
+                    hit_env = s.env_of(h)
+                    hit_title = s.fleet.links[k].threads[fi].title.clone()
+                    hit_proj = s.fleet.links[k].threads[fi].project.clone()
+                    count += 1
+                }
+            }
+            if count == 1 {
+                return (true, hit_env, cand.clone(), hit_title, hit_proj, false)
+            }
+        }
+    }
+    (false, eff_env, link.thread.clone(), "", "", settled_missing)
+}
+
+/// Renders a thread link as T3 Code's styled `ThreadContextChip` / `MarkdownThreadLink` (clickable hyperlink with project icon, thread title, and hover card).
+pub fn App.v_thread_link_chip(s: App, link: ParsedThreadLink, written: str) -> str {
+    let origin = s.thread_link_origin()
+    let clean_written = written.trim().clone()
+    let label = if !clean_written.is_empty() && (parse_thread_href(clean_written, origin) is .None) { clean_written } else { "" }
+    let (loaded, env, tid, rtitle, rproj, settled_missing) = s.resolve_thread_link(link)
+
+    // Linked read-only environment (not directly connected, known via peerLinks)
+    let host = s.host_for_env(env)
+    let connected = s.is_here(env) || (!host.is_empty() && s.reached(host))
+    if !loaded && !env.is_empty() && !connected && s.connect.far.names.contains(env) {
+        let linked_label = s.connect.far.names.get(env) ?? ""
+        if !linked_label.is_empty() {
+            let title = if !label.is_empty() { label } else { "Thread on $linked_label" }
+            let copy = "[$title](${hosted_thread_url(env, tid)})"
+            let href = s.linked_thread_href(env, tid)
+            return p_talk_chip("[--context-chip-accent:var(--context-chip-thread)]", "${percent(env)}/${percent(tid)}", "Thread, $title", copy, icon("messages-square", ""), title)
+                .replace("<button type=\"button\" class=\"", "<a href=\"${esc(href)}\" draggable=\"false\" data-own-tab=\"\" data-work-peek=\"say Read the thread on ${esc(linked_label)}\" class=\"no-underline ")
+                .replace("data-act=\"talk-chip\"", "data-act=\"lk-open\"")
+                .replace("</button>", "</a>")
+        }
+    }
+
+    let reachable = s.env_saved(env)
+    let resolved = loaded || !rtitle.is_empty()
+    if !resolved && (settled_missing || !reachable) {
+        let unknown = if !env.is_empty() && !s.is_here(env) { "Thread on another environment" } else { "Thread not found" }
+        let shown = if !label.is_empty() { label } else { unknown.clone() }
+        let copy = if env.is_empty() { "[$shown]($V1_THREAD_PREFIX$tid)" } else { "[$shown](${hosted_thread_url(env, tid)})" }
+        return p_talk_chip("[--context-chip-accent:currentColor]", "", "Unavailable thread, $shown", copy, icon("circle-dashed", ""), shown)
+            .replace("<button type=\"button\" ", "<span tabindex=\"0\" data-state=\"unresolved\" data-context-unresolved=\"true\" data-work-peek=\"say ${esc(unknown)}\" ")
+            .replace("data-act=\"talk-chip\" data-id=\"\"", "")
+            .replace("</button>", "</span>")
+    }
+
+    let title = if !rtitle.trim().is_empty() { rtitle.trim().clone() } else if !label.is_empty() { label } else { "Thread" }
+    let mark = icon("messages-square", "")
+    let p = s.project(rproj)
+    if p != std.u64.MAX { mark = project_mark(s.projects[p], true) }
+    let copy = if env.is_empty() { "[$title]($V1_THREAD_PREFIX$tid)" } else { "[$title](${hosted_thread_url(env, tid)})" }
+    let href = s.thread_href(env, tid)
+    let act_id = "$env\t$tid\t$title"
+    p_talk_chip("[--context-chip-accent:var(--context-chip-thread)]", act_id, "Thread, $title", copy, mark, title)
+        .replace("<button type=\"button\" class=\"", "<a href=\"${esc(href)}\" draggable=\"false\" data-own-tab=\"\" data-work-peek=\"thread ${esc(tid)} ${esc(title)}\" class=\"no-underline ")
+        .replace("data-act=\"talk-chip\"", "data-act=\"talk-thread-link\"")
+        .replace("</button>", "</a>")
+}
+
+// ── Markdown-aware exclusion ranges (fenced code including blockquoted/list fences, indented code, multiline code spans, HTML tags) ──
+
+priv fn line_container_prefix(line: view str) -> (u64, u64, bool, u64) {
+    // Returns (offset_after_markers, quote_depth, is_list_item, leading_spaces_after_markers)
+    let b: [u8] = line
+    let n = b.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    let is_list = false
+    loop {
+        let sp: u64 = 0
+        let start = i
+        while i < n && (b[i] == ' ' || b[i] == '\t') {
+            sp += if b[i] == '\t' { 4 } else { 1 }
+            i += 1
+        }
+        if sp >= 4 { return (start, depth, is_list, sp) }
+        if i < n && b[i] == '>' {
+            depth += 1
+            i += 1
+            if i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+            continue
+        }
+        // Unordered list marker: -, *, + followed by space/tab
+        if i + 1 < n && (b[i] == '-' || b[i] == '*' || b[i] == '+') && (b[i + 1] == ' ' || b[i + 1] == '\t') {
+            is_list = true
+            i += 2
+            continue
+        }
+        // Ordered list marker: 1-9 digits + '.' or ')' + space/tab
+        let d = i
+        while d < n && b[d] >= '0' && b[d] <= '9' && d - i < 9 { d += 1 }
+        if d > i && d + 1 < n && (b[d] == '.' || b[d] == ')') && (b[d + 1] == ' ' || b[d + 1] == '\t') {
+            is_list = true
+            i = d + 2
+            continue
+        }
+        return (i, depth, is_list, sp)
+    }
+}
+
+priv fn fence_open_at(rest: view str) -> (u8, u64) {
+    if rest.len() < 3 { return (0u8, 0) }
+    let ch = rest.byte(0)
+    if ch != '`' && ch != '~' { return (0u8, 0) }
+    let cnt: u64 = 0
+    while cnt < rest.len() && rest.byte(cnt) == ch { cnt += 1 }
+    if cnt < 3 { return (0u8, 0) }
+    // CommonMark: backtick fence info string cannot contain backticks.
+    if ch == '`' && rest[cnt..rest.len()].contains("`") { return (0u8, 0) }
+    (ch, cnt)
+}
+
+priv fn fence_close_at(rest: view str, ch: u8, min_len: u64) -> bool {
+    let cnt: u64 = 0
+    while cnt < rest.len() && rest.byte(cnt) == ch { cnt += 1 }
+    cnt >= min_len && rest[cnt..rest.len()].trim_view().is_empty()
+}
+
+priv fn in_ranges(ranges: Vec<(u64, u64)>, pos: u64) -> bool {
+    for (s, e) in ranges {
+        if pos >= s && pos < e { return true }
+    }
+    false
+}
+
+priv fn range_end_at(ranges: Vec<(u64, u64)>, pos: u64) -> u64 {
+    for (s, e) in ranges {
+        if pos >= s && pos < e { return e }
+    }
+    pos
+}
+
+/// Skips horizontal whitespace and at most one line ending (+ optional matching blockquote markers and spaces/tabs)
+/// without crossing a blank line. Returns `(next_pos, crossed_newline)`.
+priv fn ref_skip_ws_opt_nl(b: [u8], pos: u64, depth: u64) -> (u64, bool) {
+    let n = b.len()
+    let i = pos
+    while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    if i < n && (b[i] == '\r' || b[i] == '\n') {
+        if b[i] == '\r' { i += 1 }
+        if i < n && b[i] == '\n' { i += 1 }
+        let q: u64 = 0
+        let j = i
+        while q < depth {
+            while j < n && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+            if j < n && b[j] == '>' {
+                q += 1
+                j += 1
+                if j < n && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+            } else { break }
+        }
+        i = j
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        if i >= n || b[i] == '\r' || b[i] == '\n' { return (pos, false) }
+        return (i, true)
+    }
+    (i, false)
+}
+
+/// Parses an optional quoted/parenthesized CommonMark link title (`"..."`, `'...'`, `(...)`) starting at `pos`
+/// and confirms only horizontal whitespace follows until EOL/EOF.
+priv fn ref_parse_title_eol(b: [u8], pos: u64, depth: u64) -> Option<u64> {
+    let n = b.len()
+    if pos >= n { return .None }
+    let open = b[pos]
+    let close = if open == '"' { '"' } else if open == '\'' { '\'' } else if open == '(' { ')' } else { return .None }
+    let i = pos + 1
+    let closed = false
+    while i < n {
+        let c = b[i]
+        if c == '\\' && i + 1 < n { i += 2; continue }
+        if c == close { i += 1; closed = true; break }
+        if open == '(' && c == '(' { return .None }
+        if c == '\n' {
+            let k = i + 1
+            let q: u64 = 0
+            while q < depth {
+                while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+                if k < n && b[k] == '>' { q += 1; k += 1 } else { break }
+            }
+            while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
+            if k < n && b[k] == '\n' { return .None }
+        }
+        i += 1
+    }
+    if !closed { return .None }
+    while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    if i >= n { return .Some(n) }
+    if b[i] == '\r' { i += 1 }
+    if i < n && b[i] == '\n' { return .Some(i + 1) }
+    .None
+}
+
+/// Matches a complete CommonMark §4.7 link reference definition starting at `start` (quote `depth`),
+/// including zero-whitespace `[ref]:<url>`, continuation lines `[ref]:\n  url`, optional titles, and multiline labels.
+priv fn match_ref_def_end(b: [u8], start: u64, depth: u64) -> Option<u64> {
+    let n = b.len()
+    if start >= n || b[start] != '[' { return .None }
+    let i = start + 1
+    let has_non_ws = false
+    let chars: u64 = 0
+    while i < n && chars <= 999 {
+        let c = b[i]
+        if c == '\\' && i + 1 < n { has_non_ws = true; i += 2; chars += 2; continue }
+        if c == '[' { return .None }
+        if c == ']' { break }
+        if c == '\n' {
+            let k = i + 1
+            let q: u64 = 0
+            while q < depth {
+                while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+                if k < n && b[k] == '>' { q += 1; k += 1 } else { break }
+            }
+            while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
+            if k < n && b[k] == '\n' { return .None }
+            i += 1; chars += 1; continue
+        }
+        if c != ' ' && c != '\t' && c != '\r' { has_non_ws = true }
+        i += 1
+        chars += 1
+    }
+    if !has_non_ws || i + 1 >= n || b[i] != ']' || b[i + 1] != ':' { return .None }
+    let (dest, _) = ref_skip_ws_opt_nl(b, i + 2, depth)
+    if dest >= n || b[dest] == '\r' || b[dest] == '\n' { return .None }
+    let after_dest = dest
+    if b[dest] == '<' {
+        let j = dest + 1
+        let ok = false
+        while j < n {
+            let c = b[j]
+            if c == '\\' && j + 1 < n { j += 2; continue }
+            if c == '<' || c == '\n' || c == '\r' { return .None }
+            if c == '>' { after_dest = j + 1; ok = true; break }
+            j += 1
+        }
+        if !ok { return .None }
+    } else {
+        let j = dest
+        let pdepth: i64 = 0
+        while j < n {
+            let c = b[j]
+            if c == '\\' && j + 1 < n { j += 2; continue }
+            if c <= 32u8 || c == 127u8 { break }
+            if c == '(' { pdepth += 1 }
+            else if c == ')' {
+                if pdepth == 0 { return .None }
+                pdepth -= 1
+            }
+            j += 1
+        }
+        if j == dest || pdepth != 0 { return .None }
+        after_dest = j
+    }
+    let ws = after_dest
+    while ws < n && (b[ws] == ' ' || b[ws] == '\t') { ws += 1 }
+    if ws >= n || b[ws] == '\r' || b[ws] == '\n' {
+        let line_end = ws
+        if line_end < n && b[line_end] == '\r' { line_end += 1 }
+        if line_end < n && b[line_end] == '\n' { line_end += 1 }
+        let (next_tok, crossed) = ref_skip_ws_opt_nl(b, after_dest, depth)
+        if crossed {
+            if ref_parse_title_eol(b, next_tok, depth) is .Some(t_end) { return .Some(t_end) }
+        }
+        return .Some(line_end)
+    }
+    if ws == after_dest { return .None }
+    ref_parse_title_eol(b, ws, depth)
+}
+
+/// Computes byte ranges in `text` that are literal Markdown code, reference definitions, or HTML tags
+/// (excluded from thread-link rewriting & metadata fetching).
+pub fn markdown_excluded_ranges(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = text.len()
+    let b: [u8] = text
+    // Pass 1: Fenced code blocks (top-level, blockquoted, or inside lists), indented code blocks, and link reference definitions.
+    let at: u64 = 0
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0
+    let fence_depth: u64 = 0
+    let fence_start: u64 = 0
+    let prev_blank = true
+    let in_indented = false
+    while at < n {
+        let eol = text.find_from("\n", at) ?? n
+        let next_at = if eol < n { eol + 1 } else { n }
+        let line: view str = text[at..eol]
+        let (off, depth, is_list, lead_sp) = line_container_prefix(line)
+        let rest: view str = line[off..line.len()]
+        let blank = rest.trim_view().is_empty()
+        if fence_ch != 0u8 {
+            if depth < fence_depth {
+                // Blockquote ended, closing the fence before this line.
+                out.push((fence_start, at))
+                fence_ch = 0u8
+                // Re-process this line outside fence
+                continue
+            }
+            if depth == fence_depth && lead_sp < 4 && fence_close_at(rest, fence_ch, fence_len) {
+                out.push((fence_start, next_at))
+                fence_ch = 0u8
+                prev_blank = true
+                in_indented = false
+                at = next_at
+                continue
+            }
+            at = next_at
+            continue
+        }
+        if lead_sp >= 4 && !blank && (prev_blank || in_indented) && !is_list {
+            out.push((at, next_at))
+            in_indented = true
+            prev_blank = false
+            at = next_at
+            continue
+        }
+        in_indented = false
+        if !blank && lead_sp < 4 {
+            let (ch, cnt) = fence_open_at(rest)
+            if ch != 0u8 {
+                fence_ch = ch
+                fence_len = cnt
+                fence_depth = depth
+                fence_start = at
+                prev_blank = false
+                at = next_at
+                continue
+            }
+            if match_ref_def_end(b, at + off, depth) is .Some(def_end) {
+                out.push((at, def_end))
+                prev_blank = false
+                at = def_end
+                continue
+            }
+        }
+        prev_blank = blank
+        at = next_at
+    }
+    if fence_ch != 0u8 { out.push((fence_start, n)) }
+
+    // Pass 2: Multiline inline backtick spans & raw HTML tags outside block code.
+    let i: u64 = 0
+    while i < n {
+        let skip = range_end_at(out, i)
+        if skip > i { i = skip; continue }
+        let c = b[i]
+        // Backslash escape of ASCII punctuation
+        if c == '\\' && i + 1 < n && b[i + 1] >= 33u8 && b[i + 1] <= 126u8 { i += 2; continue }
+        // Multiline code span (breaks on blank line or entering a block-code range). Uses explicit boolean so EOF closing backticks match!
+        if c == '`' {
+            let ticks: u64 = 0
+            while i + ticks < n && b[i + ticks] == '`' { ticks += 1 }
+            let j = i + ticks
+            let found = false
+            let found_end: u64 = 0
+            while j < n {
+                if in_ranges(out, j) { break }
+                if b[j] == '\n' {
+                    // Blank line ends paragraph -> code span cannot cross it
+                    let k = j + 1
+                    while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
+                    if k < n && b[k] == '\n' { break }
+                    j += 1
+                    continue
+                }
+                if b[j] == '`' {
+                    let run: u64 = 0
+                    while j + run < n && b[j + run] == '`' { run += 1 }
+                    if run == ticks { found = true; found_end = j + run; break }
+                    j += run
+                } else {
+                    j += 1
+                }
+            }
+            if found {
+                out.push((i, found_end))
+                i = found_end
+                continue
+            }
+            i += ticks
+            continue
+        }
+        // Raw HTML open tag with attributes: `<tagName attr="...">` (must not eat `<https://...>` or `<t3-thread://...>` autolinks!)
+        if c == '<' && i + 2 < n && ((b[i + 1] >= 'a' && b[i + 1] <= 'z') || (b[i + 1] >= 'A' && b[i + 1] <= 'Z')) {
+            let k = i + 1
+            while k < n && ((b[k] >= 'a' && b[k] <= 'z') || (b[k] >= 'A' && b[k] <= 'Z') || (b[k] >= '0' && b[k] <= '9') || b[k] == '-') { k += 1 }
+            // Only treat as HTML tag when followed by whitespace (attributes) or `>` / `/>`, NEVER `://` (autolink)!
+            if k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
+                let q: u8 = 0u8
+                let j = k
+                let closed = false
+                while j < n {
+                    let ch = b[j]
+                    if q != 0u8 { if ch == q { q = 0u8 } }
+                    else if ch == '"' || ch == '\'' { q = ch }
+                    else if ch == '>' { closed = true; j += 1; break }
+                    else if ch == '<' { break }
+                    j += 1
+                }
+                if closed {
+                    out.push((i, j))
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn extract_href_attr(tag_html: str) -> str {
+    let at = tag_html.find(" href=\"") ?? return ""
+    let start = at + 7
+    let end = tag_html.find_from("\"", start) ?? return ""
+    unescape(tag_html[start..end].clone())
+}
+
+priv fn plain_between_tags(t: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < t.len() {
+        let lt = t.find_from("<", at) ?? t.len()
+        out.push(t[at..lt])
+        if lt >= t.len() { break }
+        at = (t.find_from(">", lt) ?? t.len() - 1) + 1
+    }
+    unescape(out)
+}
+
+priv fn is_url_stop(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '<' || c == '>' || c == '"' || c == '\''
+}
+
+priv fn is_trailing_punct(c: u8) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == ']' || c == '}' || c == '*' || c == '_' || c == '~'
+}
+
+priv fn is_url_lead_bad(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '%' || c == '/' || c == '?' || c == '#' || c == '=' || c == '&' || c == '@' || c == '+' || c == '-'
+}
+
+priv fn App.replace_bare_thread_urls(s: App, text: str, origin: str) -> str {
+    if !text.contains(HOSTED_THREAD_PREFIX) && !text.contains("t3-thread://v") && (origin.is_empty() || !text.contains(origin)) { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let at: u64 = 0
+    let done: u64 = 0
+    let n = text.len()
+    while at < n {
+        let hit = n
+        for pfx in [HOSTED_THREAD_PREFIX, V2_THREAD_PREFIX, V1_THREAD_PREFIX] {
+            let k = text.find_from(pfx, at) ?? n
+            if k < hit { hit = k }
+        }
+        if !origin.is_empty() {
+            let k = text.find_from(origin, at) ?? n
+            if k < hit { hit = k }
+        }
+        if hit >= n { break }
+        if hit > 0 && is_url_lead_bad(text.byte(hit - 1)) { at = hit + 1; continue }
+        let end = hit
+        while end < n && !is_url_stop(text.byte(end)) { end += 1 }
+        while end > hit && is_trailing_punct(text.byte(end - 1)) { end -= 1 }
+        let raw_url = unescape(text[hit..end].clone())
+        if parse_thread_href(raw_url, origin) is .Some(link) {
+            out.push_str(text[done..hit])
+            out.push_str(s.v_thread_link_chip(link, ""))
+            done = end
+            at = end
+        } else {
+            at = hit + 1
+        }
+    }
+    if done == 0 { return text.clone() }
+    out.push_str(text[done..n])
+    out.to_str() ?? text.clone()
+}
+
+priv const THREAD_SENTINEL_HOST: str = "https://hemo-t3-thread.invalid/"
+
+/// Preserves `t3-thread://` markdown links (`[label](t3-thread://...)` and `<t3-thread://...>`) across
+/// `md.to_html_with(..., unsafe_html: false)` for user messages, skipping all code/HTML ranges and escaped delimiters.
+pub fn shield_t3_thread_links(t: str) -> str {
+    if !t.contains("t3-thread://v") || t.contains(THREAD_SENTINEL_HOST) { return t.clone() }
+    let excluded = markdown_excluded_ranges(t)
+    let out = std.bytes.Bytes.with_capacity(t.len() + 64)
+    let at: u64 = 0
+    let done: u64 = 0
+    let n = t.len()
+    while at < n {
+        let skip = range_end_at(excluded, at)
+        if skip > at { at = skip; continue }
+        if t.byte(at) == '\\' && at + 1 < n { at += 2; continue }
+        if t.byte(at) == '[' {
+            if match_md_link_at(t, at) is .Some((label, href, end)) {
+                let h = href.trim()
+                if h.starts_with(V2_THREAD_PREFIX) || h.starts_with(V1_THREAD_PREFIX) {
+                    let rest = after_prefix(h, "t3-thread://")
+                    if !rest.is_empty() {
+                        out.push_str(t[done..at])
+                        if rest.contains(")") {
+                            out.push_str("[$label](<$THREAD_SENTINEL_HOST$rest>)")
+                        } else {
+                            out.push_str("[$label]($THREAD_SENTINEL_HOST$rest)")
+                        }
+                        done = end
+                        at = end
+                        continue
+                    }
+                }
+            }
+        }
+        if t.byte(at) == '<' {
+            let gt = t.find_from(">", at + 1) ?? n
+            if gt < n {
+                let inner: view str = t[at + 1..gt]
+                if (inner.starts_with(V2_THREAD_PREFIX) || inner.starts_with(V1_THREAD_PREFIX)) && !inner.contains(" ") && !inner.contains("\n") {
+                    let rest = after_prefix(inner.clone(), "t3-thread://")
+                    if !rest.is_empty() {
+                        out.push_str(t[done..at])
+                        out.push_str("<$THREAD_SENTINEL_HOST$rest>")
+                        done = gt + 1
+                        at = gt + 1
+                        continue
+                    }
+                }
+            }
+        }
+        if t.byte(at) >= 0x80u8 {
+            at += 1
+            while at < n && (t.byte(at) & 0xC0u8) == 0x80u8 { at += 1 }
+            continue
+        }
+        at += 1
+    }
+    if done == 0 { return t.clone() }
+    out.push_str(t[done..n])
+    out.to_str() ?? t.clone()
+}
+
+pub fn unshield_t3_thread_links(html: str) -> str {
+    if !html.contains(THREAD_SENTINEL_HOST) { return html.clone() }
+    html.replace("href=\"$THREAD_SENTINEL_HOST", "href=\"t3-thread://").replace(">$THREAD_SENTINEL_HOST", ">t3-thread://")
+}
+
+/// Replaces thread links (`<a href="...">` and any un-autolinked bare thread URLs outside code/pre/button)
+/// with styled clickable `ThreadContextChip` hyperlinks matching T3 Code's `MarkdownThreadLink`.
+pub fn App.thread_links_in(s: App, html: str) -> str {
+    let origin = s.thread_link_origin()
+    if !html.contains(HOSTED_THREAD_PREFIX) && !html.contains("t3-thread://v") && (origin.is_empty() || !html.contains(origin)) {
+        return html.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(html.len() + 128)
+    let at: u64 = 0
+    let n = html.len()
+    let shut: i64 = 0
+    let in_a: i64 = 0
+    while at < n {
+        let lt = html.find_from("<", at) ?? n
+        if lt > at {
+            if shut == 0 && in_a == 0 {
+                out.push_str(s.replace_bare_thread_urls(html[at..lt].clone(), origin))
+            } else {
+                out.push_str(html[at..lt])
+            }
+        }
+        if lt >= n { break }
+        let gt = html.find_from(">", lt) ?? n
+        if gt >= n { out.push_str(html[lt..n]); break }
+        let tag_raw: view str = html[lt..gt + 1]
+        let close = tag_raw.starts_with("</")
+        let head = if close { lt + 2 } else { lt + 1 }
+        let k = head
+        while k < gt && ((html.byte(k) >= 'a' && html.byte(k) <= 'z') || (html.byte(k) >= 'A' && html.byte(k) <= 'Z') || (html.byte(k) >= '0' && html.byte(k) <= '9') || html.byte(k) == '-') { k += 1 }
+        let tag = lower(html[head..k].clone())
+        if !close && tag == "a" && shut == 0 && in_a == 0 {
+            let href = extract_href_attr(html[lt..gt + 1].clone())
+            if parse_thread_href(href, origin) is .Some(link) {
+                let end_a = html.find_from("</a>", gt + 1) ?? n
+                if end_a < n {
+                    let written = plain_between_tags(html[gt + 1..end_a].clone())
+                    out.push_str(s.v_thread_link_chip(link, written))
+                    at = end_a + 4
+                    continue
+                }
+            }
+        }
+        let step: i64 = if close { -1 } else { 1 }
+        if tag == "code" || tag == "pre" || tag == "samp" || tag == "kbd" || tag == "button" { shut += step; if shut < 0 { shut = 0 } }
+        if tag == "a" { in_a += step; if in_a < 0 { in_a = 0 } }
+        out.push_str(html[lt..gt + 1])
+        at = gt + 1
+    }
+    out.to_str() ?? html.clone()
+}
+
+/// Finds a flat markdown link `[label](href)` or `[label](<href>)` starting strictly at `at`,
+/// without ever crossing an unescaped `[`, `]`, `<`, `` ` ``, or `\n`. Returns `(label, href, end_exclusive)`.
+priv fn match_md_link_at(text: str, at: u64) -> Option<(str, str, u64)> {
+    let n = text.len()
+    if at >= n || text.byte(at) != '[' { return .None }
+    let i = at + 1
+    while i < n {
+        let c = text.byte(i)
+        if c == '\\' && i + 1 < n { i += 2; continue }
+        if c == '[' || c == '\n' || c == '`' || c == '<' { return .None }
+        if c == ']' { break }
+        i += 1
+    }
+    if i + 2 >= n || text.byte(i) != ']' || text.byte(i + 1) != '(' { return .None }
+    let label: str = text[at + 1..i].clone()
+    let dstart = i + 2
+    while dstart < n && (text.byte(dstart) == ' ' || text.byte(dstart) == '\t') { dstart += 1 }
+    if dstart >= n { return .None }
+    if text.byte(dstart) == '<' {
+        let gt = text.find_from(">", dstart + 1) ?? return .None
+        let k = gt + 1
+        while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t') { k += 1 }
+        if k >= n || text.byte(k) != ')' { return .None }
+        return .Some((label, text[dstart + 1..gt].clone(), k + 1))
+    }
+    let j = dstart
+    let depth: i64 = 0
+    while j < n {
+        let c = text.byte(j)
+        if c == '\\' && j + 1 < n { j += 2; continue }
+        if c == '(' { depth += 1 }
+        else if c == ')' {
+            if depth == 0 { return .Some((label, text[dstart..j].trim().clone(), j + 1)) }
+            depth -= 1
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            let k = j
+            while k < n && (text.byte(k) == ' ' || text.byte(k) == '\t') { k += 1 }
+            if k < n && text.byte(k) == ')' && depth == 0 {
+                return .Some((label, text[dstart..j].clone(), k + 1))
+            }
+            return .None
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn App.rich_accept_thread_link(mut s: App, link: ParsedThreadLink, written_label: str) -> str {
+    // v1 links name no environment -> stay as links in composer, matching upstream `threadLinkContextReferences`.
+    if link.env.is_empty() { return "" }
+    let can_read = s.is_here(link.env) ||
+        (s.comp.links.place == s.menus.place && !s.menus.place.is_empty() && s.comp.links.names.contains(link.env)) ||
+        (s.menus.place.is_empty() && s.thread_known_in(link.env, link.thread))
+    if !can_read { return "" }
+    let (loaded, eff_env, tid, rtitle, _, _) = s.resolve_thread_link(link)
+    let (_, alt_tid) = thread_id_candidates(link)
+    let title = if !rtitle.trim().is_empty() {
+        clean_thread_label(rtitle)
+    } else if !written_label.trim().is_empty() {
+        clean_thread_label(written_label)
+    } else {
+        "Thread"
+    }
+    let env = if eff_env.is_empty() { link.env.clone() } else { eff_env }
+    // Reuse existing record for the same (env, thread) or allocate a collision-free contextId.
+    let existing = ""
+    for r in s.menus.fill.refs {
+        if field(r, "kind") == "thread" && field(r, "environmentId") == env && field(r, "threadId") == tid {
+            existing = field(r, "contextId")
+            break
+        }
+    }
+    let cid = existing
+    if cid.is_empty() {
+        cid = context_id("thread_$tid")
+        let attempt = 0u64
+        while s.menus.fill.refs.any({ r => field(r, "contextId") == cid }) {
+            cid = context_id("thread_$env/$tid/$attempt")
+            attempt += 1
+        }
+        s.menus.fill.refs.push("{\"version\":1,\"kind\":\"thread\",\"contextId\":${quote(cid)},\"label\":${quote(title)},\"environmentId\":${quote(env)},\"threadId\":${quote(tid)},\"title\":${quote(title)}}")
+    }
+    if !loaded && rtitle.is_empty() { s.thread_link_fetch_pair(env, tid, alt_tid) }
+    "[$title](t3-context://v1/thread/$cid)"
+}
+
+/// Scans pasted composer text (respecting full Markdown excluded ranges: fenced/blockquoted/indented code,
+/// multiline code spans, and HTML tags) and converts readable thread links into `[Title](t3-context://v1/thread/<cid>)` chips.
+pub fn App.rich_thread_links(mut s: App, text: str) -> str {
+    let origin = s.thread_link_origin()
+    if !text.contains(HOSTED_THREAD_PREFIX) && !text.contains("t3-thread://v") && (origin.is_empty() || !text.contains(origin)) {
+        return text.clone()
+    }
+    let excluded = markdown_excluded_ranges(text)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let skip = range_end_at(excluded, at)
+        if skip > at {
+            out.push_str(text[at..skip])
+            at = skip
+            continue
+        }
+        let c = text.byte(at)
+        if c >= 0x80u8 {
+            out.push_byte(c)
+            at += 1
+            while at < n && (text.byte(at) & 0xC0u8) == 0x80u8 {
+                out.push_byte(text.byte(at))
+                at += 1
+            }
+            continue
+        }
+        if c == '\\' && at + 1 < n && text.byte(at + 1) >= 33u8 && text.byte(at + 1) <= 126u8 {
+            out.push_str(text[at..at + 2])
+            at += 2
+            continue
+        }
+        // Markdown link: [label](href)
+        if c == '[' {
+            if match_md_link_at(text, at) is .Some((label, href, end)) {
+                if parse_thread_href(href, origin) is .Some(link) {
+                    let repl = s.rich_accept_thread_link(link, label)
+                    if !repl.is_empty() {
+                        out.push_str(repl)
+                        at = end
+                        continue
+                    }
+                }
+                // Preserve non-thread links untouched so thread URLs inside their label/href aren't double-rewritten
+                out.push_str(text[at..end])
+                at = end
+                continue
+            }
+        }
+        // Autolink: <href>
+        if c == '<' {
+            let gt = text.find_from(">", at + 1) ?? n
+            if gt < n && !text[at + 1..gt].contains("\n") {
+                let href: str = text[at + 1..gt].clone()
+                if parse_thread_href(href, origin) is .Some(link) {
+                    let repl = s.rich_accept_thread_link(link, "")
+                    if !repl.is_empty() {
+                        out.push_str(repl)
+                        at = gt + 1
+                        continue
+                    }
+                }
+            }
+        }
+        // Bare hosted / t3-thread / same-origin URL
+        let rest: view str = text[at..n]
+        let is_bare = rest.starts_with(HOSTED_THREAD_PREFIX) || rest.starts_with(V2_THREAD_PREFIX) || rest.starts_with(V1_THREAD_PREFIX) || (!origin.is_empty() && rest.starts_with(origin))
+        if is_bare && (at == 0 || !is_url_lead_bad(text.byte(at - 1))) {
+            let end = at
+            while end < n && !is_url_stop(text.byte(end)) && !in_ranges(excluded, end) { end += 1 }
+            while end > at && is_trailing_punct(text.byte(end - 1)) { end -= 1 }
+            let href: str = text[at..end].clone()
+            if parse_thread_href(href, origin) is .Some(link) {
+                let repl = s.rich_accept_thread_link(link, "")
+                if !repl.is_empty() {
+                    out.push_str(repl)
+                    at = end
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        at += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv const TLINK_MAX_RETRIES: u64 = 3
+
+priv fn tlink_backoff_ms(fails: u64) -> i64 {
+    let shift = if fails > 0 { std.num.min(fails - 1, 4) } else { 0 }
+    (2000u64 << shift).to_i64()
+}
+
+/// Clears pending metadata fetches and failure backoff for a remote environment/host on disconnect or reconnect.
+pub fn App.thread_links_drop_env(mut s: App, env_or_host: str) {
+    if env_or_host.is_empty() { return }
+    let alt = s.env_of(env_or_host)
+    let p1 = "$env_or_host/"
+    let p2 = "$alt/"
+    s.talk.names.tasked.retain { k => !k.starts_with(p1) && (alt.is_empty() || !k.starts_with(p2)) }
+    let drop_keys: Vec<str> = [k.clone() for (k, _) in s.talk.names.tmeta_fail.entries() if k.starts_with(p1) || (!alt.is_empty() && k.starts_with(p2))]
+    for dk in drop_keys { let _ = s.talk.names.tmeta_fail.remove(dk) }
+}
+
+/// Requests `orchestration.getThreadLinkMetadata` for an unknown reachable thread (including optional decoded fallback ID
+/// for custom-scheme `t3-thread://` links). Enforces per-target retry backoff and a bounded retry cap on transient failure.
+pub fn App.thread_link_fetch(mut s: App, env: str, thread: str) {
+    s.thread_link_fetch_pair(env, thread, "")
+}
+
+pub fn App.thread_link_fetch_pair(mut s: App, env: str, thread: str, alt_thread: str) {
+    if thread.is_empty() || s.lost || s.shell == 0 { return }
+    let eff = if env.is_empty() { s.menus.place.clone() } else { env.clone() }
+    let key = "$eff/$thread"
+    if s.talk.names.tasked.contains(key) || s.talk.names.tmeta.contains(key) { return }
+    if s.talk.names.tmeta_fail.get_view(key) is .Some(f) {
+        if f.0 >= TLINK_MAX_RETRIES || s.now < f.1 { return }
+    }
+    let has_alt = !alt_thread.is_empty() && alt_thread != thread
+    let ids_json = if has_alt { "[${quote(thread)},${quote(alt_thread)}]" } else { "[${quote(thread)}]" }
+    let payload = "{\"threadIds\":$ids_json}"
+    let meta = if has_alt { "$eff\t$thread\t$alt_thread" } else { "$eff\t$thread" }
+    if eff.is_empty() || s.is_here(eff) {
+        s.talk.names.tasked.push(key)
+        let _ = s.ask("talk:tlink:$meta", "orchestration.getThreadLinkMetadata", payload)
+    } else {
+        let host = s.host_for_env(eff)
+        let k = if host.is_empty() { std.u64.MAX } else { s.link_of(host) }
+        if k != std.u64.MAX && s.fleet.links[k].tie == .Up {
+            s.talk.names.tasked.push(key)
+            s.fleet_ask(k, "talk:tlink:$meta", "orchestration.getThreadLinkMetadata", payload)
+        }
+    }
+}
+
+/// Scans current thread items (skipping Markdown code/HTML excluded ranges) for unresolved thread links and fetches their metadata once.
+pub fn App.thread_links_want(mut s: App) {
+    if s.lost || s.shell == 0 { return }
+    let origin = s.thread_link_origin()
+    let pending: Vec<(str, str, str)> = []
+    for it in s.items {
+        if it.kind != "user_message" && it.kind != "assistant_message" { continue }
+        let t: view str = it.text
+        if !t.contains(HOSTED_THREAD_PREFIX) && !t.contains("t3-thread://v") && (origin.is_empty() || !t.contains(origin)) { continue }
+        let owned = t.clone()
+        let excluded = markdown_excluded_ranges(owned)
+        let at: u64 = 0
+        let n = owned.len()
+        while at < n {
+            let skip = range_end_at(excluded, at)
+            if skip > at { at = skip; continue }
+            let hit = n
+            for pfx in [HOSTED_THREAD_PREFIX, V2_THREAD_PREFIX, V1_THREAD_PREFIX] {
+                let k = owned.find_from(pfx, at) ?? n
+                if k < hit { hit = k }
+            }
+            if !origin.is_empty() {
+                let k = owned.find_from(origin, at) ?? n
+                if k < hit { hit = k }
+            }
+            if hit >= n { break }
+            if in_ranges(excluded, hit) { at = range_end_at(excluded, hit); continue }
+            let end = hit
+            while end < n && !is_url_stop(owned.byte(end)) && owned.byte(end) != ')' && !in_ranges(excluded, end) { end += 1 }
+            while end > hit && is_trailing_punct(owned.byte(end - 1)) { end -= 1 }
+            if parse_thread_href(owned[hit..end].clone(), origin) is .Some(link) {
+                let (loaded, eff, tid, rtitle, _, missing) = s.resolve_thread_link(link)
+                let (_, alt_tid) = thread_id_candidates(link)
+                if !loaded && rtitle.is_empty() && !missing && s.env_saved(eff) {
+                    let key = "$eff/$tid"
+                    let blocked = if s.talk.names.tmeta_fail.get_view(key) is .Some(f) { f.0 >= TLINK_MAX_RETRIES || s.now < f.1 } else { false }
+                    if !blocked && !s.talk.names.tasked.contains(key) && !pending.any({ p => p.0 == eff && p.1 == tid }) {
+                        pending.push((eff, tid, alt_tid))
+                    }
+                }
+            }
+            at = if end > hit { end } else { hit + 1 }
+        }
+    }
+    for (env, tid, alt) in pending { s.thread_link_fetch_pair(env, tid, alt) }
+}
+
+/// Replaces occurrences of `old_tok` with `new_tok` ONLY outside Markdown code/HTML excluded ranges.
+priv fn replace_outside_code(text: str, old_tok: str, new_tok: str) -> (str, bool) {
+    if old_tok.is_empty() || old_tok == new_tok || !text.contains(old_tok) { return (text.clone(), false) }
+    let excluded = markdown_excluded_ranges(text)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let at: u64 = 0
+    let done: u64 = 0
+    let changed = false
+    let n = text.len()
+    while at < n {
+        let skip = range_end_at(excluded, at)
+        if skip > at { at = skip; continue }
+        let hit = text.find_from(old_tok, at) ?? n
+        if hit >= n { break }
+        if in_ranges(excluded, hit) { at = range_end_at(excluded, hit); continue }
+        out.push_str(text[done..hit])
+        out.push_str(new_tok)
+        changed = true
+        done = hit + old_tok.len()
+        at = done
+    }
+    if !changed { return (text.clone(), false) }
+    out.push_str(text[done..n])
+    (out.to_str() ?? text.clone(), true)
+}
+
+/// Invalidates rendered chat items that reference `tid` (used on metadata resolution or live target thread renames).
+pub fn App.thread_links_invalidate(mut s: App, tid: str) {
+    if tid.is_empty() { return }
+    let enc = percent(tid)
+    let hseg = hosted_seg(tid)
+    let cid = context_id("thread_$tid")
+    for i in 0..s.items.len() {
+        if s.items[i].kind != "assistant_message" && s.items[i].kind != "user_message" { continue }
+        let t: view str = s.items[i].text
+        if t.contains(tid) || t.contains(enc) || t.contains(hseg) || t.contains(cid) {
+            let id = s.items[i].id.clone()
+            s.items[i].drawn = 0
+            s.dom.loosen("text:$id")
+            if !s.stale.contains(id) { s.stale.push(id) }
+        }
+    }
+}
+
+/// Refreshes any live AND boxed composer thread context records & matching ProseMirror atom chips when metadata or target title updates,
+/// updating `threadId` to `canonical_tid` when a decoded candidate matched, without touching literal code blocks or disturbing focus/selection.
+priv fn App.thread_links_refresh_composer(mut s: App, env: str, match_tid: str, canonical_tid: str, title: str) {
+    let clean = clean_thread_label(title)
+    let target_tid = if canonical_tid.is_empty() { match_tid.clone() } else { canonical_tid.clone() }
+    let changed_cids: Vec<(str, str)> = []
+    let any_ref_changed = false
+    for i in 0..s.menus.fill.refs.len() {
+        let r = s.menus.fill.refs[i].clone()
+        if field(r, "kind") != "thread" { continue }
+        let rtid = field(r, "threadId")
+        if rtid != match_tid && rtid != target_tid { continue }
+        let renv = field(r, "environmentId")
+        if !env.is_empty() && !renv.is_empty() && renv != env && !(s.is_here(env) && s.is_here(renv)) { continue }
+        let old_label = field(r, "label")
+        let cid = field(r, "contextId")
+        let tid_changed = rtid != target_tid
+        if old_label == clean && !tid_changed { continue }
+        let updated = json_put(json_put(json_put(r, "threadId", quote(target_tid)), "label", quote(clean)), "title", quote(clean))
+        s.menus.fill.refs[i] = updated
+        any_ref_changed = true
+        if old_label != clean { changed_cids.push((cid, old_label)) }
+    }
+    if !changed_cids.is_empty() {
+        let next_draft = s.draft.clone()
+        let draft_changed = false
+        for (cid, old_label) in changed_cids {
+            let old_tok = "[$old_label](t3-context://v1/thread/$cid)"
+            let new_tok = "[$clean](t3-context://v1/thread/$cid)"
+            let (replaced, did) = replace_outside_code(next_draft, old_tok, new_tok)
+            if did {
+                next_draft = replaced
+                draft_changed = true
+            }
+            let chip = s.rich_look(new_tok)
+            if !chip.is_empty() { s.dom.tell('J', "pen-is", "$new_tok\n$chip") }
+            s.dom.tell('J', "pen-relabel", "{\"old\":${quote(old_tok)},\"next\":${quote(new_tok)},\"label\":${quote(clean)},\"html\":${quote(chip)}}")
+        }
+        if draft_changed { s.draft = next_draft }
+    }
+    // Also refresh any stashed/boxed thread drafts so returning to a thread left before metadata arrived uses the canonical ID & title!
+    let box_keys: Vec<str> = [k.clone() for k in s.menus.aid.boxes.keys()]
+    for bk in box_keys {
+        let .Some(b) = s.menus.aid.boxes.remove(bk) else { continue }
+        let box_cids: Vec<(str, str)> = []
+        for i in 0..b.refs.len() {
+            let r = b.refs[i].clone()
+            if field(r, "kind") != "thread" { continue }
+            let rtid = field(r, "threadId")
+            if rtid != match_tid && rtid != target_tid { continue }
+            let renv = field(r, "environmentId")
+            if !env.is_empty() && !renv.is_empty() && renv != env && !(s.is_here(env) && s.is_here(renv)) { continue }
+            let old_label = field(r, "label")
+            let cid = field(r, "contextId")
+            let tid_changed = rtid != target_tid
+            if old_label == clean && !tid_changed { continue }
+            b.refs[i] = json_put(json_put(json_put(r, "threadId", quote(target_tid)), "label", quote(clean)), "title", quote(clean))
+            any_ref_changed = true
+            if old_label != clean { box_cids.push((cid, old_label)) }
+        }
+        for (cid, old_label) in box_cids {
+            let old_tok = "[$old_label](t3-context://v1/thread/$cid)"
+            let new_tok = "[$clean](t3-context://v1/thread/$cid)"
+            let (replaced, did) = replace_outside_code(b.draft, old_tok, new_tok)
+            if did { b.draft = replaced }
+        }
+        s.menus.aid.boxes.insert(bk.clone(), move b)
+    }
+    // Invalidate draft-persistence cache so `keep_paint()` emits updated canonical `threadId` & `label` across reloads!
+    if any_ref_changed { s.menus.keep.sum = "" }
+}
+
+/// Handles `orchestration.getThreadLinkMetadata` responses.
+/// `ok == false` records bounded retry backoff without inserting permanent missing sentinels;
+/// `ok == true` caches matched canonical metadata (marking an unmatched written ID absent so `resolve_thread_link` uses the canonical decoded ID)
+/// and settles absence only when no candidate matched.
+pub fn App.thread_links_heard(mut s: App, meta_key: str, raw: str, ok: bool) {
+    let parts = meta_key.split("\t")
+    let env = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let asked_tid = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let alt_tid = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let key = "$env/$asked_tid"
+    s.talk.names.tasked.retain { k => k != key }
+    if !ok {
+        let prev = if s.talk.names.tmeta_fail.get_view(key) is .Some(f) { f.0 } else { 0u64 }
+        let fails = prev + 1
+        s.talk.names.tmeta_fail.insert(key, (fails, s.now + tlink_backoff_ms(fails)))
+        return
+    }
+    let _ = s.talk.names.tmeta_fail.remove(key)
+    let found_asked = false
+    let found_alt = false
+    let alt_meta: (str, str) = ("", "")
+    for (tid, entry) in json_each(raw) {
+        let title = field(entry, "title")
+        let proj = field(entry, "projectId")
+        if tid == asked_tid { found_asked = true }
+        if !alt_tid.is_empty() && tid == alt_tid { found_alt = true; alt_meta = (title.clone(), proj.clone()) }
+        if !title.is_empty() {
+            s.talk.names.tmeta.insert("$env/$tid", (title.clone(), proj))
+            s.thread_links_refresh_composer(env, tid, tid, title)
+        }
+    }
+    if !found_asked && found_alt && !alt_meta.0.is_empty() {
+        // Mark the written encoded form absent so `resolve_thread_link` advances to and navigates with the canonical matched `alt_tid`!
+        s.talk.names.tmeta.insert("$env/$asked_tid", ("\u{0}", ""))
+        s.thread_links_refresh_composer(env, asked_tid, alt_tid, alt_meta.0)
+    } else if !asked_tid.is_empty() && !found_asked && !found_alt {
+        s.talk.names.tmeta.insert("$env/$asked_tid", ("\u{0}", ""))
+        if !alt_tid.is_empty() { s.talk.names.tmeta.insert("$env/$alt_tid", ("\u{0}", "")) }
+    }
+    s.thread_links_invalidate(asked_tid)
+    if !alt_tid.is_empty() { s.thread_links_invalidate(alt_tid) }
+}

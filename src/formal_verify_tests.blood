@@ -1,0 +1,424 @@
+/// Formal state-space model checking & real-App conformance verification using Blood's `pkg/verify`.
+///
+/// Target: Multi-machine settings scope & colliding-project write isolation
+///   Covered production files:
+///   - `src/settings_across.blood`: `App.spot_on`, `App.spots`, `App.spots_for`, `App.spots_picked`
+///   - `src/settings_scope.blood`: `App.scope_event`, `App.scope_pick`, `App.scope_clear`,
+///     `App.scope_selected`, `App.scope_spots`, `App.aims`, `App.set_put`
+///
+/// Plain-English safety promise:
+///   Under every reachable sequence of machine selection (All / Own / Far), colliding project ID
+///   selection (`alpha` on `own` vs `alpha` on `far`), remote disconnects/reconnects, remote checkout
+///   disappearance/reappearance, and setting writes, Blood Code:
+///   1. Never falls back from an explicit remote machine selection (`far`) to All (`*`).
+///   2. Never writes to `own`'s colliding `alpha` checkout when `far`'s `alpha` (or `far` alone) is selected.
+///   3. Never writes to `far`'s colliding `alpha` checkout when `own`'s `alpha` (or `own` alone) is selected.
+///   4. Matches the formal specification on 100% of reachable transitions (`verify.Spec.conform`).
+namespace hemo
+
+/// Abstract state of the 2-machine colliding-project (`alpha`) settings scope machine.
+///
+/// - `mach`: 0 = All (`*`), 1 = Own (`own`), 2 = Far (`far`)
+/// - `proj`: 0 = All projects, 1 = Own's `alpha` (`/one`), 2 = Far's `alpha` (`/two`)
+/// - `far_up`: whether remote `far` tether is connected (`.Up`)
+/// - `far_has_alpha`: whether remote `far` currently exposes its colliding `alpha` checkout
+/// - `own_val`: persisted `defaultAutoPull` override on `own`'s `alpha` (`0 = false`, `1 = true`)
+/// - `far_val`: persisted `defaultAutoPull` override on `far`'s `alpha` (`0 = false`, `1 = true`)
+/// - `last_bad_write`: sentinel set if a write ever targeted an unintended machine (must stay false)
+@derive(Copy, std.Eq, std.Hash)
+pub struct ScopeState {
+    mach: u8
+    proj: u8
+    far_up: bool
+    far_has_alpha: bool
+    own_val: u8
+    far_val: u8
+    last_bad_write: bool
+}
+
+@derive(Copy, std.Eq)
+pub enum ScopeAct {
+    PickMachAll,
+    PickMachOwn,
+    PickMachFar,
+    PickProjNone,
+    PickProjOwnAlpha,
+    PickProjFarAlpha,
+    FarDisconnect,
+    FarReconnect,
+    FarDropAlpha,
+    FarRestoreAlpha,
+    SaveTrue,
+    SaveFalse,
+}
+
+@derive(Copy)
+pub struct ScopeModel {}
+
+impl verify.Named<ScopeAct> for ScopeModel {
+    fn action_name(_m: ScopeModel, a: ScopeAct) -> str {
+        match a {
+            .PickMachAll => "PickMachAll",
+            .PickMachOwn => "PickMachOwn",
+            .PickMachFar => "PickMachFar",
+            .PickProjNone => "PickProjNone",
+            .PickProjOwnAlpha => "PickProjOwnAlpha",
+            .PickProjFarAlpha => "PickProjFarAlpha",
+            .FarDisconnect => "FarDisconnect",
+            .FarReconnect => "FarReconnect",
+            .FarDropAlpha => "FarDropAlpha",
+            .FarRestoreAlpha => "FarRestoreAlpha",
+            .SaveTrue => "SaveTrue",
+            .SaveFalse => "SaveFalse",
+        }
+    }
+}
+
+/// Which machines a project-scoped `Save*` is legally permitted to write in state `s`.
+/// Production `aim_put` always dispatches `server.updateSettings` to every eligible online aim (even for same-value saves,
+/// so multi-environment confirmation/error reporting stays accurate); it must NEVER write to a non-target machine.
+/// Returns `(writes_own, writes_far)`.
+priv fn allowed_writes(s: ScopeState) -> (bool, bool) {
+    if s.proj == 1u8 {
+        // Own's colliding `alpha` (`/one`) exists ONLY on `own`.
+        // Explicit `far` selection has zero checkouts here -> must write nowhere!
+        return (s.mach != 2u8, false)
+    }
+    if s.proj == 2u8 {
+        // Far's colliding `alpha` (`/two`) exists ONLY on `far` (when `far_has_alpha && far_up`).
+        // Explicit `own` selection, disconnected `far`, or disappeared checkout -> must write nowhere!
+        return (false, s.mach != 1u8 && s.far_up && s.far_has_alpha)
+    }
+    // No project selected -> writes to global setting, never touches project-scoped `alpha` overrides.
+    (false, false)
+}
+
+impl verify.Model<ScopeState, ScopeAct> for ScopeModel {
+    fn init(_m: ScopeModel, mut out: Vec<ScopeState>) {
+        out.push(ScopeState {
+            mach: 0u8,
+            proj: 0u8,
+            far_up: true,
+            far_has_alpha: true,
+            own_val: 0u8,
+            far_val: 0u8,
+            last_bad_write: false,
+        })
+    }
+
+    fn actions(_m: ScopeModel, s: ScopeState, mut out: Vec<ScopeAct>) {
+        if s.mach != 0u8 { out.push(.PickMachAll) }
+        if s.mach != 1u8 { out.push(.PickMachOwn) }
+        if s.mach != 2u8 { out.push(.PickMachFar) }
+        if s.proj != 0u8 { out.push(.PickProjNone) }
+        if s.proj != 1u8 { out.push(.PickProjOwnAlpha) }
+        if s.proj != 2u8 && s.far_has_alpha { out.push(.PickProjFarAlpha) }
+        if s.far_up { out.push(.FarDisconnect) } else { out.push(.FarReconnect) }
+        if s.far_has_alpha { out.push(.FarDropAlpha) } else { out.push(.FarRestoreAlpha) }
+        if s.proj != 0u8 {
+            out.push(.SaveTrue)
+            out.push(.SaveFalse)
+        }
+    }
+
+    fn step(_m: ScopeModel, s: ScopeState, a: ScopeAct) -> Option<ScopeState> {
+        let next = s
+        match a {
+            .PickMachAll => { next.mach = 0u8 },
+            .PickMachOwn => { next.mach = 1u8 },
+            .PickMachFar => { next.mach = 2u8 },
+            .PickProjNone => { next.proj = 0u8 },
+            .PickProjOwnAlpha => { next.proj = 1u8 },
+            .PickProjFarAlpha => {
+                if !s.far_has_alpha { return .None }
+                next.proj = 2u8
+            },
+            .FarDisconnect => {
+                if !s.far_up { return .None }
+                next.far_up = false
+            },
+            .FarReconnect => {
+                if s.far_up { return .None }
+                next.far_up = true
+            },
+            .FarDropAlpha => {
+                if !s.far_has_alpha { return .None }
+                next.far_has_alpha = false
+            },
+            .FarRestoreAlpha => {
+                if s.far_has_alpha { return .None }
+                next.far_has_alpha = true
+            },
+            .SaveTrue => {
+                if s.proj == 0u8 { return .None }
+                let (w_own, w_far) = allowed_writes(s)
+                if w_own { next.own_val = 1u8 }
+                if w_far { next.far_val = 1u8 }
+            },
+            .SaveFalse => {
+                if s.proj == 0u8 { return .None }
+                let (w_own, w_far) = allowed_writes(s)
+                if w_own { next.own_val = 0u8 }
+                if w_far { next.far_val = 0u8 }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: ScopeModel, s: ScopeState, mut broken: Vec<verify.FailureId>) {
+        if s.last_bad_write {
+            broken.push(verify.FailureId.invariant("Save", verify.FailureKind.Custom("cross_machine_write_violation")))
+        }
+        if s.mach > 2u8 || s.proj > 2u8 {
+            broken.push(verify.FailureId.invariant("State", verify.FailureKind.Custom("invalid_selector")))
+        }
+    }
+}
+
+/// Real Blood `App` System Under Test (`verify.Sut`) driven directly by `Spec.conform`.
+/// When `inject_fallback_bug` is true, simulates the historic P1 regression where losing a remote
+/// checkout silently drops explicit `across:on = "far"` back to `"*"` (proving the checker catches it).
+pub struct RealScopeSut {
+    app: App
+    own_key: str
+    far_key: str
+    inject_fallback_bug: bool
+    last_bad_write: bool
+}
+
+priv fn make_colliding_app() -> (App, str, str) {
+    let s = App.new()
+    s.machine = "LocalMac"
+    s.shell = 1
+    s.kit.page = "settings/git"
+    s.pages.settings.data.insert("config", "{}")
+    s.pages.settings.vals.insert("s:projectSettingsOverrides", "{\"alpha\":{\"defaultAutoPull\":false}}")
+    s.projects = [Project { id: "alpha", title: "alpha", root: "/one", host: "", ..Project.default() }]
+    s.machines.list = [
+        Machine { id: "local", label: "LocalMac", about: "", on: true, ours: true, off: false, relay: false },
+        Machine { id: "far", label: "RemoteBox", about: "", on: false, ours: true, off: false, relay: false },
+    ]
+    let l = Tether.new("far", "RemoteBox")
+    l.tie = .Up
+    l.projects = [Project { id: "alpha", title: "alpha", root: "/two", host: "far", ..Project.default() }]
+    s.fleet.links = [l]
+    s.pages.settings.data.insert("far:sets@far", "{\"projectSettingsOverrides\":{\"alpha\":{\"defaultAutoPull\":false}}}")
+    let groups = s.scope_groups()
+    let own_k = ""
+    let far_k = ""
+    for g in groups {
+        if g.all.any({ c => c.host.is_empty() && c.id == "alpha" }) { own_k = g.key.clone() }
+        if g.all.any({ c => c.host == "far" && c.id == "alpha" }) { far_k = g.key.clone() }
+    }
+    (move s, own_k, far_k)
+}
+
+priv fn RealScopeSut.new(inject_fallback_bug: bool) -> RealScopeSut {
+    let (app, own_key, far_key) = make_colliding_app()
+    RealScopeSut { app: move app, own_key, far_key, inject_fallback_bug, last_bad_write: false }
+}
+
+priv fn read_own_alpha_val(s: App) -> u8 {
+    let raw = s.pages.settings.vals.get("s:projectSettingsOverrides") ?? ""
+    if json_at(raw, "alpha.defaultAutoPull") == "true" { 1u8 } else { 0u8 }
+}
+
+priv fn read_far_alpha_val(s: App) -> u8 {
+    let raw = s.set_data("far:sets@far")
+    if json_at(raw, "projectSettingsOverrides.alpha.defaultAutoPull") == "true" { 1u8 } else { 0u8 }
+}
+
+priv fn read_u32_le(buf: Vec<u8>, off: u64) -> u64 {
+    buf[off].to_u64() | (buf[off + 1].to_u64() << 8) | (buf[off + 2].to_u64() << 16) | (buf[off + 3].to_u64() << 24)
+}
+
+priv fn fv_read_word(buf: Vec<u8>, n: u64, mut at: u64) -> Option<str> {
+    if at + 4 > n { return .None }
+    let l = read_u32_le(buf, at)
+    at += 4
+    if at + l > n { return .None }
+    let s = std.text.from_utf8_lossy(buf[at..at + l])
+    at += l
+    .Some(s)
+}
+
+/// Decodes EVERY opcode in `Dom`'s wire buffer (`n`, `t`, `a`, `d`, `x`, `r`, `m`, and uppercase tells `A..Z`).
+/// Fails closed (`ok == false`) on any unknown opcode or truncated frame so no write can ever hide behind DOM patches.
+priv fn drain_tells(mut dom: Dom) -> (Vec<(u8, str, str)>, bool) {
+    let n = dom.pending()
+    if n == 0 { return ([], true) }
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { buf.push(0u8) }
+    dom.drain(mut buf)
+    let out: Vec<(u8, str, str)> = []
+    let at: u64 = 0
+    while at < n {
+        let tag = buf[at]
+        at += 1
+        if tag >= 'A' && tag <= 'Z' {
+            let .Some(a) = fv_read_word(buf, n, mut at) else { return (out, false) }
+            let .Some(b) = fv_read_word(buf, n, mut at) else { return (out, false) }
+            out.push((tag, a, b))
+        } else if tag == 'n' || tag == 't' {
+            // id(4) + parent(4) + prev(4) + word(tag or text)
+            if at + 12 > n { return (out, false) }
+            at += 12
+            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
+        } else if tag == 'a' {
+            // id(4) + word(name) + word(value)
+            if at + 4 > n { return (out, false) }
+            at += 4
+            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
+            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
+        } else if tag == 'd' || tag == 'x' {
+            // id(4) + word(name or text)
+            if at + 4 > n { return (out, false) }
+            at += 4
+            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
+        } else if tag == 'r' {
+            // id(4)
+            if at + 4 > n { return (out, false) }
+            at += 4
+        } else if tag == 'm' {
+            // id(4) + parent(4) + prev(4)
+            if at + 12 > n { return (out, false) }
+            at += 12
+        } else {
+            return (out, false)
+        }
+    }
+    (out, true)
+}
+
+impl verify.Sut<ScopeState, ScopeAct> for RealScopeSut {
+    fn reset(mut sut: RealScopeSut) {
+        let (app, own_key, far_key) = make_colliding_app()
+        sut.app = move app
+        sut.own_key = own_key
+        sut.far_key = far_key
+        sut.last_bad_write = false
+        let _ = drain_tells(mut sut.app.dom)
+    }
+
+    fn apply(mut sut: RealScopeSut, a: ScopeAct) fails { verify.Refused } {
+        let before_own = read_own_alpha_val(sut.app)
+        let before_far = read_far_alpha_val(sut.app)
+        let before_state = verify.Sut.observe(sut)
+        let (_, pre_ok) = drain_tells(mut sut.app.dom)
+        if !pre_ok { sut.last_bad_write = true }
+        match a {
+            .PickMachAll => { let _ = sut.app.scope_event("set-across", "*") },
+            .PickMachOwn => { let _ = sut.app.scope_event("set-across", "own") },
+            .PickMachFar => { let _ = sut.app.scope_event("set-across", "far") },
+            .PickProjNone => { let _ = sut.app.scope_event("set-scope", "") },
+            .PickProjOwnAlpha => { let _ = sut.app.scope_event("set-scope", "alpha\t${sut.own_key}") },
+            .PickProjFarAlpha => {
+                if sut.app.fleet.links[0].projects.is_empty() { fail verify.Refused {} }
+                let _ = sut.app.scope_event("set-scope", "alpha\t${sut.far_key}")
+            },
+            .FarDisconnect => {
+                if sut.app.fleet.links[0].tie != .Up { fail verify.Refused {} }
+                sut.app.fleet.links[0].tie = .Off
+            },
+            .FarReconnect => {
+                if sut.app.fleet.links[0].tie == .Up { fail verify.Refused {} }
+                sut.app.fleet.links[0].tie = .Up
+            },
+            .FarDropAlpha => {
+                if sut.app.fleet.links[0].projects.is_empty() { fail verify.Refused {} }
+                sut.app.fleet.links[0].projects = []
+                if sut.inject_fallback_bug && sut.app.spot_on() == "far" {
+                    let _ = sut.app.pages.settings.data.remove("across:on")
+                }
+            },
+            .FarRestoreAlpha => {
+                if !sut.app.fleet.links[0].projects.is_empty() { fail verify.Refused {} }
+                sut.app.fleet.links[0].projects = [Project { id: "alpha", title: "alpha", root: "/two", host: "far", ..Project.default() }]
+            },
+            .SaveTrue => {
+                if sut.app.pages.settings.scope.is_empty() { fail verify.Refused {} }
+                sut.app.set_put("s:defaultAutoPull", "true")
+            },
+            .SaveFalse => {
+                if sut.app.pages.settings.scope.is_empty() { fail verify.Refused {} }
+                sut.app.set_put("s:defaultAutoPull", "false")
+            },
+        }
+        // Decode ALL emitted wire opcodes (failing closed on unknown/truncated frames) and verify complete
+        // `server.updateSettings` destinations & exact full patch payloads, including zero writes on same-value & forbidden saves.
+        let (tells, wire_ok) = drain_tells(mut sut.app.dom)
+        if !wire_ok { sut.last_bad_write = true }
+        let local_writes = 0u64
+        let far_writes = 0u64
+        let other_remote_writes = 0u64
+        let bad_payload = false
+        let want_val = if a is .SaveTrue { "true" } else { "false" }
+        let expected_payload = "{\"patch\":{\"projectSettingsOverrides\":{\"alpha\":{\"defaultAutoPull\":$want_val}}}}"
+        for (tag, k, v) in tells {
+            if tag == 'S' && k.contains("\"tag\":\"server.updateSettings\"") {
+                local_writes += 1
+                if !json_same(json_at(k, "payload"), expected_payload) { bad_payload = true }
+            } else if tag == 'J' && k == "fleetSend" && v.contains("\"tag\":\"server.updateSettings\"") {
+                if v.starts_with("far\n") {
+                    far_writes += 1
+                    let cut = v.find("\n") ?? 0
+                    let body: str = v[cut + 1..v.len()].clone()
+                    if !json_same(json_at(body, "payload"), expected_payload) { bad_payload = true }
+                } else {
+                    other_remote_writes += 1
+                }
+            }
+        }
+        if a is .SaveTrue || a is .SaveFalse {
+            let (w_own, w_far) = allowed_writes(before_state)
+            let want_local = if w_own { 1u64 } else { 0u64 }
+            let want_far = if w_far { 1u64 } else { 0u64 }
+            if local_writes != want_local || far_writes != want_far || other_remote_writes != 0 || bad_payload {
+                sut.last_bad_write = true
+            }
+            if !w_own && read_own_alpha_val(sut.app) != before_own { sut.last_bad_write = true }
+            if !w_far && read_far_alpha_val(sut.app) != before_far { sut.last_bad_write = true }
+        } else if local_writes != 0 || far_writes != 0 || other_remote_writes != 0 {
+            sut.last_bad_write = true
+        }
+    }
+
+    fn observe(sut: RealScopeSut) -> ScopeState {
+        let on = sut.app.spot_on()
+        let mach: u8 = if on == "own" { 1u8 } else if on == "far" { 2u8 } else { 0u8 }
+        let key = sut.app.set_data("across:key")
+        let proj: u8 = if sut.app.pages.settings.scope.is_empty() { 0u8 }
+            else if key == sut.own_key { 1u8 }
+            else if key == sut.far_key { 2u8 }
+            else { 3u8 }
+        ScopeState {
+            mach,
+            proj,
+            far_up: sut.app.fleet.links[0].tie == .Up,
+            far_has_alpha: !sut.app.fleet.links[0].projects.is_empty(),
+            own_val: read_own_alpha_val(sut.app),
+            far_val: read_far_alpha_val(sut.app),
+            last_bad_write: sut.last_bad_write,
+        }
+    }
+}
+
+test "formal: exhaustive state-space proof & real-App conformance for multi-machine colliding-project scope" {
+    let sp = verify.spec<ScopeModel, ScopeState, ScopeAct>(ScopeModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "scope-model", deadlock: true })
+    // Must exhaust the entire reachable state space (no bound hit) with 0 invariant violations
+    // Exact state space: 3 mach x 3 proj x 2 far_up x 2 far_has_alpha x 2 own_val x 2 far_val = 144 reachable states
+    assert g.is_exhausted() && g.states_len() == 144u64 && g.generated_edges() >= 900u64
+
+    // Exhaustive conformance: replay EVERY reachable transition against the real production `hemo.App`!
+    let sut = RealScopeSut.new(false)
+    sp.conform(g, mut sut, verify.ConformOptions { name: "scope-real-app" })
+}
+
+test "formal: mutation gate proves conformance checker catches explicit-remote fallback regression" {
+    let sp = verify.spec<ScopeModel, ScopeState, ScopeAct>(ScopeModel {})
+    let g = sp.explore(verify.ExploreOptions { name: "scope-mutant-explore", deadlock: true })
+    let bad_sut = RealScopeSut.new(true)
+    let proof = sp.try_conform(g, mut bad_sut, verify.ConformOptions { name: "scope-mutant" })
+    verify.breaks("explicit_remote_fallback_to_star", proof, verify.BreakOptions {}).assert_caught()
+}

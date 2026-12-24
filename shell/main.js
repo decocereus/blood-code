@@ -1,13 +1,14 @@
 import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 const errors = window.hemoErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
-const draft = () => find('[data-input=draft]'), scroller = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
+let scCache = null
+const draft = () => find('[data-input=draft]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
 // What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
 export const hello = []
 export const extra = {
   // The address keeps the open thread, so a reload comes back to it.
-  here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + id : '')) },
+  here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + encodeURIComponent(id) : '')) },
   // And the page open in place of it or over it.
   page: p => { const at = hash().split('?')[0]; write(p ? (at || '#') + '?' + p : at) },
   // After sleep the socket may only look open: it is let go and made again at once.
@@ -28,13 +29,13 @@ export const extra = {
     extra.here(''); queueMicrotask(() => { for (const f of hello) f() })
   },
   // The older part of a thread.
-  past: async v => { const [id, from] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', id, raw)) },
+  past: async v => { const [id, from, env = '', gen = ''] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', gen ? `${env}\t${id}\t${gen}` : id, raw)) },
 }
 let beat
 const old = path => request(path, '', 'GET')
 let ws, canvas, code = ''
 // Blood may ask for something before the script that does it has loaded: it is done as soon as it can be, in the order asked.
-let early = []; const late = setInterval(() => { const l = early; early = []; for (const [k, v] of l) if (extra[k]) extra[k](v); else early.push([k, v]) }, 60); setTimeout(() => { clearInterval(late); early = undefined }, 15000)
+let early = []; const late = setInterval(() => { if (!early.length) return; const l = early; early = []; for (const [k, v] of l) if (extra[k]) extra[k](v); else early.push([k, v]) }, 60); setTimeout(() => { clearInterval(late); early = undefined }, 15000)
 async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
 const on = {
   E: e => { errors.push(e); console.warn('hemo', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
@@ -43,14 +44,18 @@ const on = {
   K: css => wearCss(sheet, css),
 }
 // Served by a T3 server, the page is that server's own: its addresses and its sign-in.
-if (await served()) usePaths()
+const isServed = !!(await served())
+if (isServed) usePaths()
 const front = page.front.name, guest = front === 'guest' ? await import('./guest.js') : undefined
-const wasm = await (await fetch('./hemo.wasm')).arrayBuffer(), root = document.getElementById('root')
+const wasm = await (WebAssembly.compileStreaming
+  ? WebAssembly.compileStreaming(fetch('./hemo.wasm')).catch(async () => WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer()))
+  : WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer()))
+const root = document.getElementById('root')
 let app, over = false
 // Blood stopped: what was being written goes where the next page looks for it, and a new copy of the app draws the page that says so.
 on.dead = e => {
   over = true; const s = ws, d = draft(), text = (d?.value ?? d?.innerText ?? '').trim(), [, id, thread = ''] = hash().split('?')[0].split('/'); ws = undefined; s?.close(); clearTimeout(timer); errors.push(e)
-  if (text && id) try { const k = 'blood:unsent'; localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${thread}`]: text })) } catch { }
+  if (text && id) try { const k = 'blood:unsent', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })) } catch { }
   const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
   setTimeout(async () => {
     root.replaceChildren(); extra['front-reload'] = () => location.reload()
@@ -68,8 +73,16 @@ async function look() {
 if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
 extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
 if (front) app.event('front', front, JSON.stringify(await page.about(extra)))
+if (isServed) app.event('talk-paths', '1', '')
 app.tick(); await look()
-const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room(); setInterval(() => stick(app.tick), 1000)
+const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
+setInterval(() => {
+  const before = app.stats.patches
+  const s = scCache && scCache.isConnected ? scCache : null
+  const end = !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80
+  app.tick()
+  if (end && s && app.stats.patches !== before) s.scrollTop = s.scrollHeight
+}, 1000)
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
 const layer = () => find('[data-r=layer]')?.firstElementChild
@@ -109,8 +122,51 @@ async function connect() {
     s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('place-failed-url', mine.id, ''); app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
   } catch (e) { if (at !== mine) return; on.E(String(e)); if (e.why?.url) app.event('place-failed-url', at?.id ?? '', e.why.url); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
-// Takes a socket as the one in use.
-function adopt(s) { ws = s; s.up ||= s.readyState === 1; sit(s.url); window.hemoServer = new URL(s.url).origin.replace(/^ws/, 'http'); s.onmessage = e => { if (ws === s) stick(() => app.frame(e.data)) }; s.onclose = () => { if (ws !== s) return; ws = undefined; s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' })) } }
+// Takes a socket as the one in use. Coalesces bursts into one animation frame (or timer when hidden) so streaming triggers at most one layout per frame.
+// Reschedules pending work on visibility changes and drains received frames for the active socket before processing close.
+let wsGen = 0, wsCleanup = null
+function adopt(s) {
+  wsCleanup?.()
+  const gen = ++wsGen
+  ws = s; s.up ||= s.readyState === 1; sit(s.url); window.hemoServer = new URL(s.url).origin.replace(/^ws/, 'http')
+  let q = [], raf = 0, hiddenTimer = 0
+  const cancel = () => {
+    if (raf) { cancelAnimationFrame(raf); raf = 0 }
+    if (hiddenTimer) { clearTimeout(hiddenTimer); hiddenTimer = 0 }
+  }
+  const flush = () => {
+    cancel()
+    if (ws !== s || gen !== wsGen || !q.length) { q = []; return }
+    const batch = q; q = []
+    stick(() => { for (const d of batch) if (ws === s && gen === wsGen) app.frame(d) })
+    if (q.length && ws === s && gen === wsGen) schedule()
+  }
+  const schedule = () => {
+    if (raf || hiddenTimer) return
+    if (document.hidden) hiddenTimer = setTimeout(flush, 16)
+    else raf = requestAnimationFrame(flush)
+  }
+  const onVis = () => {
+    if (ws !== s || gen !== wsGen || !q.length) return
+    if (document.hidden && raf) { cancelAnimationFrame(raf); raf = 0; schedule() }
+    else if (!document.hidden && hiddenTimer) { clearTimeout(hiddenTimer); hiddenTimer = 0; schedule() }
+  }
+  document.addEventListener('visibilitychange', onVis)
+  wsCleanup = () => { cancel(); document.removeEventListener('visibilitychange', onVis); q = [] }
+  s.onmessage = e => {
+    if (ws !== s || gen !== wsGen) return
+    q.push(e.data)
+    schedule()
+  }
+  s.onclose = () => {
+    cancel(); document.removeEventListener('visibilitychange', onVis)
+    if (ws !== s || gen !== wsGen) { q = []; return }
+    if (q.length) flush()
+    if (ws !== s || gen !== wsGen) return
+    wsCleanup = null; ws = undefined; q = []
+    s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' }))
+  }
+}
 // A machine that is switched off leaves the page. When it was the one in use, the next one takes over.
 async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); location.reload() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
 addEventListener('online', () => app.event('conn-net', '', 'on')); addEventListener('offline', () => app.event('conn-net', '', 'off')); if (!navigator.onLine) app.event('conn-net', '', 'off')
@@ -118,7 +174,12 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) app.
 hello.push(look, () => app.event('panel-server', '', window.hemoServer ?? ''))
 if (front) { for (const f of ['talk', 'media', 'chat_page']) import(`./${f}.js`); fetch('./panel_icons.svg').then(r => r.text()).then(t => { const e = document.createElement('div'); e.innerHTML = t; e.firstElementChild.style.position = 'absolute'; document.body.append(e.firstElementChild) }).catch(() => {}); page.open({ pair, extra }) } else {
 connect()
-import('./talk.js').finally(() => import('./menus.js').then(() => { import('./snap.js'); import('./comp.js'); import('./comp_mic.js') })); import('./panel.js'); import('./settings.js'); import('./work.js').then(() => import('./git.js')); import('./fleet.js'); import('./flow.js'); import('./mcp_app.js'); import('./chat_page.js'); import('./mcp_use.js'); import('./graft.js'); import('./media.js'); import('./live_stage.js'); import('./reserve.js'); import('./sidebar.js'); import('./device.js'); import('./chat.js'); import('./talk.js').finally(() => Promise.allSettled(['menus', 'panel', 'settings', 'work', 'fleet'].map(f => import(`./${f}.js`))).then(() => { import('./desktop.js'); import('./browser.js') })) }
+const core = Promise.allSettled([
+  import('./talk.js').finally(() => import('./menus.js').then(() => { import('./snap.js'); import('./comp.js'); import('./comp_mic.js') })),
+  import('./panel.js'), import('./settings.js'), import('./work.js').then(() => import('./git.js')), import('./fleet.js'),
+])
+core.then(() => { import('./desktop.js'); import('./browser.js') })
+import('./flow.js'); import('./mcp_app.js'); import('./chat_page.js'); import('./mcp_use.js'); import('./graft.js'); import('./media.js'); import('./live_stage.js'); import('./reserve.js'); import('./sidebar.js'); import('./device.js'); import('./chat.js') }
 // Blood Code's own Mac app: the bar at the top moves the window.
 if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 

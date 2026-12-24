@@ -6,8 +6,9 @@ The whole client is written in the Blood language and compiled to WebAssembly. B
 
 ## Layout
 
-- `src/app.blood` state, protocol, events, render. `src/view.blood` sidebar, composer, timeline. `src/kit.blood` what areas share.
-- Areas, one owner each: `menus` (pickers, composer), `talk` (what a thread can hold), `panel` (right panel), `settings` (every settings page, and usage), `work` (pull requests and issues, as pages and as panel tabs), `gaps` (what the first three left out; it may edit `menus*`, `talk*` and `panel*`), `fleet` (every agent on every connected machine), `graft` (the reader changes Blood Code from inside it). Each has `src/<area>.blood`, may add `src/<area>_*.blood`, `src/<area>_tests.blood` and `shell/<area>.js`.
+- `src/exports.blood` JS↔WASM ABI (`hemo_*` exports, heap-indirected `Vec<App>` handle).
+- `src/app.blood` state, protocol, events, render. `src/view.blood` sidebar, composer, timeline. `src/kit.blood` what areas share. `src/dom.blood` incremental region-based virtual DOM (`data-r`, `data-k`). `src/window.blood` bounded snapshots (`THREAD_ASK`), pagination, history cursors.
+- Areas, one owner each: `menus` (pickers, composer), `talk` (what a thread can hold), `panel` (right panel), `settings` (every settings page, and usage), `work` (pull requests and issues, as pages and as panel tabs), `gaps` (what the first three left out; it may edit `menus*`, `talk*` and `panel*`), `fleet` (every agent on every connected machine), `graft` (the reader changes Blood Code from inside it), `flow` / `home_widgets` (workflows, tools, Home Widgets), `front` / `auth_agent` / `prompt_links` / `guest_page` (standalone routes), `desktop` (Electron `desktopBridge`). Each has `src/<area>.blood`, may add `src/<area>_*.blood`, `src/<area>_tests.blood` and `shell/<area>.js`.
 - `src/live_*.blood` are the living graphics of the Blood look, off beside conversations unless someone chooses Full or Calm (the default, Quiet, draws nothing): `live_stage` decides what is shown and why, `live_vein` is the vessel of the open thread, `live_vial` its context, `live_ink` the water behind a new thread. `src/context.blood` is T3 Code's own context row in the thread details. `shell/live_stage.js` measures the page and runs the one frame loop, `shell/live_stage.wgsl` draws. `src/machines.blood` lists and connects machines. `native/mac` is the Mac app around the same files.
 - `src/parts*.blood` are generated from captured T3 screens. For your area write `tools/parts.<area>.js` (copy the shape of `tools/parts.spec.js`), save captures as `.lab/<area>-*.html`, run `bun tools/parts.ts <area>`. Never edit the output by hand. Part names are global: prefix them.
 
@@ -20,6 +21,50 @@ The whole client is written in the Blood language and compiled to WebAssembly. B
 - Pages: `s.kit_event("page", "issues", "")` opens one, `"page-close"` leaves it, the address keeps it. `src/pages.blood` asks `App.work_page(page)` for a whole `<main>` in place of the thread (which stays, hidden), and `App.settings_window(page)` for a window over it.
 - Your page paints its own regions in `App.work_paint` / `App.settings_paint`; its state is `s.pages.work` / `s.pages.settings`. `App.<area>_layer` draws menus over both.
 - State lives in your own struct in your own file. `s.say("...")` shows a notice.
+
+## Hard Invariants (Never Break)
+
+- **Single DOM ownership:** Blood owns every `[data-r="..."]` region; ProseMirror (`shell/comp_pen.js` via `draft.pen`) owns `[data-input=draft]`. **Never** mutate composer chips via `.replaceWith()`, `.remove()`, or `.innerHTML` — always go through `d.pen.edit(...)` (enforced by `tools/bridge-check.mjs`).
+- **Checked JS↔Blood protocol:** Every `s.dom.tell('J', "cmd", ...)` in `src/` must have a matching `extra` handler in `shell/`, and every `app.event('name', ...)` in `shell/` must be handled in `src/` (enforced by `tools/bridge-check.mjs`).
+- **Never trap in WASM:** Any WASM trap kills the instance and falls back to the crash screen. Never slice `x[N..x.len()]` without proving `x.len() >= N` (prefer `after_prefix(x, prefix)` or `some_of(x, a, b)`). Reserve `0` for trap/error returns in WASM FFI exports (fail-closed: `1` safe, `2` blocked).
+- **Verbatim upstream copy:** All user-facing strings must match upstream T3 Code verbatim (except branding `Blood Code`).
+- **Multi-machine isolation:** Never broadcast per-machine credentials or mutate a local project when a colliding remote project ID is selected. Always bind writes, uploads, and callbacks to `(machine/seat, project/owner, generation)` (formally checked in `src/formal_verify_tests.blood`).
+
+## Performance Laws
+
+- **Zero-copy `App` handle (`src/exports.blood`):** `App` is ~67 KB. Keep it heap-allocated inside a 1-element `Vec<App>` (`std.hot.box_new<Vec<App>>([App.new()])`) so exported calls move 24 B instead of 67 KB and stay well under the 1 MB WASM stack limit.
+- **Zero-copy JSON parsing:** Blood auto-borrows `str` to `[u8]`. Always write `std.json.Cursor.new(raw)` — never `std.json.Cursor.new(std.bytes.of_str(raw))` (enforced by `tools/blood-lint.mjs`).
+- **Single-pass snapshot ingestion:** In `App.on_thread` and all `*_heard` listeners, walk the incoming `std.json.Cursor` directly instead of copying `v.raw()` into a multi-MB `str` and re-parsing `"projection"`. Keep `"acceptCompactItemBodies":true` in `THREAD_ASK`.
+- **Incremental rendering:** Dirty-gate expensive regions (`s.frame_key`, `s.aside_dirty`, per-row sidebar regions `data-r="side:$id"`). Keep `App.rows()` and `put_item_fast()` `O(N)`. Prefer `std.bytes.Bytes` writers over chained `${...}` / `.replace()` in hot or large HTML view functions.
+- **Thin, non-thrashing JS shell:** Use `WebAssembly.compileStreaming` + `WebAssembly.Module` (never retain raw WASM `ArrayBuffer`). Coalesce WebSocket bursts per animation frame (`shell/main.js`), debounce `MutationObserver`s via `requestAnimationFrame` with fast early-exit guards, avoid `getComputedStyle` on idle 1s ticks, and keep heavy vendored modules (`device_stream.js`, `heic.js`, `panel_pdfjs*`, `diagram*`, `panel_sql*`, `device_view.js`, `clip.js`) dynamically imported on demand.
+
+## Linting & Verification Workflow
+
+Blood 0.0.19 ships a native linter (`blood lint [--fix] [--dead]`) covering soundness, style, and performance (`map_double_probe`, `remove_front_in_loop`, `needless_clone`, `clone_in_loop`, `large_copy_struct`, `silent_catch`), though it does not yet expose a user-defined custom lint plugin DSL. Repo-specific rules therefore live in `tools/bridge-check.mjs` and `tools/blood-lint.mjs`.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# 1. Static JS syntax, JS<->WASM bridge contract, Blood arch lint & blood check
+./tools/check-all.sh
+blood --db .db lint src/<touched-files>.blood
+
+# 2. Unit & property tests (targeted during dev, full suite before push)
+blood --db .db test
+
+# 3. Formal state-space model checking & real-App conformance (pkg/verify)
+blood --db .db test src/formal_verify_tests.blood --show-output
+
+# 4. Release WASM build (uses --compress-relocations via tools/wasm-ld-compress.sh)
+OUT=dist DB=.db ./tools/build.sh
+
+# 5. Automated real-browser E2E parity suite (zero upstream writes, 1 sequential tab)
+node e2e/run.mjs --dist dist --suite all --headless
+```
+
+Project-local agent skills:
+- `.agents/skills/verify-blood-code/SKILL.md` — scripted real-browser verification & feature map (`e2e/mock-server.mjs`, `e2e/run.mjs`)
+- `.agents/skills/formal-verify-blood-code/SKILL.md` — exhaustive `pkg/verify` model checking & real-`App` conformance proofs (`src/formal_verify_tests.blood`)
 
 ## Shared folder rules
 
@@ -40,6 +85,7 @@ The reader can point at anything in the page and say what should be different (`
 - Checked only in the T3 look: icons vanished and hover was blue in our own. Check both looks, dark and light, and with T3's contrast setting at 170 (it is in the lab's `orig/storage.json`).
 - Checked by sending events: a button sat under something and could not be clicked. Click with the mouse at its place on screen.
 - Text from captured threads stayed in `aria-label`s and showed up in messages. Every name in a part is a hole or a plain word.
+- Direct DOM `.replaceWith()` / `.remove()` on ProseMirror citation chips inside `[data-input=draft]` destroyed the citation URL and truncated comments to 64 characters. Always mutate via `draft.pen.edit(...)`.
 
 ## Blood in one minute
 

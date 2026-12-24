@@ -1,11 +1,11 @@
 // Keeps what is written and not sent for the next time the page is loaded: words in localStorage, files in IndexedDB. What it holds is decided in src/menus_keep.blood.
-import { extra } from './main.js'; import { popped, main } from './popped.js'
+import { extra } from './main.js'; import { popped, popKey, main } from './popped.js'
 const app = window.hemo, KEY = 'blood:unsent', alone = popped || /[?&]one=/.test(location.search), done = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
 let base; const store = async mode => { base ??= (() => { const r = indexedDB.open('blood', 1); r.onupgradeneeded = () => r.result.createObjectStore('held'); return done(r) })(); return (await base).transaction('held', mode).objectStore('held') }
 /** Puts a file away under its key, or gives the one that lies there. */
 export const stow = async (key, file) => { try { if (file) { await done((await store('readwrite')).put(file, key)); app.event('menus-unkept', key, 'ok'); return undefined } return await done((await store('readonly')).get(key)) } catch { if (file) app.event('menus-unkept', key, 'bad'); return undefined } }
 export const drop = async keys => { if (!keys.length) return; try { const s = await store('readwrite'); for (const k of keys) s.delete(k) } catch { } }
 let next, soon; const write = () => { clearTimeout(soon); soon = 0; if (next === undefined) return; try { next ? localStorage.setItem(KEY, next) : localStorage.removeItem(KEY) } catch { } next = undefined }
-extra.keep = v => { if (popped) return main.say('pop-kept', popped, v); if (alone) return; next = v; soon ||= setTimeout(write, 300) }
+extra.keep = v => { if (popped) return main.say('pop-kept', popKey, v); if (alone) return; next = v; soon ||= setTimeout(write, 300) }
 addEventListener('pagehide', write)
 if (!alone) queueMicrotask(async () => { const was = localStorage.getItem(KEY) ?? ''; app.event('menus-keep', '', was); try { const s = await store('readwrite'); for (const k of await done(s.getAllKeys())) if (!was.includes(k)) s.delete(k) } catch { } })

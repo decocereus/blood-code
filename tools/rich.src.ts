@@ -209,10 +209,10 @@ const PAIRS: Record<string, string> = { "(": ")", "[": "]", "{": "}", "'": "'", 
 const plainOf = (d: DataTransfer) => d.getData("text/plain").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n")
 const partsOf = (d: DataTransfer) => { try { const direct = d.getData(MIME), html = /data-t3-context-fragment=(?:"([^"]+)"|'([^']+)')/.exec(d.getData("text/html")), raw = direct || (html && decodeURIComponent(html[1] ?? html[2])) || "", f = raw && JSON.parse(raw); return f && f.version === 1 && Array.isArray(f.records) ? f : null } catch { return null } }
 const clip = (d: DataTransfer, bare = false) => {
-  const plain = plainOf(d); if (bare || !plain) return { text: plain, context: null }
-  const text = restorePastedMarkdownLinks(plain, d.getData("text/html")), f = partsOf(d); if (!f) return { text, context: null }
+  const plain = plainOf(d); if (bare || !plain) return { text: plain, context: null, bare }
+  const text = restorePastedMarkdownLinks(plain, d.getData("text/html")), f = partsOf(d); if (!f) return { text, context: null, bare }
   const ids = new Set<string>(collectComposerContextReferences(text).map(r => r.contextId)); for (const r of f.records) if (r.kind === "preview-annotation" && ids.has(r.contextId) && r.screenshotContextId) ids.add(r.screenshotContextId)
-  return { text, context: { ...f, records: f.records.filter((r: Any) => ids.has(r.contextId)) } }
+  return { text, context: { ...f, records: f.records.filter((r: Any) => ids.has(r.contextId)) }, bare }
 }
 const indented = (n: Any, by: string): Any => !by ? n : { ...n, ...(n.type === "listItem" || n.type === "taskItem" ? { attrs: { ...n.attrs, indent: `${by}${n.attrs?.indent ?? ""}` } } : {}), ...(n.content ? { content: n.content.map((c: Any) => indented(c, by)) } : {}) }
 // Several lines pasted at the start of a list item go on with its list.
@@ -262,7 +262,8 @@ export function mount(el: HTMLElement, page: Any) {
     if (!fresh && (inBlock(view) || (source?.isInSet($from.marks()) && !given.context?.records.length && !pasted.includes("\n") && !collectComposerPromptInlineTokens(`${pasted}\n`).length))) { view.dispatch(markAsClipboardEdit(view.state.tr.insertText(pasted, from, to), "paste").scrollIntoView()); return true }
     const ids: Any = given.context?.records.length ? page.bring(given.context) : null
     let text = ids?.size ? replaceComposerContextReferences(pasted, (r: Any) => ids.has(r.contextId) ? formatComposerContextReference({ ...r, contextId: ids.get(r.contextId) }) : r.source) : pasted
-    const tokens: Any[] = literal() ? [] : [...collectComposerPromptInlineTokens(`${text}\n`)], isChip = (t: Any) => !!t && (t.type === "secret" || t.type === "mention" || (t.type === "skill" && skillFor(t.value)) || (t.type === "model" && isModel(t.instanceId, t.model))), last = tokens.at(-1)
+    if (!given.bare && (fresh || !inCode(view)) && !literal() && !page.bare() && (text.includes("app.t3.codes/threads/") || text.includes("t3-thread://v") || text.includes(location.origin + "/")) && page.links) text = page.links(text)
+    const tokens: Any[] = literal() ? [] : [...collectComposerPromptInlineTokens(`${text}\n`)], isChip = (t: Any) => !!t && (t.type === "secret" || t.type === "mention" || t.type === "context-reference" || (t.type === "skill" && skillFor(t.value)) || (t.type === "model" && isModel(t.instanceId, t.model))), last = tokens.at(-1)
     if (isChip(last) && last.end === text.length) text += " "
     if (!fresh && isChip(tokens[0]) && tokens[0].start === 0) { const m = map(), at = mdAt(m, from); if (at > 0 && !/\s/.test(m.value[at - 1])) text = ` ${text}` }
     const literalLength = literal() || fresh || !page.path() || !/(^|\s)@\S*$/.test($from.parent.textBetween(0, $from.parentOffset, undefined, "\uFFFC")) ? 0 : /^\S*/.exec(text)![0].length
@@ -394,6 +395,23 @@ export function mount(el: HTMLElement, page: Any) {
   const known = (html: string) => { const t = document.createElement("template"); t.innerHTML = html; for (const c of t.content.querySelectorAll<HTMLElement>("[data-raw]")) cache.set(c.dataset.raw!, c.outerHTML); const said = (n: Any): string => n.nodeType === 3 ? n.data : n.dataset?.raw ?? (n.localName === "br" ? "\n" : [...n.childNodes].map(said).join("")); return said(t.content) }
   return {
     said: () => map().value, range, edit, tell, known,
+    // Maps a rendered inline chip DOM node directly to its exact serialized markdown range (immune to literal duplicates in code blocks).
+    chipRange: (domNode: HTMLElement | null) => {
+      if (!domNode || !el.contains(domNode)) return null
+      let hit: { pos: number; size: number } | null = null
+      editor.state.doc.descendants((node: Any, pos: number) => {
+        if (hit || !node.type.name.startsWith("composer-")) return !hit
+        const rendered = editor.view.nodeDOM(pos)
+        if (rendered && (rendered === domNode || rendered.contains(domNode) || domNode.contains(rendered))) {
+          hit = { pos, size: node.nodeSize }
+          return false
+        }
+        return true
+      })
+      if (!hit) return null
+      const m = map(), { pos, size } = hit as { pos: number; size: number }
+      return { start: mdAt(m, pos), end: mdAt(m, pos + size) }
+    },
     before: () => { const m = map(); return m.value.slice(0, mdAt(m, editor.state.selection.head)) },
     // No menu opens for words in code or beside a chip.
     mute: () => literal() || inCode(editor.view) || [editor.state.selection.$from.nodeBefore, editor.state.selection.$from.nodeAfter].some((n: Any) => n?.isInline && n.isAtom && !n.isText && n.type.name !== "hardBreak"),
@@ -423,6 +441,31 @@ export function mount(el: HTMLElement, page: Any) {
     // Skills and models as they are offered now; words that name one become chips, chips of one that is gone become words.
     offer: (s: [string, string][], m: string[]) => { skills = new Map(s.map(([n, label]) => [n, { label, description: null }])); models = new Set(m); for (const c of chips) if (!c.raw.startsWith("lang:") && !c.raw.includes("](")) { cache.delete(c.raw); on.html(c.raw) } if (literal()) return; const all = skillChipReplacements(editor.state.doc, skillFor, isModel); if (all.length) silently(() => { swap(all); value = map().value }) },
     drawn: (raw: string, html: string) => { cache.set(raw, html); for (const c of chips) if (c.raw === raw) c.wear(html); on.fresh() },
+    // Relabels only matching live ProseMirror context-reference atom nodes without touching code blocks or stealing focus/selection.
+    relabel: (oldRaw: string, newRaw: string, label: string, html: string) => {
+      if (!oldRaw || !newRaw) return false
+      if (html) cache.set(newRaw, html)
+      const hits: { pos: number; attrs: Any }[] = []
+      editor.state.doc.descendants((node: Any, pos: number) => {
+        if (node.type.name === "composer-context-reference" && rawOf(node) === oldRaw) {
+          hits.push({ pos, attrs: node.attrs })
+          return false
+        }
+        return !node.type.spec.code
+      })
+      if (!hits.length) return false
+      silently(() => {
+        const tr = editor.state.tr.setMeta("addToHistory", false)
+        for (const h of hits) {
+          tr.setNodeMarkup(h.pos, undefined, { ...h.attrs, label: label || h.attrs.label, source: newRaw })
+        }
+        editor.view.dispatch(tr)
+        value = map().value
+      })
+      if (html) for (const c of chips) if (c.raw === newRaw) c.wear(html)
+      on.fresh()
+      return true
+    },
     // Takes chips out with the space behind them.
     cut: (match: (raw: string) => boolean) => {
       const tr = editor.state.tr, all: Any[] = []; editor.state.doc.descendants((n: Any, pos: number) => { if (n.type.name.startsWith("composer-") && match(rawOf(n))) all.push([pos, pos + n.nodeSize]) }); if (!all.length) return false

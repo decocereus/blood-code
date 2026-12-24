@@ -2,8 +2,10 @@
 /// and the notices tucked above it.
 namespace hemo
 
-/// A message on its way. `cut` is set when the connection broke before the server answered, and below 0 once its thread is known not to have it.
-pub struct Sent { id: str, thread: str, text: str, held: Vec<Held>, refs: Vec<str>, cut: i64 }
+/// A message on its way. `box_key` is its originating environment-scoped draft box key. `cut` is set when the connection broke before the server answered, and below 0 once its thread is known not to have it.
+pub struct Sent { id: str, thread: str, box_key: str, text: str, held: Vec<Held>, refs: Vec<str>, cut: i64 }
+
+pub fn sent_box_key(o: Sent) -> str { if o.box_key.is_empty() { o.thread.clone() } else { o.box_key.clone() } }
 
 pub struct Comp {
     /// "", "pending" since `stop_at`, "late" when the server took too long, "landed" for a moment after a clicked Stop worked.
@@ -126,7 +128,7 @@ pub fn App.v_send(s: App) -> str {
     let held = s.menus.sending
     let stopping = s.comp.stop_for == s.open && (s.comp.stop == "pending" || s.comp.stop == "late")
     if (running || stopping) && bare && !editing && !held { return c_stop(s) }
-    let resumes = !s.open.is_empty() && bare && !editing && !running && s.folder_gone().is_empty() && (!s.resumable().is_empty() || s.talk.held)
+    let resumes = s.queue_live_here() && bare && !editing && !running && s.folder_gone().is_empty() && (!s.resumable().is_empty() || s.talk.held)
     let busy = s.comp_busy()
     let tokens = if resumes || editing { -1 } else { s.compact_tokens() }
     let whole = s.comp.whole.contains(s.open)
@@ -220,7 +222,7 @@ pub fn App.comp_send(mut s: App, id: str, text: str, rest: str) {
         way = "$model,\"dispatchMode\":{\"type\":\"queue_after_active\"}"
     }
     s.undo_saw("message.dispatch", thread)
-    s.comp.out.push(Sent { id: "m-$id", thread: thread.clone(), text: text.clone(), held: s.menus.held.clone(), refs: s.menus.fill.refs.clone(), cut: 0 })
+    s.comp.out.push(Sent { id: "m-$id", thread: thread.clone(), box_key: s.open_box_key(), text: text.clone(), held: s.menus.held.clone(), refs: s.menus.fill.refs.clone(), cut: 0 })
     s.sent_out("m-$id", text, rest, way)
     let _ = s.ask("comp:sent:m-$id", "orchestration.dispatchCommand", "{\"type\":\"message.dispatch\",\"commandId\":\"$id\",\"threadId\":${quote(thread)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-$id\",\"text\":${quote(text)}$rest$way}")
 }
@@ -282,10 +284,11 @@ priv fn App.comp_cut(mut s: App) {
     s.sent_tidy()
     if s.lost { return }
     for id in [o.id.clone() for o in s.comp.out if o.cut < 0] { s.comp_back(id, "The connection was lost.", true) }
-    // Files without words cannot be copied: they come back as soon as the box they were sent from is free.
-    if s.comp.lost.is_empty() || !s.nothing() || !s.talk.editing.is_empty() || !s.menus.fill.refs.is_empty() || s.comp_busy() { return }
+    // Files without words cannot be copied: they come back as soon as the exact originating box they were sent from is free.
+    if s.comp.lost.is_empty() || s.lk_on() || !s.nothing() || !s.talk.editing.is_empty() || !s.menus.fill.refs.is_empty() || s.comp_busy() { return }
+    let here_key = s.open_box_key()
     for i in 0..s.comp.lost.len() {
-        if s.comp.lost[i].thread != s.open || !s.comp.lost[i].text.is_empty() { continue }
+        if s.comp.lost[i].thread != s.open || sent_box_key(s.comp.lost[i]) != here_key || !s.comp.lost[i].text.is_empty() { continue }
         let o = s.comp.lost.remove(i) ?? return
         s.menus.held = o.held.clone()
         s.menus.fill.refs = o.refs.clone()
@@ -293,7 +296,7 @@ priv fn App.comp_cut(mut s: App) {
     }
 }
 
-/// A message that did not go out: back into an empty box, or kept so it can be copied when something new was typed.
+/// A message that did not go out: back into its originating empty box, or kept so it can be copied when something new was typed.
 priv fn App.comp_back(mut s: App, id: str, why: str, unsure: bool) {
     let at = std.u64.MAX
     for i in 0..s.comp.out.len() { if s.comp.out[i].id == id { at = i } }
@@ -302,7 +305,9 @@ priv fn App.comp_back(mut s: App, id: str, why: str, unsure: bool) {
     s.queue_back(o.id)
     let title = if unsure { "Message may not have been sent" } else { "Message not sent" }
     let because = if why.is_empty() { "The server refused that." } else { why.clone() }
-    if s.open == o.thread && s.nothing() && s.talk.editing.is_empty() {
+    let okey = sent_box_key(o)
+    let same_box = !s.lk_on() && s.open == o.thread && s.open_box_key() == okey
+    if same_box && s.nothing() && s.talk.editing.is_empty() {
         s.menus.held = o.held.clone()
         s.menus.fill.refs = o.refs.clone()
         s.draft = reply_off(o.text)
@@ -311,8 +316,8 @@ priv fn App.comp_back(mut s: App, id: str, why: str, unsure: bool) {
         s.work_tell("$title\n$because", "error")
         return
     }
-    if s.open != o.thread && !s.menus.aid.boxes.contains(o.thread) {
-        s.menus.aid.boxes.insert(o.thread.clone(), Box { draft: reply_off(o.text), held: o.held.clone(), refs: o.refs.clone() })
+    if !same_box && !s.menus.aid.boxes.contains(okey) {
+        s.menus.aid.boxes.insert(okey, Box { draft: reply_off(o.text), held: o.held.clone(), refs: o.refs.clone() })
         s.work_tell("$title\n$because It is in that thread's message box again.", "error")
         return
     }

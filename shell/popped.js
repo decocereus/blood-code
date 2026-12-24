@@ -1,7 +1,7 @@
 // A thread in a window of its own: this page is then a frame in that window, and `main` is what the page that opened it does for it. It comes before everything else.
 // The app speaks to the page that made the window only, so that page lends what a single thread needs of it. The rest stays unknown here: updates, the menu, links from outside, the browser.
-const id = new URLSearchParams(location.search).get('pop'), up = id && parent !== window ? parent.bloodMain : undefined
-export const popped = up ? id : '', main = up?.for(id)
+const params = new URLSearchParams(location.search), id = params.get('pop'), key = params.get('popKey') || id, up = id && parent !== window ? parent.bloodMain : undefined
+export const popped = up ? id : '', popKey = up ? key : '', main = up?.for(key)
 const LENT = 'getHostEnvironmentId getLocalEnvironmentBootstraps getConnectionCatalog setConnectionCatalog getClientSettings setClientSettings getSystemLocale getPreferredSystemLanguages getPathForFile getWindowZoomFactor openExternal pickFolder startFileDrag openSystemSettings checkSystemPermission probeRemoteEditors onQuitShortcut revealWindow isCustomFrontend appleSpeech'.split(' ')
 if (up) {
   const b = up.bridge, own = {}; for (const k of LENT) if (b[k] !== undefined) own[k] = typeof b[k] === 'function' ? (...a) => b[k](...a) : b[k]

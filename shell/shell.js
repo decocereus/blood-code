@@ -1,14 +1,30 @@
 // Moves bytes between Blood and the browser. What is sent, shown or kept is decided in Blood.
 const SVG = 'http://www.w3.org/2000/svg'
 export async function boot(wasm, { root, send, on = {} }) {
-  const { instance } = await WebAssembly.instantiate(wasm, {}), x = { ...instance.exports }
+  const res = await WebAssembly.instantiate(wasm, {})
+  const instance = res instanceof WebAssembly.Instance ? res : res.instance
+  const x = { ...instance.exports }
   // Once Blood stopped, what it holds can not be trusted: nothing calls it again, and `on.dead` puts a new copy in its place.
   let dead = false
   for (const k in x) if (k.startsWith('hemo_')) { const f = x[k]; x[k] = (...a) => { if (dead) return 0; try { return f(...a) } catch (e) { if (!dead) { dead = true; on.dead?.(e) } return 0 } } }
   const h = x.hemo_open()
   const enc = new TextEncoder(), dec = new TextDecoder(), nodes = new Map([[1, root]]), stats = { frames: 0, ms: 0, max: 0, patches: 0 }
   const alloc = n => x.blood_alloc(n || 1, 16) >>> 0, free = (p, n) => x.blood_free(p, n || 1)
-  const give = (fn, s) => { const b = typeof s === 'string' ? enc.encode(s) : s, p = alloc(b.length); new Uint8Array(x.memory.buffer).set(b, p); try { return fn(h, p, b.length) } finally { free(p, b.length) } }
+  // Persistent JS<->WASM scratch buffers avoid 2 FFI alloc/free calls on every keystroke, event, and small patch.
+  const SCRATCH = 65536
+  let inPtr = alloc(SCRATCH), outPtr = alloc(SCRATCH)
+  const give = (fn, s) => {
+    if (typeof s === 'string' && s.length * 3 <= SCRATCH) {
+      const { written } = enc.encodeInto(s, new Uint8Array(x.memory.buffer, inPtr, SCRATCH))
+      return fn(h, inPtr, written)
+    }
+    const b = typeof s === 'string' ? enc.encode(s) : s
+    if (b.length <= SCRATCH) {
+      new Uint8Array(x.memory.buffer, inPtr, b.length).set(b)
+      return fn(h, inPtr, b.length)
+    }
+    const p = alloc(b.length); new Uint8Array(x.memory.buffer).set(b, p); try { return fn(h, p, b.length) } finally { free(p, b.length) }
+  }
   const drop = n => { if (n._id) nodes.delete(n._id); for (let c = n.firstChild; c; c = c.nextSibling) drop(c) }
   const put = (n, parent, prev) => { const p = nodes.get(parent), before = prev ? nodes.get(prev).nextSibling : p.firstChild; if (n !== before) p.insertBefore(n, before) }
   // Text from a model reaches the page through here, so nothing that runs code may pass.
@@ -18,7 +34,14 @@ export async function boot(wasm, { root, send, on = {} }) {
   const drain = () => { if (busy) return; busy = true; try { while (apply()); } finally { busy = false } }
   function apply() {
     const n = x.hemo_poll(h) >>> 0; if (!n) return false
-    const p = alloc(n); x.hemo_read(h, p, n); const u = new Uint8Array(x.memory.buffer, p, n).slice(), v = new DataView(u.buffer); free(p, n)
+    let u
+    if (n <= SCRATCH) {
+      x.hemo_read(h, outPtr, n)
+      u = new Uint8Array(x.memory.buffer, outPtr, n).slice()
+    } else {
+      const p = alloc(n); x.hemo_read(h, p, n); u = new Uint8Array(x.memory.buffer, p, n).slice(); free(p, n)
+    }
+    const v = new DataView(u.buffer)
     let i = 0; const num = () => { const k = v.getUint32(i, true); i += 4; return k }, str = () => { const l = num(), s = dec.decode(u.subarray(i, i + l)); i += l; return s }
     while (i < n) {
       const tag = String.fromCharCode(u[i++]); stats.patches++

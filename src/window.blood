@@ -9,24 +9,26 @@ pub struct Window {
     from: str, from_id: str, last: bool, busy: bool
     /// The last page asked for did not come.
     bad: bool
-    /// The open thread's older part: where it goes on, empty when all of it is here.
-    thread: str, cursor: str, loading: bool,
+    /// The open thread's older part: environment, thread id, generation, cursor, and loading state.
+    env: str, thread: str, gen: u64, cursor: str, loading: bool,
     /// Until when a part that did not come is not asked for again: the wheel asks many times a second.
     hold: i64
     wrong: str
 }
 
-pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, thread: "", cursor: "", loading: false, hold: 0, wrong: "" } }
+pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, env: "", thread: "", gen: 0, cursor: "", loading: false, hold: 0, wrong: "" } }
 
 pub const LIST_ASK: str = "{\"omitIdleSubagents\":true,\"omitOlderSettled\":true}"
 /// What this client can do with a long thread, sent with every request to follow one.
-pub const THREAD_ASK: str = ",\"acceptTextDeltas\":true,\"acceptBoundedSnapshot\":true,\"acceptPrunedOffWindowMessages\":true"
+pub const THREAD_ASK: str = ",\"acceptTextDeltas\":true,\"acceptBoundedSnapshot\":true,\"acceptPrunedOffWindowMessages\":true,\"acceptCompactItemBodies\":true"
 
 /// Reads what the list left out.
 pub fn App.window_list(mut s: App, snap: std.json.Cursor) fails { std.json.Bad } {
-    let (thread, cursor) = (s.window.thread.clone(), s.window.cursor.clone())
+    let (env, thread, gen, cursor) = (s.window.env.clone(), s.window.thread.clone(), s.window.gen, s.window.cursor.clone())
     s.window = Window.new()
+    s.window.env = env
     s.window.thread = thread
+    s.window.gen = gen
     s.window.cursor = cursor
     s.window.list(snap)?
 }
@@ -139,7 +141,9 @@ pub fn App.window_ended(mut s: App, kind: str) {
 
 /// The open thread arrived. `v` says whether there is more of it than this.
 pub fn App.window_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    s.window.env = s.box_env_here()
     s.window.thread = s.open.clone()
+    s.window.gen += 1
     s.window.loading = false
     s.window.wrong = ""
     s.window.hold = 0
@@ -148,15 +152,17 @@ pub fn App.window_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } 
 }
 
 /// True when the thread began before what is here.
-pub fn App.window_past(s: App) -> bool { s.window.thread == s.open && !s.window.cursor.is_empty() }
+pub fn App.window_past(s: App) -> bool { s.window.thread == s.open && s.window.env == s.box_env_here() && !s.window.cursor.is_empty() }
 
 /// Asks for the part before what is here. It is large, so it comes compressed, outside the socket.
 pub fn App.window_back(mut s: App) {
     if !s.window_past() || s.window.loading || s.now < s.window.hold { return }
     s.window.loading = true
     s.window.wrong = ""
-    if s.lk_past() { return }
-    s.dom.tell('J', "past", "${s.open}\n${s.window.cursor}")
+    s.window.gen += 1
+    let gen = s.window.gen
+    if s.lk_past(gen) { return }
+    s.dom.tell('J', "past", "${s.open}\n${s.window.cursor}\n${s.box_env_here()}\n$gen")
 }
 
 /// The line over a thread that began before what is here. A press or the wheel at the top brings the rest.
@@ -167,12 +173,28 @@ pub fn App.v_past(s: App) -> str {
     "<div class=\"messages-timeline-row-frame\"><div class=\"chat-content-lane flex flex-col gap-1.5 pb-2\"><button type=\"button\" aria-label=\"Load earlier turns\" data-act=\"talk-older\" class=\"flex w-full cursor-pointer items-center gap-3 py-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default\"${if s.window.loading { " disabled=\"\"" } else { "" }}>$rule<span class=\"shrink-0\">${if s.window.loading { "Loading earlier turns…" } else { "Load earlier turns" }}</span>$rule</button>$wrong</div></div>"
 }
 
-/// `id` is the thread it belongs to; nothing in `raw` when it did not come.
-pub fn App.window_came(mut s: App, id: str, raw: str) fails { std.json.Bad } {
-    if id != s.open || !s.window.loading { return }
+priv fn App.window_past_match(s: App, tag: str) -> bool {
+    let parts = tag.split("\t")
+    if parts.len() >= 3 {
+        return parts[0] == s.box_env_here() && parts[1] == s.open && parts[2] == "${s.window.gen}"
+    }
+    tag == s.open
+}
+
+/// Records failure for an earlier-turns request only if it still matches the active `(env, thread, gen)`.
+pub fn App.window_past_failed(mut s: App, tag: str) {
+    if !s.window.loading || !s.window_past_match(tag) { return }
+    s.window.loading = false
+    s.window.hold = s.now + 3000
+    s.window.wrong = "Could not load earlier turns. Try again."
+}
+
+/// `tag` is `"env\tthread\tgen"` (or bare `thread` in direct unit tests); nothing in `raw` when it did not come.
+pub fn App.window_came(mut s: App, tag: str, raw: str) fails { std.json.Bad } {
+    if !s.window.loading || !s.window_past_match(tag) { return }
     s.window.loading = false
     if raw.is_empty() { s.window.hold = s.now + 3000; s.window.wrong = "Could not load earlier activity."; return }
-    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let c = std.json.Cursor.new(raw)
     let next = ""
     if c.bool_or("hasMoreHistory", false)? { text(c, "nextCursor", mut next)? }
     s.window.cursor = next
@@ -182,8 +204,8 @@ pub fn App.window_came(mut s: App, id: str, raw: str) fails { std.json.Bad } {
     while list.next_elem()? is .Some(v) {
         let theirs = v.str_or("visibility", "local")? != "local"
         let raw = std.text.from_utf8_lossy(v.field("item")?.raw()?)
-        s.hear_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
-        let i = read_item(std.json.Cursor.new(std.bytes.of_str(raw)))?
+        s.hear_item(std.json.Cursor.new(raw))?
+        let i = read_item(std.json.Cursor.new(raw))?
         // What a fork took over stands before everything of its own.
         if theirs { i.order -= 1000000000; s.asks_theirs(raw) }
         if i.kind == "user_message" { turns += 1 }

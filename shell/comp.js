@@ -98,7 +98,7 @@ document.addEventListener('click', e => { const r = e.shiftKey && e.target.close
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.shiftKey && !e.isComposing && e.target.dataset?.input === 'menus-find' && find('[data-model-picker-content]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many-hot') } }, true)
 
 // A notice whose words are cut off gets a button that shows them all. The words are in its `data-say`, see tip.js.
-const cuts = () => { for (const e of document.querySelectorAll('[data-r=stack] [data-cut]')) { const b = e.nextElementSibling, no = e.scrollWidth <= e.clientWidth || e.clientWidth < 2; if (b?.dataset.act === 'comp-more' && b.hidden !== no) b.hidden = no } }
+const cuts = () => { const list = document.querySelectorAll('[data-r=stack] [data-cut]'); if (!list.length) return; for (const e of list) { const b = e.nextElementSibling, no = e.scrollWidth <= e.clientWidth || e.clientWidth < 2; if (b?.dataset.act === 'comp-more' && b.hidden !== no) b.hidden = no } }
 let due = 0; const soon = () => { due ||= requestAnimationFrame(() => { due = 0; cuts() }) }
 new MutationObserver(soon).observe(document.getElementById('root'), { childList: true, subtree: true }); addEventListener('resize', soon)
 // The address `/new?prompt=…` opens a new thread with these words, as T3 Code's own page does.

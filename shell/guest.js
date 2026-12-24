@@ -60,7 +60,7 @@ const does = {
       const wrong = await post(at('messages'), { body: form }); if (!wrong && box && box.value === was) { box.value = ''; say('guest-text', '', '') } say('guest-posted', m.files.join(','), wrong)
     },
     // The older part of the thread, a page at a time.
-    past: async v => { const [id, from] = v.split('\n'); let raw = ''; try { const r = await fetch(at('history', { cursor: from })); if (r.ok) raw = await r.text() } catch { } say('past', id, raw) },
+    past: async v => { const [id, from, env = '', gen = ''] = v.split('\n'); let raw = ''; try { const r = await fetch(at('history', { cursor: from })); if (r.ok) raw = await r.text() } catch { } say('past', gen ? `${env}\t${id}\t${gen}` : id, raw) },
 }
 export async function open() {
   document.addEventListener('keydown', e => { if (e.target.dataset?.input === 'guest-text' && e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); if (!e.repeat) say('guest-post') } })

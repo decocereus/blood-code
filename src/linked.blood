@@ -26,8 +26,10 @@ pub fn Reads.new() -> Reads { Reads { now: FarRead.new(), tried: [], names: Map.
 
 const FAR_AGAIN: i64 = 15000
 
-/// True while the open thread is one of these. The list of its machine may be here before the page went over to it.
-pub fn App.lk_on(s: App) -> bool { !s.connect.far.now.thread.is_empty() && s.open == s.connect.far.now.thread && (s.thread_at(s.open) == std.u64.MAX || !s.host_of(s.open).is_empty()) }
+/// True while the open thread is a peer-linked read on another environment (even when a local thread shares the same ID).
+pub fn App.lk_on(s: App) -> bool {
+    !s.connect.far.now.thread.is_empty() && s.open == s.connect.far.now.thread && !s.is_here(s.connect.far.now.env)
+}
 
 /// Where a thread on another machine opens: in place when this app is connected there, "ask" while the links are not known, else read through the machine in use.
 pub fn far_way(connected: bool, saved: bool, linked: str) -> str { if connected { "direct" } else if !saved || linked == "yes" { "linked" } else if linked == "no" { "direct" } else { "ask" } }
@@ -42,9 +44,15 @@ pub fn App.lk_open(mut s: App, raw: str, place: str) {
     if p.len() < 2 { return }
     let (env, thread) = (p[0].clone(), p[1].clone())
     if env.is_empty() || thread.is_empty() { return }
-    if s.is_here(env) || s.thread_at(thread) != std.u64.MAX { s.select(thread); return }
+    if s.is_here(env) { s.select_local(thread); return }
+    let host = s.host_for_env(env)
+    let target_host = if host.is_empty() { env.clone() } else { host.clone() }
+    if s.thread_known_in(env, thread) && !host.is_empty() && s.link_of(host) != std.u64.MAX {
+        s.select_remote(host, thread, s.lk_on())
+        return
+    }
     let linked = if s.connect.far.names.is_empty() { "" } else if s.connect.far.names.contains(env) { "yes" } else { "no" }
-    match far_way(s.reached(env), s.far_saved(env), linked) {
+    match far_way(s.reached(target_host), s.far_saved(target_host), linked) {
         "ask" => { s.connect.far.want = "${if place.is_empty() { "-" } else { place }}\n$raw"; let _ = s.ask("conn:far:names", "peerLinks.names", "{}") },
         "linked" => {
             let label = if p.len() > 2 && !p[2].is_empty() { p[2].clone() } else { s.far_named(env) }
@@ -53,10 +61,8 @@ pub fn App.lk_open(mut s: App, raw: str, place: str) {
             if beside { s.panel_show("read:$env/$thread/${percent(label)}/${percent(title)}") } else { s.lk_read(env, thread, label, title) }
         },
         _ => {
-            if s.link_of(env) == std.u64.MAX { s.say("This thread is on ${s.machine_name(env)}, which is turned off here."); return }
-            s.page_off()
-            s.sit(env)
-            s.select(thread)
+            if s.link_of(target_host) == std.u64.MAX { s.say("This thread is on ${s.machine_name(target_host)}, which is turned off here."); return }
+            s.select_remote(target_host, thread, s.lk_on())
         },
     }
 }
@@ -66,13 +72,16 @@ priv fn App.far_named(s: App, env: str) -> str { let own = s.machine_said(env); 
 /// Shows it on the page.
 pub fn App.lk_read(mut s: App, env: str, thread: str, label: str, title: str) {
     s.page_off()
-    if s.lk_on() && s.open == thread { return }
-    s.box_turn(thread)
+    if s.lk_on() && s.open == thread && s.connect.far.now.env == env { return }
+    s.box_turn_to(env, thread)
     s.connect.far.now = FarRead { env: env.clone(), thread: thread.clone(), label: label.clone(), title: title.clone(), ..FarRead.new() }
     s.open = thread.clone()
+    s.window.gen += 1
+    s.window.loading = false
     s.items = []
     s.runs = []
     s.shader = ""
+    s.talk_reset_nav()
     s.list_old = true
     s.dom.paint("rows", "")
     s.dom.tell('T', thread, "")
@@ -99,9 +108,9 @@ pub fn App.lk_item(mut s: App, id: str) -> bool {
 }
 
 /// The turns before those that are here. False for a thread of another kind.
-pub fn App.lk_past(mut s: App) -> bool {
+pub fn App.lk_past(mut s: App, gen: u64) -> bool {
     if !s.lk_on() { return false }
-    let _ = s.ask("conn:far:past:${s.open}", "peerLinks.threadHistoryPage", s.lk_about(",\"cursor\":${quote(s.window.cursor)}"))
+    let _ = s.ask("conn:far:past:${s.connect.far.now.env}\t${s.open}\t$gen", "peerLinks.threadHistoryPage", s.lk_about(",\"cursor\":${quote(s.window.cursor)}"))
     true
 }
 
@@ -192,11 +201,18 @@ pub fn App.lk_tick(mut s: App) {
     if !s.lk_on() { if !s.connect.far.now.thread.is_empty() { s.connect.far.now = FarRead.new(); s.dom.tell('J', "lk-here", "") }; return }
     let env = s.connect.far.now.env.clone()
     // This app is connected there by now, so the thread opens where it is. A tab leaves that to the page around it.
-    if !s.panel.alone && s.reached(env) { let to = s.open.clone(); s.connect.far.now = FarRead.new(); s.dom.tell('J', "lk-here", "")
+    let host = s.host_for_env(env)
+    let seat_id = if host.is_empty() { env.clone() } else { host }
+    if !s.panel.alone && s.reached(seat_id) {
+        let to = s.open.clone()
+        let had = s.box_stash()
+        s.connect.far.now = FarRead.new()
+        s.dom.tell('J', "lk-here", "")
         // What was said on the way is still to be read there.
         let (said, more, kind) = (s.pages.work.said.clone(), s.pages.work.said_more.clone(), s.pages.work.said_as.clone())
-        s.sit(env)
-        s.select(to)
+        s.sit(seat_id)
+        s.box_restore(s.seat_env_here(), to, had)
+        s.select_opened(to, true)
         if !said.is_empty() { s.work_tell("$said\n$more", kind) }
         return
     }
@@ -239,7 +255,7 @@ pub fn App.lk_answer(mut s: App, what: str, raw: str) fails { std.json.Bad } {
 pub fn App.lk_refused(mut s: App, what: str) {
     if what == "names" { s.connect.far.names.insert("", ""); s.far_wanted() }
     else if what.starts_with("pair:") { s.lk_paired(what[5..what.len()].clone(), "manual", "") }
-    else if what.starts_with("past:") && what[5..what.len()] == s.open { s.window.loading = false; s.window.hold = s.now + 3000; s.window.wrong = "Could not load earlier turns. Try again." }
+    else if what.starts_with("past:") { s.window_past_failed(what[5..what.len()].clone()) }
 }
 
 /// The thread that waited for the list of links. The list is asked for anew the next time.

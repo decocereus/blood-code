@@ -2,7 +2,7 @@
 // and code look like (src/comp_rich.blood), and is what every other script reads and writes the draft through.
 import { mount } from './comp_pen.js'; import { extra, hello } from './main.js'
 const app = window.hemo, find = s => document.querySelector(s), MIME = 'web application/x-t3-context-fragment+json'
-let mode = 'rich', offer = { skills: [], models: [] }, turned = '', plain = 0, brought = '', copied = '', inks = 0, fresh = 0
+let mode = 'rich', offer = { skills: [], models: [] }, turned = '', plain = 0, brought = '', linked = '', copied = '', inks = 0, fresh = 0
 const waits = new Map(), layer = () => !!find('[data-r=layer]')?.firstElementChild
 const page = {
   ask: raw => app.event('pen-ask', '', raw),
@@ -12,6 +12,7 @@ const page = {
   path: () => !!find('[data-r=layer] [data-fill=path]'),
   bare: () => Date.now() - plain < 1000,
   bring: f => { brought = ''; app.event('pen-bring', '', JSON.stringify(f)); return new Map(brought.split('\n').filter(Boolean).map(l => l.split(' '))) },
+  links: text => { linked = text; app.event('pen-links', '', text); return linked },
   records: ids => { copied = ''; app.event('pen-records', '', ids.join('\n')); return copied },
 }
 /** The editor of the message box, or nothing where there is no box. */
@@ -25,8 +26,9 @@ extra.pen = pen
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 Object.assign(extra, {
   'pen-is': v => { const [raw, html] = cut(v); pen()?.drawn(raw, html) },
+  'pen-relabel': v => { try { const d = JSON.parse(v); pen()?.relabel(d.old, d.next, d.label, d.html) } catch { } },
   'pen-ink-is': v => { const [n, html] = cut(v), cb = waits.get(n); waits.delete(n); cb?.(html) },
-  'pen-records-are': v => { copied = v }, 'pen-brought': v => { brought = v },
+  'pen-records-are': v => { copied = v }, 'pen-brought': v => { brought = v }, 'pen-links-are': v => { linked = v },
   'pen-offer': v => { offer = JSON.parse(v); pen()?.offer(offer.skills, offer.models) },
   'pen-mode': v => { mode = v; pen()?.mode(v) },
   'pen-lang': v => pen()?.language(v),

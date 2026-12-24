@@ -233,7 +233,8 @@ async function theirs() {
 
 // T3 Code's address is #/<machine>/<thread>, so what was open there says where to start here.
 // A thread of a linked machine is at #/linked/<machine>/<its machine>/<thread>.
-export const place = () => { const at = hash(), [, machine, thread] = at.match(/^#\/(?:threads\/)?([^/?]+)(?:\/([^/?]+))?/) ?? []; const far = at.match(/^#\/linked\/([^/?]+)\/([^/?]+\/[^/?]+)/); return far ? { machine: decodeURIComponent(far[1]), thread: '', far: far[2] } : { machine: decodeURIComponent(machine ?? ''), thread: thread ?? '' } }
+const decSeg = s => { try { return decodeURIComponent(s ?? '') } catch { return s ?? '' } }
+export const place = () => { const at = hash(), [, machine, thread] = at.match(/^#\/(?:threads\/)?([^/?]+)(?:\/([^/?]+))?/) ?? []; const far = at.match(/^#\/linked\/([^/?]+)\/([^/?]+\/[^/?]+)/); return far ? { machine: decSeg(far[1]), thread: '', far: far[2] } : { machine: decSeg(machine), thread: decSeg(thread) } }
 
 // Switching a machine off keeps it saved but leaves it alone. T3 Code's own list says so for its machines, a list of ours for the rest.
 const OFF = 'blood:off', off = () => { try { return JSON.parse(localStorage.getItem(OFF)) ?? [] } catch { return [] } }

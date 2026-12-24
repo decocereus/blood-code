@@ -149,41 +149,64 @@ priv fn App.living_vein(mut s: App) -> bool {
 
 /// Reads how much of its context the open thread uses, wherever the server says it.
 pub fn App.living_heard(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
-    let raw = std.text.from_utf8_lossy(v.raw()?)
+    let kind = v.str_or("kind", "")?
     // Most of what comes is text of the reply, which says nothing about it.
-    if raw.starts_with("{\"kind\":\"text-delta\"") { return }
-    if json_text(raw, "kind") == "snapshot" {
+    if kind == "text-delta" { return }
+    if kind == "snapshot" {
         s.living_turn()
         s.living.usage = Usage.new()
-        s.living.provider = json_text(raw, "projection.thread.activeProviderThreadId")
+        let .Some(p) = v.opt_field("projection")? else { return }
+        if p.opt_field("thread")? is .Some(th) { s.living.provider = th.str_or("activeProviderThreadId", "")? }
         // What an undone message used is gone with it.
         let undone: Vec<str> = []
-        if raw.contains("\"rolled_back\"") {
-            let runs: Vec<str> = []
-            for (_, x) in json_each(json_at(raw, "projection.runs")) { if json_text(x, "status") == "rolled_back" { runs.push(json_text(x, "id")) } }
-            for (_, x) in json_each(json_at(raw, "projection.attempts")) { if runs.contains(json_text(x, "runId")) { undone.push(json_text(x, "id")) } }
+        let rolled: Vec<str> = []
+        if p.opt_field("runs")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(r) { if r.str_or("status", "")? == "rolled_back" { rolled.push(r.str_or("id", "")?) } } } }
+        if !rolled.is_empty() {
+            if p.opt_field("attempts")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(a) { if rolled.contains(a.str_or("runId", "")?) { undone.push(a.str_or("id", "")?) } } } }
         }
-        for list in ["providerThreads", "providerTurns", "turnItems"] {
-            for (_, x) in json_each(json_at(raw, "projection.$list")) { if undone.is_empty() || !undone.contains(json_text(x, "runAttemptId")) { s.living_use(x) } }
+        if p.opt_field("providerThreads")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { if undone.is_empty() || !undone.contains(x.str_or("runAttemptId", "")?) { s.living_use(std.text.from_utf8_lossy(x.raw()?)) } } } }
+        if p.opt_field("providerTurns")? is .Some(all) { if all.kind()? is .Array { while all.next_elem()? is .Some(x) { if undone.is_empty() || !undone.contains(x.str_or("runAttemptId", "")?) { s.living_use(std.text.from_utf8_lossy(x.raw()?)) } } } }
+        if p.opt_field("turnItems")? is .Some(all) {
+            if all.kind()? is .Array {
+                while all.next_elem()? is .Some(x) {
+                    let has_usage = x.str_or("type", "")? == "compaction" || x.opt_field("tokenUsage")? is .Some(_) || x.opt_field("contextUsage")? is .Some(_)
+                    if has_usage && (undone.is_empty() || !undone.contains(x.str_or("runAttemptId", "")?)) { s.living_use(std.text.from_utf8_lossy(x.raw()?)) }
+                }
+            }
         }
         // A fork starts with what its first thread had read.
-        if s.living.usage.used < 0 { for (_, x) in json_each(json_at(raw, "projection.contextTransfers")) {
-            let u = json_at(x, "sourceTokenUsage")
-            if json_text(x, "type") == "fork" && json_text(x, "targetThreadId") == s.open && !u.is_empty() && u != "null" && (json_text(x, "status") == "pending" || json_text(x, "resolution.strategy") == "native_fork") { s.living_use("{\"tokenUsage\":$u}") }
-        } }
+        if s.living.usage.used < 0 {
+            if p.opt_field("contextTransfers")? is .Some(all) {
+                if all.kind()? is .Array {
+                    while all.next_elem()? is .Some(x) {
+                        let raw_x = std.text.from_utf8_lossy(x.raw()?)
+                        let u = json_at(raw_x, "sourceTokenUsage")
+                        if json_text(raw_x, "type") == "fork" && json_text(raw_x, "targetThreadId") == s.open && !u.is_empty() && u != "null" && (json_text(raw_x, "status") == "pending" || json_text(raw_x, "resolution.strategy") == "native_fork") { s.living_use("{\"tokenUsage\":$u}") }
+                    }
+                }
+            }
+        }
         return
     }
-    let what = json_text(raw, "event.type")
+    if kind != "event" { return }
+    let .Some(e) = v.opt_field("event")? else { return }
+    let what = e.str_or("type", "")?
     if what.starts_with("thread.") {
-        let now = json_text(raw, "event.payload.activeProviderThreadId")
-        if now.is_empty() || now == s.living.provider { return }
-        // Another provider goes on with the thread: the numbers of the one before are not its own.
-        if s.living.usage.by != now { s.living.usage = Usage.new(); s.living.vessel.vial.empty() }
-        s.living.provider = move now
+        if e.opt_field("payload")? is .Some(pl) {
+            let now = pl.str_or("activeProviderThreadId", "")?
+            if now.is_empty() || now == s.living.provider { return }
+            // Another provider goes on with the thread: the numbers of the one before are not its own.
+            if s.living.usage.by != now { s.living.usage = Usage.new(); s.living.vessel.vial.empty() }
+            s.living.provider = move now
+        }
     }
     // Undone while it is open: better no number than the one of what is gone. The next report brings it back.
-    if what.starts_with("run.") && json_text(raw, "event.payload.status") == "rolled_back" { s.living.usage = Usage.new(); return }
-    if what.starts_with("provider-thread.") || what.starts_with("turn-item.") || what.starts_with("provider-turn.") { s.living_use(json_at(raw, "event.payload")) }
+    if what.starts_with("run.") {
+        if e.opt_field("payload")? is .Some(pl) { if pl.str_or("status", "")? == "rolled_back" { s.living.usage = Usage.new(); return } }
+    }
+    if what.starts_with("provider-thread.") || what.starts_with("turn-item.") || what.starts_with("provider-turn.") {
+        if e.opt_field("payload")? is .Some(pl) { s.living_use(std.text.from_utf8_lossy(pl.raw()?)) }
+    }
 }
 
 /// One report: of a provider's thread, of one of its turns, or of a compaction. The newest counts, since a turn may be
@@ -266,17 +289,17 @@ pub fn hemo_living_size() -> u32 { let a = vein_floats(); let b = ink_floats(); 
 
 @export("hemo_living_lay")
 pub fn hemo_living_lay(h: u64, at: [f32]) {
-    let .Some(s) = std.hot.try_box_take<App>(h) else { return }
-    defer { std.hot.box_put<App>(h, move s) }
-    s.living_lay(at)
+    let .Some(b) = std.hot.try_box_take<Vec<App>>(h) else { return }
+    defer { std.hot.box_put<Vec<App>>(h, move b) }
+    b[0].living_lay(at)
 }
 
 /// Moves what is shown on by `dt` seconds; a negative `dt` shows where it ends up. False once it lies still.
 @export("hemo_living")
 pub fn hemo_living(h: u64, dt: f32, mut out: [f32]) -> bool {
-    let .Some(s) = std.hot.try_box_take<App>(h) else { return false }
-    defer { std.hot.box_put<App>(h, move s) }
-    s.living_step(dt, mut out)
+    let .Some(b) = std.hot.try_box_take<Vec<App>>(h) else { return false }
+    defer { std.hot.box_put<Vec<App>>(h, move b) }
+    b[0].living_step(dt, mut out)
 }
 
 pub fn App.living_step(mut s: App, dt: f32, mut out: [f32]) -> bool {

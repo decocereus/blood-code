@@ -1,7 +1,8 @@
 // Dragging threads and groups in the sidebar, and the rows' way to a new place. Here are the pointer and the measures; where a drop lands and what it writes is decided in src/menus_drag.blood.
 import { extra } from './main.js'
 const app = window.hemo, find = s => document.querySelector(s), still = matchMedia('(prefers-reduced-motion: reduce)')
-const ul = () => find('ul[data-r=list]'), view = l => l.closest('[data-slot=scroll-area-viewport]'), rows = l => [...l.children].filter(e => !leaving.has(e))
+const unwrap = e => e.dataset?.r?.startsWith('side:') ? [...e.children] : [e]
+const ul = () => find('ul[data-r=list]'), view = l => l.closest('[data-slot=scroll-area-viewport]'), rows = l => [...l.children].flatMap(unwrap).filter(e => !leaving.has(e))
 /** The name Blood knows a row by. */
 const key = li => { const d = li.dataset; if (d.group) return `group:${d.group}`; if (d.dragMark) return d.dragMark; const o = li.querySelector('[data-act=open]'); if (o) return o.dataset.id; const s = li.querySelector('[data-id^="shelf:"]'); return s ? `${s.dataset.id.slice(6)}-header` : '' }
 
@@ -58,7 +59,7 @@ const release = (l, label) => { rest(); const v = view(l), by = Math.min(label, 
 // A press on a row that something else moved under the pointer half a second ago does nothing.
 let tops = new Map, movedAt = new WeakMap, input = -1e9, dropped = false
 const guard = l => { const next = new Map(rows(l).map(n => [n, l.offsetTop + n.offsetTop])), now = performance.now(), own = !tops.size || now - input < 500; for (const [n, top] of next) { const old = tops.get(n); if (old === top || old !== undefined && Math.abs(top - old) * 2 < n.offsetHeight) continue; own ? movedAt.delete(n) : movedAt.set(n, now) } tops = next }
-const rowAt = t => { const l = ul(); let n = t; while (n && n.parentNode !== l) n = n.parentNode; return l && n }, swallow = e => { e.preventDefault(); e.stopPropagation() }
+const rowAt = t => { const l = ul(); if (!l || !l.contains(t)) return null; let n = t; while (n && n.parentNode !== l) { if (n.parentNode?.dataset?.r?.startsWith('side:') && n.parentNode.parentNode === l) return n; n = n.parentNode } return n?.dataset?.r?.startsWith('side:') ? n.firstElementChild : n }, swallow = e => { e.preventDefault(); e.stopPropagation() }
 addEventListener('pointerdown', e => { const n = rowAt(e.target), at = n && movedAt.get(n); dropped = at !== undefined && at !== null && performance.now() - at < 500; if (dropped) swallow(e); else input = performance.now() }, true)
 addEventListener('pointerup', e => { if (dropped) { if (rowAt(e.target)) swallow(e) } else input = performance.now() }, true)
 addEventListener('keydown', e => { dropped = false; const t = e.target; if (!((t.isContentEditable || t.matches?.('input,textarea')) && e.key !== 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey)) input = performance.now() }, true)

@@ -22,7 +22,8 @@ pub struct App {
     shader: str, now: i64, zone: i64
     list_old: bool, stale: Vec<str>, blood: bool, living: Living, machines: Machines, fleet: Fleet, graft: Graft, media: Media, room: i64, lane: i64, window: Window, reserve: Reserve, connect: Connect, comp: Comp
     update: Update, load: Load, places: Places, peers: Peers, map: MapUi, routing: Routing
-    frame_key: str
+    frame_key: str, aside_dirty: bool, aside_min: i64, aside_shown: bool
+    side_stale: Vec<str>, side_slots: Map<str, (u64, Shelf, str)>, side_vis: Map<str, bool>
 }
 
 pub fn App.new() -> App {
@@ -30,7 +31,7 @@ pub fn App.new() -> App {
         dom: Dom.new(), nonce: "", next: 0, shell: 0, sub: 0, vcs: 0, launch: 0, heard: 0, pinged: 0, lost: false,
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
-        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "",
+        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_min: -1, aside_shown: false, side_stale: [], side_slots: Map.new(), side_vis: Map.new(),
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), shader: "", now: 0, zone: 0, list_old: true, stale: [], blood: true, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), graft: Graft.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), reserve: Reserve.new(), connect: Connect.new(), comp: Comp.new(),
     }
 }
@@ -99,6 +100,8 @@ pub fn App.start(mut s: App, nonce: str) {
     if s.nonce.is_empty() { s.nonce = nonce.clone() }
     s.lost = false
     s.heard = s.now
+    s.talk.names.tasked = []
+    s.talk.names.tmeta_fail = Map.new()
     s.comp_again()
     s.shell = s.request("orchestration.subscribeShell", LIST_ASK)
     s.sub = 0
@@ -109,6 +112,7 @@ pub fn App.start(mut s: App, nonce: str) {
     s.server_probe()
     s.held_wake_pending()
     if !s.open.is_empty() { s.follow() }
+    s.aside_dirty = true
     s.render()
 }
 
@@ -128,19 +132,77 @@ pub fn App.watch_branch(mut s: App) {
     if !root.is_empty() { s.vcs = s.request("subscribeVcsStatus", "{\"cwd\":${quote(root)},\"omitWorkingTreeFiles\":true}") }
 }
 
+pub fn App.side_dirty_row(mut s: App, id: str) {
+    if !id.is_empty() && !s.side_stale.contains(id) { s.side_stale.push(id.clone()) }
+}
+
+priv fn App.is_flat_row(s: App, i: u64) -> bool {
+    if i == std.u64.MAX { return false }
+    let t: view Thread = s.threads[i]
+    let sh = t.shelf(s.now)
+    t.group.is_empty() && (sh is .Pinned || sh is .Active)
+}
+
 pub fn App.select(mut s: App, id: str) {
     if id != s.desk.pop.me && s.pop_away("pop-go", id, "") { return }
     s.page_off()
-    if s.menus.astray.on { s.menus.astray = Astray.default() } else if s.open == id { return }
-    s.box_turn(id)
+    let was_lk = s.lk_on()
+    if s.menus.astray.on { s.menus.astray = Astray.default() } else if s.open == id && !was_lk { return }
     let far = s.host_of(id)
-    if !far.is_empty() { s.sit(far) }
+    if !far.is_empty() {
+        let had = s.box_stash()
+        s.sit(far)
+        s.box_restore(s.seat_env_here(), id, had)
+    } else {
+        s.box_turn_to(s.seat_env_here(), id)
+    }
+    s.select_opened(id, was_lk)
+}
+
+/// Opens `id` directly on the currently seated machine without inferring or re-switching machines via `host_of(id)`.
+/// Used when the caller already knows or switched to the exact target environment (prevents colliding thread IDs from bouncing back).
+pub fn App.select_local(mut s: App, id: str) {
+    if id != s.desk.pop.me && s.pop_away("pop-go", id, "") { return }
+    s.page_off()
+    let was_lk = s.lk_on()
+    if s.menus.astray.on { s.menus.astray = Astray.default() } else if s.open == id && !was_lk { return }
+    s.box_turn_to(s.seat_env_here(), id)
+    s.select_opened(id, was_lk)
+}
+
+/// Switches to `host` first (stashing the previous thread's draft before seating and restoring the destination thread's draft only after seating),
+/// then opens `id` directly on `host`.
+pub fn App.select_remote(mut s: App, host: str, id: str, was_lk: bool) {
+    s.page_off()
+    let had = s.box_stash()
+    s.sit(host)
+    s.box_restore(s.seat_env_here(), id, had)
+    s.select_opened(id, was_lk)
+}
+
+/// Finishes selecting `id` on the currently seated machine after `box_turn(id)` (and any `sit(host)`) has already run.
+pub fn App.select_opened(mut s: App, id: str, was_lk: bool) {
+    s.connect.far.now = FarRead.new()
+    let was_open = s.open.clone()
     s.open = id.clone()
+    s.window.gen += 1
+    s.window.loading = false
     s.recent_visit()
+    s.scope_reveal()
     s.items = []
     s.runs = []
     s.shader = ""
-    s.list_old = true
+    s.talk_reset_nav()
+    let was_i = if was_open.is_empty() { std.u64.MAX } else { s.thread_at_in("", was_open) }
+    let now_i = s.thread_at_in("", id)
+    if !s.list_old && !was_open.is_empty() && !was_lk && s.is_flat_row(was_i) && s.is_flat_row(now_i) && s.dom.has("side:$was_open") && s.dom.has("side:$id") && !s.seek_shows() && !s.pages.settings.live.folders && !s.pages.settings.live.working {
+        s.side_dirty_row(was_open)
+        s.side_dirty_row(id.clone())
+        let line = s.crumb_named(s.v_crumb())
+        s.dom.paint("crumb", line)
+    } else {
+        s.list_old = true
+    }
     s.dom.tell('T', id, "")
     s.dom.tell('J', "here", id)
     s.follow()
@@ -150,14 +212,15 @@ pub fn App.select(mut s: App, id: str) {
 
 /// Tells the server the reader has seen the open thread, so "Done" goes away here and on every other client.
 priv fn App.seen(mut s: App, opened: bool) {
-    if s.pop_here() { return }
-    let t = s.thread_at(s.open)
+    if s.pop_here() || s.lk_on() { return }
+    let t = s.thread_at_in("", s.open)
     if t == std.u64.MAX || (!opened && !s.threads[t].is_news() && !s.threads[t].fails_unseen() && !s.threads[t].is_woke()) { return }
     // The clock here ticks once a second and may run behind the server, so never claim less than what was shown.
     let at = if s.threads[t].finished > s.now { s.threads[t].finished } else { s.now }
     s.threads[t].visited = at
     if !s.may_here("orchestration:operate") { return }
-    s.command("thread.visit", s.open.clone(), ",\"visitedAt\":\"${iso(at)}\"${if opened { ",\"opened\":true${s.seek_pick_said()}" } else { "" }}")
+    let cid = s.fresh()
+    let _ = s.request("orchestration.dispatchCommand", "{\"type\":\"thread.visit\",\"commandId\":\"$cid\",\"threadId\":${quote(s.open)},\"visitedAt\":\"${iso(at)}\"${if opened { ",\"opened\":true${s.seek_pick_said()}" } else { "" }}}")
 }
 
 pub fn App.compose(mut s: App) {
@@ -174,6 +237,7 @@ pub fn App.compose(mut s: App) {
     s.items = []
     s.runs = []
     s.shader = ""
+    s.talk_reset_nav()
     s.list_old = true
     s.watch_branch()
     s.dom.tell('J', "here", "")
@@ -275,6 +339,7 @@ pub fn App.event(mut s: App, name: str, id: str, value: str) {
         _ => { let _ = s.route_event(name, id, value) || s.front_event(name, id, value) || s.connect_event(name, id, value) || s.machines_event(name, id, value) || s.kit_event(name, id, value) || s.theme_event(name, id, value) },
     }
     s.sit_home()
+    if !one_of("draft talk-seen talk-over talk-map-hot talk-map-on talk-box talk-cite-note talk-later", name) { s.aside_dirty = true }
     s.render()
 }
 
@@ -285,7 +350,7 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
     s.now = now
     if s.notice_until < now { s.notice = "" }
     s.zone = zone
-    if first { s.heard = now; s.render(); return }
+    if first { s.heard = now; s.aside_dirty = true; s.render(); return }
     s.fleet_tick()
     s.account_tick()
     s.window_tick()
@@ -296,11 +361,43 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
     let _ = try { s.route_flush()?; true } catch { std.json.Bad { .. } => false }
     s.reserve_tick()
     if s.shell > 0 && !s.lost {
-        if now - s.heard > 15000 { s.lost = true; s.dom.tell('R', "", "") }
+        if now - s.heard > 15000 { s.lost = true; s.aside_dirty = true; s.dom.tell('R', "", "") }
         else if now - s.heard >= 5000 && now - s.pinged >= 5000 { s.pinged = now; s.dom.tell('S', "{\"_tag\":\"Ping\"}", "") }
     }
-    for t in s.threads { if t.mood() is .Working { s.list_old = true; break } }
-    if minute { s.list_old = true }
+    if minute { s.list_old = true; s.aside_dirty = true }
+    else {
+        let alt = s.pages.settings.live.working || s.pages.settings.live.folders
+        for t in s.threads {
+            if !(t.mood() is .Working) { continue }
+            if t.beside() {
+                // Hidden subagents/side-chats never have their own sidebar row; invalidate their visible ancestor row if present.
+                let anc = t.parent.clone()
+                for _ in 0..8 {
+                    if anc.is_empty() { break }
+                    if !alt && s.dom.has("side:$anc") {
+                        s.side_dirty_row(anc.clone())
+                        break
+                    }
+                    if alt && s.side_vis.contains(anc) {
+                        s.list_old = true
+                        break
+                    }
+                    let pi = s.thread_at(anc)
+                    if pi == std.u64.MAX || !s.threads[pi].beside() { break }
+                    anc = s.threads[pi].parent.clone()
+                }
+                if s.list_old { break }
+                continue
+            }
+            if !alt && s.dom.has("side:${t.id}") {
+                s.side_dirty_row(t.id.clone())
+            } else if alt && s.side_vis.contains(t.id) {
+                s.list_old = true
+                break
+            }
+        }
+    }
+    if !s.aside_dirty && (!s.pages.work.git.jobs.is_empty() || !s.pages.work.git.done.is_empty() || (s.panel.helpers.all.any { h => agent_busy(h.status) })) { s.aside_dirty = true }
     for r in s.runs { if r.finished == 0 && !s.setup_waits(r.id) && s.squeeze_from(r.id) == 0 { s.stale.push("working:${r.id}") } }
     s.render()
 }
@@ -323,11 +420,11 @@ pub fn App.route_flush(mut s: App) fails { std.json.Bad } {
         for one in list {
             if one.origin.is_empty() {
                 if !s.kit.asks.contains("${one.n}") { continue }
-                let data = std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"${one.n}\",\"exit\":${one.exit}}")
+                let data = "{\"_tag\":\"Exit\",\"requestId\":\"${one.n}\",\"exit\":${one.exit}}"
                 s.message(std.json.Cursor.new(data))?
                 continue
             }
-            let exit = std.json.Cursor.new(std.bytes.of_str(one.exit))
+            let exit = std.json.Cursor.new(one.exit)
             if s.who_ended(one.kind, exit.str_or("_tag", "")? == "Success") || s.work_ended(one.kind, exit)? { continue }
             if exit.opt_field("value")? is .Some(v) { s.work_answer(one.kind, v)? }
         }
@@ -337,9 +434,10 @@ pub fn App.route_flush(mut s: App) fails { std.json.Bad } {
 priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
     let tag = m.str_or("_tag", "")?
     let of = m.str_or("requestId", "")?
+    if !(tag == "Chunk" && of == "${s.sub}") { s.aside_dirty = true }
     if tag == "Exit" {
         let told = refusal_told(std.text.from_utf8_lossy(m.field("exit")?.raw()?))
-        let exit = if told.is_empty() { m.field("exit")? } else { std.json.Cursor.new(std.bytes.of_str(told)) }
+        let exit = if told.is_empty() { m.field("exit")? } else { std.json.Cursor.new(told) }
         if of == "${s.sub}" && s.lk_stopped(std.text.from_utf8_lossy(exit.raw()?)) { return }
         let kind = s.kit.asks.get(of) ?? ""
         if !kind.is_empty() { let _ = s.kit.asks.remove(of) }
@@ -359,6 +457,7 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
             if std.text.from_utf8_lossy(exit.raw()?).contains("\"_tag\":\"Interrupt\"") { return }
             if of == "${s.vcs}" { s.git_broke(git_refusal(exit, false)?); return }
             // Nobody asked for these by hand, so nobody is told.
+            if kind.starts_with("talk:tlink:") { s.thread_links_heard(kind[11..kind.len()].clone(), "", false); return }
             if kind.starts_with("window:") || kind.starts_with("fleet:window:") || kind.starts_with("fleet:tale:") || kind.starts_with("talk:url:") { s.window_ended(kind); return }
             if s.edit_refused(kind) { return }
             if of == "${s.scratch}" { s.scratch = 0 }
@@ -384,7 +483,7 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
             if kind.starts_with("settings:") && s.one_not(kind, why) { return }
             s.say(if limited { "This sign-in does not cover that. Connect this machine again with a new link." } else if why.is_empty() { "The server refused that." } else { why })
             if kind.starts_with("settings:") { s.settings_refused(kind, why) }
-        } else if !kind.is_empty() { if exit.opt_field("value")? is .Some(v) { s.answer(kind, v)? } else if kind.starts_with("settings:did:") { s.answer(kind, std.json.Cursor.new(std.bytes.of_str("null")))? } }
+        } else if !kind.is_empty() { if exit.opt_field("value")? is .Some(v) { s.answer(kind, v)? } else if kind.starts_with("settings:did:") { s.answer(kind, std.json.Cursor.new("null"))? } }
         else if of == "${s.scratch}" { s.scratch = 0; s.home = exit.field("value")?.str_or("projectId", "")?; s.list_old = true; s.watch_branch() }
         else if of == "${s.launch}" { s.launch = 0; let id = exit.field("value")?.str_or("threadId", "")?; s.take_links(id); s.born_done(id) }
         return
@@ -474,6 +573,39 @@ priv fn App.put_project(mut s: App, p: Project) {
 
 priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     let kind = v.str_or("kind", "")?
+    if kind == "thread.patched" {
+        let id = v.str_or("threadId", "")?
+        let i = s.thread_at(id)
+        if i != std.u64.MAX {
+            let patch = v.field("patch")?
+            let raw_patch = std.text.from_utf8_lossy(patch.raw()?)
+            let safe_keys = raw_patch.trim().starts_with("{")
+            if safe_keys {
+                for (k, _) in json_each(raw_patch) {
+                    if !one_of("title titleRegeneration lastTitleRegeneration status activeRunId branch lastVisitedAt latestRunStartedAt latestRunCompletedAt latestRunRequestedAt updatedAt", k) {
+                        safe_keys = false
+                        break
+                    }
+                }
+            }
+            let b_title = s.threads[i].title.clone()
+            let b_grp = s.threads[i].group.clone()
+            let b_act = s.threads[i].active_at()
+            let b_wrk = s.threads[i].at_work()
+            let b_sh = s.threads[i].shelf(s.now)
+            s.put_thread(id.clone(), std.json.Cursor.new(raw_patch))?
+            if s.threads[i].title != b_title { s.thread_links_invalidate(id.clone()) }
+            if !s.menus.retitles.waits.is_empty() { s.retitle_look() }
+            let same_shelf = match (b_sh, s.threads[i].shelf(s.now)) { (.Pinned, .Pinned) => true, (.Active, .Active) => true, (.Snoozed, .Snoozed) => true, (.Settled, .Settled) => true, (.Hidden, .Hidden) => true, _ => false }
+            if safe_keys && b_grp.is_empty() && s.threads[i].group.is_empty() && same_shelf && s.threads[i].active_at() == b_act && s.threads[i].at_work() == b_wrk && !s.pages.settings.live.working && !s.pages.settings.live.folders && s.search.trim().is_empty() && s.dom.has("side:$id") {
+                s.side_dirty_row(id.clone())
+                if id == s.open { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }
+                return
+            }
+        }
+        s.list_old = true
+        return
+    }
     s.list_old = true
     match kind {
         "snapshot" => {
@@ -495,10 +627,14 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
         "project.removed" => { let id = v.str_or("projectId", "")?; s.projects.retain { p => p.id != id } },
         "thread.updated" => {
             let t = v.field("thread")?
-            let i = s.thread_at(t.str_or("id", "")?)
+            let tid = t.str_or("id", "")?
+            let i = s.thread_at(tid)
+            let b_title = if i != std.u64.MAX { s.threads[i].title.clone() } else { "" }
             // A whole thread leaves its group out when it has none.
             if i != std.u64.MAX { s.threads[i].group = "" }
-            s.put_thread(t.str_or("id", "")?, t)?
+            s.put_thread(tid.clone(), t)?
+            let j = s.thread_at(tid)
+            if j != std.u64.MAX && s.threads[j].title != b_title { s.thread_links_invalidate(tid) }
         },
         "thread.patched" => { let id = v.str_or("threadId", "")?; if s.thread_at(id) != std.u64.MAX { s.put_thread(id, v.field("patch")?)? } },
         "thread.removed" => {
@@ -537,6 +673,7 @@ pub fn App.on_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     s.kept_hear(v)?
     if s.work_thread_event(v)? { return }
     let kind = v.str_or("kind", "")?
+    if kind != "text-delta" { s.aside_dirty = true }
     if kind == "snapshot" {
         s.window_thread(v)?
         s.dom.paint("rows", "")
@@ -546,9 +683,11 @@ pub fn App.on_thread(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
         if p.opt_field("thread")? is .Some(th) { s.work_ties(s.open.clone(), th)? }
         let runs = p.field("runs")?
         while runs.next_elem()? is .Some(r) { s.runs.push(read_run(r)?) }
-        for i in s.inherited(p)? { s.put_item(i) }
+        let seen_idx: Map<str, u64> = Map.new()
+        let inh = s.inherited(p)?
+        for i in move inh { s.put_item_fast(move i, mut seen_idx) }
         let list = p.field("turnItems")?
-        while list.next_elem()? is .Some(t) { s.put_item(read_item(t)?) }
+        while list.next_elem()? is .Some(t) { s.put_item_fast(read_item(t)?, mut seen_idx) }
         s.render()
         s.dom.tell('B', "", "")
     } else if kind == "text-delta" {
@@ -597,6 +736,31 @@ pub fn App.put_item(mut s: App, new: Item) {
     s.items.insert(at, new.clone()) ?? {}
 }
 
+priv fn App.put_item_fast(mut s: App, move new: Item, mut seen_idx: Map<str, u64>) {
+    s.stale.push(new.id.clone())
+    if seen_idx.lookup(new.id) is .Some(i) {
+        let old: view Item = s.items[i]
+        let next = new.clone()
+        if next.live && old.text.starts_with(next.text) { next.text = old.text.clone() }
+        next.drawn = if next.text.starts_with(old.text) { old.drawn } else { 0 }
+        let redo = next.drawn < old.drawn
+        s.items[i] = move next
+        if redo { s.dom.paint("row:${new.id}", "") }
+        return
+    }
+    let n = s.items.len()
+    if n == 0 || new.order >= s.items[n - 1].order {
+        seen_idx.insert(new.id.clone(), n)
+        s.items.push(move new)
+        return
+    }
+    let at = n
+    for i in 0..n { if s.items[i].order > new.order { at = i; break } }
+    s.items.insert(at, move new) ?? {}
+    seen_idx.clear()
+    for i in 0..s.items.len() { seen_idx.insert(s.items[i].id.clone(), i) }
+}
+
 // Drawing
 
 pub fn App.render(mut s: App) {
@@ -613,14 +777,22 @@ pub fn App.render(mut s: App) {
     s.graft_paint()
     s.dom.paint("hero", s.v_hero())
     s.dom.paint("strip", s.v_strip())
-    if s.list_old { s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.dom.paint("list", s.v_sidebar()); { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
+    if s.list_old { s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.paint_sidebar(); { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
+    else if !s.side_stale.is_empty() { s.paint_side_stale() }
     s.dom.paint("controls", s.v_controls())
     s.dom.paint("send", s.v_send())
-    s.dom.paint("aside", s.v_aside())
+    let show_aside = s.details && !s.lk_on() && s.roomy() && !s.panel_on()
+    if s.aside_dirty || show_aside != s.aside_shown || s.dom.is_blank("aside") {
+        s.aside_dirty = false
+        s.aside_shown = show_aside
+        s.aside_min = s.now / 60000
+        s.dom.paint("aside", s.v_aside())
+    }
     s.dom.paint("hint", s.v_hint())
     s.kit_paint()
     s.dom.paint("themer", s.v_themer())
     s.paint_rows()
+    s.thread_links_want()
     s.setup_paint()
     s.echo_paint()
     s.news_paint()
@@ -649,11 +821,11 @@ priv fn App.write(mut s: App, i: u64) {
     let total = s.items[i].text.len()
     let to = if s.items[i].live { settled_to(s.items[i].text, from) } else { total }
     if to > from {
-        s.dom.settle(place, s.named(chip_points(s.code_wrap(render_reply(s.items[i].text[from..to].clone(), s.items[i].text)))))
+        s.dom.settle(place, s.named(chip_points(s.thread_links_in(s.code_wrap(render_reply(s.items[i].text[from..to].clone(), s.items[i].text))))))
         s.items[i].drawn = to
     }
     if s.says_nothing(i) { s.dom.paint(place, render_reply("(empty response)", "")); return }
-    if to < total || from < total { s.dom.paint(place, s.named(chip_points(s.code_wrap(render_reply(s.items[i].text[to..total].clone(), s.items[i].text))))) }
+    if to < total || from < total { s.dom.paint(place, s.named(chip_points(s.thread_links_in(s.code_wrap(render_reply(s.items[i].text[to..total].clone(), s.items[i].text)))))) }
     let code: str = last_shader(s.items[i].text).clone()
     if !code.is_empty() && code != s.shader { s.dom.tell('G', code, ""); s.shader = code }
 }

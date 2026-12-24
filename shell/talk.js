@@ -1,7 +1,8 @@
 // What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
 import { extra, hello } from './main.js'
 const app = window.hemo, find = s => document.querySelector(s), box = () => find('[data-input=draft]')
-const rows = () => find('[data-r=rows]'), scroller = () => { let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
+let scCache = null
+const rows = () => find('[data-r=rows]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 1000) }
 const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 let later, stay
@@ -51,8 +52,14 @@ const boxes = new ResizeObserver(all => { const n = all.at(-1).contentRect.heigh
 // So does opening the terminal or the panel: it makes the conversation lower or narrower.
 // The conversation's own margin gives back what the scrollbar takes.
 const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) document.documentElement.style.setProperty('--chat-timeline-gutter', `${(s.offsetWidth - s.clientWidth) / 2}px`); end() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }
-let watched; new MutationObserver(() => { sized(); const f = box()?.closest('form'); if (f && f !== watched) { if (watched) boxes.unobserve(watched); boxes.observe(watched = f) } }).observe(document.body, { childList: true, subtree: true })
-document.addEventListener('scroll', soon, true); addEventListener('resize', soon); new MutationObserver(soon).observe(document.body, { childList: true, subtree: true })
+let watched, watchDue = 0
+const syncWatch = () => {
+  watchDue = 0; sized()
+  const f = box()?.closest('form'); if (f && f !== watched) { if (watched) boxes.unobserve(watched); boxes.observe(watched = f) }
+  soon()
+}
+new MutationObserver(() => { watchDue ||= requestAnimationFrame(syncWatch) }).observe(document.body, { childList: true, subtree: true })
+document.addEventListener('scroll', soon, true); addEventListener('resize', soon)
 for (const k of ['wheel', 'touchmove']) document.addEventListener(k, e => { if (rows()?.contains(e.target)) { moved = true; soon(); if (e.deltaY < 0 && scroller()?.scrollTop <= 1) app.event('talk-older') } }, { passive: true, capture: true })
 document.addEventListener('keydown', e => { if (/^(Page|Home|Arrow(Up|Down))/.test(e.key)) moved = true })
 // The map follows the pointer; a press goes to that turn.

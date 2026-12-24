@@ -2,13 +2,42 @@
 /// waits while the message box belongs to a question.
 namespace hemo
 
-/// Where a question's text and files are kept while another one is in front. A thread's own draft is under its id.
-priv fn App.ask_key(s: App, at: u64) -> str { "${s.open}|${s.talk.ask.request}|$at" }
+/// The environment/machine scope key for the currently seated machine (empty when no machine/environment is set).
+pub fn App.seat_env_here(s: App) -> str {
+    let m = s.machine_id()
+    if !m.is_empty() { return m }
+    s.menus.place.clone()
+}
+
+/// The environment/machine scope key for the currently displayed thread (peer environment while `lk_on()`, else seated machine).
+pub fn App.box_env_here(s: App) -> str {
+    if s.lk_on() { return s.connect.far.now.env.clone() }
+    s.seat_env_here()
+}
+
+/// Canonical draft-box key for thread `id` in environment `env` (`"@"` for new thread, bare `id` when `env` is empty).
+pub fn thread_box_key(env: str, id: str) -> str {
+    if id.is_empty() { return "@" }
+    if env.is_empty() { return id.clone() }
+    "$env\t$id"
+}
+
+/// Splits a scoped draft-box key `"env\tthread"` into `(env, thread)`, or `("", key)` when unscoped.
+pub fn box_key_parts(key: str) -> (str, str) {
+    let cut = key.find("\t") ?? return ("", key.clone())
+    (key[0..cut].clone(), key[cut + 1..key.len()].clone())
+}
+
+/// Canonical draft-box key for the currently open thread.
+pub fn App.open_box_key(s: App) -> str { thread_box_key(s.box_env_here(), s.open) }
+
+/// Where a question's text and files are kept while another one is in front. A thread's own draft is under its environment-scoped id.
+priv fn App.ask_key(s: App, at: u64) -> str { "${s.open_box_key()}|${s.talk.ask.request}|$at" }
 
 /// The name of what the message box holds now.
 pub fn App.box_here(s: App) -> str {
     if s.open.is_empty() { return "@" }
-    if s.asking() { s.ask_key(s.talk.ask.at) } else if !s.talk.editing.is_empty() { edit_key(s.talk.editing) } else { s.open.clone() }
+    if s.asking() { s.ask_key(s.talk.ask.at) } else if !s.talk.editing.is_empty() { s.edit_box_key(s.talk.editing) } else { s.open_box_key() }
 }
 
 /// How many files hang on a question, and whether one of them is not on the server yet.
@@ -84,13 +113,17 @@ priv fn App.box_say(mut s: App, text: str) {
     s.dom.tell('J', "draft-chips", html)
 }
 
-/// A question is there: the reader's own draft goes aside, and what was answered so far comes back.
+/// A question is there: the reader's active box (ordinary draft or queued edit) goes aside under its own scoped key,
+/// and what was answered so far comes back.
 pub fn App.ask_open(mut s: App, item: str) {
-    s.box_put(s.open.clone())
+    let own_key = s.open_box_key()
+    let was_edit = std.mem.replace(mut s.talk.editing, "")
+    let put_key = if !was_edit.is_empty() { s.edit_box_key(was_edit) } else { own_key.clone() }
+    s.box_put(put_key)
     let focus = s.talk.ask.focus
     let raw = if s.talk.facts.lookup(item) is .Some(f) { f.raw.clone() } else { "" }
     let request = field(raw, "requestId")
-    let a = s.comp.answers.remove(request) ?? Asking.new()
+    let a = s.comp.answers.remove("$own_key|$request") ?? Asking.new()
     a.request = request
     a.item = item.clone()
     a.focus = focus
@@ -101,11 +134,11 @@ pub fn App.ask_open(mut s: App, item: str) {
     for i in 0..a.list.len() {
         let id = a.list[i].id.clone()
         if a.words.contains(id) { continue }
-        let kept = if s.menus.aid.boxes.get_view("${s.open}|${a.request}|$i") is .Some(b) { b.draft.clone() } else { "" }
+        let kept = if s.menus.aid.boxes.get_view("$own_key|${a.request}|$i") is .Some(b) { b.draft.clone() } else { "" }
         if !kept.is_empty() { a.words.insert(id, kept) } else if a.list[i].seeded { let seed = a.list[i].seed.clone(); a.words.insert(id, seed) }
     }
     s.talk.ask = move a
-    if s.asking() { s.ask_show() } else { s.box_get(s.open.clone()) }
+    if s.asking() { s.ask_show() } else if !was_edit.is_empty() { s.talk.editing = was_edit.clone(); s.box_get(s.edit_box_key(was_edit)) } else { s.box_get(own_key) }
 }
 
 priv fn App.ask_show(mut s: App) {
@@ -126,11 +159,12 @@ pub fn App.ask_turn(mut s: App, at: u64) {
 /// The thread is left while it asks: the answer so far waits for the reader to come back.
 pub fn App.ask_leave(mut s: App) {
     if s.talk.ask.request.is_empty() { return }
+    let own_key = s.open_box_key()
     let focus = s.talk.ask.focus
     let was = std.mem.replace(mut s.talk.ask, Asking.new())
     s.talk.ask.focus = focus
     let request = was.request.clone()
-    s.comp.answers.insert(request, move was)
+    s.comp.answers.insert("$own_key|$request", move was)
 }
 
 /// The question is gone. With an answer its files left too; without one, what was written is the reader's own draft again.
@@ -148,12 +182,13 @@ pub fn App.ask_close(mut s: App) {
     s.talk.ask = Asking.new()
     s.talk.ask.focus = focus
     s.ask_sweep("")
-    s.box_get(s.open.clone())
+    s.box_get(s.open_box_key())
+    s.edit_step()
 }
 
 /// Answers of this thread that belong to no open question join the reader's own draft.
 priv fn App.ask_sweep(mut s: App, but: str) {
-    let mark = "${s.open}|"
+    let mark = "${s.open_box_key()}|"
     let old: Vec<str> = []
     for k in s.menus.aid.boxes.keys() { if k.starts_with(mark) && (but.is_empty() || !k.starts_with("$mark$but|")) { old.push(k.clone()) } }
     if old.is_empty() { return }
@@ -163,32 +198,34 @@ priv fn App.ask_sweep(mut s: App, but: str) {
 
 /// Adds text and files to the reader's own draft of this thread while it is aside.
 priv fn App.box_join(mut s: App, text: str, held: Vec<Held>, refs: Vec<str>) {
-    let own = s.menus.aid.boxes.remove(s.open) ?? Box { draft: "", held: [], refs: [] }
+    let own_key = s.open_box_key()
+    let own = s.menus.aid.boxes.remove(own_key) ?? Box { draft: "", held: [], refs: [] }
     let more = text.trim().clone()
     if !more.is_empty() { own.draft = if own.draft.trim().is_empty() { more } else { "${own.draft.trim_end()}\n\n$more" } }
     for h in held { own.held.push(h.clone()) }
     for r in refs { if !own.refs.contains(r) { own.refs.push(r.clone()) } }
     if own.draft.is_empty() && own.held.is_empty() { return }
-    s.menus.aid.boxes.insert(s.open.clone(), move own)
+    s.menus.aid.boxes.insert(own_key, move own)
 }
 
 /// Answers left behind by a question that ended while another thread was open come back once the thread is here.
 pub fn App.ask_look(mut s: App) {
-    if s.comp.looked == s.open || s.items.is_empty() || s.talk.thread != s.open { return }
-    s.comp.looked = s.open.clone()
+    let own_key = s.open_box_key()
+    if s.comp.looked == own_key || s.lk_on() || s.items.is_empty() || s.talk.thread != s.open || (!s.talk.thread_key.is_empty() && s.talk.thread_key != own_key) { return }
+    s.comp.looked = own_key.clone()
     if !s.talk.ask.item.is_empty() { s.ask_sweep(s.talk.ask.request.clone()); return }
-    let mark = "${s.open}|"
+    let mark = "$own_key|"
     let any = false
     for k in s.menus.aid.boxes.keys() { if k.starts_with(mark) { any = true } }
     if !any { return }
-    s.box_put(s.open.clone())
+    s.box_put(own_key.clone())
     s.ask_sweep("")
-    s.box_get(s.open.clone())
+    s.box_get(own_key)
 }
 
 /// An option was picked: text and files that stood for the answer go to the reader's own draft. False when they do not fit.
 pub fn App.ask_aside(mut s: App) -> bool {
-    let own: u64 = if s.menus.aid.boxes.get_view(s.open) is .Some(b) { b.held.len() } else { 0 }
+    let own: u64 = if s.menus.aid.boxes.get_view(s.open_box_key()) is .Some(b) { b.held.len() } else { 0 }
     if !s.menus.held.is_empty() && own + s.menus.held.len() > 100 { s.work_tell("The attachment limit has been reached.", "error"); return false }
     let words = s.draft.clone()
     if words.trim().is_empty() && s.menus.held.is_empty() { return true }
@@ -289,7 +326,7 @@ pub fn App.ask_next(mut s: App) {
     let answers: Vec<str> = []
     let files: Vec<str> = []
     // Notes and terminal lines stay with the thread's own draft, also when their chip is in an answer.
-    let own: Vec<str> = if s.menus.aid.boxes.get_view(s.open) is .Some(b) { b.refs.clone() } else { [] }
+    let own: Vec<str> = if s.menus.aid.boxes.get_view(s.open_box_key()) is .Some(b) { b.refs.clone() } else { [] }
     for i in 0..s.talk.ask.list.len() {
         let q = s.talk.ask.list[i].clone()
         let refs = own.clone()
@@ -370,7 +407,7 @@ pub fn App.comp_decline(mut s: App, text: str, context: str) -> bool {
     if s.comp_feeds() {
         if !s.menus.held.is_empty() || !context.is_empty() { s.work_tell("Send approval feedback without attachments or added context.", "error"); return false }
         let id = s.fresh()
-        s.comp.out.push(Sent { id: "feed-$id", thread: s.open.clone(), text: text.clone(), held: [], refs: [], cut: 0 })
+        s.comp.out.push(Sent { id: "feed-$id", thread: s.open.clone(), box_key: s.open_box_key(), text: text.clone(), held: [], refs: [], cut: 0 })
         let _ = s.ask("comp:sent:feed-$id", "orchestration.dispatchCommand", "{\"type\":\"runtime-request.respond\",\"commandId\":\"$id\",\"threadId\":${quote(s.open)},\"requestId\":${quote(first)},\"decision\":\"decline\",\"feedback\":${quote(text)}}")
         return true
     }

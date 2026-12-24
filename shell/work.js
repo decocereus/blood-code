@@ -212,7 +212,23 @@ const spots = {}, stays = () => { if (!find('[data-work-menu]')) { spots.main = 
 let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = find('[data-r=work-side]')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
 // In a list that is searched the first row is the one Enter takes.
 const first = () => { const m = find('[data-work-first]'); if (m && !m.querySelector('[data-highlighted]')) light(m, rows(m)[0]) }
-new MutationObserver(list => { mark(); first(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen(); const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) } for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) { const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]'); if (f) { f.focus({ preventScroll: !!f.closest('[data-r=layer]') }); if (f.value) f.closest('[data-r=layer]') ? f.select() : f.setSelectionRange?.(...(f.tagName === 'TEXTAREA' ? [0, 0] : [f.value.length, f.value.length])) } } }).observe(document.body, { childList: true, subtree: true })
+const WORK_ANY = '[data-work-page],[data-work-focus],[data-work-rest],[data-work-mid],[data-work-clip],[data-work-tall],[data-work-level],[data-work-menu],[data-r=work-side],[data-work-first],[data-work-live]'
+let workDue = 0, workAdded = []
+const flushWork = () => {
+  workDue = 0; const added = workAdded; workAdded = []
+  if (!find(WORK_ANY)) return
+  mark(); first(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen()
+  const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) }
+  for (const n of added) {
+    if (!n.isConnected) continue
+    const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]')
+    if (f) { f.focus({ preventScroll: !!f.closest('[data-r=layer]') }); if (f.value) f.closest('[data-r=layer]') ? f.select() : f.setSelectionRange?.(...(f.tagName === 'TEXTAREA' ? [0, 0] : [f.value.length, f.value.length])) }
+  }
+}
+new MutationObserver(list => {
+  for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) workAdded.push(n)
+  workDue ||= requestAnimationFrame(flushWork)
+}).observe(document.body, { childList: true, subtree: true })
 // Scrolled down, the head of a pull request gives its room to what is read.
 document.addEventListener('scroll', e => { const w = e.target; if (!w.dataset?.workScroll) return; const fold = find('[data-work-fold]')?.scrollHeight ?? 0, was = !!w.workDown, top = w.scrollTop, on = was ? !(top < 4 && fold) : fold > 0 && top > fold + 32
   if (on === was) return; w.workDown = on; app.event('work-scrolled', '', on ? '1' : ''); if (on) { const back = top - fold + (find('[data-work-thin]')?.scrollHeight ?? 0); requestAnimationFrame(() => { w.scrollTop = Math.max(0, back) }) } }, true)

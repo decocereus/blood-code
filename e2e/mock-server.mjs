@@ -1,0 +1,298 @@
+#!/usr/bin/env bun
+// Zero-upstream-write local HTTP + WebSocket mock T3 server for Blood Code E2E & verification.
+// Serves dist/ + deterministic T3 Code RPC fixtures + read-only /e2e/health and /e2e/log endpoints.
+// Never touches :3773 or ~/.t3/userdata.
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { extname, join, resolve } from 'node:path'
+
+const args = process.argv.slice(2)
+const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
+const distDir = resolve(arg('--dist', join(import.meta.dir, '..', 'dist')))
+const reqPort = Number(arg('--port', '0'))
+const envId = arg('--env-id', 'env-e2e-local')
+const label = arg('--label', 'E2E Local')
+
+if (!existsSync(join(distDir, 'hemo.wasm'))) {
+  console.error(`Missing ${join(distDir, 'hemo.wasm')}. Build dist first with tools/build.sh.`)
+  process.exit(1)
+}
+const wasmSize = statSync(join(distDir, 'hemo.wasm')).size
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+}
+
+let rpcLog = []
+let serverSettings = {
+  defaultModelSelection: { instanceId: 'claudeAgent', model: 'claude-opus-5-6' },
+  defaultRuntimeMode: 'auto-accept-edits',
+  theme: 'system',
+}
+let widgets = [
+  {
+    id: 'w-e2e-1', title: 'Launch checklist', version: 1, pinned: true,
+    updatedAt: '2026-12-24T04:00:00.000Z',
+    elements: [
+      { id: 'e1', kind: 'text', text: 'Verify Blood Code parity' },
+      { id: 'e2', kind: 'counter', label: 'Suites green', value: 4, min: 0, max: 10, step: 1 },
+    ],
+  },
+]
+
+const NOW = '2026-12-24T04:00:00.000Z'
+const THREAD_MAIN = 'e2e-thread-main'
+const THREAD_SUB = 'e2e-thread-subagent'
+const MSG_ASSIST_ID = 'item-assist-1'
+
+const PROJECTS = [
+  { id: 'proj-alpha', title: 'alpha', workspaceRoot: '/tmp/e2e/one', createdAt: NOW, updatedAt: NOW, isScratch: false, repository: { provider: 'github', host: 'github.com', nameWithOwner: 'decocereus/blood-code', url: 'https://github.com/decocereus/blood-code' } },
+  { id: 'proj-beta', title: 'beta', workspaceRoot: '/tmp/e2e/beta', createdAt: NOW, updatedAt: NOW, isScratch: false },
+]
+
+const THREADS = [
+  {
+    id: THREAD_MAIN, projectId: 'proj-alpha', title: 'Highlight and cite test thread',
+    providerInstanceId: 'claudeAgent', modelSelection: { instanceId: 'claudeAgent', model: 'claude-opus-5-6' },
+    runtimeMode: 'auto-accept-edits', interactionMode: 'default', branch: 'main', worktreePath: null,
+    createdAt: NOW, updatedAt: NOW, lastVisitedAt: NOW, archivedAt: null, settledAt: null,
+  },
+  {
+    id: THREAD_SUB, projectId: 'proj-alpha', title: 'Subagent: Independent Perf Audit (Opus 5.6)',
+    providerInstanceId: 'claudeAgent', modelSelection: { instanceId: 'claudeAgent', model: 'claude-opus-5-6' },
+    runtimeMode: 'auto-accept-edits', interactionMode: 'default', branch: 'main', worktreePath: null,
+    lineage: { parentThreadId: THREAD_MAIN, relationshipToParent: 'subagent', rootThreadId: THREAD_MAIN },
+    createdAt: NOW, updatedAt: NOW, lastVisitedAt: NOW, archivedAt: null, settledAt: null,
+  },
+]
+
+function makeMainProjection() {
+  return {
+    thread: THREADS[0],
+    runs: [{ id: 'run-1', threadId: THREAD_MAIN, ordinal: 1, providerInstanceId: 'claudeAgent', modelSelection: { instanceId: 'claudeAgent', model: 'claude-opus-5-6' }, status: 'completed', requestedAt: NOW, startedAt: NOW, completedAt: NOW }],
+    attempts: [], nodes: [],
+    subagents: [{ id: 'sa-1', threadId: THREAD_MAIN, runId: 'run-1', origin: 't3', driver: 'claudeAgent', providerInstanceId: 'claudeAgent', childThreadId: THREAD_SUB, title: 'Independent Perf Audit (Opus 5.6)', prompt: 'Audit Blood Code', status: 'completed', result: 'Audit complete', startedAt: NOW, completedAt: NOW, updatedAt: NOW }],
+    providerSessions: [{ id: 'ps-1', providerInstanceId: 'claudeAgent', status: 'idle', capabilities: { turns: { supportsActiveSteering: true, supportsInterrupt: true }, threads: { canRollbackThread: true } } }],
+    providerThreads: [], providerTurns: [], runtimeRequests: [], messages: [], plans: [], checkpoints: [],
+    turnItems: [
+      { id: 'item-user-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 1, type: 'user_message', status: 'completed', text: `Summarize the three next steps for Blood Code. Related: https://app.t3.codes/threads/${envId}/${THREAD_SUB}`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: 'item-cmd-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 2, type: 'command_execution', status: 'completed', title: 'Check build size', input: 'ls -lh dist/hemo.wasm', outputOmitted: true, exitCode: 0, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: 'item-reason-1', threadId: THREAD_MAIN, runId: 'run-1', ordinal: 3, type: 'reasoning', status: 'completed', text: 'Checking parity metrics and binary breakdown…', textOmitted: true, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+      { id: MSG_ASSIST_ID, threadId: THREAD_MAIN, runId: 'run-1', ordinal: 4, messageId: 'msg-assist-1', type: 'assistant_message', status: 'completed', text: `Here are the three next steps:\n\n1. Verify Highlight and Cite preserves full comments.\n2. Run automated browser parity suites.\n3. Optional perf/size pass: shrink hemo.wasm and speed up subagent thread loading.\n\nSee [Perf Audit](t3-thread://v2/${envId}/${THREAD_SUB}) and https://app.t3.codes/threads/${envId}/e2e-thread-archived for details.`, startedAt: NOW, completedAt: NOW, createdAt: NOW, updatedAt: NOW },
+    ],
+  }
+}
+
+function makeSubagentProjection(compactBodies) {
+  const items = [
+    { id: 'sub-u1', threadId: THREAD_SUB, runId: 'sub-r1', ordinal: 1, type: 'user_message', status: 'completed', text: 'Run full independent perf & binary-size audit.', createdAt: NOW, updatedAt: NOW },
+  ]
+  for (let i = 0; i < 120; i++) {
+    items.push({
+      id: `sub-cmd-${i}`, threadId: THREAD_SUB, runId: 'sub-r1', ordinal: 2 + i * 2,
+      type: 'command_execution', status: 'completed', title: `Inspect section ${i}`,
+      input: `node audit.mjs --part ${i}`, outputOmitted: true, exitCode: 0, createdAt: NOW, updatedAt: NOW,
+    })
+    items.push({
+      id: `sub-rsn-${i}`, threadId: THREAD_SUB, runId: 'sub-r1', ordinal: 3 + i * 2,
+      type: 'reasoning', status: 'completed',
+      text: compactBodies ? `Checking step ${i}…` : `Detailed reasoning for step ${i}. `.repeat(60),
+      ...(compactBodies ? { textOmitted: true } : {}),
+      createdAt: NOW, updatedAt: NOW,
+    })
+  }
+  items.push({ id: 'sub-a1', threadId: THREAD_SUB, runId: 'sub-r1', ordinal: 250, messageId: 'msg-sub-a1', type: 'assistant_message', status: 'completed', text: '# Independent Audit Complete\n\nAll 120 inspection steps succeeded.', createdAt: NOW, updatedAt: NOW })
+  return {
+    thread: THREADS[1],
+    runs: [{ id: 'sub-r1', threadId: THREAD_SUB, ordinal: 1, providerInstanceId: 'claudeAgent', modelSelection: { instanceId: 'claudeAgent', model: 'claude-opus-5-6' }, status: 'running', requestedAt: NOW, startedAt: NOW }],
+    attempts: [], nodes: [], subagents: [], providerSessions: [], providerThreads: [], providerTurns: [], runtimeRequests: [], messages: [], plans: [], checkpoints: [],
+    turnItems: items,
+  }
+}
+
+function sendJson(ws, obj) { ws.send(JSON.stringify(obj)) }
+function okExit(id, value) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Success', value } } }
+function failExit(id, message) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'Error', message } }] } } }
+function chunk(id, values) { return { _tag: 'Chunk', requestId: id, values } }
+
+const server = Bun.serve({
+  hostname: '127.0.0.1',
+  port: reqPort,
+  fetch(req, srv) {
+    const u = new URL(req.url)
+    if (u.pathname === '/ws' || u.pathname === '/rpc') {
+      if (srv.upgrade(req)) return undefined
+      return new Response('upgrade failed', { status: 400 })
+    }
+    if (u.pathname === '/e2e/health') {
+      return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, rpcCount: rpcLog.length })
+    }
+    if (u.pathname === '/e2e/log') {
+      return Response.json({ rpcLog })
+    }
+    if (u.pathname === '/e2e/reset' && req.method === 'POST') {
+      rpcLog = []
+      return Response.json({ ok: true })
+    }
+    if (u.pathname === '/.well-known/t3/environment') {
+      return Response.json({
+        environmentId: envId, label, orchestrationProtocolVersion: 2,
+        httpBaseUrl: u.origin, wsBaseUrl: u.origin.replace(/^http/, 'ws'),
+        capabilities: { storageCleanupRun: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
+      })
+    }
+    if (u.pathname === '/api/auth/session') {
+      return Response.json({ authenticated: true, role: 'owner', auth: { policy: 'local', bootstrapMethods: [] } })
+    }
+    if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
+      return req.json().then(body => {
+        const auth = body?.authorization ?? {}
+        if (auth.client_id === 'e2e-unsafe') {
+          return Response.json({ status: 'ready', clientName: 'Unsafe Client', redirectHost: 'evil.example', scopes: ['read'], csrfToken: 'csrf-1' })
+        }
+        return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
+      })
+    }
+    if (u.pathname === '/oauth/mcp/decision' && req.method === 'POST') {
+      return req.json().then(body => {
+        if (body?.authorization?.client_id === 'e2e-unsafe') {
+          return Response.json({ kind: 'redirect', redirectTo: 'http://127.evil.com/steal' })
+        }
+        return Response.json({ kind: 'approved', message: 'Approved in E2E mock' })
+      })
+    }
+
+    // Serve static files from distDir (supporting nested SPA paths like /<env>/<thread>/main.js -> dist/main.js)
+    let rel = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\/+/, '')
+    let filePath = join(distDir, rel)
+    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+      const baseName = rel.split('/').pop() ?? ''
+      const baseFile = baseName ? join(distDir, baseName) : ''
+      if (baseFile && existsSync(baseFile) && !statSync(baseFile).isDirectory()) {
+        filePath = baseFile
+      } else {
+        filePath = join(distDir, 'index.html')
+      }
+    }
+    const ext = extname(filePath)
+    return new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' } })
+  },
+  websocket: {
+    message(ws, raw) {
+      let msg
+      try { msg = JSON.parse(String(raw)) } catch { return }
+      if (msg._tag === 'Ping') { sendJson(ws, { _tag: 'Pong' }); return }
+      if (msg._tag !== 'Request') return
+      const { id, tag, payload } = msg
+      rpcLog.push({ id, tag, payload, at: Date.now() })
+
+      switch (tag) {
+        case 'orchestration.subscribeShell':
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: THREADS } }]))
+          return
+        case 'orchestration.subscribeThread': {
+          const tid = payload?.threadId
+          const proj = tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : makeMainProjection()
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshotSequence: 1, projection: proj }]))
+          return
+        }
+        case 'orchestration.getTurnItem': {
+          const iid = payload?.itemId
+          if (iid === 'item-reason-1' || String(iid).startsWith('sub-rsn-')) {
+            sendJson(ws, okExit(id, { item: { id: iid, threadId: payload?.threadId, type: 'reasoning', status: 'completed', text: `Expanded full reasoning text for ${iid} loaded on demand via getTurnItem.` } }))
+          } else {
+            sendJson(ws, okExit(id, { item: { id: iid, threadId: payload?.threadId, type: 'command_execution', status: 'completed', output: `Expanded stdout for ${iid}` } }))
+          }
+          return
+        }
+        case 'orchestration.dispatchCommand': {
+          const text = payload?.text ?? payload?.message?.text ?? ''
+          if (String(text).includes('FORCE_REFUSAL')) {
+            sendJson(ws, failExit(id, 'E2E simulated server refusal'))
+            return
+          }
+          sendJson(ws, okExit(id, { ok: true, commandId: payload?.commandId ?? id }))
+          return
+        }
+        case 'orchestration.getThreadLinkMetadata': {
+          const out = {}
+          for (const tid of payload?.threadIds ?? []) {
+            const t = THREADS.find(x => x.id === tid)
+            if (t) out[tid] = { title: t.title, projectId: t.projectId }
+            else if (tid === 'e2e-thread-archived') out[tid] = { title: 'Archived Design Thread', projectId: 'proj-beta' }
+          }
+          sendJson(ws, okExit(id, out))
+          return
+        }
+        case 'server.getConfig':
+        case 'subscribeServerConfig':
+        case 'server.subscribeConfig': {
+          const cfg = {
+            version: '0.0.0-e2e',
+            environmentId: envId,
+            label,
+            environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, attachmentUploads: true } },
+            providers: [
+              { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, status: 'ready', models: [{ id: 'claude-opus-5-6', name: 'Opus 5.6', default: true }] },
+            ],
+            settings: serverSettings,
+            capabilities: { storageCleanupRun: true, attachmentUploads: true },
+          }
+          sendJson(ws, tag === 'server.getConfig' ? okExit(id, cfg) : chunk(id, [{ type: 'snapshot', config: cfg }]))
+          return
+        }
+        case 'server.updateSettings':
+          serverSettings = { ...serverSettings, ...(payload?.patch ?? payload ?? {}) }
+          sendJson(ws, okExit(id, { settings: serverSettings }))
+          return
+        case 'server.getStorageCleanupReport':
+          sendJson(ws, chunk(id, [{
+            generatedAt: NOW,
+            totalBytes: 4096,
+            categories: [{ id: 'worktrees', label: 'Worktrees', bytes: 4096, count: 1 }],
+          }]))
+          return
+        case 'homeWidgets.subscribe':
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))
+          return
+        case 'server.probe':
+          sendJson(ws, okExit(id, { serverTimeMs: Date.now() }))
+          return
+        case 'subscribeVcsStatus':
+          sendJson(ws, chunk(id, [{ local: { isRepo: true, refName: 'main', workingTree: { insertions: 12, deletions: 3, files: [] } } }]))
+          return
+        case 'subscribeProjectClones':
+          sendJson(ws, chunk(id, [[]]))
+          return
+        case 'pullRequests.list':
+          sendJson(ws, okExit(id, { viewers: {}, providers: [], entries: [], errors: [], truncated: false, nextCursors: {} }))
+          return
+        case 'issues.list':
+          sendJson(ws, okExit(id, { viewers: {}, trackers: [], entries: [], errors: [], truncated: false, nextCursors: {} }))
+          return
+        case 'issues.templates':
+          sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
+          return
+        case 'workflows.counts':
+          sendJson(ws, chunk(id, [{ running: 0, waiting: 0, completed: 2, failed: 0 }]))
+          return
+        case 'tools.list':
+          sendJson(ws, okExit(id, { tools: [] }))
+          return
+        default:
+          sendJson(ws, okExit(id, {}))
+      }
+    },
+  },
+})
+
+console.log(`READY ${JSON.stringify({ url: `http://127.0.0.1:${server.port}`, port: server.port, pid: process.pid, envId, dist: distDir })}`)
+process.on('SIGTERM', () => { server.stop(true); process.exit(0) })
+process.on('SIGINT', () => { server.stop(true); process.exit(0) })

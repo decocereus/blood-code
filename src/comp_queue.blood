@@ -3,18 +3,34 @@
 namespace hemo
 
 /// One edit: what the message was when it was opened, the files that are already the server's, and the words being saved.
-pub struct QEdit { run: str, thread: str, text: str, refs: u64, ups: Vec<str>, saving: bool, sent: str, steer: bool }
+pub struct QEdit { env: str, run: str, thread: str, text: str, refs: u64, ups: Vec<str>, saving: bool, sent: str, steer: bool }
 
 priv const EDIT_FILES: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
 
 pub fn edit_key(run: str) -> str { "edit:$run" }
 
-priv fn App.qedit_at(s: App, run: str) -> u64 { for i in 0..s.comp.edits.len() { if s.comp.edits[i].run == run { return i } }; std.u64.MAX }
+/// Environment- and thread-scoped key for a queued edit so colliding run IDs across machines or threads stay isolated.
+pub fn edit_key_in(env: str, thread: str, run: str) -> str { "edit:${thread_box_key(env, thread)}\t$run" }
+
+pub fn App.edit_box_key(s: App, run: str) -> str { edit_key_in(s.box_env_here(), s.open, run) }
+
+priv fn App.qedit_at_in(s: App, env: str, thread: str, run: str) -> u64 {
+    for i in 0..s.comp.edits.len() {
+        if s.comp.edits[i].run == run && s.comp.edits[i].thread == thread && s.comp.edits[i].env == env { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn App.qedit_at(s: App, run: str) -> u64 { s.qedit_at_in(s.box_env_here(), s.open, run) }
 
 pub fn App.edit_saving(s: App) -> bool { let i = s.qedit_at(s.talk.editing); !s.talk.editing.is_empty() && i != std.u64.MAX && s.comp.edits[i].saving }
 
 /// Files of a queued message stay on the server when they are taken out of an edit: the edit may be cancelled.
-pub fn App.edit_owns(s: App, up: str) -> bool { for e in s.comp.edits { if e.ups.contains(up) { return true } }; false }
+pub fn App.edit_owns(s: App, up: str) -> bool {
+    let env = s.box_env_here()
+    for e in s.comp.edits { if e.env == env && e.thread == s.open && e.ups.contains(up) { return true } }
+    false
+}
 
 /// A file of the message as the message box holds one. `text` gets the name its chip has here.
 priv fn edit_held(a: str, records: Vec<str>, mut text: str) -> Held {
@@ -31,12 +47,14 @@ priv fn edit_held(a: str, records: Vec<str>, mut text: str) -> Held {
 
 /// Opens a queued message in the message box.
 pub fn App.edit_open(mut s: App, run: str) {
+    if !s.queue_live_here() { return }
     if s.asking() { s.work_tell("Answer the question to edit queued messages", "info"); return }
     if s.edit_saving() || s.talk.editing == run { return }
     if !s.talk.editing.is_empty() { s.edit_close(true) }
     let raw = if s.talk.letters.get_view(run) is .Some(m) { m.to_owned() } else { "{\"text\":${quote(s.queued_text(run))}}" }
     let here = s.box_here()
-    let again = s.menus.aid.boxes.contains(edit_key(run))
+    let ekey = s.edit_box_key(run)
+    let again = s.menus.aid.boxes.contains(ekey)
     let text = field(raw, "text")
     if text == EDIT_FILES { text = "" }
     let records = members(inner(inner(raw, "context"), "records"))
@@ -50,12 +68,14 @@ pub fn App.edit_open(mut s: App, run: str) {
     let ups: Vec<str> = []
     for a in members(inner(raw, "attachments")) { let h = edit_held(a, records, mut text); ups.push(h.up.clone()); held.push(move h) }
     text = reply_off(text)
-    if !again && (!text.is_empty() || !held.is_empty()) { s.menus.aid.boxes.insert(edit_key(run), Box { draft: text.clone(), held, refs: refs.clone() }) }
+    if !again && (!text.is_empty() || !held.is_empty()) { s.menus.aid.boxes.insert(ekey.clone(), Box { draft: text.clone(), held, refs: refs.clone() }) }
     s.box_put(here)
     s.talk.editing = run.clone()
-    s.comp.edits.retain { e => e.run != run }
-    s.comp.edits.push(QEdit { run: run.clone(), thread: s.open.clone(), text, refs: refs.len(), ups, saving: false, sent: "", steer: false })
-    s.box_get(edit_key(run))
+    let env = s.box_env_here()
+    let open_t = s.open.clone()
+    s.comp.edits.retain { e => !(e.run == run && e.thread == open_t && e.env == env) }
+    s.comp.edits.push(QEdit { env, run: run.clone(), thread: open_t, text, refs: refs.len(), ups, saving: false, sent: "", steer: false })
+    s.box_get(ekey)
     let want: Vec<(str, str)> = []
     for h in s.menus.held { if h.image && h.url.is_empty() && !h.up.is_empty() { want.push((h.key.clone(), h.up.clone())) } }
     for (key, up) in want { let _ = s.ask("comp:file:$key", "assets.createUrl", "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":${quote(up)}}}") }
@@ -73,10 +93,13 @@ pub fn App.edit_close(mut s: App, drop: bool) {
     s.menus.held = []
     s.menus.fill.refs = []
     s.menus.sending = false
+    let env = s.box_env_here()
+    let open_t = s.open.clone()
+    let ekey = edit_key_in(env, open_t, run)
     s.talk.editing = ""
-    s.comp.edits.retain { e => e.run != run }
-    let _ = s.menus.aid.boxes.remove(edit_key(run))
-    s.comp2_used(edit_key(run))
+    s.comp.edits.retain { e => !(e.run == run && e.thread == open_t && e.env == env) }
+    let _ = s.menus.aid.boxes.remove(ekey)
+    s.comp2_used(ekey)
     s.box_get(s.box_here())
     s.stale.push("queue:")
 }
@@ -84,7 +107,7 @@ pub fn App.edit_close(mut s: App, drop: bool) {
 /// Send keeps an edit of a queued message. False when nothing is being edited.
 pub fn App.queue_send(mut s: App) -> bool {
     let run = s.talk.editing.clone()
-    if run.is_empty() { return false }
+    if run.is_empty() || !s.queue_live_here() { return false }
     let i = s.qedit_at(run)
     if i == std.u64.MAX || s.comp.edits[i].saving || s.nothing() { return true }
     let typed: str = s.draft.trim().clone()
@@ -102,17 +125,19 @@ pub fn App.queue_send(mut s: App) -> bool {
     s.menus.alternate = false
     let id = s.fresh()
     s.stale.push("queue:")
-    let _ = s.ask("comp:edit:$run", "orchestration.dispatchCommand", tcmd_edit(id, s.open, run, words, files, context))
+    let _ = s.ask("comp:edit:${s.box_env_here()}\t${s.open}\t$run", "orchestration.dispatchCommand", tcmd_edit(id, s.open, run, words, files, context))
     true
 }
 
-/// The server took the edit, or refused it.
-pub fn App.edit_saved(mut s: App, run: str, failed: bool, why: str) {
-    let i = s.qedit_at(run)
+/// The server took the edit, or refused it. `tag` is `"env\tthread\trun"` or bare `"run"` in direct tests.
+pub fn App.edit_saved(mut s: App, tag: str, failed: bool, why: str) {
+    let parts = tag.split("\t")
+    let (env, thread, run) = if parts.len() >= 3 { (parts[0].clone(), parts[1].clone(), parts[2].clone()) } else { (s.box_env_here(), s.open.clone(), tag.clone()) }
+    let i = s.qedit_at_in(env, thread, run)
     if i == std.u64.MAX { return }
     s.comp.edits[i].saving = false
     s.stale.push("queue:")
-    let open = s.talk.editing == run
+    let open = s.talk.editing == run && s.open == thread && s.box_env_here() == env
     if failed { s.work_tell("Could not save the edited queued message.${if why.is_empty() { "" } else { "\n$why" }}", "error"); return }
     let steer = s.comp.edits[i].steer
     if open {
@@ -124,16 +149,19 @@ pub fn App.edit_saved(mut s: App, run: str, failed: bool, why: str) {
         }
         s.edit_close(false)
         if steer && s.talk.steers && !s.running().is_empty() { let _ = s.queue_event("talk-queue-now", run, "") }
-    } else { let _ = s.menus.aid.boxes.remove(edit_key(run)); s.comp.edits.retain { e => e.run != run } }
+    } else {
+        let _ = s.menus.aid.boxes.remove(edit_key_in(env, thread, run))
+        s.comp.edits.retain { e => !(e.run == run && e.thread == thread && e.env == env) }
+    }
 }
 
 /// Once per change: an edit whose message left the queue ends, and one that was left behind opens again.
 pub fn App.edit_step(mut s: App) {
-    if s.open.is_empty() || s.talk.thread != s.open || s.runs.is_empty() { return }
+    if !s.queue_live_here() || s.talk.thread != s.open || s.runs.is_empty() { return }
     let run = s.talk.editing.clone()
     if run.is_empty() {
         if s.menus.aid.boxes.is_empty() || s.asking() { return }
-        for q in s.talk.queue { if s.menus.aid.boxes.contains(edit_key(q.run)) && s.talk.letters.contains(q.run) { let back = q.run.clone(); s.edit_open(back); return } }
+        for q in s.talk.queue { if s.menus.aid.boxes.contains(s.edit_box_key(q.run)) && s.talk.letters.contains(q.run) { let back = q.run.clone(); s.edit_open(back); return } }
         return
     }
     let i = s.qedit_at(run)
@@ -155,11 +183,12 @@ priv fn App.edit_gone(mut s: App, i: u64) {
     let where = if t == std.u64.MAX { "" } else { " in “${s.threads[t].title}”" }
     let words = s.draft.clone()
     for h in s.menus.held { if ups.contains(h.up) { words = stash_cut(words, "${h.kind()}_${h.key}") } }
-    let room = !s.menus.aid.boxes.contains(s.open) && (more || !words.trim().is_empty())
+    let own_key = s.open_box_key()
+    let room = !s.menus.aid.boxes.contains(own_key) && (more || !words.trim().is_empty())
     if room {
         let held: Vec<Held> = []
         for h in s.menus.held { if !ups.contains(h.up) { held.push(h.clone()) } }
-        s.menus.aid.boxes.insert(s.open.clone(), Box { draft: words, held, refs: s.menus.fill.refs.clone() })
+        s.menus.aid.boxes.insert(own_key, Box { draft: words, held, refs: s.menus.fill.refs.clone() })
     }
     s.edit_close(!room)
     s.work_tell("Queued message is no longer queued\nYour unsaved edit$where was ${if room { "kept in the composer" } else { "discarded" }}.", if room { "info" } else { "warning" })
