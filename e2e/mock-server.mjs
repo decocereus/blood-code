@@ -182,6 +182,15 @@ const server = Bun.serve({
       }
     }
     const ext = extname(filePath)
+    const ae = req.headers.get('accept-encoding') ?? ''
+    if (ext === '.wasm') {
+      if (ae.includes('br') && existsSync(filePath + '.br')) {
+        return new Response(Bun.file(filePath + '.br'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'br', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })
+      }
+      if (ae.includes('gzip') && existsSync(filePath + '.gz')) {
+        return new Response(Bun.file(filePath + '.gz'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'gzip', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })
+      }
+    }
     return new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' } })
   },
   websocket: {

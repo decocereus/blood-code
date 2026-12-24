@@ -30,16 +30,17 @@ export async function proof(method, url, token) {
 // What went wrong on the way to a machine, as src/connect.blood wants to hear it: where it stopped, and the answer if there was one.
 export const wrong = (step, why = {}, say) => Object.assign(Error(say ?? why.detail ?? `${step} ${why.status ?? why.kind ?? ''}`), { why: { step, ...why }, status: why.status })
 export async function ask(step, url, o = {}, more = {}) {
-  let r, text; try { r = await fetch(url, { signal: AbortSignal.timeout(15000), ...o }); text = await r.text() } catch (e) { throw wrong(step, { ...more, kind: e.name === 'TimeoutError' ? 'timeout' : 'network', detail: String(e.message ?? e) }) }
+  const { timeoutMs = 15000, ...opts } = o
+  let r, text; try { r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), ...opts }); text = await r.text() } catch (e) { throw wrong(step, { ...more, kind: e.name === 'TimeoutError' ? 'timeout' : 'network', detail: String(e.message ?? e) }) }
   let body; try { body = JSON.parse(text) } catch { if (r.ok) throw wrong(step, { ...more, status: r.status, body: {} }) }
   if (!r.ok) throw wrong(step, { ...more, status: r.status, body: body ?? {} }, `${new URL(url).pathname} ${r.status} ${text.slice(0, 200)}`)
   return body
 }
 const post = (url, headers, form, more) => ask('host', url, { method: 'POST', headers, body: form && new URLSearchParams(form) }, more)
 // Every machine says who it is and which protocol it speaks. It has to be the one that was saved, and one this page understands.
-export async function known(id, http, more) {
+export async function known(id, http, more, timeoutMs = 15000) {
   const targetUrl = new URL('/.well-known/t3/environment', http).href
-  const d = await ask('host', targetUrl, {}, { ...more, url: targetUrl })
+  const d = await ask('host', targetUrl, { timeoutMs }, { ...more, url: targetUrl })
   if (id && d.environmentId !== id) throw wrong('other', { ...more, url: targetUrl, actual: d.environmentId, expected: id })
   if ((d.orchestrationProtocolVersion ?? 1) !== 2) throw wrong('version', { ...more, url: targetUrl, body: d })
   about.set(id ?? d.environmentId, d); return d
@@ -194,26 +195,43 @@ export async function machines() {
   for (const m of all) { m.off ??= off().includes(m.id); const open = m.socket; m.socket = async () => { const to = await open(); homes.set(m.id, to); return to } } return all
 }
 // The T3 server that serves this page, signed in to with the browser's own session as T3 Code's page is: a cookie, so nothing is kept here.
-let serving
+let serving, localBearerToken
+const localBearer = () => { const b = bridge(); return b?.getLocalEnvironmentBearerToken ? localBearerToken ??= b.getLocalEnvironmentBearerToken().catch(() => { localBearerToken = undefined; return null }) : Promise.resolve(null) }
 export const served = () => serving ??= (async () => {
   if (bridge() || native() || !/^https?:$/.test(location.protocol)) return
   try {
     const r = await fetch('/api/auth/session', { credentials: 'include' }), s = r.ok && r.headers.get('content-type')?.includes('json') && await r.json(); if (!s) return
     if (!s.authenticated) { if (!/^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname)) location.replace('/pair'); return }
     const d = await known(undefined, location.origin), to = new URL('/ws', location.origin.replace(/^http/, 'ws'))
+    let freshAt = Date.now()
     to.searchParams.set('orchestrationProtocol', '2'); to.searchParams.set('clientCapabilities', 'settingsSecretReferences')
-    return { id: d.environmentId, label: d.label, local: true, socket: async () => { await known(d.environmentId, location.origin); return seat(to.href, { http: location.origin, cookie: true }) } }
+    return { id: d.environmentId, label: d.label, local: true, socket: async () => { if (!freshAt || Date.now() - freshAt >= 3000) await known(d.environmentId, location.origin); freshAt = 0; return seat(to.href, { http: location.origin, cookie: true }) } }
   } catch { }
 })()
 async function theirs() {
   const out = [], b = bridge(), own = await served(); if (own) return [own]; if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
-  for (const e of b.getLocalEnvironmentBootstraps?.() ?? []) if (e.httpBaseUrl && e.bootstrapToken) {
+  const bootEntries = (b.getLocalEnvironmentBootstraps?.() ?? []).filter(e => e.httpBaseUrl && e.bootstrapToken)
+  const probed = await Promise.all(bootEntries.map(async e => {
     about.delete(e.id); bootstrapEnvs.delete(e.id)
-    const desc = await known(undefined, e.httpBaseUrl).catch(() => null)
-    if (!desc) continue
+    const desc = await known(undefined, e.httpBaseUrl, undefined, 4000).catch(() => null)
+    return desc ? { e, desc, at: Date.now() } : null
+  }))
+  for (const hit of probed) {
+    if (!hit) continue
+    const { e, desc } = hit
+    let freshAt = hit.at
     about.set(e.id, desc); bootstrapEnvs.set(e.id, desc.environmentId)
     const envId = desc.environmentId
-    out.push({ id: envId, backendId: e.id, label: e.label ?? desc.label ?? 'This device', local: true, primary: e.id === 'primary', socket: async () => { about.delete(e.id); bootstrapEnvs.delete(e.id); const live = await known(envId, e.httpBaseUrl); about.set(e.id, live); bootstrapEnvs.set(e.id, live.environmentId); const tok = e.id === 'primary' ? (await (await import('./desktop.js')).bearer().catch(() => null)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token; return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok) } })
+    out.push({ id: envId, backendId: e.id, label: e.label ?? desc.label ?? 'This device', local: true, primary: e.id === 'primary', socket: async () => {
+      if (!freshAt || Date.now() - freshAt >= 3000 || about.get(e.id)?.environmentId !== envId) {
+        about.delete(e.id); bootstrapEnvs.delete(e.id)
+        const live = await known(envId, e.httpBaseUrl)
+        about.set(e.id, live); bootstrapEnvs.set(e.id, live.environmentId)
+      }
+      freshAt = 0
+      const tok = e.id === 'primary' ? (await localBearer()) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
+      return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok)
+    } })
   }
   let c; try { c = JSON.parse(await b.getConnectionCatalog?.() ?? 'null') } catch { } if (!c) return out
   const seen = new Map()

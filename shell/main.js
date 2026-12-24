@@ -5,8 +5,25 @@ let scCache = null
 const draft = () => find('[data-input=draft]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
 // What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
+// Blood may ask for something before the script that does it has loaded: it flushes the exact microtask its handler registers (0ms latency).
+let early = [], earlyScheduled = false
+const flushEarly = () => {
+  earlyScheduled = false
+  if (!early?.length) return
+  const l = early; early = []
+  for (const [k, v] of l) if (extraBase[k]) extraBase[k](v); else early.push([k, v])
+}
+setTimeout(() => { early = undefined }, 15000)
+const extraBase = {}
 export const hello = []
-export const extra = {
+export const extra = new Proxy(extraBase, {
+  set(t, k, v) {
+    t[k] = v
+    if (early?.length && typeof v === 'function' && !earlyScheduled) { earlyScheduled = true; queueMicrotask(flushEarly) }
+    return true
+  },
+})
+Object.assign(extra, {
   // The address keeps the open thread, so a reload comes back to it.
   here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + encodeURIComponent(id) : '')) },
   // And the page open in place of it or over it.
@@ -30,12 +47,10 @@ export const extra = {
   },
   // The older part of a thread.
   past: async v => { const [id, from, env = '', gen = ''] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', gen ? `${env}\t${id}\t${gen}` : id, raw)) },
-}
+})
 let beat
 const old = path => request(path, '', 'GET')
 let ws, canvas, code = ''
-// Blood may ask for something before the script that does it has loaded: it is done as soon as it can be, in the order asked.
-let early = []; const late = setInterval(() => { if (!early.length) return; const l = early; early = []; for (const [k, v] of l) if (extra[k]) extra[k](v); else early.push([k, v]) }, 60); setTimeout(() => { clearInterval(late); early = undefined }, 15000)
 async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
 const on = {
   E: e => { errors.push(e); console.warn('hemo', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
@@ -43,13 +58,43 @@ const on = {
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
-// Served by a T3 server, the page is that server's own: its addresses and its sign-in.
-const isServed = !!(await served())
-if (isServed) usePaths()
-const front = page.front.name, guest = front === 'guest' ? await import('./guest.js') : undefined
-const wasm = await (WebAssembly.compileStreaming
+// Kick off EVERY independent boot fetch, IPC, discovery, and WebSocket handshake in parallel at t=0.
+const front = page.front.name
+const wasmPromise = WebAssembly.compileStreaming
   ? WebAssembly.compileStreaming(fetch('./hemo.wasm')).catch(async () => WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer()))
-  : WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer()))
+  : WebAssembly.compile(await (await fetch('./hemo.wasm')).arrayBuffer())
+const servedPromise = served()
+const initialSettingsPromise = window.desktopBridge?.getClientSettings?.().catch(() => null) ?? Promise.resolve(null)
+const marksPromise = fetch('./marks.svg').then(r => r.ok ? r.text() : '').catch(() => '')
+const guestPromise = front === 'guest' ? import('./guest.js') : Promise.resolve(undefined)
+
+// Eagerly discover machines & pre-open the WebSocket while hemo.wasm downloads and compiles!
+const hintSeat = place()
+let preConnect = null
+if (!front) {
+  preConnect = (async () => {
+    const discovered = await machines()
+    const want = [hintSeat.thread && hintSeat.machine, localStorage.getItem('blood:machine'), hintSeat.machine], liveList = discovered.filter(m => !m.off)
+    const chosen = want.map(w => liveList.find(m => m.id === w)).find(Boolean) ?? liveList[0]
+    if (!chosen) return { list: discovered, at: undefined, ws: null, earlyFrames: [], err: null }
+    try {
+      const to = await chosen.socket()
+      const s = new WebSocket(to)
+      const earlyFrames = []
+      const state = { list: discovered, at: chosen, ws: s, to, earlyFrames, opened: false, closed: false, err: null, slow: setTimeout(() => { s.silent = true; s.close() }, 15000) }
+      s.onopen = () => { clearTimeout(state.slow); state.opened = true; s.up = true }
+      s.onmessage = e => earlyFrames.push(e.data)
+      s.onclose = () => { clearTimeout(state.slow); state.closed = true }
+      return state
+    } catch (err) {
+      return { list: discovered, at: chosen, ws: null, earlyFrames: [], err }
+    }
+  })().catch(() => null)
+}
+
+const [wasm, ownServed, guest] = await Promise.all([wasmPromise, servedPromise, guestPromise])
+const isServed = !!ownServed
+if (isServed) usePaths()
 const root = document.getElementById('root')
 let app, over = false
 // Blood stopped: what was being written goes where the next page looks for it, and a new copy of the app draws the page that says so.
@@ -65,9 +110,11 @@ on.dead = e => {
 app = window.hemo = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
 const stick = f => { const end = near(); f(); if (end) bottom() }
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
+let firstLook = true
 async function look() {
   const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
-  app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: await b?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
+  const settings = firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null)
+  app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
   const w = get('chat_thread_sidebar_width'); if (w > 180) document.querySelector('[data-slot=sidebar-wrapper]').style.setProperty('--sidebar-width', w + 'px')
 }
 if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
@@ -106,20 +153,52 @@ document.addEventListener('keydown', e => {
 })
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
 let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
-async function pick() {
-  if (over) return
-  list = await machines(); const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
+function applyPicked(discovered) {
+  list = discovered; const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
   at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
 }
+async function pick() {
+  if (over) return
+  applyPicked(await machines())
+}
+function onSocketReady(s, mine) {
+  s.up = true; if (ws !== s) return
+  app.event('place-failed-url', mine.id, ''); app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label
+  if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } }
+  if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } }
+  if (first) app.event('page', first); first = ''
+  setTimeout(() => window.__bloodGhostSave?.(), 1500)
+}
 async function connect() {
   if (over) return
   clearTimeout(timer); let mine
+  const pre = preConnect; preConnect = null
   try {
-    await pick(); if (!at) return; mine = at; app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
-    s.onopen = () => { clearTimeout(slow); s.up = true; if (ws !== s) return; app.event('place-failed-url', mine.id, ''); app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label; if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } } if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } } if (first) app.event('page', first); first = '' }
+    if (pre) {
+      const st = await pre
+      if (st?.list) {
+        applyPicked(st.list)
+        if (!at) return
+        mine = at
+        if (st.at === at && st.ws && !st.closed) {
+          app.event('conn-try', mine.id); adopt(st.ws); app.event('panel-server', '', window.hemoServer)
+          if (st.opened || st.ws.readyState === 1) {
+            clearTimeout(st.slow); onSocketReady(st.ws, mine)
+            if (st.earlyFrames.length) stick(() => { for (const d of st.earlyFrames) if (ws === st.ws) app.frame(d) })
+          } else {
+            st.ws.onopen = () => { clearTimeout(st.slow); onSocketReady(st.ws, mine) }
+          }
+          return
+        }
+        if (st.at === at && st.err) throw st.err
+      }
+    }
+    if (!mine) { await pick(); if (!at) return; mine = at }
+    app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.hemoServer)
+    s.onopen = () => { clearTimeout(slow); onSocketReady(s, mine) }
   } catch (e) { if (at !== mine) return; on.E(String(e)); if (e.why?.url) app.event('place-failed-url', at?.id ?? '', e.why.url); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
 // Takes a socket as the one in use. Coalesces bursts into one animation frame (or timer when hidden) so streaming triggers at most one layout per frame.
@@ -175,16 +254,18 @@ hello.push(look, () => app.event('panel-server', '', window.hemoServer ?? ''))
 if (front) { for (const f of ['talk', 'media', 'chat_page']) import(`./${f}.js`); fetch('./panel_icons.svg').then(r => r.text()).then(t => { const e = document.createElement('div'); e.innerHTML = t; e.firstElementChild.style.position = 'absolute'; document.body.append(e.firstElementChild) }).catch(() => {}); page.open({ pair, extra }) } else {
 connect()
 const core = Promise.allSettled([
-  import('./talk.js').finally(() => import('./menus.js').then(() => { import('./snap.js'); import('./comp.js'); import('./comp_mic.js') })),
-  import('./panel.js'), import('./settings.js'), import('./work.js').then(() => import('./git.js')), import('./fleet.js'),
+  import('./talk.js'), import('./menus.js'), import('./comp.js'), import('./snap.js'), import('./comp_mic.js'),
+  import('./panel.js'), import('./settings.js'), import('./work.js'), import('./git.js'), import('./fleet.js'),
 ])
 core.then(() => { import('./desktop.js'); import('./browser.js') })
 import('./flow.js'); import('./mcp_app.js'); import('./chat_page.js'); import('./mcp_use.js'); import('./graft.js'); import('./media.js'); import('./live_stage.js'); import('./reserve.js'); import('./sidebar.js'); import('./device.js'); import('./chat.js') }
 // Blood Code's own Mac app: the bar at the top moves the window.
 if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 
+addEventListener('pagehide', () => window.__bloodGhostSave?.())
+
 // Marks that are pictures, once for the whole page.
-fetch('./marks.svg').then(r => r.ok ? r.text() : '').then(t => document.body.insertAdjacentHTML('beforeend', t)).catch(() => {})
+marksPromise.then(t => { if (t) document.body.insertAdjacentHTML('beforeend', t) }).catch(() => {})
 import('./update.js'); import('./welcome.js')
 import('./home.js'); import('./places.js')
 import('./linked.js')

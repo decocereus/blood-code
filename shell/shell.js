@@ -30,8 +30,8 @@ export async function boot(wasm, { root, send, on = {} }) {
   // Text from a model reaches the page through here, so nothing that runs code may pass.
   const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^\s*(javascript|vbscript|data:text)/i.test(value))) return; e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
-  let busy = false
-  const drain = () => { if (busy) return; busy = true; try { while (apply()); } finally { busy = false } }
+  let busy = false, ghostCleared = false
+  const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.() } } finally { busy = false } }
   function apply() {
     const n = x.hemo_poll(h) >>> 0; if (!n) return false
     let u
