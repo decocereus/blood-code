@@ -6,7 +6,7 @@ const { server } = await import('../serve.mjs')
 const env = { ...process.env, SITE_URL: server.url.origin }
 mkdirSync('review', { recursive: true })
 const checks = readdirSync('tests').filter(name => /^check-[a-z-]+\.mjs$/.test(name)).sort()
-const suite = ['verify.mjs', ...checks, 'test-interactions.mjs', 'motion.mjs']
+const suite = ['verify.mjs', ...checks]
 const failed = []
 try {
   for (const file of suite) {

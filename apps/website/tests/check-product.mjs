@@ -43,7 +43,7 @@ async function brightness(p,clip){
  },png)
 }
 try{
-for(const width of [1440,390,320,768,1080].filter(wants)){
+for(const width of [1440,390,320,768,1080,1280].filter(wants)){
  const p=await open(width)
  await p.goto(base);await settle(p);await p.waitForTimeout(300)
  const gap=await p.evaluate(()=>document.querySelector('.screen').getBoundingClientRect().top-innerHeight)

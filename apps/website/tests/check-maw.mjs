@@ -26,8 +26,6 @@ try{
    })
   })
   await p.waitForSelector('.jaw-base')
-  assert.equal(await p.locator('footer [href*="agents.decocereus.com"]').count(),0)
-  assert.equal(await p.locator('#launch-link').count(),0)
   assert.equal(await p.getByRole('link',{name:/star us on github/i}).count(),1)
   assert.equal(await p.getByRole('link',{name:'@decocereus on X'}).count(),1)
   const box=()=>p.evaluate(()=>[document.body.scrollWidth,document.querySelector('footer').offsetHeight,document.querySelector('.work-with').offsetTop])

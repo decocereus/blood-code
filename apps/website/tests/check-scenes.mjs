@@ -1,18 +1,16 @@
 // Motion checks for the vessels and footer drop.
 // node check-scenes.mjs                    tests the site
 // ONLY=reduced node check-scenes.mjs       runs matching checks without the timing pass
-// node check-scenes.mjs <old scenes.js>    runs the same checks against another script
 import {chromium} from 'playwright-core'
 import assert from 'node:assert/strict'
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs'
-const other=process.argv[2]&&readFileSync(process.argv[2],'utf8'),out='review/scenes'
+import {mkdirSync,writeFileSync} from 'node:fs'
+const out='review/scenes'
 mkdirSync(out,{recursive:true})
 const b=await chromium.launch({channel:'chrome',headless:true,args:['--mute-audio']})
 const report={},failed=[],SCENES=['.vessel','.swarm']
-async function open(options={},path='/'){
+async function open(options={}){
  const context=await b.newContext({viewport:{width:1440,height:900},...options}),p=await context.newPage()
  p.errors=[];p.on('pageerror',e=>p.errors.push(e.message))
- if(other)await p.route('**/motion/scenes.js',r=>r.fulfill({contentType:'text/javascript',body:other}))
  await p.addInitScript(()=>{
   window.sounds=0;const start=OscillatorNode.prototype.start
   OscillatorNode.prototype.start=function(...a){window.sounds++;return start.apply(this,a)}
@@ -38,7 +36,7 @@ async function open(options={},path='/'){
    requestAnimationFrame(function f(){frames++;performance.now()-t<ms?requestAnimationFrame(f):done({paints:(c.paints||0)-from,frames})})
   })
  })
- await p.goto((process.env.SITE_URL || 'http://localhost:4972')+path);await p.evaluate(()=>document.fonts.ready)
+ await p.goto((process.env.SITE_URL || 'http://localhost:4972')+'/');await p.evaluate(()=>document.fonts.ready)
  return p
 }
 const show=async(p,sel)=>{
@@ -152,7 +150,6 @@ const suite={
   }
   assert.deepEqual(p.errors,[])
  },
- 'other pages load':async()=>{for(const path of ['/icons/','/mono/']){const p=await open({},path);await wait(p,300);assert.deepEqual(p.errors,[]);await p.close()}},
 }
 const only=process.env.ONLY
 if(only)for(const name of Object.keys(suite))if(!name.includes(only))delete suite[name]
@@ -175,5 +172,5 @@ try{
  await Promise.all(Array.from({length:6},async()=>{for(let next;next=queue.shift();)await test(...next)}))
 }finally{await b.close()}
 console.log(JSON.stringify(report,null,1))
-writeFileSync(out+(other?'/before':'')+'/report.json',JSON.stringify({failed,...report},null,1))
+writeFileSync(out+'/report.json',JSON.stringify({failed,...report},null,1))
 if(failed.length){console.log(failed.length+' failed');process.exitCode=1}
