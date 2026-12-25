@@ -54,13 +54,16 @@ Also verify static JS↔WASM contracts and Blood lints pass before spending brow
 
 ## Drive
 
-Drive one or all mapped features using `e2e/run.mjs` (connects over raw CDP to ONE sequential headless Chromium tab, zero npm deps):
+Drive one or all mapped features using `e2e/run.mjs` (connects over raw CDP to headless Chromium, zero npm deps: ONE sequential tab, or one browser and mock server per worker with `--jobs N`):
 
 ```sh
 # Drive a single feature suite
 node e2e/run.mjs --url "$BASE_URL" --suite cite --headless --evidence "$EVIDENCE_DIR"
 
-# Drive all mapped suites sequentially
+# Drive all mapped suites, four at a time. It starts its own servers, so give it --dist: with --url or --cdp everything shares one tab
+node e2e/run.mjs --dist dist --suite all --headless --jobs 4 --evidence "$EVIDENCE_DIR"
+
+# Drive all mapped suites sequentially, against the server started above
 node e2e/run.mjs --url "$BASE_URL" --suite all --headless --evidence "$EVIDENCE_DIR"
 
 # Attach to an already-open CDP browser tab instead of launching headless Chrome

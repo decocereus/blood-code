@@ -59,8 +59,8 @@ blood --db .db test src/formal_verify_tests.blood --show-output
 # A program whose source did not change is used again (tools/kept.mjs), so after a change in shell/ alone this takes seconds: never copy shell/ into a build by hand. FRESH=1 compiles anyway.
 OUT=dist DB=.db ./tools/build.sh
 
-# 5. Automated real-browser E2E parity suite (zero upstream writes, 1 sequential tab)
-node e2e/run.mjs --dist dist --suite all --headless
+# 5. Automated real-browser E2E parity suite (zero upstream writes). --jobs 4 runs four browsers at once: a third of the time, up to 4 GB of RAM instead of 1.
+node e2e/run.mjs --dist dist --suite all --headless --jobs 4
 ```
 
 Project-local agent skills:
