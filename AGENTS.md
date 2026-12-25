@@ -83,6 +83,7 @@ Often several agents work in one checkout.
 - Checked by sending events: a button sat under something and could not be clicked. Click with the mouse at its place on screen.
 - Text from captured threads stayed in `aria-label`s and showed up in messages. Every name in a part is a hole or a plain word.
 - Direct DOM `.replaceWith()` / `.remove()` on ProseMirror citation chips inside `[data-input=draft]` destroyed the citation URL and truncated comments to 64 characters. Always mutate via `draft.pen.edit(...)`.
+- Stores of finished tasks filled the disk, and builds then failed at their last step. Remove your own store and builds when you are done. `node tools/tidy.mjs` lists what others forgot, in every checkout; `--yes` removes it, so read the list first.
 
 ## Blood in one minute
 
