@@ -16,6 +16,7 @@ if (!existsSync(join(distDir, 'blood-code.wasm'))) {
   console.error(`Missing ${join(distDir, 'blood-code.wasm')}. Build dist first with tools/build.sh.`)
   process.exit(1)
 }
+let rest = ''; const kept = []
 const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
 
 const MIME = {
@@ -204,6 +205,8 @@ const server = Bun.serve({
       for (const [id, one] of launched) { one.thread = { ...one.thread, status: 'completed', activeRunId: null, updatedAt: low ? one.thread.updatedAt : new Date().toISOString() }; tellThread(id) }
       return Response.json({ ok: true, finished: launched.size })
     }
+    // The late part of the program (tools/split.mjs): 'hold' keeps it back until it is told otherwise, 'gone' has no such file.
+    if (u.pathname === '/e2e/rest' && req.method === 'POST') { rest = u.searchParams.get('is') ?? ''; for (const go of kept.splice(0)) go(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/health') {
       return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, rpcCount: rpcLog.length })
     }
@@ -256,6 +259,7 @@ const server = Bun.serve({
     }
     const ext = extname(filePath)
     const ae = req.headers.get('accept-encoding') ?? ''
+    if (rest && /blood-code\.rest-/.test(filePath)) { if (rest === 'gone') return new Response('', { status: 404 }); return new Promise(go => kept.push(go)).then(() => new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext], 'cache-control': 'no-store' } })) }
     if (ext === '.wasm') {
       if (ae.includes('br') && existsSync(filePath + '.br')) {
         return new Response(Bun.file(filePath + '.br'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'br', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })

@@ -14,9 +14,14 @@ out="${OUT:-dist}"
 opt="${OPT:-z}"
 lto="${LTO:-thin}"
 mkdir -p "$out/.new"
+# With Binaryen's wasm-split the program is cut in two, by the names of its functions. Without it, it stays one file.
+if command -v wasm-split >/dev/null 2>&1; then export BLOOD_CODE_NAMES=1; fi
 blood ${DB:+--db "$DB"} build blood-code --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/blood-code.wasm" "$@"
-if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$out/.new/blood-code.wasm"; fi
-if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$out/.new/blood-code.wasm"; fi
+if [ -n "$BLOOD_CODE_NAMES" ] && [ -z "$WHOLE" ]; then node tools/split.mjs "$out/.new"; fi
+for f in "$out"/.new/blood-code*.wasm; do
+  if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$f"; fi
+  if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$f"; fi
+done
 cp shell/* "$out/.new/"
 icons=$(node tools/icons.mjs --folder)
 cp "$icons/style/icons.css" "$out/.new/blood-icons.css"

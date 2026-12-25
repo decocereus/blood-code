@@ -8,7 +8,7 @@ function themeCssValueFetches(value) {
   const p = x.blood_alloc(n, 16) >>> 0
   if (!p) return true
   try {
-    new Uint8Array(x.memory.buffer).set(b, p)
+    x.put(p, b)
     return (x.blood_code_themecss_fetches(p, b.length) >>> 0) !== 1
   } finally { x.blood_free(p, n) }
 }
@@ -19,7 +19,7 @@ function themeCssWithoutDeclarations(css, drop) {
   try {
     p = x.blood_alloc(pSize, 16) >>> 0
     if (!p) return ''
-    new Uint8Array(x.memory.buffer).set(b, p)
+    x.put(p, b)
     let cap = Math.max(64, (b.length >> 1) + 16)
     outBytes = cap * 4
     out = x.blood_alloc(outBytes, 16) >>> 0

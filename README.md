@@ -44,13 +44,13 @@ We tested v1.0.0 with T3 Code Nightly `0.1.18-nightly.20261224.6733`. Other vers
 
 ## Themes and Blood Mode
 
-Choose Dark Blood, Light Blood or your own T3 Code theme. Click the drop to switch into Blood Mode. Click it again to switch back.
+Choose Dark Blood, Light Blood or your own T3 Code theme. Click the drop to switch into Blood Mode, where every icon fills with blood, more of it flows on the All agents page and usage figures turn red. Click it again to switch back.
 
 The animated [Blood Icons](https://github.com/decocereus/blood-icons) and the [Blood Mono](https://github.com/decocereus/blood-mono) typeface are available separately. Both are open source.
 
 ## Speed
 
-In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger first download. The compressed WebAssembly module alone accounts for 9.4 MB of the 10 MB transfer.
+In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger download. The first visit starts with 4.8 MB compressed, and the other 5 MB arrive once the page is quiet.
 
 | Metric | T3 Code | Blood Code |
 | --- | ---: | ---: |
@@ -65,7 +65,7 @@ In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** wi
 | Longest pause while scrolling a long conversation | 20 ms | 22 ms |
 | Longest pause per keystroke | 1.6 ms | 1.9 ms |
 | First paint (logo) | 28 ms | 32 ms |
-| First download, compressed | 3.4 MB | 10 MB |
+| First download, compressed | 3.4 MB | 4.8 MB, then 5 MB |
 
 ### How we measured
 
@@ -75,7 +75,7 @@ Opening a long conversation took about the same time in both frontends. Chromeâ€
 
 ## Build from source
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19, put `blood` on your `PATH` and install `clang` and `wasm-ld` (`brew install llvm lld` on macOS). Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, put `blood` on your `PATH` and install `clang` and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
 
 ```sh
 git clone https://github.com/decocereus/blood-code.git
@@ -111,7 +111,7 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 
 ## Known limits
 
-- The 25 MB WebAssembly module can slow down the first visit over a slow connection.
+- The WebAssembly module is 25 MB, 12 MB of it needed to start. The first visit over a slow connection takes a while.
 - New T3 Code server features may take time to reach Blood Code.
 - Release builds take about a minute because Blood 0.0.19 links the entire program on each build.
 

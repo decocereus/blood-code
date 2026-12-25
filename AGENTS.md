@@ -8,8 +8,7 @@ The whole client is written in the Blood language and compiled to WebAssembly. B
 
 - `src/exports.blood` JS↔WASM ABI (`blood_code_*` exports, heap-indirected `Vec<App>` handle).
 - `src/app.blood` state, protocol, events, render. `src/view.blood` sidebar, composer, timeline. `src/kit.blood` what areas share. `src/dom.blood` incremental region-based virtual DOM (`data-r`, `data-k`). `src/window.blood` bounded snapshots (`THREAD_ASK`), pagination, history cursors.
-- Areas: `menus` (pickers, composer), `talk` (what a thread can hold), `panel` (right panel), `settings` (every settings page, and usage), `work` (pull requests and issues, as pages and as panel tabs), `gaps` (what the first three left out; it may edit `menus*`, `talk*` and `panel*`), `fleet` (every agent on every connected machine), `graft` (the reader changes Blood Code from inside it), `flow` / `home_widgets` (workflows, tools, Home Widgets), `front` / `auth_agent` / `prompt_links` / `guest_page` (standalone routes), `desktop` (Electron `desktopBridge`). Each has `src/<area>.blood`, may add `src/<area>_*.blood`, `src/<area>_tests.blood` and `shell/<area>.js`.
-- `src/live_*.blood` are the living graphics of the Blood look, off beside conversations unless someone chooses Full or Calm (the default, Quiet, draws nothing): `live_stage` decides what is shown and why, `live_vein` is the vessel of the open thread, `live_vial` its context, `live_ink` the water behind a new thread. `src/context.blood` is T3 Code's own context row in the thread details. `shell/live_stage.js` measures the page and runs the one frame loop, `shell/live_stage.wgsl` draws. `src/machines.blood` lists and connects machines. `native/mac` is the Mac app around the same files.
+- Areas: `menus` (pickers, composer), `talk` (what a thread can hold), `panel` (right panel), `settings` (every settings page, and usage), `work` (pull requests and issues, as pages and as panel tabs), `gaps` (what the first three left out; it may edit `menus*`, `talk*` and `panel*`), `fleet` (every agent on every connected machine), `flow` / `home_widgets` (workflows, tools, Home Widgets), `front` / `auth_agent` / `prompt_links` / `guest_page` (standalone routes), `desktop` (Electron `desktopBridge`). Each has `src/<area>.blood`, may add `src/<area>_*.blood`, `src/<area>_tests.blood` and `shell/<area>.js`.
 - `src/parts*.blood` are generated from captured T3 screens. For your area write `tools/parts.<area>.js` (copy the shape of `tools/parts.spec.js`), save captures as `.lab/<area>-*.html`, run `bun tools/parts.ts <area>`. Never edit the output by hand. Part names are global: prefix them.
 
 ## How an area works
@@ -56,6 +55,7 @@ blood --db .db test
 blood --db .db test src/formal_verify_tests.blood --show-output
 
 # 4. Release WASM build (uses --compress-relocations via tools/wasm-ld-compress.sh)
+# With Binaryen on the PATH the program is cut in two (tools/split.mjs, shell/program.js); WHOLE=1 keeps it in one file.
 OUT=dist DB=.db ./tools/build.sh
 
 # 5. Automated real-browser E2E parity suite (zero upstream writes, 1 sequential tab)
@@ -73,13 +73,9 @@ Often several agents work in one checkout.
 - Make the smallest possible edit in shared files (`app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`). Read them again right before it, and check at once.
 - An error in a file you did not touch may mean someone is mid-edit. Wait 20 seconds and check again before you change it.
 - Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`.
-- `dist/` may be in use by a running T3 Code. Build somewhere else and publish with `tools/graft.sh`.
+- `dist/` may be in use by a running T3 Code. Build somewhere else with `OUT=` and copy it over, `index.html` last.
 - Commit or push only when you were asked to.
 - Nothing personal in the repository: no captured threads, machine names, paths, addresses or tokens. Keep those in `.lab/`, which Git ignores.
-
-## Changing it from inside
-
-The reader can point at anything in the page and say what should be different (`src/graft.blood`, `shell/graft.js`). That starts an agent in this folder with a brief that says how to publish: `./tools/graft.sh begin`, change it, `./tools/graft.sh apply ID "what changed"`. The script tests, builds, starts and publishes, and `undo` puts the page and the source back. It is the one way to write into `dist/`. Its undo reverts everything edited since `begin`, so begin right before you edit.
 
 ## What went wrong before
 

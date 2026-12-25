@@ -1,29 +1,34 @@
 // Moves bytes between Blood and the browser. What is sent, shown or kept is decided in Blood.
+import { run } from './program.js'
 const SVG = 'http://www.w3.org/2000/svg'
-export async function boot(wasm, { root, send, on = {} }) {
-  const res = await WebAssembly.instantiate(wasm, {})
-  const instance = res instanceof WebAssembly.Instance ? res : res.instance
-  const x = { ...instance.exports }
+export async function boot(program, { root, send, on = {} }) {
   // Once Blood stopped, what it holds can not be trusted: nothing calls it again, and `on.dead` puts a new copy in its place.
-  let dead = false
-  for (const k in x) if (k.startsWith('blood_code_')) { const f = x[k]; x[k] = (...a) => { if (dead) return 0; try { return f(...a) } catch (e) { if (!dead) { dead = true; on.dead?.(e) } return 0 } } }
+  // While it waits for its late part, what is told to it stays here in order.
+  let queue = []
+  const { x, held: paused, gone, whole, ready } = await run(program, { dead: e => on.dead?.(e), stale: e => on.stale?.(e), back: go => { timed(go); const list = queue; queue = []; for (const f of list) f(); dispatchEvent(new Event('resize')) } })
+  const told = f => paused() ? void queue.push(f) : f()
+  // What was typed last in a field while it waited stands there, whatever the program put into it as it caught up.
+  const typed = new Map(), again = (name, value) => {
+    const e = place(name, 'data-input'); if (!e || typeof value !== 'string' || (e.pen ? e.pen.said() : e.value ?? value) === value) return
+    const on = e.contains(document.activeElement); if (!e.pen) e.value = value; else { e.pen.set(value); if (on) e.pen.end() }
+  }
   const h = x.blood_code_open()
   const enc = new TextEncoder(), dec = new TextDecoder(), nodes = new Map([[1, root]]), stats = { frames: 0, ms: 0, max: 0, patches: 0 }
   const alloc = n => x.blood_alloc(n || 1, 16) >>> 0, free = (p, n) => x.blood_free(p, n || 1)
   // Persistent JS<->WASM scratch buffers avoid 2 FFI alloc/free calls on every keystroke, event, and small patch.
   const SCRATCH = 65536
-  let inPtr = alloc(SCRATCH), outPtr = alloc(SCRATCH)
+  const inPtr = alloc(SCRATCH), outPtr = alloc(SCRATCH), words = new Uint8Array(SCRATCH)
   const give = (fn, s) => {
     if (typeof s === 'string' && s.length * 3 <= SCRATCH) {
-      const { written } = enc.encodeInto(s, new Uint8Array(x.memory.buffer, inPtr, SCRATCH))
+      const { written } = enc.encodeInto(s, words); x.put(inPtr, words.subarray(0, written))
       return fn(h, inPtr, written)
     }
     const b = typeof s === 'string' ? enc.encode(s) : s
     if (b.length <= SCRATCH) {
-      new Uint8Array(x.memory.buffer, inPtr, b.length).set(b)
+      x.put(inPtr, b)
       return fn(h, inPtr, b.length)
     }
-    const p = alloc(b.length); new Uint8Array(x.memory.buffer).set(b, p); try { return fn(h, p, b.length) } finally { free(p, b.length) }
+    const p = alloc(b.length); x.put(p, b); try { return fn(h, p, b.length) } finally { free(p, b.length) }
   }
   // The drawings of the icon library, parsed once each and copied for every place that shows one. They are Blood's for as long as `h` is:
   // a new `Dom` sends them again. A copy and not a <use>: that costs the browser more, and no rule reaches into it from around the icon.
@@ -41,7 +46,7 @@ export async function boot(wasm, { root, send, on = {} }) {
   const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^\s*(javascript|vbscript|data:text)/i.test(value))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
-  const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.() } } finally { busy = false } }
+  const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } } finally { busy = false } }
   // Nothing else writes in here while patches are read: `busy` sees to it.
   const page = new Uint8Array(SCRATCH * 4), pageView = new DataView(page.buffer)
   function apply() {
@@ -74,15 +79,25 @@ export async function boot(wasm, { root, send, on = {} }) {
   // True when nothing on the page can match `s`, a list of selectors that each need one of the rare attributes.
   const needs = new Map(), nowhere = s => { let l = needs.get(s); if (!l) needs.set(s, l = (s.includes('(') ? [s.slice(0, s.indexOf('('))] : s.split(',')).map(p => [...p.matchAll(/\[(data-[\w-]+)/g)].map(m => m[1]).filter(n => rare.has(n)))); return l.every(p => p.some(n => !rare.get(n))) }
   const timed = f => { const t = performance.now(), r = f(); drain(); const d = performance.now() - t; stats.frames++; stats.ms += d; stats.max = Math.max(stats.max, d); return r }
+  const bad = s => { if (!gone() && !paused()) on.E?.('bad frame ' + String(s).slice(0, 200)) }
   const api = {
-    stats, nodes, place, region, nowhere, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.blood_code_start, nonce)), tick: () => timed(() => x.blood_code_tick(h, Date.now(), -new Date().getTimezoneOffset())),
-    event: (name, id = '', value = '') => timed(() => {
-      if (typeof value === 'string') return give(x.blood_code_event, `${name}\n${id}\n${value}`)
-      const head = enc.encode(`${name}\n${id}\n`), all = new Uint8Array(head.length + value.length); all.set(head); all.set(value, head.length); return give(x.blood_code_event, all)
-    }),
+    stats, nodes, place, region, nowhere, exports: x, handle: h, timed, drain, ready, start: nonce => told(() => timed(() => give(x.blood_code_start, nonce))), tick: () => told(() => timed(() => x.blood_code_tick(h, Date.now(), -new Date().getTimezoneOffset()))),
+    event: (name, id = '', value = '') => {
+      const say = () => timed(() => {
+        if (typeof value === 'string') return give(x.blood_code_event, `${name}\n${id}\n${value}`)
+        const head = enc.encode(`${name}\n${id}\n`), all = new Uint8Array(head.length + value.length); all.set(head); all.set(value, head.length); return give(x.blood_code_event, all)
+      })
+      if (!paused()) return say()
+      const me = {}; typed.set(name, me); queue.push(() => { if (typed.get(name) === me) { typed.delete(name); again(name, value) } say() })
+    },
     // Several that came together are taken in one after another and drawn once.
-    frames: list => { if (list.length === 1) return api.frame(list[0]); if (!dead) timed(() => { for (const s of list) if (!give(x.blood_code_hear, s)) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)); x.blood_code_show(h) }) },
-    frame: s => { if (!dead && !timed(() => give(x.blood_code_frame, s))) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)) },
+    frames: list => {
+      if (list.length === 1) return api.frame(list[0]); if (gone()) return
+      told(() => timed(() => { for (const [i, s] of list.entries()) { if (paused()) return void queue.push(() => i < list.length - 1 ? api.frames(list.slice(i)) : api.frame(s)); if (!give(x.blood_code_hear, s)) bad(s) } told(() => { x.blood_code_show(h) }) }))
+    },
+    frame: s => { if (!gone()) told(() => { if (!timed(() => give(x.blood_code_frame, s))) bad(s) }) },
+    // The same from a machine that is not in use.
+    far: b => told(() => timed(() => give(x.blood_code_far, b))),
   }
   return api
 }

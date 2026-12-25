@@ -19,7 +19,7 @@ Blood Code is under the [MIT License](LICENSE). It is an independent, unofficial
 
 `shell/heic.js` is loaded as a file of its own, only when a picture needs it, and can be replaced with another build of heic-to under the same name.
 
-Sounds: `note-done.mp3`, `note-input.mp3`, `snap-click.mp3` and `snap-whoosh.mp3` are T3 Code's own. `blood-reveal.mp3`, `agent-drips.mp3` and `tactile-*.mp3` were generated with OpenAI's sound tools for Blood Code and are under its MIT License.
+Sounds: `note-done.mp3`, `note-input.mp3`, `snap-click.mp3` and `snap-whoosh.mp3` are T3 Code's own. `blood-reveal.mp3` and `agent-drips.mp3` were generated with OpenAI's sound tools for Blood Code and are under its MIT License.
 
 Blood Mono (`shell/BloodMono.woff2`) was drawn for Blood Code and is under its MIT License.
 

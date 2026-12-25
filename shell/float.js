@@ -22,7 +22,7 @@ function callGeom(name, args, outLen) {
   if (mem !== x.memory) { mem = x.memory; inPtr = 0; outPtr = 0 }
   if (!inPtr) { inPtr = x.blood_alloc(24 * 8, 16) >>> 0; if (!inPtr) return null }
   if (!outPtr) { outPtr = x.blood_alloc(12 * 8, 16) >>> 0; if (!outPtr) return null }
-  new Float64Array(x.memory.buffer, inPtr, args.length).set(args)
+  x.put(inPtr, Float64Array.from(args))
   const code = x[name](inPtr, args.length, outPtr, outLen) >>> 0
   return { code, out: new Float64Array(x.memory.buffer, outPtr, outLen).slice() }
 }

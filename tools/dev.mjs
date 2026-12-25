@@ -3,7 +3,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'; import { networkInterfaces } from 'node:os'; import { extname, join, normalize } from 'node:path'; import { gzipSync } from 'node:zlib'
-const root = join(import.meta.dirname, '..'), brush = existsSync(join(root, 'tools/graft.sh')) && existsSync(join(root, 'src/graft.blood')), dist = join(root, 'dist'), file = join(root, '.lab/dev-key.pem'), port = +(process.env.PORT ?? 3897)
+const root = join(import.meta.dirname, '..'), dist = join(root, 'dist'), file = join(root, '.lab/dev-key.pem'), port = +(process.env.PORT ?? 3897)
 const host = process.env.HOST ?? Object.values(networkInterfaces()).flat().find(a => a.family === 'IPv4' && !a.internal && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(a.address))?.address ?? '127.0.0.1'
 if (!existsSync(file)) { mkdirSync(join(root, '.lab'), { recursive: true }); writeFileSync(file, generateKeyPairSync('ml-dsa-44').privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 }) }
 const key = createPrivateKey(readFileSync(file)), pub = createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64url'), instance = randomUUID(), sha = b => createHash('sha256').update(b).digest('hex')
@@ -26,7 +26,6 @@ createServer((q, r) => {
   r.setHeader('Cache-Control', 'no-store, no-transform'); r.setHeader(H, instance)
   if (q.url === '/@t3code/desktop-frontend') { r.writeHead(200, { 'Content-Type': 'text/event-stream', 'x-t3code-frontend-key': pub, [P]: seal(c, instance, undefined, undefined, undefined, undefined) }); r.write(': connected\n\n'); const t = setInterval(() => r.write(': ping\n\n'), 15000); watchers.add(r); r.on('close', () => { clearInterval(t); watchers.delete(r) }); return }
   const path = normalize(decodeURIComponent(q.url.split('?')[0])), at = join(dist, path === '/' ? 'index.html' : path), ok = at.startsWith(dist + '/') && existsSync(at) && statSync(at).isFile()
-  if (path === '/graft.json' && brush) { const body = Buffer.from(JSON.stringify({ root })), type = 'application/json; charset=utf-8'; r.setHeader('Content-Type', type); r.setHeader(P, seal(c, instance, q.url, 200, type, sha(body))); return r.end(body) }
   const entry = ok ? load(at) : null, type = ok ? types[extname(at)] ?? 'text/plain; charset=utf-8' : '', status = ok ? 200 : 404
   if (type) r.setHeader('Content-Type', type); r.setHeader(P, seal(c, instance, q.url, status, type, entry ? entry.hash : emptySha)); r.statusCode = status
   if (!entry) return r.end()

@@ -1,4 +1,4 @@
-import './popped.js'; import { boot } from './shell.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
+import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 // How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
 // are told: on the root element every line typed would restyle the whole page.
@@ -69,9 +69,7 @@ const on = {
 const front = page.front.name
 // A chat beside this one is the same app in a frame: it takes the program this page already has.
 const one = parent !== window && new URLSearchParams(location.search).get('one'), lent = () => { try { return one ? parent.bloodCodeProgram : undefined } catch { } }
-const wasmPromise = window.bloodCodeProgram = lent() ?? (WebAssembly.compileStreaming
-  ? WebAssembly.compileStreaming(fetch('./blood-code.wasm')).catch(async () => WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer()))
-  : WebAssembly.compile(await (await fetch('./blood-code.wasm')).arrayBuffer()))
+const wasmPromise = window.bloodCodeProgram = lent() ?? load()
 const servedPromise = served()
 const initialSettingsPromise = window.desktopBridge?.getClientSettings?.().catch(() => null) ?? Promise.resolve(null)
 const marksPromise = fetch('./marks.svg').then(r => r.ok ? r.text() : '').catch(() => '')
@@ -116,6 +114,8 @@ on.dead = e => {
     app = window.bloodCode = await boot(wasm, { root, send: () => { }, on: { ...on, dead: undefined } }); app.event('front', 'broken', JSON.stringify({ why: 'Blood Code stopped because of an error.', report, usual: String(bridge?.isCustomFrontend?.() === true), kept: String(!!(text && id)) }))
   })
 }
+// The server has another build than this page began with.
+on.stale = () => { const k = 'blood:again'; try { if (sessionStorage.getItem(k) > Date.now() - 6e4) return false; sessionStorage.setItem(k, Date.now()) } catch { return false } location.reload(); return true }
 app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
 // Most of what comes in, and every tick, leaves the conversation alone. Going to its end then would lay out the whole page for nothing.
 const timeline = new MutationObserver(() => {})
@@ -145,6 +145,8 @@ if (isServed) app.event('talk-paths', '1', '')
 // A chat beside this one says so before anything is drawn. shell/panel.js does the rest.
 if (one) app.event('panel-one', '', one)
 app.tick(); await look()
+// The first page may have needed the late part of the program (program.js).
+await app.ready()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
 setInterval(() => stick(app.tick), 1000)
 /** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
@@ -306,7 +308,7 @@ import('./chat_page.js'); import('./media.js'); import('./sidebar.js'); import('
 // What the first picture does not need comes when the page has a moment. What Blood asks of it before that waits in `early`.
 const moment = new Promise(ok => window.requestIdleCallback ? requestIdleCallback(ok, { timeout: 2000 }) : setTimeout(ok, 400))
 moment.then(() => Promise.allSettled([import('./update.js'), import('./welcome.js'), import('./home.js'), import('./linked.js'),
-  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./graft.js'), import('./live_stage.js'), import('./reserve.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
+  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./reserve.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
 // Blood Code's own Mac app: the bar at the top moves the window.
 if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[role=separator],[data-drag],[data-work-grip],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 

@@ -3,11 +3,10 @@
 | Script | What it does |
 | --- | --- |
 | `build.sh` | builds `dist/` |
+| `split.mjs`, `start.txt` | cut the program in two, so that a visit first downloads only what it needs. `start.txt` lists the functions of the first part; after larger changes, write it again: `node tools/split.mjs <a WHOLE=1 build> --record` |
 | `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types |
 | `bridge-check.mjs`, `blood-lint.mjs`, `icons.mjs`, `has.mjs` | the checks it runs; `icons.mjs` and `has.mjs` also write the file they check |
-| `boot.mjs` | starts a finished build without a browser |
 | `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |
-| `graft.sh` | publishes and undoes changes made from inside Blood Code |
 | `wasm-ld-compress.sh` | the linker wrapper `build.sh` uses |
 
 These write files from T3 Code's source, and need a checkout of it. The first lines of each say how to run it.

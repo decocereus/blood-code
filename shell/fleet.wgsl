@@ -1,7 +1,7 @@
 // Draws what src/fleet_flow.blood computed. Every tube and drop first adds its thickness to a field, so they melt
 // together where they meet. The field is then lit once as one body: a wet, clear wall, blood that swallows light,
 // and the cells inside it. Last come its shadow on the page and the light it throws around.
-struct Page { size: vec2f, scale: f32, light: f32, time: f32, beat: f32, trunks: f32, flesh: f32 }
+struct Page { size: vec2f, scale: f32, light: f32, time: f32, beat: f32, trunks: f32, flesh: f32, hard: f32 }
 @group(0) @binding(0) var<uniform> page: Page;
 @group(0) @binding(1) var<storage, read> s: array<f32>;
 const M = 28u; const HEAD = 24u; const VEINS = 88u; const BLOBS = 120u;
@@ -167,7 +167,8 @@ fn fascia(uv: vec2f, radius: f32) -> vec2f {
     let exposure = mix(1.60, 1.12, page.light);
     let meat = vec3f(0.245, 0.007, 0.012) * shade * fibre.x * fibre.x * exposure;
     let dew = vec3f(0.59, 0.29, 0.26) * fibre.y * lamp * lamp;
-    let flow = k.rgb * vec3f(0.11, 0.026, 0.032);
+    // In Blood Mode the cells are seen rushing under it.
+    let flow = k.rgb * mix(vec3f(0.11, 0.026, 0.032), vec3f(0.62, 0.10, 0.10), page.hard);
     c = mix(c, meat + dew + flow + 0.1 * c, mask);
   }
   // A big one lights up from its wall inwards, not all at once.

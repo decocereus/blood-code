@@ -9,4 +9,4 @@ extra['icon-pack'] = async () => {
 }
 extra['icon-arts'] = v => { arts = v ? JSON.parse(v) : {} }
 // What goes inside the <svg>, and the class it needs first.
-export const art = (name, lucide) => arts[name] ?? lucide, worn = () => arts.check ? 'blood-icon blood-icon-still blood-icon-dry ' : ''
+export const art = (name, lucide) => arts[name] ?? lucide, worn = () => arts.check ? `blood-icon blood-icon-still ${arts.check.includes('bi-blood') ? '' : 'blood-icon-dry '}` : ''

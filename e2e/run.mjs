@@ -105,6 +105,15 @@ async function startBrowser() {
   return { proc, profileDir, wsUrl: pageTarget.webSocketDebuggerUrl }
 }
 
+// With --calls a build made by tools/split.mjs says which of its functions ran. What every page of the run called is put together in that file.
+const callsFile = arg('--calls', ''); let calls = null
+function noteCalls() {
+  let last = 0
+  const tell = () => { const x = window.bloodCode?.exports; if (!x?.blood_calls) return; const n = x.blood_calls(0, 0), p = x.blood_alloc(n, 16) >>> 0; x.blood_calls(p, n); const b = new Uint8Array(x.memory.buffer, p, n).slice(); x.blood_free(p, n); let k = 0; for (let i = 8; i < n; i++) if (b[i]) k++; if (k === last) return; last = k; let s = ''; for (const c of b) s += String.fromCharCode(c); window.bloodCalls(btoa(s)) }
+  setInterval(tell, 250); addEventListener('pagehide', tell)
+}
+function addCalls(b) { if (!calls) calls = Buffer.from(b); else for (let i = 8; i < b.length; i += 4) if (!calls.readUInt32LE(i)) b.copy(calls, i, i, i + 4); writeFileSync(callsFile, calls) }
+
 class CDP {
   constructor(wsUrl) { this.wsUrl = wsUrl; this.seq = 0; this.navSeq = 0; this.pending = new Map(); this.consoleErrors = []; this.pageErrors = [] }
   async connect() {
@@ -116,6 +125,7 @@ class CDP {
         const { res, rej } = this.pending.get(m.id)
         this.pending.delete(m.id)
         if (m.error) rej(new Error(m.error.message)); else res(m.result)
+      } else if (m.method === 'Runtime.bindingCalled') { addCalls(Buffer.from(m.params.payload, 'base64'))
       } else if (m.method === 'Runtime.exceptionThrown') {
         this.pageErrors.push(m.params?.exceptionDetails?.exception?.description ?? m.params?.exceptionDetails?.text ?? 'exception')
       } else if (m.method === 'Console.messageAdded' && m.params?.message?.level === 'error') {
@@ -125,6 +135,7 @@ class CDP {
     await this.send('Page.enable')
     await this.send('Runtime.enable')
     await this.send('Console.enable')
+    if (callsFile) { await this.send('Runtime.addBinding', { name: 'bloodCalls' }); await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${noteCalls})()` }) }
     await this.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
   }
   send(method, params = {}) {
@@ -754,6 +765,58 @@ const SUITES = {
     const failure = await check('cost', 30)
     await cdp.screenshot('usage-30-days')
     return failure ?? {ok:await cdp.eval('window.bloodCodeErrors.length === 0'), days:[1, 7, 30, 90], metrics:['tokens','cost'], reloaded:true}
+  },
+
+  // Blood Mode: every icon has blood in it, more of it flows on the page of all agents, and what was counted is red there and in Usage.
+  async bloodMode(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), red = c => { const m = /oklch\(([\d.]+) ([\d.]+) ([\d.]+)/.exec(c); return !!m && m[2] > .15 && m[3] > 15 && m[3] < 30 }
+    const read = () => cdp.eval(`(() => {
+      const all = [...document.querySelectorAll('svg.blood-icon')], ink = q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : '' }
+      const x = bloodCode.exports, n = x.blood_code_flow_size() >>> 0, p = x.blood_alloc(n * 4, 16) >>> 0, at = document.querySelector('[data-fleet-scroll]').scrollTop; let f
+      for (let i = 0; i < 240; i++) x.blood_code_flow(bloodCode.handle, .0167, at, -128, 1156, p, n)
+      f = new Float32Array(x.memory.buffer, p, n); const B = 24 + 88 * 28 * 8, out = {icons:all.length, dry:all.filter(e => e.classList.contains('blood-icon-dry') && !/fill-current|blood-icon-full|bc-dry/.test(e.getAttribute('class'))).length, cells:f[2], hard:f[6], heart:[0, 1, 2, 3, 4].map(i => +(f[B + i * 8 + 2] / f[B + 2]).toFixed(3))}
+      x.blood_free(p, n * 4); return {...out, total:ink('.f-report .text-4xl'), metric:ink('.f-report dd'), label:ink('.f-report dt'), errors:bloodCodeErrors.length}
+    })()`)
+    const wear = async on => { await cdp.eval(`localStorage.setItem('blood:palette', '${on ? 'mode' : ''}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
+    await cdp.goto(baseUrl + '/agents')
+    try {
+      if (!await wear(false)) return {ok:false, reason:'All agents'}
+      const plain = await read(); if (!await wear(true)) return {ok:false, reason:'All agents in Blood Mode'}
+      const blood = await read(); await cdp.screenshot('blood-mode-agents'); await cdp.eval("document.querySelector('.f-report').scrollIntoView()"); await cdp.screenshot('blood-mode-usage')
+      // Out of it while the page is open.
+      await cdp.eval("localStorage.setItem('blood:palette', ''); void bloodCode.event('page', 'settings/appearance', '')"); await wear(false); const after = await read()
+      const ok = plain.dry > 0 && blood.dry === 0 && after.dry === plain.dry && plain.hard === 0 && blood.hard === 1 && blood.cells >= plain.cells && String(blood.heart) === String(plain.heart) &&
+        red(blood.total) && red(blood.metric) && !red(blood.label) && !red(plain.total) && !red(plain.metric) && blood.errors === 0
+      return {ok, plain, blood}
+    } finally { await cdp.eval("localStorage.removeItem('blood:palette')").catch(() => {}) }
+  },
+
+  // The late part of the program: what needs it while it is still on its way comes when it is there, and nothing is lost. When the server has no such file the page starts again, once.
+  async latePart(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), url = baseUrl + '/env-e2e-local/e2e-thread-main', pen = "!!document.querySelector('[data-input=draft]')?.pen", rest = is => post(baseUrl + '/e2e/rest?is=' + is)
+    const whole = !WebAssembly.Module.customSections(new WebAssembly.Module(await (await fetch(baseUrl + '/blood-code.wasm')).arrayBuffer()), 'rest').length; if (whole) return {ok:true, whole}
+    const held = () => cdp.eval("Promise.race([bloodCode.ready().then(() => false), new Promise(r => setTimeout(r, 60, true))])")
+    try {
+      await rest('hold'); await cdp.goto(url); if (!await waitFor(pen)) return {ok:false, reason:'The first page waits for the late part'}
+      const early = await held(); await cdp.eval("(() => { const p = document.querySelector('[data-input=draft]').pen; p.edit(0, p.said().length, 'kept through it') })()")
+      await cdp.eval("void bloodCode.event('page', 'settings/diagnostics', '')"); await cdp.eval("new Promise(r => setTimeout(r, 1200))"); const waits = await held()
+      // What happens in the meantime is not lost either.
+      await cdp.eval("void bloodCode.event('page', 'settings/keybindings', '')"); const before = await cdp.eval("!!document.querySelector('[data-set-pane]')")
+      await rest(''); const came = await waitFor("location.pathname.endsWith('/settings/keybindings') && !!document.querySelector('[data-set-pane]')"), free = !await held()
+      await cdp.eval("void bloodCode.event('page-close', '', '')"); const kept = await waitFor("document.querySelector('[data-input=draft]')?.pen?.said() === 'kept through it'")
+      const errors = await cdp.eval('bloodCodeErrors.length')
+      // The same while a kept draft is on its way into the box: what was typed over it wins, in the box and in what is kept.
+      const old = 'an older draft', set = "(v => { const p = document.querySelector('[data-input=draft]').pen; p.edit(0, p.said().length, v); p.tell() })"
+      await rest('hold'); await cdp.goto(url); await waitFor(pen); await cdp.eval("void bloodCode.event('page', 'settings/diagnostics', '')"); const stuck = await held()
+      await cdp.eval(`void bloodCode.event('draft', '', '${old}'); document.querySelector('[data-input=draft]').pen.set('${old}'); ${set}('typed over it')`); await rest('')
+      await waitFor("location.pathname.endsWith('/settings/diagnostics')"); await cdp.eval("void bloodCode.event('page-close', '', '')")
+      const over = stuck && await waitFor("document.querySelector('[data-input=draft]')?.pen?.said() === 'typed over it'")
+      // A server with another build.
+      await cdp.eval("sessionStorage.removeItem('blood:again')"); await rest('gone'); await cdp.goto(url); await waitFor(pen); const born = await cdp.eval('performance.timeOrigin')
+      await cdp.eval("void bloodCode.event('page', 'settings/diagnostics', '')").catch(() => {}); let again = false
+      for (let i = 0; i < 60 && !again; i++) { await new Promise(r => setTimeout(r, 100)); again = await cdp.eval(`performance.timeOrigin !== ${born}`).catch(() => false) }
+      return {ok:!early && waits && !before && came && free && kept && over && errors === 0 && again, early, over, waits, before, came, free, kept, errors, again}
+    } finally { await rest(''); await cdp.goto(url); await cdp.eval("sessionStorage.removeItem('blood:again')").catch(() => {}); cdp.pageErrors.length = 0 }
   },
 
   async groups(cdp, baseUrl) {

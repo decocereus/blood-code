@@ -20,7 +20,7 @@ const can = async () => {
 }
 hello.push(can); can()
 
-const quiet = m => { clearTimeout(m.hush); m.node?.disconnect(); m.node = undefined; m.stream?.getTracks().forEach(t => t.stop()); m.stream = undefined; const c = m.sound; m.sound = undefined; c?.close(); extra.livingVoice?.(-1) }
+const quiet = m => { clearTimeout(m.hush); m.node?.disconnect(); m.node = undefined; m.stream?.getTracks().forEach(t => t.stop()); m.stream = undefined; const c = m.sound; m.sound = undefined; c?.close() }
 const leave = m => { m.cut.abort(); m.talk?.cancel(); quiet(m); if (ear === m) ear = null }
 const bad = (m, e) => { if (ear !== m) return; leave(m); app.event('menus-mic-bad', `${e.code ?? ''}|${e.act ?? ''}`, e.message) }
 
@@ -61,7 +61,7 @@ async function open(m) {
   const n = m.node = new AudioWorkletNode(c, 'blood-mic', { channelCount: 1 }), past = Array(24).fill(0)
   n.port.onmessage = ({ data }) => {
     if (data === 'stopped') return m.stopped?.(); if (typeof data !== 'number') return m.talk ? m.talk.feed(data) : m.bits.push(data)
-    past.shift(); past.push(data); extra.livingVoice?.(data); find('[data-mic-level]')?.childNodes.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(.2, past[i])})`; b.style.opacity = .3 + past[i] * .55 })
+    past.shift(); past.push(data); find('[data-mic-level]')?.childNodes.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(.2, past[i])})`; b.style.opacity = .3 + past[i] * .55 })
   }
   n.onprocessorerror = broke; c.createMediaStreamSource(s).connect(n); n.connect(c.destination); await c.resume(); if (ear !== m) return false
   c.addEventListener('statechange', () => { if (m.sound === c && c.state !== 'running') broke() }); n.port.postMessage('start'); return true

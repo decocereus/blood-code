@@ -2,7 +2,7 @@
 import { extra } from './main.js'
 const app = window.bloodCode, x = app.exports, doc = document.documentElement, slow = matchMedia('(prefers-reduced-motion: reduce)'), MAX = 32
 let mode = '', gpu, opening, plain = false, running = false, last = 0, frames = 0, spent = 0, worst = 0, out = 0, touched = -1, all = true, list = [], view
-const still = () => mode === 'calm' || slow.matches, nums = new Float32Array(8)
+const still = () => slow.matches, nums = new Float32Array(8)
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
   const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch('./reserve.wgsl')).text() }), format = navigator.gpu.getPreferredCanvasFormat()
@@ -34,7 +34,7 @@ function frame(now) {
   if (more || all) requestAnimationFrame(frame); else running = false
 }
 async function wake() {
-  if (!mode || mode === 'off' || plain) return
+  if (!mode || plain) return
   gather(); if (!list.length) return
   if (!gpu) { opening ??= open().catch(e => { console.warn('reserve', e); return null }).finally(() => { opening = null }); gpu = await opening; if (!gpu) { plain = true; return } gather() }
   out ||= x.blood_alloc(MAX * 32, 16) >>> 0

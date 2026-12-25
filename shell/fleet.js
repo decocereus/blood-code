@@ -2,7 +2,7 @@
 // Which machine is asked what, and everything that moves, is decided in src/fleet*.blood.
 import { extra } from './main.js'; import { machines } from './link.js'
 const app = window.bloodCode, x = app.exports, find = s => document.querySelector(s), enc = new TextEncoder(), doc = document.documentElement, calm = matchMedia('(prefers-reduced-motion: reduce)'), KEPT = 'blood:unsent', FOLDS = 'blood:fleet', mac = /Mac|iP/.test(navigator.platform)
-const give = (fn, bytes, n = bytes.length) => { const p = x.blood_alloc(bytes.byteLength || 1, 16) >>> 0; new Uint8Array(x.memory.buffer).set(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), p); try { return app.timed(() => fn(app.handle, p, n)) } finally { x.blood_free(p, bytes.byteLength || 1) } }
+const give = (fn, bytes, n = bytes.length) => { const p = x.blood_alloc(bytes.byteLength || 1, 16) >>> 0; x.put(p, bytes); try { return app.timed(() => fn(app.handle, p, n)) } finally { x.blood_free(p, bytes.byteLength || 1) } }
 
 const socks = new Map(), hang = id => { const s = socks.get(id); socks.delete(id); s?.close() }
 async function dial(id) {
@@ -11,7 +11,7 @@ async function dial(id) {
     const m = (await machines()).find(m => m.id === id); if (!m || m.off) throw Error('gone'); app.event('fleet-try', id)
     const url = await m.socket(); if (mine.off) return; const s = new WebSocket(url); socks.set(id, s)
     s.onopen = () => { if (socks.get(id) === s) app.event('fleet-up', id) }
-    s.onmessage = e => { if (socks.get(id) === s) give(x.blood_code_far, enc.encode(id + '\n' + e.data)) }
+    s.onmessage = e => { if (socks.get(id) === s) app.far(enc.encode(id + '\n' + e.data)) }
     s.onclose = () => { if (socks.get(id) === s) { socks.delete(id); app.event('fleet-gone', id) } }
   } catch (e) { if (!mine.off) { socks.delete(id); app.event('fleet-gone', id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message })) } }
 }
@@ -26,13 +26,13 @@ const OVER = 128, HEAD = 24, V = HEAD, B = HEAD + 88 * 28 * 8, C = B + 120 * 8
 let gpu, opening, running = false, last = 0, frames = 0, spent = 0, plain = false
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
-  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl', import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = x.blood_code_flow_size() >>> 0, half = 'rgba16float'
-  const page = d.createBuffer({ size: 32, usage: 72 }), nums = d.createBuffer({ size: n * 4, usage: 136 }), one = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
+  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl', import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = (await app.ready(), x.blood_code_flow_size() >>> 0), half = 'rgba16float'
+  const page = d.createBuffer({ size: 40, usage: 72 }), nums = d.createBuffer({ size: n * 4, usage: 136 }), one = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
   const pipe = (vs, fs, topology, targets) => d.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: vs }, fragment: { module, entryPoint: fs, targets }, primitive: { topology } }), strip = 'triangle-strip', full = 'triangle-list', melt = [{ format: half, blend: { color: one, alpha: one } }, { format: half, blend: { color: one, alpha: one } }]
   const [tube, drop, cell, body, shrink, halve, across, down, show] = await Promise.all([pipe('tube', 'field', strip, melt), pipe('drop', 'field', strip, melt), pipe('cell', 'disc', strip, [{ format: half, blend: { color: over, alpha: over } }]), ...['body', 'shrink', 'halve', 'across', 'down'].map(f => pipe('all', f, full, [{ format: half }])), pipe('all', 'show', full, [{ format }])])
   const base = p => d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: page } }, { binding: 1, resource: { buffer: nums } }] })
   d.lost.then(() => { gpu = null; wake() })
-  return { d, queued: 0, format, page, nums, n, tube, drop, cell, body, shrink, halve, across, down, show, groups: [base(tube), base(drop), base(cell)], soft: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }), at: x.blood_alloc(n * 4, 16) >>> 0 }
+  return { d, queued: 0, format, page, nums, n, tube, drop, cell, body, shrink, halve, across, down, show, groups: [base(tube), base(drop), base(cell)], soft: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }) }
 }
 function fit(c, w, h) {
   if (gpu.c === c && c.width === w && c.height === h) return
@@ -53,14 +53,14 @@ function draw(t) {
   // Do not let an expensive frame leave a trail of obsolete scroll positions.
   // The compositor continues to scroll the overscanned layer in the meantime.
   if (gpu?.queued >= 2) { requestAnimationFrame(draw); return }
-  const from = performance.now(), n = x.blood_code_flow_size() >>> 0, out = gpu ? gpu.at : at2 ??= x.blood_alloc(n * 4, 16) >>> 0, dt = Math.min(.1, (t - last) / 1000 || .016); last = t
+  const from = performance.now(), n = x.blood_code_flow_size() >>> 0, out = at2 ||= x.blood_alloc(n * 4, 16) >>> 0, dt = Math.min(.1, (t - last) / 1000 || .016); last = t; if (!n || !out) { requestAnimationFrame(draw); return }
   const k = Math.min(devicePixelRatio, 2), view = list.scrollTop, wide = c.clientWidth, deep = list.clientHeight + 2 * OVER, top = Math.round(view / OVER) * OVER - OVER, step = s => x.blood_code_flow(app.handle, s, view, top, deep, out, n)
   const more = calm.matches ? (step(-1), false) : step(dt)
   const w = Math.max(1, Math.round(wide * k)), h = Math.max(1, Math.round(deep * k)), f = new Float32Array(x.memory.buffer, out, n), [nv, nb, nc] = f; ratio = k
   if (!gpu) sketch(c, f, k, w, h, nv, nb, B); else {
     fit(c, w, h); const { d } = gpu, put = (o, size) => size && d.queue.writeBuffer(gpu.nums, o * 4, x.memory.buffer, out + o * 4, size * 4)
     const flesh = doc.dataset.themeId === 'blood'
-    d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, doc.classList.contains('dark') ? 0 : 1, f[3], f[4], f[5], flesh ? 1 : 0])); put(V, nv * 28 * 8); put(B, nb * 8); put(C, nc * 8)
+    d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, doc.classList.contains('dark') ? 0 : 1, f[3], f[4], f[5], flesh ? 1 : 0, f[6], 0])); put(V, nv * 28 * 8); put(B, nb * 8); put(C, nc * 8)
     const e = d.createCommandEncoder(), clear = view => ({ view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }), pass = (p, group, into) => { const r = e.beginRenderPass({ colorAttachments: [clear(into)] }); r.setPipeline(p); r.setBindGroup(0, group); r.draw(3); r.end() }
     let p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[0]), clear(gpu.views[1])] }); p.setPipeline(gpu.tube); p.setBindGroup(0, gpu.groups[0]); if (nv) p.draw(56, nv * (flesh ? 3 : 1)); p.setPipeline(gpu.drop); p.setBindGroup(0, gpu.groups[1]); if (nb) p.draw(4, nb); p.end()
     p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[2])] }); p.setPipeline(gpu.cell); p.setBindGroup(0, gpu.groups[2]); if (nc) p.draw(4, nc); p.end()
