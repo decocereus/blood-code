@@ -18,7 +18,7 @@ Bugs that also happen in T3 Code's own interface belong to [T3 Code](https://t3.
 
 ```sh
 ./tools/check-all.sh
-blood --db .db test
+tools/blood.pl --db .db test
 OUT=.out/check DB=.db ./tools/build.sh
 node e2e/run.mjs --dist .out/check
 ```

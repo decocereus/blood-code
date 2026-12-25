@@ -2,6 +2,7 @@
 # Builds dist/, the folder T3 Code loads with View > Use Custom Frontend. OUT names another folder, DB another compiler store.
 set -e
 cd "$(dirname "$0")/.."
+blood() { tools/blood.pl "$@"; }
 export PATH="$HOME/.blood/bin:/opt/homebrew/opt/lld/bin:$PATH" BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm/bin/clang}"
 # On Linux: the clang on the PATH, and Rust's own wasm-ld when no lld is installed.
 [ -x "$BLOOD_CC" ] || BLOOD_CC=$(command -v clang) || { echo "clang is missing" >&2; exit 1; }
