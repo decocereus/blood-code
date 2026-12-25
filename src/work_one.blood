@@ -6,7 +6,7 @@ pub struct React { content: str, count: i64, actors: Vec<str>, viewerHasReacted:
 
 /// A comment, a review or a reply in a thread.
 @derive(std.Json)
-pub struct Remark { id: str, kind: Option<str>, author: Option<Actor>, body: str, createdAt: str, url: Option<str>, path: Option<str>, reviewState: Option<str>, reactions: Option<Vec<React>>, canEdit: Option<bool>, reviewUrl: Option<str> }
+pub struct Remark { id: str, kind: Option<str>, author: Option<Actor>, body: str, createdAt: str, url: Option<str>, path: Option<str>, reviewState: Option<str>, reactions: Option<Vec<React>>, canEdit: Option<bool>, reviewUrl: Option<str>, approvalConfirmed: Option<bool> }
 
 /// A review thread on a line, or on the whole request when it has no path.
 @derive(std.Json)
@@ -16,7 +16,7 @@ pub struct Strand { id: str, path: Option<str>, line: Option<i64>, side: Option<
 pub struct Commit { oid: str, messageHeadline: str, committedDate: str, additions: Option<i64>, deletions: Option<i64>, changedFiles: Option<i64>, authors: Option<Vec<Actor>> }
 
 @derive(std.Json)
-pub struct Doings { comments: Vec<Remark>, commentCount: i64, commentsTruncated: bool, reviewThreads: Vec<Strand>, reviewThreadsTruncated: Option<bool>, overviewThreads: Option<Vec<Strand>>, commits: Vec<Commit>, reactions: Option<Vec<React>>, reviewers: Option<Vec<Actor>> }
+pub struct Doings { comments: Vec<Remark>, commentCount: i64, commentsTruncated: bool, reviewThreads: Vec<Strand>, reviewThreadsTruncated: Option<bool>, overviewThreads: Option<Vec<Strand>>, commits: Vec<Commit>, reactions: Option<Vec<React>>, reviewers: Option<Vec<Actor>>, currentApprovers: Option<Vec<Actor>> }
 
 @derive(std.Json)
 pub struct Check { name: str, status: str, description: Option<str>, url: Option<str>, required: Option<bool> }
@@ -64,7 +64,7 @@ pub struct One {
     row: Option<Pull>, d: Option<Detail>, a: Option<Doings>, error: str, a_error: str
     /// Threads that link here: id and title.
     linked: Vec<(str, str, bool)>, linked_known: bool, linked_bad: bool
-    tab: str, newest: bool, late: bool, shown: i64, flipped: Vec<str>, thin: Vec<str>, method: str
+    tab: str, shown: i64, flipped: Vec<str>, thin: Vec<str>, method: str
     /// The action that waits for a second click, and the one under way.
     sure: str, doing: str
     /// The composer: closed, `comment` or `review`, and what was typed.
@@ -86,7 +86,7 @@ pub struct One {
 }
 
 pub fn One.new() -> One {
-    One { key: "", project: "", host: "", repository: "", number: 0, row: .None, d: .None, a: .None, error: "", a_error: "", linked: [], linked_known: false, linked_bad: false, tab: "summary", newest: true, late: true, shown: 10, flipped: [], thin: [], method: "", sure: "", doing: "", pen: "", comment: "", review: "", verdict: "comment", edit: "", draft: "", preview: false, askers: [], picks: [], askers_at: 0, askers_busy: false, askers_more: false, askers_bad: "", picks_at: 0, picks_busy: false, picks_more: false, picks_bad: "", seeks: [], picked: [], saving: [], more: Map.new(), more_busy: [], head: "", head_busy: false, arts: Arts.new(), lets: .None, want_fix: false, d_busy: false, a_busy: false, code: Code.new() }
+    One { key: "", project: "", host: "", repository: "", number: 0, row: .None, d: .None, a: .None, error: "", a_error: "", linked: [], linked_known: false, linked_bad: false, tab: "summary", shown: 10, flipped: [], thin: [], method: "", sure: "", doing: "", pen: "", comment: "", review: "", verdict: "comment", edit: "", draft: "", preview: false, askers: [], picks: [], askers_at: 0, askers_busy: false, askers_more: false, askers_bad: "", picks_at: 0, picks_busy: false, picks_more: false, picks_bad: "", seeks: [], picked: [], saving: [], more: Map.new(), more_busy: [], head: "", head_busy: false, arts: Arts.new(), lets: .None, want_fix: false, d_busy: false, a_busy: false, code: Code.new() }
 }
 
 /// How requests name this pull request.
@@ -230,6 +230,12 @@ pub fn One.primary(o: One) -> str {
     if d.can("merge") { "merge" } else { "" }
 }
 
+/// `current`, `outdated` when commits came after it, or `historical` when the host says an approval no longer counts. A host that knows goes before the dates.
+pub fn Remark.stands(r: Remark, last: i64) -> str { if r.approvalConfirmed is .Some(yes) { if yes { "current" } else { "historical" } } else if iso_ms(r.createdAt) < last { "outdated" } else { "current" } }
+
+/// GitLab writes taking an approval back as an entry of its own. Without it the approval before it would seem to stand.
+pub fn Remark.withdrawn(r: Remark, host: str) -> bool { host == "gitlab" && (r.kind.clone() ?? "") == "review" && (r.reviewState.clone() ?? "") == "DISMISSED" }
+
 /// Whoever reviewed or was asked to: who, their latest verdict and whether commits came after it.
 pub struct Judge { who: Actor, outcome: str, stale: bool, at: i64 }
 
@@ -247,14 +253,22 @@ pub fn One.judges(o: One) -> Vec<Judge> {
         for r in a.comments {
             let what = outcome_of(r.reviewState)
             let .Some(who) = r.author else { continue }
-            if what.is_empty() { continue }
+            if what.is_empty() || (r.kind.clone() ?? "") != "review" { continue }
             let at = iso_ms(r.createdAt)
             let spot = out.len()
-            for i in 0..out.len() { if out[i].who.login == who.login { spot = i } }
-            let j = Judge { who: who.clone(), outcome: what, stale: at < last, at }
+            for i in 0..out.len() { if lower(out[i].who.login) == lower(who.login) { spot = i } }
+            let stands = r.stands(last)
+            let j = Judge { who: who.clone(), outcome: if stands == "historical" { "dismissed" } else { what }, stale: stands == "outdated", at }
             if spot == out.len() { out.push(j) } else if out[spot].at <= at { out[spot] = j }
         }
         out.retain { j => j.outcome != "dismissed" }
+        // Whoever the host itself counts, also when what they said is not among the comments.
+        for w in a.currentApprovers.clone() ?? [] {
+            let j = Judge { who: w.clone(), outcome: "approved", stale: false, at: 0 }
+            let spot = out.len()
+            for i in 0..out.len() { if lower(out[i].who.login) == lower(w.login) { spot = i } }
+            if spot == out.len() { out.push(j) } else { out[spot] = j }
+        }
     }
     let first: Vec<Judge> = []
     if o.d is .Some(d) { for w in d.reviewers { let mine = Judge { who: w.clone(), outcome: "", stale: false, at: 0 }; for j in out { if lower(j.who.login) == lower(w.login) { mine = j.clone() } }; out.retain { j => lower(j.who.login) != lower(w.login) }; first.push(mine) } }
@@ -266,6 +280,8 @@ pub fn One.judges(o: One) -> Vec<Judge> {
 pub fn One.own_review(o: One, viewer: str) -> str {
     let .Some(d) = o.d else { return "" }
     if d.state != "open" || d.isDraft || o.a is .None || !d.capabilities.review.verdicts.contains("approve") || !d.viewerPermissions.verdicts.contains("approve") { return "" }
+    // What was said does not tell for sure on GitLab, nor where only a part of it was read.
+    if d.provider == "gitlab" || (if o.a is .Some(a) { a.commentsTruncated && a.currentApprovers is .None } else { false }) { return "" }
     let me = lower(d.viewer.clone() ?? viewer)
     if me.is_empty() || (if d.author is .Some(a) { lower(a.login) == me } else { false }) { return "" }
     for j in o.judges() { if lower(j.who.login) == me { return if j.outcome == "approved" && !j.stale { "approved" } else { "approve" } } }
@@ -323,17 +339,18 @@ pub fn Saying.beyond(e: Saying) -> str {
 
 pub fn Doings.total(a: Doings) -> i64 { let n: i64 = 0; for e in a.entries() { n += 1 + e.replies.len().to_i64() + e.more }; if n < a.commentCount { a.commentCount } else { n } }
 
-pub fn Saying.done(e: Saying) -> bool { (if e.talk is .Some(t) { t.isResolved } else { false }) || outcome_of(e.root.reviewState) == "dismissed" }
+pub fn Saying.done(e: Saying, host: str) -> bool { (if e.talk is .Some(t) { t.isResolved } else { false }) || (outcome_of(e.root.reviewState) == "dismissed" && !e.root.withdrawn(host)) }
 
 /// Hides what bots said and what is settled, unless the reader wants it. A bot's verdict always shows.
-pub fn Saying.passes(e: Saying, bots: bool, settled: bool) -> bool {
+pub fn Saying.passes(e: Saying, bots: bool, settled: bool, host: str) -> bool {
+    if !settled && (if e.talk is .Some(t) { t.isResolved } else { false }) { return false }
     let list = e.replies.clone()
     list.push(e.root.clone())
     for r in list {
         let bot = if r.author is .Some(a) { a.isBot ?? false } else { false }
         let said = outcome_of(r.reviewState)
-        let done = (if e.talk is .Some(t) { t.isResolved } else { false }) || said == "dismissed"
-        if (bots || !bot || said == "approved" || said == "changes-requested") && (settled || !done) { return true }
+        if r.withdrawn(host) { return true }
+        if (bots || !bot || said == "approved" || said == "changes-requested") && (settled || said != "dismissed") { return true }
     }
     false
 }
