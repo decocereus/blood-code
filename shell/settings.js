@@ -184,11 +184,12 @@ new MutationObserver(() => { const e = find('[data-set-fade]'); if (e) fade(e) }
 // T3 Code's window on a Mac has no bar of its own: ours stays below its buttons.
 if (document.documentElement.matches('.electron.mac')) document.documentElement.style.setProperty('--titlebar', '52px')
 // A window of the settings takes the focus when it opens, its first control first, as T3's do.
-let shown = null, opener = null
-new MutationObserver(() => { const d = page() ? find('[data-r=layer] [role=dialog],[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d
+// One that names its first control, by data-first, does so everywhere.
+let shown = null, opener = null, leads = false
+new MutationObserver(() => { const lead = find('[data-r=layer] [data-first]'), d = page() || lead ? find('[data-r=layer] [role=dialog],[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d; const led = leads; leads = !!lead
   // Closed, the focus goes back to what opened it.
-  if (!d) { const from = opener; if (page() && from && from !== document.body) setTimeout(() => { if (from.isConnected && page() && !layer()) from.focus({ preventScroll: true }) }) }
-  if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true })
+  if (!d) { const from = opener; if ((page() || led) && from && from !== document.body) setTimeout(() => { if (from.isConnected && (page() || led) && !layer()) from.focus({ preventScroll: true }) }) }
+  if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('[data-first]'), ...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true })
 for (const [on, name] of [['focusin', 'set-key-hear'], ['focusout', 'set-key-quiet']]) document.addEventListener(on, e => { const id = e.target.dataset?.record; if (id !== undefined && (on === 'focusout' || !e.target.hasAttribute('data-set-record'))) answer(name, id) })
 const tellMac = () => app.event('set-mac', mac ? 'yes' : 'no')
 read(); fonts(); tellMac(); hello.push(read, tellMac)
