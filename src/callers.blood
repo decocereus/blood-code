@@ -1,0 +1,290 @@
+/// Who can connect, each client once with what every machine says about it, for the table "Clients" of Sharing & access.
+/// Upstream: packages/client-runtime/src/accessMatrix.ts. `callers_view.blood` draws it, `callers_ask.blood` takes access away.
+namespace blood_code
+
+/// One sign-in at one machine. `last` is the largest number while it is connected and the smallest when it never was.
+pub struct CallerSession { id: str, subject: str, method: str, key: str, name: str, linked: str, shape: str, os: str, browser: str, ip: str, issued: i64, last: i64, current: bool, scopes: Vec<str> }
+
+/// A device T3 Connect lets in, also while it has no session.
+pub struct CallerDevice { key: str, name: str, shape: str }
+
+/// A device that waits, or a pairing link nobody used yet.
+pub struct CallerLink { id: str, name: str, shape: str, ends: i64, raw: str }
+
+/// One machine and what it told. `spot` is "own" for the machine in use, else its id.
+pub struct CallerEnv {
+    spot: str, id: str, label: str, kind: str
+    /// `read` is ready, pending, failed or denied: this device may not see who has access. Pending also while offline.
+    online: bool, read: str, failure: str, retrying: bool
+    writes: bool, links: bool
+    /// Whether new devices need approval: true, false, or nothing where the server has no such setting.
+    approval: str, scopes: str
+    sessions: Vec<CallerSession>, devices: Vec<CallerDevice>, asks: Vec<CallerLink>, open: Vec<CallerLink>
+}
+
+/// What one machine says about a client. The session connected last comes first.
+pub struct CallerPlace { spot: str, sessions: Vec<CallerSession>, approved: bool, called: str, shape: str }
+
+/// `kind` is self, device, sessions (alike, but perhaps different devices), request or link. `machine` is the mark of another machine linked here.
+pub struct CallerRow { key: str, kind: str, name: str, detail: str, shape: str, machine: str, proof: str, places: Vec<CallerPlace>, link: str, ends: i64 }
+
+pub fn CallerEnv.may(s: CallerEnv, scope: str) -> bool { s.scopes.contains(",$scope,") }
+
+pub fn CallerSession.connect(s: CallerSession) -> bool { s.subject == "cloud-connect" }
+
+pub fn CallerPlace.last(p: CallerPlace) -> i64 { if p.sessions.is_empty() { std.i64.MIN } else { p.sessions[0].last } }
+
+priv fn CallerPlace.name(p: CallerPlace) -> str { if p.sessions.is_empty() { p.called.clone() } else { p.sessions[0].name.clone() } }
+
+/// Signed in through T3 Connect, or approved there.
+pub fn CallerRow.connects(r: CallerRow) -> bool { r.places.any { p => p.approved || p.sessions.any { c => c.connect() } } }
+
+pub fn callers_labels(envs: Vec<CallerEnv>) -> str { joined([e.label.clone() for e in envs], ", ") }
+
+pub fn caller_env_of(envs: Vec<CallerEnv>, spot: str) -> Option<CallerEnv> { for e in envs { if e.spot == spot { return .Some(e.clone()) } }; .None }
+
+/// "2 sessions"
+pub fn caller_sessions_said(n: u64) -> str { if n == 1 { "1 session" } else { "$n sessions" } }
+
+// Reading
+
+priv fn caller_scopes(c: str) -> Vec<str> { let p = json_at(c, "permissions"); [unquoted(x.1) for x in json_each(if p.starts_with("[") { p } else { json_at(c, "scopes") })] }
+
+priv fn caller_session(c: str) -> CallerSession {
+    let who = json_at(c, "client")
+    let (label, os, browser, subject) = (json_text(who, "label"), json_text(who, "os"), json_text(who, "browser"), json_text(c, "subject"))
+    let name = if !label.is_empty() { label.clone() } else if !os.is_empty() && !browser.is_empty() { "$os · $browser" } else { "$os$browser" }
+    let current = json_at(c, "current") == "true"
+    let last = json_text(c, "lastConnectedAt")
+    // The name is only what it says of itself: outside agents sign in the same way.
+    let linked = if subject == "mcp-client" { after_prefix(label, "T3 Code · ").trim().clone() } else { "" }
+    let shape = json_text(who, "deviceType")
+    CallerSession { id: json_text(c, "sessionId"), method: json_text(c, "method"), key: json_text(c, "proofKeyThumbprint"), name: if name.is_empty() { subject.clone() } else { name }, subject, linked, shape: if shape.is_empty() { "unknown" } else { shape }, os, browser, ip: json_text(who, "ipAddress"), issued: iso_ms(json_text(c, "issuedAt")), last: if current || json_at(c, "connected") == "true" { std.i64.MAX } else if last.is_empty() { std.i64.MIN } else { iso_ms(last) }, current, scopes: caller_scopes(c) }
+}
+
+priv fn caller_device_name(d: str) -> str { for k in ["label", "os", "browser"] { let v = json_text(d, "client.$k"); if !v.is_empty() { return v } }; "Unknown device" }
+
+priv fn caller_shape(d: str) -> str { let v = json_text(d, "client.deviceType"); if v.is_empty() { "unknown" } else { v } }
+
+/// What a machine told of who may connect, laid out.
+pub fn CallerEnv.hear(mut e: CallerEnv, raw: str, now: i64) {
+    let trusted = json_at(raw, "connectDevices")
+    e.sessions = [caller_session(c.1) for c in json_each(json_at(raw, "clientSessions"))]
+    e.devices = [CallerDevice { key: json_text(d.1, "proofKeyThumbprint"), name: caller_device_name(d.1), shape: caller_shape(d.1) } for d in json_each(trusted)]
+    for (_, l) in json_each(json_at(raw, "pairingLinks")) {
+        let ends = iso_ms(json_text(l, "expiresAt"))
+        if ends <= now { continue }
+        let q = json_at(l, "connectDeviceRequest")
+        if q.starts_with("{") { e.asks.push(CallerLink { id: json_text(l, "id"), name: caller_device_name(q), shape: caller_shape(q), ends, raw: l.clone() }) }
+        else { let name = json_text(l, "label"); e.open.push(CallerLink { id: json_text(l, "id"), name: if name.is_empty() { "Pairing link" } else { name }, shape: "unknown", ends, raw: l.clone() }) }
+    }
+}
+
+/// What the machine told, empty until it did.
+pub fn App.caller_raw(s: App, spot: str) -> str { s.set_data(if spot == "own" { "access" } else { "access@$spot" }) }
+
+pub fn App.caller_env(s: App, spot: str, label: str) -> CallerEnv {
+    let own = spot == "own"
+    let id = if own { s.machine_id() } else { spot.clone() }
+    let online = s.up_on(id)
+    let raw = if online { s.caller_raw(spot) } else { "" }
+    let may = if s.up_place(id) is .Some(p) { p.may.clone() } else { "" }
+    // Until the machine answered what this sign-in may do, its own entry in the list says it.
+    if may.len() < 3 { may = ""; for (_, c) in json_each(json_at(raw, "clientSessions")) { if json_at(c, "current") == "true" { may = ",${joined(caller_scopes(c), ",")}," } } }
+    if may.is_empty() && own && s.connect.link.env == id && s.connect.link.can.starts_with("[") { may = ",${joined([unquoted(x.1) for x in json_each(s.connect.link.can)], ",")}," }
+    if !online { may = "" }
+    let need = s.spot_raw(spot, "requireConnectDeviceApproval")
+    let slot = if own { "access" } else { "access@$spot" }
+    let e = CallerEnv { spot: spot.clone(), id: id.clone(), label: label.clone(), kind: s.place_kind(id), online, read: "pending", failure: "", retrying: s.set_busy(slot), writes: may.contains(",access:write,"), links: false, approval: if need == "true" || need == "false" { need } else { "" }, scopes: may.clone(), sessions: [], devices: [], asks: [], open: [] }
+    e.links = e.writes && policy_denies(s.spot_conf(spot, "managedPolicy"), "remoteClients", "x").is_empty()
+    if raw.starts_with("{") { e.read = "ready"; e.hear(raw, s.now) }
+    else if !may.is_empty() && !may.contains(",access:read,") { e.read = "denied" }
+    else if online { let why = s.pages.settings.wrong.get(slot) ?? ""; if !why.is_empty() { e.read = "failed"; e.failure = why } }
+    e
+}
+
+/// The machines the page is about: one, or all that are switched on.
+pub fn App.caller_envs(s: App) -> Vec<CallerEnv> {
+    if !s.share_all() { let at = s.share_at(); return [s.caller_env(if at.is_empty() { "own" } else { at }, s.machine_name(at))] }
+    let own = s.machine_id()
+    let list = s.machines_on()
+    // Two of one name are told apart by their address.
+    [s.caller_env(if m.id == own { "own" } else { m.id }, if !m.about.is_empty() && list.any({ o => o.id != m.id && o.label == m.label }) { "${m.label} · ${m.about}" } else { m.label }) for m in list]
+}
+
+// Rows
+
+/// Those that get a column: reachable, and willing to say who has access.
+pub fn caller_columns(envs: Vec<CallerEnv>) -> Vec<CallerEnv> { [e.clone() for e in envs if e.online && e.read != "denied"] }
+
+priv fn callers_recent(list: Vec<CallerSession>) -> Vec<CallerSession> { let out = list.clone(); out.sort_by { a, b => b.last.cmp(a.last) }; out }
+
+priv fn caller_group(mut out: Vec<CallerRow>, key: str, kind: str, proof: str, place: CallerPlace) {
+    for i in 0..out.len() { if out[i].key == key { out[i].places.push(place.clone()); return } }
+    out.push(CallerRow { key: key.clone(), kind: kind.clone(), name: "", detail: "", shape: "unknown", machine: "", proof: proof.clone(), places: [place.clone()], link: "", ends: 0 })
+}
+
+/// The name most machines report, and among equals the one from the latest connection.
+priv fn caller_called(places: Vec<CallerPlace>) -> str {
+    let names: Vec<(str, i64, i64)> = []
+    for p in places {
+        let name: str = p.name()
+        let known = false
+        for i in 0..names.len() { if names[i].0 == name { known = true; names[i].1 += 1; if p.last() > names[i].2 { names[i].2 = p.last() } } }
+        if !known { names.push((name, 1, p.last())) }
+    }
+    let best: (str, i64, i64) = ("", 0, std.i64.MIN)
+    for n in names { if n.1 > best.1 || (n.1 == best.1 && n.2 > best.2) { best = n.clone() } }
+    best.0
+}
+
+pub fn callers_latest(places: Vec<CallerPlace>) -> CallerPlace { let best = places[0].clone(); for p in places { if p.last() > best.last() { best = p.clone() } }; best }
+
+priv fn caller_rank(kind: str) -> i64 { match kind { "request" => 0, "self" => 1, "device" => 2, "sessions" => 3, _ => 4 } }
+
+/// Every client once: what waits for approval, this device, the others by name, then the pairing links still open.
+/// `mine` is this device's own key; a machine's word for which key this device has is never taken.
+pub fn caller_rows(envs: Vec<CallerEnv>, mine: str) -> Vec<CallerRow> {
+    let out: Vec<CallerRow> = []
+    let more: Vec<CallerRow> = []
+    for e in caller_columns(envs) {
+        if e.read != "ready" { continue }
+        let own: Vec<CallerSession> = []
+        let keys: Vec<str> = []
+        for c in e.sessions {
+            if c.current || (!c.key.is_empty() && c.key == mine) { own.push(c.clone()) }
+            else if c.key.is_empty() { caller_group(mut out, "sessions:${std.json.encode<Vec<str>>([yes(!c.linked.is_empty()), c.name.clone(), c.shape.clone(), c.os.clone(), c.browser.clone()])}", "sessions", "", CallerPlace { spot: e.spot.clone(), sessions: [c.clone()], approved: false, called: "", shape: c.shape.clone() }) }
+            else if !keys.contains(c.key) { keys.push(c.key.clone()) }
+        }
+        let known = !mine.is_empty() && e.devices.any({ d => d.key == mine })
+        if !own.is_empty() || known { caller_group(mut out, "self", "self", mine, caller_place(e, mine, callers_recent(own))) }
+        for d in e.devices { if !keys.contains(d.key) { keys.push(d.key.clone()) } }
+        for key in keys { if key != mine { caller_group(mut out, "device:$key", "device", key, caller_place(e, key, callers_recent([c.clone() for c in e.sessions if c.key == key && !c.current]))) } }
+        let place = CallerPlace { spot: e.spot.clone(), sessions: [], approved: false, called: "", shape: "unknown" }
+        for q in e.asks { more.push(CallerRow { key: "request:${e.spot}:${q.id}", kind: "request", name: q.name.clone(), detail: "Wants access", shape: q.shape.clone(), machine: "", proof: "", places: [place.clone()], link: q.raw.clone(), ends: q.ends }) }
+        for l in e.open { more.push(CallerRow { key: "link:${e.spot}:${l.id}", kind: "link", name: l.name.clone(), detail: "Pairing link open", shape: "unknown", machine: "", proof: "", places: [place.clone()], link: l.raw.clone(), ends: l.ends }) }
+    }
+    for i in 0..out.len() {
+        let places = out[i].places.clone()
+        let linked = if out[i].kind == "sessions" { places[0].sessions[0].linked.clone() } else { "" }
+        let best = callers_latest(places)
+        out[i].name = if linked.is_empty() { caller_called(places) } else { linked.clone() }
+        out[i].shape = if best.sessions.is_empty() { best.shape.clone() } else { best.sessions[0].shape.clone() }
+        if !linked.is_empty() { out[i].machine = "server"; for e in envs { if e.label == linked { out[i].machine = e.kind.clone(); break } } }
+        let marks: Vec<str> = []
+        if !linked.is_empty() { marks.push("Linked machine") } else if out[i].kind == "sessions" && places.len() > 1 { marks.push(caller_sessions_said(places.len())) }
+        let some = places.any({ p => !p.sessions.is_empty() })
+        let works = places.any({ p => p.sessions.any { c => c.scopes.contains("terminal:operate") || c.scopes.contains("orchestration:operate") } })
+        if some && !works { marks.push("Limited") }
+        out[i].detail = if out[i].kind == "self" { "This device" } else { joined(marks, " · ") }
+    }
+    for r in more { out.push(r.clone()) }
+    out.sort_by { a, b => match caller_rank(a.kind).cmp(caller_rank(b.kind)) { .Equal => match lower(a.name).cmp(lower(b.name)) { .Equal => a.key.cmp(b.key), x => x }, x => x } }
+    out
+}
+
+priv fn caller_place(e: CallerEnv, key: str, sessions: Vec<CallerSession>) -> CallerPlace {
+    for d in e.devices { if !key.is_empty() && d.key == key { return CallerPlace { spot: e.spot.clone(), sessions: sessions.clone(), approved: true, called: d.name.clone(), shape: d.shape.clone() } } }
+    CallerPlace { spot: e.spot.clone(), sessions: sessions.clone(), approved: false, called: "Unknown device", shape: "unknown" }
+}
+
+// Words
+
+/// How long a link still works, in whole minutes, hours or days.
+pub fn link_left(ms: i64) -> str {
+    let m = ms / 60000
+    if m < 1 { "<1m left" } else if m < 60 { "${m}m left" } else if m < 2880 { "${m / 60}h left" } else { "${m / 1440}d left" }
+}
+
+/// When a client last connected to a machine, or that it can without ever having.
+pub fn caller_place_said(p: CallerPlace, now: i64) -> (str, str) {
+    let last = p.last()
+    if last == std.i64.MAX { ("now", "Now") } else if last == std.i64.MIN { ("on", "Can connect") } else { ("time", since(last, now)) }
+}
+
+/// What the table says of a row at one machine: none, unknown, waiting, now, time or on, and the words.
+pub fn caller_state(r: CallerRow, e: CallerEnv, now: i64) -> (str, str) {
+    if e.read != "ready" { return ("unknown", if e.read == "failed" { "Couldn't check" } else { "Checking…" }) }
+    let here = [p.clone() for p in r.places if p.spot == e.spot]
+    if here.is_empty() { return ("none", "No access") }
+    match r.kind { "request" => ("waiting", "Wants access"), "link" => ("time", link_left(r.ends - now)), _ => caller_place_said(callers_latest(here), now) }
+}
+
+/// Which machines the list leaves out and why, and where no link may be made.
+pub fn caller_notes(envs: Vec<CallerEnv>) -> Vec<str> {
+    let out: Vec<str> = []
+    let off = [e.clone() for e in envs if !e.online]
+    if !off.is_empty() { out.push("Not shown while offline: ${callers_labels(off)}") }
+    let hidden = caller_hidden(envs)
+    if !hidden.is_empty() { out.push(hidden) }
+    let shut = [e.clone() for e in envs if e.online && e.writes && !e.links]
+    if !shut.is_empty() { out.push("Pairing links are off by policy on ${callers_labels(shut)}.") }
+    out
+}
+
+priv fn caller_hidden(envs: Vec<CallerEnv>) -> str { let no = [e.clone() for e in envs if e.online && e.read == "denied"]; if no.is_empty() { "" } else { "Can't see clients on ${callers_labels(no)}." } }
+
+/// What an empty list says. A read that failed has a row of its own and does not mean that nobody has access.
+pub fn caller_none(envs: Vec<CallerEnv>) -> str {
+    let columns = caller_columns(envs)
+    if columns.any({ e => e.read == "pending" }) { return "Checking…" }
+    if !envs.any({ e => e.online }) { return "No connected environments." }
+    let hidden = caller_hidden(envs)
+    if !hidden.is_empty() { return hidden }
+    if columns.any({ e => e.read != "ready" }) { "" } else { "No authorized clients." }
+}
+
+// One client's window
+
+/// A row for its open window. A machine that stopped answering since keeps its place there: the client may still have access to it.
+pub fn caller_merged(row: Option<CallerRow>, seen: Option<CallerRow>, envs: Vec<CallerEnv>) -> Option<CallerRow> {
+    let kept: Vec<CallerPlace> = []
+    if seen is .Some(old) { for p in old.places { if caller_env_of(envs, p.spot) is .Some(e) { if e.read == "pending" || e.read == "failed" { kept.push(p.clone()) } } } }
+    if row is .Some(r) { let out = r.clone(); for p in kept { out.places.push(p.clone()) }; return .Some(out) }
+    if kept.is_empty() { return .None }
+    if seen is .Some(old) { return .Some(CallerRow { places: kept, ..old.clone() }) }
+    .None
+}
+
+/// Where a device can be sent away from here. `known` is false for anything but another device, and while this device's own key is unknown: then the row could be this device.
+pub struct CallerEnd { known: bool, targets: Vec<CallerEnv>, locked: Vec<CallerEnv>, unknown: Vec<CallerEnv> }
+
+pub fn caller_end(r: CallerRow, envs: Vec<CallerEnv>, mine: str) -> CallerEnd {
+    let out = CallerEnd { known: r.kind == "device" && !r.proof.is_empty() && !mine.is_empty() && r.proof != mine, targets: [], locked: [], unknown: [] }
+    if !out.known { return out }
+    for p in r.places { if caller_env_of(envs, p.spot) is .Some(e) { if e.read != "ready" { continue }; if e.writes { out.targets.push(e.clone()) } else { out.locked.push(e.clone()) } } }
+    out.unknown = [e.clone() for e in envs if e.read != "ready"]
+    out
+}
+
+/// What the window explains, or nothing when its rows say enough.
+pub fn caller_note(r: CallerRow, end: CallerEnd, envs: Vec<CallerEnv>) -> str {
+    let lines: Vec<str> = []
+    let quiet: Vec<CallerEnv> = []
+    let locked = if end.known { end.locked.clone() } else { [] }
+    for p in r.places { if caller_env_of(envs, p.spot) is .Some(e) {
+        if e.read != "ready" { if !quiet.any({ q => q.spot == e.spot }) { quiet.push(e.clone()) } }
+        else if r.kind == "sessions" && !e.writes { locked.push(e.clone()) }
+    } }
+    if !quiet.is_empty() { lines.push("May still have access to ${callers_labels(quiet)}.") }
+    // A browser without secure storage or a secure address has no key to compare with.
+    if r.kind == "device" && !end.known { lines.push("This may be the device you're using.") }
+    else if r.kind == "self" { lines.push("You can't revoke the device you're using.") }
+    else if r.kind == "sessions" && r.machine.is_empty() && r.places.len() > 1 { lines.push("They look the same, but may be different devices.") }
+    else if !locked.is_empty() { lines.push("You can't revoke clients on ${callers_labels(locked)}.") }
+    joined(lines, "\n")
+}
+
+/// The machines where "Sign out all other clients" has something to end and this sign-in may do it. The server spares only the device whose key signed the request.
+pub fn caller_others(envs: Vec<CallerEnv>, mine: str) -> Vec<CallerEnv> {
+    let out: Vec<CallerEnv> = []
+    for e in envs {
+        if !e.online || !e.writes || e.read == "pending" { continue }
+        let kept = if e.sessions.any({ c => c.method == "dpop-access-token" }) { mine.clone() } else { "" }
+        if e.read != "ready" || !e.open.is_empty() || e.sessions.any({ c => !c.current }) || e.devices.any({ d => kept.is_empty() || d.key != kept }) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Whether ending every other client cuts off devices of T3 Connect, which may sign straight back in. While the list is unknown, it may.
+pub fn CallerEnv.cuts_connect(e: CallerEnv) -> bool { e.read != "ready" || !e.devices.is_empty() || e.sessions.any({ c => !c.current && c.connect() }) }

@@ -1,0 +1,246 @@
+/// Taking access away: the question before it, what became of it at each machine, and trying the rest again.
+/// Upstream: packages/client-runtime/src/accessMatrix.ts, apps/web/src/components/settings/AccessRevokeDialog.tsx.
+namespace blood_code
+
+/// A question, or what went wrong with a way to try the rest again. `kind` is session, device, others or nothing.
+pub struct CallerStep {
+    kind: str, who: str, name: str, title: str, about: str, yes: str, failed: bool
+    /// The machine that could ask for approval of new devices first, and whether the reader wants that.
+    offer: str, strict: bool
+    /// The machines this is about with their names, and what each came to: "" while it waits, "+" when it is done, else why not.
+    spots: Vec<(str, str)>, came: Map<str, str>
+    /// approval, go, or nothing while the question stands.
+    stage: str, count: i64, last: bool
+}
+
+pub fn CallerStep.new() -> CallerStep { CallerStep { kind: "", who: "", name: "", title: "", about: "", yes: "Revoke", failed: false, offer: "", strict: true, spots: [], came: Map.new(), stage: "", count: 0, last: false } }
+
+pub struct Callers {
+    /// This device's own key, by which a machine knows it; empty while unknown.
+    mine: str
+    /// The client whose window is open, what the window showed last, and its name once the client is gone.
+    seen: Option<CallerRow>, name: str
+    /// A link just made here, whose window opens once the machine lists it.
+    fresh: str
+    step: CallerStep, turn: i64
+}
+
+pub fn Callers.new() -> Callers { Callers { mine: "", seen: .None, name: "", fresh: "", step: CallerStep.new(), turn: 0 } }
+
+const CALLER_AGAIN: str = "The action could not be completed. Try again."
+
+// The questions
+
+/// Approval is offered only where the client could sign straight back in, and for one machine at a time.
+priv fn caller_offer(targets: Vec<CallerEnv>, back: bool) -> str { if back && targets.len() == 1 && targets[0].approval == "false" && targets[0].writes { targets[0].spot.clone() } else { "" } }
+
+priv fn caller_spots(envs: Vec<CallerEnv>) -> Vec<(str, str)> { [(e.spot.clone(), e.label.clone()) for e in envs] }
+
+/// Before a device loses its access at `targets`; `kept` are those where it may stay.
+pub fn caller_device_step(r: CallerRow, targets: Vec<CallerEnv>, kept: Vec<CallerEnv>) -> CallerStep {
+    let one = targets.len() == 1
+    let lines: Vec<str> = ["This signs this client out of ${callers_labels(targets)}."]
+    if targets.any({ e => e.sessions.any { c => !c.current && c.key.is_empty() && c.name == r.name } }) { lines.push("If the other ${r.name} is the same device, revoke that one too.") }
+    if !kept.is_empty() { lines.push("It may keep its access to ${callers_labels(kept)}.") }
+    let back = [e.clone() for e in targets if e.approval != "true"]
+    if r.connects() && !back.is_empty() { lines.push("On ${callers_labels(back)} it can sign back in through T3 Connect, because approval is off.") }
+    CallerStep { kind: "device", who: r.proof.clone(), name: r.name.clone(), title: if one { "Revoke ${r.name} on ${targets[0].label}?" } else { "Revoke ${r.name} on ${targets.len()} environments?" }, about: joined(lines, "\n\n"), yes: if one { "Revoke" } else { "Revoke on ${targets.len()}" }, offer: caller_offer(targets, r.connects()), spots: caller_spots(targets), last: targets.len() == r.places.len(), ..CallerStep.new() }
+}
+
+/// What becomes of a client whose session ends, which ends every session of its key when it has one.
+pub fn caller_after(c: CallerSession, mine: str, approval: str) -> str {
+    if !c.key.is_empty() && c.key == mine { return "The session you're using now stays." }
+    let scope = if !c.key.is_empty() && !mine.is_empty() { "Its other sessions here end too. " } else if c.method == "dpop-access-token" { "Its other sessions here can end too. " } else { "" }
+    "$scope${if !c.connect() { "It needs a new pairing link to connect again." } else if approval == "true" { "It needs approval to connect again." } else { "It can sign back in through T3 Connect, because approval is off." }}"
+}
+
+pub fn caller_session_step(c: CallerSession, e: CallerEnv, mine: str, paired: str, last: bool) -> CallerStep {
+    let who = if c.ip.is_empty() { "${c.name}, paired $paired." } else { "${c.name} at ${c.ip}, paired $paired." }
+    CallerStep { kind: "session", who: c.id.clone(), name: c.name.clone(), title: "Revoke this session on ${e.label}?", about: "$who\n\n${caller_after(c, mine, e.approval)}", offer: caller_offer([e.clone()], c.connect()), spots: caller_spots([e.clone()]), last, ..CallerStep.new() }
+}
+
+pub fn caller_others_step(targets: Vec<CallerEnv>) -> CallerStep {
+    let lines: Vec<str> = ["This signs every other client out of ${callers_labels(targets)} and ends unused pairing links."]
+    let linked: Vec<str> = []
+    for e in targets { for c in e.sessions { if !c.linked.is_empty() && !linked.contains(c.linked) { linked.push(c.linked.clone()) } } }
+    if !linked.is_empty() { lines.push("Links from other machines stop working: ${joined(linked, ", ")}.") }
+    let back = [e.clone() for e in targets if e.approval != "true" && e.cuts_connect()]
+    if !back.is_empty() { lines.push("On ${callers_labels(back)} they can sign back in through T3 Connect, because approval is off.") }
+    CallerStep { kind: "others", title: if targets.len() == 1 { "Sign out all other clients on ${targets[0].label}?" } else { "Sign out all other clients on ${targets.len()} environments?" }, about: joined(lines, "\n\n"), yes: "Sign out all other clients", offer: caller_offer(targets, targets.any({ e => e.cuts_connect() })), spots: caller_spots(targets), ..CallerStep.new() }
+}
+
+/// Why a machine did not do it, in a sentence. `why` is what the shell made of the failure.
+priv fn caller_why(kind: str, label: str, why: str) -> str {
+    match why {
+        "off" => "$label isn't connected.",
+        "no" => if kind == "session" { "This connection does not have permission to manage access." } else { "You can't manage access to $label." },
+        "late" => "$label didn't answer.",
+        "odd" => "$label gave an unexpected answer.",
+        "" => if kind == "session" { CALLER_AGAIN.clone() } else { "$label: The environment request failed." },
+        _ => if kind == "session" { why.clone() } else { "$label: $why" },
+    }
+}
+
+/// What is left to try again, or nothing when every machine did it.
+pub fn CallerStep.missed(p: CallerStep) -> Option<CallerStep> {
+    let lines: Vec<str> = []
+    let done: Vec<str> = []
+    let left: Vec<(str, str)> = []
+    for (spot, label) in p.spots {
+        let came = p.came.get(spot) ?? ""
+        if came == "+" { done.push(label.clone()) } else { left.push((spot.clone(), label.clone())); lines.push(caller_why(p.kind, label, some_of(came, 1, came.len()))) }
+    }
+    if left.is_empty() { return .None }
+    if !done.is_empty() { lines.push("Revoked on: ${joined(done, ", ")}") }
+    let title = match p.kind { "device" => "${p.name} may still have access", "session" => "Could not revoke client access", _ => "Could not revoke other clients" }
+    .Some(CallerStep { kind: p.kind.clone(), who: p.who.clone(), name: p.name.clone(), title, about: joined(lines, "\n"), yes: "Try again", failed: true, spots: left, last: p.last, ..CallerStep.new() })
+}
+
+// Doing it
+
+pub fn App.caller_step(mut s: App, step: CallerStep) { s.pages.settings.callers.step = step.clone(); if s.kit.layer != "menu:caller" { s.show_layer("menu:caller-off", "") } }
+
+pub fn App.caller_busy(s: App) -> bool { !s.pages.settings.callers.step.stage.is_empty() }
+
+/// The question closed. In the window of a client, the window is back.
+priv fn App.caller_shut(mut s: App) { s.pages.settings.callers.step = CallerStep.new(); if s.kit.layer == "menu:caller-off" { s.close_layer() } }
+
+/// True while what is on screen may not close: a question of the client's window goes before the window, and nothing goes while it is being done.
+pub fn App.caller_holds(mut s: App) -> bool {
+    if s.kit.layer != "menu:caller" && s.kit.layer != "menu:caller-off" { return false }
+    if s.caller_busy() { return true }
+    let asked = !s.pages.settings.callers.step.kind.is_empty()
+    s.pages.settings.callers.step = CallerStep.new()
+    asked && s.kit.layer == "menu:caller"
+}
+
+priv fn App.caller_go(mut s: App) {
+    if s.pages.settings.callers.step.kind.is_empty() || s.caller_busy() { return }
+    let p = s.pages.settings.callers.step.clone()
+    if p.offer.is_empty() || !p.strict { s.caller_send(); return }
+    // Approval comes first: without it a device sent away signs straight back in.
+    let id = if p.offer == "own" { s.machine_id() } else { p.offer.clone() }
+    s.pages.settings.callers.step.stage = "approval"
+    if !s.up_ask(id, "share:$id\tapprove", "server.updateSettings", "{\"patch\":{\"requireConnectDeviceApproval\":true}}") { s.caller_approved(id, false, caller_why("session", p.spots[0].1, "off")) }
+}
+
+pub fn App.caller_approved(mut s: App, id: str, ok: bool, why: str) {
+    if s.pages.settings.callers.step.stage != "approval" { return }
+    s.pages.settings.callers.step.stage = ""
+    if ok {
+        if id == s.machine_id() { s.pages.settings.vals.insert("s:requireConnectDeviceApproval", "true") }
+        else if s.pages.settings.data.contains("far:sets@$id") { let sets = json_put(s.set_data("far:sets@$id"), "requireConnectDeviceApproval", "true"); s.pages.settings.data.insert("far:sets@$id", sets) }
+        s.caller_send()
+    } else { s.work_tell("The settings could not be saved.\n${if why.is_empty() { CALLER_AGAIN.clone() } else { why.clone() }}", "error") }
+}
+
+/// One request to every machine the question named, whatever arrived since; those that are gone or refuse are not asked.
+priv fn App.caller_send(mut s: App) {
+    s.pages.settings.callers.turn += 1
+    let p = s.pages.settings.callers.step.clone()
+    let turn = s.pages.settings.callers.turn
+    let (path, body) = match p.kind {
+        "session" => ("/api/auth/clients/revoke", "{\"sessionId\":${quote(p.who)}}"),
+        "device" => ("/api/auth/connect-devices/revoke", "{\"proofKeyThumbprint\":${quote(p.who)}}"),
+        _ => ("/api/auth/clients/revoke-others", ""),
+    }
+    s.pages.settings.callers.step.stage = "go"
+    s.pages.settings.callers.step.came = Map.new()
+    s.pages.settings.callers.step.count = 0
+    for (spot, label) in p.spots {
+        let e = s.caller_env(spot, label)
+        if !e.online { s.pages.settings.callers.step.came.insert(spot.clone(), "-off") }
+        else if !e.writes { s.pages.settings.callers.step.came.insert(spot.clone(), "-no") }
+        else { s.set_http_at("caller:$turn\t$spot", path, body, if spot == "own" { "" } else { spot }) }
+    }
+    s.caller_check()
+}
+
+/// What a machine answered.
+pub fn App.caller_heard(mut s: App, what: str, ok: bool, value: str) {
+    s.pages.settings.busy.retain { b => b != what }
+    let _ = s.pages.settings.wrong.remove(what)
+    let turn = field_of(after_prefix(what, "caller:"), 0)
+    if turn != "${s.pages.settings.callers.turn}" || s.pages.settings.callers.step.stage != "go" { return }
+    s.pages.settings.callers.step.came.insert(field_of(what, 1), if ok { "+" } else { "-$value" })
+    if ok { s.pages.settings.callers.step.count += json_i64(value, "revokedCount") }
+    s.caller_check()
+}
+
+priv fn App.caller_check(mut s: App) {
+    let p = s.pages.settings.callers.step.clone()
+    for (spot, _) in p.spots { if !p.came.contains(spot) { return } }
+    if p.missed() is .Some(next) { s.pages.settings.callers.step = next; return }
+    if p.kind == "others" { s.work_tell("${revoked_said(p.count)}\nOther paired clients will need a new pairing link before reconnecting.", "success") }
+    s.caller_shut()
+    if p.last && s.kit.layer == "menu:caller" { s.close_layer() }
+}
+
+/// Only sessions are counted, and an approved device can lose its access without having one.
+pub fn revoked_said(n: i64) -> str { if n == 0 { "Revoked access for all other devices" } else if n == 1 { "Revoked 1 other client" } else { "Revoked ${commas(n)} clients" } }
+
+// The window
+
+/// The client whose window is open, with what it showed where a machine stopped answering.
+pub fn App.caller_now(s: App, envs: Vec<CallerEnv>) -> Option<CallerRow> {
+    let mine = s.pages.settings.callers.mine.clone()
+    let row: Option<CallerRow> = .None
+    for r in caller_rows(envs, mine) { if r.key == s.kit.about { row = .Some(r.clone()) } }
+    caller_merged(row, s.pages.settings.callers.seen, envs)
+}
+
+/// Keeps what the open window shows, and opens the window of a link just made once the machine lists it.
+pub fn App.callers_step(mut s: App) {
+    let fresh = s.pages.settings.callers.fresh.clone()
+    if s.kit.layer.is_empty() && !fresh.is_empty() {
+        for r in caller_rows(s.caller_envs(), s.pages.settings.callers.mine) { if r.kind == "link" && r.key.ends_with(":$fresh") { s.pages.settings.callers.fresh = ""; s.caller_open(r.key); break } }
+    }
+    if s.kit.layer != "menu:caller" { return }
+    let row = s.caller_now(s.caller_envs())
+    if row is .Some(r) { s.pages.settings.callers.name = r.name.clone() }
+    s.pages.settings.callers.seen = row
+}
+
+priv fn App.caller_open(mut s: App, key: str) {
+    s.pages.settings.callers.step = CallerStep.new()
+    s.pages.settings.callers.seen = .None
+    s.pages.settings.callers.name = ""
+    s.show_layer("menu:caller", key)
+    s.callers_step()
+}
+
+pub fn App.caller_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "caller-key" => s.pages.settings.callers.mine = id.clone(),
+        // A device that waits is let in where its machine is shown.
+        "caller-open" => {
+            if id.starts_with("request:") { for r in caller_rows(s.caller_envs(), "") { if r.key == id { let spot = r.places[0].spot.clone(); if s.share_all() { s.share_show(if spot == "own" { s.machine_id() } else { spot }) }; s.dom.tell('J', "set-show", "connect-devices") } } }
+            else { s.caller_open(id) }
+        },
+        // The window of a client: `id` is the session, the machine, or nothing for all that may be asked.
+        "caller-end" | "caller-off" => {
+            if !s.pages.settings.callers.step.kind.is_empty() { return true }
+            let envs = s.caller_envs()
+            let mine = s.pages.settings.callers.mine.clone()
+            let .Some(r) = s.caller_now(envs) else { return true }
+            if name == "caller-end" {
+                for p in r.places { if !p.sessions.is_empty() && "${p.spot}\t${p.sessions[0].id}" == id { if caller_env_of(envs, p.spot) is .Some(e) { s.caller_step(caller_session_step(p.sessions[0], e, mine, s.stamp_said(p.sessions[0].issued), r.places.len() == 1)); return true } } }
+                return true
+            }
+            let end = caller_end(r, envs, mine)
+            let targets = [e.clone() for e in end.targets if id.is_empty() || e.spot == id]
+            let kept: Vec<CallerEnv> = []
+            if id.is_empty() { for e in end.unknown { kept.push(e.clone()) }; for e in end.locked { kept.push(e.clone()) } }
+            if !targets.is_empty() { s.caller_step(caller_device_step(r, targets, kept)) }
+        },
+        "caller-others" => { let targets = caller_others(s.caller_envs(), s.pages.settings.callers.mine); if !targets.is_empty() { s.caller_step(caller_others_step(targets)) } },
+        "caller-strict" => if !s.caller_busy() { s.pages.settings.callers.step.strict = !s.pages.settings.callers.step.strict },
+        "caller-go" => s.caller_go(),
+        // Asks a machine once more who has access there.
+        "caller-again" => s.share_again(id),
+        "menu-caller-link" => s.show_layer("menu:caller-link", ""),
+        "caller-link" => { s.close_layer(); s.share_show(if id == "own" { s.machine_id() } else { id }); s.share_needs(); let _ = s.access_event("menu-set-link", "", "") },
+        _ => return false,
+    }
+    true
+}

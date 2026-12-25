@@ -135,7 +135,7 @@ window.addEventListener('keydown', e => {
 }, true)
 // Escape closes a menu inside a layer before the layer, and typing goes on where it was.
 document.addEventListener('keydown', e => {
-  const layer = app.place('layer'), box = layer?.querySelector('[role=dialog],[role=alertdialog]')
+  const layer = app.place('layer'), box = layer?.querySelector('[role=dialog]:not([inert] *),[role=alertdialog]')
   if (!layer?.firstElementChild) return
   if (fill()) {
     const some = layer.querySelector('[role=option]'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }

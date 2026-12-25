@@ -3,8 +3,8 @@
 namespace blood_code
 
 pub struct Share {
-    /// The machine whose access is shown, empty for the one in use; what it told, and the machine last asked.
-    at: str, raw: str, wrong: str, asked: str
+    /// The machine whose access is shown, empty for the one in use. `every` until the reader picks one: then all of them are shown together.
+    at: str, every: bool
     /// Links whose panel is open, the address chosen for each, and the one just made.
     open: Vec<str>, way: Map<str, str>, newest: str
     /// Whether this page may write to the clipboard; what was copied a moment ago; what could not be copied.
@@ -12,7 +12,7 @@ pub struct Share {
     codes: Map<str, (i64, str)>
 }
 
-pub fn Share.new() -> Share { Share { at: "", raw: "", wrong: "", asked: "", open: [], way: Map.new(), newest: "", can: true, copied: "", failed: "", codes: Map.new() } }
+pub fn Share.new() -> Share { Share { at: "", every: true, open: [], way: Map.new(), newest: "", can: true, copied: "", failed: "", codes: Map.new() } }
 
 /// One way to reach the machine a link pairs with. `near` addresses only work on that machine itself.
 pub struct ShareWay { id: str, key: str, label: str, url: str, about: str, near: bool }
@@ -56,9 +56,6 @@ pub fn expires_said(ms: i64) -> str {
     "Expires in ${joined(out, " ")}"
 }
 
-/// "3h", or "just now"
-pub fn elapsed_said(ms: i64) -> str { let n = ms / 1000; if n < 5 { "just now" } else if n < 60 { "${n}s" } else if n < 3600 { "${n / 60}m" } else if n < 86400 { "${n / 3600}h" } else { "${n / 86400}d" } }
-
 /// What a permission brings with it: who may type in terminals must see them.
 pub fn scopes_toggled(list: str, id: str) -> str {
     let on = [w.clone() for w in list.split(" ") if !w.is_empty()]
@@ -66,9 +63,6 @@ pub fn scopes_toggled(list: str, id: str) -> str {
     else { on.push(id.clone()); if id == "terminal:operate" && !on.contains("terminal:read") { on.push("terminal:read") } }
     joined(on, " ")
 }
-
-/// "2 clients · 1 pairing link"
-pub fn who_said(clients: u64, links: u64) -> str { "$clients ${if clients == 1 { "client" } else { "clients" }}${if links == 0 { "" } else { " · $links ${if links == 1 { "pairing link" } else { "pairing links" }}" }}" }
 
 /// What the version line says once the app and this machine agree.
 pub fn local_version_said(app: str) -> str {
@@ -87,7 +81,13 @@ pub fn local_version_said(app: str) -> str {
 /// The machine shown, empty for the one in use.
 pub fn App.share_at(s: App) -> str { s.pages.settings.share.at.clone() }
 
-pub fn App.share_raw(s: App) -> str { if s.pages.settings.share.at.is_empty() { s.set_data("access") } else { s.pages.settings.share.raw.clone() } }
+/// Whether the page is about every machine at once.
+pub fn App.share_all(s: App) -> bool { s.pages.settings.share.every && s.machines_on().len() > 1 }
+
+/// Whether the machine picked is not known any more.
+pub fn App.share_gone(s: App) -> bool { let at = s.share_at(); !at.is_empty() && !s.machines.list.any { m => m.id == at } }
+
+pub fn App.share_raw(s: App) -> str { s.caller_raw(if s.pages.settings.share.at.is_empty() { "own" } else { s.pages.settings.share.at.clone() }) }
 
 /// What this device may do on the machine shown, as JSON; empty until it said.
 pub fn App.share_scopes(s: App) -> str {
@@ -104,61 +104,94 @@ pub fn App.share_can(s: App, scope: str) -> bool { s.share_scopes().contains("\"
 pub fn App.share_set(s: App, key: str) -> str { let at = s.share_at(); s.spot_raw(if at.is_empty() { "own" } else { at }, key) }
 
 pub fn App.share_needs(mut s: App) {
-    if !s.pages.settings.asked.contains("share") { s.pages.settings.asked.push("share"); s.dom.tell('J', "share-start", "") }
-    let at = s.share_at()
-    if at.is_empty() { return }
-    let known = false
-    for m in s.machines.list { if m.id == at && !m.off { known = true } }
-    if !known || at == s.machine_id() { s.share_show(""); return }
-    if !s.up_on(at) { s.pages.settings.share.asked = ""; return }
-    if s.pages.settings.share.asked == at { return }
-    s.pages.settings.share.asked = at.clone()
-    s.pages.settings.share.wrong = ""
-    let _ = s.up_ask(at, "share:$at", "subscribeAuthAccess", "{}")
-    let k = s.link_of(at)
-    if !s.pages.settings.data.contains("far:sets@$at") && k != std.u64.MAX { s.pages.settings.data.insert("across:far", "1"); s.fleet_ask(k, "set:dconf\t$at", "subscribeServerConfig", "{\"omitKeybindings\":true,\"usageLimitSources\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}") }
+    if !s.pages.settings.asked.contains("share") { s.pages.settings.asked.push("share"); s.dom.tell('J', "share-start", ""); s.dom.tell('J', "caller-key", "") }
+    if s.share_at() == s.machine_id() { s.pages.settings.share.at = "" }
+    let (at, all) = (s.share_at(), s.share_all())
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        if id == s.machine_id() { continue }
+        if s.fleet.links[k].tie != .Up || !(id == at || (all && s.machines.list.any { m => m.id == id && !m.off })) { s.share_hush(k); continue }
+        s.share_listen(k)
+    }
+    s.callers_step()
 }
 
-/// Shows another machine's access. Codes and open panels stay with the machine they are of.
-priv fn App.share_show(mut s: App, id: str) {
-    s.share_hush()
+/// Follows who may connect to another machine, and its settings.
+priv fn App.share_listen(mut s: App, k: u64) {
+    let id = s.fleet.links[k].id.clone()
+    let may = if s.up_place(id) is .Some(p) { p.may.clone() } else { "" }
+    if !s.far_asked(k, "up:share:$id") && !s.pages.settings.wrong.contains("access@$id") && (may.len() < 3 || may.contains(",access:read,")) { let _ = s.up_ask(id, "share:$id", "subscribeAuthAccess", "{}") }
+    if !s.pages.settings.data.contains("far:sets@$id") && !s.far_asked(k, "set:dconf\t$id") && !s.pages.settings.wrong.contains("dconf@$id") { s.pages.settings.data.insert("across:far", "1"); s.fleet_ask(k, "set:dconf\t$id", "subscribeServerConfig", "{\"omitKeybindings\":true,\"usageLimitSources\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}") }
+}
+
+/// Shows another machine's access, or everyone's without one. Codes and open panels stay with the machine they are of.
+pub fn App.share_show(mut s: App, id: str) {
     let can = s.pages.settings.share.can
-    s.pages.settings.share = Share { at: if id == s.machine_id() { "" } else { id.clone() }, can, ..Share.new() }
+    s.pages.settings.share = Share { at: if id == s.machine_id() { "" } else { id.clone() }, every: id.is_empty(), can, ..Share.new() }
 }
 
-/// Ends what the machine shown is still telling.
-priv fn App.share_hush(mut s: App) {
-    let at = s.share_at()
-    let k = s.link_of(at)
-    if at.is_empty() || k == std.u64.MAX { return }
+/// Ends what a machine that is not shown any more is still telling.
+priv fn App.share_hush(mut s: App, k: u64) {
+    let id = s.fleet.links[k].id.clone()
+    let _ = s.pages.settings.data.remove("access@$id")
+    let _ = s.pages.settings.wrong.remove("access@$id")
+    s.pages.settings.busy.retain { b => b != "access@$id" }
+    if !s.far_asked(k, "up:share:$id") { return }
     for (n, w) in s.fleet.links[k].asks.entries() {
-        if w != "up:share:$at" { continue }
+        if w != "up:share:$id" { continue }
         let _ = s.fleet.links[k].asks.remove(n)
-        s.dom.tell('J', "fleetSend", "$at\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}")
+        s.dom.tell('J', "fleetSend", "$id\n{\"_tag\":\"Interrupt\",\"requestId\":\"$n\",\"interruptors\":[]}")
     }
 }
 
-/// The page closed: next time it shows the machine in use again.
-pub fn App.share_quiet(mut s: App) { s.share_show(""); s.pages.settings.asked.retain { a => a != "share" } }
+/// Asks once more who may connect, where that failed.
+pub fn App.share_again(mut s: App, spot: str) {
+    let slot = if spot == "own" { "access" } else { "access@$spot" }
+    if s.set_busy(slot) { return }
+    s.pages.settings.busy.push(slot)
+    if spot == "own" { let _ = s.pages.settings.flows.remove("access"); s.set_follow("access", "subscribeAuthAccess", "{}") }
+    else { let _ = s.up_ask(spot, "share:$spot", "subscribeAuthAccess", "{}") }
+}
+
+/// The page closed: next time it shows every machine again.
+pub fn App.share_quiet(mut s: App) {
+    for k in 0..s.fleet.links.len() { s.share_hush(k) }
+    let mine = s.pages.settings.callers.mine.clone()
+    s.pages.settings.callers = Callers { mine, turn: s.pages.settings.callers.turn, ..Callers.new() }
+    s.share_show("")
+    s.pages.settings.asked.retain { a => a != "share" }
+}
 
 pub fn App.share_told(mut s: App, what: str, raw: str) {
-    let at = s.share_at()
-    if at.is_empty() { return }
-    if what == at { s.pages.settings.share.raw = access_next(s.pages.settings.share.raw, raw) }
-    else if what == "$at\tapprove" { let then = s.connect.link.deciding.clone(); s.connect.link.doing = ""; s.connect.link.deciding = ""; s.close_layer(); s.link_revoke(then) }
-    else if what == "$at\tset" { let sets = json_at(raw, "settings"); if sets.starts_with("{") { s.pages.settings.data.insert("far:sets@$at", sets) } }
+    let id = field_of(what, 0)
+    match field_of(what, 1) {
+        "" => {
+            let next = access_next(s.set_data("access@$id"), raw)
+            s.pages.settings.data.insert("access@$id", next)
+            let _ = s.pages.settings.wrong.remove("access@$id")
+            s.pages.settings.busy.retain { b => b != "access@$id" }
+        },
+        "approve" => s.caller_approved(id, true, ""),
+        "set" => { let sets = json_at(raw, "settings"); if sets.starts_with("{") { s.pages.settings.data.insert("far:sets@$id", sets) } },
+        _ => {},
+    }
 }
 
 pub fn App.share_not(mut s: App, what: str, why: str) {
-    let at = s.share_at()
-    if at.is_empty() { return }
-    if what == at { s.pages.settings.share.wrong = if why.is_empty() { "Could not load who may connect." } else { why.clone() } }
-    else if what == "$at\tapprove" { s.connect.link.doing = ""; s.connect.link.deciding = ""; s.say("Could not save this setting. Nothing else was changed.") }
-    else if what == "$at\tset" { s.say("Could not save this setting. $why") }
+    let id = field_of(what, 0)
+    match field_of(what, 1) {
+        "" => {
+            s.pages.settings.busy.retain { b => b != "access@$id" }
+            // The connection went, or the page did: it is asked again when it is back.
+            if !s.up_on(id) || !s.pages.settings.asked.contains("share") { return }
+            let _ = s.pages.settings.data.remove("access@$id")
+            s.pages.settings.wrong.insert("access@$id", if why.is_empty() { "The environment request failed." } else { why.clone() })
+        },
+        "approve" => s.caller_approved(id, false, why),
+        "set" => s.say("Could not save this setting. $why"),
+        _ => {},
+    }
 }
-
-/// Asks the machine shown, when it is another one, to approve new devices first. True when that was sent.
-pub fn App.share_approve(mut s: App) -> bool { let at = s.share_at(); !at.is_empty() && s.up_ask(at, "share:$at\tapprove", "server.updateSettings", "{\"patch\":{\"requireConnectDeviceApproval\":true}}") }
 
 // The ways to share a link
 
@@ -179,7 +212,8 @@ priv fn App.share_link(s: App, id: str) -> (str, bool) {
     (pair_url(base, code), true)
 }
 
-pub fn App.share_code(s: App, id: str) -> str { json_text(s.set_data("pair:$id"), "credential") }
+/// The code of a link made on this page. With every machine shown there is none: links are made at one of them.
+pub fn App.share_code(s: App, id: str) -> str { if s.share_all() { return "" }; json_text(s.set_data("pair:$id"), "credential") }
 
 /// Works out the picture of a link once, when it is about to be seen.
 priv fn App.share_draw(mut s: App, id: str) {
@@ -189,7 +223,7 @@ priv fn App.share_draw(mut s: App, id: str) {
 }
 
 /// A link was made: its panel opens by itself.
-pub fn App.share_made(mut s: App, id: str) { s.pages.settings.share.newest = id.clone(); if !s.pages.settings.share.open.contains(id) { s.pages.settings.share.open.push(id.clone()) }; s.share_draw(id) }
+pub fn App.share_made(mut s: App, id: str) { s.pages.settings.share.newest = id.clone(); if !s.pages.settings.share.open.contains(id) { s.pages.settings.share.open.push(id.clone()) }; s.share_draw(id); s.pages.settings.callers.fresh = id.clone() }
 
 // Drawing
 
@@ -254,29 +288,29 @@ pub fn App.v_share_shown(s: App, id: str) -> str {
 /// Whose access is shown, when this device knows more than one machine.
 pub fn App.v_share_picker(s: App) -> str {
     if s.machines_on().len() < 2 { return "" }
-    let at = s.share_at()
     let open = s.kit.layer == "menu:share-at"
-    "<div class=\"flex min-w-0 items-center gap-1.5 px-3 text-sm text-muted-foreground sm:px-4\"><span class=\"shrink-0\">Showing access for</span><span class=\"min-w-0\" style=\"max-width:18rem\">${v_select("Environment", esc(s.machine_name(at)), "w-auto max-w-72", "share-at", false, open).replace("menu-set-pick", "menu-share-at")}</span></div>"
+    "<div class=\"flex min-w-0 items-center gap-1.5 px-3 text-sm text-muted-foreground sm:px-4\"><span class=\"shrink-0\">Showing access for</span><span class=\"min-w-0\" style=\"max-width:18rem\">${v_select("Environment", if s.share_all() { "All environments" } else { esc(s.machine_name(s.share_at())) }, "w-auto max-w-72", "share-at", false, open).replace("menu-set-pick", "menu-share-at")}</span></div>"
 }
 
-priv fn App.machines_on(s: App) -> Vec<Machine> { [m.clone() for m in s.machines.list if !m.off] }
+pub fn App.machines_on(s: App) -> Vec<Machine> { [m.clone() for m in s.machines.list if !m.off] }
 
 pub fn App.v_share_list(s: App) -> str {
-    let at = s.share_at()
-    let rows = ""
+    let at = if s.share_at().is_empty() { s.machine_id() } else { s.share_at() }
+    let all = s.share_all()
+    let rows = v_choice("share-at", "", all, "All environments")
     let list = s.machines_on()
-    for m in list {
-        let on = if at.is_empty() { m.id == s.machine_id() } else { m.id == at }
-        rows.push(v_choice("share-at", m.id, on, "<span class=\"flex min-w-0 items-center gap-2\">${machine_mark(s.place_kind(m.id), "size-3.5 shrink-0")}<span class=\"min-w-0 truncate\" dir=\"auto\">${esc(m.label)}</span>${if s.up_on(m.id) { "" } else { "<span class=\"shrink-0 text-xs text-muted-foreground\">Offline</span>" }}</span>"))
-    }
-    s.v_choices(rows, list.len().to_i64() * 32 + 16).replace("right:${s.kit.wide - s.kit.x - s.kit.w}px", "left:${s.kit.x}px")
+    for m in list { rows.push(v_choice("share-at", m.id, !all && m.id == at, "<span class=\"flex min-w-0 items-center gap-2\">${machine_mark(s.place_kind(m.id), "size-3.5 shrink-0")}<span class=\"min-w-0 truncate\" dir=\"auto\">${esc(m.label)}</span>${if s.up_on(m.id) { "" } else { "<span class=\"shrink-0 text-xs text-muted-foreground\">Offline</span>" }}</span>")) }
+    s.v_choices(rows, list.len().to_i64() * 32 + 48).replace("right:${s.kit.wide - s.kit.x - s.kit.w}px", "left:${s.kit.x}px")
 }
+
+/// The machine picked was removed.
+pub fn v_share_gone() -> str { "<div class=\"flex flex-wrap items-center gap-3 px-3 text-sm text-muted-foreground sm:px-4\"><p>This environment is no longer available.</p>${v_button("outline:xs", "share-at", "", "", "All environments")}</div>" }
 
 pub fn App.share_event(mut s: App, name: str, id: str, value: str) -> bool {
     match name {
         "share-can" => s.pages.settings.share.can = id == "1",
         "menu-share-at" => s.show_layer("menu:share-at", ""),
-        "share-at" => { s.close_layer(); if id != s.share_at() && !(id == s.machine_id() && s.share_at().is_empty()) { s.share_show(id); s.share_needs() } },
+        "share-at" => { s.close_layer(); s.share_show(id); s.share_needs() },
         "share-open" => { if s.pages.settings.share.open.contains(id) { s.pages.settings.share.open.retain { o => o != id } } else { s.pages.settings.share.open.push(id.clone()); s.share_draw(id) } },
         "share-way" => { let of = field_of(id, 0); s.pages.settings.share.way.insert(of.clone(), field_of(id, 1)); s.share_draw(of) },
         "menu-share-show" => { s.pages.settings.share.failed = ""; s.share_draw(id); s.show_layer("menu:share-show", id) },
@@ -297,7 +331,7 @@ pub fn App.share_event(mut s: App, name: str, id: str, value: str) -> bool {
             let at = s.share_at()
             if at.is_empty() { s.set_put("s:enablePreviewTunnel", to) } else if !s.up_ask(at, "share:$at\tset", "server.updateSettings", "{\"patch\":{\"enablePreviewTunnel\":$to}}") { s.say("This environment is not connected.") }
         },
-        _ => return false,
+        _ => return s.caller_event(name, id, value),
     }
     true
 }

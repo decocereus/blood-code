@@ -41,6 +41,8 @@ const dress = async (reset = false) => {
 }
 let notices = [], lost = false, door = null
 const page = () => aside('[data-app-modal]'), input = () => aside('[data-input=settings-find]'), layer = () => app.place('layer')?.firstElementChild
+// Why a machine did not do what it was asked, for words that name it: not connected, not allowed, a strange answer or none.
+const failed = e => e.cause === 0 ? 'off' : e.cause === 401 || e.cause === 403 ? 'no' : e.cause ? 'odd' : 'late'
 Object.assign(extra, {
   'set-read': read,
   'blood-transition': prepareReveal,
@@ -73,7 +75,7 @@ Object.assign(extra, {
   'set-key-press': q => setTimeout(() => find(q)?.click()),
   'set-focus': k => setTimeout(() => find(`[data-set="${CSS.escape(k)}"]`)?.focus(), 40),
   // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
-  'set-http': async v => { const [name, path, body, at] = JSON.parse(v); try { answer('set-http', name, await request(path, body, 'POST', at)) } catch (e) { answer('set-http-no', name, e.message) } },
+  'set-http': async v => { const [name, path, body, at] = JSON.parse(v); try { answer('set-http', name, await request(path, body, 'POST', at)) } catch (e) { answer('set-http-no', name, name.startsWith('caller:') ? failed(e) : e.message) } },
   'set-get': async v => { const [name, path] = JSON.parse(v); try { answer('set-http', name, await request(path, '', 'GET')) } catch (e) { answer('set-http-no', name, e.message) } },
   'set-later': v => { const [ms, name] = JSON.parse(v); setTimeout(() => answer('set-later', name), ms) },
   // T3 keeps a consent to send audio with an id of its own, so another choice is another consent.
@@ -185,7 +187,7 @@ new MutationObserver(() => { const e = find('[data-set-fade]'); if (e) fade(e) }
 if (document.documentElement.matches('.electron.mac')) document.documentElement.style.setProperty('--titlebar', '52px')
 // A window of the settings takes the focus when it opens, its first control first, as T3's do.
 let shown = null, opener = null
-new MutationObserver(() => { const d = page() ? find('[data-r=layer] [role=dialog],[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d
+new MutationObserver(() => { const d = page() ? find('[data-r=layer] [role=dialog]:not([inert] *),[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d
   // Closed, the focus goes back to what opened it.
   if (!d) { const from = opener; if (page() && from && from !== document.body) setTimeout(() => { if (from.isConnected && page() && !layer()) from.focus({ preventScroll: true }) }) }
   if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true })
