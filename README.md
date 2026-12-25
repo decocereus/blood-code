@@ -1,63 +1,85 @@
 # Blood Code
 
-A custom frontend for [T3 Code](https://t3.codes), written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
+A high-performance frontend for [T3 Code](https://t3.codes), written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
 
-![Blood Code showing a conversation, the sidebar with thread groups, and running agents](docs/blood-code.webp)
+Blood Code connects to your existing T3 Code server. Organize related threads into groups, review diffs and manage agents across machines without moving your projects or conversations.
 
-It looks and works like T3 Code, connects to the same server, and stays quick when many agents work at once. Protocol, state, Markdown, syntax highlighting, diffs, terminal and drawing are all Blood. A thin JavaScript layer in `shell/` moves bytes and calls the browser features WebAssembly cannot reach.
+[Install](#install) · [Explore the Blood source](#inside-the-blood-client) · [Benchmarks](#speed) · [Build from source](#build-from-source)
 
-It adds a few things of its own:
+![Blood Code in Blood Mode, with the Speed thread group expanded and three agents working on search performance.](docs/blood-code.webp)
 
-- **All agents**: every running agent on every connected machine on one page, with the full usage report.
-- **Dark Blood and Light Blood**, or your T3 Code theme.
-- **Blood Mode**: click the drop in the sidebar, and again to go back. The first time on a device it plays a jump scare with sound. Turn that off beforehand in **Settings → Appearance → Blood Mode transformation**. Reduce Motion skips it.
-- **[Blood Icons](https://github.com/decocereus/blood-icons)** for thread groups and projects.
+## Inside the Blood client
 
-![The All agents page: red vessels lead to each group of threads, with what every agent is doing](docs/all-agents.webp)
+Blood handles the T3 Code protocol, application state and rendering. A small JavaScript layer connects the WebAssembly module to browser APIs.
+
+To see how the client works, start with a diff. [`panel_diff.blood`](src/panel_diff.blood) indexes the lines in a patch and renders only the rows near the viewport. [`dom.blood`](src/dom.blood) compares those rows with what’s already on screen and sends the changes to [`shell.js`](shell/shell.js) to update the page.
+
+### More examples in Blood
+
+- [WebAssembly exports](src/exports.blood) define how JavaScript passes messages and input events to Blood.
+- [Thread history](src/window.blood) loads older messages as you scroll back through a conversation.
+- [The terminal emulator](src/panel_vt.blood) interprets terminal output and maintains the screen buffer.
+
+## Working across machines
+
+Open **All agents** to see which agents are working, which have finished and which need your input. A yellow branch leads to a thread waiting for you. Review a command or answer a question directly from this view, or open the conversation for more context.
+
+![All agents highlights a thread waiting for input in the Ship 1.0 group.](docs/all-agents.webp)
+
+Choose **New thread group** in the sidebar to start a group with a draft or bring existing threads together. A release group, for example, can hold the bug fix, the test run and the launch post.
 
 ## Install
+
+Install the latest build from [T3 Extensions](https://t3extensions.com/decocereus/blood-code).
 
 ```sh
 npx t3extensions install @decocereus/blood-code
 ```
 
-It downloads the newest build, checks it, and prints the folder to choose in T3 Code Desktop under **View > Use Custom Frontend**. `npx t3extensions update` brings a newer one.
+In T3 Code Desktop, choose **View → Use Custom Frontend**, paste the folder path the command prints, then choose **Trust and Use**. Run `npx t3extensions update` to update Blood Code.
 
-Without it: take the newest build from [Releases](https://github.com/decocereus/blood-code/releases), unpack it, and choose the folder in T3 Code Desktop under **View > Use Custom Frontend**.
+You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
-To go back, choose **View > Restore Default Frontend**.
+We tested v1.0.0 with T3 Code Nightly `0.1.18-nightly.20261224.6733`. Other versions may show a compatibility warning.
+
+## Themes and Blood Mode
+
+Choose Dark Blood, Light Blood or your own T3 Code theme. Click the drop to switch into Blood Mode. Click it again to switch back.
+
+> **Sound and motion warning**
+>
+> The first click on each device plays a jump scare with sound. To skip it, turn off **Settings → Appearance → Blood Mode transformation** before clicking the drop. Reduce Motion also skips it.
+
+The animated [Blood Icons](https://github.com/decocereus/blood-icons) and the [Blood Mono](https://github.com/decocereus/blood-mono) typeface are available separately. Both are open source.
 
 ## Speed
 
-Measured on 25 December 2026 on a MacBook Pro with M4 Pro, in Chrome, against T3 Code Nightly 0.1.18. Both frontends used the same server with 22 open threads and took turns. Reloads and memory were measured with no agent working, everything else with 15 agents writing at once. Each number is the middle of its tries: 12 for reloads, 3 for memory, 3 to 129 for the rest.
+In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger first download. The compressed WebAssembly module alone accounts for 9.4 MB of the 10 MB transfer.
 
-| | T3 Code | Blood Code |
-| --- | --- | --- |
-| Reload a long conversation, no browser cache | 768 ms | **385 ms** |
-| The same with a warm browser cache | 483 ms | **386 ms** |
-| Memory of code and data after a reload | 58 MB | **12 MB** |
-| The same after moving around | 71 MB | **29 MB** |
-| Memory of the whole page | 182 MB | **138 MB** |
-| Open a short conversation | 52 ms | **35 ms** |
-| Show a big diff | 102 ms | **38 ms** |
-| Longest pause while replies stream in | 9.6 ms | **2.6 ms** |
-| Longest pause while scrolling a long conversation | **20 ms** | 22 ms |
-| Longest pause per typed key | **1.6 ms** | 1.9 ms |
-| First thing on the screen, the logo in both | 28 ms | 32 ms |
-| First download, compressed | **3.4 MB** | 10 MB |
+| Metric | T3 Code | Blood Code |
+| --- | ---: | ---: |
+| Reload a long conversation without cache | 768 ms | 385 ms |
+| Reload the same conversation with a warm cache | 483 ms | 386 ms |
+| Code and data memory after reload | 58 MB | 12 MB |
+| Code and data memory after navigating | 71 MB | 29 MB |
+| Total page memory | 182 MB | 138 MB |
+| Open a short conversation | 52 ms | 35 ms |
+| Display a large diff | 102 ms | 38 ms |
+| Longest pause while streaming replies | 9.6 ms | 2.6 ms |
+| Longest pause while scrolling a long conversation | 20 ms | 22 ms |
+| Longest pause per keystroke | 1.6 ms | 1.9 ms |
+| First paint (logo) | 28 ms | 32 ms |
+| First download, compressed | 3.4 MB | 10 MB |
 
-The desktop app loads a frontend without a browser cache, so the first row is what you see there. Opening a long conversation takes about as long in both. So does the memory of all of Chrome together after some use.
+### How we measured
 
-With ten times as many threads and agents, the whole page takes 168 MB against 253 MB, and a long conversation opens in 40 ms against 69 ms.
+On December 25, 2026, we alternated between Blood Code and T3 Code Nightly 0.1.18 in Chrome on a MacBook Pro with an M4 Pro chip. Both connected to the same server with 22 open threads. We measured reloads and memory with agents idle, then ran the other tests with 15 agents writing concurrently. Each result is the median of 12 runs for reloads, 3 for memory and 3–129 for the other measurements.
+
+Opening a long conversation took about the same time in both frontends. Chrome’s overall memory use was also similar after navigating. With ten times as many threads and agents, Blood Code used 168 MB of page memory and opened a long conversation in 40 ms. T3 Code used 253 MB and took 69 ms.
 
 ## Build from source
 
-You need:
-
-- [Blood](https://github.com/anomalyco/blood) 0.0.19, with `blood` on the `PATH`
-- `clang` and `wasm-ld` (macOS: `brew install llvm lld`)
-- Node.js 24.6 or newer, and [Bun](https://bun.sh) for the browser tests
-- optional: `brotli`, for smaller downloads
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19, put `blood` on your `PATH` and install `clang` and `wasm-ld` (`brew install llvm lld` on macOS). Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
 
 ```sh
 git clone https://github.com/decocereus/blood-code.git
@@ -65,49 +87,42 @@ cd blood-code
 OUT=dist DB=.db ./tools/build.sh
 ```
 
-Then either choose `dist/` under **View > Use Custom Frontend**, or serve it to T3 Code on another machine and paste the address and fingerprint it prints into the same dialog:
+Select `dist/` under **View → Use Custom Frontend**. To load the build on another machine, run `node tools/dev.mjs` and paste the address and fingerprint into the same dialog.
 
-```sh
-node tools/dev.mjs
-```
-
-`./native/mac/build.sh` wraps `dist/` in a small Mac app, `.out/mac/Blood Code.app`.
+On macOS, `./native/mac/build.sh` packages `dist/` as `.out/mac/Blood Code.app`.
 
 ## Test
 
 ```sh
-./tools/check-all.sh               # syntax, bridge, lint, types
-blood --db .db test                # 1,723 unit, property and model-checking tests
-node e2e/run.mjs --dist dist       # 24 suites in a real browser, against a local mock server
+./tools/check-all.sh
+blood --db .db test
+node e2e/run.mjs --dist dist
 ```
 
-None of these touch a T3 Code server you use.
+The browser tests use a local mock server. They leave your T3 Code projects and threads untouched.
 
-## How it works
+## Project structure
 
-1. `shell/main.js` starts the WebAssembly download, machine lookup and connection at the same time.
-2. Messages from the server go into Blood as they arrive, gathered once per frame.
-3. Blood updates its state and compares only the parts of the page that changed.
-4. It writes the difference as short binary instructions, and `shell/shell.js` applies them to the page.
+At startup, `shell/main.js` loads WebAssembly, finds connected machines and opens the server connection in parallel. Once per frame, Blood processes incoming messages, compares the affected regions and sends a compact list of changes to `shell/shell.js`, which updates the DOM.
 
-| Folder | What is in it |
+| Directory | Contents |
 | --- | --- |
-| `src/` | the client in Blood, tests beside it as `*_tests.blood` |
-| `shell/` | the JavaScript layer, styles, shaders, and viewers for PDF, Office, diagrams and more that load when needed |
-| `e2e/` | mock T3 Code server and browser tests |
-| `native/mac/` | the Mac app |
-| `tools/` | build, checks and generators, [listed here](tools/README.md) |
+| `src/` | Blood client and its `*_tests.blood` files |
+| `shell/` | Browser bindings, styles, shaders and on-demand document viewers |
+| `e2e/` | Mock server and browser tests |
+| `native/mac/` | macOS app wrapper |
+| `tools/` | [Build scripts, checks and generators](tools/README.md) |
 
 ## Known limits
 
-- The WebAssembly file is 25 MB, 9.4 MB compressed. The first visit over a slow connection takes a while.
-- It is tested with T3 Code Nightly 0.1.18. A newer server can add things it does not show yet.
-- Compiling a release takes about a minute, because Blood 0.0.19 links the whole program each time.
+- The 25 MB WebAssembly module can slow down the first visit over a slow connection.
+- New T3 Code server features may take time to reach Blood Code.
+- Release builds take about a minute because Blood 0.0.19 links the entire program on each build.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), and [AGENTS.md](AGENTS.md) for how the code is laid out.
+To share a change or report a bug, see [Contributing](CONTRIBUTING.md). The [developer guide](AGENTS.md) covers the codebase and project conventions.
 
-## Licence
+## License
 
-[MIT](LICENSE). Work by others, with its licences, is listed in [THIRD-PARTY.md](THIRD-PARTY.md). Blood Code is not affiliated with T3 Tools Inc.
+[MIT](LICENSE). See [third-party credits and licenses](THIRD-PARTY.md). Blood Code is an independent project and is not affiliated with T3 Tools Inc.
