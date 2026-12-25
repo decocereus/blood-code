@@ -72,6 +72,8 @@ Object.assign(extra, {
   'set-key-focus': q => setTimeout(() => q ? find(q)?.focus() : document.activeElement?.blur()),
   'set-key-press': q => setTimeout(() => find(q)?.click()),
   'set-focus': k => setTimeout(() => find(`[data-set="${CSS.escape(k)}"]`)?.focus(), 40),
+  // The rows of arguments moved: each field shows what its row holds now, and `k` gets the focus.
+  'set-rows': k => setTimeout(() => { for (const e of document.querySelectorAll('[data-lines]')) if (e.value !== e.defaultValue) e.value = e.defaultValue; if (k) find(`[data-set="${CSS.escape(k)}"]`)?.focus() }, 40),
   // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
   'set-http': async v => { const [name, path, body, at] = JSON.parse(v); try { answer('set-http', name, await request(path, body, 'POST', at)) } catch (e) { answer('set-http-no', name, e.message) } },
   'set-get': async v => { const [name, path] = JSON.parse(v); try { answer('set-http', name, await request(path, '', 'GET')) } catch (e) { answer('set-http-no', name, e.message) } },
@@ -150,6 +152,13 @@ new MutationObserver(list => { for (const m of list) level(m.target) }).observe(
 document.addEventListener('focusout', e => { if (e.target.dataset?.set) setTimeout(level, 50, e.target) })
 document.addEventListener('click', e => { if (e.target.closest?.('[data-act=set-reset]')) setTimeout(() => document.querySelectorAll('textarea[data-set]').forEach(level), 50) })
 document.addEventListener('change', e => { const k = e.target.dataset?.set; if (k) app.event('set-text', k, e.target.value) })
+// Lines pasted into the row of an argument become a row each. A single line copied with its line break stays in its row.
+document.addEventListener('paste', e => {
+  const f = e.target; if (!f.hasAttribute?.('data-lines')) return
+  const t = e.clipboardData.getData('text/plain'); if (!/[\r\n]/.test(t.replace(/^[\r\n]+|[\r\n]+$/g, ''))) return
+  e.preventDefault(); const from = f.selectionStart ?? f.value.length
+  app.event('set-lines', f.dataset.set, f.value.slice(0, from) + t + f.value.slice(f.selectionEnd ?? from))
+})
 // A slider shows its value as it moves and is saved once it rests.
 let rest
 document.addEventListener('input', e => { const k = e.target.dataset?.slide, now = e.target.dataset?.set; if (now && e.target.closest('[data-set-now]') || e.target.hasAttribute?.('data-live')) app.event('set-text', now, e.target.value); if (k) { clearTimeout(rest); rest = setTimeout(() => app.event('set-slide', k, e.target.value), 30) } })
