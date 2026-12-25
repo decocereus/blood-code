@@ -4,7 +4,7 @@ const web = process.env.T3 + "/apps/web/src/", shared = process.env.T3 + "/packa
 const start = `
 export { chatMarkdownClipboardPayload as picked, serializeTableElementToMarkdown as markdown, serializeTableElementToCsv as csv, serializeTableElementToHtml as html, serializeTableElementForChat as chat } from "${shared}markdownClipboard.ts"
 export { captureAssistantTextSelection as capture, resolveAssistantCitationRange as range } from "${web}lib/assistantTextSelection.ts"
-export { observeSelectionActions as watch, resolveSelectionToolbarPosition as place, resolveSelectionToolbarMaxWidth as room, isSelectionRectVisible as seen } from "${web}lib/selectionActions.ts"
+export { observeSelectionActions as watch, resolveSelectionToolbarPosition as place, resolveSelectionToolbarMaxWidth as room, isSelectionRectVisible as seen, selectionClipRects as clips, intersectSelectionRects as meet } from "${web}lib/selectionActions.ts"
 export { renderTablePng as png } from "${web}components/chat/tablePng.ts"`
 const made = await Bun.build({ entrypoints: ["start"], target: "browser", format: "esm", minify: { whitespace: true, syntax: true }, plugins: [{ name: "stand-ins", async setup(b) {
   b.onResolve({ filter: /^start$/ }, () => ({ path: "start", namespace: "stand" }))
@@ -19,7 +19,7 @@ const made = await Bun.build({ entrypoints: ["start"], target: "browser", format
     markdownLinks: `export const UNFINISHED_DRIVE_PATH = ${/UNFINISHED_DRIVE_PATH = (.*);/.exec(await Bun.file(shared + "markdownLinks.ts").text())![1]}`,
   }
   // Quotes are read and written by our own code; only the constants are needed.
-  b.onResolve({ filter: /^(@t3tools\/contracts|effect\/(Option|Schema))$/ }, () => ({ path: "limitsAndNames", namespace: "stand" }))
+  b.onResolve({ filter: /^(@t3tools\/contracts(\/\w+)?|effect\/(Option|Schema))$/ }, () => ({ path: "limitsAndNames", namespace: "stand" }))
   b.onResolve({ filter: /\/(imageCompression|imageCanvas|markdownMath|markdownLinks)(\.ts)?$/ }, a => ({ path: a.path.replace(/.*\/|\.ts$/g, ""), namespace: "stand" }))
   b.onLoad({ filter: /^[a-z]+[A-Z]/, namespace: "stand" }, a => ({ contents: stand[a.path], loader: "js" }))
   b.onResolve({ filter: /^~\// }, a => ({ path: web + a.path.slice(2) + ".ts" }))
