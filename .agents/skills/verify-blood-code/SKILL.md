@@ -114,7 +114,7 @@ Confirm `$EVIDENCE_DIR/e2e-report.json` and screenshots still exist after teardo
 - `e2e/mock-server.mjs`: isolated Bun HTTP+WS T3 fixture server.
   - Invoke: `~/.bun/bin/bun e2e/mock-server.mjs --dist <dir> --port 0`
 - `e2e/run.mjs`: zero-dep CDP browser test driver (can also auto-launch/teardown `mock-server.mjs` when `--url` is omitted).
-  - Invoke: `node e2e/run.mjs --dist dist --suite <all|cite|composer|subagent|settings|work|prompt-link|thread-links|auth> --headless --evidence <dir>`
+  - Invoke: `node e2e/run.mjs --dist dist --suite <all|name,name> --headless --evidence <dir>` (the names are the keys of `SUITES` in that file)
 - `e2e/corpus-sweep.mjs` & `e2e/corpus-replay-server.mjs`: strictly read-only real-thread sweep across active, snoozed, settled, and subagent threads with a browser-side WebSocket+Fetch read-only firewall (blocks mutating RPCs and passive `thread.visit` receipts) and raw-link/broken-image/drag-geometry/latency checks.
   - Invoke: `node e2e/corpus-sweep.mjs (--url <http://...> | --corpus <tmp.json> --dist dist) --limit 25 --evidence <dir>`
 - `tools/check-all.sh`: static JS syntax, JS↔WASM bridge contract (`tools/bridge-check.mjs`), Blood arch lint (`tools/blood-lint.mjs`), and `blood check`.

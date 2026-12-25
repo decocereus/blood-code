@@ -1,0 +1,25 @@
+# Tools
+
+| Script | What it does |
+| --- | --- |
+| `build.sh` | builds `dist/` |
+| `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types |
+| `bridge-check.mjs`, `blood-lint.mjs`, `icons.mjs`, `has.mjs` | the checks it runs; `icons.mjs` and `has.mjs` also write the file they check |
+| `boot.mjs` | starts a finished build without a browser |
+| `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |
+| `graft.sh` | publishes and undoes changes made from inside Blood Code |
+| `wasm-ld-compress.sh` | the linker wrapper `build.sh` uses |
+
+These write files from T3 Code's source, and need a checkout of it. The first lines of each say how to run it.
+
+| Script | Writes |
+| --- | --- |
+| `rich.ts`, `rich.src.ts` | `shell/comp_pen.js` |
+| `clip.ts`, `browser_stream.ts`, `device_stream.ts`, `device_view.ts` | the file of the same name in `shell/` |
+| `diagram/build.sh` | `shell/diagram.js`, `shell/diagram_math.js` |
+| `panel_assets.ts`, `marks.ts`, `emoji.ts` | styles, editor marks and emoji names |
+| `parts.ts`, `parts.*.js` | `src/parts*.blood`, from captured screens in `.lab/` |
+| `any_answers.mjs`, `any_list.mjs`, `any_skip.txt` | the tests with made-up input |
+| `parity-check.mjs` | a report of what T3 Code has and Blood Code lacks |
+
+`bench.ts`, `cdp.ts`, `offline.ts`, `orig.ts`, `probe.ts`, `rpc.ts`, `seed.ts` and `serve.ts` are experiments against a private T3 Code server on port 3899 with its token in a file. They show how its protocol works and are not part of any check. Never point them at a server you work in.

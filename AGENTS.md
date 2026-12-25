@@ -8,7 +8,7 @@ The whole client is written in the Blood language and compiled to WebAssembly. B
 
 - `src/exports.blood` JS↔WASM ABI (`blood_code_*` exports, heap-indirected `Vec<App>` handle).
 - `src/app.blood` state, protocol, events, render. `src/view.blood` sidebar, composer, timeline. `src/kit.blood` what areas share. `src/dom.blood` incremental region-based virtual DOM (`data-r`, `data-k`). `src/window.blood` bounded snapshots (`THREAD_ASK`), pagination, history cursors.
-- Areas, one owner each: `menus` (pickers, composer), `talk` (what a thread can hold), `panel` (right panel), `settings` (every settings page, and usage), `work` (pull requests and issues, as pages and as panel tabs), `gaps` (what the first three left out; it may edit `menus*`, `talk*` and `panel*`), `fleet` (every agent on every connected machine), `graft` (the reader changes Blood Code from inside it), `flow` / `home_widgets` (workflows, tools, Home Widgets), `front` / `auth_agent` / `prompt_links` / `guest_page` (standalone routes), `desktop` (Electron `desktopBridge`). Each has `src/<area>.blood`, may add `src/<area>_*.blood`, `src/<area>_tests.blood` and `shell/<area>.js`.
+- Areas: `menus` (pickers, composer), `talk` (what a thread can hold), `panel` (right panel), `settings` (every settings page, and usage), `work` (pull requests and issues, as pages and as panel tabs), `gaps` (what the first three left out; it may edit `menus*`, `talk*` and `panel*`), `fleet` (every agent on every connected machine), `graft` (the reader changes Blood Code from inside it), `flow` / `home_widgets` (workflows, tools, Home Widgets), `front` / `auth_agent` / `prompt_links` / `guest_page` (standalone routes), `desktop` (Electron `desktopBridge`). Each has `src/<area>.blood`, may add `src/<area>_*.blood`, `src/<area>_tests.blood` and `shell/<area>.js`.
 - `src/live_*.blood` are the living graphics of the Blood look, off beside conversations unless someone chooses Full or Calm (the default, Quiet, draws nothing): `live_stage` decides what is shown and why, `live_vein` is the vessel of the open thread, `live_vial` its context, `live_ink` the water behind a new thread. `src/context.blood` is T3 Code's own context row in the thread details. `shell/live_stage.js` measures the page and runs the one frame loop, `shell/live_stage.wgsl` draws. `src/machines.blood` lists and connects machines. `native/mac` is the Mac app around the same files.
 - `src/parts*.blood` are generated from captured T3 screens. For your area write `tools/parts.<area>.js` (copy the shape of `tools/parts.spec.js`), save captures as `.lab/<area>-*.html`, run `bun tools/parts.ts <area>`. Never edit the output by hand. Part names are global: prefix them.
 
@@ -66,15 +66,16 @@ Project-local agent skills:
 - `.agents/skills/verify-blood-code/SKILL.md` — scripted real-browser verification & feature map (`e2e/mock-server.mjs`, `e2e/run.mjs`)
 - `.agents/skills/formal-verify-blood-code/SKILL.md` — exhaustive `pkg/verify` model checking & real-`App` conformance proofs (`src/formal_verify_tests.blood`)
 
-## Shared folder rules
+## Working rules
 
-Several agents work in this folder at once.
+Often several agents work in one checkout.
 
-- Edit only your own area's files. For `app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`: the smallest possible edit, read again right before it, and check at once.
-- An error in a file that is not yours means its owner is mid-edit. Wait 20 seconds and check again. Never fix or revert it.
-- Use your own compiler store and output, or commands refuse each other: `blood --db .db-<area> check`, `blood --db .db-<area> test`, `OUT=.out/<area> DB=.db-<area> ./tools/build.sh`, and `OUT=$PWD/.out/<area> PORT=<yours> LAB=<lab> bun tools/serve.ts`.
-- Never build into `dist/`: someone is using it live.
-- No commits, no pushes. Nothing personal in this folder: captures, machine names, paths and themes stay in the lab.
+- Make the smallest possible edit in shared files (`app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`). Read them again right before it, and check at once.
+- An error in a file you did not touch may mean someone is mid-edit. Wait 20 seconds and check again before you change it.
+- Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`.
+- `dist/` may be in use by a running T3 Code. Build somewhere else and publish with `tools/graft.sh`.
+- Commit or push only when you were asked to.
+- Nothing personal in the repository: no captured threads, machine names, paths, addresses or tokens. Keep those in `.lab/`, which Git ignores.
 
 ## Changing it from inside
 
@@ -82,7 +83,7 @@ The reader can point at anything in the page and say what should be different (`
 
 ## What went wrong before
 
-- Checked only in the T3 look: icons vanished and hover was blue in our own. Check both looks, dark and light, and with T3's contrast setting at 170 (it is in the lab's `orig/storage.json`).
+- Checked only in the T3 look: icons vanished and hover was blue in our own. Check both looks, dark and light, and with T3's contrast setting at 170.
 - Checked by sending events: a button sat under something and could not be clicked. Click with the mouse at its place on screen.
 - Text from captured threads stayed in `aria-label`s and showed up in messages. Every name in a part is a hole or a plain word.
 - Direct DOM `.replaceWith()` / `.remove()` on ProseMirror citation chips inside `[data-input=draft]` destroyed the citation URL and truncated comments to 64 characters. Always mutate via `draft.pen.edit(...)`.
