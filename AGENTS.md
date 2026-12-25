@@ -72,7 +72,7 @@ Often several agents work in one checkout.
 
 - Make the smallest possible edit in shared files (`app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`). Read them again right before it, and check at once.
 - An error in a file you did not touch may mean someone is mid-edit. Wait 20 seconds and check again before you change it.
-- Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`.
+- Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`. Make the store with `./tools/store.sh <name>`: it starts from the one used last, so the first check and build are not from nothing. Remove it when you are done.
 - `dist/` may be in use by a running T3 Code. Build somewhere else with `OUT=` and copy it over, `index.html` last.
 - Commit or push only when you were asked to.
 - Nothing personal in the repository: no captured threads, machine names, paths, addresses or tokens. Keep those in `.lab/`, which Git ignores.

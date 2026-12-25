@@ -9,6 +9,7 @@
 | `bridge-check.mjs`, `blood-lint.mjs`, `icons.mjs`, `has.mjs` | the checks it runs; `icons.mjs` and `has.mjs` also write the file they check |
 | `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |
 | `wasm-ld-compress.sh` | the linker wrapper `build.sh` uses |
+| `store.sh` | gives an agent or a worktree a compiler store of its own that already knows the program |
 
 These write files from T3 Code's source, and need a checkout of it. The first lines of each say how to run it.
 
