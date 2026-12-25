@@ -250,7 +250,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 100))
       const msgEl = document.querySelector('[data-r^="text:"]')
@@ -374,7 +373,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'no draft' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Test optimistic send + deterministic server refusal -> draft must roll back AND show refusal!
       const msg = 'FORCE_REFUSAL verify optimistic rollback'
       draft.pen.edit(0, draft.pen.said().length, msg)
@@ -410,7 +408,6 @@ const SUITES = {
     const res = await cdp.eval(`(async () => {
       const subId = ${JSON.stringify(THREAD_SUB)}
       for (let i = 0; i < 60 && !document.querySelector('[data-r=list] [data-act=open]'); i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Verify sidebar thread row <li> elements inside side:* regions have non-zero height & sidebar-section metadata (menus_drag compatibility)
       const listEl = document.querySelector('ul[data-r=list]')
       const rowLis = [...(listEl?.children ?? [])].filter(e => e.dataset?.r?.startsWith('side:')).flatMap(e => [...e.children]).filter(e => e.tagName === 'LI')
@@ -563,7 +560,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
 
       // Wait briefly for archived thread metadata lookup (orchestration.getThreadLinkMetadata)
       for (let i = 0; i < 30 && !document.body.textContent.includes('Archived Design Thread'); i++) await new Promise(r => setTimeout(r, 50))

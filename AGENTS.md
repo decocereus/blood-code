@@ -127,7 +127,7 @@ Often several agents work in one checkout.
 ## Limits of the plans
 `src/settings_limits.blood` counts them exactly as T3 Code does, without drawing: give it a `LimPlace` for each machine (its `config.providers` and `usageLimitSources` as JSON), then `lim_pools(lim_accounts(places), now)` gives what is left, pace, resets and accounts, the same account on several machines once; `lim_notices`, `lim_links`, `lim_quotas` and `lim_choices` give the rest. Build on it, do not copy it.
 
-In the Blood look the limits page is `src/reserve.blood` (which limit speaks for a plan, when it runs out, the order, the words), `src/reserve_view.blood` (what is asked, and the rows) and `src/reserve_tube.blood` with `shell/reserve.js` and `reserve.wgsl` (the levels: a frame only while one moves). `App.limit_notice` is the one sentence for a page where agents work, or nothing when no limit deserves it. Readings come on a slim `subscribeServerConfig` per machine while someone looks (48 KB; `server.getConfig` is 3 MB). `server.refreshProviders` with `limitsOnly` always answers without agents, so never store that answer.
+`src/settings_limits_view.blood` draws them, in both looks. The thread's card reads them from a slim `subscribeServerConfig` while it is shown (48 KB; `server.getConfig` is 3 MB). `server.refreshProviders` with `limitsOnly` always answers without agents, so never store that answer.
 
 ## Several machines
 `s.threads` and `s.projects` hold those of every connected machine. `host` says which one, empty for the machine in use. `s.command` sends to the
