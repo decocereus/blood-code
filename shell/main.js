@@ -61,7 +61,7 @@ const old = path => request(path, '', 'GET', '', true)
 let ws
 const on = {
   E: e => { errors.push(e); console.warn('blood-code', e) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
-  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: k => extra.enter ? extra.enter(k) : draft()?.focus(), R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: k => { if (extra.enter) return extra.enter(k); const f = one && frameElement; if (f && 'quiet' in f.dataset) return void delete f.dataset.quiet; early?.push(['entered', k]); draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
@@ -109,7 +109,7 @@ let app, over = false
 // Blood stopped: what was being written goes where the next page looks for it, and a new copy of the app draws the page that says so.
 on.dead = e => {
   over = true; const s = ws, d = draft(), text = (d?.value ?? d?.innerText ?? '').trim(), [, id, thread = ''] = hash().split('?')[0].split('/'); ws = undefined; s?.close(); clearTimeout(timer); errors.push(e)
-  if (text && id) try { const k = 'blood:unsent', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })) } catch { }
+  if (text && id) try { const k = 'blood:replies', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })) } catch { }
   const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
   setTimeout(async () => {
     root.replaceChildren(); extra['front-reload'] = () => location.reload()

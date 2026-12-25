@@ -1,7 +1,7 @@
 // What the page of all agents needs from the browser: a socket to every other machine, the graphics card, and where its lines are.
 // Which machine is asked what, and everything that moves, is decided in src/fleet*.blood.
 import { extra } from './main.js'; import { machines } from './link.js'
-const app = window.bloodCode, x = app.exports, find = s => document.querySelector(s), enc = new TextEncoder(), doc = document.documentElement, calm = matchMedia('(prefers-reduced-motion: reduce)'), KEPT = 'blood:unsent', FOLDS = 'blood:fleet', mac = /Mac|iP/.test(navigator.platform)
+const app = window.bloodCode, x = app.exports, find = s => document.querySelector(s), enc = new TextEncoder(), doc = document.documentElement, calm = matchMedia('(prefers-reduced-motion: reduce)'), KEPT = 'blood:replies', FOLDS = 'blood:fleet', mac = /Mac|iP/.test(navigator.platform)
 const give = (fn, bytes, n = bytes.length) => { const p = x.blood_alloc(bytes.byteLength || 1, 16) >>> 0; x.put(p, bytes); try { return app.timed(() => fn(app.handle, p, n)) } finally { x.blood_free(p, bytes.byteLength || 1) } }
 
 const socks = new Map(), hang = id => { const s = socks.get(id); socks.delete(id); s?.close() }
@@ -158,7 +158,7 @@ Object.assign(extra, {
   'fleet-parts': () => { parts ||= requestAnimationFrame(() => setTimeout(() => { parts = 0; app.event('fleet-parts') })) },
   fleetFold: v => localStorage.setItem(FOLDS, v),
   fleetFocus: key => requestAnimationFrame(() => { const at = row(key); (at?.querySelector('textarea') ?? at?.querySelector('[data-act=fleet-reply]') ?? at?.querySelector('h3 button'))?.focus() }),
-  fleetKeep: v => { if (v === '{}') localStorage.removeItem(KEPT); else localStorage.setItem(KEPT, v) },
+  fleetKeep: v => localStorage.setItem(KEPT, v),
   // The machine's socket goes over to main.js, which is in use from then on.
   fleetAfresh: () => { for (const id of [...socks.keys()]) { hang(id); app.event('fleet-gone', id) } },
   fleetTake: id => { const s = socks.get(id); socks.delete(id); if (s?.readyState === 1) return s; s?.close() },
@@ -185,4 +185,7 @@ document.addEventListener('keydown', e => {
     else if (e.key === 'ArrowLeft' && soul) (row(soul.dataset.helps)?.querySelector('h3 button') ?? soul.closest('.f-nest').querySelector('h2 button')).focus()
   }
 })
-app.event('fleet-folds', '', localStorage.getItem(FOLDS) ?? ''); app.event('fleet-ready', '', localStorage.getItem(KEPT) ?? ''); app.tick()
+app.event('fleet-folds', '', localStorage.getItem(FOLDS) ?? ''); {
+  // Replies and drafts once lay where menus_keep.js keeps its own, and each wrote over the other. They are fetched from there one time.
+  const kept = localStorage.getItem(KEPT); app.event('fleet-ready', kept === null ? 'old' : '', kept ?? localStorage.getItem('blood:unsent') ?? ''); app.tick()
+}

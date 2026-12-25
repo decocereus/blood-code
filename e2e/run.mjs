@@ -1126,6 +1126,59 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/crowd?n=0') }
   },
 
+  // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
+  async lostWork(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp)
+    const said = words => `document.querySelector('[data-input=draft]')?.pen?.said() === ${JSON.stringify(words)}`
+    const sent = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag)
+    const drop = async () => { await cdp.eval("window.dropped = 0, bloodCode.event = (e => (...a) => { if (a[0] === 'conn-lost') dropped = 1; if (a[0] === 'conn-up' && dropped) dropped = 2; return e.apply(bloodCode, a) })(bloodCode.event)"); await post(baseUrl + '/e2e/drop'); return waitFor('dropped === 2') }
+    const write = async text => { await click('[data-input=draft]'); await cdp.send('Input.insertText', {text}) }
+    const thread = baseUrl + '/env-e2e-local/e2e-thread-main', got = {}
+    try {
+      await cdp.goto(thread)
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+      await click('[data-act=new][aria-label^="New thread in"]')
+      if (!await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`)) return {ok:false, reason:'No new thread'}
+      // The first message of a thread goes out, and the connection drops before the answer.
+      await post(baseUrl + '/e2e/mute?tags=orchestration.launchThread'); await write('Fold a boat'); await pause(150)
+      const before = (await sent('orchestration.launchThread')).length
+      await press('Enter'); await pause(200)
+      if ((await sent('orchestration.launchThread')).length !== before + 1) return {ok:false, reason:'Not sent'}
+      got.again = await drop(); got.back = await waitFor(said('Fold a boat')); got.told = await waitFor("document.body.innerText.includes('The connection was lost.')"); await cdp.screenshot('lost-work')
+      got.once = (await sent('orchestration.launchThread')).length === before + 1
+      await post(baseUrl + '/e2e/mute'); await click('[data-input=draft]'); await press('Enter'); await pause(200)
+      const calls = await sent('orchestration.launchThread')
+      got.sends = calls.length === before + 2 && calls.at(-1).payload.initialMessage?.text === 'Fold a boat'
+      // A reply to an agent leaves the drafts of the threads alone.
+      await post(baseUrl + '/e2e/activity?view=working'); await cdp.goto(thread)
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', got}
+      await write('a long unsent thought')
+      got.kept = await waitFor("(localStorage.getItem('blood:unsent') ?? '').includes('a long unsent thought')")
+      // An earlier suite may have left a draft there, so this is what the box holds and not only what was typed now.
+      const words = await cdp.eval("document.querySelector('[data-input=draft]').pen.said()")
+      await cdp.eval("void bloodCode.event('fleet-toggle')")
+      if (!await waitFor("!!document.querySelector('[data-act=fleet-reply]')?.offsetWidth")) return {ok:false, reason:'No agent to reply to', got}
+      await click('[data-act=fleet-reply]')
+      if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No reply field', got}
+      const told = (await sent('orchestration.dispatchCommand')).length
+      await cdp.send('Input.insertText', {text:'go on'}); await press('Enter'); await pause(500)
+      got.replied = (await sent('orchestration.dispatchCommand')).slice(told).some(r => r.payload.text === 'go on')
+      await cdp.goto(thread); got.stays = words.includes('a long unsent thought') && await waitFor(said(words)); if (!got.stays) got.reason = 'The box held ' + JSON.stringify(words) + ', then ' + JSON.stringify(await cdp.eval("document.querySelector('[data-input=draft]')?.pen?.said()"))
+      // Who typed last in the message box finds the cursor there after a reload, not in the side chat beside it.
+      await cdp.eval(`void bloodCode.event('panel-tab', 'chat:' + ${JSON.stringify(THREAD_SUB)}, '')`)
+      const beside = "!!document.querySelector('[data-side-chat-pane] iframe')?.contentDocument?.querySelector('[data-input=draft]')?.pen"
+      if (!await waitFor(beside)) return {ok:false, reason:'No side chat', got}
+      await pause(300); await click('[data-input=draft]'); await pause(100); await cdp.goto(thread)
+      if (!await waitFor(beside)) return {ok:false, reason:'No side chat after a reload', got}
+      await pause(600); got.cursor = await cdp.eval("!!document.activeElement?.matches('[data-input=draft]')")
+      await cdp.screenshot('lost-work-beside')
+      return {ok:!got.reason && Object.values(got).every(Boolean), ...got}
+    } finally {
+      await post(baseUrl + '/e2e/mute'); await post(baseUrl + '/e2e/activity?view=')
+      await cdp.eval("['blood:unsent', 'blood:replies', 'blood:panel'].forEach(k => localStorage.removeItem(k))").catch(() => {})
+    }
+  },
+
   // Permissions and right-click menus from the keyboard and the pointer, with the focus where Base UI puts it.
   async menuKeys(cdp, baseUrl) {
     const {click, waitFor, press, move, failing} = controls(cdp)

@@ -1,5 +1,6 @@
 // What the panel needs from the browser: shadow roots for T3's diff and tree styles, sizes, scrolling and drags. Decisions are in src/panel*.blood.
 import { aside, extra, hello } from './main.js'
+import { hash } from './address.js'
 import { lay } from './panel_pen.js'
 import { drawn } from './panel_note.js'
 import './panel_look.js'
@@ -34,18 +35,20 @@ customElements.define('x-chat', class extends HTMLElement {
 // A thread remembers whether its reader typed last in the side chat beside it or in its own message box, and going back there starts in the same one.
 const spoke = new Map(), box = d => d.querySelector('[data-input=draft]'), pane = id => find(`[data-side-chat-pane${id ? `="${CSS.escape(id)}"` : ''}] iframe`)
 let front = null
-const at = () => front ?? decodeURIComponent(location.hash.split('/')[2] ?? '')
+const at = () => front ?? decodeURIComponent(hash().split('?')[0].split('/')[2] ?? '')
 document.addEventListener('focusin', e => {
   if (!e.target.closest?.('[data-input=draft],[data-term]')) return
   if (alone) frameElement?.dispatchEvent(new CustomEvent('side-spoke', { bubbles: true })); else if (at()) spoke.set(at(), '')
 })
 if (!alone) document.addEventListener('side-spoke', e => { const id = e.target.closest('[data-side-chat-pane]')?.dataset.sideChatPane; if (id && at()) spoke.set(at(), id) })
 const went = extra.here; extra.here = id => { front = id; went(id) }
+// Also for a thread that was there before this file was.
+extra.entered = id => { if (!alone) { front = id; requestAnimationFrame(() => requestAnimationFrame(() => { const f = front === id && !spoke.get(id) && pane(); if (f) f.dataset.quiet = '' })) } }
 extra.enter = id => {
   // A side chat that is drawn along with its thread leaves the message box of the thread its focus.
   if (alone) { const f = frameElement; if (f && 'quiet' in f.dataset) return void delete f.dataset.quiet; return box(document)?.focus() }
   front = id; const side = spoke.get(id), on = document.activeElement
-  if (!side) { box(document)?.focus(); requestAnimationFrame(() => requestAnimationFrame(() => { const f = front === id && !spoke.get(id) && pane(); if (f) f.dataset.quiet = '' })); return }
+  if (!side) { box(document)?.focus(); return void extra.entered(id) }
   const free = () => { const a = document.activeElement; return front === id && (a === on || !a || a === document.body) }
   // Its frame loads anew, so the box in it comes a little later.
   const until = performance.now() + 8000, look = () => {
