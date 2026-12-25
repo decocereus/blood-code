@@ -4,7 +4,7 @@ import { lay } from './panel_pen.js'
 import { drawn } from './panel_note.js'
 import './panel_look.js'
 import './panel_tabs.js'
-import './panel_review.js'
+import { redraw } from './panel_review.js'
 import './panel_given.js'; import { popped, main } from './popped.js'
 // One chat in a frame of the panel: files and menus belong to the page around it.
 const alone = parent !== window && new URLSearchParams(location.search).get('one'); if (alone) window.bloodCode.event('panel-one', '', alone)
@@ -90,7 +90,7 @@ Object.assign(extra, {
   'panel-drawn': name => {
     const w = deep(`[data-watch="${name}"]`); if (!w) return
     if (!watched.has(w)) { watched.add(w); sizes.observe(w) }
-    const f = w.querySelector('[data-pen]'); if (f) lay(f); drawn(w)
+    const f = w.querySelector('[data-pen]'); if (f) lay(f); drawn(w); redraw(w)
     if (drawnDue.has(name)) cancelAnimationFrame(drawnDue.get(name))
     drawnDue.set(name, requestAnimationFrame(() => {
       drawnDue.delete(name)
