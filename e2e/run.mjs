@@ -1149,6 +1149,15 @@ const SUITES = {
       await post(baseUrl + '/e2e/mute'); await click('[data-input=draft]'); await press('Enter'); await pause(200)
       const calls = await sent('orchestration.launchThread')
       got.sends = calls.length === before + 2 && calls.at(-1).payload.initialMessage?.text === 'Fold a boat'
+      // A tab that is reloaded before the connection is back still has the words.
+      await cdp.goto(thread); if (!await waitFor("!!document.querySelector('[data-act=new][aria-label^=\"New thread in\"]')")) return {ok:false, reason:'No sidebar', got}
+      await click('[data-act=new][aria-label^="New thread in"]')
+      if (!await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`)) return {ok:false, reason:'No other new thread', got}
+      await post(baseUrl + '/e2e/mute?tags=orchestration.launchThread'); await write('Fold a crane'); await pause(150); await press('Enter'); await pause(300)
+      got.gone = await cdp.eval(said(''))
+      await cdp.eval("window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0 } send() {} close() {} }, 0"); await post(baseUrl + '/e2e/drop')
+      got.held = await waitFor("(localStorage.getItem('blood:unsent') ?? '').includes('Fold a crane')")
+      await post(baseUrl + '/e2e/mute'); await cdp.goto(baseUrl); got.reloaded = await waitFor(said('Fold a crane'))
       // A reply to an agent leaves the drafts of the threads alone.
       await post(baseUrl + '/e2e/activity?view=working'); await cdp.goto(thread)
       if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', got}
@@ -1173,8 +1182,13 @@ const SUITES = {
       got.unsent = await replies('and fold it twice') === 1
       await post(baseUrl + '/e2e/mute')
       if (got.returned) { await click('[data-fleet-say]'); await press('Enter'); await pause(300); got.resent = await replies('and fold it twice') === 2 }
+      // One that comes back while the next is typed stands above it, and the cursor stays where it was.
+      await post(baseUrl + '/e2e/mute?tags=orchestration.dispatchCommand'); await click('[data-act=fleet-reply]'); if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No third reply field', got}
+      await cdp.send('Input.insertText', {text:'first one'}); await press('Enter'); await pause(300); await click('[data-act=fleet-reply]'); if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No fourth reply field', got}
+      await cdp.send('Input.insertText', {text:'and that'}); await cdp.eval(`${field}.setSelectionRange(3, 3)`); await drop()
+      got.above = await waitFor(`${field}?.value === 'first one\\n\\nand that'`); got.caret = await cdp.eval(`document.activeElement === ${field} && ${field}.selectionStart === 14`); await cdp.screenshot('lost-work-above'); await post(baseUrl + '/e2e/mute')
       await cdp.goto(thread); got.stays = words.includes('a long unsent thought') && await waitFor(said(words)); if (!got.stays) got.reason = 'The box held ' + JSON.stringify(words) + ', then ' + JSON.stringify(await cdp.eval("document.querySelector('[data-input=draft]')?.pen?.said()"))
-      // Who typed last in the message box finds the cursor there after a reload, not in the side chat beside it.
+      // After a reload the message box has the cursor, not the side chat beside it. The page does not remember who typed last.
       await cdp.eval(`void bloodCode.event('panel-tab', 'chat:' + ${JSON.stringify(THREAD_SUB)}, '')`)
       const beside = "!!document.querySelector('[data-side-chat-pane] iframe')?.contentDocument?.querySelector('[data-input=draft]')?.pen"
       if (!await waitFor(beside)) return {ok:false, reason:'No side chat', got}

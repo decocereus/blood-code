@@ -3,22 +3,43 @@ namespace blood_code
 
 /// Requests that hold something shut until their answer comes: a button, a field, the next change in line.
 priv fn lost_holds(kind: str) -> bool {
-    for p in ["work:", "flow:", "fleet:act:", "fleet:do:", "fleet:say:", "fleet:wish:", "fleet:tale:", "talk:setup-", "talk:plan:", "talk:small:", "talk:allow:", "talk:asked:", "talk:fork:", "talk:mcp:", "talk:host-stop", "talk:card-run", "talk:card-flip", "talk:card-access", FLOW_ASK] { if kind.starts_with(p) { return true } }
+    for p in ["work:", "flow:", "fleet:act:", "fleet:do:", "fleet:say:", "fleet:wish:", "fleet:tale:", "talk:setup-", "talk:plan:", "talk:small:", "talk:allow:", "talk:asked:", "talk:fork:", "talk:mcp:", "talk:host-stop", "talk:card-run", "talk:card-flip", "talk:card-access", "comp:edit:", "comp:moved:", "comp:stand", "menus:mv-", FLOW_ASK] { if kind.starts_with(p) { return true } }
+    false
+}
+
+/// Those of them that carry what the reader wrote or chose, and ask for nothing when they end. The others wait for the new connection.
+priv fn lost_sent(kind: str) -> bool {
+    if kind == "talk:small:first" || kind.starts_with("menus:mv-list:") { return false }
+    for p in ["fleet:act:", "fleet:do:", "fleet:say:", "talk:", "comp:", "menus:mv-", "work:one:act:", "work:one:go:", "work:case:comment:", "work:case:state:", "work:case:text:", "work:case:labels:", "work:case:people:", "work:case:react:", "work:create:submit:", "work:link:", "work:tie:", "work:pulls:batch:"] { if kind.starts_with(p) { return true } }
     false
 }
 
 priv fn lost_exit(why: str) -> str { "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":${quote(why)}}}]}" }
 
-/// Takes the requests nobody will answer any more, in the order they were made.
-pub fn App.asks_gone(mut s: App) -> Vec<str> {
+/// Takes the requests nobody will answer any more, in the order they were made: all of them, or only what was `sent`.
+pub fn App.asks_gone(mut s: App, sent: bool) -> Vec<str> {
     let gone: Vec<(u64, str)> = []
-    for (id, kind) in s.kit.asks.entries() { if lost_holds(kind) { gone.push((id.parse_u64() ?? 0, kind.clone())) } }
+    for (id, kind) in s.kit.asks.entries() { if lost_holds(kind) && (!sent || lost_sent(kind)) { gone.push((id.parse_u64() ?? 0, kind.clone())) } }
     gone.sort_by { a, b => a.0.cmp(b.0) }
     for (id, _) in gone { let _ = s.kit.asks.remove("$id") }
     [kind.clone() for (_, kind) in gone]
 }
 
-/// Ends them on the new connection, so that what is asked for again goes out on it. Nothing is sent a second time: the server may have done it.
+/// The connection went. What was sent ends at once, so a page that is closed before the next one keeps its words. Nothing is asked here.
+pub fn App.asks_cut(mut s: App) {
+    let gone = s.asks_gone(true)
+    // The host may have made the change, so what is in front is read again with the next connection.
+    if gone.any({ k => k.starts_with("work:one:act:") || k.starts_with("work:case:") }) { s.pages.work.again = true }
+    s.asks_lost(gone)
+}
+
+/// A new socket knows nothing of the old one's requests. Those that hold something wait for `App.start`.
+pub fn App.asks_drop(mut s: App) {
+    let old = [id.clone() for (id, kind) in s.kit.asks.entries() if !lost_holds(kind)]
+    for id in old { let _ = s.kit.asks.remove(id) }
+}
+
+/// Ends them, or has them asked for again on the new connection. Nothing is sent a second time: the server may have done it.
 pub fn App.asks_lost(mut s: App, gone: Vec<str>) {
     s.scratch = 0
     // The open thread is followed anew with the connection.
@@ -31,7 +52,8 @@ pub fn App.asks_lost(mut s: App, gone: Vec<str>) {
         for w in lane { if s.ask_seat(w.kind, w.method, w.payload).is_empty() { after.push(w.kind.clone()) } else { s.pages.work.lane.push(w.clone()) } }
     }
     let front = s.front()
-    let again = false
+    let again = !s.lost && !front.is_empty() && s.pages.work.again
+    if !s.lost { s.pages.work.again = false }
     for kind in gone {
         if !front.is_empty() && one_of("work:one:detail:$front work:one:doings:$front work:one:checks:$front work:one:linked:$front work:case:detail:$front work:case:linked:$front", kind) { again = true }
         else if !s.ask_again(kind) { s.ask_ends(kind) }
@@ -43,23 +65,28 @@ pub fn App.asks_lost(mut s: App, gone: Vec<str>) {
 pub fn App.ask_ends(mut s: App, kind: str) {
     if kind.starts_with("fleet:act:") { s.act_failed(kind[10..kind.len()].clone(), G_CUT); return }
     if kind.starts_with("fleet:do:") || kind.starts_with("fleet:say:") { s.fleet_undone(after_prefix(kind, "fleet:"), G_CUT); return }
+    if kind.starts_with("comp:") { let _ = s.comp_ended(kind, G_CUT); return }
+    if kind.starts_with("menus:mv-") { s.say(G_CUT); s.move_ended(kind, true); return }
     let raw = lost_exit(G_CUT)
     let exit = std.json.Cursor.new(raw)
     let _ = try { if kind.starts_with("work:") { s.work_ended(kind, exit)? } else if kind.starts_with("flow:") { s.flow_ended(kind, exit)? } else { s.chat_ended(kind, exit)? } } catch { std.json.Bad { .. } => false }
 }
 
 /// True when nobody pressed a button for this one, so it is read again: what remembers that it was asked for forgets it.
-priv fn App.ask_again(mut s: App, kind: str) -> bool {
+pub fn App.ask_again(mut s: App, kind: str) -> bool {
     if kind.starts_with("fleet:wish:") || kind.starts_with("fleet:tale:") { s.soul_forget(kind[6..kind.len()]); return true }
     if kind.starts_with("work:pulls:list:") {
-        let i = s.pages.work.pulls.at(seat_split(kind[16..kind.len()].clone()).1)
-        if i != std.u64.MAX { s.pages.work.pulls.asked[i].id = 0; s.pages.work.pulls.asked[i].waiting = false }
+        let (seat, what) = seat_split(kind[16..kind.len()].clone())
+        let i = s.pages.work.pulls.at(what)
+        if i != std.u64.MAX { s.pages.work.pulls.asked[i].id = 0; s.pages.work.pulls.asked[i].waiting = false; for p in mut s.pages.work.pulls.asked[i].parts { if p.seat == seat { p.waiting = false } } }
         s.pages.work.pulls.refreshing = false
         return true
     }
     if kind.starts_with("work:tickets:list:") {
-        let i = s.pages.work.tickets.at(seat_split(kind[18..kind.len()].clone()).1)
-        if i != std.u64.MAX { s.pages.work.tickets.asked[i].id = 0; s.pages.work.tickets.asked[i].waiting = false }
+        let (seat, what) = seat_split(kind[18..kind.len()].clone())
+        let i = s.pages.work.tickets.at(what)
+        if i != std.u64.MAX { s.pages.work.tickets.asked[i].id = 0; s.pages.work.tickets.asked[i].waiting = false; for p in mut s.pages.work.tickets.asked[i].parts { if p.seat == seat { p.waiting = false } } }
+        s.pages.work.tickets.refreshing = false
         return true
     }
     if kind.starts_with("work:one:parts:") { let key: str = kind[15..kind.len()].clone(); s.pages.work.parts_asked.retain { k => k != key }; return true }
@@ -85,10 +112,11 @@ priv fn App.soul_forget(mut s: App, what: str) {
 pub fn App.far_ends(mut s: App, k: u64) {
     let id = s.fleet.links[k].id.clone()
     let gone: Vec<(u64, str)> = []
-    for (n, w) in s.fleet.links[k].asks.entries() { if ["do:", "say:", "flow:", "wish:", "tale:"].any({ p => w.starts_with(p) }) { gone.push((n.parse_u64() ?? 0, w.clone())) } }
+    for (n, w) in s.fleet.links[k].asks.entries() { if ["act:", "do:", "say:", "flow:", "wish:", "tale:"].any({ p => w.starts_with(p) }) { gone.push((n.parse_u64() ?? 0, w.clone())) } }
     gone.sort_by { a, b => a.0.cmp(b.0) }
     for (n, w) in gone {
         let _ = s.fleet.links[k].asks.remove("$n")
+        if w.starts_with("act:") { s.act_failed(w[4..w.len()].clone(), "${s.machine_name(id)} does not answer."); continue }
         if w.starts_with("do:") || w.starts_with("say:") { s.fleet_undone(w, "${s.machine_name(id)} does not answer."); continue }
         if !w.starts_with("flow:") { s.soul_forget(w); continue }
         if w.starts_with("flow:on") { let _ = s.pages.flow.seats.remove(id); continue }
