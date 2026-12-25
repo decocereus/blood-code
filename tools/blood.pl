@@ -8,24 +8,26 @@
 use strict; use warnings; use Fcntl qw(:flock);
 my %need = (check => 3, lint => 3, build => 6, run => 6, bench => 6, profile => 6, test => 18);
 my ($verb, $skip) = ('', 0);
-for (@ARGV) { if ($skip) { $skip = 0; next } if (/^--(db|store-branch|color)$/) { $skip = 1; next } next if /^-/; $verb = $_; last }
+for (@ARGV) { if ($skip) { $skip = 0; next } if (/^--(db|store-branch|color|self-profile-trace)$/) { $skip = 1; next } next if /^-/; $verb = $_; last }
 my $need = grep({ /^(-h|--help|--list)$/ } @ARGV) ? 0 : $need{$verb} // 0;
 $ENV{PATH} = "$ENV{HOME}/.blood/bin:$ENV{PATH}" unless grep { -x "$_/blood" } split /:/, $ENV{PATH};
 sub go { exec('nice', '-n', '10', 'blood', @ARGV) or die "nice: $!\n" }
 sub ram { my $n = `sysctl -n hw.memsize 2>/dev/null`; return $n / 2**30 if $n; open my $f, '<', '/proc/meminfo' or return 8; <$f> =~ /(\d+)/; $1 / 2**20 }
-my $room = $ENV{COMPILE_TURN_GB} // int(ram() * 0.75);
+my $room = $ENV{COMPILE_TURN_GB} // ''; $room = int($room =~ /^\d+(\.\d+)?$/ ? $room : ram() * 0.75);
 go() if !$need || $room < 1 || $ENV{COMPILE_TURN};
 # A compile that fills the disk fails at its very end, and everything else on the machine with it.
-my ($free) = (split ' ', (`df -Pk . 2>/dev/null`)[-1] // '')[3]; $free = ($free // 2**40) / 2**20;
+my $free = (`df -Pk . 2>/dev/null`)[-1] // ''; $free = ($free =~ /\s\d+\s+\d+\s+(\d+)\s+\d+%/ ? $1 : 2**40) / 2**20;
 die sprintf("Only %.1f GB of disk are free, and a compile can write 2. Make room first.\n", $free) if $free < 3;
 $need = $room if $need > $room;
 my $dir = ($ENV{XDG_CACHE_HOME} || "$ENV{HOME}/.cache") . '/blood-code/turns';
 system('mkdir', '-p', $dir);
-$^F = 4096;    # The locks stay open in blood.
-sub file { open my $f, '>>', "$dir/$_[0]" or do { warn "No turns: $dir/$_[0]: $!\n"; go() }; $f }
+my $gate;
+sub file { open my $f, '>>', "$dir/$_[0]" or do { warn "No turns: $dir/$_[0]: $!\n"; close $gate if $gate; go() }; $f }
 my $told; sub waits { $told ||= print STDERR "waiting for a turn: other compiles hold the memory $verb needs ($need of $room GB)\n" }
 # Whoever is next stands at the gate until all of its memory is there, so a large one is not passed by small ones for ever.
-my $gate = file('gate'); flock($gate, LOCK_EX | LOCK_NB) or do { waits(); flock($gate, LOCK_EX) };
+$gate = file('gate'); flock($gate, LOCK_EX | LOCK_NB) or do { waits(); flock($gate, LOCK_EX) };
+# The locks on the memory stay open in blood, the one on the gate does not: it was opened before this.
+$^F = 4096;
 my @have;
 while (1) {
     for my $n (1 .. $room) { next if $have[$n]; last if $need <= grep { $_ } @have; my $f = file($n); $have[$n] = $f if flock($f, LOCK_EX | LOCK_NB) }
