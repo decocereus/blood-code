@@ -1,0 +1,136 @@
+namespace circulation
+
+/// A small elastic sheet with a pressure wave in the third dimension.
+/// Each node stores its projected coordinates, perfusion and three displacements and velocities.
+priv const W: u64 = 49
+priv const STRIDE: u64 = 10
+
+priv fn lobe(t: f32) -> f32 {
+    let x = 1.0 - t * t
+    if x > 0.0 { x * x } else { 0.0 }
+}
+
+priv fn beat(t: f32) -> f32 {
+    let p = (t + 9.0).fract()
+    lobe((p - 0.19) * 8.0) + 0.54 * lobe((p - 0.405) * 10.0)
+}
+
+/// One axis of a critically damped follower. It keeps its speed when the target moves, so
+/// entering, reversing and letting go never restart the motion.
+priv fn chase(gap: f32, speed: f32, rate: f32, dt: f32) -> f32 {
+    speed + dt * rate * (rate * gap - 2.0 * speed)
+}
+
+/// Moves the simulated hand towards the pointer. `near` and `pull` are 0 or 1.
+/// hand: x, y, their velocities, contact, grip, and the velocities of those two.
+priv fn reach(dt: f32, x: f32, y: f32, near: f32, pull: f32, mut hand: [f32]) {
+    if hand[4] < 0.02 {
+        hand[0] = x
+        hand[1] = y
+        hand[2] = 0.0
+        hand[3] = 0.0
+    }
+    hand[2] = chase(x - hand[0], hand[2], 46.0, dt)
+    hand[3] = chase(y - hand[1], hand[3], 46.0, dt)
+    let contact = if near > hand[4] { 24.0 } else { 11.0 }
+    let grip = if pull > hand[5] { 13.0 } else { 22.0 }
+    hand[6] = chase(near - hand[4], hand[6], contact, dt)
+    hand[7] = chase(pull - hand[5], hand[7], grip, dt)
+    hand[0] += hand[2] * dt
+    hand[1] += hand[3] * dt
+    hand[4] += hand[6] * dt
+    hand[5] += hand[7] * dt
+}
+
+/// `wake` raises the whole motion from the still print when the sheet first starts.
+@export("tissue")
+pub fn tissue(time: f32, dt: f32, wake: f32, x: f32, y: f32, near: f32, grip: f32, mut hand: [f32], mut state: [f32]) -> f32 {
+    let clock = time * 1.08
+    let pulse = beat(clock)
+    if hand.len() < 8 || state.len() < W * W * STRIDE { return 0.0 }
+    reach(dt, x, y, near, grip, mut hand)
+    let mx = hand[0]
+    let my = hand[1]
+    let pull = hand[5]
+    let speed = (1.0 + (hand[2] * hand[2] + hand[3] * hand[3]) * 0.2).sqrt()
+    let vx = hand[2] / speed
+    let vy = hand[3] / speed
+    for j in 0..W {
+        for i in 0..W {
+            let n = (j * W + i) * STRIDE
+            let x = i.to_f32() / 48.0
+            let y = j.to_f32() / 48.0
+            let a = x - 0.46
+            let b = y - 0.54
+            let radius = (a * a + b * b).sqrt()
+            let u = x - mx
+            let v = y - my
+            let d = u * u + v * v
+            let touch = hand[4] / (1.0 + 95.0 * d)
+            let front = beat(clock + radius * 1.15)
+            let swell = (time * 2.36 + 6.0 * y - x * 4.0).sin()
+            let tide = 0.052 * front + 0.033 * swell + 0.012 * (time * 1.45 + 7.0 * x).cos()
+            let push = touch * (1.28 - 2.25 * pull)
+            let ax = wake * (a * tide + 0.012 * (7.0 * y + time * 1.8).cos()) + u * push + vx * touch * 0.027
+            let ay = wake * (b * tide + 0.015 * (time * 1.49 - 6.0 * x).sin()) + v * push + vy * touch * 0.027
+            let az = wake * (front * 0.093 + 0.041 * swell) - touch * 0.26
+            for axis in 0..3 {
+                let k = n + 4 + axis
+                let target = if axis == 0 { ax } else if axis == 1 { ay } else { az }
+                let lap: f32 = 0.0
+                if i > 0 && i + 1 < W && j > 0 && j + 1 < W {
+                    lap = state[k - STRIDE] + state[k + STRIDE] + state[k - W * STRIDE] + state[k + W * STRIDE] - state[k] * 4.0
+                }
+                state[k + 3] += dt * ((target - state[k]) * 123.0 + 410.0 * lap - 10.5 * state[k + 3])
+            }
+            state[n + 3] = wake * (front + 0.28 * pulse) + touch * 1.25
+        }
+    }
+    for p in 0..W * W {
+        let n = p * STRIDE
+        for axis in 0..3 { state[n + 4 + axis] += state[n + 7 + axis] * dt }
+        let z = state[n + 6]
+        state[n] = (p % W).to_f32() / 48.0 + state[n + 4] + z * 0.085
+        state[n + 1] = (p / W).to_f32() / 48.0 + state[n + 5] - z * 0.062
+        state[n + 2] = z
+    }
+    pulse
+}
+
+/// Cubic paths from the roots to the membrane. A pressure front carries cells inwards.
+@export("vessels")
+pub fn vessels(time: f32, paths: [f32], mut samples: [f32]) {
+    let count = paths.len() / 8
+    if samples.len() < count * 65 * 4 { return }
+    for i in 0..count {
+        let p = i * 8
+        let t = time * 1.08 + i.to_f32() * 0.383
+        for j in 0..65 {
+            let u = j.to_f32() / 64.0
+            let a = 1.0 - u
+            let n = (i * 65 + j) * 4
+            let pressure = beat(t - u * 1.27)
+            for k in 0..2 {
+                let m = p + k
+                samples[n + k] = (a*a*a*paths[m] + 3.0*a*a*u*paths[m+2] + 3.0*a*u*u*paths[m+4] + u*u*u*paths[m+6]) / 640.0
+            }
+            samples[n+2] = 0.3 + u + pressure * (1.1 + u)
+            samples[n+3] = pressure
+        }
+    }
+}
+
+@export("intake")
+pub fn intake(time: f32, count: u32, mut flow: [f32]) {
+    if flow.len() < count.to_u64() * 3 { return }
+    for i in 0..count.to_u64() {
+        let f = i.to_f32()
+        let n = i * 3
+        let wave = time * 1.08 + f * 0.383
+        let speed = 0.23 + 0.03 * (f * 3.9).sin()
+        let age = (time * speed + (wave * 6.283).sin() * 0.022 + f * 0.617).fract()
+        flow[n] = age
+        flow[n+1] = (1.0 - age) * (f * 12.77 + time * 3.0).sin()
+        flow[n+2] = (0.85 + 0.45 * beat(wave)) * (age * 3.14159).sin()
+    }
+}
