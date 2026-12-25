@@ -1,4 +1,4 @@
-import './popped.js'; import { boot } from './shell.js'; import { live } from './live.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
+import './popped.js'; import { boot } from './shell.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 // How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
 // are told: on the root element every line typed would restyle the whole page.
@@ -58,11 +58,10 @@ Object.assign(extra, {
 let beat
 // It is long and Blood reads bytes, so it is never made into text.
 const old = path => request(path, '', 'GET', '', true)
-let ws, canvas, code = ''
-async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
+let ws
 const on = {
-  E: e => { errors.push(e); console.warn('blood-code', e) }, G: c => { code = c; setTimeout(shade) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
-  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: () => { code = ''; draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  E: e => { errors.push(e); console.warn('blood-code', e) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
+  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: () => draft()?.focus(), R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
@@ -186,7 +185,6 @@ document.addEventListener('click', e => {
   if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
   else if (a === 'look') { e.preventDefault(); app.event('toggle-look') }
   else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '', a === 'new' ? 'click' : '') }
-  shade()
 })
 document.addEventListener('input', e => { const k = e.target.dataset?.input; if (k) app.event(k, '', e.target.pen?.said() ?? e.target.value ?? e.target.innerText.replace(/\n$/, '')) })
 document.addEventListener('submit', e => { e.preventDefault(); app.event(e.target.dataset.submit ?? 'send') })
