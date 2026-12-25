@@ -81,7 +81,9 @@ const countOcc = (text, needle) => {
   return n
 }
 extra['cite-new'] = v => {
-  const { raw, chip, box: html } = JSON.parse(v), from = picked, d = draft(); if (!d) return
+  const { raw, chip, box: html } = JSON.parse(v), from = html && picked, d = draft(); if (!d) return
+  // The large window of a page keeps the focus until it is gone.
+  if (!html && find('[data-page-big]')) return void requestAnimationFrame(() => extra['cite-new'](v))
   getSelection().removeAllRanges(); done()
   if (d.pen) {
     d.focus({ preventScroll: true })
@@ -94,12 +96,12 @@ extra['cite-new'] = v => {
     d.pen.known(chip)
     d.pen.edit(start, hadTrail ? end + 1 : end, inserted, start + inserted.length, start + inserted.length)
     const matches = [...d.querySelectorAll('[data-raw]')].filter(c => c.dataset.raw === raw)
-    const e = matches[occIdx] ?? matches.at(-1); if (!e) return
+    const e = matches[occIdx] ?? matches.at(-1); if (!e || !html) return
     show(e, html, '', { before: lead.length > 0, from, fresh: true, freshRange: { start, end: start + inserted.length, inserted, replaced, hadTrail, lead, raw, chipStart } })
     return
   }
   const cur = d.textContent, had = cur.length, open = /\S$/.test(cur)
-  extra['put-all'](JSON.stringify([{ cut: '', text: raw, chip }])); const e = [...d.querySelectorAll('[data-raw]')].findLast(c => c.dataset.raw === raw); if (!e) return
+  extra['put-all'](JSON.stringify([{ cut: '', text: raw, chip }])); const e = [...d.querySelectorAll('[data-raw]')].findLast(c => c.dataset.raw === raw); if (!e || !html) return
   show(e, html, '', { before: open && had > 0, from, fresh: true })
 }
 extra['cite-box'] = v => { const { raw, note, box: html, item, at } = JSON.parse(v); if (skip) { skip = false; return } const e = chipOf(raw); if (!e) return; show(e, html, note, {}); const source = item && answer(item), range = source && clip?.range(source, at); if (range) ink({ source, range }) }
@@ -222,7 +224,7 @@ window.bloodCodeCite = (to, link) => { const go = n => { if (extra['put-all'] &&
 extra['cite-side'] = v => { const { to, link } = JSON.parse(v), go = n => { const w = [...all('x-chat iframe')].find(f => decodeURIComponent(f.src).endsWith('/' + to))?.contentWindow; if (w?.bloodCodeCite) w.bloodCodeCite(to, link); else if (n) setTimeout(go, 100, n - 1) }; go(150) }
 
 // Goes to the passage a quote came from and lets it light up twice.
-const MARK = 't3-assistant-citation', BEAT = 650, HOLD = 1575, FADE = 450, WHOLE = 1.5 * BEAT + HOLD + FADE, INK = '--assistant-citation-highlight-opacity', PEAK = .45
+const MARK = 't3-assistant-citation', BEAT = 650, HOLD = 1575, FADE = 450, WHOLE = 1.5 * BEAT + HOLD + FADE, INK = '--assistant-citation-highlight-opacity', PEAK = 1
 let ends = null
 extra['cite-show'] = v => {
   ends?.(); const { item, at } = JSON.parse(v); let off = false, played, root
@@ -241,7 +243,7 @@ extra['cite-show'] = v => {
   }
   const go = async n => {
     if (off) return; if (!clip) await load(); root = answer(item) ?? find(`[data-r="row:${CSS.escape(item)}"]`); const p = pane()
-    if (!root?.textContent || !p) return n ? void setTimeout(go, 60, n - 1) : (app.event('talk-cite-lost'), stop())
+    if (!root || (at && !root.textContent) || !p) return n ? void setTimeout(go, 60, n - 1) : (app.event('talk-cite-lost'), stop())
     const r = (passage() ?? root).getBoundingClientRect(), to = Math.max(0, Math.min(p.scrollHeight - p.clientHeight, p.scrollTop + r.top - p.getBoundingClientRect().top - Math.min(120, p.clientHeight / 3)))
     if (Math.abs(to - p.scrollTop) <= 1) return light()
     p.scrollTo({ top: to, behavior: calm() ? 'auto' : 'smooth' }); let was = -1, still = 0; const wait = () => { if (off) return; if (Math.abs(p.scrollTop - was) < 1) still++; else still = 0; was = p.scrollTop; if (still > 5) light(); else requestAnimationFrame(wait) }; requestAnimationFrame(wait)
