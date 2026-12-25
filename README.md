@@ -1,6 +1,6 @@
 # Blood Code
 
-An unofficial frontend for [T3 Code](https://t3.codes), written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
+A custom frontend for [T3 Code](https://t3.codes), written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
 
 ![Blood Code showing a conversation, the sidebar with thread groups, and running agents](docs/blood-code.webp)
 
