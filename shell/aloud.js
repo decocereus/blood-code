@@ -219,7 +219,6 @@ document.addEventListener('click', e => { if (!job || e.defaultPrevented || e.bu
 document.addEventListener('click', e => { if (e.target.closest?.('[data-act="aloud-toggle"],[data-act="aloud-sample"]') && !['system', 'off', undefined].includes(want.set?.provider)) prime() }, true)
 // A film or a sound in the page has the word.
 document.addEventListener('play', () => pause(), true)
-export const reading = () => ({ ...state, spot: job?.spot, text: job?.talk.text, away })
 extra.aloud = v => later(() => {
   const [act, id, more] = JSON.parse(v)
   if (act === 'toggle') { if (state.id === id && ['playing', 'loading'].includes(state.status)) stop(); else if (state.id === id && state.status === 'paused') resume(); else start(id) }
@@ -247,4 +246,3 @@ let page; extra['aloud-window'] = () => { page = window.desktopBridge?.openExter
 extra['aloud-sign'] = v => { const [url] = JSON.parse(v); if (!/^https:/.test(url)) return; if (page) { page.opener = null; page.location = url } else window.desktopBridge?.openExternal?.(url) }
 for (const [on, n] of [[window, 'focus'], [document, 'visibilitychange']]) on.addEventListener(n, () => { if (document.visibilityState === 'visible') app.event('aloud-back-here') })
 document.addEventListener('keydown', e => { const act = e.key === 'Enter' && e.target.dataset?.enter; if (!act) return; e.preventDefault(); app.event(act, e.target.dataset.enterId ?? '') })
-window.bloodCodeAloud = reading

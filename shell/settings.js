@@ -78,7 +78,6 @@ Object.assign(extra, {
   'set-rows': k => setTimeout(() => { for (const e of document.querySelectorAll('[data-lines]')) if (e.value !== e.defaultValue) e.value = e.defaultValue; if (k) find(`[data-set="${CSS.escape(k)}"]`)?.focus() }, 40),
   // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
   'set-http': async v => { const [name, path, body, at] = JSON.parse(v); try { answer('set-http', name, await request(path, body, 'POST', at)) } catch (e) { answer('set-http-no', name, name.startsWith('caller:') ? failed(e) : e.message) } },
-  'set-get': async v => { const [name, path] = JSON.parse(v); try { answer('set-http', name, await request(path, '', 'GET')) } catch (e) { answer('set-http-no', name, e.message) } },
   'set-later': v => { const [ms, name] = JSON.parse(v); setTimeout(() => answer('set-later', name), ms) },
   // T3 keeps a consent to send audio with an id of its own, so another choice is another consent.
   'set-grant': v => { const [k, to] = JSON.parse(v); localStorage.setItem(OWN[k], JSON.stringify(to === null || to === 'off' ? to : k === '@voiceclean' ? crypto.randomUUID() : { id: crypto.randomUUID(), destination: to })); read() },
