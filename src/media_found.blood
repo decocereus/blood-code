@@ -1,0 +1,310 @@
+/// Which file a link in a reply means when the project's folder has none of that name: agents name files from where they worked.
+/// The project comes first, then the folders the agent went to, its helpers' own copies, and folders `git -C` named.
+namespace blood_code
+
+pub const HUNT_ASK: str = "media:\u{1c}"
+priv const HUNT_MOST: u64 = 64
+
+/// One search for one link. `act` is what is to be done with the file, empty while only its menu is open.
+pub struct FileHunt { n: i64, act: str, id: str, reply: str, thread: str, tab: str, done: bool, found: str, name: str, near: str, step: i64, worked: Vec<str>, gits: Vec<str>, left: Vec<str>, hit: str, git_hit: str, own: Vec<str> }
+
+pub fn FileHunt.new() -> FileHunt { FileHunt { n: 0, act: "", id: "", reply: "", thread: "", tab: "", done: false, found: "", name: "", near: "", step: 0, worked: [], gits: [], left: [], hit: "", git_hit: "", own: [] } }
+
+/// A path from a folder on, with its `.` and `..` taken out.
+pub fn path_under(root: str, path: str) -> str {
+    let parts: Vec<str> = []
+    for x in "$root/$path".split("/") { if x == ".." { let _ = parts.pop() ?? "" } else if x != "." && !x.is_empty() { parts.push(x.clone()) } }
+    "${if root.starts_with("/") || root.is_empty() { "/" } else { "" }}${std.text.join(parts, "/")}"
+}
+
+// What the agent's commands say
+
+priv fn hunt_apart(c: u8) -> bool { c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '\n' }
+
+/// The commands of a script, each as its words. Quotes stay on a word, so a `cd` inside them is not taken for a command.
+priv fn hunt_commands(script: str) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let words: Vec<str> = []
+    let open = false
+    let i: u64 = 0
+    while i < script.len() {
+        let c = script.byte(i)
+        if hunt_apart(c) { all.push(std.mem.replace(mut words, [])); open = false; i += 1; continue }
+        if c == ' ' || c == '\t' { open = false; i += 1; continue }
+        let end = i + 1
+        if c == '#' && !open { i = script.find_from("\n", i) ?? script.len(); continue }
+        if c == '"' || c == '\'' {
+            end = script.find_from(if c == '"' { "\"" } else { "'" }, i + 1) ?? { i += 1; continue }
+            end += 1
+        } else {
+            while end < script.len() && !hunt_apart(script.byte(end)) && script.byte(end) != ' ' && script.byte(end) != '\t' && script.byte(end) != '"' && script.byte(end) != '\'' { end += 1 }
+            // What follows `<<` is text, and only the shell knows where it ends.
+            let bit: str = script[i..end].clone()
+            if bit.replace("<<<", "").contains("<<") { break }
+        }
+        let part = script[i..end].clone()
+        if open { let last = words.len() - 1; words[last].push(part) } else { words.push(part); open = true }
+        i = end
+    }
+    all.push(words)
+    all
+}
+
+priv fn hunt_shell(name: str) -> bool { one_of("sh bash zsh dash ksh mksh ash", base_of(name)) }
+
+/// The option of a shell that takes a script: `-c`, or one with others such as `-lc`.
+priv fn hunt_script_flag(w: str) -> bool {
+    if !w.starts_with("-") || w.len() < 2 || !w.contains("c") { return false }
+    for i in 1..w.len() { let c = w.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) || c == 'o' || c == 'O' { return false } }
+    true
+}
+
+priv fn hunt_env(w: str) -> bool {
+    let at = w.find("=") ?? return false
+    if at == 0 || (w.byte(0) >= '0' && w.byte(0) <= '9') { return false }
+    for i in 0..at { let c = w.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+/// The folders a script goes to, in order, as they are written there: with `cd`, or for `git` the ones `git -C` names.
+pub fn hunt_dirs(script: str, git: bool, deep: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for words in hunt_commands(script) {
+        if words.is_empty() { continue }
+        let i: u64 = 1
+        if !git && words[0] == "cd" {
+            while i < words.len() && words[i].len() > 1 && words[i].starts_with("-") && words[i] != "--" && words[i].replace("L", "").replace("P", "").replace("e", "").replace("@", "") == "-" { i += 1 }
+            if i < words.len() && words[i] == "--" { i += 1 }
+            if i >= words.len() { out.push("~") } else if words[i] != "-" { out.push(words[i].clone()) }
+        }
+        if git {
+            let k: u64 = 0
+            while k < words.len() && hunt_env(words[k]) { k += 1 }
+            if k < words.len() && (words[k] == "git" || words[k].ends_with("/git")) {
+                // The last one counts, and only before the command itself.
+                let to = ""
+                k += 1
+                while k < words.len() && words[k].starts_with("-") {
+                    if words[k] == "-C" { k += 1; to = if k < words.len() { words[k].clone() } else { "" } }
+                    else if one_of("-c --git-dir --work-tree --namespace --config-env --attr-source", words[k]) { k += 1 }
+                    k += 1
+                }
+                if !to.is_empty() { out.push(to) }
+            }
+        }
+        if deep < 4 && hunt_shell(words[0]) {
+            while i < words.len() && words[i] != "--" && !hunt_script_flag(words[i]) { i += 1 }
+            if i < words.len() && words[i] != "--" {
+                i += 1
+                if i < words.len() && words[i] == "--" { i += 1 }
+                if i < words.len() {
+                    let w: view str = words[i]
+                    if w.len() > 1 && ((w.starts_with("'") && w.ends_with("'")) || (w.starts_with("\"") && w.ends_with("\""))) { for d in hunt_dirs(w[1..w.len() - 1].clone(), git, deep + 1) { out.push(d.clone()) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn hunt_home(root: str) -> str {
+    let r = root.replace("\\", "/")
+    let parts: Vec<str> = []
+    for x in r.split("/") { if !x.is_empty() { parts.push(x.clone()) } }
+    if r.starts_with("/") && parts.len() > 1 && (parts[0] == "Users" || parts[0] == "home") { return "/${parts[0]}/${parts[1]}" }
+    if r == "/root" || r.starts_with("/root/") { return "/root" }
+    if is_drive(r) && parts.len() > 2 && lower(parts[1]) == "users" { return "${parts[0]}/${parts[1]}/${parts[2]}" }
+    ""
+}
+
+/// The folder a command means, if it is written in full. What only the shell can fill in is left alone.
+pub fn hunt_dir(word: str, root: str) -> str {
+    let p: str = word.clone()
+    if word.starts_with("\"") || word.starts_with("'") { p = if word.len() > 1 { word[1..word.len() - 1].clone() } else { "" } }
+    else if word == "~" || word.starts_with("~/") { let home = hunt_home(root); if home.is_empty() { return "" }; p = "$home${word[1..word.len()]}" }
+    if !(p.starts_with("/") || is_drive(p)) || p.starts_with("//") || (p.contains("\\") && !is_drive(p)) { return "" }
+    for c in ["$$", "`", "*", "?", "[", "]", "{", "}", "\"", "'"] { if p.contains(c) { return "" } }
+    p = p.replace("\\", "/")
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+/// The folders named above a reply, the latest first.
+priv fn App.hunt_above(s: App, reply: u64, root: str, git: bool, skip: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let k = reply
+    while k > 0 && out.len() < 30 {
+        k -= 1
+        let it: view Item = s.items[k]
+        if it.kind != "command_execution" || !it.input.contains(if git { "-C" } else { "cd" }) { continue }
+        let dirs = hunt_dirs(it.input, git, 0)
+        let n = dirs.len()
+        while n > 0 { n -= 1; let d = hunt_dir(dirs[n], root); if !d.is_empty() && !skip.contains(d) && !out.contains(d) { out.push(d) } }
+    }
+    out
+}
+
+/// The copies of the project its helpers worked in by then, the latest first.
+priv fn App.hunt_helpers(s: App, reply: u64, skip: Vec<str>) -> Vec<str> {
+    let by = s.items[reply].end
+    let kids: Vec<(i64, str)> = []
+    for t in s.threads { if t.relation == "subagent" && t.parent == s.open && !t.worktree.is_empty() && (by == 0 || t.created <= by) { kids.push((t.created, t.worktree.clone())) } }
+    kids.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<str> = []
+    for (_, at) in kids { if out.len() < 20 && !skip.contains(at) && !out.contains(at) { out.push(at.clone()) } }
+    out
+}
+
+// Which entry of a search is meant
+
+priv fn hunt_bare(near: str) -> bool { !near.contains("/") }
+
+/// A path that begins with the end of the folder it is in, without that part.
+priv fn hunt_past(near: str, root: str) -> str {
+    let fold = is_drive(root)
+    let (a, b): (Vec<str>, Vec<str>) = ([], [])
+    for x in (if fold { lower(near) } else { near.clone() }).split("/") { a.push(x.clone()) }
+    for x in (if fold { lower(root).replace("\\", "/") } else { root.clone() }).split("/") { if !x.is_empty() { b.push(x.clone()) } }
+    let whole: Vec<str> = near.split("/")
+    let n = if b.len() < a.len() - 1 { b.len() } else { a.len() - 1 }
+    while n > 0 {
+        let same = true
+        for i in 0..n { if a[i] != b[b.len() - n + i] { same = false } }
+        if same { return std.text.join(whole[n..whole.len()].to_vec(), "/") }
+        n -= 1
+    }
+    ""
+}
+
+/// The one file a link names among those found: by its name, past a repeated folder, or by its end. Empty when none or more than one fits.
+pub fn hunt_pick(near: str, root: str, files: Vec<str>, fold: bool) -> str {
+    let hits: Vec<str> = []
+    if hunt_bare(near) {
+        if fold { return "" }
+        for f in files { if base_of(f.replace("\\", "/")) == near { return f.clone() } }
+        for f in files { if lower(base_of(f.replace("\\", "/"))) == lower(near) { hits.push(f.clone()) } }
+        return if hits.len() == 1 { hits[0].clone() } else { "" }
+    }
+    let past = hunt_past(near, root)
+    if !fold && !past.is_empty() { for f in files { let p = f.replace("\\", "/"); if p == past || (is_drive(root) && lower(p) == lower(past)) { return f.clone() } } }
+    let want = if fold { lower(near) } else { near.clone() }
+    for f in files { let p = f.replace("\\", "/"); if fold { p = lower(p) }; if p == want || p.ends_with("/$want") { hits.push(f.clone()) } }
+    if hits.len() == 1 { hits[0].clone() } else { "" }
+}
+
+// The search
+
+/// Whether a link has to be looked for: one that says its folder in full, or climbs out of this one, is taken at its word.
+priv fn hunt_near(path: str) -> str {
+    let p = path.replace("\\", "/")
+    let plain = p.clone()
+    while plain.starts_with("./") { plain = plain[2..plain.len()].clone() }
+    if plain.is_empty() || plain.starts_with("/") || plain.starts_with("~") || plain.starts_with("../") || plain == ".." || plain == "." || plain.ends_with("/") || is_drive(plain) { "" } else { plain }
+}
+
+priv fn App.hunt_tab(s: App) -> str { let i = s.side_at(); if i == std.u64.MAX { "" } else { "${s.panel.sides[i].open} ${s.panel.sides[i].tab}" } }
+
+/// Starts to look for the file of a link. True when what is to be done waits for the answer.
+pub fn App.hunts(mut s: App, act: str, id: str) -> bool {
+    let near = hunt_near(file_spot(id).path)
+    let root = s.talk_root()
+    if near.is_empty() || root.is_empty() || s.open.is_empty() || s.shell == 0 || s.lost || !s.reads_here() { return false }
+    if !act.is_empty() && s.media.menu == "link:$id" && s.media.hunt.id == id && s.media.hunt.reply == s.media.replied && s.media.hunt.thread == s.open && s.media.hunt.act.is_empty() {
+        // The menu was opened on it a moment ago.
+        s.media.hunt.act = act.clone()
+        s.media.hunt.tab = s.hunt_tab()
+        if s.media.hunt.done { s.hunt_ends() }
+        return true
+    }
+    let reply: u64 = std.u64.MAX
+    for i in 0..s.items.len() { if s.items[i].id == s.media.replied { reply = i } }
+    let skip: Vec<str> = [root.clone()]
+    let (worked, gits): (Vec<str>, Vec<str>) = ([], [])
+    if reply != std.u64.MAX {
+        worked = s.hunt_above(reply, root, false, skip)
+        for d in worked { skip.push(d.clone()) }
+        for d in s.hunt_helpers(reply, skip) { worked.push(d.clone()); skip.push(d.clone()) }
+        gits = s.hunt_above(reply, root, true, skip)
+    }
+    let n = s.media.hunt.n + 1
+    let paths: Vec<str> = [path_under(root, near)]
+    for d in worked { if paths.len() < HUNT_MOST { paths.push(path_under(d, near)) } }
+    for d in gits { if paths.len() < HUNT_MOST { paths.push(path_under(d, near)) } }
+    s.media.hunt = FileHunt { n, act: act.clone(), id: id.clone(), reply: s.media.replied.clone(), thread: s.open.clone(), tab: s.hunt_tab(), name: file_spot(id).path.replace("\\", "/"), near, worked, gits, ..FileHunt.new() }
+    let list = [quote(p) for p in paths]
+    let _ = s.ask("$HUNT_ASK$n", "filesystem.getMetadata", "{\"paths\":[${std.text.join(list, ",")}]}")
+    true
+}
+
+/// An answer, or its refusal: then `raw` is empty and the link is taken at its word, or that folder counts as empty.
+pub fn App.hunt_told(mut s: App, kind: str, raw: str) {
+    if kind[HUNT_ASK.len()..kind.len()] != "${s.media.hunt.n}" || s.media.hunt.done { return }
+    let list = if raw.is_empty() { [] } else { members(inner(raw, "entries")) }
+    if s.media.hunt.step == 0 {
+        // Only a plain no lets the search go on: a file that is there opens as it is written.
+        if list.is_empty() || list[0].trim() != "null" { s.hunt_got(""); return }
+        let near = s.media.hunt.near.clone()
+        let many = s.media.hunt.worked.len()
+        for i in 1..list.len() {
+            if field(list[i], "kind") != "file" { continue }
+            if i <= many { if s.media.hunt.hit.is_empty() { s.media.hunt.hit = path_under(s.media.hunt.worked[i - 1], near) } }
+            else if i - 1 - many < s.media.hunt.gits.len() && s.media.hunt.git_hit.is_empty() { s.media.hunt.git_hit = path_under(s.media.hunt.gits[i - 1 - many], near) }
+        }
+        s.media.hunt.step = 1
+        s.media.hunt.left = [s.talk_root()]
+        s.hunt_on()
+        return
+    }
+    let root = if s.media.hunt.left.is_empty() { "" } else { s.media.hunt.left.remove(0) ?? "" }
+    let files = [field(e, "path") for e in list if field(e, "kind") == "file"]
+    let pick = hunt_pick(s.media.hunt.near, root, files, false)
+    if !pick.is_empty() { s.hunt_got(path_under(root, pick.replace("\\", "/"))); return }
+    if s.media.hunt.step == 1 { s.media.hunt.own = files }
+    s.hunt_on()
+}
+
+/// Asks in the next folder. When a round is through, what is known of the next one decides.
+priv fn App.hunt_on(mut s: App) {
+    loop {
+        if !s.media.hunt.left.is_empty() {
+            let root = s.media.hunt.left[0].clone()
+            let near = s.media.hunt.near.clone()
+            // A `./` names its file exactly, so there is nothing to look for.
+            if s.media.hunt.name.starts_with("./") { let _ = s.media.hunt.left.remove(0) ?? ""; continue }
+            let past = if hunt_bare(near) { "" } else { hunt_past(near, root) }
+            let _ = s.ask("$HUNT_ASK${s.media.hunt.n}", "projects.searchEntries", "{\"cwd\":${quote(root)},\"query\":${quote(if past.is_empty() { near } else { past })},\"limit\":25,\"kind\":\"file\"}")
+            return
+        }
+        s.media.hunt.step += 1
+        let bare = hunt_bare(s.media.hunt.near)
+        if s.media.hunt.step == 2 {
+            if !s.media.hunt.hit.is_empty() { let to = s.media.hunt.hit.clone(); s.hunt_got(to); return }
+            if bare { for d in s.media.hunt.worked { if s.media.hunt.left.len() < 4 { s.media.hunt.left.push(d.clone()) } } }
+        } else if s.media.hunt.step == 3 {
+            let root = s.talk_root()
+            let pick = if is_drive(root) { hunt_pick(s.media.hunt.near, root, s.media.hunt.own, true) } else { "" }
+            if !pick.is_empty() { s.hunt_got(path_under(root, pick.replace("\\", "/"))); return }
+            if !s.media.hunt.git_hit.is_empty() { let to = s.media.hunt.git_hit.clone(); s.hunt_got(to); return }
+            if bare { for d in s.media.hunt.gits { if s.media.hunt.left.len() < 4 { s.media.hunt.left.push(d.clone()) } } }
+        } else { s.hunt_got(""); return }
+    }
+}
+
+/// The connection went: nothing will answer, so the link is taken at its word.
+pub fn App.hunt_lost(mut s: App) { if s.media.hunt.n > 0 && !s.media.hunt.done { s.hunt_got("") } }
+
+priv fn App.hunt_got(mut s: App, path: str) {
+    s.media.hunt.found = path.clone()
+    s.media.hunt.done = true
+    if !s.media.hunt.act.is_empty() { s.hunt_ends() }
+}
+
+/// Does what was asked for. What the reader opened beside the thread meanwhile wins.
+priv fn App.hunt_ends(mut s: App) {
+    let act = std.mem.replace(mut s.media.hunt.act, "")
+    if s.media.hunt.thread != s.open || (act == "media-link" && s.media.hunt.tab != s.hunt_tab()) { return }
+    let id = s.media.hunt.id.clone()
+    let line = file_spot(id).line
+    let to = if s.media.hunt.found.is_empty() { id } else if line > 0 { "${s.media.hunt.found}:$line" } else { s.media.hunt.found.clone() }
+    s.link_do(act, to)
+}

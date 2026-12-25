@@ -180,8 +180,93 @@ priv fn insights(t: str) -> str {
 
 // Code blocks
 
+/// The letters a file's name may hold outside brackets.
+priv fn fence_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128u8 || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '@' || c == '.' || c == '/' || c == '+' || c == '$' }
+
+/// Where a path's own names begin: after `/`, `~/`, or any `./` and `../`.
+priv fn fence_lead(w: str) -> u64 {
+    if w.starts_with("~/") { return 2 }
+    if w.starts_with("/") { return 1 }
+    let at: u64 = 0
+    loop { let rest: view str = w[at..w.len()]; if rest.starts_with("./") { at += 2 } else if rest.starts_with("../") { at += 3 } else { break } }
+    at
+}
+
+/// Whether a word is a path to a file with an ending. Brackets pair up, and a price or a signed number is no name.
+priv fn fence_file(w: str) -> bool {
+    let dot = w.rfind(".") ?? return false
+    if dot + 1 >= w.len() { return false }
+    for i in dot + 1..w.len() { let c = w.byte(i); if c >= 128u8 || c == '_' || !fence_char(c) || c == '-' || c == '@' || c == '/' || c == '+' || c == '$' { return false } }
+    let at = fence_lead(w)
+    if at >= dot { return false }
+    let first = w.byte(at)
+    if first == '/' || first == '-' { return false }
+    if first == '.' { let c = w.byte(at + 1); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128u8) || (w.find_from("/", at) ?? w.len()) == w.len() { return false } }
+    if first == '+' || first == '$' {
+        let i = at + 1
+        if w.byte(i) == '$' { i += 1 }
+        let from = i
+        while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' { i += 1 }
+        if i > from && i + 1 < w.len() && w.byte(i) == '.' && w.byte(i + 1) >= '0' && w.byte(i + 1) <= '9' { return false }
+    }
+    while at < dot {
+        let c = w.byte(at)
+        if fence_char(c) { at += 1; continue }
+        let two = w[at..w.len()].starts_with("[[")
+        let shut = if two { "]]" } else if c == '[' { "]" } else if c == '(' { ")" } else { return false }
+        let from = at + shut.len()
+        let end = w.find_from(shut, from) ?? return false
+        if end == from || end >= dot { return false }
+        for i in from..end { if !fence_char(w.byte(i)) { return false } }
+        at = end + shut.len()
+    }
+    true
+}
+
+/// Whether a word is a file such as `.env`.
+priv fn fence_dotfile(w: str) -> bool {
+    let at = fence_lead(w)
+    if at + 1 >= w.len() || w.byte(at) != '.' { return false }
+    for i in at + 1..w.len() { let c = w.byte(i); if !fence_char(c) || c == '/' || c == '@' || c == '+' || c == '$' || (i == at + 1 && (c == '.' || c == '-' || c == '_' || (c >= '0' && c <= '9'))) { return false } }
+    true
+}
+
+/// A path of Windows with `/` between its folders and without its drive.
+priv fn fence_path(w: str) -> str {
+    if w.starts_with("\\") { return w.clone() }
+    let p = w.replace("\\", "/")
+    if p.len() > 2 && p.byte(1) == ':' && p.byte(2) == '/' && p.byte(0) < 128u8 && ((p.byte(0) >= 'a' && p.byte(0) <= 'z') || (p.byte(0) >= 'A' && p.byte(0) <= 'Z')) { p[2..p.len()].clone() } else { p }
+}
+
+/// `C:\Program`, `src\My` or `\\server\share`, but not an option such as `regex=\d`.
+priv fn fence_windows(w: str) -> bool {
+    if w.starts_with("\\\\") { return true }
+    if fence_path(w).len() + 2 == w.len() { return true }
+    let end = w.find("\\") ?? return false
+    if end == 0 { return false }
+    for i in 0..end { let c = w.byte(i); if !(fence_char(c) || c == '~' || c == '(' || c == ')' || c == '[' || c == ']') { return false } }
+    true
+}
+
+/// Markdown reads `\_` as `_`. A word that keeps a `\` after that is a path of Windows and stays as it was written.
+priv fn fence_word(w: str) -> str {
+    if !w.contains("\\") { return w.clone() }
+    let out = std.bytes.Bytes.with_capacity(w.len())
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        if c == '\\' && i + 1 < w.len() && w.byte(i + 1) < 128u8 && w.byte(i + 1) > 32u8 && !path_wordy(w.byte(i + 1)) { i += 1 }
+        out.push_byte(w.byte(i)); i += 1
+    }
+    let read = out.to_str() ?? w.clone()
+    if read.contains("\\") && !w.contains("\\\\") { w.clone() } else { read }
+}
+priv fn path_wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
 /// The name of a file a code block gives after its language: `title="a b.ts"`, `file=a.ts` or a bare `src/a.ts`.
-pub fn fence_title(info: str) -> str {
+pub fn fence_title(typed: str) -> str {
+    let words = [fence_word(w) for w in typed.replace("\t", " ").split(" ")]
+    let info = std.text.join(words, " ")
     let low = low_ascii(info)
     for key in ["title=", "filename=", "file="] {
         let at = low.find(key) ?? continue
@@ -192,18 +277,12 @@ pub fn fence_title(info: str) -> str {
         if mark == "\"" || mark == "'" { let end = rest.find_from(mark, 1) ?? continue; let name = rest[1..end].trim(); if name.is_empty() { continue }; return name }
         return rest[0..rest.find(" ") ?? rest.len()].clone()
     }
-    for word in info.split(" ") {
-        let dot = word.rfind(".") ?? continue
-        if dot == 0 || dot + 1 == word.len() || word.starts_with("-") { continue }
-        let fits = true
-        for i in 0..word.len() {
-            let c = word.byte(i)
-            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-            if i > dot { if !(plain || (c >= '0' && c <= '9')) { fits = false } }
-            else if !(plain || c >= 128u8 || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '@' || c == '.' || c == '/' || c == '+' || c == '[' || c == ']' || c == '(' || c == ')' || c == '~') { fits = false }
-        }
-        if fits { return word.clone() }
-    }
+    // What follows a path of Windows and holds a `\` is the rest of one with spaces.
+    let list: Vec<str> = []
+    let inside = false
+    for w in words { if !(inside && w.contains("\\")) { list.push(w.clone()) }; if !inside { inside = fence_windows(w) } }
+    for w in list { if fence_file(fence_path(w)) { return w.clone() } }
+    for w in list { if fence_dotfile(fence_path(w)) { return w.clone() } }
     ""
 }
 
@@ -228,7 +307,7 @@ priv fn keep_titles(t: str) -> str {
         let title = if gap < info.len() { fence_title(info[gap + 1..info.len()].clone()) } else { "" }
         if title.is_empty() { out.push(l.clone()); continue }
         let head = l.find(mark) ?? 0
-        out.push("${l[0..head]}$fence${info[0..gap]}\u{E004}${title.replace(" ", "\u{E005}")}")
+        out.push("${l[0..head]}$fence${info[0..gap]}\u{E004}${title.replace("\\", "\\\\").replace(" ", "\u{E005}")}")
     }
     // A diagram that is still being written is shown as code.
     if !fence.is_empty() && lower(out[last]).contains("mermaid") { out[last] = "${out[last].trim_end()}${if out[last].contains("\u{E004}") { "" } else { "\u{E004}" }}$OPEN_FENCE" }

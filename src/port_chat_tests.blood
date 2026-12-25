@@ -114,3 +114,96 @@ test "a download from another machine answers at once" {
     s.event("media-did", "file", "1")
     assert s.pages.work.said.is_empty()
 }
+
+test "an address of a file is a link, and a path with a star is not" {
+    let html = paths_in("see file:///Users/me/a%20b.md, or file:///srv/x/c.md:3.")
+    assert html.contains("data-id=\"/Users/me/a b.md\"") && html.contains("data-id=\"/srv/x/c.md:3\"") && html.contains("data-markdown-copy=\"file:///Users/me/a%20b.md\"") && html.ends_with(".") && html.starts_with("see <a")
+    let two = paths_in("file:///home/u/a.md,file:///home/u/b.md")
+    assert two.contains("data-id=\"/home/u/a.md\"") && two.contains("data-id=\"/home/u/b.md\"")
+    for t in ["see file:////host/share/a.md now", "see file://host/share/a.md now", "file:///C:/a/b.md", "see /tmp/*.log now", "file:///", "file:", "/", "a,/"] { assert paths_in(t) == t }
+    assert paths_in("see /tmp/a%20b.md").contains("data-id=\"/tmp/a%20b.md\"")
+    assert code_file("logs/*.log") is .None && code_file("./src/**/*.ts") is .None && code_file("/tmp/*.log") is .None && code_file("src/a.ts") is .Some(_)
+    let said = render_reply("see file:///Users/me/a.md now", "see file:///Users/me/a.md now")
+    assert said.contains("data-act=\"media-link\"") && said.contains("data-id=\"/Users/me/a.md\"")
+}
+
+test "code from Windows says its file above it" {
+    assert fence_title("C:\\repo\\src\\App.tsx {1,3}") == "C:\\repo\\src\\App.tsx" && fence_title("src\\My.ts") == "src\\My.ts"
+    assert fence_title("C:\\repo\\.env") == "C:\\repo\\.env" && fence_title("C:/repo/a.ts") == "C:/repo/a.ts" && fence_title(".env") == ".env" && fence_title("app/.env.local") == "app/.env.local"
+    assert fence_title("regex=\\d").is_empty() && fence_title("C:\\Program Files\\app.ts").is_empty() && fence_title("a\\_b.ts") == "a_b.ts"
+    assert fence_title(".NET app.cs") == "app.cs" && fence_title("$$postId.tsx") == "$$postId.tsx" && fence_title("(Next.js 15) [Node.js 22] +1.5 $$1.5M app/page.tsx") == "app/page.tsx" && fence_title("... metadata").is_empty()
+    assert fence_title("app/[[slug]]/(shop)/page.tsx") == "app/[[slug]]/(shop)/page.tsx" && fence_title(".github/workflows/ci.yml") == ".github/workflows/ci.yml" && fence_title("[a.ts").is_empty()
+    let t = "```env C:\\repo\\.env\nA=1\n```"
+    assert render_reply(t, t).contains("C:\\repo\\.env")
+}
+
+test "the folders an agent went to are read from its commands" {
+    assert hunt_dirs("cd /tmp/one && ls; cd -- '/tmp/two b' || cd -P /tmp/three", false, 0) == ["/tmp/one", "'/tmp/two b'", "/tmp/three"]
+    assert hunt_dirs("echo \"cd /a\" # cd /b\n(cd ~/c)", false, 0) == ["~/c"]
+    assert hunt_dirs("/bin/zsh -lc 'cd /tmp/one && git status'", false, 0) == ["/tmp/one"] && hunt_dirs("bash -- -c 'cd /x'", false, 0).is_empty()
+    assert hunt_dirs("cat <<EOF\ncd /a\nEOF", false, 0).is_empty() && hunt_dirs("cd -", false, 0).is_empty() && hunt_dirs("cd", false, 0) == ["~"]
+    assert hunt_dirs("A=1 git -c x.y=z -C /a -C /b --no-pager log -C /c", true, 0) == ["/b"] && hunt_dirs("git log -C /c; sh -c \"git -C /d diff\"", true, 0) == ["/d"]
+    assert hunt_dir("'/tmp/two b/'", "/r") == "/tmp/two b" && hunt_dir("~/c", "/Users/me/x") == "/Users/me/c" && hunt_dir("~", "/srv/x").is_empty()
+    for w in ["src", "$$HOME/a", "/tmp/*", "//host/a", "", "\""] { assert hunt_dir(w, "/Users/me").is_empty() }
+}
+
+test "a shortened path names the one file that ends like it" {
+    let files: Vec<str> = ["apps/web/src/cloud/http.ts", "apps/web/Http.ts", "lib/util.ts"]
+    assert hunt_pick("cloud/http.ts", "/r/boat", files, false) == "apps/web/src/cloud/http.ts" && hunt_pick("util.ts", "/r/boat", files, false) == "lib/util.ts"
+    assert hunt_pick("boat/lib/util.ts", "/r/boat", files, false) == "lib/util.ts" && hunt_pick("Cloud/http.ts", "/r/boat", files, false).is_empty()
+    assert hunt_pick("Cloud/http.ts", "C:\\r", files, true) == "apps/web/src/cloud/http.ts" && hunt_pick("http.ts", "/r", files, false) == "apps/web/src/cloud/http.ts"
+    assert path_under("/r/boat", "../a/./b.ts") == "/r/a/b.ts" && path_under("C:\\r", "a/b.ts") == "C:\\r/a/b.ts"
+}
+
+priv fn pc_ran(input: str) -> Item { Item { id: "c", run: "r", kind: "command_execution", title: "", text: "", input: input.clone(), output: "", status: "completed", request: "", live: false, order: 0, at: 1, end: 2, drawn: 0 } }
+
+test "a link opens the file where the agent worked when the project has none" {
+    let s = app_thread(SMALL_CALL)?
+    let root = s.talk_root()
+    s.shell = 1
+    s.items = [pc_ran("cd /tmp/old && ls"), pc_ran("git -C /tmp/repo log; cd /tmp/new"), Item { id: "said", kind: "assistant_message", ..pc_ran("") }, pc_ran("cd /tmp/later")]
+    s.event("media-reply", "said", "")
+    s.event("media-link", "src/a.ts:7", "")
+    let asked = app_out(mut s)
+    assert asked.contains("filesystem.getMetadata") && asked.contains("$root/src/a.ts") && !asked.contains("/tmp/later")
+    assert (asked.find("/tmp/new/src/a.ts") ?? 9999999) < (asked.find("/tmp/old/src/a.ts") ?? 0) && (asked.find("/tmp/old/src/a.ts") ?? 9999999) < (asked.find("/tmp/repo/src/a.ts") ?? 0)
+    s.hunt_told("${HUNT_ASK}1", "{\"entries\":[null,null,{\"kind\":\"file\"},{\"kind\":\"file\"}]}")
+    assert app_out(mut s).contains("projects.searchEntries")
+    s.hunt_told("${HUNT_ASK}1", "{\"entries\":[]}")
+    assert s.media.hunt.done && s.media.hunt.found == "/tmp/old/src/a.ts" && s.panel.sides[s.side()].tabs.any { t => t.contains("/tmp/old/src/a.ts") }
+    // One that is there opens as it is written, and so does every one when the server cannot say.
+    s.event("media-link", "src/b.ts", "")
+    s.hunt_told("${HUNT_ASK}2", "{\"entries\":[{\"kind\":\"file\"},null,null,null]}")
+    assert s.panel.sides[s.side()].tab == "file:src/b.ts"
+    s.event("media-link", "src/c.ts", "")
+    s.hunt_told("${HUNT_ASK}3", "")
+    assert s.panel.sides[s.side()].tab == "file:src/c.ts"
+    // A folder only Git ran in comes last.
+    s.event("media-link", "src/d.ts", "")
+    s.hunt_told("${HUNT_ASK}4", "{\"entries\":[null,null,null,{\"kind\":\"file\"}]}")
+    s.hunt_told("${HUNT_ASK}4", "{\"entries\":[]}")
+    assert s.media.hunt.found == "/tmp/repo/src/d.ts"
+    // What the reader opened meanwhile wins.
+    s.event("media-link", "src/e.ts", "")
+    s.panel_show("files")
+    s.hunt_told("${HUNT_ASK}5", "{\"entries\":[{\"kind\":\"file\"}]}")
+    assert s.panel.sides[s.side()].tab == "files"
+    // The menu starts to look, and what is chosen in it takes what was found.
+    s.event("menu-media-link", "src/f.ts", "")
+    s.hunt_told("${HUNT_ASK}6", "{\"entries\":[null,{\"kind\":\"file\"},null,null]}")
+    s.hunt_told("${HUNT_ASK}6", "{\"entries\":[]}")
+    let _ = app_out(mut s)
+    s.event("media-link-path", "src/f.ts", "")
+    assert app_out(mut s).contains("/tmp/new/src/f.ts") && s.media.menu.is_empty()
+    // Without a connection nothing waits.
+    s.event("media-link", "src/g.ts", "")
+    s.files_lost()
+    assert s.panel.sides[s.side()].tab == "file:src/g.ts"
+}
+
+test "a command behind a small wrapper is called by its own name" {
+    assert cmd_program("stdbuf -oL -e 0 cargo test") == "cargo" && cmd_program("stdbuf --output=L make") == "make" && cmd_program("setsid -fw node a.js") == "node"
+    assert cmd_program("caffeinate -dis pnpm build") == "pnpm" && cmd_program("caffeinate -dt 30 pnpm build") == "pnpm" && cmd_program("caffeinate -t30 -- go run .") == "go"
+    assert cmd_program("ionice -c2 -n 7 rsync a b") == "rsync" && cmd_program("ionice -tc 3 rsync a b") == "rsync" && cmd_program("ionice --class=idle rsync a b") == "rsync"
+    assert cmd_program("caffeinate -x pnpm build") == "caffeinate" && cmd_program("stdbuf") == "stdbuf" && cmd_program("setsid --") == "setsid" && cmd_program("stdbuf -é cargo") == "stdbuf"
+}
