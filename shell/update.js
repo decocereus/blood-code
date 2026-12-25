@@ -1,11 +1,13 @@
 // Updates: what this device may do on each machine, and the desktop app's own update. What it means is decided in src/update*.blood.
-import { extra } from './main.js'; import { apiAt } from './link.js'
+import { extra, hello } from './main.js'; import { apiAt } from './link.js'
 const app = window.bloodCode, bridge = window.desktopBridge, KEPT = 'blood:updated', words = e => e?.message || String(e ?? ''), not = (title, why, else_) => app.event('up-app-not', '', `${title}: ${why || else_}`)
 extra['up-may'] = async raw => {
   const id = raw.split('\t')[0]
   try { const r = await apiAt(id, '/api/auth/session'), s = await r.json(); app.event('up-may', raw, (s.permissions ?? s.scopes ?? []).join()); if (s.authenticated && s.permissions) app.event('life-grants', id, s.permissions.join()) } catch { app.event('up-may-fail', raw, '') }
 }
-const tell = s => { if (s) app.event('up-app', '', JSON.stringify(s)) }
+let last
+const tell = s => { if (s) { last = s; app.event('up-app', '', JSON.stringify(s)) } }
+hello.push(() => tell(last))
 // An app can refuse to restart after it said yes; it then says so as a later state. When it works, this page is gone.
 const install = async (to, said) => {
   const was = bridge.onUpdateState?.bind(bridge); let off; const later = new Promise(r => { off = was?.(s => { if (s.errorContext === 'install') r(s) }) })
