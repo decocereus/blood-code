@@ -138,7 +138,7 @@ const peekShow = html => {
   peek.style.cssText = `left:0;top:0;width:max-content;max-width:${innerWidth - 2 * pad}px;--available-width:${innerWidth - 2 * pad}px;--available-height:${side === 'right' ? innerHeight - 2 * pad : side.startsWith('bottom') ? innerHeight - a.bottom - 4 - pad : a.top - 4 - pad}px`; peek.innerHTML = html
   const box = peek.firstElementChild, w = box.offsetWidth, h = box.offsetHeight
   let x = a.left + (a.width - w) / 2, y
-  if (side === 'left') { x = a.left - 4 - w; y = a.top + (a.height - h) / 2 }
+  if (side === 'left') { x = a.left - (+e.dataset.workGap || 4) - w; y = a.top + (a.height - h) / 2 }
   else if (side === 'right') { x = a.right; y = a.top + h > innerHeight - pad ? a.bottom - h : a.top }
   else {
     if (side.endsWith('-start')) x = a.left + w > innerWidth - pad ? a.right - w : a.left
@@ -313,4 +313,4 @@ extra.workStarIdle = ms => {
   }
   arm()
 }
-const recall = () => { for (const key of ['t3.pullRequests.preferences', 't3.pullRequests.savedViews', 't3.issues.preferences', 't3.issues.savedViews', 't3code:issue-panel-width', 't3code.linkedPullRequestsSort', 't3code:pull-request-comment-filter:v1', 't3code:pull-request-panel-width', 't3code.pullRequestFileTreeOpen', 't3code.diffHideTestFiles', 't3code:diff-file-tree-width', 't3code:pull-request-merge-method', 't3code:github-star-prompt:sent', 't3code:github-star-prompt:dismissed']) { const v = localStorage.getItem(key); if (v) app.event('work-kept', key, v) }; app.event('work-kept') }; recall(); hello.push(recall)
+const recall = () => { for (const key of ['t3.pullRequests.preferences', 't3.pullRequests.savedViews', 't3.issues.preferences', 't3.issues.savedViews', 't3code:issue-panel-width', 't3code.linkedPullRequestsSort', 't3code:pull-request-comment-filter:v1', 't3code:pull-request-comment-order:v1', 't3code:pull-request-panel-width', 't3code.pullRequestFileTreeOpen', 't3code.diffHideTestFiles', 't3code:diff-file-tree-width', 't3code:pull-request-merge-method', 't3code:github-star-prompt:sent', 't3code:github-star-prompt:dismissed']) { const v = localStorage.getItem(key); if (v) app.event('work-kept', key, v) }; app.event('work-kept') }; recall(); hello.push(recall)
