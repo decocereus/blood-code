@@ -1,5 +1,5 @@
 // The card beside a conversation: how much of it fits, its right click, and moving its blocks. What it shows is in src/chat_card.blood.
-import { extra, hello } from './main.js'
+import { extra, hello, brings } from './main.js'
 const app = window.bloodCode, card = () => document.querySelector('[data-thread-details-card]')
 // Lists that grow scroll inside the card. Counted, they would fold the rest away as soon as the reader asks for more.
 const LISTS = '[data-card=Lineage],[data-card="Side chats"],[data-card=Automations],[data-thread-details-pr-list],[data-thread-details-issue-list],[data-thread-details-server-overflow],[data-thread-details-repository-overflow],[data-thread-details-task-list]'
@@ -17,6 +17,7 @@ const touchesCard = records => {
   let was
   for (const m of records) {
     const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
+    if (m.type === 'childList' && brings(m, CARD_HOST)) return true
     if (!el || (el === was && m.type === 'childList')) continue
     was = el
     if (m.type === 'attributes') { if (el.closest?.('[data-thread-details-card]')) return true; continue }

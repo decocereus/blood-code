@@ -51,7 +51,7 @@ new MutationObserver(all => { if (within(all, '[data-r=layer]')) { document.quer
 document.addEventListener('scroll', e => { if (e.target.matches?.(LISTS)) faded(e.target) }, true)
 document.addEventListener('click', e => { const b = e.target.closest?.('[data-act=new][aria-label="New thread"]'); if (b) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-new', e.shiftKey ? 'here' : '') } }, true)
 // The filter closed with a key gives the focus back to its button.
-document.addEventListener('keydown', e => { if (!['Escape', 'Enter'].includes(e.key) || e.target.dataset?.input !== 'menus-find' || !document.querySelector('[data-r=layer] [data-act=menus-scope]')) return; setTimeout(() => { if (!document.querySelector('[data-r=layer]')?.firstElementChild) document.querySelector('[data-act=menu-scope]')?.focus() }, 30) }, true)
+document.addEventListener('keydown', e => { if (!['Escape', 'Enter'].includes(e.key) || e.target.dataset?.input !== 'menus-find' || !document.querySelector('[data-r=layer] [data-act=menus-scope]')) return; setTimeout(() => { if (!app.place('layer')?.firstElementChild) document.querySelector('[data-act=menu-scope]')?.focus() }, 30) }, true)
 // A right click beside the title above a conversation opens the title's menu at the pointer.
 document.addEventListener('contextmenu', e => { if (e.defaultPrevented || !e.target.closest?.('[data-r=crumb]') || e.target.matches('input')) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-title-at') })
 // A double click on a row or on the open thread's title renames it.

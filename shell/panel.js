@@ -1,5 +1,5 @@
 // What the panel needs from the browser: shadow roots for T3's diff and tree styles, sizes, scrolling and drags. Decisions are in src/panel*.blood.
-import { extra, hello } from './main.js'
+import { aside, extra, hello } from './main.js'
 import { lay } from './panel_pen.js'
 import { drawn } from './panel_note.js'
 import './panel_look.js'
@@ -107,9 +107,8 @@ Object.assign(extra, {
   'panel-save': v => { const at = v.indexOf('\n'); save(v.slice(0, at), new Blob([v.slice(at + 1)])) },
   'panel-fetch': async v => { const at = v.indexOf('\n'); try { const r = await fetch(v.slice(at + 1)); if (!r.ok) throw 0; save(v.slice(0, at), await r.blob()) } catch { app.event('panel-file-unsaved') } },
   // After a terminal was drawn: watch its size, and stay at the end unless the reader went up.
-  'panel-term-drawn': v => { const w = find(`[data-watch="panel-term:${v.slice(1)}"]`); if (!w) return
-    w.closest('[data-term]')?.addEventListener('wheel', termWheel, { passive: false })
-    if (!watched.has(w)) { watched.add(w); sizes.observe(w) } if (v[0] === '+') { w.pin = true; w.scrollTop = w.scrollHeight } },
+  'panel-term-drawn': v => { const w = aside(`[data-watch="panel-term:${v.slice(1)}"]`); if (!w) return
+    if (!watched.has(w)) { watched.add(w); sizes.observe(w); w.closest('[data-term]')?.addEventListener('wheel', termWheel, { passive: false }) } if (v[0] === '+') { w.pin = true; w.scrollTop = w.scrollHeight } },
   'panel-term-later': v => { const [ms, about, id] = v.split(' '); setTimeout(() => app.event('panel-term-waited', id, about), +ms) },
   'panel-term-next': () => requestAnimationFrame(() => app.event('panel-term-tick')),
   'panel-top': v => { const [name, y] = v.split(' '), w = deep(`[data-watch="${name}"]`); if (w) w.scrollTop = +y },
@@ -223,7 +222,7 @@ document.addEventListener('keydown', e => {
 app.event('panel-server', '', window.bloodCodeServer ?? '')
 const recall = () => { const last = localStorage.getItem('blood:panel'); if (last) app.event('panel-last', '', last); if (popped) app.event('pop-bare') }; recall(); hello.push(recall)
 // Over the page, the panel closes with Escape unless something inside it used the key.
-document.addEventListener('keydown', e => { if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || !find('[data-panel-sheet]')?.getClientRects().length || find('[data-r=layer]')?.childElementCount) return; e.preventDefault(); app.event('panel-toggle') })
+document.addEventListener('keydown', e => { if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || !find('[data-panel-sheet]')?.getClientRects().length || app.place('layer')?.childElementCount) return; e.preventDefault(); app.event('panel-toggle') })
 // The edge of a list of files also moves with the arrow keys, 16px at a time, and to its ends.
 document.addEventListener('keydown', e => {
   const pane = e.target.closest?.('[data-drag=panel-pane]'); if (!pane || e.altKey || e.ctrlKey || e.metaKey) return; const box = pane.parentElement, now = box.getBoundingClientRect().width, most = Math.max(160, Math.min(560, box.parentElement.clientWidth - 256))

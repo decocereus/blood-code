@@ -143,3 +143,137 @@ test "items join in order, also when some are already here or belong in between"
     s.items_join([says_at("b", 3)?, says_at("a", 1)?, says_at("z", 9)?])
     assert joined([i.id.clone() for i in s.items], " ") == "a b c z"
 }
+
+test "one more turn while the reader scrolls up draws what the whole page would, so that a full drawing after it changes nothing" {
+    let s = win_with("")?
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.event("open", "t", "")
+    for k in 0..90 { s.put_item(read_item(std.json.Cursor.new("{\"id\":\"m$k\",\"type\":\"user_message\",\"text\":\"Message $k\",\"ordinal\":$k}"))?) }
+    s.event("room", "", "900 700")
+    assert s.first_item() == 76
+    let _ = win_told(mut s)
+    s.event("talk-older", "", "1")
+    assert s.first_item() == 71
+    let said = win_told(mut s)
+    assert said.contains("Message 71") && said.contains("talk-stay") && !said.contains("Message 70")
+    // Whatever a full drawing adds would be missing until something else happened.
+    s.aside_dirty = true
+    s.rows_dirty = true
+    s.render()
+    assert !win_told(mut s).contains("Message")
+}
+
+/// A thread with a finished turn and one that has run through `parts` rounds of a few words and a command.
+priv fn win_long(parts: u64) -> App fails { std.json.Bad } {
+    let s = win_with("")?
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.event("open", "t", "")
+    s.event("room", "", "900 700")
+    s.runs.push(Run { id: "r1", status: "completed", started: 100, finished: 200 })
+    s.runs.push(Run { id: "r2", status: "running", started: 300, finished: 0 })
+    let n: u64 = 0
+    for (run, rounds) in [("r1", 1u64), ("r2", parts)] {
+        s.put_item(read_item(std.json.Cursor.new("{\"id\":\"ask-$run\",\"type\":\"user_message\",\"runId\":\"$run\",\"text\":\"Question $run\",\"ordinal\":$n}"))?)
+        n += 1
+        for k in 0..rounds {
+            s.put_item(read_item(std.json.Cursor.new("{\"id\":\"say-$run-$k\",\"type\":\"assistant_message\",\"runId\":\"$run\",\"text\":\"Words $run-$k.\",\"ordinal\":$n}"))?)
+            s.put_item(read_item(std.json.Cursor.new("{\"id\":\"run-$run-$k\",\"type\":\"command_execution\",\"runId\":\"$run\",\"input\":\"make $k\",\"status\":\"completed\",\"ordinal\":${n + 1}}"))?)
+            n += 2
+        }
+    }
+    s.rows_dirty = true
+    s.render()
+    s
+}
+
+test "of a turn that runs for hours only the end is drawn when its thread opens, and scrolling up brings all of it" {
+    let s = win_long(500)?
+    let said = win_told(mut s)
+    assert said.contains("Words r2-499.") && !said.contains("Words r2-300.") && !said.contains("Question r1")
+    let drawn = s.rows().len()
+    assert drawn < 80
+    // It starts with words, never in the middle of a row of commands.
+    assert s.items[s.first_item()].kind == "assistant_message"
+    let first = s.first_item()
+    s.event("talk-older", "", "1")
+    assert s.first_item() < first && s.first_item() + 40 > first
+    let steps: u64 = 0
+    while s.first_item() > 0 && steps < 200 { s.event("talk-older", "", ""); steps += 1 }
+    assert s.first_item() == 0 && s.talk.cut.is_empty() && s.rows()[0].id.contains("ask-r1")
+}
+
+test "a turn that is not long is drawn whole, and a tall window asks for more only when there is more" {
+    let s = win_long(5)?
+    assert s.first_item() == 0 && s.talk.cut.is_empty()
+    let _ = win_told(mut s)
+    s.event("talk-older", "", "fill")
+    assert win_told(mut s).is_empty()
+    let l = win_long(500)?
+    let first = l.first_item()
+    l.event("talk-older", "", "fill")
+    assert l.first_item() < first
+}
+
+test "the map keeps the turns that are not drawn, says which one is in view, and goes to them" {
+    let s = win_long(500)?
+    assert s.stops().len() == 2
+    // The page shows no message of the reader: what is in view is the end of the last turn.
+    s.event("talk-seen", "", "-1 -1 0 60 100 -1 1")
+    assert s.talk.seen_from == 1 && s.talk.seen_to == 1 && s.talk.small.map.now == 1
+    let _ = win_told(mut s)
+    s.event("talk-goto", "", "0")
+    assert s.first_item() == 0
+    let said = win_told(mut s)
+    assert said.contains("talk-goto") && said.contains("Question r1") && said.contains("talk-stay")
+    s.event("talk-seen", "", "0 1 0 60 100 0 1")
+    assert s.talk.seen_from == 0 && s.talk.small.map.now == 0
+}
+
+test "going to a message that is not drawn draws it" {
+    let s = win_long(500)?
+    assert s.first_item() > 0
+    assert s.unhide("say-r2-3")
+    assert s.first_item() == 0
+}
+
+test "while the reader stays at the end what went far out of view is left out again, and never while they read further up" {
+    let s = win_long(5)?
+    let n: u64 = 100
+    for k in 0..300 { s.put_item(read_item(std.json.Cursor.new("{\"id\":\"more-$k\",\"type\":\"assistant_message\",\"runId\":\"r2\",\"text\":\"More $k.\",\"ordinal\":${n + k}}"))?) }
+    s.event("talk-seen", "", "0 1 1 60 100 1 0")
+    s.tick(iso_ms("2026-12-23T08:01:30.000Z"), 0)
+    assert s.first_item() == 0
+    s.event("talk-seen", "", "0 1 0 60 100 1 1")
+    s.tick(iso_ms("2026-12-23T08:02:30.000Z"), 0)
+    assert s.first_item() > 100 && s.items[s.items.len() - 1].id == "more-299"
+}
+
+test "an older part of a long turn comes on the page a little at a time as well" {
+    let s = win_long(5)?
+    s.window_thread(std.json.Cursor.new(std.bytes.of_str("{\"hasMoreHistory\":true,\"historyCursor\":\"c1\"}")))?
+    let drawn = s.rows().len()
+    let part = joined(["{\"visibility\":\"local\",\"item\":{\"id\":\"early-$k\",\"type\":\"assistant_message\",\"runId\":\"r2\",\"text\":\"Early $k.\",\"ordinal\":${k.to_i64() - 1000}}}" for k in 0..60u64], ",")
+    s.event("talk-older", "", "")
+    assert s.window.loading
+    s.window_came("t", "{\"items\":[$part],\"nextCursor\":\"\",\"hasMoreHistory\":false}")?
+    s.render()
+    assert !s.window.loading && s.rows().len() > drawn && s.rows().len() < drawn + 20
+    assert s.items[s.first_item()].id.starts_with("early-")
+    let steps: u64 = 0
+    while s.first_item() > 0 && steps < 50 { s.event("talk-older", "", ""); steps += 1 }
+    assert s.items[s.first_item()].id == "early-0"
+}
+
+test "messages that wait do not take the place of what the thread shows when it opens" {
+    let s = win_long(500)?
+    let n = s.rows().len()
+    for k in 0..30 {
+        s.runs.push(Run { id: "q$k", status: "queued", started: 0, finished: 0 })
+        s.talk.queue.push(Waiting { run: "q$k", item: "w$k", at: 1, place: 1 })
+        s.put_item(read_item(std.json.Cursor.new("{\"id\":\"w$k\",\"type\":\"user_message\",\"runId\":\"q$k\",\"text\":\"Later $k\",\"ordinal\":${5000 + k}}"))?)
+    }
+    s.talk.cut_new = true
+    s.rows_dirty = true
+    s.render()
+    assert s.rows().len() >= n
+}

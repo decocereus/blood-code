@@ -1,6 +1,6 @@
 // The keyboard's focus in open menus, which only a page can move. Which row is lit is decided in src/menus.blood and the areas beside it.
 import { extra } from './main.js'
-const app = window.bloodCode, find = s => document.querySelector(s), area = () => find('[data-r=layer]')
+const app = window.bloodCode, find = s => document.querySelector(s), area = () => app.place('layer')
 // How the last thing was asked for: '' by pointer, else the key that goes to a menu's first or last row, or "now" for a shortcut.
 let by = '', forced = '', asked = null, owed = null
 const open = []

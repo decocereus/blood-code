@@ -12,6 +12,8 @@ pub const STRUCK: u32 = 128u32
 pub const WIDE: u32 = 256u32
 pub const TAIL: u32 = 512u32
 priv const KEEP: u64 = 5000
+/// How many bytes a terminal reads in one frame. Programs print faster than anyone can look, and typing must not wait for them.
+priv const SLICE: u64 = 24000
 
 /// A cell whose letter carries accents holds this plus a place in `Screen.odd`.
 pub const ODD: u32 = 0x80000000u32
@@ -28,7 +30,7 @@ pub struct Strip { cells: Vec<Cell>, id: u64, html: str, stale: bool, on: bool }
 pub struct Anchor { row: u64, col: u64, pen: Cell, line: bool }
 
 pub struct Screen {
-    rows: u64, cols: u64, grid: Vec<Strip>, back: Vec<Strip>, other: Vec<Strip>, alt: bool
+    rows: u64, cols: u64, grid: Vec<Strip>, back: Vec<Strip>, other: Vec<Strip>, spare: Vec<Strip>, alt: bool
     row: u64, col: u64, full: bool, pen: Cell, saved: Anchor, main_at: Anchor, last: u32
     top: u64, bottom: u64, next: u64
     app_keys: bool, wrap: bool, origin: bool, insert: bool, shown: bool, bracket: bool, focus: bool, mouse: i64, sgr: bool, shape: i64
@@ -36,6 +38,10 @@ pub struct Screen {
     state: u8, nums: Vec<i64>, colon: Vec<bool>, mark: u8, mid: u8, text: std.bytes.Bytes
     replies: str, title: str, quiet: bool
     odd: Vec<str>, links: Vec<str>
+    /// What was printed and waits to be read, how many bytes that is, and how many were read since the last frame.
+    due: Vec<str>, due_len: u64, read: u64
+    /// The rows drawn last, each with the name its element has on the page, and how many names there were.
+    drawn: Vec<(u64, u64)>, named: u64
 }
 
 @inline
@@ -44,16 +50,31 @@ pub fn Cell.blank() -> Cell { Cell { ch: 32u32, fg: 0u32, bg: 0u32, attr: 0u32, 
 pub fn Screen.new(rows: u64, cols: u64) -> Screen {
     let p = Anchor { row: 0, col: 0, pen: Cell.blank(), line: false }
     let s = Screen {
-        rows: rows, cols: cols, grid: [], back: [], other: [], alt: false
+        rows: rows, cols: cols, grid: [], back: [], other: [], spare: [], alt: false
         row: 0, col: 0, full: false, pen: Cell.blank(), saved: p, main_at: p, last: 32u32
         top: 0, bottom: rows - 1, next: 0
         app_keys: false, wrap: true, origin: false, insert: false, shown: true, bracket: false, focus: false, mouse: 0, sgr: false, shape: 0
         line0: false, line1: false, shift: false
         state: 0, nums: [], colon: [], mark: 0, mid: 0, text: std.bytes.Bytes.new()
-        replies: "", title: "", quiet: false, odd: [], links: []
+        replies: "", title: "", quiet: false, odd: [], links: [], due: [], due_len: 0, read: 0, drawn: [], named: 0
     }
     for _ in 0..rows { let r = s.fresh_row(); s.grid.push(move r) }
     s
+}
+
+/// What the elements of these rows are called. A row keeps its element while it scrolls. When a flood left none of the rows drawn before,
+/// the new ones take over their elements in place, which costs the page far less than new elements for all of them.
+pub fn Screen.names(mut s: Screen, ids: Vec<u64>) -> Vec<u64> {
+    let was: Map<u64, u64> = Map.new()
+    for (id, name) in s.drawn { let _ = was.insert(id, name) }
+    let stays = ids.any { id => was.contains(id) }
+    let now: Vec<(u64, u64)> = []
+    for j in 0..ids.len() {
+        let name = if was.lookup(ids[j]) is .Some(k) { k } else if !stays && j < s.drawn.len() { s.drawn[j].1 } else { s.named += 1; s.named }
+        now.push((ids[j], name))
+    }
+    s.drawn = move now
+    [n.1 for n in s.drawn]
 }
 
 /// An empty cell in the colour that erasing leaves behind.
@@ -105,11 +126,67 @@ priv fn line_drawing(c: u32) -> u32 {
 
 // Reading
 
+/// Reads all of `t`, and before it what still waited.
 pub fn Screen.feed(mut s: Screen, t: str) {
+    if !s.due.is_empty() {
+        let late = std.mem.replace(mut s.due, [])
+        s.due_len = 0
+        for x in late { s.feed_part(x) }
+    }
+    s.feed_part(t)
+}
+
+/// The part of `t` that can be read in this frame. The rest waits for `next_due`.
+pub fn Screen.now_of(mut s: Screen, t: str) -> str {
+    if s.due.is_empty() && s.read + t.len() <= SLICE { s.read += t.len(); return t.clone() }
+    s.due_len += t.len()
+    s.due.push(t.clone())
+    // Nobody looks at a page that draws no frames, so nothing piles up there for ever.
+    if s.due_len > 4000000 { let all = joined(s.due, ""); s.due = []; s.due_len = 0; return all }
+    ""
+}
+
+/// What this frame has time to read of what waits: more when much does, so that it never falls far behind.
+pub fn Screen.next_due(mut s: Screen) -> str {
+    let most = if s.due_len / 16 > SLICE { s.due_len / 16 } else { SLICE }
+    if s.due.is_empty() || s.read >= most { return "" }
+    most -= s.read
+    let h = std.bytes.Bytes.new()
+    let whole: u64 = 0
+    for x in s.due { if h.len() + x.len() > most { break }; h.push_str(x); whole += 1 }
+    let rest: Vec<str> = []
+    if whole < s.due.len() {
+        let x: view str = s.due[whole]
+        let cut = x.floor_char_boundary(most - h.len())
+        h.push_str(x[0..cut])
+        rest.push(x[cut..x.len()].clone())
+        for k in whole + 1..s.due.len() { rest.push(s.due[k].clone()) }
+    }
+    s.due = move rest
+    s.read += h.len()
+    s.due_len -= h.len()
+    h.to_str() ?? ""
+}
+
+/// Reads `t` at once, whatever still waits.
+pub fn Screen.feed_part(mut s: Screen, t: str) {
     let bytes: [u8] = t
     let i: u64 = 0
     let n = bytes.len()
     while i < n {
+        if s.state == 0 && !s.shift && !s.line0 && !s.insert && !s.full {
+            // Plain letters that fit on the line go straight into it: most of what is printed.
+            let (r, k, p) = (s.row, s.col, s.pen)
+            let from = i
+            while i < n && k + 1 < s.cols {
+                let b = bytes[i]
+                if b < 32 || b > 126 || s.grid[r].cells[k].attr & (WIDE | TAIL) != 0u32 { break }
+                s.grid[r].cells[k] = Cell { ch: b.to_u32(), fg: p.fg, bg: p.bg, attr: p.attr, link: p.link }
+                i += 1
+                k += 1
+            }
+            if i > from { s.col = k; s.last = bytes[i - 1].to_u32(); s.grid[r].stale = true; if i == n { break } }
+        }
         let b = bytes[i]
         let c: u32 = b.to_u32()
         i += 1
@@ -273,7 +350,7 @@ priv fn Screen.scroll_up(mut s: Screen, from: u64, times: u64) {
         let gone = s.grid.remove(from) ?? break
         if keep_back {
             s.back.push(move gone)
-            let r = s.fresh_row()
+            let r = if s.spare.is_empty() { s.fresh_row() } else { let old = s.spare.pop() ?? s.fresh_row(); s.recycle_row(mut old); old }
             s.grid.insert(s.bottom, move r) ?? {}
         } else {
             s.recycle_row(mut gone)
@@ -284,7 +361,8 @@ priv fn Screen.scroll_up(mut s: Screen, from: u64, times: u64) {
         let cut = s.back.len() - KEEP
         let old = std.mem.replace(mut s.back, [])
         let k: u64 = 0
-        for r in move old { if k >= cut { s.back.push(move r) }; k += 1 }
+        // The rows nobody can scroll to any more are written over by those that come next.
+        for r in move old { if k >= cut { s.back.push(move r) } else if s.spare.len() < 500 { s.spare.push(move r) }; k += 1 }
     }
 }
 

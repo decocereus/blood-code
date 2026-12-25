@@ -34,7 +34,7 @@ addEventListener('keydown', e => {
 document.addEventListener('scroll', e => { if (e.target.dataset?.themeField === 'json') { const p = e.target.previousElementSibling; if (p) { p.scrollTop = e.target.scrollTop; p.scrollLeft = e.target.scrollLeft } } }, true)
 document.addEventListener('error', e => { if (e.target.hasAttribute?.('data-vsx-icon')) { e.target.nextElementSibling.classList.remove('hidden'); e.target.style.display = 'none' } }, true)
 // Text that was put in by other means shows in the field unless the reader is typing there.
-new MutationObserver(() => { if (!here()) { stop?.abort(); stop = null; pack = null; return } for (const f of here().querySelectorAll('[data-theme-field]')) if (f !== document.activeElement && f.value !== f.defaultValue) f.value = f.defaultValue }).observe(find('[data-r=layer]') ?? document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['value'] })
+new MutationObserver(() => { if (!here()) { stop?.abort(); stop = null; pack = null; return } for (const f of here().querySelectorAll('[data-theme-field]')) if (f !== document.activeElement && f.value !== f.defaultValue) f.value = f.defaultValue }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['value'] })
 
 // Open VSX
 let ask = null, stop = null, pack = null

@@ -54,13 +54,13 @@ const seats = new Map()
 export const sit = socket => { here = seats.get(socket) ?? seats.get(new URL(socket).href) }
 const seat = (socket, how) => { seats.set(socket, how); return socket }
 export const base = () => here?.http ?? ''
-export async function request(path, body, method = 'POST', id = '') {
+export async function request(path, body, method = 'POST', id = '', bytes = false) {
   const at = seatOf(id)
   if (!at) throw Error('This machine cannot be asked from here.')
   const url = new URL(path, at.http).href, sign = at.cookie ? {} : at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(method, url, at.token) } : { authorization: 'Bearer ' + at.token }
   const r = await fetch(url, { method, headers: { ...sign, 'x-t3-orchestration-protocol': '2', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body || undefined, signal: AbortSignal.timeout(12000) })
   if (!r.ok) throw Error(r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : `The machine answered ${r.status}.`)
-  return r.text()
+  return bytes ? new Uint8Array(await r.arrayBuffer()) : r.text()
 }
 // The same, for what is not JSON: any body goes out and the whole answer comes back.
 export const api = (path, o) => fetchAt(here, path, o)

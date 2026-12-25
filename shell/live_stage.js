@@ -61,7 +61,7 @@ function measure() {
   const c = canvas(); if (!c) return; const r = (area = c.parentElement).getBoundingClientRect(), o = find('[data-slot=composer-shell]')?.getBoundingClientRect(); if (!o || !r.width) return
   cx = r.x; cy = r.y; dirty = false
   if (scene === 'vein') {
-    const v = find('[data-vial]')?.getBoundingClientRect(), list = lines && find('[data-r=rows]'); let y = 0, has = 0
+    const v = find('[data-vial]')?.getBoundingClientRect(), list = lines && app.place('rows'); let y = 0, has = 0
     // The last line of the last row: where the agent is.
     for (let e = list?.lastElementChild; e; e = e.previousElementSibling) if (e.classList.contains('messages-timeline-row-frame')) { const b = e.getBoundingClientRect(); if (b.height > 4) { const t = e.querySelector('[data-r^="text:"]')?.getBoundingClientRect(); y = (t?.height > 8 ? t.bottom - 12 : b.y + Math.min(b.height / 2, 16)) - r.y; has = 1; break } }
     lay([1, r.width, r.height, o.x - r.x, o.y - r.y, o.width, o.height, v ? v.x - r.x : 0, v ? v.y - r.y : 0, v ? v.width : 0, v ? v.height : 0, y, has, 0]); area.w = Math.max(24, Math.ceil(o.x - r.x + (hears ? o.width : 3))); area.h = r.height; area.box = o
@@ -111,7 +111,7 @@ const top = () => sheet ??= document.body.appendChild(Object.assign(document.cre
 let flies = false
 // Before the text is gone: which letters stood where.
 function letters() {
-  const d = find('[data-input=draft]'); if (mode !== 'full' || slow.matches || scene !== 'vein' || !gpu || !d?.textContent.trim()) return
+  const d = app.place('draft', 'data-input'); if (mode !== 'full' || slow.matches || scene !== 'vein' || !gpu || !d?.textContent.trim()) return
   const r = document.createRange(), g = getComputedStyle(d), box = d.getBoundingClientRect(), pen = new OffscreenCanvas(1, 1), w = Math.ceil(box.width), h = Math.ceil(Math.min(box.height, 120)); pen.width = w; pen.height = h
   const p = pen.getContext('2d', { willReadFrequently: true }); p.font = `${g.fontWeight} ${g.fontSize} ${g.fontFamily}`; p.textBaseline = 'middle'; p.fillStyle = '#fff'
   const walk = document.createTreeWalker(d, 4); let n, long = 0
@@ -128,7 +128,7 @@ function send(f) {
 }
 addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target.dataset?.input === 'draft') { letters(); setTimeout(sent) } }, true)
 addEventListener('submit', () => { letters(); setTimeout(sent) }, true)
-function sent() { const s = seen; seen = null; if (!s || find('[data-input=draft]')?.textContent.trim()) return; doc.dataset.sent = ''; lay(s.nums); again() }
+function sent() { const s = seen; seen = null; if (!s || app.place('draft', 'data-input')?.textContent.trim()) return; doc.dataset.sent = ''; lay(s.nums); again() }
 
 // Down a vessel into a thread, and back: a ring of its wall passes, and the page is already there.
 let ride, from = [innerWidth / 2, innerHeight / 2]
@@ -156,7 +156,7 @@ Object.assign(extra, {
   },
   livingVoice: v => { if (scene !== 'vein' || mode !== 'full') return; lay([5, v]); clearTimeout(quiet); if (v < 0) quiet = setTimeout(() => { hears = false; again() }, 1500); else if (!hears) { hears = true; dirty = true } wake() },
 })
-document.addEventListener('scroll', e => { if (lines && !running && scene === 'vein' && e.target.contains?.(find('[data-r=rows]'))) again() }, { capture: true, passive: true })
+document.addEventListener('scroll', e => { if (lines && !running && scene === 'vein' && e.target.contains?.(app.place('rows'))) again() }, { capture: true, passive: true })
 addEventListener('resize', again); document.addEventListener('visibilitychange', wake); slow.addEventListener('change', again); new MutationObserver(again).observe(doc, { attributes: true, attributeFilter: ['class', 'style'] })
 export const living = window.living = { get frames() { return frames }, get spent() { return spent }, get worst() { return worst }, reset() { frames = spent = worst = 0 }, get running() { return running }, get plain() { return plain }, get scene() { return scene } }
 lay([0, 0])

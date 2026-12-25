@@ -116,7 +116,7 @@ export async function wake() {
   if (!running && !document.hidden) { running = true; last = document.timeline.currentTime ?? performance.now(); requestAnimationFrame(draw) }
 }
 // An agent that moves to another set keeps the focus it had.
-let held = ''; const row = key => [...document.querySelectorAll('[data-fleet-key]')].find(e => e.dataset.fleetKey === key)
+let held = '', parts = 0; const row = key => [...document.querySelectorAll('[data-fleet-key]')].find(e => e.dataset.fleetKey === key)
 const again = () => { dirty = true; wake() }, sizes = new ResizeObserver(again); let watched
 // While the reader is further down, or points into the list, no line changes places. A pointer that lay still for half a minute is not pointing.
 // How far down is kept from the scroll itself: asking the list right after it changed would lay the page out once more.
@@ -152,6 +152,8 @@ Object.assign(extra, {
     if (v) { dirty = true; if (held && document.activeElement === document.body) requestAnimationFrame(() => document.activeElement === document.body && row(held)?.querySelector('h3 button')?.focus({ preventScroll: true })) }
     look(); queueMicrotask(wake)
   },
+  // The next of the groups that changed together, once the ones before them are on screen.
+  'fleet-parts': () => { parts ||= requestAnimationFrame(() => setTimeout(() => { parts = 0; app.event('fleet-parts') })) },
   fleetFold: v => localStorage.setItem(FOLDS, v),
   fleetFocus: key => requestAnimationFrame(() => { const at = row(key); (at?.querySelector('textarea') ?? at?.querySelector('[data-act=fleet-reply]') ?? at?.querySelector('h3 button'))?.focus() }),
   fleetKeep: v => { if (v === '{}') localStorage.removeItem(KEPT); else localStorage.setItem(KEPT, v) },
@@ -168,9 +170,9 @@ document.addEventListener('focusin', e => { const k = e.target.closest?.('[data-
 document.addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'e' && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey) && !e.shiftKey && !e.altKey && !e.target.closest?.('[data-panel-term],.xterm')) { e.preventDefault(); return app.event('fleet-toggle') }
   // An earlier handler can close the popover before this listener runs.
-  if (e.defaultPrevented || !canvas() || e.isComposing || find('[data-r=layer]')?.firstElementChild || find('[data-machines]')) return
+  if (e.defaultPrevented || !canvas() || e.isComposing || app.place('layer')?.firstElementChild || find('[data-machines]')) return
   if (e.key === 'Enter' && !e.shiftKey && e.target.matches('[data-fleet-say]')) { e.preventDefault(); e.target.form.requestSubmit() }
-  else if (e.key === 'Escape' && find('[data-r=window]')?.firstElementChild == null) { e.preventDefault(); app.event('fleet-escape') }
+  else if (e.key === 'Escape' && app.place('window')?.firstElementChild == null) { e.preventDefault(); app.event('fleet-escape') }
   // Up and down go from line to line, left folds and right unfolds; from what is folded already, left goes to what it is in.
   else if (/^Arrow/.test(e.key) && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.target.value && !e.target.matches('textarea,input,pre')) {
     if (!e.target.closest('[data-fleet],body')) return

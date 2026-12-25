@@ -1,6 +1,6 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
 import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { openMic } from './desktop.js'
-const app = window.bloodCode, find = s => document.querySelector(s), box = () => find('[data-input=draft]'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
+const app = window.bloodCode, find = s => document.querySelector(s), box = () => app.place('draft', 'data-input'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
 const link = import('./link.js')
@@ -164,7 +164,7 @@ addEventListener('keyup', release, true); addEventListener('blur', release)
 // Escape throws a recording away, after whatever lies over the message box.
 addEventListener('keydown', e => {
   if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || !(ear || find('[data-mic-bad]'))) return
-  const l = find('[data-r=layer]'); if ((l?.firstElementChild && !l.querySelector('[data-act=work-mic]')) || find('[data-composer-stash-drawer]') || e.target.closest?.('[role=search]')) return
+  const l = app.place('layer'); if ((l?.firstElementChild && !l.querySelector('[data-act=work-mic]')) || find('[data-composer-stash-drawer]') || e.target.closest?.('[role=search]')) return
   e.preventDefault(); e.stopImmediatePropagation(); held = null; app.event('menus-mic-off')
 }, true)
 // The buttons leave the caret where it is.

@@ -115,4 +115,4 @@ Object.assign(extra, {
   // A file the machine does not take is named by where it lies, if this computer is that machine.
   'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('talk-note-pill-wrong', no.join('\n'), '')) },
 })
-const draft = () => find('[data-input=draft]'), chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))
+const draft = () => app.place('draft', 'data-input'), chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))

@@ -27,11 +27,18 @@ export async function boot(wasm, { root, send, on = {} }) {
   }
   // The drawings of the icon library, parsed once each and copied for every place that shows one. They are Blood's for as long as `h` is:
   // a new `Dom` sends them again. A copy and not a <use>: that costs the browser more, and no rule reaches into it from around the icon.
-  const icons = new Map()
-  const drop = n => { if (n._id) nodes.delete(n._id); for (let c = n.firstChild; c; c = c.nextSibling) drop(c) }
+  const icons = new Map(), regions = new Map()
+  // How many elements carry each of these, which only Blood writes and which most of the time nothing has. Scripts look for them on every change, and this answers without a look through the page.
+  const rare = new Map(['git-dialog', 'git-tall', 'git-since', 'echo', 'echo-command', 'approval-scroll', 'thread-now-line', 'work-page', 'work-focus', 'work-rest', 'work-mid', 'work-clip', 'work-tall', 'work-level', 'work-menu', 'work-first', 'work-live', 'work-of'].map(n => ['data-' + n, 0]))
+  const wear = (e, name, on) => { const has = e._rare?.has(name) ?? false; if (on === has) return; if (on) (e._rare ??= new Set()).add(name); else e._rare.delete(name); rare.set(name, rare.get(name) + (on ? 1 : -1)) }
+  const drop = n => { if (n._id) nodes.delete(n._id); if (n._rare) for (const k of [...n._rare]) wear(n, k, false); if (n._place && regions.get(n._place) === n) regions.delete(n._place); for (let c = n.firstChild; c; c = c.nextSibling) drop(c) }
   const put = (n, parent, prev) => { const p = nodes.get(parent), before = prev ? nodes.get(prev).nextSibling : p.firstChild; if (n !== before) p.insertBefore(n, before) }
+  // A new element is filled before it goes on the page. The browser looks around for rules at every attribute of what is there already.
+  let held = null, heldIn = 0, heldAfter = 0
+  const land = () => { if (held) { const e = held; held = null; put(e, heldIn, heldAfter) } }
+  const add = (e, up, parent, prev) => { if (held && held.contains(up)) return put(e, parent, prev); land(); if (e.nodeType === 1 && up.isConnected) { held = e; heldIn = parent; heldAfter = prev } else put(e, parent, prev) }
   // Text from a model reaches the page through here, so nothing that runs code may pass.
-  const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^\s*(javascript|vbscript|data:text)/i.test(value))) return; e.setAttribute(name, value) }
+  const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^\s*(javascript|vbscript|data:text)/i.test(value))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
   const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.() } } finally { busy = false } }
@@ -45,24 +52,34 @@ export async function boot(wasm, { root, send, on = {} }) {
     let i = 0; const num = () => { const k = v.getUint32(i, true); i += 4; return k }, str = () => { const l = num(), s = dec.decode(u.subarray(i, i + l)); i += l; return s }
     while (i < n) {
       const tag = String.fromCharCode(u[i++]); stats.patches++
-      if (tag === 'n') { const id = num(), parent = num(), prev = num(), name = str(), up = nodes.get(parent), svg = name === 'svg' || (up.namespaceURI === SVG && up.localName !== 'foreignObject'), e = svg ? document.createElementNS(SVG, name) : document.createElement(/^(script|iframe|object|embed|base|meta|link)$/i.test(name) ? 'span' : name); e._id = id; nodes.set(id, e); put(e, parent, prev) }
-      else if (tag === 't') { const id = num(), parent = num(), prev = num(), e = document.createTextNode(str()); e._id = id; nodes.set(id, e); put(e, parent, prev) }
+      if (tag === 'n') { const id = num(), parent = num(), prev = num(), name = str(), up = nodes.get(parent), svg = name === 'svg' || (up.namespaceURI === SVG && up.localName !== 'foreignObject'), e = svg ? document.createElementNS(SVG, name) : document.createElement(/^(script|iframe|object|embed|base|meta|link)$/i.test(name) ? 'span' : name); e._id = id; nodes.set(id, e); add(e, up, parent, prev) }
+      else if (tag === 't') { const id = num(), parent = num(), prev = num(), e = document.createTextNode(str()); e._id = id; nodes.set(id, e); add(e, nodes.get(parent), parent, prev) }
       else if (tag === 'x') { const id = num(); nodes.get(id).data = str() }
       else if (tag === 'a') { const id = num(), name = str(); set(nodes.get(id), name, str()) }
       // A drawing of the icon library and its name in Blood, never words from outside. It comes before anything shows it.
       else if (tag === 'I') { const name = str(), g = document.createElementNS(SVG, 'g'); g.innerHTML = str(); icons.set(name, g.firstChild) }
       else if (tag === 'h') { const e = nodes.get(num()), art = icons.get(str()); if (art) e.replaceChildren(art.cloneNode(true)); else e.replaceChildren() }
-      else if (tag === 'd') { const id = num(); nodes.get(id).removeAttribute(str()) }
-      else if (tag === 'r') { const e = nodes.get(num()); drop(e); e.remove() }
-      else if (tag === 'm') { const id = num(), parent = num(); put(nodes.get(id), parent, num()) }
-      else { stats.patches--; const a = str(), b = str(); if (tag === 'S') send(a); else on[tag]?.(a, b) }
+      else if (tag === 'd') { const e = nodes.get(num()), name = str(); if (rare.has(name)) wear(e, name, false); e.removeAttribute(name) }
+      else if (tag === 'r') { land(); const e = nodes.get(num()); drop(e); e.remove() }
+      else if (tag === 'm') { land(); const id = num(), parent = num(); put(nodes.get(id), parent, num()) }
+      else { land(); stats.patches--; const a = str(), b = str(); if (tag === 'S') send(a); else on[tag]?.(a, b) }
     }
+    land()
     return true
   }
+  // A place of the page by its `data-r`, and the message box by its `data-input`, without looking through the page for them: scripts ask on every key and every change.
+  const place = (name, by = 'data-r') => { const e = regions.get(by + name); return e && e.isConnected && e.getAttribute(by) === name ? e : document.querySelector(`[${by}="${name}"]`) }
+  // The place if Blood has it on the page now, else nothing: no look through the page.
+  const region = name => { const e = regions.get('data-r' + name); return e?.isConnected ? e : null }
+  // True when nothing on the page can match `s`, a list of selectors that each need one of the rare attributes.
+  const needs = new Map(), nowhere = s => { let l = needs.get(s); if (!l) needs.set(s, l = (s.includes('(') ? [s.slice(0, s.indexOf('('))] : s.split(',')).map(p => [...p.matchAll(/\[(data-[\w-]+)/g)].map(m => m[1]).filter(n => rare.has(n)))); return l.every(p => p.some(n => !rare.get(n))) }
   const timed = f => { const t = performance.now(), r = f(); drain(); const d = performance.now() - t; stats.frames++; stats.ms += d; stats.max = Math.max(stats.max, d); return r }
   const api = {
-    stats, nodes, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.blood_code_start, nonce)), tick: () => timed(() => x.blood_code_tick(h, Date.now(), -new Date().getTimezoneOffset())),
-    event: (name, id = '', value = '') => timed(() => give(x.blood_code_event, `${name}\n${id}\n${value}`)),
+    stats, nodes, place, region, nowhere, exports: x, handle: h, timed, drain, start: nonce => timed(() => give(x.blood_code_start, nonce)), tick: () => timed(() => x.blood_code_tick(h, Date.now(), -new Date().getTimezoneOffset())),
+    event: (name, id = '', value = '') => timed(() => {
+      if (typeof value === 'string') return give(x.blood_code_event, `${name}\n${id}\n${value}`)
+      const head = enc.encode(`${name}\n${id}\n`), all = new Uint8Array(head.length + value.length); all.set(head); all.set(value, head.length); return give(x.blood_code_event, all)
+    }),
     // Several that came together are taken in one after another and drawn once.
     frames: list => { if (list.length === 1) return api.frame(list[0]); if (!dead) timed(() => { for (const s of list) if (!give(x.blood_code_hear, s)) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)); x.blood_code_show(h) }) },
     frame: s => { if (!dead && !timed(() => give(x.blood_code_frame, s))) !dead && on.E?.('bad frame ' + String(s).slice(0, 200)) },

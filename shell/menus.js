@@ -68,7 +68,7 @@ const fill = () => aside('[data-r=layer] [data-fill]')
 document.addEventListener('input', e => { if (e.target !== draft()) return; if (held.size) app.event('menus-check'); caret(1) })
 document.addEventListener('pen-moved', () => { if (fill()) caret(0) })
 // Tab or → takes the suggested prompt, Escape puts it away.
-window.addEventListener('keydown', e => { if (e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !aside('[data-r=hint] [data-act=menus-tip]') || aside('[data-r=layer]')?.firstElementChild) return; const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (to) { e.preventDefault(); e.stopImmediatePropagation(); app.event(to) } }, true)
+window.addEventListener('keydown', e => { const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (!to || e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !aside('[data-r=hint] [data-act=menus-tip]') || app.place('layer')?.firstElementChild) return; e.preventDefault(); e.stopImmediatePropagation(); app.event(to) }, true)
 addEventListener('resize', () => { if (fill()) caret(0) })
 document.addEventListener('mousedown', e => { if (e.target.closest('[data-fill]')) e.preventDefault() }, true)
 // The whole description of the row the highlight is on, when the row cuts it.
@@ -93,7 +93,7 @@ let hunted = {}
 // What is cut off around a match opens: a long message, a plan, a script or folded details.
 const open = (r, b) => { for (let e = r.startContainer.parentElement?.closest('[data-thread-find-fold],details'); e; e = e.parentElement?.closest('[data-thread-find-fold],details')) if (e.localName === 'details') { if (!r.startContainer.parentElement.closest('summary')) e.open = true } else if (b.bottom > e.getBoundingClientRect().bottom) { const [act, id] = e.dataset.threadFindFold.split(' '); queueMicrotask(() => { app.event(act, id); requestAnimationFrame(() => mark(true)) }) } }
 const mark = go => {
-  const rows = find('[data-r=rows]'); if (!rows || !window.Highlight) return
+  const rows = app.place('rows'); if (!rows || !window.Highlight) return
   const q = hunted.query?.toLowerCase(), some = new Highlight(), one = new Highlight(); rows.toggleAttribute('data-thread-find-highlights', !!q)
   CSS.highlights.set('t3-thread-find', some); CSS.highlights.set('t3-thread-find-active', one); if (!q) return
   for (const row of rows.querySelectorAll('[data-r^="row:"]')) {
@@ -135,7 +135,7 @@ window.addEventListener('keydown', e => {
 }, true)
 // Escape closes a menu inside a layer before the layer, and typing goes on where it was.
 document.addEventListener('keydown', e => {
-  const layer = aside('[data-r=layer]'), box = layer?.querySelector('[role=dialog],[role=alertdialog]')
+  const layer = app.place('layer'), box = layer?.querySelector('[role=dialog],[role=alertdialog]')
   if (!layer?.firstElementChild) return
   if (fill()) {
     const some = layer.querySelector('[role=option]'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
@@ -157,7 +157,7 @@ document.addEventListener('keydown', e => {
   if (/^Arrow(Left|Right)$/.test(e.key) && layer.querySelector('[data-context-menu]')) { e.preventDefault(); app.event('layer-key', e.key); return }
   if (e.key !== 'Escape') return
   if (layer.childElementCount > 1 || layer.querySelector('[data-level="1"]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-back') }
-  setTimeout(() => { if (document.activeElement === document.body) find('[data-input=draft]')?.focus() })
+  setTimeout(() => { if (document.activeElement === document.body) app.place('draft', 'data-input')?.focus() })
 }, true)
 // A right click on a thread's row opens its menu there.
 document.addEventListener('contextmenu', e => {
@@ -188,7 +188,7 @@ addEventListener('storage', e => { if (e.key === 'blood:group-marks') app.event(
 const folds = localStorage.getItem('blood:folds'); if (folds) app.event('menus-folds', '', folds)
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
-document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && find('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
+document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && aside('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
 const editor = localStorage.getItem('blood:editor'); if (editor) app.event('menus-editor-is', editor)
 // Said again to a machine that is in use from now on.
 hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })

@@ -4,7 +4,7 @@ const app = window.bloodCode, page = () => aside('[data-flow]'), find = s => pag
 const LETTERS = '[role=combobox],[role=listbox],[role=menu],[role=menubar],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=grid],[role=tree],[role=treegrid],[role=slider],[role=spinbutton],[role=textbox],[role=searchbox],[role=application]'
 // The list, a page that is read, a control in it or beside it, a field, or elsewhere.
 const areaOf = e => {
-  const p = page(); if (!p || document.querySelector('[data-r=layer]')?.firstElementChild) return 'outside'
+  const p = page(); if (!p || app.place('layer')?.firstElementChild) return 'outside'
   if (!e || e === document.body) return 'list'
   if (!p.contains(e)) return 'outside'
   if (e.closest('[role=listbox]')) return 'list'

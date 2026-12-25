@@ -118,11 +118,11 @@ addEventListener('focusin', e => { if (writes(e.target)) held(false) }); for (co
 const marks = new IntersectionObserver(l => { for (const m of l) if (m.target.isConnected) app.event('work-marker', m.target.dataset.workMarker, m.isIntersecting ? '1' : '') }), marked = new WeakSet(), mark = () => { const m = find('[data-work-marker]'); if (m && !marked.has(m)) { marked.add(m); marks.observe(m) } }
 document.addEventListener('focusout', e => { if (e.target.dataset?.input === 'work-search' && e.target.closest('header')) app.event('work-find-shut') })
 document.addEventListener('keydown', e => {
-  const f = e.target.dataset?.input, on = aside('[data-r=work-list]'); if (!on || e.defaultPrevented || aside('[data-r=layer]')?.firstElementChild) return
+  const f = e.target.dataset?.input, on = app.place('work-list'); if (!on || e.defaultPrevented || app.place('layer')?.firstElementChild) return
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { const i = find('[data-workspace-area] [data-input$=search]'); e.preventDefault(); if (i) { i.focus(); i.select() } else app.event('work-find-open') }
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
   if (/^work-.*search$/.test(f) && e.target.value) { e.preventDefault(); return app.event(f + '-clear') }
-  if (!e.target.closest('input,textarea,[contenteditable]') || /search$/.test(f)) { e.preventDefault(); app.event('work-escape'); setTimeout(() => { if (!find('[data-r=work-list]')?.firstElementChild && document.activeElement === document.body) find('[data-input=draft]')?.focus({ preventScroll: true }) }, 60) }
+  if (!e.target.closest('input,textarea,[contenteditable]') || /search$/.test(f)) { e.preventDefault(); app.event('work-escape'); setTimeout(() => { if (!app.place('work-list')?.firstElementChild && document.activeElement === document.body) app.place('draft', 'data-input')?.focus({ preventScroll: true }) }, 60) }
 })
 // What rests under the pointer says more about itself: after 600 ms, or at once while another one is open or has just closed.
 const ours = '[data-r^=work],[data-work-area],[data-r=layer] [data-work-menu],[data-r=layer] [data-slot=popover-popup]'
@@ -186,7 +186,7 @@ document.addEventListener('pointerdown', e => {
 let hoverDue, hoverOff, hovered = false
 document.addEventListener('pointerover', e => {
   if (e.pointerType === 'touch') return; const on = e.target.closest?.('[data-work-hover]'), inside = hovered && e.target.closest?.('[data-r=layer]')
-  if (on || inside) { clearTimeout(hoverOff); hoverOff = 0; if (on && !hovered && !find('[data-r=layer]')?.firstElementChild) { clearTimeout(hoverDue); hoverDue = setTimeout(() => { if (!on.isConnected) return; hovered = true; at(on); app.event(on.dataset.act, on.dataset.id ?? '') }, 300) } return }
+  if (on || inside) { clearTimeout(hoverOff); hoverOff = 0; if (on && !hovered && !app.place('layer')?.firstElementChild) { clearTimeout(hoverDue); hoverDue = setTimeout(() => { if (!on.isConnected) return; hovered = true; at(on); app.event(on.dataset.act, on.dataset.id ?? '') }, 300) } return }
   clearTimeout(hoverDue); if (hovered && !hoverOff) hoverOff = setTimeout(() => { hoverOff = 0; if (hovered) { hovered = false; app.event('layer-close') } }, 100)
 }, true)
 document.addEventListener('pointerdown', e => { clearTimeout(hoverDue); if (hovered && e.target.closest?.('[data-work-hover]')) { hovered = false } }, true)
@@ -209,14 +209,14 @@ document.addEventListener('copy', e => { const s = getSelection(), a = s.rangeCo
 // A menu stays at the button it hangs at when that moves or grows, and so does the one beside it at its row.
 const spots = {}, stays = () => { if (!find('[data-work-menu]')) { spots.main = spots.sub = null; return } for (const [k, q] of [['main', '[data-act^="menu-work-"][aria-expanded="true"]'], ['sub', '[data-work-over][aria-expanded="true"]']]) { const b = find(q); if (!b) { spots[k] = null; continue } const r = (b.closest('[data-work-anchor]') ?? b).getBoundingClientRect(), id = b.dataset.act + b.dataset.id, w = Math.round(r.width), at = [k === 'main' && /right:/.test(menus()[0]?.style.cssText) ? Math.round(r.right) - w : Math.round(r.x), Math.round(r.y), w, Math.round(r.height)].join(' '), was = spots[k]; spots[k] = [id, at]; if (was?.[0] === id && was[1] !== at) app.event('work-spot', k, at) } }
 // The panel leaves the list beside it some room: how wide both are together decides how wide it may be.
-let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = find('[data-r=work-side]')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
+let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = app.place('work-side')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
 // In a list that is searched the first row is the one Enter takes.
 const first = () => { const m = find('[data-work-first]'); if (m && !m.querySelector('[data-highlighted]')) light(m, rows(m)[0]) }
-const WORK_ANY = '[data-work-page],[data-work-focus],[data-work-rest],[data-work-mid],[data-work-clip],[data-work-tall],[data-work-level],[data-work-menu],[data-r=work-side],[data-work-first],[data-work-live]'
+const WORK_ANY = '[data-work-page],[data-work-focus],[data-work-rest],[data-work-mid],[data-work-clip],[data-work-tall],[data-work-level],[data-work-menu],[data-work-first],[data-work-live]'
 let workDue = 0, workAdded = []
 const flushWork = () => {
   workDue = 0; const added = workAdded; workAdded = []
-  if (!aside(WORK_ANY)) return
+  if (!app.region('work-side') && !aside(WORK_ANY)) return
   mark(); first(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen()
   const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) }
   for (const n of added) {
@@ -264,7 +264,7 @@ const send = { 'work-note-text': 'work-note-add', 'work-comment': 'work-comment-
 document.addEventListener('keydown', e => {
   const n = e.target.dataset?.input; if (e.isComposing) return
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && /^[ck]$/i.test(e.key) && find('[data-r=work-side] [data-workspace-area]')) { e.preventDefault(); return app.event('work-copy-it', e.key.toLowerCase()) }
-  if (!(n in leave) || find('[data-r=layer]')?.firstElementChild) return
+  if (!(n in leave) || app.place('layer')?.firstElementChild) return
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || e.target.dataset.workSave)) { e.preventDefault(); e.stopImmediatePropagation(); app.event(send[n] ?? (e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]') ? 'work-reply' : 'work-edit-save'), e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]')?.dataset.id ?? '') }
   if (e.key === 'Escape' && leave[n]) { e.preventDefault(); e.stopImmediatePropagation(); app.event(leave[n]) }
 }, true)

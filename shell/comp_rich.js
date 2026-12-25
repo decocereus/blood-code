@@ -3,7 +3,7 @@
 import { mount } from './comp_pen.js'; import { extra, hello, beyond, aside } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), MIME = 'web application/x-t3-context-fragment+json'
 let mode = 'rich', offer = { skills: [], models: [] }, turned = '', plain = 0, brought = '', linked = '', copied = '', inks = 0, fresh = 0
-const waits = new Map(), layer = () => !!aside('[data-r=layer]')?.firstElementChild
+const waits = new Map(), layer = () => !!app.place('layer')?.firstElementChild
 const page = {
   ask: raw => app.event('pen-ask', '', raw),
   ink: (lang, code, cb) => { const n = String(++inks); waits.set(n, cb); app.event('pen-ink', `${n} ${lang}`, code) },
@@ -38,6 +38,6 @@ Object.assign(extra, {
 addEventListener('keydown', e => { if (e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyV') plain = Date.now() }, true)
 /** True when what is pasted came from a message, with its records. */
 export const carries = d => !!d.getData(MIME) || /data-t3-context-fragment=/.test(d.getData('text/html'))
-new MutationObserver(l => { if (beyond(l) && aside('[data-input=draft]:not([data-composer-rich-text][data-testid])')) pen() }).observe(document.getElementById('root'), { childList: true, subtree: true })
+new MutationObserver(l => { if (!beyond(l)) return; const e = aside('[data-input=draft]'); if (e && !e.matches('[data-composer-rich-text][data-testid]')) pen() }).observe(document.getElementById('root'), { childList: true, subtree: true })
 const here = () => app.event('pen-here'); hello.push(here); pen(); here()
 // Words pasted while nothing has the keyboard go into the code block the text ends with.

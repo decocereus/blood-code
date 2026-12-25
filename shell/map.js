@@ -90,7 +90,7 @@ document.addEventListener('focusout', e => { if (e.target.dataset?.mapNear && do
 const own = e => { e.preventDefault(); e.stopImmediatePropagation() }
 const WAYS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' }
 addEventListener('keydown', e => {
-  const t = e.target; if (aside('[data-r=layer]')?.childElementCount || !t?.dataset) return
+  const t = e.target; if (app.place('layer')?.childElementCount || !t?.dataset) return
   const text = t.dataset.mapFind !== undefined ? 'map:find' : t.dataset.mapFilter !== undefined ? 'map:filter' : ''
   if (text) {
     // Enter and Escape that belong to an input method must not drive the map or close the page.

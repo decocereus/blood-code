@@ -1,6 +1,6 @@
 // The pages of the browser tab. T3 Code's desktop app draws a page in a <webview>; this holds one for each, lays it over the place Blood keeps free, and passes on what the app says about it.
 // Which pages there are and what happens to them is decided in src/browser.blood. In a plain browser only the row above a page needs this; its pages are streamed by browser_far.js.
-import { extra, hello, aside } from './main.js'; import './link_in.js'; import { apiAt, baseAt } from './link.js'; import { filmed, onFilm } from './browser_film.js'; import { held, laid, shapes } from './float.js'; import { floats, pass, point } from './browser_far.js'
+import { extra, hello, aside, brings } from './main.js'; import './link_in.js'; import { apiAt, baseAt } from './link.js'; import { filmed, onFilm } from './browser_film.js'; import { held, laid, shapes } from './float.js'; import { floats, pass, point } from './browser_far.js'
 const app = window.bloodCode, main = window.desktopBridge, bridge = main?.preview, find = q => document.querySelector(q), all = q => [...document.querySelectorAll(q)], quiet = p => { p?.catch?.(() => { }) }
 const tabs = new Map(), GONE = -100000
 let env = '', wants = new Set()
@@ -82,6 +82,7 @@ const touchesWeb = records => {
   let was
   for (const m of records) {
     const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
+    if (m.type === 'childList' && brings(m, WEB_HOST)) return true
     if (!el || (el === was && m.type === 'childList')) continue
     was = el
     if (m.type === 'attributes') { if (m.attributeName !== 'style' || el.matches?.(WEB_STYLE)) return true; continue }
@@ -114,7 +115,7 @@ addEventListener('focusout', e => {
   const bar = e.target.closest?.('[data-browser-device-toolbar]'); if (bar && !(e.relatedTarget && bar.contains(e.relatedTarget)) && document.hasFocus()) app.event('web-size-use')
 })
 // The letters beside what can be added open it, as in the empty panel.
-addEventListener('keydown', e => { if (aside('[data-panel-adds]') && !e.metaKey && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) { e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-key', e.key) } }, true)
+addEventListener('keydown', e => { if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key) && aside('[data-panel-adds]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-key', e.key) } }, true)
 addEventListener('keydown', e => {
   if (e.isComposing) { if (url(e) && e.key === 'Enter') e.preventDefault(); return }
   if (url(e) && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); e.target.blur(); return }

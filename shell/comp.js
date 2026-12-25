@@ -56,6 +56,7 @@ addEventListener('storage', e => { if (e.key === KEY || e.key === null) tell() }
 // The open stash hears the keys before the message box does.
 const drawer = () => aside('[data-composer-stash-drawer]')
 addEventListener('keydown', e => {
+  if (!/^(Escape|Enter|Backspace|Arrow(Up|Down))$/.test(e.key) || (e.key === 'Enter' && e.shiftKey)) return
   const d = drawer(); if (!d || e.isComposing || !(e.target === document.body || d.contains(e.target) || box()?.contains(e.target) || e.target.closest?.('[data-prompt-stash-badge]') || (e.key === 'Escape' && e.target.closest?.('form')))) return
   const bare = !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
   if (e.key === 'Escape' || (bare && /^Arrow(Up|Down)$/.test(e.key)) || (bare && e.key === 'Enter' && !e.target.closest?.('button[aria-label]:not([data-stash-restore])')) || (e.key === 'Backspace' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey)) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat || /^Arrow/.test(e.key)) app.event('comp-stash-press', e.key) }
@@ -65,7 +66,7 @@ document.addEventListener('mousemove', e => { const r = e.target.closest?.('[dat
 
 // ↑ on the first line and ↓ on the last bring back what was sent before.
 addEventListener('keydown', e => {
-  if (e.target !== box() || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || find('[data-r=layer]')?.firstElementChild) return
+  if (e.target !== box() || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || app.place('layer')?.firstElementChild) return
   if (e.key === 'Escape' && find('[data-act=comp-unhold]')) { e.preventDefault(); e.stopImmediatePropagation(); return app.event('comp-unhold') }
   if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
   took = false; app.event('comp-past', e.key === 'ArrowUp' ? 'up' : 'down', pen()?.edge(e.key === 'ArrowUp') ? '1' : ''); if (took) { e.preventDefault(); e.stopImmediatePropagation(); setTimeout(() => app.event('comp-past-drawn')) }

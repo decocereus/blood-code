@@ -10,12 +10,12 @@ Object.assign(extra, {
 // A picture is asked for once its row comes into view.
 const seen = new IntersectionObserver(all => { for (const e of all) if (e.isIntersecting) { seen.unobserve(e.target); tell('home-thumb', e.target.dataset.homeThumb) } })
 const watched = new WeakSet()
-const homeLayer = find('[data-r=layer]')
+const homeLayer = app.place('layer')
 if (homeLayer) new MutationObserver(() => { for (const e of document.querySelectorAll('[data-home-thumb]')) if (!watched.has(e)) { watched.add(e); seen.observe(e) } }).observe(homeLayer, { childList: true, subtree: true })
 addEventListener('keydown', e => {
-  if (e.isComposing) return
+  if (e.isComposing || !/^(ArrowDown|ArrowUp|Enter)$/.test(e.key) || (e.key === 'Enter' && e.target.tagName !== 'INPUT')) return
   const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
-  if (find('[data-home-pics]')) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { stop(); app.event('home-pic-step', e.key === 'ArrowDown' ? 'down' : 'up'); requestAnimationFrame(() => find('[data-home-pics] [aria-selected=true]')?.scrollIntoView({ block: 'nearest' })) } else if (e.key === 'Enter' && e.target.tagName === 'INPUT') { stop(); find('[data-act=home-pic][data-id]:is(button)')?.click() } }
+  if (find('[data-home-pics]')) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { stop(); app.event('home-pic-step', e.key === 'ArrowDown' ? 'down' : 'up'); requestAnimationFrame(() => find('[data-home-pics] [aria-selected=true]')?.scrollIntoView({ block: 'nearest' })) } else { stop(); find('[data-act=home-pic][data-id]:is(button)')?.click() } }
   else if (e.key === 'Enter' && e.target.tagName === 'INPUT' && find('[data-home-path]')) { stop(); find('button[data-act=home-folder]:not([disabled])')?.click() }
   else if (e.key === 'Enter' && e.target.tagName === 'INPUT' && find('[data-home-mark]')) { stop(); find('button[data-act=home-mark-save]:not([disabled])')?.click() }
 }, true)

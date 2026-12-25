@@ -1,9 +1,9 @@
 // Quoting a passage of an answer: reads what is selected, places the buttons and the comment box, and marks the passage a quote came from. What they say and what a quote looks like is in src/chat_cite.blood.
 import { extra } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), all = s => document.querySelectorAll(s), later = f => queueMicrotask(f), node = h => { const t = document.createElement('template'); t.innerHTML = h; return t.content.firstElementChild }
-const draft = () => find('[data-input=draft]'), calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches, view = () => ({ width: innerWidth, height: innerHeight })
+const draft = () => app.place('draft', 'data-input'), calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches, view = () => ({ width: innerWidth, height: innerHeight })
 const MOST = 8000, answer = id => find(`[data-r="text:${CSS.escape(id)}"], [data-cite-source="${CSS.escape(id)}"]`)
-const pane = () => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
+const pane = () => { let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e }
 let clip, watch, field, bar, picked, asked
 // What is selected in an answer, when some of it can be seen.
 function read(release) {

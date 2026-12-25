@@ -40,7 +40,7 @@ const dress = async (reset = false) => {
   await fonts(clientSettings)
 }
 let notices = [], lost = false, door = null
-const page = () => aside('[data-app-modal]'), input = () => aside('[data-input=settings-find]'), layer = () => aside('[data-r=layer]')?.firstElementChild
+const page = () => aside('[data-app-modal]'), input = () => aside('[data-input=settings-find]'), layer = () => app.place('layer')?.firstElementChild
 Object.assign(extra, {
   'set-read': read,
   'blood-transition': prepareReveal,
@@ -116,7 +116,7 @@ document.addEventListener('keydown', e => {
   if (e.target.dataset?.age && !e.isComposing && e.keyCode !== 229 && age(e)) { e.preventDefault(); e.stopPropagation(); return }
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!typing) return app.event('page-close'); e.target.blur(); return page()?.focus({ preventScroll: true }) }
   if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); if (box.checkVisibility()) { box.focus(); box.select() } else app.event('set-find-open') }
-  if (find('[data-r=use-head]') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
+  if (app.place('use-head') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
   if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }
   if ((e.key === ' ' || e.key === 'Enter') && e.target.getAttribute?.('role') === 'switch') { e.preventDefault(); e.target.click() }
 }, true)
@@ -135,7 +135,7 @@ document.addEventListener('focusout', e => { const r = e.target.closest?.('[data
 // Arrow keys, Home, End, Enter and letters work in an open list, as they do in T3's own.
 let letters = '', lettersAt = 0
 addEventListener('keydown', e => {
-  const list = aside('[data-r=layer] [data-set-list],[data-r=layer] [data-set-menu]'); if (!list || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
+  const list = aside('[data-r=layer] :is([data-set-list],[data-set-menu])'); if (!list || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return
   const rows = [...list.querySelectorAll('[role=option],[role^=menuitem]')], i = rows.findIndex(r => r.hasAttribute('data-highlighted')), typing = e.target.closest?.('input'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
   const go = r => { if (!r) return; for (const o of rows) o.removeAttribute('data-highlighted'); r.setAttribute('data-highlighted', ''); r.scrollIntoView({ block: 'nearest' }) }
   if (e.key === 'ArrowDown') { stop(); go(rows[Math.min(i + 1, rows.length - 1)]) } else if (e.key === 'ArrowUp') { stop(); go(rows[i < 0 ? rows.length - 1 : Math.max(i - 1, 0)]) }
@@ -180,7 +180,7 @@ document.addEventListener('click', () => { clearTimeout(wait); peek = null }, tr
 // Lists fade where they go on.
 const fade = e => { const n = e.scrollHeight - e.clientHeight; e.style.setProperty('--scroll-area-overflow-y-start', e.scrollTop + 'px'); e.style.setProperty('--scroll-area-overflow-y-end', n - e.scrollTop + 'px') }
 document.addEventListener('scroll', e => { if (e.target.hasAttribute?.('data-set-fade')) fade(e.target) }, true)
-new MutationObserver(() => { const e = find('[data-set-fade]'); if (e) fade(e) }).observe(find('[data-r=window]') ?? document.body, { childList: true, subtree: true })
+new MutationObserver(() => { const e = find('[data-set-fade]'); if (e) fade(e) }).observe(app.place('window') ?? document.body, { childList: true, subtree: true })
 // T3 Code's window on a Mac has no bar of its own: ours stays below its buttons.
 if (document.documentElement.matches('.electron.mac')) document.documentElement.style.setProperty('--titlebar', '52px')
 // A window of the settings takes the focus when it opens, its first control first, as T3's do.
@@ -188,7 +188,7 @@ let shown = null, opener = null
 new MutationObserver(() => { const d = page() ? find('[data-r=layer] [role=dialog],[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d
   // Closed, the focus goes back to what opened it.
   if (!d) { const from = opener; if (page() && from && from !== document.body) setTimeout(() => { if (from.isConnected && page() && !layer()) from.focus({ preventScroll: true }) }) }
-  if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(find('[data-r=layer]') ?? document.body, { childList: true, subtree: true })
+  if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true })
 for (const [on, name] of [['focusin', 'set-key-hear'], ['focusout', 'set-key-quiet']]) document.addEventListener(on, e => { const id = e.target.dataset?.record; if (id !== undefined && (on === 'focusout' || !e.target.hasAttribute('data-set-record'))) answer(name, id) })
 const tellMac = () => app.event('set-mac', mac ? 'yes' : 'no')
 read(); fonts(); tellMac(); hello.push(read, tellMac)

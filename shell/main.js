@@ -6,7 +6,7 @@ const below = new CSSStyleSheet(), high = {}; document.adoptedStyleSheets.push(b
 export const under = (name, px) => { if (high[name] === px) return; high[name] = px; below.replaceSync(`[data-r=rows] [style*="--chat-tail"],[data-r=end]>*{${Object.entries(high).map(([k, n]) => `${k}:${n}px;`).join('')}}`) }
 const errors = window.bloodCodeErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 let scCache = null
-const draft = () => find('[data-input=draft]'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
+const draft = () => app.place('draft', 'data-input'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
 // What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
 // Blood may ask for something before the script that does it has loaded: it flushes the exact microtask its handler registers (0ms latency).
@@ -56,7 +56,8 @@ Object.assign(extra, {
   'past-on': () => setTimeout(() => stick(() => app.event('past-on'))),
 })
 let beat
-const old = path => request(path, '', 'GET')
+// It is long and Blood reads bytes, so it is never made into text.
+const old = path => request(path, '', 'GET', '', true)
 let ws, canvas, code = ''
 async function shade() { const e = find('[data-live]'); if (!code || !e) return; if (canvas?.el !== e) canvas = { el: e, gpu: live(e, () => {}) }; const c = canvas, g = await c.gpu; if (c.code !== code) { c.code = code; g.set(code) } }
 const on = {
@@ -119,9 +120,16 @@ on.dead = e => {
 app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
 // Most of what comes in, and every tick, leaves the conversation alone. Going to its end then would lay out the whole page for nothing.
 const timeline = new MutationObserver(() => {})
+// The end is found together with everything else the next frame lays out, unless the reader has gone up by then.
+let ending = 0
 const stick = f => {
-  const end = near(), was = aside('[data-r=rows]'); if (end && was) timeline.observe(was, { childList: true, subtree: true, characterData: true, attributes: true })
-  try { f() } finally { const grew = timeline.takeRecords().length; timeline.disconnect(); if (end && (grew || find('[data-r=rows]') !== was)) bottom() }
+  const s = scroller(), top = s && !ending ? s.scrollTop : 0, end = ending || near(), was = app.place('rows'); if (end && was) timeline.observe(was, { childList: true, subtree: true, characterData: true, attributes: true })
+  try { f() } finally {
+    const grew = timeline.takeRecords().length; timeline.disconnect()
+    if (end && app.place('rows') !== was) bottom()
+    else if (end && grew && document.hidden) bottom()
+    else if (end && grew) ending ||= requestAnimationFrame(() => { ending = 0; if (scroller() === s && s?.scrollTop >= top - 1) bottom() })
+  }
 }
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 let firstLook = true
@@ -142,24 +150,33 @@ const area = front ? document.body : find('[data-chat-canvas]'), room = () => ap
 setInterval(() => stick(app.tick), 1000)
 /** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
 // Whether something changed inside `place`. Hundreds of changes in a row are often to the same element, which is asked once.
-export function within(records, place) { let was; for (const { target: t } of records) { if (t === was) continue; was = t; if (t.closest?.(place)) return true } return false }
+export function within(records, place) { let was; for (const m of records) { const t = m.target; if (brings(m, place)) return true; if (t === was) continue; was = t; if (t.closest?.(place)) return true } return false }
+// What is new comes with everything in it, as one change to the element around it.
+export function brings(m, s) { for (const n of m.addedNodes) if (n.nodeType === 1 && (n.matches(s) || (n.firstElementChild && n.querySelector(s)))) return true; return false }
 export function beyond(records) { let was, at; for (const { target: t } of records) { if (t === was) continue; was = t; at = (t.nodeType === 1 ? t : t.parentElement)?.closest('[data-r=list],[data-r=fleet]'); if (!at) return true } return false }
 // The page without its two long lists. With thousands of rows they are most of it, and to search them for something that is never there takes longer than the change that asked.
 let threads, agents
 const within1 = (parts, s) => { for (const [e, whole] of parts) { if (e.matches(s)) return e; const got = whole && e.firstElementChild && e.querySelector(s); if (got) return got } return null }
 function walk(at, skip, out) { for (const e of at.children) if (e !== skip) { const part = !!skip && e.contains(skip); out.push([e, !part]); if (part) walk(e, skip, out) } return out }
 function places() {
-  if (!threads?.isConnected) threads = document.querySelector('[data-r=list]')
+  if (!threads?.isConnected) threads = app.place('list')
   const parts = walk(document.body, threads, []); if (!agents?.isConnected) agents = within1(parts, '[data-r=fleet]')
   return agents ? parts.flatMap(p => p[0] === agents ? [] : p[1] && p[0].contains(agents) ? [[p[0]], ...walk(p[0], agents, [])] : [p]) : parts
 }
 /** Every element outside the lists that `s` names, in the page's order. */
-export function around(s) { const out = []; for (const [e, whole] of places()) { if (e.matches(s)) out.push(e); if (whole && e.firstElementChild) out.push(...e.querySelectorAll(s)) } return out }
+export function around(s) { if (app.nowhere(s)) return []; const out = []; for (const [e, whole] of places()) { if (e.matches(s)) out.push(e); if (whole && e.firstElementChild) out.push(...e.querySelectorAll(s)) } return out }
 /** The first of them. */
-export function aside(s) { return within1(places(), s) }
+export function aside(s) {
+  if (app.nowhere(s)) return null
+  if (s === '[data-input=draft]') return app.place('draft', 'data-input')
+  // A place that Blood made is known by its name.
+  const m = /^\[data-r=([\w-]+)\](?: ((?:[^,()]|\([^()]*\))+))?$/.exec(s), e = m && app.place(m[1])
+  if (e) return m[2] ? e.querySelector(m[2]) : e
+  return within1(places(), s)
+}
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
-const layer = () => aside('[data-r=layer]')?.firstElementChild
+const layer = () => app.place('layer')?.firstElementChild
 document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
 document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })
 document.addEventListener('click', e => {
@@ -236,7 +253,7 @@ function adopt(s) {
   wsCleanup?.()
   const gen = ++wsGen
   ws = s; s.up ||= s.readyState === 1; sit(s.url); window.bloodCodeServer = new URL(s.url).origin.replace(/^ws/, 'http')
-  let q = [], raf = 0, hiddenTimer = 0
+  let q = [], raf = 0, hiddenTimer = 0; const after = new MessageChannel()
   const cancel = () => {
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
     if (hiddenTimer) { clearTimeout(hiddenTimer); hiddenTimer = 0 }
@@ -251,7 +268,8 @@ function adopt(s) {
   const schedule = () => {
     if (raf || hiddenTimer) return
     if (document.hidden) hiddenTimer = setTimeout(flush, 16)
-    else raf = requestAnimationFrame(flush)
+    // After the frame is on screen, not before: a scroll or a letter in the same frame does not wait for what the server said.
+    else raf = requestAnimationFrame(() => { after.port1.onmessage = () => { if (raf) flush() }; after.port2.postMessage(0) })
   }
   const onVis = () => {
     if (ws !== s || gen !== wsGen || !q.length) return
@@ -259,7 +277,7 @@ function adopt(s) {
     else if (!document.hidden && hiddenTimer) { clearTimeout(hiddenTimer); hiddenTimer = 0; schedule() }
   }
   document.addEventListener('visibilitychange', onVis)
-  wsCleanup = () => { cancel(); document.removeEventListener('visibilitychange', onVis); q = [] }
+  wsCleanup = () => { cancel(); document.removeEventListener('visibilitychange', onVis); after.port1.close(); q = [] }
   s.onmessage = e => {
     if (ws !== s || gen !== wsGen) return
     q.push(e.data)
@@ -270,7 +288,7 @@ function adopt(s) {
     if (ws !== s || gen !== wsGen) { q = []; return }
     if (q.length) flush()
     if (ws !== s || gen !== wsGen) return
-    wsCleanup = null; ws = undefined; q = []
+    after.port1.close(); wsCleanup = null; ws = undefined; q = []
     s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' }))
   }
 }

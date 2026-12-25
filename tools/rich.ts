@@ -25,7 +25,9 @@ const made = await Bun.build({ entrypoints: [import.meta.dir + "/rich.src.ts"], 
   b.onResolve({ filter: /^@tiptap\// }, a => a.importer.startsWith(import.meta.dir) ? { path: Bun.resolveSync(a.path, web + "/src") } : undefined)
 } }] })
 if (!made.success) throw Error(made.logs.join("\n"))
-const code = await made.outputs[0].text(); if (code.includes(process.env.HOME!)) throw Error("a path of this computer is in it")
+// The empty line at the end of a paragraph carries a class that nothing reads. An element with an attribute makes the browser look at every `:has()` rule again, 4 ms for each new line.
+let code = await made.outputs[0].text(); const plain = code.replace(/if\(\w+=="BR"\)\w+\.className="ProseMirror-trailingBreak";/, ""); if (plain.includes("ProseMirror-trailingBreak")) throw Error("the class of the empty line is still there"); code = plain
+if (code.includes(process.env.HOME!)) throw Error("a path of this computer is in it")
 const texts = new Map<string, string[]>()
 for (const dir of [...packs].sort()) {
   const about = JSON.parse(fs.readFileSync(dir + "/package.json", "utf8")), file = fs.readdirSync(dir).find((f: string) => /^licen[sc]e/i.test(f))

@@ -32,7 +32,7 @@ const bring = async item => {
     if (refused.delete(shot.id)) { held.delete(shot.id); throw Error('Remove an attachment, then try this capture again.') }
   }
   if (flying.has(item.id)) { await paint(); await Promise.race([flying.get(item.id), new Promise(ok => setTimeout(ok, 2000))]); land(item.id); await paint() }
-  await bridge.acknowledgeSnapShot(item.id); if (find('[data-input=draft]') && !find('[data-r=layer]')?.firstElementChild) extra['caret-end']()
+  await bridge.acknowledgeSnapShot(item.id); if (app.place('draft', 'data-input') && !app.place('layer')?.firstElementChild) extra['caret-end']()
 }
 extra['capture-no'] = id => refused.add(id)
 let busy, again = false
@@ -48,7 +48,7 @@ const drain = async () => {
 if (bridge?.onSnapShotEvent && !alone) {
   bridge.onSnapShotEvent(async e => {
     const s = await wants(); if (!s) return
-    if (e.type === 'started') { ring(e.id, s); if (s.snapShotAnimations !== false && !still() && find('[data-input=draft]')) { app.event('menus-capture-coming', e.id); flying.set(e.id, Promise.resolve()); aim(e.id) } }
+    if (e.type === 'started') { ring(e.id, s); if (s.snapShotAnimations !== false && !still() && app.place('draft', 'data-input')) { app.event('menus-capture-coming', e.id); flying.set(e.id, Promise.resolve()); aim(e.id) } }
     else if (e.type === 'ready') drain()
     else if (e.type === 'failed') { if (e.id) drop(e.id); else dropAll(); const now = await bridge.getSnapShotState?.().catch(() => null); app.event('say', '', `Snapshot failed. ${now?.message ?? 'Try the capture again.'}`) }
   })

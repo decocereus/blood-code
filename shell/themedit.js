@@ -3,8 +3,8 @@
 import { extra, aside } from './main.js'; import { base } from './link.js'
 import { clearThemeInspectorHighlights as unlight, clearThemeInspectorHover as unhover, showThemeInspectorHover as hover, refreshThemeInspectorSpotlight as follow, highlightThemeRoleUsage as light, inspectThemeRoleAtElement as ask, inspectThemeRoleFromUtilitiesAtElement as glance } from './themeseek.js'
 const app = window.bloodCode, find = s => document.querySelector(s), later = (...all) => setTimeout(() => app.event(...all))
-const PANEL = '[role=dialog][data-theme-editor-panel]:not([data-slot])', panel = () => aside(PANEL), picker = () => aside('[data-theme-picker]'), inside = e => !!e.target.closest?.('[data-theme-editor-panel],[data-theme-picker]')
-const between = (n, a, b) => Math.min(Math.max(n, a), b), room = document.querySelector('[data-r=themer]') ?? document.body
+const PANEL = '[role=dialog][data-theme-editor-panel]:not([data-slot])', panel = () => room.querySelector(PANEL), picker = () => room.querySelector('[data-theme-picker]'), inside = e => !!e.target.closest?.('[data-theme-editor-panel],[data-theme-picker]')
+const between = (n, a, b) => Math.min(Math.max(n, a), b), room = app.place('themer') ?? document.body
 
 // Where the panel stands is kept as the reader left it and fitted to the window each time.
 const EDGE = 8, WIDE = 280, TALL = 220; let place = null, size = null
@@ -78,7 +78,7 @@ const code = (e, t, stays) => {
   } else if (e.key === 'Enter' && a === b) { stays(); const row = t.value.slice(0, a).split('\n').at(-1); put(t, '\n' + row.match(/^[\t ]*/)[0] + (row.trimEnd().endsWith('{') ? '  ' : '')) }
 }
 addEventListener('keydown', e => {
-  if (seeking || !panel() || !inside(e) || e.isComposing || e.keyCode === 229) return
+  if (seeking || !inside(e) || !panel() || e.isComposing || e.keyCode === 229) return
   const t = e.target, stays = () => { e.preventDefault(); e.stopImmediatePropagation() }, plain = !e.ctrlKey && !e.metaKey && !e.altKey, tone = t.dataset?.toneKey
   if (tone && plain && /^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(e.key)) { stays(); return app.event('theme-tone-key', tone, (e.shiftKey ? 'Shift ' : '') + e.key) }
   if (e.key === 'Escape') {

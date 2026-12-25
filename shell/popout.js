@@ -53,7 +53,7 @@ if (popped) {
   const part = (r, what) => { const e = d.createElement('div'); e.style.cssText = `position:absolute;left:${r.x}px;top:${r.y}px;width:${r.width}px;height:${r.height}px;-webkit-app-region:${what}`; return e }
   let was = '', due = 0
   const lay = () => {
-    due = 0; const heads = find('[data-r=layer]')?.firstElementChild ? [] : [...document.querySelectorAll('header')].filter(e => e.checkVisibility() && e.getBoundingClientRect().top < 8), parts = []
+    due = 0; const heads = app.place('layer')?.firstElementChild ? [] : [...document.querySelectorAll('header')].filter(e => e.checkVisibility() && e.getBoundingClientRect().top < 8), parts = []
     for (const h of heads) { parts.push([h, 'drag']); for (const e of document.querySelectorAll('header :is(button,a,input,nav,[data-act]), [data-r=panel-bar] :is(button,a,input,[data-act])')) if (e.checkVisibility()) parts.push([e, 'no-drag']) }
     const all = parts.map(([e, what]) => { const r = e.getBoundingClientRect(); return [{ x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }, what] }).filter(p => p[0].width && p[0].y < 60)
     const now = JSON.stringify(all); if (now !== was) { was = now; bar.replaceChildren(...all.map(p => part(...p))) }

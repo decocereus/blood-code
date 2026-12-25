@@ -43,6 +43,7 @@ const INTENT = ['wheel', 'pointerdown', 'keydown', 'touchstart']
 // Each tab of each pull request comes back where it was left, once enough of it is there again.
 const tops = new Map()
 const back = () => {
+  if (window.bloodCode.nowhere('[data-work-of]')) return
   const w = find('[data-work-of]'), of = w?.dataset.workOf; if (!w || w.workOf === of) return
   w.workOf = of; w.workDown = !!find('[data-work-head=thin]'); const to = tops.get(of) ?? 0; w.scrollTop = to; if (!to || performance.now() - led < 2500) return
   const mine = ++run, start = performance.now(); let stop = false; for (const k of INTENT) addEventListener(k, () => { stop = true }, { once: true, capture: true, passive: true })

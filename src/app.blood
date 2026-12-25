@@ -26,11 +26,19 @@ pub struct App {
     list_some: bool, side_near: bool, side_stale: Vec<str>, side_slots: Map<str, (u64, Shelf, str)>
     /// While one is drawn: only rows of the list changed, so what costs more and shows none of them is left alone. `folds` when only what is folded in the list changed. `loud` when something else was heard since the last time.
     calm: bool, folds: bool, loud: bool
+    /// Something other than what a terminal printed was heard since the last time.
+    more: bool
     warm: Warm
     /// The conversation may have other rows than those drawn last. Set by everything that happens but the clock and the message box.
     rows_dirty: bool
     /// The next tick looks at all of them once more: a few things learn of a change only after the rows were drawn.
     rows_again: bool
+    /// The same for the card beside it.
+    aside_again: bool
+    /// What came since the last drawing: news of threads, and anything else.
+    far_came: bool, near_came: bool
+    /// Only news of threads, or a second that went by, is drawn just now.
+    only_news: bool
     /// The rows drawn last, and what else decided on them.
     rows_were: Vec<Row>, rows_end: str
 }
@@ -40,8 +48,8 @@ pub fn App.new() -> App {
         dom: Dom.new(), nonce: "", next: 0, shell: 0, sub: 0, vcs: 0, launch: 0, heard: 0, pinged: 0, lost: false,
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
-        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_min: -1, aside_shown: false, list_some: false, side_near: false, side_stale: [], side_slots: Map.new(), calm: false, folds: false, loud: false,
-        warm: Warm.default(), rows_dirty: true, rows_again: false, rows_were: [], rows_end: "",
+        update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_min: -1, aside_shown: false, list_some: false, side_near: false, side_stale: [], side_slots: Map.new(), calm: false, folds: false, loud: false, more: false,
+        warm: Warm.default(), rows_dirty: true, rows_again: false, aside_again: false, far_came: false, near_came: false, only_news: false, rows_were: [], rows_end: "",
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), shader: "", now: 0, zone: 0, list_old: true, stale: [], blood: true, red_blood: false, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), graft: Graft.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), reserve: Reserve.new(), connect: Connect.new(), comp: Comp.new(),
     }
 }
@@ -339,6 +347,31 @@ pub fn App.say(mut s: App, what: str) { s.notice = what.clone(); s.notice_until 
 pub fn App.event(mut s: App, name: str, id: str, value: str) {
     // These only keep something for later. The first comes before every click, so it must cost nothing.
     if name == "at" || name == "fleet-over" { let _ = s.kit_event(name, id, value); return }
+    if name == "panel-term-tick" { s.term_tick(); return }
+    // Comes with every step of the wheel. Only the map beside the conversation follows it.
+    if name == "talk-seen" { let far = s.talk.far; s.map_seen(value); if s.talk.far == far && !s.frame_key.is_empty() { s.scroll_paint(); return } }
+    // Comes with every letter typed, after the letter itself. It matters once a list opens at the caret, or while one is open.
+    if name == "menus-caret" && s.kit.layer != "menus:fill" {
+        let _ = s.kit_event(name, id, value)
+        if s.kit.layer == "menus:fill" { s.render() }
+        return
+    }
+    // A picture that arrived changes its own place. With every one of a long thread that comes into view, the rest is left as it is.
+    if name == "media-loaded" && s.kit.layer.is_empty() && !s.frame_key.is_empty() { let _ = s.kit_event(name, id, value); s.rows_again = true; s.media_paint(); return }
+    // The page has room left: more of the thread is drawn when there is more.
+    if name == "talk-older" && value == "fill" && s.talk.cut.is_empty() { return }
+    // One more turn above, while the reader scrolls up: the conversation and its map change and nothing else does.
+    if name == "talk-older" && value == "1" && s.first_item() > 0 && !s.frame_key.is_empty() {
+        let _ = s.kit_event(name, id, value)
+        s.rows_dirty = true
+        s.talk_paint()
+        s.paint_rows_due()
+        s.thread_links_want()
+        s.live_paint()
+        s.media_paint()
+        s.living_paint()
+        return
+    }
     if s.fleet_only(name) { let _ = s.fleet_event(name, id, value); s.fleet_paint(); return }
     let folds = (name == "fold-group" || name == "fold-shelf") && !s.list_old && !s.list_some
     match name {
@@ -392,7 +425,7 @@ pub fn App.event(mut s: App, name: str, id: str, value: str) {
         _ => { let _ = s.route_event(name, id, value) || s.front_event(name, id, value) || s.connect_event(name, id, value) || s.machines_event(name, id, value) || s.kit_event(name, id, value) || s.theme_event(name, id, value) },
     }
     s.sit_home()
-    if !one_of("draft talk-seen talk-over talk-map-hot talk-map-on talk-box talk-cite-note talk-later", name) { s.aside_dirty = true }
+    if !one_of("draft talk-seen talk-over talk-map-hot talk-map-on talk-box talk-cite-note talk-later talk-older media-tall", name) { s.aside_dirty = true }
     // Both come with every key that is typed, and the conversation shows nothing of the message box.
     if name != "draft" && name != "menus-caret" { s.rows_changed() }
     s.calm = folds
@@ -411,7 +444,11 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
     if s.notice_until < now { s.notice = "" }
     s.zone = zone
     if first { s.heard = now; s.aside_dirty = true; s.render(); return }
-    if s.rows_again { s.rows_again = false; s.rows_dirty = true }
+    // Behind the page of all agents the conversation waits: the way back to it draws it anew.
+    if s.place() != FLEET_PAGE {
+        if s.rows_again { s.rows_again = false; s.rows_dirty = true }
+        if s.aside_again { s.aside_again = false; s.aside_dirty = true }
+    }
     s.fleet_tick()
     s.account_tick()
     s.window_tick()
@@ -425,7 +462,7 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
         else if now - s.heard >= 5000 && now - s.pinged >= 5000 { s.pinged = now; s.dom.tell('S', "{\"_tag\":\"Ping\"}", "") }
     }
     s.warm_tick()
-    if minute { s.list_old = true; s.aside_dirty = true; s.rows_dirty = true }
+    if minute { s.list_old = true; s.aside_dirty = true; s.rows_dirty = true; s.cut_again() }
     else {
         // A clock tick changes neither membership nor order. Even the Working
         // shelf and project folders have their own per-thread regions.
@@ -448,13 +485,15 @@ pub fn App.tick(mut s: App, now: i64, zone: i64) {
             if slot.2.is_empty() && clock_changed(t, previous, now) { s.side_dirty_row(t.id.clone()) }
         }
     }
-    if !s.aside_dirty && (!s.pages.work.git.jobs.is_empty() || !s.pages.work.git.done.is_empty() || (s.panel.helpers.all.any { h => agent_busy(h.status) })) { s.aside_dirty = true }
+    if !s.aside_dirty && s.place() != FLEET_PAGE && (!s.pages.work.git.jobs.is_empty() || !s.pages.work.git.done.is_empty() || (s.panel.helpers.all.any { h => agent_busy(h.status) })) { s.aside_dirty = true }
     for r in s.runs {
         // The clock of a long turn stands still for a minute at a time.
         let moves = s.rows_dirty || (r.started > 0 && span(previous - r.started) != span(now - r.started))
         if moves && r.finished == 0 && !s.setup_waits(r.id) && s.squeeze_from(r.id) == 0 { s.stale.push("working:${r.id}") }
     }
+    s.only_news = !minute
     s.render()
+    s.only_news = false
 }
 
 /// The conversation may read differently now.
@@ -476,10 +515,17 @@ pub fn App.hear(mut s: App, data: [u8]) fails { std.json.Bad } {
 }
 
 pub fn App.show(mut s: App) {
+    // A flood of terminal output changes that terminal and nothing else on the page.
+    if !s.more && !s.lost { s.term_more(); return }
+    s.more = false
     s.calm = !s.loud
     s.loud = false
+    s.only_news = s.far_came && !s.near_came
+    s.far_came = false
+    s.near_came = false
     s.render()
     s.calm = false
+    s.only_news = false
 }
 
 /// Hands on what was answered about pull requests, by their own machine or by one in its place. Handing one on can bring another.
@@ -502,14 +548,59 @@ pub fn App.route_flush(mut s: App) fails { std.json.Bad } {
     }
 }
 
+/// True when all of it is about threads that are no family of the open one.
+priv fn App.far_news(s: App, m: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if s.open.is_empty() { return false }
+    let home = s.eldest(s.open)
+    let values = m.field("values")?
+    while values.next_elem()? is .Some(v) {
+        let id = match v.str_or("kind", "")? {
+            "thread.patched" => v.str_or("threadId", "")?,
+            "thread.updated" => v.field("thread")?.str_or("id", "")?,
+            _ => { return false },
+        }
+        if s.thread_at(id) == std.u64.MAX || s.eldest(id) == home { return false }
+    }
+    true
+}
+
+/// The thread that this one, its parent or theirs came from.
+priv fn App.eldest(s: App, id: str) -> str {
+    let top = id.clone()
+    for _ in 0..8 {
+        let i = s.thread_at(top)
+        if i == std.u64.MAX || s.threads[i].parent.is_empty() { break }
+        top = s.threads[i].parent.clone()
+    }
+    top
+}
+
 priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
     let tag = m.str_or("_tag", "")?
     let of = m.str_or("requestId", "")?
+    if tag == "Chunk" {
+        let printed = s.kit.asks.get(of) ?? ""
+        if printed.starts_with("panel:term-on:") && s.term_shown_here(printed[6..printed.len()].clone()) {
+            s.dom.tell('S', "{\"_tag\":\"Ack\",\"requestId\":\"$of\"}", "")
+            let values = m.field("values")?
+            while values.next_elem()? is .Some(v) {
+                if v.str_or("type", "")? != "output" { s.more = true; s.loud = true; s.near_came = true; s.aside_dirty = true; s.rows_changed() }
+                s.answer(printed, v)?
+            }
+            return
+        }
+    }
+    s.more = true
     let was = s.loud
     s.loud = true
-    if !(tag == "Chunk" && of == "${s.sub}") { s.aside_dirty = true }
-    // What comes of the open thread says itself whether it changed anything.
-    if tag == "Exit" || (tag == "Chunk" && of != "${s.sub}") { s.rows_changed() }
+    if tag == "Chunk" && (of == "${s.shell}" || of == "${s.sub}") { s.far_came = true } else { s.near_came = true }
+    // What another thread does has nothing to do with the conversation that is open: should it have after all, the next second shows it.
+    if tag == "Chunk" && of == "${s.shell}" && s.far_news(m)? { s.rows_again = true; s.aside_again = true }
+    else {
+        if !(tag == "Chunk" && of == "${s.sub}") { s.aside_dirty = true }
+        // What comes of the open thread says itself whether it changed anything.
+        if tag == "Exit" || (tag == "Chunk" && of != "${s.sub}") { s.rows_changed() }
+    }
     if tag == "Exit" {
         let told = refusal_told(std.text.from_utf8_lossy(m.field("exit")?.raw()?))
         let exit = if told.is_empty() { m.field("exit")? } else { std.json.Cursor.new(told) }
@@ -877,6 +968,7 @@ priv fn App.put_item_fast(mut s: App, move new: Item, mut seen_idx: Map<str, u64
 
 pub fn App.render(mut s: App) {
     if s.front_paint() { s.frame_key = ""; return }
+    s.cut_open()
     s.comp_step()
     let fkey = "${s.open.is_empty()}|${s.blood}|${s.red_blood}|${s.strip_kept()}|${s.lk_on()}|${s.living_mode()}|${s.asking()}|${s.panel.alone}|${s.beside_waits()}|${s.pop_is()}|${s.pop_here()}|${s.panel_on()}|${s.panel.full}|${s.lane_end()}|${s.kit.page}|${s.pages.under}|${joined(s.nav_hidden(), ",")}|${s.menus.astray.on}|${s.menus.astray.far}|${s.menus.astray.why}"
     if s.frame_key != fkey || s.dom.is_blank("root") {
@@ -891,7 +983,7 @@ pub fn App.render(mut s: App) {
     s.graft_paint()
     s.dom.paint("hero", s.v_hero())
     s.dom.paint("strip", s.v_strip())
-    if s.list_old || s.list_some { s.rows_dirty = true; s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.side_near = !s.list_old; s.paint_sidebar(); s.side_near = false; s.list_some = false; { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
+    if s.list_old || s.list_some { if s.list_old { s.rows_dirty = true } else { s.rows_again = true }; s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.side_near = !s.list_old; s.paint_sidebar(); s.side_near = false; s.list_some = false; { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
     else if !s.side_stale.is_empty() { s.paint_side_stale() }
     s.dom.paint("controls", s.v_controls())
     s.dom.paint("send", s.v_send())
@@ -920,7 +1012,7 @@ priv fn App.rows_told(s: App) -> str {
     let end: Vec<Row> = []
     s.talk_end(mut end)
     let ids = joined([r.id.clone() for r in end], " ")
-    let sizes = "${s.items.len()} ${s.runs.len()} ${s.talk.turns} ${s.talk.queue.len()} ${s.window_facts()} ${s.unfolded.len()} ${s.setup_shown().len()}"
+    let sizes = "${s.items.len()} ${s.runs.len()} ${s.talk.turns} ${s.talk.cut} ${s.talk.queue.len()} ${s.window_facts()} ${s.unfolded.len()} ${s.setup_shown().len()}"
     "${s.open}|$sizes|$ids|${s.sync_phase()} ${s.talk.sync.shown}|${s.has_status()} ${s.sent_any()} ${s.v_alert().is_empty()}|${s.pages.near.step}|${s.pages.settings.live.tools}"
 }
 

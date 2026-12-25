@@ -19,7 +19,7 @@ const enter = pick => {
   }; go()
 }
 const follow = () => {
-  const l = find('[data-r=work-list]')?.querySelector('[data-workspace-area=pull-requests]'), now = l && seen(l) ? 'pull-requests' : find('[data-r=work-list]')?.firstElementChild ? 'other' : '', b = now && beside(), s = b ? b.ariaLabel : ''
+  const at = window.bloodCode.region('work-list'), l = at?.querySelector('[data-workspace-area=pull-requests]'), now = l && seen(l) ? 'pull-requests' : at?.firstElementChild ? 'other' : '', b = now && beside(), s = b ? b.ariaLabel : ''
   if (now !== page) { page = now; side = s; if (now === 'pull-requests') enter(() => find('[data-r=work-list] [data-workspace-area=pull-requests]')); return }
   // What had the keyboard is gone, a button that was pressed for one: its part of the page takes over.
   if (last && !last.isConnected && document.activeElement === document.body) { last = undefined; if (now && s === side) { const name = among; enter(() => name === 'panel' ? beside() : find(`[data-r=work-list] [data-workspace-area=${name}]`)) } }

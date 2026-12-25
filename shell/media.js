@@ -8,7 +8,7 @@ const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, k
 const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0
 // A medium above the reader grows without moving what they read; at the end they stay at the end.
 let scroller, tail = true
-const pane = () => scroller?.isConnected ? scroller : scroller = (() => { let e = find('[data-r=rows]'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e })()
+const pane = () => scroller?.isConnected ? scroller : scroller = (() => { let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e })()
 document.addEventListener('scroll', e => { const s = e.target; if (s === pane()) tail = s.scrollHeight - s.scrollTop - s.clientHeight < 80 }, true)
 const held = f => { const s = pane(), end = tail; f(); if (s && end) s.scrollTop = s.scrollHeight }
 const seen = new WeakMap()
@@ -172,7 +172,7 @@ const deeds = {
     // The browser has its own words for a picture that never came, so the reason is taken from the picture.
     return navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]).catch(async e => { await b; throw e })
   },
-  add: async (u, name) => { const b = await read(u), d = new DataTransfer(), to = find('[data-input=draft]'); if (!to) throw Error("The chat isn't ready to accept input right now."); d.items.add(new File([b], name, { type: b.type })); to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) },
+  add: async (u, name) => { const b = await read(u), d = new DataTransfer(), to = app.place('draft', 'data-input'); if (!to) throw Error("The chat isn't ready to accept input right now."); d.items.add(new File([b], name, { type: b.type })); to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) },
 }
 let slow
 if (!navigator.clipboard?.write || !window.ClipboardItem) setTimeout(() => app.event('media-no-copy'))
