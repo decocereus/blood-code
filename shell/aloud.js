@@ -131,7 +131,7 @@ const publish = (id, status, why = '') => { state = { id, status }; doc.toggleAt
 const bars = v => { const b = find('[data-aloud-level]'); if (!b) return; const l = bars.l ??= Array(24).fill(0); l.shift(); l.push(v); const calm = matchMedia('(prefers-reduced-motion: reduce)').matches; [...b.children].forEach((e, i) => { const x = l[i] ?? 0; e.style.opacity = .3 + x * .55; e.style.transform = `scaleY(${calm ? .4 : Math.max(.2, x)})` }) }
 const release = () => { const j = job; job = null; if (j) { j.quit.abort(); j.quiet?.(); j.wake?.(); const v = j.voice; j.voice = null; v?.stop() } bars.l = null; mark(null) }
 export const stop = () => { asked++; release(); if (state.status !== 'idle') publish(null, 'idle') }
-const root = id => find(`[data-r="text:${CSS.escape(id)}"]`)
+const root = id => find(`[data-r="text:${CSS.escape(id)}"], [data-cite-source="${CSS.escape(id)}"]`)
 export const start = async (id, o = {}) => {
   const mine = ++asked, set = o.set ?? want.set; if (!set || set.provider === 'off') return
   const el = root(id); if (el && !o.talk) { await learn(el.textContent); if (mine !== asked) return } const talk = o.talk ?? (o.text !== undefined ? { text: o.text, map: [], blocks: [] } : el && speech(el, set.skipCodeBlocks !== false)); if (!talk?.text) return
