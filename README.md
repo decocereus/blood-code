@@ -38,7 +38,7 @@ npx t3extensions install @decocereus/blood-code
 
 In T3 Code Desktop, choose **View → Use Custom Frontend**, paste the folder path the command prints, then choose **Trust and Use**.
 
-When a new version is out, an **Update** button appears in the sidebar. It installs the update and reloads the window while your agents keep running. To find new versions, the app reads the public list on t3extensions.com. You can also run `npx t3extensions update` yourself.
+When a new version is out, an update button appears at the bottom of the sidebar. It installs the update and reloads the window while your agents keep running. To find new versions, the app reads the public list on t3extensions.com. You can also run `npx t3extensions update` yourself.
 
 You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
@@ -52,7 +52,7 @@ The animated [Blood Icons](https://github.com/decocereus/blood-icons) and the [B
 
 ## Speed
 
-In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger download. The first visit starts with 4.3 MB compressed, and the other 5.5 MB arrive once the page is quiet.
+In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger download. The first visit starts with 4.4 MB compressed, and the other 5.7 MB arrive once the page is quiet.
 
 | Metric | T3 Code | Blood Code |
 | --- | ---: | ---: |
@@ -67,11 +67,11 @@ In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** wi
 | Longest pause while scrolling a long conversation | 20 ms | 22 ms |
 | Longest pause per keystroke | 1.6 ms | 1.9 ms |
 | First paint (logo) | 28 ms | 32 ms |
-| First download, compressed | 3.4 MB | 4.3 MB, then 5.5 MB |
+| First download, compressed | 3.4 MB | 4.4 MB, then 5.7 MB |
 
 ### How we measured
 
-On December 25, 2026, we alternated between Blood Code and T3 Code Nightly 0.1.18 in Chrome on a MacBook Pro with an M4 Pro chip. Both connected to the same server with 22 open threads. We measured reloads and memory with agents idle, then ran the other tests with 15 agents writing concurrently. Each result is the median of 12 runs for reloads, 3 for memory and 3–129 for the other measurements.
+On December 25, 2026, we alternated between Blood Code 1.0 and T3 Code Nightly 0.1.18 in Chrome on a MacBook Pro with an M4 Pro chip. Both connected to the same server with 22 open threads. We measured reloads and memory with agents idle, then ran the other tests with 15 agents writing concurrently. Each result is the median of 12 runs for reloads, 3 for memory and 3–129 for the other measurements. Blood Code 1.2 was as fast as 1.1 when we ran the interaction and reload tests again. The download sizes are for 1.2.
 
 Opening a long conversation took about the same time in both frontends. Chrome’s overall memory use was also similar after navigating. With ten times as many threads and agents, Blood Code used 168 MB of page memory and opened a long conversation in 40 ms. T3 Code used 253 MB and took 69 ms.
 
@@ -113,7 +113,7 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 
 ## Known limits
 
-- The WebAssembly module is 25 MB, 10 MB of it needed to start. The first visit over a slow connection takes a while.
+- The WebAssembly module is 25.5 MB, 10.6 MB of it needed to start. The first visit over a slow connection takes a while.
 - New T3 Code server features may take time to reach Blood Code.
 - Release builds take about a minute because Blood 0.0.19 links the entire program on each build.
 
