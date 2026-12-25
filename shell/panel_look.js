@@ -74,7 +74,7 @@ function rows(o, { table, page }) {
   let q; try { q = o.db.prepare(`select * from ${named(table)} limit 50 offset ${page * 50}`); const columns = q.getColumnNames().slice(0, 50), out = []; while (q.step()) out.push(q.get().slice(0, 50).map(c => c === null ? 'NULL' : c instanceof Uint8Array ? `[blob: ${c.length} byte${c.length === 1 ? '' : 's'}]` : String(c).slice(0, 1024))); say(o.key, 'rows', JSON.stringify({ table, page, columns, rows: out })) } catch { say(o.key, 'fail', 'table-unavailable 0') } finally { q?.free() }
 }
 // Documents made of XML in a zip. Only the parts that carry text or pictures are handed over.
-const PARTS = /(\.rels|\.opf|\.ncx|\.x?html?|^META-INF\/(container|manifest)\.xml|^mimetype|^content\.xml|^styles\.xml|^word\/(document|numbering|styles|footnotes)\.xml|^xl\/(workbook|sharedStrings|styles|worksheets\/[^/]+)\.xml|^ppt\/(presentation|slides\/[^/]+|notesSlides\/[^/]+|slideLayouts\/[^/]+|slideMasters\/[^/]+)\.xml)$/i
+const PARTS = /(\.rels|\.opf|\.ncx|\.x?html?|^META-INF\/(container|manifest)\.xml|^mimetype|^content\.xml|^styles\.xml|^word\/(document|numbering|styles|footnotes)\.xml|^xl\/(workbook|sharedStrings|styles|worksheets\/[^/]+)\.xml|^ppt\/(presentation|slides\/[^/]+|notesSlides\/[^/]+|slideLayouts\/[^/]+|slideMasters\/[^/]+)\.xml)\s*$/i
 async function office(o) {
   let b = o.bytes; if (b[0] === 0xd0 && b[1] === 0xcf) b = (await locks()).office(b, o.word)
   let list; try { list = zip(b) } catch (e) { throw wrong(e.code === 'zip-unreadable' ? 'office-invalid' : e.code === 'archive-too-many-entries' ? 'office-too-many-entries' : e.code) }
