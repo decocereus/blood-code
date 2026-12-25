@@ -37,14 +37,14 @@ let wait; const over = e => e.target.closest?.('[data-up-notes]'), open = b => {
 document.addEventListener('pointerover', e => { const b = over(e); if (b) { clearTimeout(wait); open(b) } else if (document.querySelector('[data-up-card]')) { if (e.target.closest('[data-up-card]')) clearTimeout(wait); else shut() } })
 document.addEventListener('focusin', e => { const b = over(e); if (b?.matches(':focus-visible')) open(b); else if (document.querySelector('[data-up-card]') && !e.target.closest('[data-up-card]')) shut() })
 
-// Blood Code's own update. Its version is in the page, the newest one in the listing it is installed from, and the installer leaves a file beside the page.
+// Blood Code's own update. Its version is in the page, the newest one for this T3 Code in the listing it is installed from, and the installer leaves a file beside the page.
 const OWN = 'blood:own-update', LIST = 'https://t3extensions.com/registry.json', SLUG = 'decocereus/blood-code', mine = document.querySelector('meta[name=version]')?.content ?? ''
 const news = async loud => {
-  const said = { now: mine, loud, cli: false, to: '', tested: [], why: '' }
+  const said = { now: mine, loud, cli: false, to: '', tested: [], builds: {}, why: '' }
   try { said.cli = (await (await fetch('./t3ext-manifest.json', { cache: 'no-store' })).json()).slug === SLUG } catch { }
   try {
     const r = await fetch(LIST, { cache: 'no-cache', credentials: 'omit', referrerPolicy: 'no-referrer' }); if (!r.ok) throw Error(`The list of versions answered with ${r.status}.`)
-    const it = (await r.json()).listings?.find(l => l.slug === SLUG); said.to = it?.install?.url?.match(/\/v(\d+\.\d+\.\d+)\//)?.[1] ?? ''; said.tested = it?.t3Versions ?? []
+    const it = (await r.json()).listings?.find(l => l.slug === SLUG); const ver = url => url?.match(/\/v(\d+\.\d+\.\d+)\//)?.[1] ?? ''; said.to = ver(it?.install?.url); said.builds = Object.fromEntries(Object.entries(it?.install?.builds ?? {}).map(([k, b]) => [k, ver(b?.url)]).filter(b => b[1])); said.tested = it?.t3Versions ?? []
   } catch (e) { said.why = words(e) }
   app.event('up-own', '', JSON.stringify(said))
 }

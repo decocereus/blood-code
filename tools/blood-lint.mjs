@@ -28,6 +28,8 @@ for (const f of readdirSync(srcDir).sort()) {
   if (!f.endsWith('.blood') || f.endsWith('_tests.blood')) continue
   const text = readFileSync(join(srcDir, f), 'utf8')
   const lines = text.split('\n')
+  // These escape the question themselves: a name escaped before shows its `&amp;`.
+  lines.forEach((l, i) => { if (/\b(?:v_ask|v_asked|p_menus_confirm)\((?:esc\(|"(?:[^"\\$]|\\.|\$(?!\{esc\())*\$\{esc\()/.test(l) && !/fn (?:v_ask|v_asked|p_menus_confirm)\(/.test(l)) errors.push(`${f}:${i + 1} escapes a name that the question escapes again`) })
 
   if (/try_box_take<\s*App\s*>|box_new<\s*App\s*>|box_put<\s*App\s*>/.test(text)) {
     errors.push(`src/${f}: direct App value copy in std.hot box (67 KB per call + 200 KB stack); wrap in Vec<App>`)

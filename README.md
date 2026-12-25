@@ -42,7 +42,7 @@ When a new version is out, an update button appears at the bottom of the sidebar
 
 You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
-We tested v1.2.0 with T3 Code `0.1.17` and T3 Code Nightly `0.1.18-nightly.20261225.6774`. Other versions may show a compatibility warning.
+We tested v1.2.1 with T3 Code `0.1.17` and T3 Code Nightly `0.1.18-nightly.20261225.6774`. Other versions may show a compatibility warning.
 
 ## Themes and Blood Mode
 
