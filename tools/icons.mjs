@@ -4,10 +4,10 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-const root = join(import.meta.dirname, '..'), at = f => resolve(root, f), read = f => readFileSync(f, 'utf8')
-const about = () => execFileSync('blood', ['pkg', 'info', 'blood_icons'], { cwd: root, encoding: 'utf8' })
+const root = join(import.meta.dirname, '..'), blood = join(root, 'tools/blood.pl'), at = f => resolve(root, f), read = f => readFileSync(f, 'utf8')
+const about = () => execFileSync(blood, ['pkg', 'info', 'blood_icons'], { cwd: root, encoding: 'utf8' })
 let info = about(); let kept = /^\s*cached: (.+)$/m.exec(info)?.[1]
-if (kept && !existsSync(at(kept))) { execFileSync('blood', ['pkg', 'fetch'], { cwd: root, stdio: 'ignore' }); kept = /^\s*cached: (.+)$/m.exec(about())?.[1] }
+if (kept && !existsSync(at(kept))) { execFileSync(blood, ['pkg', 'fetch'], { cwd: root, stdio: 'ignore' }); kept = /^\s*cached: (.+)$/m.exec(about())?.[1] }
 if (!kept) throw Error('blood_icons is not in package.lock')
 const folder = at(kept)
 if (process.argv[2] === '--folder') { console.log(folder); process.exit() }
