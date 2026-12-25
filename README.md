@@ -46,7 +46,7 @@ We tested v1.2.1 with T3 Code `0.1.17` and T3 Code Nightly `0.1.18-nightly.20261
 
 ## Themes and Blood Mode
 
-Choose Dark Blood, Light Blood or your own T3 Code theme. Click the drop to switch into Blood Mode, where every icon fills with blood, more of it flows on the All agents page and usage figures turn red. Click it again to switch back.
+Choose Dark Blood, Light Blood or your own T3 Code theme. Click the drop to switch into Blood Mode, where every icon fills with blood, more of it flows on the All agents page and usage figures turn red. Click it again to switch back. The first time on a device, the change is a one-minute ride with a jump scare and sound. Press Escape to skip it, or turn it off or replay it in **Settings → Appearance → Blood Mode transformation**. Reduce Motion skips it.
 
 The animated [Blood Icons](https://github.com/decocereus/blood-icons) and the [Blood Mono](https://github.com/decocereus/blood-mono) typeface are available separately. Both are open source.
 

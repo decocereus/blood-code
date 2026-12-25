@@ -17,8 +17,12 @@ mkdir -p "$out/.new"
 # With Binaryen's wasm-split the program is cut in two, by the names of its functions. Without it, it stays one file.
 if command -v wasm-split >/dev/null 2>&1; then export BLOOD_CODE_NAMES=1; fi
 blood ${DB:+--db "$DB"} build blood-code --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/blood-code.wasm" "$@"
+# The ride into Blood Mode is a program of its own, fetched only when it plays.
+new="$(cd "$out/.new" && pwd)" ride_cc="$(pwd)/tools/ride-cc.sh"
+case "$DB" in /*) ride_db="$DB-ride" ;; *) ride_db="$(pwd)/${DB:-.db}-ride" ;; esac
+(cd ride && RIDE_CC="$BLOOD_CC" BLOOD_CC="$ride_cc" BLOOD_CODE_NAMES= blood --db "$ride_db" build blood-ride --release --opt 3 --emit cdylib --target wasm32-unknown-unknown -o "$new/ride.wasm")
 if [ -n "$BLOOD_CODE_NAMES" ] && [ -z "$WHOLE" ]; then node tools/split.mjs "$out/.new"; fi
-for f in "$out"/.new/blood-code*.wasm; do
+for f in "$out"/.new/blood-code*.wasm "$out/.new/ride.wasm"; do
   if command -v brotli >/dev/null 2>&1; then brotli -f -q 9 -k "$f"; fi
   if command -v gzip >/dev/null 2>&1; then gzip -f -9 -k "$f"; fi
 done

@@ -1,0 +1,149 @@
+/// A sea from its spectrum: 256 by 256 waves, each at the speed water gives it, added up by a Fourier transform.
+namespace ride
+
+pub const TILE: u64 = 256
+/// One row while it is being added up: height and the lean along z, real parts first, then the imaginary ones.
+pub const ROW: u64 = 1024
+pub const TAU: f32 = 6.2831855
+
+@overflow(wrap)
+pub fn dice(mut seed: u64) -> f32 {
+    seed = (seed * 1664525 + 1013904223) & 4294967295
+    ((seed >> 8).to_f32() + 0.5) / 16777216.0
+}
+
+priv fn wave(size: f32, i: u64) -> f32 { TAU / size * (if i < 128 { i.to_f32() } else { i.to_f32() - 256.0 }) }
+
+/// Fills `start` (four numbers a wave). `size` is the width of the tile in metres, the wind blows along (wx, wz). The waves come out one metre high on average.
+pub fn sea_start(mut start: [f32], size: f32, wind: f32, wx: f32, wz: f32, finest: f32, seed0: u32) {
+    if start.len() < TILE * TILE * 4 { return }
+    let seed = seed0.to_u64() + 77
+    let big = wind * wind / 9.81
+    let all: f32 = 0.0
+    for j in 0..TILE {
+        for i in 0..TILE {
+            let kx = wave(size, j)
+            let kz = wave(size, i)
+            let k2 = kx * kx + kz * kz
+            let a = dice(mut seed)
+            let b = dice(mut seed)
+            let o = (j * TILE + i) * 4
+            start[o] = 0.0; start[o + 1] = 0.0; start[o + 2] = 0.0; start[o + 3] = 0.0
+            if k2 < 0.0000001 || i == 128 || j == 128 { continue }
+            let along = (kx * wx + kz * wz) / k2.sqrt()
+            // Few waves run against the wind.
+            let way = if along > 0.0 { 0.06 + along * along } else { 0.03 + along * along * 0.10 }
+            let power = (-1.0 / (k2 * big * big)).exp() / (k2 * k2) * way * (-k2 * finest * finest).exp()
+            let r = (-2.0 * a.ln()).sqrt() * (power * 0.5).sqrt()
+            start[o] = r * (TAU * b).cos()
+            start[o + 1] = r * (TAU * b).sin()
+            start[o + 2] = (9.81 * k2.sqrt()).sqrt()
+            all += r * r * 2.0
+        }
+    }
+    let even = if all > 0.0 { 1.0 / all.sqrt() } else { 0.0 }
+    for i in 0..TILE * TILE { start[i * 4] *= even; start[i * 4 + 1] *= even }
+}
+
+/// Adds up every column at once, a whole row at a time.
+priv fn turn(mut a: [f32], sines: [f32]) {
+    if a.len() < TILE * ROW { return }
+    let j: u64 = 0
+    for i in 1..TILE {
+        let bit: u64 = 128
+        while j & bit != 0 { j = j ^ bit; bit = bit >> 1 }
+        j = j ^ bit
+        if i < j { for m in 0..ROW { let x = a[i * ROW + m]; a[i * ROW + m] = a[j * ROW + m]; a[j * ROW + m] = x } }
+    }
+    let half: u64 = 1
+    while half < TILE {
+        let jump = 128 / half
+        let base: u64 = 0
+        while base < TILE {
+            for k in 0..half {
+                let c = sines[k * jump * 2]
+                let s = sines[k * jump * 2 + 1]
+                let p = (base + k) * ROW
+                let q = p + half * ROW
+                for m in 0..512u64 {
+                    let re = a[q + m]
+                    let im = a[q + 512 + m]
+                    let x = re * c - im * s
+                    let y = re * s + im * c
+                    let u = a[p + m]
+                    let v = a[p + 512 + m]
+                    a[q + m] = u - x; a[q + 512 + m] = v - y
+                    a[p + m] = u + x; a[p + 512 + m] = v + y
+                }
+            }
+            base += half * 2
+        }
+        half *= 2
+    }
+}
+
+priv fn flip(mut a: [f32]) {
+    for part in 0..4u64 {
+        for j in 0..TILE {
+            for i in j + 1..TILE {
+                let p = j * ROW + part * 256 + i
+                let q = i * ROW + part * 256 + j
+                let x = a[p]; a[p] = a[q]; a[q] = x
+            }
+        }
+    }
+}
+
+/// The sea at one moment. For each place: its height, how far it is pushed along x and z, and how much old foam lies there.
+pub fn sea_at(start: [f32], mut work: [f32], mut out: [f32], size: f32, t: f32, tall: f32, chop: f32, keep: f32) {
+    if start.len() < TILE * TILE * 4 || work.len() < TILE * ROW || out.len() < TILE * TILE * 4 { return }
+    let sines: Vec<f32> = Vec.with_capacity(256)
+    for k in 0..128u64 { let a = TAU * k.to_f32() / 256.0; sines.push(a.cos()); sines.push(a.sin()) }
+    for j in 0..TILE {
+        let kx = wave(size, j)
+        for i in 0..TILE {
+            let kz = wave(size, i)
+            let o = (j * TILE + i) * 4
+            let m = (((TILE - j) % TILE) * TILE + (TILE - i) % TILE) * 4
+            let w = start[o + 2] * t
+            let (c, s) = (w.cos(), w.sin())
+            // A wave and its mirror, so that heights are real.
+            let re = ((start[o] + start[m]) * c - (start[o + 1] + start[m + 1]) * s) * tall
+            let im = ((start[o + 1] - start[m + 1]) * c + (start[o] - start[m]) * s) * tall
+            let k = (kx * kx + kz * kz).sqrt() + 0.000001
+            // The push along x is the same waves a quarter turn on, so it rides in the imaginary half of the height.
+            let x = 1.0 + kx / k * chop
+            let q = j * ROW + i
+            work[q] = re * x; work[q + 512] = im * x
+            // The push along z, alone: minus i times the wave.
+            let z = kz / k * chop
+            work[q + 256] = im * z; work[q + 768] = -re * z
+        }
+    }
+    turn(mut work, sines)
+    flip(mut work)
+    turn(mut work, sines)
+    let cell = 256.0 / size * 0.5
+    for j in 0..TILE {
+        let up = ((j + 255) % TILE) * ROW
+        let down = ((j + 1) % TILE) * ROW
+        for i in 0..TILE {
+            let o = (j * TILE + i) * 4
+            let l = (i + 255) % TILE
+            let r = (i + 1) % TILE
+            let row = j * ROW
+            out[o] = work[row + i]
+            out[o + 1] = work[row + 512 + i]
+            out[o + 2] = work[row + 256 + i]
+            // Where the skin folds over itself a crest has broken, and leaves foam.
+            let xx = 1.0 + (work[row + 512 + r] - work[row + 512 + l]) * cell
+            let zz = 1.0 + (work[down + 256 + i] - work[up + 256 + i]) * cell
+            let xz = (work[down + 512 + i] - work[up + 512 + i]) * cell
+            let fold = xx * zz - xz * xz
+            let fresh = if fold < 0.62 { (0.62 - fold) * 1.5 } else { 0.0 }
+            let old = out[o + 3] * keep
+            let f = if fresh > old { fresh } else { old }
+            out[o + 3] = if f > 1.0 { 1.0 } else { f }
+        }
+    }
+}

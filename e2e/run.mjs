@@ -668,7 +668,7 @@ const SUITES = {
     const states = []
     for (const red of [true, false, true, false]) {
       await click('[data-act=look]')
-      const settled = await waitFor(`!document.querySelector('.bv') && document.documentElement.style.backgroundColor === '${red ? 'rgb(24, 16, 16)' : 'rgb(16, 16, 16)'}'`)
+      const settled = await waitFor(`!document.querySelector('.bv, .bc-ride') && document.documentElement.style.backgroundColor === '${red ? 'rgb(24, 16, 16)' : 'rgb(16, 16, 16)'}'`)
       const state = await cdp.eval(`({
         blood: document.documentElement.dataset.themeId === 'blood',
         seen: localStorage.getItem('blood:mode-seen') === 'true', reveals:window.reveals,
