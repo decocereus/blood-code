@@ -32,7 +32,7 @@ priv fn App.grp_under(s: App, id: str) -> Vec<str> {
 /// Every thread of a group, wherever it is.
 priv fn App.grp_all(s: App, group: str) -> Vec<str> { let out: Vec<str> = []; for t in s.threads { if t.group == group { out.push(t.id.clone()) } }; out }
 
-priv fn group_json(t: Thread) -> str { "{\"id\":${quote(t.group)},\"name\":${quote(t.group_name)}${icon_json(t.group_icon)}}" }
+pub fn group_json(t: Thread) -> str { "{\"id\":${quote(t.group)},\"name\":${quote(t.group_name)}${icon_json(t.group_icon)}}" }
 
 pub fn icon_mark(i: Icon, look: str) -> str {
     match i.kind {
@@ -80,6 +80,16 @@ pub fn App.v_group_head(s: App, want: Shelf, list: Vec<u64>) -> str {
     if here { html.replace("text-sidebar-foreground/75 hover:text-sidebar-foreground", "text-sidebar-foreground") } else { html }
 }
 
+/// "2x2" as the names of icons have it, "2x-2".
+pub fn icon_typed(find: str) -> str {
+    let out = ""
+    for i in 0..find.len() {
+        out.push(some_of(find, i, i + 1))
+        if i > 0 && i + 1 < find.len() && find.byte(i) == 'x' && find.byte(i - 1) >= '0' && find.byte(i - 1) <= '9' && find.byte(i + 1) >= '0' && find.byte(i + 1) <= '9' { out.push("-") }
+    }
+    out
+}
+
 /// The group a thread is in, as JSON.
 pub fn App.group_was(s: App, id: str) -> str { let i = s.thread_at(id); if i == std.u64.MAX || s.threads[i].group.is_empty() { "null" } else { group_json(s.threads[i]) } }
 
@@ -110,8 +120,10 @@ priv fn App.grp_new(mut s: App) {
 priv fn App.grp_problem(s: App, g: Grp) -> str {
     let name = lower(g.name.trim())
     if !name.is_empty() {
+        // What an earlier try of this window made is not another group.
+        let own = if g.existing && !s.group_made(g.name.trim()).is_empty() { s.menus.tries.made.clone() } else { "" }
         for t in s.threads {
-            if !t.archived && !t.group.is_empty() && lower(t.group_name) == name { return "A group with this name already exists." }
+            if !t.archived && !t.group.is_empty() && t.group != own && lower(t.group_name) == name { return "A group with this name already exists." }
         }
         for x in s.menus.unsent.list {
             if x.id.starts_with("group-draft-") && lower(json_text(x.join, "name")) == name { return "A draft group with this name already exists." }
@@ -121,7 +133,7 @@ priv fn App.grp_problem(s: App, g: Grp) -> str {
         if g.checked.is_empty() { return "Select at least one thread." }
         for (id, host, was) in g.checked {
             let i = s.group_candidate(id)
-            if i == std.u64.MAX || s.threads[i].host != host || s.group_was(id) != was {
+            if i == std.u64.MAX || s.threads[i].host != host || (s.group_was(id) != was && !s.menus.tries.waits.contains(id)) {
                 return "A selected thread changed or disconnected. Clear the selection and choose again."
             }
         }
@@ -133,18 +145,12 @@ priv fn App.grp_problem(s: App, g: Grp) -> str {
 }
 
 priv fn App.grp_start(mut s: App, g: Grp) {
-    if !s.menus.grouping || !s.grp_problem(g).is_empty() || s.pop_is() { return }
-    let id = s.new_id("g")
-    let join = "{\"id\":${quote(id)},\"name\":${quote(g.name.trim())}${icon_json(g.mark())}}"
+    if !s.menus.grouping || s.group_busy() || !s.grp_problem(g).is_empty() || s.pop_is() { return }
+    let made = if g.existing { s.group_made(g.name.trim()) } else { "" }
+    let id = if made.is_empty() { s.new_id("g") } else { s.menus.tries.made.clone() }
+    let join = if made.is_empty() { "{\"id\":${quote(id)},\"name\":${quote(g.name.trim())}${icon_json(g.mark())}}" } else { made }
     s.group_dress_keep(id, g.dress)
-    if g.existing {
-        s.menus_close()
-        for (thread, _, was) in g.checked {
-            s.command("thread.group.set", thread, ",\"expectedGroup\":$was,\"group\":$join")
-        }
-        s.menus.grp.checked = []
-        return
-    }
+    if g.existing { s.group_try([(x.0.clone(), x.2.clone()) for x in g.checked], join, id); return }
     s.page_off()
     s.start_in(g.home)
     s.menus.grp.join = join.clone()
@@ -305,7 +311,7 @@ pub fn App.grp_event(mut s: App, name: str, id: str, value: str) -> bool {
         "menus-grp-source" => { s.menus.grp.existing = id == "existing" },
         "menus-grp-query" => { s.menus.grp.query = value.clone(); s.menus.grp.limit = 24 },
         "menus-grp-more" => { s.menus.grp.limit += 24 },
-        "menus-grp-check" => { if s.menus.grp.existing { s.grp_check(id) } },
+        "menus-grp-check" => { if s.menus.grp.existing && !s.group_busy() { s.grp_check(id) } },
         "menus-grp-clear" => { s.menus.grp.checked = [] },
         // Blood and Lucide are two shelves of one kind, so a saved icon reads the same in every client.
         "menus-grp-kind" => { let shelf = id == "blood" || id == "lucide"; if shelf { s.menus.grp.shelf = id.clone() }; s.menus.grp.kind = if shelf { "lucide" } else { id.clone() }; s.menus.grp.bare = false },
@@ -424,7 +430,7 @@ priv fn v_picker(g: Grp, blood: bool, lucide: bool, bar: str, words: str) -> str
         "monogram" => { let fine = letters_ok(g.letters); body.push(p_gaps_mono_pane(monogram_of(g.was), yes(!fine), if fine { "text-muted-foreground" } else { "text-destructive-foreground" })) },
         _ => {
             let typed = lower(g.find.trim())
-            let find = if blood { typed.replace(" ", "-") } else { typed.clone() }
+            let find = icon_typed(if blood { typed.replace(" ", "-") } else { typed.clone() })
             let sets = ""
             if !find.is_empty() {
                 let some = ""
@@ -552,7 +558,7 @@ priv fn App.v_group_form(s: App) -> str {
         let help = if g.existing { "Choose the threads to move into this group." } else { "Start with a draft. Sending its first message saves the group." }
         form = form.replace(">Edit group</span>", ">New thread group</span>").replace("Change the group's name, icon, and color.", help).replace(">Save</button>", ">Create group</button>").replace("</span></div><div class=\"space-y-4\">", "</span></div>$picker<div class=\"space-y-4\">")
     }
-    "<div>${p_menus_back()}${marked(form, if g.ok() && problem.is_empty() { "" } else { "disabled=\"\"" })}</div>"
+    "<div>${p_menus_back()}${marked(form, if g.ok() && problem.is_empty() && !s.group_busy() { "" } else { "disabled=\"\"" })}</div>"
 }
 
 priv fn v_choice_icon(name: str, g: Grp, plain: bool, more: str) -> str {
