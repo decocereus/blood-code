@@ -46,10 +46,6 @@ We tested v1.0.0 with T3 Code Nightly `0.1.18-nightly.20261224.6733`. Other vers
 
 Choose Dark Blood, Light Blood or your own T3 Code theme. Click the drop to switch into Blood Mode. Click it again to switch back.
 
-> **Sound and motion warning**
->
-> The first click on each device plays a jump scare with sound. To skip it, turn off **Settings → Appearance → Blood Mode transformation** before clicking the drop. Reduce Motion also skips it.
-
 The animated [Blood Icons](https://github.com/decocereus/blood-icons) and the [Blood Mono](https://github.com/decocereus/blood-mono) typeface are available separately. Both are open source.
 
 ## Speed
