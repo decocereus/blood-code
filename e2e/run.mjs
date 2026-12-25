@@ -136,6 +136,7 @@ class CDP {
         this.pending.delete(m.id)
         if (m.error) rej(new Error(m.error.message)); else res(m.result)
       } else if (m.method === 'Runtime.bindingCalled') { addCalls(Buffer.from(m.params.payload, 'base64'))
+      } else if (m.method === 'Fetch.requestPaused') { setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }).catch(() => { }), 300)
       } else if (m.method === 'Runtime.exceptionThrown') {
         this.pageErrors.push(m.params?.exceptionDetails?.exception?.description ?? m.params?.exceptionDetails?.text ?? 'exception')
       } else if (m.method === 'Console.messageAdded' && m.params?.message?.level === 'error') {
@@ -1241,9 +1242,11 @@ const SUITES = {
   },
 
   // The drop stands on the page before the program has loaded, on the last colour, and is gone once Blood has drawn.
+  // The scripts after it come late here, so what is seen is what the page is without them.
   async bootDrop(cdp, baseUrl) {
     const {waitFor} = controls(cdp), shown = `document.querySelector('[data-slot=sidebar-wrapper]')`
     const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`requestAnimationFrame(() => { const d = document.getElementById('boot-shell'); window.__drop = {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, paper:d && getComputedStyle(d).backgroundColor, early:!document.getElementById('root')?.firstElementChild} })`})
+    await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
     try {
       const seen = []
       for (let i = 0; i < 2; i++) {
@@ -1251,7 +1254,7 @@ const SUITES = {
         seen.push(await cdp.eval(`({...window.__drop, left:!!document.getElementById('boot-shell'), page:getComputedStyle(document.body).backgroundColor})`))
       }
       return {ok:seen.every(x => x.there && x.early && !x.left) && seen[1].paper === seen[0].page, seen}
-    } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}) }
+    } finally { await cdp.send('Fetch.disable'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}) }
   },
 
   async downloads(cdp, baseUrl) {

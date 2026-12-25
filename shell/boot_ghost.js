@@ -3,20 +3,7 @@
 (() => {
   const KEY = 'blood:boot-ghost:v1', TTL = 10 * 60 * 1000
   const skip = () => /^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname) || /[?&](pop|one)=/.test(location.search)
-  const wantDark = () => {
-    try {
-      const t = JSON.parse(localStorage.getItem('t3code:theme') || '"system"')
-      if (t === 'dark') return true
-      if (t === 'light') return false
-    } catch { }
-    return matchMedia('(prefers-color-scheme: dark)').matches
-  }
-  // The drop in index.html stands until Blood has drawn, on the colour the page had last time. A chat beside another one starts at once and needs none.
   const drop = document.getElementById('boot-shell'), PAPER = 'blood:boot-paper'
-  try {
-    const last = JSON.parse(localStorage.getItem(PAPER) || 'null'), dark = wantDark()
-    if (drop) drop.style.background = last?.dark === dark && CSS.supports('color', last.paper) ? last.paper : dark ? '#101010' : '#f6f6f6'
-  } catch { }
   if (parent !== window) drop?.remove()
   addEventListener('pagehide', () => { try { const paper = document.body.style.backgroundColor; if (parent === window && paper) localStorage.setItem(PAPER, JSON.stringify({ dark: document.documentElement.classList.contains('dark'), paper })) } catch { } })
   const clear = () => { drop?.remove(); document.getElementById('blood-boot-ghost')?.remove() }
@@ -47,7 +34,7 @@
     const raw = sessionStorage.getItem(KEY)
     if (!raw) return
     const saved = JSON.parse(raw)
-    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== wantDark()) return
+    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== window.__bloodBootDark) return
     const host = document.createElement('div')
     host.id = 'blood-boot-ghost'
     host.setAttribute('aria-hidden', 'true')
