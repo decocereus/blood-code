@@ -270,3 +270,224 @@ test "port access: a new link asks which machine it is for, and opens its window
     let _ = s.share_event("share-at", "", "")
     assert s.share_all()
 }
+
+// One switch for every machine
+
+priv const PA_TUNNEL: str = "{\"linked\":true,\"cloudUserId\":\"u\",\"managedTunnelActive\":true,\"publishAgentActivity\":false,\"holdWebhooksWhileOffline\":false,\"linkRevoked\":false}"
+priv const PA_LOOSE: str = "{\"linked\":false,\"managedTunnelActive\":false,\"publishAgentActivity\":false}"
+
+/// All three machines, signed in, with a link each as said: Desk and Attic have a tunnel, Barn has none.
+priv fn pa_sets() -> App {
+    let s = pa_app(true)
+    s.connect.acct.state = "in"
+    s.connect.link.env = "desk"
+    s.connect.link.raw = PA_TUNNEL.clone()
+    s.pages.settings.data.insert("link@attic", PA_TUNNEL.clone())
+    s.pages.settings.data.insert("link@barn", PA_LOOSE.clone())
+    s.pages.settings.asked.push("share")
+    for spot in ["attic", "barn"] { pa_tell(mut s, spot, pa_list(pa_me(), "", "")) }
+    for spot in ["own", "attic", "barn"] { pa_need(mut s, spot, false) }
+    s
+}
+
+priv fn pa_mark(label: str, on: bool, no: str) -> SetMark { SetMark { id: lower(label), label: label.clone(), on, no_on: no.clone(), no_off: no.clone() } }
+
+priv fn pa_state(link: str) -> str { "{\"id\":\"real\",\"state\":$link,\"can\":[\"relay:read\",\"relay:write\",\"relay:configure\"]}" }
+
+test "port access: one switch says which machines differ and which cannot be changed" {
+    let two = scoped_switch([pa_mark("Desk", true, ""), pa_mark("Attic", false, "")])
+    assert !two.on && two.mixed && two.note == "Mixed · off on Attic" && two.details == "Desk: On\nAttic: Off" && !two.shut
+    assert scoped_switch([pa_mark("A", true, ""), pa_mark("B", false, ""), pa_mark("C", false, "")]).note == "Mixed · on for A"
+    assert scoped_switch([pa_mark("A", true, ""), pa_mark("B", true, ""), pa_mark("C", false, ""), pa_mark("D", false, "")]).note == "Mixed · on for 2 of 4"
+    // One that cannot be changed does not count as differing, and is not written to.
+    let held: Vec<SetMark> = [pa_mark("Desk", true, ""), pa_mark("Attic", false, "You don't have permission")]
+    let one = scoped_switch(held)
+    assert one.on && !one.mixed && one.note == "Can't change Attic" && one.details == "Attic: You don't have permission"
+    assert scoped_writes(held, false) == [("desk", "Desk")] && scoped_writes(held, true).is_empty()
+    let none = scoped_switch([pa_mark("Desk", true, "Managed by E."), pa_mark("Attic", true, "Managed by E.")])
+    assert none.on && none.shut && none.note == "Managed by E." && none.details.is_empty()
+    let apart = scoped_switch([pa_mark("Desk", true, "Managed by E."), pa_mark("Attic", false, "Managed by E.")])
+    assert !apart.on && apart.details == "Desk: On\nAttic: Off"
+    let all = scoped_switch([pa_mark("Desk", true, ""), pa_mark("Attic", true, "")])
+    assert all.on && all.note.is_empty() && all.details.is_empty()
+}
+
+test "port access: the switches stand below the clients of every machine, not with one machine" {
+    let s = pa_sets()
+    let html = s.v_access()
+    assert html.contains("id=\"access-settings\"") && html.contains("A change applies to every environment that is connected and allows it.")
+    assert html.contains("aria-label=\"T3 Connect\"") && html.contains("Mixed · off on Barn") && html.contains("aria-checked=\"mixed\"") && html.contains("aria-busy=\"false\"")
+    assert html.contains("aria-label=\"Require approval for new devices\"") && html.contains("aria-label=\"Publish agent activity\"") && html.contains("aria-label=\"Hold webhooks while offline\"")
+    // No server here has the setting of the preview tunnel.
+    assert !html.contains("aria-label=\"Preview tunnel\"")
+    s.connect.acct.state = "out"
+    let out = s.v_access_sets()
+    assert out.contains("data-act=\"acct-in\"") && !out.contains("Hold webhooks") && !out.contains("Publish agent activity") && out.contains("Require approval")
+    s.connect.acct.state = "none"
+    let bare = s.v_access_sets()
+    assert !bare.contains("T3 Connect</h3>") && bare.contains("Your permissions")
+    s.connect.acct.state = "in"
+    s.share_show("attic")
+    assert !s.v_access().contains("id=\"access-settings\"")
+    let one = pa_app(false)
+    assert !one.v_access().contains("id=\"access-settings\"") && one.v_access().contains("id=\"connections-environment\"")
+}
+
+test "port access: a link that is still read keeps its place, one that could not be read says why, and a dead tunnel how to fix it" {
+    let s = pa_sets()
+    s.connect.link.raw = ""
+    let _ = s.pages.settings.data.remove("link@attic")
+    let _ = s.pages.settings.data.remove("link@barn")
+    assert s.v_access_sets().contains("Checking…")
+    s.pages.settings.wrong.insert("link@barn", "No answer.")
+    s.pages.settings.data.insert("link@attic", PA_TUNNEL.replace("\"linkRevoked\"", "\"reachability\":{\"status\":\"unreachable\",\"cause\":\"dns_failed\",\"reason\":\"No name.\",\"fix\":\"Wait.\"},\"linkRevoked\""))
+    let html = s.v_access_sets()
+    assert html.contains("Couldn't check T3 Connect") && html.contains("No answer.") && html.contains("data-act=\"sets-look\" data-id=\"barn\"")
+    assert html.contains("Tunnel not working") && html.contains("No name.\n\nFix: Wait.") && html.contains("does-not-resolve-or-answer")
+    let _ = pa_heard(mut s)
+    let _ = s.sets_event("sets-look", "barn", "")
+    assert pa_heard(mut s).contains("setsRead") && s.v_access_sets().contains("disabled=\"\">Checking…")
+    let _ = s.sets_event("sets-state", "barn\t", "{\"state\":$PA_LOOSE}")
+    assert !s.v_access_sets().contains("Couldn't check T3 Connect")
+}
+
+test "port access: approval is saved at every machine at once and one that refuses can be tried again" {
+    let s = pa_sets()
+    pa_need(mut s, "own", true)
+    let _ = pa_heard(mut s)
+    let _ = s.sets_event("sets-flip", "approval", "")
+    let sent = pa_heard(mut s)
+    // Desk has it on already and Barn has no tunnel to approve devices for.
+    assert sent.contains("requireConnectDeviceApproval") && sent.contains("attic") && !sent.contains("barn")
+    assert s.set_saving("approval") && s.v_access_sets().contains("aria-busy=\"true\"") && !s.v_access_sets().contains("aria-label=\"Loading\"")
+    let _ = s.sets_event("sets-slow", "", "")
+    assert s.v_access_sets().contains("aria-label=\"Loading\"")
+    // A second press while it is saved does nothing.
+    let _ = s.sets_event("sets-flip", "approval", "")
+    assert s.pages.settings.sets.saves.len() == 1
+    let turn = s.pages.settings.sets.turn
+    s.share_not("attic\tsave\t$turn\trequireConnectDeviceApproval", "No.")
+    assert !s.set_saving("approval") && s.pages.settings.sets.picks.is_empty()
+    assert s.pages.work.said == "The settings could not be saved." && s.pages.work.said_more == "No." && s.pages.work.said_do == ("sets-again", "approval\ttrue\tattic", "Try again")
+    let _ = s.sets_event("sets-again", "approval\ttrue\tattic", "")
+    let next = s.pages.settings.sets.turn
+    assert next == turn + 1
+    s.share_told("attic\tsave\t$next\trequireConnectDeviceApproval", "{}")
+    assert s.spot_raw("attic", "requireConnectDeviceApproval") == "true" && s.pages.settings.sets.picks.is_empty() && s.pages.settings.sets.saves.is_empty()
+}
+
+test "port access: what failed at several machines is named with what was saved" {
+    let came: Map<str, str> = Map.new()
+    came.insert("a", "+")
+    came.insert("b", "Not now.")
+    let w = SetSave { turn: 1, id: "tunnel", on: true, envs: [("a", "Desk"), ("b", "Attic")], came }
+    assert w.missed() == ("Not saved on 1 environment\nAttic: Not now.\nSaved on: Desk", ["b"])
+}
+
+test "port access: a tunnel is turned on after a fresh look and the program it needs" {
+    let s = pa_sets()
+    let _ = pa_heard(mut s)
+    let _ = s.sets_event("sets-flip", "tunnel", "")
+    let turn = s.pages.settings.sets.turn
+    let key = "barn\t$turn"
+    assert pa_heard(mut s).contains("setsRead") && s.pages.settings.sets.jobs.len() == 1
+    // Shown from the press on.
+    assert !s.v_access_sets().contains("Mixed · off on Barn")
+    let _ = s.sets_event("sets-state", key, pa_state(PA_LOOSE))
+    assert pa_heard(mut s).contains("cloud.getRelayClientStatus") && s.pages.settings.sets.jobs[0].step == "client"
+    s.share_told("barn\tclient\t$turn", "{\"status\":\"missing\",\"version\":\"9\"}")
+    assert s.kit.layer == "conn:sets-client" && s.connect_layer().contains("Install relay client?")
+    let _ = s.sets_event("sets-install", "", "")
+    let _ = s.kit_event("layer-close", "", "")
+    assert s.kit.layer == "conn:sets-client" && s.connect_layer().contains("Installing relay client")
+    s.share_told("barn\tinstall\t$turn", "{\"type\":\"progress\",\"stage\":\"verifying\"}")
+    assert s.connect_layer().contains("Verifying download")
+    let _ = pa_heard(mut s)
+    s.share_told("barn\tinstall\t$turn", "{\"type\":\"complete\",\"status\":{\"status\":\"available\"}}")
+    let sent = pa_heard(mut s)
+    assert s.kit.layer.is_empty() && sent.contains("setsDo") && sent.contains("real")
+    let _ = s.sets_event("sets-done", key, "{\"now\":${pa_state(PA_TUNNEL)}}")
+    assert s.pages.settings.sets.jobs.is_empty() && s.pages.settings.sets.saves.is_empty() && s.set_data("link@barn") == PA_TUNNEL && s.pages.work.said.is_empty()
+}
+
+test "port access: a question about the program that is closed is a no" {
+    let s = pa_sets()
+    let _ = s.sets_event("sets-flip", "tunnel", "")
+    let turn = s.pages.settings.sets.turn
+    let _ = s.sets_event("sets-state", "barn\t$turn", pa_state(PA_LOOSE))
+    s.share_told("barn\tclient\t$turn", "{\"status\":\"missing\",\"version\":\"9\"}")
+    let _ = s.kit_event("layer-close", "", "")
+    assert s.kit.layer.is_empty() && s.pages.settings.sets.jobs.is_empty() && s.pages.work.said_more == "Relay client installation was cancelled."
+    assert s.v_access_sets().contains("Mixed · off on Barn")
+}
+
+test "port access: two changes of one link follow each other, each from a fresh look" {
+    let s = pa_sets()
+    s.set_save_at("activity", true, [("attic", "Attic")])
+    s.set_save_at("webhooks", true, [("attic", "Attic")])
+    let (a, b) = (s.pages.settings.sets.turn - 1, s.pages.settings.sets.turn)
+    assert s.pages.settings.sets.jobs[0].step == "read" && s.pages.settings.sets.jobs[1].step.is_empty()
+    // Another device turned the webhooks on meanwhile, and that stays.
+    let _ = s.sets_event("sets-state", "attic\t$a", pa_state(PA_TUNNEL))
+    assert s.pages.settings.sets.jobs[0].step == "link" && s.pages.settings.sets.jobs[0].hold.is_empty() && s.pages.settings.sets.jobs[0].managed
+    let after = PA_TUNNEL.replace("\"publishAgentActivity\":false", "\"publishAgentActivity\":true")
+    let _ = s.sets_event("sets-done", "attic\t$a", "{\"now\":${pa_state(after)}}")
+    assert s.pages.settings.sets.jobs.len() == 1 && s.pages.settings.sets.jobs[0].step == "read"
+    let _ = pa_heard(mut s)
+    let _ = s.sets_event("sets-state", "attic\t$b", pa_state(after))
+    let j = s.pages.settings.sets.jobs[0].clone()
+    assert j.publish && j.hold == "true"
+    let _ = s.sets_event("sets-no", "attic\t$b", "{\"said\":\"Could not update environment cloud preferences.\"}")
+    assert s.pages.work.said_more == "Could not update environment cloud preferences."
+}
+
+test "port access: a tunnel this device needs, or could not turn on again, is asked about first" {
+    let s = pa_sets()
+    s.pages.settings.data.insert("link@barn", PA_TUNNEL.clone())
+    let _ = s.up_event("up-may", "barn", PA_ALL.replace("relay:configure,", ""))
+    s.places.list = [Saved { id: "attic", label: "Attic", routes: [Route { id: "r", way: "relay", url: "", alias: "", host: "", user: "", port: 0, learned: false, connect: false, tailscale: false, direct: false, used: true, refused: false }] }]
+    let _ = s.sets_event("sets-flip", "tunnel", "")
+    assert s.kit.layer == "menu:sets-off" && s.pages.settings.sets.jobs.is_empty()
+    let html = s.caller_layer("menu:sets-off")
+    assert html.contains("Turn off the managed tunnel?") && html.contains("This device loses its connection to Attic. You can't turn it back on from here for Barn.") && html.contains(">Confirm</button>")
+    let _ = s.sets_event("sets-yes", "", "")
+    assert s.kit.layer.is_empty() && s.pages.settings.sets.jobs.len() == 3
+    let turn = s.pages.settings.sets.turn
+    let _ = pa_heard(mut s)
+    let _ = s.sets_event("sets-state", "attic\t$turn", pa_state(PA_TUNNEL))
+    let sent = pa_heard(mut s)
+    assert sent.contains("unlink") && sent.contains("\"through\":true")
+    // Without publishing nor a tunnel it is unlinked; with publishing it would need a new link through the old tunnel.
+    let a = s.set_at(s.caller_env("attic", "Attic"))
+    a.link = PA_TUNNEL.replace("\"publishAgentActivity\":false", "\"publishAgentActivity\":true")
+    assert (set_mark("tunnel", a) is .Some(m)) && m.no_off == "Turn off Agent activity first"
+}
+
+test "port access: a policy, an older server and a sign-in that may only look each say their part" {
+    let s = pa_sets()
+    s.pages.settings.data.insert("far:conf@attic", "{\"managedPolicy\":{\"organization\":\"Example Corp\",\"limits\":{\"connect\":false}}}")
+    let a = s.set_at(s.caller_env("attic", "Attic"))
+    assert (set_mark("activity", a) is .Some(m)) && m.no_on == "Managed by Example Corp."
+    pa_tell(mut s, "barn", pa_list(pa_me(), "", "-"))
+    s.pages.settings.data.insert("link@barn", PA_TUNNEL.replace("\"holdWebhooksWhileOffline\":false,", ""))
+    let b = s.set_at(s.caller_env("barn", "Barn"))
+    assert b.env.older && set_mark("approval", b) is .None && set_mark("webhooks", b) is .None && set_mark("preview", b) is .None
+    let _ = s.up_event("up-may", "barn", "relay:read,access:read")
+    let c = s.set_at(s.caller_env("barn", "Barn"))
+    assert (set_mark("tunnel", c) is .Some(t)) && t.no_off == "You don't have permission"
+    c.link = PA_LOOSE.clone()
+    c.env.scopes = ",relay:read,relay:write,"
+    assert (set_mark("tunnel", c) is .Some(u)) && u.no_on == "Turn it on at the computer"
+}
+
+test "port access: a connection that went is said, and a drop during a change of a link too" {
+    let s = pa_sets()
+    s.set_save_at("activity", true, [("attic", "Attic"), ("barn", "Barn")])
+    let turn = s.pages.settings.sets.turn
+    s.fleet.links[s.link_of("barn")].tie = .Off
+    let _ = s.sets_event("sets-state-no", "barn\t$turn", "x")
+    let _ = s.sets_event("sets-state-no", "attic\t$turn", "x")
+    assert s.pages.work.said == "Not saved on 2 environments" && s.pages.work.said_more == "Attic: Wait until the current T3 Connect settings can be read.\nBarn: Barn isn't connected."
+    assert set_link_why("{\"why\":{\"status\":409,\"body\":{\"_tag\":\"RelayEnvironmentLinkLimitExceededError\",\"maxTunnels\":3}}}") == "Your T3 Connect account is out of tunnels."
+    assert set_link_why("{\"kept\":true,\"why\":{\"status\":500}}").starts_with("Disconnected here") && set_link_why("{}") == "Could not update T3 Connect access."
+}

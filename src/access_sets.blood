@@ -1,0 +1,175 @@
+/// The switches of Sharing & access that hold for every machine at once: what each machine says, and how one switch shows them all.
+/// Upstream: packages/client-runtime/src/accessSettings.ts, scopedSwitch.ts. `access_save.blood` changes them, `access_sets_view.blood` draws them.
+namespace blood_code
+
+/// What the switches of one connected machine are read from.
+pub struct SetAt {
+    env: CallerEnv
+    /// Its link as it says, empty until it answered; whether the first answer is on its way; why it could not be read, and whether it is read once more.
+    link: str, waits: bool, wrong: str, retrying: bool
+    /// How T3 Connect lists it, and the policy of the organization that manages it.
+    kind: str, rule: str
+    /// Whether the preview tunnel is allowed: true, false, or nothing where the server has no such setting.
+    preview: str
+    /// This device is connected through the machine's tunnel, or could not connect without it.
+    through: bool, needs: bool
+}
+
+/// The value of a switch at one machine, and why it cannot be turned on or off there.
+pub struct SetMark { id: str, label: str, on: bool, no_on: str, no_off: str }
+
+/// One switch for several machines. `details` says each one's value or reason where `note` does not say it all.
+pub struct Scoped { on: bool, mixed: bool, note: str, shut: bool, details: str }
+
+pub const ACCESS_SETS: str = "approval tunnel preview activity webhooks"
+const NOT_YOURS: str = "You don't have permission"
+const HOST_ONLY: str = "Turn it on at the computer"
+
+pub fn App.set_at(s: App, e: CallerEnv) -> SetAt {
+    let own = e.spot == "own"
+    let slot = "link@${e.id}"
+    let link = ""
+    let wrong = ""
+    let retrying = false
+    if s.connect.acct.state != "none" && e.may("relay:read") {
+        if !own { link = s.set_data(slot); wrong = let_wrong(s, slot); retrying = s.set_busy(slot) }
+        else if s.connect.link.env == e.id { link = s.connect.link.raw.clone(); wrong = s.connect.link.wrong.clone(); retrying = s.connect.link.busy }
+    }
+    if !wrong.is_empty() { link = "" }
+    let rule = s.spot_conf(e.spot, "managedPolicy")
+    let has = s.spot_conf(e.spot, "environment.capabilities.previewTunnelSetting") == "true"
+    let (through, needs) = tunnel_use(s.saved_place(e.id).routes)
+    SetAt {
+        env: e.clone(), waits: s.connect.acct.state != "none" && e.may("relay:read") && link.is_empty() && wrong.is_empty(), link, wrong, retrying
+        kind: s.link_kind_of(if own { s.env_id() } else { e.id.clone() })
+        preview: if has { yes(s.spot_raw(e.spot, "enablePreviewTunnel") == "true" && json_at(rule, "limits.previewTunnel") != "false") } else { "" }
+        rule, through, needs
+    }
+}
+
+/// Every machine that is connected.
+pub fn App.set_ats(s: App) -> Vec<SetAt> { [s.set_at(e) for e in s.caller_envs() if e.online] }
+
+/// Whether this device's connection is the tunnel, and whether it depends on it. Addresses learned from T3 Connect sign in through it, so they stop working too.
+pub fn tunnel_use(routes: Vec<Route>) -> (bool, bool) {
+    for r in routes { if r.used {
+        if r.way == "relay" { return (true, true) }
+        return (false, r.connect && routes.all({ o => o.way == "relay" || o.connect }))
+    } }
+    (false, false)
+}
+
+/// "Managed by Example Corp." where the policy forbids `what` or locks the setting at `path`.
+priv fn set_lock(rule: str, what: str, path: str) -> str {
+    if json_at(rule, "limits.$what") == "false" { return "Managed by ${json_text(rule, "organization")}." }
+    if path.is_empty() { "" } else { policy_locks(rule, path) }
+}
+
+priv fn first_said(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// What the machine reports for a switch, or nothing where the switch means nothing: an older server without the setting, no tunnel to hold webhooks or approve devices for, or no answer yet.
+pub fn set_mark(id: str, a: SetAt) -> Option<SetMark> {
+    let label = a.env.label.clone()
+    let env = a.env.id.clone()
+    let mine = if a.env.writes { "" } else { NOT_YOURS.clone() }
+    if id == "preview" {
+        if a.preview.is_empty() { return .None }
+        let no = first_said(set_lock(a.rule, "previewTunnel", "enablePreviewTunnel"), mine)
+        return .Some(SetMark { id: env, label, on: a.preview == "true", no_on: no.clone(), no_off: no })
+    }
+    if a.link.is_empty() { return .None }
+    let denied = set_lock(a.rule, "connect", "")
+    let tunnel = tunnel_on(a.link, a.kind)
+    let publish = json_at(a.link, "publishAgentActivity") == "true"
+    let relay = if a.env.may("relay:write") { "" } else { NOT_YOURS.clone() }
+    // Only a sign-in with the relay configuration permission can link, and phones rarely have it.
+    let sets = a.env.may("relay:configure")
+    match id {
+        "approval" => {
+            // Older servers list no devices and cannot hold one back.
+            if a.env.approval.is_empty() || !tunnel || a.env.older { return .None }
+            let no = first_said(set_lock(a.rule, "connect", "requireConnectDeviceApproval"), mine)
+            .Some(SetMark { id: env, label, on: a.env.approval == "true", no_on: no.clone(), no_off: no })
+        },
+        "tunnel" => {
+            let host = if !sets && link_anew(a.link, a.kind, true, publish) { HOST_ONLY.clone() } else { "" }
+            // Keeping activity on means a new link, which cannot be finished through the old tunnel.
+            let first = if !publish { "" } else if !denied.is_empty() { denied.clone() } else if a.through || (!sets && link_anew(a.link, a.kind, false, publish)) { "Turn off Agent activity first" } else { "" }
+            .Some(SetMark { id: env, label, on: tunnel, no_on: first_said(first_said(denied, relay), host), no_off: first_said(relay, first) })
+        },
+        "activity" => {
+            let host = if !sets && link_anew(a.link, a.kind, tunnel, true) { HOST_ONLY.clone() } else { "" }
+            let no = first_said(denied, relay)
+            .Some(SetMark { id: env, label, on: publish, no_on: first_said(no, host), no_off: no })
+        },
+        _ => {
+            let hold = json_at(a.link, "holdWebhooksWhileOffline")
+            if !tunnel || (hold != "true" && hold != "false") { return .None }
+            let no = first_said(denied, relay)
+            .Some(SetMark { id: env, label, on: hold == "true", no_on: no.clone(), no_off: no })
+        },
+    }
+}
+
+/// Why it cannot be changed from what it is, or nothing.
+pub fn SetMark.why(m: SetMark) -> str { if m.on { m.no_off.clone() } else { m.no_on.clone() } }
+
+/// Off while machines differ, so the first press turns it on everywhere. One that cannot be changed from its value is not written to, and does not count as differing.
+pub fn scoped_switch(marks: Vec<SetMark>) -> Scoped {
+    let free = [m.clone() for m in marks if m.why().is_empty()]
+    let stuck = [m.clone() for m in marks if !m.why().is_empty()]
+    let mixed = mixed_said(free)
+    let reasons: Vec<str> = []
+    for m in stuck { let why = m.why(); if !reasons.contains(why) { reasons.push(why) } }
+    let held = if stuck.is_empty() { "" } else if free.is_empty() && reasons.len() == 1 { reasons[0].clone() } else if stuck.len() == 1 { "Can't change ${stuck[0].label}" } else { "Can't change ${stuck.len()} environments" }
+    let note = first_said(mixed, held)
+    let is_why = reasons.len() == 1 && note == reasons[0]
+    let differ = marks.any({ m => m.on != marks[0].on })
+    let details = ""
+    if !((mixed.is_empty() && stuck.is_empty()) || (is_why && !differ)) {
+        let lines: Vec<str> = []
+        let told = if mixed.is_empty() && !is_why { stuck.clone() } else { marks.clone() }
+        for m in told { let why = if is_why { "" } else { m.why() }; lines.push("${m.label}: ${if !why.is_empty() { why.clone() } else if m.on { "On" } else { "Off" }}") }
+        details = joined(lines, "\n")
+    }
+    let shown = if free.is_empty() { marks.clone() } else { free.clone() }
+    Scoped { on: mixed.is_empty() && !shown.is_empty() && shown.all({ m => m.on }), mixed: !mixed.is_empty(), note, shut: free.is_empty(), details }
+}
+
+/// The machine that differs, or how many have it on. Nothing when all agree.
+priv fn mixed_said(marks: Vec<SetMark>) -> str {
+    let on = [m.label.clone() for m in marks if m.on]
+    let off = [m.label.clone() for m in marks if !m.on]
+    if on.is_empty() || off.is_empty() { "" } else if off.len() == 1 { "Mixed · off on ${off[0]}" } else if on.len() == 1 { "Mixed · on for ${on[0]}" } else { "Mixed · on for ${on.len()} of ${marks.len()}" }
+}
+
+/// Where a change to `on` writes.
+pub fn scoped_writes(marks: Vec<SetMark>, on: bool) -> Vec<(str, str)> { [(m.id.clone(), m.label.clone()) for m in marks if m.why().is_empty() && m.on != on] }
+
+/// What is asked before a tunnel goes away that this device needs or cannot turn on again, or nothing.
+pub fn tunnel_question(ats: Vec<SetAt>) -> str {
+    let lost = [a.env.clone() for a in ats if a.needs]
+    let last = [a.env.clone() for a in ats if !a.env.may("relay:configure")]
+    let lines: Vec<str> = []
+    if !lost.is_empty() { lines.push("This device loses its connection to ${callers_labels(lost)}.") }
+    if !last.is_empty() { lines.push("You can't turn it back on from here for ${callers_labels(last)}.") }
+    joined(lines, " ")
+}
+
+// Permissions
+
+/// The permissions a machine named, in the order T3 lists them.
+priv fn may_known(e: CallerEnv) -> Vec<str> { [k.0.clone() for k in scope_list() if e.may(k.0)] }
+
+/// What this device may do, in a word: the same everywhere, or "Mixed". Nothing until one machine said.
+pub fn may_summary(envs: Vec<CallerEnv>) -> str {
+    let said = [may_known(e) for e in envs if !e.scopes.is_empty()]
+    if said.is_empty() { return "" }
+    if said.any({ k => k != said[0] }) { return "Mixed" }
+    let all = [k.0.clone() for k in scope_list()]
+    if said[0] == all { return "Full" }
+    if said[0] == [k.clone() for k in all if k != "relay:configure"] { return "Standard" }
+    if said[0] == [k.clone() for k in all if one_of("orchestration:read filesystem:read diagnostics:read terminal:read", k)] { "Read only" } else { "Custom" }
+}
+
+pub fn may_said(e: CallerEnv, scope: str) -> str { if e.scopes.is_empty() { if e.read == "failed" { "Couldn't check" } else { "Checking…" } } else if e.may(scope) { "Allowed" } else { "Not granted" } }

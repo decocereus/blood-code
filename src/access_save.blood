@@ -1,0 +1,377 @@
+/// Changing the switches of Sharing & access at several machines at once: shown from the press on, saved at each, and what went wrong with a way to try again.
+/// Upstream: createAccessSettingWriter in packages/client-runtime/src/accessSettings.ts, reconcileCloudLink in cloudLink.ts, environmentWriteFailure in environmentMatrix.ts.
+/// The requests to a machine and to T3 Connect are in shell/account_link.js.
+namespace blood_code
+
+/// A new value of a switch at one machine. Once saved it holds only while the machine still reports `over`, its state from before.
+pub struct SetPick { turn: i64, id: str, env: str, on: bool, saving: bool, slow: bool, over: str }
+
+/// One change and the machines it goes to, by id with their names. `came` is "+" where it is done, else "-" and why not.
+pub struct SetSave { turn: i64, id: str, on: bool, envs: Vec<(str, str)>, came: Map<str, str> }
+
+/// A change of a machine's link. `step` is empty while it waits for the one before it, then read, client, confirm, install, link.
+pub struct SetJob { turn: i64, id: str, env: str, label: str, on: bool, step: str, real: str, managed: bool, publish: bool, hold: str, stage: str, version: str }
+
+/// `asked` are the machines a question is about; empty when it is about the row of the machine in use.
+pub struct AccessSets { turn: i64, picks: Vec<SetPick>, saves: Vec<SetSave>, jobs: Vec<SetJob>, asked: Vec<(str, str)>, question: str }
+
+pub fn AccessSets.new() -> AccessSets { AccessSets { turn: 0, picks: [], saves: [], jobs: [], asked: [], question: "" } }
+
+const SET_UNREAD: str = "Wait until the current T3 Connect settings can be read."
+const SET_DROPPED: str = "The connection dropped before this finished."
+
+// What is shown
+
+/// What a switch is read from: it changes when the machine reports again.
+priv fn set_source(id: str, a: SetAt) -> str { match id { "approval" => a.env.approval.clone(), "preview" => a.preview.clone(), _ => a.link.clone() } }
+
+/// A switch at every machine that has it, with what was picked here and is not reported yet.
+pub fn App.set_marks(s: App, id: str, ats: Vec<SetAt>) -> Vec<SetMark> {
+    let out: Vec<SetMark> = []
+    for a in ats { if set_mark(id, a) is .Some(m) {
+        for p in s.pages.settings.sets.picks { if p.id == id && p.env == a.env.id && (p.saving || p.over == set_source(id, a)) { m.on = p.on } }
+        out.push(m)
+    } }
+    out
+}
+
+pub fn App.set_saving(s: App, id: str) -> bool { s.pages.settings.sets.picks.any({ p => p.id == id && p.saving }) }
+
+pub fn App.set_slow(s: App, id: str) -> bool { s.pages.settings.sets.picks.any({ p => p.id == id && p.saving && p.slow }) }
+
+/// Whether the machine's link is being changed.
+pub fn App.set_linking(s: App, env: str) -> bool { s.pages.settings.sets.jobs.any({ j => j.env == env }) }
+
+// Saving
+
+/// Shows the new value at once and saves it at every machine, all at the same time.
+pub fn App.set_save_at(mut s: App, id: str, on: bool, envs: Vec<(str, str)>) {
+    if envs.is_empty() { return }
+    s.pages.settings.sets.turn += 1
+    let turn = s.pages.settings.sets.turn
+    s.pages.settings.sets.picks.retain { p => p.id != id || !envs.any({ e => e.0 == p.env }) }
+    s.pages.settings.sets.saves.push(SetSave { turn, id: id.clone(), on, envs: envs.clone(), came: Map.new() })
+    for (env, label) in envs { s.pages.settings.sets.picks.push(SetPick { turn, id: id.clone(), env: env.clone(), on, saving: true, slow: false, over: "" }) }
+    s.dom.tell('J', "workLater", "sets-slow 500")
+    for (env, label) in envs {
+        if id != "approval" && id != "preview" { s.pages.settings.sets.jobs.push(SetJob { turn, id: id.clone(), env: env.clone(), label: label.clone(), on, step: "", real: "", managed: false, publish: false, hold: "", stage: "", version: "" }); continue }
+        let why = s.set_barred(id, env, label, on, "")
+        if !why.is_empty() { s.set_came(turn, env, why); continue }
+        let key = if id == "approval" { "requireConnectDeviceApproval" } else { "enablePreviewTunnel" }
+        if !s.up_ask(env, "share:$env\tsave\t$turn\t$key", "server.updateSettings", "{\"patch\":{\"$key\":${yes(on)}}}") { s.set_came(turn, env, "$label isn't connected.") }
+    }
+    s.set_run()
+}
+
+priv fn App.set_env(s: App, env: str, label: str) -> CallerEnv { s.caller_env(if env == s.machine_id() { "own" } else { env.clone() }, label) }
+
+/// Why the machine cannot take the change now, or nothing. `link` is what it just said of its link.
+priv fn App.set_barred(s: App, id: str, env: str, label: str, on: bool, link: str) -> str {
+    let e = s.set_env(env, label)
+    if !e.online { return "$label isn't connected." }
+    let a = s.set_at(e)
+    if !link.is_empty() { a.link = link.clone() }
+    if set_mark(id, a) is .Some(m) { if on { m.no_on.clone() } else { m.no_off.clone() } } else { "" }
+}
+
+/// A machine answered a change of its settings.
+pub fn App.set_saved(mut s: App, env: str, turn: i64, key: str, raw: str) {
+    let on = ""
+    for w in s.pages.settings.sets.saves { if w.turn == turn { on = yes(w.on) } }
+    if !on.is_empty() {
+        let sets = json_at(raw, "settings")
+        if env == s.machine_id() { s.pages.settings.vals.insert("s:$key", on) }
+        else if sets.starts_with("{") { s.pages.settings.data.insert("far:sets@$env", sets) }
+        else if s.pages.settings.data.contains("far:sets@$env") { let now = json_put(s.set_data("far:sets@$env"), key, on); s.pages.settings.data.insert("far:sets@$env", now) }
+    }
+    s.set_came(turn, env, "+")
+}
+
+/// "+" when the machine did it, else why not.
+priv fn App.set_came(mut s: App, turn: i64, env: str, how: str) {
+    for i in 0..s.pages.settings.sets.saves.len() {
+        if s.pages.settings.sets.saves[i].turn != turn { continue }
+        s.pages.settings.sets.saves[i].came.insert(env.clone(), how.clone())
+        let w = s.pages.settings.sets.saves[i].clone()
+        if w.envs.any({ e => !w.came.contains(e.0) }) { return }
+        s.pages.settings.sets.saves.retain { x => x.turn != turn }
+        s.set_settle(w)
+        return
+    }
+}
+
+/// Every machine answered: the row changes once, and what failed is said.
+priv fn App.set_settle(mut s: App, w: SetSave) {
+    let keep: Vec<SetPick> = []
+    for p in s.pages.settings.sets.picks {
+        if p.turn != w.turn { keep.push(p.clone()); continue }
+        if (w.came.get(p.env) ?? "") != "+" { continue }
+        let label = ""
+        for e in w.envs { if e.0 == p.env { label = e.1.clone() } }
+        let e = s.set_env(p.env, label)
+        if !e.online { continue }
+        let a = s.set_at(e)
+        if set_mark(w.id, a) is .Some(m) { if m.on == w.on { continue } }
+        keep.push(SetPick { saving: false, slow: false, over: set_source(w.id, a), ..p.clone() })
+    }
+    s.pages.settings.sets.picks = keep
+    let (said, left) = w.missed()
+    if !said.is_empty() { s.work_offer(said, "error", "sets-again", "${w.id}\t${yes(w.on)}\t${joined(left, "\t")}", "Try again", false) }
+}
+
+/// Which machines took a change and which did not, with the ids of those; nothing when all of them did.
+pub fn SetSave.missed(w: SetSave) -> (str, Vec<str>) {
+    let left: Vec<str> = []
+    let lines: Vec<str> = []
+    let done: Vec<str> = []
+    let first = ""
+    for (env, label) in w.envs {
+        let came = w.came.get(env) ?? ""
+        if came == "+" { done.push(label.clone()); continue }
+        if left.is_empty() { first = came.clone() }
+        left.push(env.clone())
+        lines.push("$label: $came")
+    }
+    if left.is_empty() { return ("", left) }
+    if left.len() == 1 && done.is_empty() { return ("The settings could not be saved.\n$first", left) }
+    if !done.is_empty() { lines.push("Saved on: ${joined(done, ", ")}") }
+    ("Not saved on ${left.len()} ${if left.len() == 1 { "environment" } else { "environments" }}\n${joined(lines, "\n")}", left)
+}
+
+// Changing a link
+
+/// Starts what waits. A change of a link sends the settings it does not touch too, so it waits for the one before it and then for a fresh look: otherwise it could put back what another switch or device changed.
+pub fn App.set_run(mut s: App) {
+    for i in 0..s.pages.settings.sets.jobs.len() {
+        let j = s.pages.settings.sets.jobs[i].clone()
+        if !j.step.is_empty() { continue }
+        let first = true
+        for k in 0..i { if s.pages.settings.sets.jobs[k].env == j.env { first = false } }
+        let own = j.env == s.machine_id()
+        if !first || (own && !s.connect.link.doing.is_empty()) { continue }
+        s.pages.settings.sets.jobs[i].step = "read"
+        s.dom.tell('J', "setsRead", "[${quote(if own { "" } else { j.env.clone() })},${quote("${j.env}\t${j.turn}")}]")
+    }
+}
+
+priv fn App.set_job(s: App, key: str) -> u64 { let j: view Vec<SetJob> = s.pages.settings.sets.jobs; for i in 0..j.len() { if "${j[i].env}\t${j[i].turn}" == key { return i } }; std.u64.MAX }
+
+/// A change of a link is over: "+", or why not.
+priv fn App.set_end(mut s: App, i: u64, how: str) {
+    let j = s.pages.settings.sets.jobs[i].clone()
+    s.pages.settings.sets.jobs.retain { x => x.turn != j.turn || x.env != j.env }
+    if how != "+" { s.dom.tell('J', "setsDrop", "${j.env}\t${j.turn}") }
+    if s.kit.layer == "conn:sets-client" && (j.step == "confirm" || j.step == "install") { s.close_layer() }
+    s.set_came(j.turn, j.env, how)
+    s.set_run()
+    s.set_ask_client()
+}
+
+/// Keeps what a machine said of its link.
+priv fn App.set_link_heard(mut s: App, env: str, now: str) {
+    let state = json_at(now, "state")
+    if !state.starts_with("{") { return }
+    if env == s.machine_id() {
+        if s.connect.link.env != env { return }
+        s.connect.link.raw = state
+        s.connect.link.wrong = ""
+        if !json_at(now, "can").is_empty() { s.connect.link.can = json_at(now, "can"); s.connect.link.id = json_text(now, "id") }
+        return
+    }
+    s.pages.settings.busy.retain { b => b != "link@$env" }
+    if !s.up_on(env) || !s.pages.settings.asked.contains("share") { return }
+    let _ = s.pages.settings.wrong.remove("link@$env")
+    s.pages.settings.data.insert("link@$env", state)
+}
+
+/// The machine was looked at: what has to be done for the change, if it may be done.
+priv fn App.set_decide(mut s: App, i: u64, now: str) {
+    let j = s.pages.settings.sets.jobs[i].clone()
+    let link = json_at(now, "state")
+    let why = s.set_barred(j.id, j.env, j.label, j.on, link)
+    if !why.is_empty() { s.set_end(i, why); return }
+    let a = s.set_at(s.set_env(j.env, j.label))
+    let managed = if j.id == "tunnel" { j.on } else { tunnel_on(link, a.kind) }
+    let publish = if j.id == "activity" { j.on } else { json_at(link, "publishAgentActivity") == "true" }
+    s.pages.settings.sets.jobs[i].real = json_text(now, "id")
+    s.pages.settings.sets.jobs[i].managed = managed
+    s.pages.settings.sets.jobs[i].publish = publish
+    if j.id == "webhooks" { s.pages.settings.sets.jobs[i].hold = yes(j.on) }
+    if !a.env.may("relay:read") || !a.env.may("relay:write") { s.set_end(i, "This connection needs permission to view and manage T3 Connect settings."); return }
+    if !managed && !publish { s.set_go_link(i, "unlink"); return }
+    if !s.connect.acct.signed() { s.set_end(i, "Sign in to T3 Connect before enabling this."); return }
+    if !link_anew(link, a.kind, managed, publish) { s.set_go_link(i, "prefs"); return }
+    if !a.env.may("relay:configure") { s.set_end(i, "This connection needs the relay configuration permission to configure T3 Connect."); return }
+    if !managed { s.set_go_link(i, "link"); return }
+    // A tunnel needs a program on the machine.
+    s.pages.settings.sets.jobs[i].step = "client"
+    if !s.up_ask(j.env, "share:${j.env}\tclient\t${j.turn}", "cloud.getRelayClientStatus", "{}") { s.set_end(i, "${j.label} isn't connected.") }
+}
+
+priv fn App.set_go_link(mut s: App, i: u64, how: str) {
+    s.pages.settings.sets.jobs[i].step = "link"
+    let j = s.pages.settings.sets.jobs[i].clone()
+    let through = j.id == "tunnel" && !j.on && tunnel_use(s.saved_place(j.env).routes).0
+    s.dom.tell('J', "setsDo", "{\"key\":${quote("${j.env}\t${j.turn}")},\"id\":${quote(j.real)},\"how\":\"$how\",\"managed\":${yes(j.managed)},\"publish\":${yes(j.publish)},\"through\":${yes(through)}${if j.hold.is_empty() { "" } else { ",\"hold\":${j.hold}" }}}")
+}
+
+/// What a machine says of the program tunnels need, before and after an install.
+priv fn App.set_client(mut s: App, i: u64, raw: str, after: bool) {
+    match json_text(raw, "status") {
+        "available" => s.set_go_link(i, "link"),
+        "unsupported" => s.set_end(i, "T3 Code cannot install the relay client automatically on ${json_text(raw, "platform")}-${json_text(raw, "arch")}."),
+        _ => if after { s.set_end(i, "The relay client is still unavailable after installation.") } else { s.pages.settings.sets.jobs[i].step = "confirm"; s.pages.settings.sets.jobs[i].version = json_text(raw, "version"); s.set_ask_client() },
+    }
+}
+
+/// The change whose question or install is on screen, one after the other.
+priv fn App.set_client_at(s: App) -> u64 { let j: view Vec<SetJob> = s.pages.settings.sets.jobs; for i in 0..j.len() { if j[i].step == "confirm" || j[i].step == "install" { return i } }; std.u64.MAX }
+
+priv fn App.set_ask_client(mut s: App) { if s.kit.layer.is_empty() && s.set_client_at() != std.u64.MAX { s.show_layer("conn:sets-client", "") } }
+
+/// Once a second while something is under way: a question that waited for another window, and an install that just stopped.
+pub fn App.set_tick(mut s: App) {
+    if s.pages.settings.sets.jobs.is_empty() { return }
+    s.set_run()
+    s.set_ask_client()
+    let i = s.set_client_at()
+    if i == std.u64.MAX || s.pages.settings.sets.jobs[i].step != "install" { return }
+    let j = s.pages.settings.sets.jobs[i].clone()
+    let what = "up:share:${j.env}\tinstall\t${j.turn}"
+    let k = s.link_of(j.env)
+    let asked = if j.env == s.machine_id() { [w.clone() for w in s.kit.asks.values()].contains("fleet:$what") } else { k != std.u64.MAX && s.far_asked(k, what) }
+    if !asked { s.set_end(i, "The relay client install completed without a final status.") }
+}
+
+/// Closing the question about the program is a no. True while it may not be closed.
+pub fn App.set_holds(mut s: App) -> bool {
+    if s.kit.layer != "conn:sets-client" { return false }
+    let i = s.set_client_at()
+    if i == std.u64.MAX { return false }
+    if s.pages.settings.sets.jobs[i].step == "install" { return true }
+    s.set_end(i, "Relay client installation was cancelled.")
+    // The next machine's question may stand there now.
+    s.kit.layer == "conn:sets-client"
+}
+
+/// An answer to what was asked for a change: `op` is save, client or install, `rest` its turn and the setting.
+pub fn App.set_told(mut s: App, env: str, op: str, turn: str, key: str, raw: str) {
+    if op == "save" { s.set_saved(env, turn.parse_i64() ?? 0, key, raw); return }
+    let i = s.set_job("$env\t$turn")
+    if i == std.u64.MAX { return }
+    if op == "client" { s.set_client(i, raw, false); return }
+    match json_text(raw, "type") {
+        "progress" => s.pages.settings.sets.jobs[i].stage = json_text(raw, "stage"),
+        "complete" => { if s.kit.layer == "conn:sets-client" { s.close_layer() }; s.set_client(i, json_at(raw, "status"), true) },
+        _ => {},
+    }
+}
+
+pub fn App.set_not(mut s: App, env: str, op: str, turn: str, why: str) {
+    let cut = why.is_empty() && !s.up_on(env)
+    if op == "save" { s.set_came(turn.parse_i64() ?? 0, env, if cut { SET_DROPPED.clone() } else if why.is_empty() { "The environment request failed." } else { why.clone() }); return }
+    let i = s.set_job("$env\t$turn")
+    if i == std.u64.MAX { return }
+    s.set_end(i, if cut { SET_DROPPED.clone() } else if op == "client" { "Could not check relay client availability." } else if why.is_empty() { "The relay client install completed without a final status." } else { "Could not install the relay client." })
+}
+
+/// Why a link was not changed, from what the shell reports.
+pub fn set_link_why(value: str) -> str {
+    let why = json_at(value, "why")
+    if json_text(why, "body._tag") == "RelayEnvironmentLinkLimitExceededError" { return "Your T3 Connect account is out of tunnels." }
+    if json_at(value, "kept") == "true" && why.starts_with("{") { return "Disconnected here, but T3 Connect still lists it. Remove it in Account." }
+    if why.starts_with("{") { return relay_reason(why) }
+    let said = json_text(value, "said")
+    if said.is_empty() { "Could not update T3 Connect access." } else { said }
+}
+
+// Reading
+
+/// Asks the machines that are not the one in use for their link, once.
+pub fn App.sets_needs(mut s: App) {
+    if s.connect.acct.state == "none" { return }
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        if s.fleet.links[k].tie != .Up || id == s.machine_id() || s.set_busy("link@$id") || s.pages.settings.data.contains("link@$id") || s.pages.settings.wrong.contains("link@$id") || !s.machines.list.any({ m => m.id == id && !m.off }) { continue }
+        if s.caller_env(id, "").may("relay:read") { s.set_look(id) }
+    }
+}
+
+/// Asks a machine for its link, also again.
+priv fn App.set_look(mut s: App, env: str) {
+    if env == s.machine_id() { if !s.connect.link.busy { s.link_read() }; return }
+    if s.set_busy("link@$env") { return }
+    s.pages.settings.busy.push("link@$env")
+    s.dom.tell('J', "setsRead", "[${quote(env)},${quote("$env\t")}]")
+}
+
+// What reaches this area
+
+pub fn App.sets_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "sets-flip" => {
+            if s.set_saving(id) { return true }
+            let ats = s.set_ats()
+            let marks = s.set_marks(id, ats)
+            let on = !scoped_switch(marks).on
+            let to = scoped_writes(marks, on)
+            let ask = if id == "tunnel" && !on { tunnel_question([a.clone() for a in ats if to.any({ e => e.0 == a.env.id })]) } else { "" }
+            if to.is_empty() {} else if ask.is_empty() { s.set_save_at(id, on, to) } else { s.pages.settings.sets.asked = to; s.pages.settings.sets.question = ask; s.show_layer("menu:sets-off", "") }
+        },
+        "sets-yes" => {
+            if s.kit.layer != "menu:sets-off" { return true }
+            let to = s.pages.settings.sets.asked.clone()
+            s.close_layer()
+            if to.is_empty() { s.link_tunnel(false) } else { s.set_save_at("tunnel", false, to) }
+        },
+        // What failed is tried again where it failed: the setting, its value, and the machines.
+        "sets-again" => {
+            let parts = [p.clone() for p in id.split("\t")]
+            if parts.len() < 3 { return true }
+            s.pages.work.said = ""
+            s.work_toast()
+            if s.set_saving(parts[0]) { return true }
+            let to: Vec<(str, str)> = []
+            for i in 2..parts.len() { to.push((parts[i].clone(), s.machine_name(parts[i]))) }
+            s.set_save_at(parts[0], parts[1] == "true", to)
+        },
+        "sets-slow" => for i in 0..s.pages.settings.sets.picks.len() { if s.pages.settings.sets.picks[i].saving { s.pages.settings.sets.picks[i].slow = true } },
+        "sets-look" => s.set_look(id),
+        // The page is in view again: what it says of the links may be old.
+        "sets-shown" => if s.kit.page == "settings/access" && s.share_all() { for a in s.set_ats() { if (!a.link.is_empty() || !a.wrong.is_empty()) && !a.retrying { s.set_look(a.env.id) } } },
+        "sets-may" => s.show_layer("menu:sets-may", ""),
+        "sets-state" => {
+            s.set_link_heard(field_of(id, 0), value)
+            let i = s.set_job(id)
+            if i != std.u64.MAX && s.pages.settings.sets.jobs[i].step == "read" { if json_at(value, "state").starts_with("{") { s.set_decide(i, value) } else { s.set_end(i, SET_UNREAD) } }
+        },
+        "sets-state-no" => {
+            let env = field_of(id, 0)
+            if env != s.machine_id() && s.up_on(env) && s.pages.settings.asked.contains("share") { let _ = s.pages.settings.data.remove("link@$env"); s.pages.settings.wrong.insert("link@$env", value.clone()) }
+            s.pages.settings.busy.retain { b => b != "link@$env" }
+            let i = s.set_job(id)
+            if i != std.u64.MAX && s.pages.settings.sets.jobs[i].step == "read" { s.set_end(i, if s.up_on(env) { SET_UNREAD.clone() } else { "${s.pages.settings.sets.jobs[i].label} isn't connected." }) }
+        },
+        "sets-done" | "sets-no" => {
+            s.set_link_heard(field_of(id, 0), json_at(value, "now"))
+            // The tunnels of the account may have changed, also when only half of it was done.
+            s.acct_pull("envs")
+            s.acct_pull("chat")
+            let i = s.set_job(id)
+            if i != std.u64.MAX { s.set_end(i, if name == "sets-done" { "+" } else { set_link_why(value) }) }
+        },
+        "sets-install" => {
+            let i = s.set_client_at()
+            if i == std.u64.MAX || s.pages.settings.sets.jobs[i].step != "confirm" { return true }
+            let j = s.pages.settings.sets.jobs[i].clone()
+            s.pages.settings.sets.jobs[i].step = "install"
+            s.pages.settings.sets.jobs[i].stage = "checking"
+            if !s.up_ask(j.env, "share:${j.env}\tinstall\t${j.turn}", "cloud.installRelayClient", "{}") { s.set_end(i, "${j.label} isn't connected.") }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The question about the program, or its install, for the change that waits for it.
+pub fn App.v_sets_client(s: App) -> str { let i = s.set_client_at(); if i == std.u64.MAX { "" } else { let j: view SetJob = s.pages.settings.sets.jobs[i]; v_relay_client(j.step == "install", j.stage, j.version, "sets-install") } }

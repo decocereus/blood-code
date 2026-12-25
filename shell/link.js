@@ -65,7 +65,8 @@ export async function request(path, body, method = 'POST', id = '', bytes = fals
 // The same, for what is not JSON: any body goes out and the whole answer comes back.
 export const api = (path, o) => fetchAt(here, path, o)
 // The same machine for a while, also when another one comes into use meanwhile.
-export const pinned = () => { const at = here, go = (path, o) => fetchAt(at, path, o); go.http = (at?.http ?? window.bloodCodeServer ?? location.origin).replace(/\/+$/, ''); return go }
+// `id` is another one this device is connected to: where it is not, the caller hears so and never gets the machine in use instead.
+export const pinned = (id = '') => { const at = seatOf(id); if (id && !at) throw Error('This machine cannot be asked from here.', { cause: 0 }); const go = (path, o) => fetchAt(at, path, o); go.http = (at?.http ?? window.bloodCodeServer ?? location.origin).replace(/\/+$/, ''); return go }
 // Another machine this device has a connection to, by its id.
 const homes = new Map(), seatOf = id => id ? seats.get(homes.get(id)) : here
 export const apiAt = async (id, path, o) => { const at = seatOf(id); if (!at) throw Error('Connect to the read-aloud environment selected in Settings → Voice.'); return fetchAt(at, path, o) }
