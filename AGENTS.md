@@ -49,10 +49,11 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --db .db lint src/<touched-files>.blood
 
 # 2. Unit & property tests (targeted during dev, full suite before push)
-blood --db .db test
+# tools/blood.pl is blood with a turn: it waits while other compiles on this machine hold the memory.
+tools/blood.pl --db .db test
 
 # 3. Formal state-space model checking & real-App conformance (pkg/verify)
-blood --db .db test src/formal_verify_tests.blood --show-output
+tools/blood.pl --db .db test src/formal_verify_tests.blood --show-output
 
 # 4. Release WASM build (uses --compress-relocations via tools/wasm-ld-compress.sh)
 # With Binaryen on the PATH the program is cut in two (tools/split.mjs, shell/program.js); WHOLE=1 keeps it in one file.
@@ -72,8 +73,9 @@ Project-local agent skills:
 Often several agents work in one checkout.
 
 - Make the smallest possible edit in shared files (`app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`). Read them again right before it, and check at once.
+- Check, test and build only through `tools/blood.pl`, `check-all.sh` and `build.sh`. The first test run in a new store takes 13 to 18 GB of memory, for one file as for all of them, so two at once bring a machine to a halt. When it says it waits for a turn, let it wait: do not call `blood` past it.
 - An error in a file you did not touch may mean someone is mid-edit. Wait 20 seconds and check again before you change it.
-- Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`. Make the store with `./tools/store.sh <name>`: it starts from the one used last, so the first check and build are not from nothing. Remove it when you are done.
+- Use a compiler store and an output folder of your own, or commands refuse each other: `tools/blood.pl --db .db-<name> check`, `tools/blood.pl --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`. Make the store with `./tools/store.sh <name>`: it starts from the one used last, so the first check and build are not from nothing. Remove it when you are done.
 - `dist/` may be in use by a running T3 Code. Build somewhere else with `OUT=` and copy it over, `index.html` last.
 - Commit or push only when you were asked to.
 - Never wait with `sleep`, or with a loop around `pgrep`, `grep` or `tail`. Start a full test run, a build or a benchmark as a background task of your own tool, go on with what does not need it, and read the output when you are told that it ended. With nothing else to do, run the command itself in the foreground: it comes back the moment it is done.

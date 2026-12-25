@@ -9,6 +9,7 @@
 | `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types |
 | `bridge-check.mjs`, `blood-lint.mjs`, `icons.mjs`, `has.mjs` | the checks it runs; `icons.mjs` and `has.mjs` also write the file they check |
 | `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |
+| `blood.pl` | `blood`, after waiting until the memory it needs is free. `build.sh` and `check-all.sh` go through it |
 | `wasm-ld-compress.sh` | the linker wrapper `build.sh` uses |
 | `store.sh` | gives an agent or a worktree a compiler store of its own that already knows the program |
 

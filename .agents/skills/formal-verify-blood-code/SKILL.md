@@ -38,7 +38,7 @@ This skill formally verifies the highest-consequence state-machine promise in Bl
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood --db .db test src/formal_verify_tests.blood --show-output
+tools/blood.pl --db .db test src/formal_verify_tests.blood --show-output
 ```
 
 ## Reading failures & updating the model
@@ -47,4 +47,4 @@ blood --db .db test src/formal_verify_tests.blood --show-output
   - `ConformDrift` or `custom:cross_machine_write_violation` gives the shortest sequence of `ScopeAct` names from the initial state that broke the invariant (e.g. `PickMachFar -> PickProjFarAlpha -> FarDropAlpha -> SaveTrue`).
   - Open the covered functions in `src/settings_across.blood` and `src/settings_scope.blood` and trace that exact action sequence.
   - If the real `App` wrote to `own` when `allowed_writes` forbade it or dropped `spot_on() == "far"` back to `"*"`, it is a **real product bug** — report or fix the product code, never weaken `allowed_writes` or `Model.check`.
-  - If an intentional product redesign changed legal transitions or selector semantics, update `ScopeModel` and `RealScopeSut` together, re-run `blood --db .db test src/formal_verify_tests.blood`, re-verify the mutation gate catches a broken variant, and advance the sync commit above.
+  - If an intentional product redesign changed legal transitions or selector semantics, update `ScopeModel` and `RealScopeSut` together, re-run `tools/blood.pl --db .db test src/formal_verify_tests.blood`, re-verify the mutation gate catches a broken variant, and advance the sync commit above.

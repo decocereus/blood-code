@@ -93,7 +93,7 @@ On macOS, `./native/mac/build.sh` packages `dist/` as `.out/mac/Blood Code.app`.
 
 ```sh
 ./tools/check-all.sh
-blood --db .db test
+tools/blood.pl --db .db test
 node e2e/run.mjs --dist dist
 ```
 

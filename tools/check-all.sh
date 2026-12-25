@@ -2,6 +2,7 @@
 # Unified verification & lint gate for Blood Code (blood-code).
 set -e
 cd "$(dirname "$0")/.."
+turns="$PWD/tools/blood.pl"; blood() { "$turns" "$@"; }
 export PATH="$HOME/.blood/bin:$PATH"
 echo "==> 1. JS syntax checks"
 for f in shell/shell.js shell/main.js shell/device.js shell/talk.js shell/work.js shell/comp.js shell/linked.js shell/chat_cite.js; do
