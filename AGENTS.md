@@ -88,8 +88,8 @@ node e2e/run.mjs --dist .out/<name> --suite all --headless --jobs 4
 | --- | --- | --- |
 | `events` | an event nothing sends, a handler Blood never names | `// sent by: who` on the line |
 | `cuts` | `x[a..b]` where nothing shows that it ends between characters | `// cut: why` on the line |
-| `js` | names in `shell/`, `tools/` and `e2e/` that nobody reads | a name that begins with `_` |
-| `program` | definitions that nothing or only tests use, tests without an assert, unread locals | a line with the reason in `tools/new/dead_keep.txt` |
+| `js` | names in `shell/`, `tools/` and `e2e/` that nobody reads, code after a `return`, a key twice in one object | only for a name: let it begin with `_` |
+| `program` | definitions that nothing or only tests use, tests without an assert, unread locals | only for a definition: its name and the reason in `tools/new/dead_keep.txt` |
 | `copies` | nothing: it only warns about 70 copied tokens or more | |
 
 Delete the code before you reach for the last column.
@@ -122,7 +122,7 @@ Often several agents work in one checkout.
 
 ## Blood in one minute
 
-`export PATH=~/.blood/bin:$PATH BLOOD_TOOLCHAIN=<version in workspace.blood>`. Read `blood guide`, `blood guide traps` and `blood guide std` first. No `use`, no `as`, no `|>`. `$$` is a literal `$` in strings. Views need `.clone()` to be kept or returned, `for` elements too. `region` is a keyword. `Vec.insert`, `Vec.remove`, `Map.get` and `Map.remove` can fail: `?? default` or `try`. Read fields from a `std.json.Cursor` before iterating it. `lower` is in `view.blood`, `esc` in `dom.blood`. `blood check` takes under a second.
+`./tools/blood.pl` is `blood` in the version of `workspace.blood`. Read `./tools/blood.pl guide`, `./tools/blood.pl guide traps` and `./tools/blood.pl guide std` first. No `use`, no `as`, no `|>`. `$$` is a literal `$` in strings. Views need `.clone()` to be kept or returned, `for` elements too. `region` is a keyword. `Vec.insert`, `Vec.remove`, `Map.get` and `Map.remove` can fail: `?? default` or `try`. Read fields from a `std.json.Cursor` before iterating it. `lower` is in `view.blood`, `esc` in `dom.blood`. `blood check` takes under a second.
 
 ## Limits of the plans
 `src/settings_limits.blood` counts them exactly as T3 Code does, without drawing: give it a `LimPlace` for each machine (its `config.providers` and `usageLimitSources` as JSON), then `lim_pools(lim_accounts(places), now)` gives what is left, pace, resets and accounts, the same account on several machines once; `lim_notices`, `lim_links`, `lim_quotas` and `lim_choices` give the rest. Build on it, do not copy it.

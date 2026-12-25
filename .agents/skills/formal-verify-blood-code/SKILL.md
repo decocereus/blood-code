@@ -37,7 +37,6 @@ This skill formally verifies the highest-consequence state-machine promise in Bl
 ## Run the check
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
 tools/blood.pl --db .db test src/formal_verify_tests.blood --show-output
 ```
 

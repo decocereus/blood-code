@@ -18,43 +18,68 @@ function definitions(text) {
   return at.map((a, i) => [a + 1, lines.slice(a, at[i + 1] ?? lines.length).join('\n')])
 }
 
-/** Comments blanked, everything else at its place. A `//` inside a text stays. */
-const blank = t => t.split('\n').map(l => {
-  let i = 0
-  for (let q = false; i < l.length; i++) { if (l[i] === '\\' && q) i++; else if (l[i] === '"') q = !q; else if (!q && l.startsWith('//', i)) break }
-  return l.slice(0, i).padEnd(l.length)
-}).join('\n')
+/** The text with its comments blanked, and once more with what its strings say blanked too, except the code in `${}`. Everything stays at its place. */
+function blank(t) {
+  let code = '', bare = ''
+  const put = (s, c, b) => { const no = c && b ? '' : s.replace(/[^\n]/g, ' '); code += c ? s : no; bare += b ? s : no }
+  const open = []  // '"' for a string, a number for the code in a ${}: how many { are open in it
+  for (let i = 0; i < t.length;) {
+    const inside = open.at(-1) === '"', plain = inside ? /[^\\$"]+/y : /[^"'/{}]+/y
+    plain.lastIndex = i
+    const run = plain.exec(t)?.[0]
+    if (run) { put(run, true, !inside); i += run.length; continue }
+    const two = t.slice(i, i + 2), char = !inside && t[i] === "'" && /^'(?:\\[^\n']*.|[^\\\n])'/.exec(t.slice(i, i + 14))?.[0]
+    if (inside && (t[i] === '\\' || two === '$$')) { put(two, true, false); i += 2; continue }
+    if (inside && two === '${') { open.push(0); put(two, true, true); i += 2; continue }
+    if (char) { put(char, true, false); i += char.length; continue }
+    if (!inside && two === '//') { const end = t.indexOf('\n', i), s = t.slice(i, end < 0 ? t.length : end); put(s, false, false); i += s.length; continue }
+    if (t[i] === '"') { if (inside) open.pop(); else open.push('"') }
+    else if (!inside && open.length) { if (t[i] === '{') open[open.length - 1]++; else if (t[i] === '}' && open[open.length - 1]-- === 0) open.pop() }
+    put(t[i], true, !inside || t[i] === '"'); i++
+  }
+  return [code, bare]
+}
 
-/** Every `target[a..b]`. */
-function* cuts(t) {
+/** Every `target[a..b]`, found where no string can look like one. */
+function* cuts(code, t) {
   for (const m of t.matchAll(new RegExp(`(?<![\\w.])(${ID}|\\))\\[`, 'g'))) {
     const from = m.index + m[0].length
     let i = from, deep = 1, dots = -1
     for (; i < t.length && deep && i - from < 200; i++) {
       if ('([{'.includes(t[i])) deep++; else if (')]}'.includes(t[i])) deep--; else if (deep === 1 && dots < 0 && t.startsWith('..', i)) dots = i
     }
-    if (dots >= 0 && !deep) yield { at: m.index, target: m[1], from: t.slice(from, dots).trim(), to: t.slice(dots + 2, i - 1).trim() }
+    if (dots >= 0 && !deep) yield { at: m.index, target: m[1], from: code.slice(from, dots).trim(), to: code.slice(dots + 2, i - 1).trim() }
   }
 }
 
-/** The name of a field -> the types it has anywhere. */
+/** The name of a field -> the types it has anywhere, `Struct.field` -> its type there, `name()` -> what that function gives. */
 function fieldTypes(texts) {
   const out = new Map()
-  for (const t of texts) for (const s of t.matchAll(/struct \w[\w.]*(?:<[^>]*>)? \{([\s\S]*?)\n?\}/g)) for (const [, n, type] of s[1].matchAll(/(?:^|[,{\n]|pub |priv )\s*([a-z_]\w*): ((?:[^,=<\n]|<[^\n=]*?>(?=[,\s=]|$))+)/g)) {
-    if (!out.has(n)) out.set(n, new Set())
-    out.get(n).add(type.trim())
+  for (const t of texts) for (const s of t.matchAll(/struct (\w[\w.]*)(?:<[^>]*>)? \{([\s\S]*?)\n?\}/g)) for (const [, n, type] of s[2].matchAll(/(?:^|[,{\n]|pub |priv )\s*([a-z_]\w*): ((?:[^,=<\n]|<[^\n=]*?>(?=[,\s=]|$))+)/g)) {
+    for (const k of [n, `${s[1]}.${n}`]) { if (!out.has(k)) out.set(k, new Set()); out.get(k).add(type.trim()) }
   }
+  for (const t of texts) for (const [, n, type] of t.matchAll(/^(?:pub |priv )?fn (\w+)\([^\n]*\) -> (?:Option<)?(?:view )?([A-Z]\w*)/gm)) out.set(`${n}()`, new Set([type]))
   return out
 }
 
+const STR = /^(view )?(Option<)?str/
 /** Whether this is surely a list and not a text. */
 function isList(target, code, fields) {
   if (target === ')' || target.endsWith(']')) return false
-  if (target.includes('.')) { const types = fields.get(target.split('.').pop()); return !!types && ![...types].some(x => /^(view )?(Option<)?str/.test(x)) }
+  if (target.includes('.')) {
+    const steps = target.split('.'), types = [...fields.get(steps.at(-1)) ?? []], text = types.filter(x => STR.test(x))
+    if (!types.length || !text.length || text.length === types.length) return types.length > 0 && !text.length
+    // Some structs have a text of this name and others a list. What cannot be read here, and is not used as a text either, is left alone.
+    if (has(`${esc(target)}\\.(?:byte|find|rfind|starts_with|ends_with|trim)\\(`, code)) return false
+    const first = steps.shift(), own = new Set([...all(`\\b${esc(first)}: (?:view |mut )?([A-Z]\\w*)\\b`, code), ...all(`\\blet (?:mut )?(?:\\.Some\\()?${esc(first)}\\)? = (\\w+)\\(`, code).map(f => [...fields.get(`${f}()`) ?? ['?']][0])])
+    let type = own.size === 1 && [...own][0]
+    for (const s of steps) type = [...fields.get(`${String(type).replace(/^view /, '')}.${s}`) ?? []][0]
+    return !type || !STR.test(type)
+  }
   const given = all(`\\b${esc(target)}: ((?:view |mut )?(?:Vec<|\\[|Bytes|str|std\\.bytes)[^,)=]*)`, code)
   if (given.length) return !given.some(x => x.includes('str') && !/^\s*(view )?(Vec|\[)/.test(x))
   const made = all(`\\blet (?:mut )?${esc(target)}(?:: [^=]+)? = ([^\\n]*)`, code)
-  return made.length > 0 && made.every(x => /view_of\(\)|of_str\(|Vec\.|^\[|\.chars|std\.bytes/.test(x))
+  return made.length > 0 && made.every(x => /view_of\(\)|of_str\(|Vec\.|^\[|\.chars|std\.bytes|\.split\((?:[^()"]|"(?:[^"\\]|\\.)*")*\)\s*(?:;|$)/.test(x))
 }
 
 const values = (v, code) => all(`(?<![\\w.])(?:let (?:mut )?)?${v}(?:: \\w+)? (?:=|\\+=|-=) ([^\\n;]+)`, code)
@@ -119,8 +144,8 @@ export function find(tree) {
   let looked = 0
   names.forEach((f, k) => {
     for (const [first, text] of definitions(texts[k])) {
-      const code = blank(text), name = text.match(/(?:fn|const|test) ("[^"]*"|[\w.]+)/)?.[1] ?? ''
-      for (const { at, target, from, to } of cuts(code)) {
+      const [code, bare] = blank(text), name = text.match(/(?:fn|const|test) ("[^"]*"|[\w.]+)/)?.[1] ?? ''
+      for (const { at, target, from, to } of cuts(code, bare)) {
         if (isList(target, code, fields)) continue
         looked++
         const end = code.indexOf('\n', at), head = code.slice(0, end > 0 ? end : code.length), why = doubt(target, from, code, head) || doubt(target, to, code, head)
@@ -128,7 +153,7 @@ export function find(tree) {
         const line = code.slice(0, at).split('\n').length - 1
         if (/\/\/ cut: \S/.test(text.split('\n')[line])) continue
         const cut = `${target}[${from}..${to}]`
-        found.push({ key: `${name} ${cut}`, at: `src/${f}:${first + line}`, say: `${cut} stops the program when it lands inside a character or past the end: ${why}. Use some_of or bit_at (src/text_bits.blood), first_part or after_prefix, test the text first, or end the line with \`// cut: why it is safe\`.` })
+        found.push({ key: `${name} ${cut}`, of: { name, cut }, at: `src/${f}:${first + line}`, say: `${cut} stops the program when it lands inside a character or past the end: ${why}. Use some_of or bit_at (src/text_bits.blood), first_part or after_prefix, test the text first, or end the line with \`// cut: why it is safe\`.` })
       }
     }
   })

@@ -74,7 +74,8 @@ function extractObjKeys(src, openIdx) {
   return keys
 }
 
-// Whether the function around line `at` has left before it when an editor holds the text: `if (d?.pen) { ... return }` above it. There a chip is ours to move.
+// Whether the function around line `at` has left before it when an editor holds the text: `if (d?.pen) { ... return }` above it, in the same block or one
+// around it. There a chip is ours to move. A line further out than the guard, in between, ends the block the guard is in.
 function leftForPen(lines, at) {
   let from = at
   while (from > 0 && !/^[^\s})\]]/.test(lines[from])) from--
@@ -82,7 +83,7 @@ function leftForPen(lines, at) {
     const open = /^(\s*)if \(\w+(?:\?)?\.pen\) \{$/.exec(lines[i])
     if (!open) continue
     const end = lines.findIndex((l, k) => k > i && l === `${open[1]}}`)
-    if (end > 0 && end < at && lines[end - 1].trim() === 'return') return true
+    if (end > 0 && end < at && lines[end - 1].trim() === 'return' && !lines.slice(end + 1, at + 1).some(l => l.trim() && l.search(/\S/) < open[1].length)) return true
   }
   return false
 }

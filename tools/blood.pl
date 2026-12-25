@@ -17,8 +17,11 @@ sub pinned { my $at = '.'; for (1 .. 40) { if (open my $f, '<', "$at/workspace.b
 my $want = $ENV{BLOOD_TOOLCHAIN} || pinned();
 if ($want =~ /^\d+\.\d+\.\d+$/) {
     my $own = "$ENV{HOME}/.blood/toolchains/v$want";
-    if (-x "$own/blood") { $ENV{PATH} = "$own:$ENV{PATH}" }
-    elsif ((`blood --version 2>/dev/null` // '') !~ /^blood \Q$want\E\s/) { print STDERR "This program needs Blood $want, which is not installed. Install it with ./tools/blood-install.sh, which leaves other versions alone.\n"; exit 2 }
+    my $right = sub { (`blood --version 2>/dev/null` // '') =~ /^blood \Q$want\E\s/ };
+    # A blood outside ~/.blood that comes first on the PATH was put there on purpose, so it stays when it is of the right version.
+    my ($first) = grep { -x "$_/blood" } split /:/, $ENV{PATH};
+    if (-x "$own/blood") { $ENV{PATH} = "$own:$ENV{PATH}" if ($first // '') =~ m{^(?:\Q$ENV{HOME}\E/\.blood/|$)} || !$right->() }
+    elsif (!$right->()) { print STDERR "This program needs Blood $want, which is not installed. Install it with ./tools/blood-install.sh, which leaves other versions alone.\n"; exit 2 }
     $ENV{BLOOD_TOOLCHAIN} = $want;
 }
 sub go { exec('nice', '-n', '10', 'blood', @ARGV) or die "nice: $!\n" }

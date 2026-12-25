@@ -44,13 +44,16 @@ export function find(tree) {
   const madeFrom = [...allBlood.matchAll(/tell\('J', "([^"$]*)\$/g)].map(m => m[1]).filter(Boolean)
   for (const [f, t] of js) {
     const all = []
-    for (const m of t.matchAll(/Object\.assign\(\s*extra\s*,\s*\{|export\s+const\s+extra\s*=\s*\{/g)) all.push(...keys(t, m.index + m[0].length - 1))
+    // An object with a name can be given to `extra` later: `acts` by main.js, others by Object.assign(extra, name) in the same file.
+    const given = ['extra', 'acts', ...[...t.matchAll(/Object\.assign\(\s*extra\s*,([\w$\s,]+)\)/g)].flatMap(m => m[1].split(',')).map(n => n.trim().replace(/\$/g, '\\$&')).filter(Boolean)].join('|')
+    for (const m of t.matchAll(new RegExp(`Object\\.assign\\(\\s*extra\\s*,\\s*\\{|\\b(?:const|let|var)\\s+(?:${given})\\s*=\\s*\\{`, 'g'))) all.push(...keys(t, m.index + m[0].length - 1))
     for (const m of t.matchAll(/\bextra(?:\.([\w$]+)|\[['"]([^'"]+)['"]\])\s*=[^=]/g)) all.push([m[1] ?? m[2], m.index])
     for (const [name, at] of all) {
       looked++
       if (allBlood.includes(`"${name}"`) || madeFrom.some(b => name.startsWith(b)) || excused(t, at)) continue
-      const own = (t.includes(`extra.${name} =`) ? 1 : 0) + (new RegExp(`extra\\[['"]${name.replace(/[.$]/g, '\\$&')}['"]\\]\\s*=[^=]`).test(t) ? 1 : 0)
-      if (times(allJs, `extra.${name}`, 9) + times(allJs, `extra['${name}']`, 9) + times(allJs, `extra["${name}"]`, 9) > own) continue
+      // Said in shell/ itself, other than where it is given.
+      const n = name.replace(/[.$]/g, '\\$&')
+      if (new RegExp(`\\b(?:${given})(?:\\??\\.${n}(?![\\w$])|(?:\\?\\.)?\\[['"]${n}['"]\\])(?!\\s*=[^=>])`).test(allJs)) continue
       found.push({ key: `handler ${name}`, at: `shell/${f}:${lineAt(t, at)}`, say: `Blood never says "${name}", so nothing runs this handler. Delete it, or tell it from src/.` })
     }
   }
@@ -61,9 +64,9 @@ export function find(tree) {
   // Counted once for all names. Only a name that does not stand alone often enough is looked for inside longer ones, which takes some milliseconds each.
   for (const [w] of allBlood.matchAll(/[a-z0-9]+(?:-[a-z0-9]+)+/g)) said.set(w, (said.get(w) ?? 0) + 1)
   for (const m of allBlood.matchAll(/"([a-z][a-z0-9-]+)"(?= \||(?: if [^\n]*?)? =>)/g)) arms.set(m[1], (arms.get(m[1]) ?? 0) + 1)
-  for (const [f, t] of blood) for (const fn of t.matchAll(/^(?:pub |priv )?fn (App\.\w*event\w*)\([\s\S]*?\n\}/gm)) for (const arm of fn[0].matchAll(/^\s*((?:"[a-z][a-z0-9-]+"(?: \| )?)+)(?: if [^\n]*?)? =>/gm)) for (const [, name] of arm[1].matchAll(/"([^"]+)"/g)) {
+  for (const [f, t] of blood) for (const fn of t.matchAll(/^(?:pub |priv )?fn (App\.\w*event\w*)\([\s\S]*?\n\}/gm)) for (const arm of fn[0].matchAll(/^\s*((?:"[a-z][a-z0-9-]+"(?: \| )?)+)(?: if [^\n]*?)? =>/gm)) for (const word of arm[1].matchAll(/"([^"]+)"/g)) {
     looked++
-    const at = fn.index + fn[0].indexOf(`"${name}"`), many = arms.get(name) ?? 0
+    const name = word[1], at = fn.index + arm.index + arm[0].indexOf(arm[1]) + word.index, many = arms.get(name) ?? 0
     if (!name.includes('-') || (said.get(name) ?? 0) > many || allJs.includes(name) || times(allBlood, name, many + 1) > many || starts.some(s => name.startsWith(s)) || excused(t, at)) continue
     const bits = name.split('-')
     if (bits.some((_, i) => i && allBlood.includes(`${bits.slice(0, i).join('-')}-$`))) continue

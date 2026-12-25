@@ -11,6 +11,7 @@ hashes='
 '
 want=${1:-$(sed -n 's/.*toolchain: *"\([0-9.]*\)".*/\1/p' workspace.blood)}
 [ -n "$want" ] || { echo "workspace.blood names no toolchain." >&2; exit 1; }
+case "$want" in *[!0-9.]*) echo "\"$want\" is not a version, like 0.0.19." >&2; exit 1 ;; esac
 to="$HOME/.blood/toolchains/v$want"
 [ ! -x "$to/blood" ] || { echo "Blood $want is there: $to"; exit 0; }
 case "$(uname -sm)" in
@@ -20,14 +21,18 @@ case "$(uname -sm)" in
   *) echo "Blood has no build for $(uname -sm)." >&2; exit 1 ;;
 esac
 file="blood-$want-$host.tar.gz"
-line=$(printf '%s\n' "$hashes" | grep "  $file\$") || { echo "tools/blood-install.sh has no hash for $file. Add it from SHA256SUMS.txt of that release." >&2; exit 1; }
+line=$(printf '%s\n' "$hashes" | grep -F "  $file") || { echo "tools/blood-install.sh has no hash for $file. Add it from SHA256SUMS.txt of that release." >&2; exit 1; }
 mkdir -p "$HOME/.blood/toolchains"
-half=$(mktemp -d "$HOME/.blood/toolchains/.half.XXXXXX"); trap 'rm -rf "$half"' EXIT
+half=; trap '[ -z "$half" ] || rm -rf "$half"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+half=$(mktemp -d "$HOME/.blood/toolchains/.half.XXXXXX")
 curl --proto '=https' -fsSL --retry 3 -o "$half/$file" "https://github.com/anomalyco/blood/releases/download/v$want/$file"
 if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
 (cd "$half" && printf '%s\n' "$line" | $sum -c - >/dev/null) || { echo "$file is not the file this script expects. Nothing was installed." >&2; exit 1; }
 mkdir "$half/new"; tar -xzf "$half/$file" -C "$half/new"
 [ -x "$half/new/blood" ] || { echo "$file has no blood in it." >&2; exit 1; }
 echo anomalyco/blood > "$half/new/.source-repo"  # Blood's own installer looks for it.
-mv "$half/new" "$to"
+# Not mv, which puts it inside a folder that is there. This takes the place of an empty one, and leaves any other as it is: one that another run has
+# installed meanwhile is as good.
+perl -e 'rename $ARGV[0], $ARGV[1]' "$half/new" "$to"
+[ -x "$to/blood" ] || { echo "Nothing was installed: $to is there, without a blood that runs. Move it away and try again." >&2; exit 1; }
 echo "Blood $want is installed: $to"

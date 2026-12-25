@@ -5,10 +5,12 @@ import { join } from 'node:path'
 
 const here = import.meta.dirname, lock = join(here, 'package-lock.json'), kept = join(here, 'node_modules/.package-lock.json')
 
-/** Called once before the checks run side by side. */
-export function install() {
-  if (existsSync(kept) && statSync(kept).mtimeMs >= statSync(lock).mtimeMs) return
-  console.log('Installing oxlint and jscpd into tools/new/node_modules')
+export const installed = () => ['oxlint', 'jscpd'].every(n => existsSync(join(here, 'node_modules/.bin', n))) && existsSync(kept) && statSync(kept).mtimeMs >= statSync(lock).mtimeMs
+/** The command that installs them, once, before the checks run side by side. Two at once would delete each other's files, so it holds a lock on `file`,
+    which the kernel lets go of when the command ends, however it ends. */
+export const installing = file => ['perl', ['-MFcntl=:flock', '-e', '$^F = 99; open my $f, ">>", shift or die "$!\n"; flock $f, LOCK_EX; exec @ARGV or die "$!\n"', file, process.execPath, import.meta.filename]]
+if (import.meta.main && !installed()) {
+  console.error('Installing oxlint and jscpd into tools/new/node_modules')
   execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: here, stdio: ['ignore', 'ignore', 'inherit'] })
 }
 export const fromNpm = name => {

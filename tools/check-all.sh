@@ -4,7 +4,6 @@
 set -e
 cd "$(dirname "$0")/.."
 turns="$PWD/tools/blood.pl"; blood() { "$turns" "$@"; }
-export PATH="$HOME/.blood/bin:$PATH"
 echo "==> 1. JS syntax checks"
 find shell e2e tools -name node_modules -prune -o \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -P 8 -n 1 node --check
 echo "==> 2. Static JS<->Blood bridge contract linter"
