@@ -32,6 +32,8 @@ Object.assign(extra, {
       }
     } catch { }
   },
+  // The box "Remember my choice" was ticked, with what was chosen last if anything was, or cleared.
+  promptLinkKeep: choice => { try { localStorage.setItem('t3code:prompt-link-opener', JSON.stringify(choice || null)) } catch { } },
   promptLinkReopen: () => {
     app.event('front', '', '')
     const q = location.search || (hash().includes('?') ? '?' + hash().split('?')[1] : '')
