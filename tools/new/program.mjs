@@ -11,6 +11,7 @@ export function find(tree, base, db) {
   const r = spawnSync(join(import.meta.dirname, '../blood.pl'), ['--db', db, 'lint', '--dead', '--json'], { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 29, stdio: ['ignore', 'pipe', 'inherit'] })
   let said
   try { said = JSON.parse(r.stdout) } catch { throw Error(`blood lint --dead did not run in ${tree}:\n${r.error ?? r.stdout.slice(-2000)}`) }
+  if (!said.dead && said.diagnostics?.length) throw Error(`the program in ${tree} does not compile: ${said.diagnostics[0].message ?? JSON.stringify(said.diagnostics[0])}`)
   if (!Array.isArray(said.dead?.dead) || !Array.isArray(said.dead.test_only) || !Array.isArray(said.findings)) throw Error('blood lint --dead --json looks different from what this script reads. Has the version of Blood changed?')
   const ours = d => d.file.startsWith('src/'), found = []
   const add = (list, what) => { for (const d of list.filter(ours)) found.push({ key: `dead ${short(d.name)}`, at: `${d.file}:${d.line}`, say: `${short(d.name)} (${d.lines} lines): ${what}, call it from the app, or put it into ${KEEP} with the reason.` }) }
