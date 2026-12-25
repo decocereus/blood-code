@@ -1241,20 +1241,40 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/fault', null) }
   },
 
-  // The drop stands on the page before the program has loaded, on the last colour, and is gone once Blood has drawn.
-  // The scripts after it come late here, so what is seen is what the page is without them.
+  // The drop stands on the page before the program has loaded, and is gone once Blood has drawn. From the first frame on, what covers the page has
+  // the colour the page ends with, whatever the reader chose and whatever the system has. The script after the drop comes late here.
   async bootDrop(cdp, baseUrl) {
-    const {waitFor} = controls(cdp), shown = `document.querySelector('[data-slot=sidebar-wrapper]')`
-    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`requestAnimationFrame(() => { const d = document.getElementById('boot-shell'); window.__drop = {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, paper:d && getComputedStyle(d).backgroundColor, early:!document.getElementById('root')?.firstElementChild} })`})
-    await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
+    const {waitFor} = controls(cdp), url = baseUrl + '/env-e2e-local/e2e-thread-main', seen = []
+    const grove = JSON.stringify([{id:'grove', name:'Grove', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])
+    const cases = [['nothing chosen', 'light', {}], ['light in a dark system', 'dark', {'t3code:theme-appearance-mode':'light'}], ['dark in a light system', 'light', {'t3code:theme-appearance-mode':'dark'}],
+      ['light Blood Mode', 'dark', {'t3code:theme-appearance-mode':'light', 'blood:palette':'"red"'}], ['light T3 Code look', 'dark', {'blood:look':'t3', 't3code:theme':'light'}],
+      ['a theme that is only light', 'dark', {'blood:look':'t3', 't3code:theme':'grove', 't3code:themes:v1':grove}]]
+    const keys = [...new Set(cases.flatMap(c => Object.keys(c[2]))), 'blood:boot-paper'], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k); sessionStorage.removeItem('blood:boot-ghost:v1')`
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
+      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body; if (!n++) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!document.getElementById('root')?.firstElementChild})
+        if (top) { const c = getComputedStyle(top).backgroundColor; if (__boot.colours.at(-1) !== c) __boot.colours.push(c) } if (n < 600) requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
     try {
-      const seen = []
-      for (let i = 0; i < 2; i++) {
-        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`!!${shown}`)
-        seen.push(await cdp.eval(`({...window.__drop, left:!!document.getElementById('boot-shell'), page:getComputedStyle(document.body).backgroundColor})`))
+      await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
+      for (const [name, scheme, chosen] of cases) {
+        await cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:scheme}]})
+        // Gone before the page that writes on leaving is left, and set by the next one before anything else runs.
+        const set = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`if (parent === window) { ${clear}; for (const [k, v] of Object.entries(${JSON.stringify(chosen)})) localStorage.setItem(k, v) }`})
+        await cdp.goto(url); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', set)
+        for (const again of [false, true]) {
+          if (again) await cdp.goto(url)
+          await waitFor(`!!document.querySelector('[data-slot=sidebar-wrapper]') && !document.getElementById('boot-shell')`)
+          const at = await cdp.eval(`({...window.__boot, left:!!document.getElementById('boot-shell'), page:getComputedStyle(document.body).backgroundColor})`)
+          // The first time, nothing is known of a palette or a theme of one's own yet.
+          const right = at.colours.length === 1 && at.colours[0] === at.page
+          seen.push({name, again, ok:at.there && at.early && !at.left && (right || !again && /Mode|only/.test(name)), ...at})
+        }
       }
-      return {ok:seen.every(x => x.there && x.early && !x.left) && seen[1].paper === seen[0].page, seen}
-    } finally { await cdp.send('Fetch.disable'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}) }
+      const pages = seen.filter(x => x.again).map(x => x.page), want = ['rgb(246, 246, 246)', 'rgb(246, 246, 246)', 'rgb(16, 16, 16)', 'rgb(253, 249, 248)', 'rgb(255, 255, 255)']
+      return {ok:seen.every(x => x.ok) && want.every((c, i) => pages[i] === c) && !want.includes(pages[5]), pages, wrong:seen.filter(x => !x.ok)}
+    } finally {
+      await cdp.send('Fetch.disable'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier})
+      await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await cdp.eval(clear).catch(() => {})
+    }
   },
 
   async downloads(cdp, baseUrl) {

@@ -3,11 +3,13 @@
 (() => {
   const KEY = 'blood:boot-ghost:v1', TTL = 10 * 60 * 1000
   const skip = () => /^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname) || /[?&](pop|one)=/.test(location.search)
-  const drop = document.getElementById('boot-shell'), PAPER = 'blood:boot-paper'
+  const start = window.__bloodBoot, drop = document.getElementById('boot-shell')
   if (parent !== window) drop?.remove()
-  addEventListener('pagehide', () => { try { const paper = document.body.style.backgroundColor; if (parent === window && paper) localStorage.setItem(PAPER, JSON.stringify({ dark: document.documentElement.classList.contains('dark'), paper })) } catch { } })
+  addEventListener('pagehide', () => { try { if (parent === window && start.worn) localStorage.setItem('blood:boot-paper', JSON.stringify({ chosen: start.worn, dark: document.documentElement.classList.contains('dark'), paper: getComputedStyle(document.body).backgroundColor })) } catch { } })
+  // The page that Blood drew is shown once it wears its colours. When those do not come, it is shown without them.
   const clear = () => { drop?.remove(); document.getElementById('blood-boot-ghost')?.remove() }
-  window.__bloodGhostClear = clear
+  window.__bloodGhostClear = () => { if (start.worn) clear(); else setTimeout(clear, 1000) }
+  window.__bloodWorn = () => { const first = !start.worn; start.worn = start.chosen(); if (first && document.getElementById('root')?.firstElementChild) clear() }
   window.__bloodGhostSave = () => {
     if (skip()) return
     const wrap = document.querySelector('[data-slot="sidebar-wrapper"]')
@@ -34,11 +36,11 @@
     const raw = sessionStorage.getItem(KEY)
     if (!raw) return
     const saved = JSON.parse(raw)
-    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== window.__bloodBootDark) return
+    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== start.dark) return
     const host = document.createElement('div')
     host.id = 'blood-boot-ghost'
     host.setAttribute('aria-hidden', 'true')
-    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--background,#101010)'
+    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--boot-paper)'
     host.innerHTML = saved.html
     document.body.appendChild(host)
     setTimeout(() => host.remove(), 2500)

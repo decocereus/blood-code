@@ -137,8 +137,10 @@ let firstLook = true
 async function look({ clientSettings } = {}) {
   const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
   const settings = clientSettings ?? (firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null))
+  // The colour the page began with goes, for a look that brings none of its own.
+  if (!window.__bloodBoot.worn) { doc.style.removeProperty('background-color'); document.body.style.backgroundColor = '' }
   app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', bloodPalette: get('blood:palette') ?? '', icons: get('blood:icons') ?? '', iconWeight: get('blood:icon-weight') ?? '', marks: get('blood:lucide-marks') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
-  wear()
+  wear(); window.__bloodWorn()
 }
 if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
 extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
