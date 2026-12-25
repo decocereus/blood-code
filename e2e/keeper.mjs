@@ -6,12 +6,12 @@ import { spawn } from 'node:child_process'
 const SCRIPT = `cat >/dev/null
 dir=$1 server=$2 script=$3 browser=$4
 end() {
-  [ -z "$dir" ] || pkill "$1" -f -- "--user-data-dir=$browser"
+  [ -z "$dir" ] || pkill "$1" -f -- "--user-data-dir=$browser( |$)"
   ! serves || kill "$1" "$server"
 }
 # Still the server, and not another process that has its number by now.
 serves() { [ -n "$server" ] && [ -n "$script" ] && case $(ps -ww -o command= -p "$server" 2>/dev/null) in *"$script"*) ;; *) false ;; esac; }
-left() { serves || { [ -n "$dir" ] && pgrep -f -- "--user-data-dir=$browser" >/dev/null; }; }
+left() { serves || { [ -n "$dir" ] && pgrep -f -- "--user-data-dir=$browser( |$)" >/dev/null; }; }
 end -TERM
 n=0; while left && [ $n -lt 30 ]; do sleep 0.1; n=$((n + 1)); done
 end -KILL

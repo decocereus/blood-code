@@ -21,10 +21,11 @@ die sprintf("Only %.1f GB of disk are free, and a compile can write 2. Make room
 $need = $room if $need > $room;
 my $dir = ($ENV{XDG_CACHE_HOME} || "$ENV{HOME}/.cache") . '/blood-code/turns';
 system('mkdir', '-p', $dir);
-sub file { open my $f, '>>', "$dir/$_[0]" or do { warn "No turns: $dir/$_[0]: $!\n"; go() }; $f }
+my $gate;
+sub file { open my $f, '>>', "$dir/$_[0]" or do { warn "No turns: $dir/$_[0]: $!\n"; close $gate if $gate; go() }; $f }
 my $told; sub waits { $told ||= print STDERR "waiting for a turn: other compiles hold the memory $verb needs ($need of $room GB)\n" }
 # Whoever is next stands at the gate until all of its memory is there, so a large one is not passed by small ones for ever.
-my $gate = file('gate'); flock($gate, LOCK_EX | LOCK_NB) or do { waits(); flock($gate, LOCK_EX) };
+$gate = file('gate'); flock($gate, LOCK_EX | LOCK_NB) or do { waits(); flock($gate, LOCK_EX) };
 # The locks on the memory stay open in blood, the one on the gate does not: it was opened before this.
 $^F = 4096;
 my @have;
