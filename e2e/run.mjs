@@ -1252,8 +1252,9 @@ const SUITES = {
       ['a theme that is only light', 'dark', {'blood:look':'t3', 't3code:theme':'meadow', 't3code:theme-appearance-mode':'dark', 't3code:themes:v1':meadow}],
       ['Blood Mode over the T3 Code look', 'light', {'blood:look':'t3', 'blood:palette':'"mode"', 't3code:theme':'grove'}], ['light, and follows a dark system', 'dark', {'t3code:theme':'light', 't3code:theme-follow-system':'true'}]]
     const keys = [...new Set(cases.flatMap(c => Object.keys(c[2]))), 'blood:boot-paper'], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k); sessionStorage.removeItem('blood:boot-ghost:v1')`
+    // The first frame that counts is the first with the drop, or with the app in its place: on a busy machine one comes before the page is read that far.
     const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
-      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body; if (!n++) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!document.getElementById('root')?.firstElementChild, dark:document.documentElement.classList.contains('dark')})
+      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body, app = document.getElementById('root')?.firstElementChild; n++; if (!('there' in __boot) && (d || app)) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!app, dark:document.documentElement.classList.contains('dark')})
         if (top) { const c = getComputedStyle(top).backgroundColor; if (__boot.colours.at(-1) !== c) __boot.colours.push(c) } if (n < 600) requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
     try {
       await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})

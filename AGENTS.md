@@ -92,7 +92,7 @@ node e2e/run.mjs --dist .out/<name> --suite all --headless --jobs 4
 | `program` | definitions that nothing or only tests use, tests without an assert, unread locals | a line with the reason in `tools/new/dead_keep.txt` |
 | `copies` | nothing: it only warns about 70 copied tokens or more | |
 
-Delete the code before you reach for the last column.
+Delete the code before you reach for the last column. GitHub runs the same script, all tests, a release build and the browser suites for each pull request (`.github/workflows/check.yml`).
 
 Project-local agent skills:
 - `.agents/skills/verify-blood-code/SKILL.md` — scripted real-browser verification & feature map (`e2e/mock-server.mjs`, `e2e/run.mjs`)
