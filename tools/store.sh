@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gives you a compiler store of your own that already knows the program: ./tools/store.sh <name>, then blood --db .db-<name> check, or DB=.db-<name> ./tools/build.sh
+# Gives you a compiler store of your own that already knows the program: ./tools/store.sh <name>, then tools/blood.pl --db .db-<name> check, or DB=.db-<name> ./tools/build.sh
 # It copies the types and compiled functions of the store used last, from this checkout or another worktree of it. On APFS, Btrfs and XFS the copy shares
 # its blocks with the first one and takes no time. What changed since is compiled as always. FROM=<store> names another one to copy.
 # Test programs and their results stay behind: they are large, and hold only in the folder they were made in.

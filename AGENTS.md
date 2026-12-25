@@ -46,7 +46,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 # 1. Static JS syntax, JS<->WASM bridge contract, Blood arch lint & blood check
 ./tools/check-all.sh
-blood --db .db lint src/<touched-files>.blood
+tools/blood.pl --db .db lint src/<touched-files>.blood
 
 # 2. Unit & property tests (targeted during dev, full suite before push)
 # tools/blood.pl is blood with a turn: it waits while other compiles on this machine hold the memory.
