@@ -81,12 +81,26 @@ const sentence = (t, at) => { let a = 0; for (const m of t.slice(0, at).matchAll
 
 // Voices. Each plays one piece: play, pause, stop, done, words(f), and where it can, seek, speed and levels.
 const apple = /AppleWebKit\//.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Android/.test(navigator.userAgent) && /iPhone|iPad|iPod|Mac/.test(navigator.userAgent)
+// Voices that said which word they are at.
+const worded = new Set()
+// Where each sentence ends, after the space that follows it. The last end is the end of the text.
+const stops = t => { const out = []; for (const m of t.matchAll(START)) { const e = m.index + m[0].length; if (e < t.length && t.slice(out.at(-1) ?? 0, e).trim()) out.push(e) } return [...out, t.length] }
 const device = (text, set) => {
   if (!('speechSynthesis' in window)) throw Error('System voices are not available in this browser.')
-  const u = new SpeechSynthesisUtterance(text), heard = new Set(); let ok, no, on = false; const done = new Promise((a, b) => { ok = a; no = b })
-  u.rate = apple && set.speed > 1 ? 1 + (Math.min(set.speed, 4) - 1) / 3 : set.speed; if (set.language && set.language !== 'auto') u.lang = set.language; u.voice = speechSynthesis.getVoices().find(v => v.voiceURI === set.voice) ?? null
-  u.onend = ok; u.onerror = () => no(Error('The system voice could not read this response.')); u.onboundary = e => { if (e.name === 'word') for (const f of heard) f(wordAt(text, e.charIndex)) }
-  return { play: async () => { speechSynthesis.resume(); if (!on) { on = true; speechSynthesis.speak(u) } }, pause: () => speechSynthesis.pause(), stop: () => { u.onerror = null; speechSynthesis.cancel(); ok() }, done, words: f => { heard.add(f) } }
+  const heard = new Set(), who = JSON.stringify([set.voice, set.language]), voice = speechSynthesis.getVoices().find(v => v.voiceURI === set.voice) ?? null
+  // Chrome drops the events of what nothing holds on to, so every piece is kept.
+  const kept = []; let ok, no, on = false, spot = 0, sent = 0, over = false; const done = new Promise((a, b) => { ok = a; no = b })
+  // Not every voice says which word it is at. Until this one has, it gets a sentence at a time: the ones it finished tell where it is.
+  const ends = worded.has(who) ? [text.length] : stops(text)
+  const say = to => {
+    const from = sent, u = new SpeechSynthesisUtterance(text.slice(from, to)); sent = to
+    u.rate = apple && set.speed > 1 ? 1 + (Math.min(set.speed, 4) - 1) / 3 : set.speed; if (set.language && set.language !== 'auto') u.lang = set.language; u.voice = voice
+    u.onend = () => { if (over) return; spot = to; if (to === text.length) ok(); else if (sent === to) for (const e of ends.slice(1)) say(e) }
+    u.onerror = () => { if (!over) no(Error('The system voice could not read this response.')) }
+    u.onboundary = e => { if (over || e.name !== 'word') return; worded.add(who); spot = from + e.charIndex; const w = wordAt(text, spot); for (const f of heard) f(w); if (sent < text.length) say(text.length) }
+    kept.push(u); speechSynthesis.speak(u)
+  }
+  return { play: async () => { speechSynthesis.resume(); if (!on) { on = true; say(ends[0]) } }, pause: () => speechSynthesis.pause(), stop: () => { over = true; speechSynthesis.cancel(); kept.length = 0; ok() }, done, spot: () => wordAt(text, spot).start, words: f => { heard.add(f) } }
 }
 const WHY = { 'missing-key': n => `Add your ${n} API key in Settings → Voice.`, 'unreadable-key': n => `Unlock the API key vault on the selected environment. No text was sent to ${n}.`, 'key-changed': n => `The ${n} API key changed. Start reading again.`, 'rejected-key': n => `${n} rejected the API key. Check its permissions and billing.`, 'rate-limit': n => `${n} reached a usage limit. Try again later.`, 'model-unavailable': n => `Choose an available ${n} speech model in Settings → Voice.`, 'missing-model': () => 'Download a local speech model in Settings → Voice.', unavailable: n => `${n} could not generate speech. Try again later.` }
 const NAMES = { local: 'Local model', xai: 'Grok TTS', openrouter: 'OpenRouter', elevenlabs: 'ElevenLabs' }, lost = 'Connect to the read-aloud environment selected in Settings → Voice.'
@@ -99,21 +113,25 @@ let warmed = {}
 export const warm = () => { const s = want.set; if (s?.provider !== 'local') return; const k = s.environmentId + s.model; if (Date.now() - (warmed[k] ?? 0) < 240_000) return; warmed[k] = Date.now(); ask(s, '/api/voice/synthesis/local/prepare', { model: s.model ?? '' }).catch(() => { delete warmed[k] }) }
 const ease = (a, b) => b + (a - b) * Math.exp(-tick / (b > a ? 75 : 200))
 const guess = (text, long) => { const w = [...text.matchAll(/\S+/g)], size = w.map(([x]) => x.length + 1 + (/[.!?。！？]$/u.test(x) ? 4 : /[,;:，、；：]$/u.test(x) ? 2 : 0)), all = size.reduce((a, b) => a + b, 0); let t = 0; return w.map((m, i) => { const startSeconds = t / all * long; t += size[i]; return { start: m.index, end: m.index + m[0].length, startSeconds, endSeconds: t / all * long } }) }
+// Safari lets only the sound play that a click started. So one sound serves every piece, and the click starts it with a moment of silence.
+const HUSH = 'data:audio/wav;base64,UklGRiUAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQEAAACA'
+let sound
+const prime = () => { const a = sound ??= new Audio(); if (a.onended || typeof a.captureStream === 'function') return; a.src = HUSH; a.play().catch(() => { }) }
 const made = async (text, set, signal, from, shelf) => {
   const root = `/api/voice/synthesis/${set.provider}`, list = await (shelf.list ??= ask(set, root + '/models', null, signal)); if (list.error) throw Error(list.error)
   const model = set.model || list.defaultModel, one = list.models?.find(m => m.id === model), { token } = await ask(set, root + '/stream', { text, model, voice: set.voice ?? '', speed: set.speed, language: set.language ?? 'auto', ...(from ? { from } : {}) }, signal)
   const made = (one?.speedAppliedByProvider ?? list.speedAppliedByProvider) ? set.speed : 1, src = at => { const u = new URL('/api/voice/synthesis/audio', baseAt(far(set))); u.searchParams.set('token', token); if (at) u.searchParams.set('at', at); return u.href }
-  const a = new Audio(), quit = new AbortController(), heard = new Set(), measured = typeof a.captureStream !== 'function'; let ok, no, opens = 0, words = [], levels = [], rough = false, now = -1, timer
+  signal.throwIfAborted(); const a = sound ??= new Audio(), quit = new AbortController(), heard = new Set(), measured = typeof a.captureStream !== 'function'; let ok, no, opens = 0, words = [], levels = [], rough = false, now = -1, timer
   const done = new Promise((x, y) => { ok = x; no = y }); a.crossOrigin = 'anonymous'; a.src = src(); a.defaultPlaybackRate = a.playbackRate = set.speed / made; a.onended = ok; a.onerror = () => no(Error('Could not play the generated speech.'))
   const step = () => {
     clearTimeout(timer); if (quit.signal.aborted) return; const t = opens + a.currentTime; let i = words.length - 1; while (i >= 0 && words[i].startSeconds > t + .06) i--
     if (i !== now) { now = i; for (const f of heard) f(words[i] ?? null) } const next = words[i + 1]; if (!a.paused && next) timer = setTimeout(step, Math.max(0, (next.startSeconds - .06 - t) / Math.max(a.playbackRate, .1) * 1000))
   }
-  for (const n of ['play', 'playing', 'pause', 'seeked', 'ratechange', 'waiting']) a.addEventListener(n, step)
+  for (const n of ['play', 'playing', 'pause', 'seeked', 'ratechange', 'waiting']) a.addEventListener(n, step, { signal: quit.signal })
   ; (async () => { const got = []; for (; ;) { const t = await ask(set, '/api/voice/synthesis/timings', { token, after: got.length, ...(measured ? { levelsAfter: levels.length } : {}) }, quit.signal); got.push(...t.words); levels.push(...(t.levels ?? [])); words = got; if (t.done && !got.length && t.durationSeconds) { words = guess(text, t.durationSeconds); rough = true } step(); if (t.done) return } })().catch(() => { })
   return {
     play: () => a.play(), pause: () => a.pause(), done, words: f => { heard.add(f); step() }, speed: v => { a.defaultPlaybackRate = a.playbackRate = v / made; step() },
-    stop: () => { quit.abort(); clearTimeout(timer); a.onerror = null; a.pause(); a.removeAttribute('src'); a.load(); ok() },
+    stop: () => { quit.abort(); clearTimeout(timer); ok(); if (a.onended !== ok) return; a.onended = a.onerror = null; a.pause(); a.removeAttribute('src'); a.load() },
     seek: at => { if (rough) return false; const w = words.find(w => w.end > at); if (!w || w.start < wordAt(text, at).start) return false; const t = w.startSeconds, r = a.seekable; let can = false; for (let i = 0; i < r.length; i++) can ||= r.start(i) <= t - opens && t - opens <= r.end(i); if (can) a.currentTime = t - opens; else { const on = !a.paused; opens = t; a.src = src(t); if (on) a.play().catch(() => { }) } step(); return true },
     levels: f => measured ? near(() => a.paused ? 0 : (levels.findLast(l => l.seconds <= opens + a.currentTime)?.level ?? 0), f) : hear(a, f),
   }
@@ -134,6 +152,7 @@ export const stop = () => { asked++; release(); if (state.status !== 'idle') pub
 const root = id => find(`[data-r="text:${CSS.escape(id)}"]`)
 export const start = async (id, o = {}) => {
   const mine = ++asked, set = o.set ?? want.set; if (!set || set.provider === 'off') return
+  if (set.provider !== 'system') prime()
   const el = root(id); if (el && !o.talk) { await learn(el.textContent); if (mine !== asked) return } const talk = o.talk ?? (o.text !== undefined ? { text: o.text, map: [], blocks: [] } : el && speech(el, set.skipCodeBlocks !== false)); if (!talk?.text) return
   const held = o.held && job?.held; release(); if (mine !== asked) return
   const at = o.at ?? 0, lead = o.word && set.provider !== 'system' ? sentence(talk.text, at) : at, list = cut(talk.text.slice(lead), set.provider === 'system' ? 3500 : 32000).map(c => ({ ...c, at: lead + c.at })); if (!list.length) return
@@ -163,7 +182,7 @@ export const resume = async () => {
   try { j.starting = true; await j.voice.play(); j.starting = false; if (job !== j) return; if (j.held) j.voice.pause(); else publish(j.id, 'playing') } catch { if (job === j) { release(); publish(j.id, 'error', 'Could not resume speech.') } }
 }
 const seek = at => { const j = job; if (!j) return; const w = wordAt(j.talk.text, at).start; if (w >= j.begin && w < j.end && j.voice?.seek?.(w - j.from)) return; start(j.id, { at: w, word: true, set: j.set, talk: j.talk }) }
-export const speed = v => { const j = job; if (!j) return; j.set = { ...j.set, speed: v }; if (j.voice?.speed) j.voice.speed(v); else start(j.id, { at: j.spot, word: true, held: true, set: j.set, talk: j.talk }) }
+export const speed = v => { const j = job; if (!j) return; j.set = { ...j.set, speed: v }; if (j.voice?.speed) j.voice.speed(v); else { if (j.voice?.spot) j.spot = j.from + j.voice.spot(); start(j.id, { at: j.spot, word: true, held: true, set: j.set, talk: j.talk }) } }
 
 // Marks in the page: the paragraph, the word in it, and the word a click would read from.
 const can = typeof Highlight !== 'undefined' && CSS.highlights, ink = {}
@@ -197,6 +216,7 @@ const under = e => {
 }
 document.addEventListener('pointermove', e => { if (!job || !can) return; const u = under(e), el = root(job.id); ink.hover.clear(); if (u) ink.hover.add(u.r); over_ = u ? performance.now() : 0; if (el) el.style.cursor = u ? 'pointer' : '' }, { passive: true })
 document.addEventListener('click', e => { if (!job || e.defaultPrevented || e.button || e.detail > 1 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !getSelection().isCollapsed) return; const u = under(e); if (u && u.at >= 0) return seek(u.at); const el = root(job.id), p = e.target instanceof Element && el?.contains(e.target) && !e.target.closest(OWN) ? e.target.closest(BLOCK) : null, b = p && job.talk.blocks.find(b => b.el === p); if (b) start(job.id, { at: b.from, set: job.set, talk: job.talk }) })
+document.addEventListener('click', e => { if (e.target.closest?.('[data-act="aloud-toggle"],[data-act="aloud-sample"]') && !['system', 'off', undefined].includes(want.set?.provider)) prime() }, true)
 // A film or a sound in the page has the word.
 document.addEventListener('play', () => pause(), true)
 export const reading = () => ({ ...state, spot: job?.spot, text: job?.talk.text, away })
