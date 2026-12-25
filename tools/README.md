@@ -8,6 +8,7 @@
 | `split.mjs`, `start.txt` | cut the program in two, so that a visit first downloads only what it needs. `start.txt` lists the functions of the first part. After larger changes, empty it and write it again: `node tools/split.mjs <a WHOLE=1 build> --record`, then `--add` for what a real server showed |
 | `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types |
 | `bridge-check.mjs`, `blood-lint.mjs`, `icons.mjs`, `has.mjs` | the checks it runs; `icons.mjs` and `has.mjs` also write the file they check |
+| `tidy.mjs` | lists the compiler stores, builds and test profiles nobody uses any more, in every checkout, and removes them with `--yes` |
 | `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |
 | `blood.pl` | `blood`, after waiting until the memory it needs is free. `build.sh` and `check-all.sh` go through it |
 | `wasm-ld-compress.sh` | the linker wrapper `build.sh` uses |
