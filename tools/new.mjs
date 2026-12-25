@@ -29,7 +29,13 @@ const start = (name, cmd, args) => new Promise((done, fail) => {
   let out = '', err = ''
   running.add(p); p.on('error', e => { running.delete(p); fail(e) })
   p.stdout.on('data', d => { out += d }); p.stderr.on('data', d => { err += d; if (/waiting for a turn|^Installing/.test(d)) process.stderr.write(d) })
-  p.on('close', (code, signal) => { running.delete(p); if (stopping) return running.size || leave(); if (code !== 0) fail(Error(`${name} did not run: ${err.match(/^Error: ([\s\S]*?)\n    at /m)?.[1] ?? (err || signal)}`)); else done(out) })
+  p.on('close', (code, signal) => {
+    running.delete(p); if (stopping) return running.size || leave()
+    if (code === 0) return done(out)
+    // What Node says of an error begins with the place in the file. Before it stands what the command itself said, as blood.pl does when it cannot start.
+    const [, own, why] = err.match(/^([\s\S]*?)^file:\/\/[\s\S]*?^Error: ([\s\S]*?)\n    at /m) ?? [, err, signal ?? `it ended in ${code}`]
+    fail(Error(`${name} did not run: ${[why, own.replace(/^waiting for a turn.*\n/gm, '').trim().slice(-2000)].filter(Boolean).join('\n')}`))
+  })
 })
 const tell = signal => { for (const p of running) try { process.kill(-p.pid, signal) } catch { /* it has just ended */ } }
 const clear = () => { if (tmp) rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }) }

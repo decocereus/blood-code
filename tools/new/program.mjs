@@ -10,7 +10,7 @@ const KEEP = 'tools/new/dead_keep.txt'
 export function find(tree, base, db) {
   const r = spawnSync(join(import.meta.dirname, '../blood.pl'), ['--db', db, 'lint', '--dead', '--json'], { cwd: tree, encoding: 'utf8', maxBuffer: 1 << 29, stdio: ['ignore', 'pipe', 'inherit'] })
   let said
-  try { said = JSON.parse(r.stdout) } catch { throw Error(`blood lint --dead did not run in ${tree}:\n${r.error ?? r.stdout.slice(-2000)}`) }
+  try { said = JSON.parse(r.stdout) } catch { throw Error(`blood lint --dead did not run in ${tree}. ${r.error ?? r.stdout.slice(-2000)}`.trim()) }
   if (!said.dead && said.diagnostics?.length) throw Error(`the program in ${tree} does not compile: ${said.diagnostics[0].message ?? JSON.stringify(said.diagnostics[0])}`)
   if (!Array.isArray(said.dead?.dead) || !Array.isArray(said.dead.test_only) || !Array.isArray(said.findings)) throw Error('blood lint --dead --json looks different from what this script reads. Has the version of Blood changed?')
   // The compiler may say src/x, ./src/x or the full path, with or without the links on the way.

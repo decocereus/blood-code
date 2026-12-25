@@ -11,15 +11,15 @@ const all = (re, t) => [...t.matchAll(new RegExp(re, 'g'))].map(m => m[1])
 const has = (re, t) => new RegExp(re).test(t)
 const bytes = s => Buffer.byteLength(s.replace(/\\u\{[0-9A-Fa-f]+\}/g, 'xxx').replace(/\\[^u]/g, 'x'))
 
-/** The top-level definitions, each with its first line. */
-function definitions(text) {
-  const lines = text.split('\n'), at = []
-  lines.forEach((l, i) => { if (/^(pub |priv |@|test "|fn |const |struct |enum )/.test(l)) at.push(i) })
-  return at.map((a, i) => [a + 1, lines.slice(a, at[i + 1] ?? lines.length).join('\n')])
+/** The top-level definitions: the first line of each, its text, and its two forms from blank(). */
+function definitions(text, file) {
+  const forms = [text, ...blank(text, file)].map(t => t.split('\n')), at = []
+  forms[2].forEach((l, i) => { if (/^(pub |priv |@|test "|fn |const |struct |enum )/.test(l)) at.push(i) })
+  return at.map((a, i) => [a + 1, ...forms.map(l => l.slice(a, at[i + 1] ?? l.length).join('\n'))])
 }
 
 /** The text with its comments blanked, and once more with what its strings say blanked too, except the code in `${}`. Everything stays at its place. */
-function blank(t) {
+function blank(t, file) {
   let code = '', bare = ''
   const put = (s, c, b) => { const no = c && b ? '' : s.replace(/[^\n]/g, ' '); code += c ? s : no; bare += b ? s : no }
   const open = []  // '"' for a string, a number for the code in a ${}: how many { are open in it
@@ -33,10 +33,13 @@ function blank(t) {
     if (inside && two === '${') { open.push(0); put(two, true, true); i += 2; continue }
     if (char) { put(char, true, false); i += char.length; continue }
     if (!inside && two === '//') { const end = t.indexOf('\n', i), s = t.slice(i, end < 0 ? t.length : end); put(s, false, false); i += s.length; continue }
+    const raw = !inside && t[i] === '"' && /(?:^|\W)b?r(#*)$/.exec(t.slice(Math.max(0, i - 9), i))
+    if (raw) { const end = t.indexOf(`"${raw[1]}`, i + 1), s = t.slice(i + 1, end < 0 ? t.length : end); put('"', true, true); put(s, true, false); put('"', true, true); i += s.length + 2; continue }
     if (t[i] === '"') { if (inside) open.pop(); else open.push('"') }
     else if (!inside && open.length) { if (t[i] === '{') open[open.length - 1]++; else if (t[i] === '}' && open[open.length - 1]-- === 0) open.pop() }
     put(t[i], true, !inside || t[i] === '"'); i++
   }
+  if (open.length || code.length !== t.length) throw Error(`a string in src/${file} has no end that tools/new/cuts.mjs can find`)
   return [code, bare]
 }
 
@@ -62,18 +65,27 @@ function fieldTypes(texts) {
   return out
 }
 
-const STR = /^(view )?(Option<)?str/
+const STR = /^(view )?(Option<)?str/, LIST = /^(?:view |Option<)*(?:Vec<|\[|(?:std\.bytes\.)?Bytes\b)/
+/** The type of `a.b[i].c`, by the types that stand at `a` and in the structs, or nothing. */
+function declared(path, code, fields, seen = []) {
+  const item = t => t?.match(/(?:Vec<|\[)(?:view )?(\w+)[>\]]/)?.[1], bare = t => t?.replace(/^(?:view |Option<)+/, ''), [first, ...steps] = path.split('.').map(s => s.replace(/\[.*/, '[')), name = first.replace('[', '')
+  if (seen.includes(name)) return
+  const own = new Set([...all(`\\b${name}: (?:view |mut )?([A-Z]\\w*(?:<(?:view )?\\w+>)?|\\[\\w+\\])`, code), ...all(`\\blet (?:mut )?(?:\\.Some\\()?${name}\\)? = (\\w+)\\(`, code).map(f => [...fields.get(`${f}()`) ?? []][0]),
+    ...all(`\\bfor ${name} in (${ID}) \\{`, code).map(p => item(declared(p, code, fields, [...seen, name])))])
+  let type = own.size === 1 ? [...own][0] : undefined
+  if (first !== name) type = item(type)
+  for (const s of steps) { type = [...fields.get(`${bare(type)}.${s.replace('[', '')}`) ?? []][0]; if (s.endsWith('[')) type = item(type) }
+  return type
+}
 /** Whether this is surely a list and not a text. */
 function isList(target, code, fields) {
   if (target === ')' || target.endsWith(']')) return false
   if (target.includes('.')) {
     const steps = target.split('.'), types = [...fields.get(steps.at(-1)) ?? []], text = types.filter(x => STR.test(x))
-    if (!types.length || !text.length || text.length === types.length) return types.length > 0 && !text.length
+    if (!types.length || !text.length || !types.some(x => LIST.test(x))) return types.length > 0 && !text.length
     // Some structs have a text of this name and others a list. What cannot be read here, and is not used as a text either, is left alone.
     if (has(`${esc(target)}\\.(?:byte|find|rfind|starts_with|ends_with|trim)\\(`, code)) return false
-    const first = steps.shift(), own = new Set([...all(`\\b${esc(first)}: (?:view |mut )?([A-Z]\\w*)\\b`, code), ...all(`\\blet (?:mut )?(?:\\.Some\\()?${esc(first)}\\)? = (\\w+)\\(`, code).map(f => [...fields.get(`${f}()`) ?? ['?']][0])])
-    let type = own.size === 1 && [...own][0]
-    for (const s of steps) type = [...fields.get(`${String(type).replace(/^view /, '')}.${s}`) ?? []][0]
+    const type = declared(target, code, fields)
     return !type || !STR.test(type)
   }
   const given = all(`\\b${esc(target)}: ((?:view |mut )?(?:Vec<|\\[|Bytes|str|std\\.bytes)[^,)=]*)`, code)
@@ -143,8 +155,8 @@ export function find(tree) {
   const texts = names.map(f => readFileSync(join(tree, 'src', f), 'utf8')), fields = fieldTypes(texts), found = []
   let looked = 0
   names.forEach((f, k) => {
-    for (const [first, text] of definitions(texts[k])) {
-      const [code, bare] = blank(text), name = text.match(/(?:fn|const|test) ("[^"]*"|[\w.]+)/)?.[1] ?? ''
+    for (const [first, text, code, bare] of definitions(texts[k], f)) {
+      const name = text.match(/(?:fn|const|test) ("[^"]*"|[\w.]+)/)?.[1] ?? ''
       for (const { at, target, from, to } of cuts(code, bare)) {
         if (isList(target, code, fields)) continue
         looked++
