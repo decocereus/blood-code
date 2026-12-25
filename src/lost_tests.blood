@@ -328,6 +328,181 @@ test "the news of a workflow goes on after a request for it was refused or lost"
 
 // All agents
 
+/// Threads that work. The page of all agents only counts those that rest.
+priv fn lo_busy(of: str, project: str, title: str, threads: Vec<str>) -> str {
+    list_of(of, project, title, threads).replace("\"status\":\"idle\"", "\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\"")
+}
+
+/// The page of all agents, with threads of the machine in use and of another one, and a reply on its way to `key`.
+priv fn lo_reply(key: str, words: str) -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    s.frame(std.bytes.of_str(lo_busy("${s.shell}", "p1", "Copper", ["a", "b"])))?
+    s.far(std.bytes.of_str("m2\n${lo_busy("${s.fleet.links[0].shell}", "p2", "copper", ["c", "d"])}"))?
+    s.event("fleet-toggle", "", "")
+    s.render()
+    lo_write(mut s, key, words)
+    s
+}
+
+/// The number of the reply that went out last. A name of its own keeps it apart from other commands about the same agent.
+priv fn lo_said(s: App) -> str { let of = lo_id(s, "fleet:say:"); if of.is_empty() { lo_id(s, "fleet:do:") } else { of } }
+priv fn lo_far_said(s: App) -> str { let of = lo_far(s, "say:"); if of.is_empty() { lo_far(s, "do:") } else { of } }
+
+priv fn lo_write(mut s: App, key: str, words: str) {
+    if s.fleet.writing != key { s.event("fleet-reply", key, "") }
+    s.event("fleet-say:$key", "", words)
+    let _ = told(mut s)
+    s.event("fleet-send", "", "")
+    let out = told(mut s)
+    assert out.contains("message.dispatch") && out.contains(words) && !out.contains("reply:$key")
+    assert s.fleet.words.lookup(key) is .None
+    s.render()
+}
+
+/// The words stand in the field again, are kept for a reload, and the reason is beside them. Nothing went out.
+priv fn lo_again(mut s: App, key: str, words: str, why: str) {
+    let out = told(mut s)
+    s.render()
+    assert (s.fleet.words.lookup(key) ?? "") == words
+    assert (s.fleet.wrong.lookup(key) ?? "") == why
+    assert s.fleet.sent.lookup(key) is .None
+    assert out.contains("fleetKeep") && out.contains("reply:$key") && !out.contains("message.dispatch")
+    assert s.fleet.writing == key
+    let page = s.v_fleet()
+    assert page.contains(">$words</textarea>") && page.contains(why)
+}
+
+priv fn lo_far_drop(mut s: App) {
+    s.event("fleet-gone", "m2", "")
+    s.render()
+}
+
+priv fn lo_far_back(mut s: App) fails { std.json.Bad } {
+    s.tick(s.now + 5000, 0)
+    s.event("fleet-up", "m2", "")
+    s.far(std.bytes.of_str("m2\n${lo_busy("${s.fleet.links[0].shell}", "p2", "copper", ["c", "d"])}"))?
+    s.render()
+}
+
+test "a reply that the machine in use refused is back in its field" {
+    let s = lo_reply("m1/a", "go on")?
+    s.frame(std.bytes.of_str(lo_no(lo_said(s), "No room.")))?
+    lo_again(mut s, "m1/a", "go on", "No room.")
+}
+
+test "a reply that another machine refused is back in its field" {
+    let s = lo_reply("m2/c", "go on")?
+    s.far(std.bytes.of_str("m2\n${lo_no(lo_far_said(s), "No room.")}"))?
+    lo_again(mut s, "m2/c", "go on", "No room.")
+}
+
+test "a reply is back when the connection of the machine in use dropped" {
+    let s = lo_reply("m1/a", "go on")?
+    lo_drop(mut s)
+    lo_again(mut s, "m1/a", "go on", G_CUT)
+}
+
+test "a reply is back when the connection of another machine dropped" {
+    let s = lo_reply("m2/c", "go on")?
+    lo_far_drop(mut s)
+    assert (s.fleet.words.lookup("m2/c") ?? "") == "go on" && told(mut s).contains("reply:m2/c")
+    lo_far_back(mut s)?
+    assert !told(mut s).contains("message.dispatch")
+    assert s.fleet.wrong.contains("m2/c") && s.fleet.sent.lookup("m2/c") is .None && s.v_fleet().contains(">go on</textarea>")
+}
+
+test "a reply that arrived does not come back" {
+    let s = lo_reply("m1/a", "go on")?
+    s.frame(std.bytes.of_str(lo_ok(lo_said(s), "{\"sequence\":1}")))?
+    lo_drop(mut s)
+    assert s.fleet.words.lookup("m1/a") is .None && !s.fleet.wrong.contains("m1/a")
+    let t = lo_reply("m2/c", "go on")?
+    t.far(std.bytes.of_str("m2\n${lo_ok(lo_far_said(t), "{\"sequence\":1}")}"))?
+    lo_far_drop(mut t)
+    lo_far_back(mut t)?
+    assert t.fleet.words.lookup("m2/c") is .None && !t.fleet.wrong.contains("m2/c")
+}
+
+test "what was typed since stays when a reply is refused or lost" {
+    let s = lo_reply("m1/a", "go on")?
+    let of = lo_said(s)
+    s.event("fleet-reply", "m1/a", "")
+    s.event("fleet-say:m1/a", "", "or rather stop")
+    s.frame(std.bytes.of_str(lo_no(of, "No room.")))?
+    assert (s.fleet.words.lookup("m1/a") ?? "") == "or rather stop" && s.fleet.wrong.contains("m1/a")
+    let t = lo_reply("m2/c", "go on")?
+    t.event("fleet-reply", "m2/c", "")
+    t.event("fleet-say:m2/c", "", "or rather stop")
+    lo_far_drop(mut t)
+    assert (t.fleet.words.lookup("m2/c") ?? "") == "or rather stop" && t.fleet.wrong.contains("m2/c")
+}
+
+test "two replies lost at once come back together, in order" {
+    let s = lo_reply("m1/a", "first")?
+    lo_write(mut s, "m1/a", "second")
+    lo_drop(mut s)
+    lo_again(mut s, "m1/a", "first\n\nsecond", G_CUT)
+    let t = lo_reply("m2/c", "first")?
+    lo_write(mut t, "m2/c", "second")
+    lo_far_drop(mut t)
+    assert (t.fleet.words.lookup("m2/c") ?? "") == "first\n\nsecond"
+}
+
+test "a reply to a machine that just went away stays in its field" {
+    let s = two_seats()?
+    s.event("fleet-toggle", "", "")
+    s.render()
+    s.event("fleet-reply", "m2/c", "")
+    s.event("fleet-say:m2/c", "", "go on")
+    let _ = told(mut s)
+    s.event("fleet-gone", "m2", "")
+    s.event("fleet-send", "", "")
+    assert !told(mut s).contains("message.dispatch")
+    assert (s.fleet.words.lookup("m2/c") ?? "") == "go on" && s.fleet.sent.lookup("m2/c") is .None
+    // Also one that came back before.
+    let t = lo_reply("m2/c", "go on")?
+    t.far(std.bytes.of_str("m2\n${lo_no(lo_far_said(t), "No room.")}"))?
+    t.render()
+    t.event("fleet-gone", "m2", "")
+    t.event("fleet-send", "", "")
+    assert (t.fleet.words.lookup("m2/c") ?? "") == "go on"
+}
+
+test "a reply still finds its answer after the reader moved to its machine" {
+    let s = lo_reply("m2/c", "go on")?
+    let of = lo_far_said(s)
+    s.sit("m2")
+    assert !s.fleet.words.contains("m2/c")
+    s.frame(std.bytes.of_str(lo_no(of, "No room.")))?
+    assert (s.fleet.words.lookup("m2/c") ?? "") == "go on" && (s.fleet.wrong.lookup("m2/c") ?? "") == "No room."
+    let t = lo_reply("m1/a", "go on")?
+    t.sit("m2")
+    assert (t.fleet.words.lookup("m1/a") ?? "") == "go on"
+}
+
+test "stopping an agent and answering one end when the connection drops" {
+    let s = pair_of(far_thread("run", ",\"status\":\"running\",\"activeRunId\":\"r9\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\""))?
+    s.event("fleet-stop", "m2/run", "")
+    assert (s.fleet.sent.lookup("m2/run") ?? "") == "Stopping"
+    lo_far_drop(mut s)
+    assert s.fleet.sent.lookup("m2/run") is .None && s.fleet.wrong.contains("m2/run")
+    let t = pair_of(far_thread("ask", FAR_ASK))?
+    far_says(mut t, lo_ok(lo_far(t, "wish:m2/ask"), "{\"turnItems\":[{\"requestId\":\"ask-1\",\"prompt\":\"May I?\"}]}"))?
+    t.event("fleet-yes", "m2/ask", "")
+    assert (t.fleet.sent.lookup("m2/ask") ?? "") == "Allowed"
+    lo_far_drop(mut t)
+    assert t.fleet.sent.lookup("m2/ask") is .None && t.fleet.wrong.contains("m2/ask")
+    let u = client(thread("a", "10", ",\"status\":\"running\",\"activeRunId\":\"r1\",\"latestRunStartedAt\":\"2026-12-23T07:10:00.000Z\""))?
+    u.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"a\",\"on\":true,\"ours\":true}]")
+    u.event("fleet-ready", "", "")
+    u.event("fleet-toggle", "", "")
+    u.render()
+    u.event("fleet-stop", "m1/a", "")
+    assert (u.fleet.sent.lookup("m1/a") ?? "") == "Stopping"
+    lo_drop(mut u)
+    assert u.fleet.sent.lookup("m1/a") is .None && (u.fleet.wrong.lookup("m1/a") ?? "") == G_CUT
+}
+
 test "a request of an agent is read again after its machine was away" {
     let s = pair_of(far_thread("ask", FAR_ASK))?
     assert s.far_asked(0, "wish:m2/ask")

@@ -1163,6 +1163,16 @@ const SUITES = {
       const told = (await sent('orchestration.dispatchCommand')).length
       await cdp.send('Input.insertText', {text:'go on'}); await press('Enter'); await pause(500)
       got.replied = (await sent('orchestration.dispatchCommand')).slice(told).some(r => r.payload.text === 'go on')
+      // One whose connection drops before the answer is back in its field, and goes out again only when the reader sends it.
+      const replies = async words => (await sent('orchestration.dispatchCommand')).filter(r => r.payload.text === words).length, field = "document.querySelector('[data-fleet-say]')"
+      await post(baseUrl + '/e2e/mute?tags=orchestration.dispatchCommand'); await click('[data-act=fleet-reply]')
+      if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No second reply field', got}
+      await cdp.send('Input.insertText', {text:'and fold it twice'}); await press('Enter'); await pause(300)
+      got.away = await replies('and fold it twice') === 1 && await cdp.eval(`!${field}`)
+      await drop(); got.returned = await waitFor(`${field}?.value === 'and fold it twice' && document.querySelector('.f-wrong')?.innerText === 'The connection was lost.'`); await cdp.screenshot('lost-work-reply')
+      got.unsent = await replies('and fold it twice') === 1
+      await post(baseUrl + '/e2e/mute')
+      if (got.returned) { await click('[data-fleet-say]'); await press('Enter'); await pause(300); got.resent = await replies('and fold it twice') === 2 }
       await cdp.goto(thread); got.stays = words.includes('a long unsent thought') && await waitFor(said(words)); if (!got.stays) got.reason = 'The box held ' + JSON.stringify(words) + ', then ' + JSON.stringify(await cdp.eval("document.querySelector('[data-input=draft]')?.pen?.said()"))
       // Who typed last in the message box finds the cursor there after a reload, not in the side chat beside it.
       await cdp.eval(`void bloodCode.event('panel-tab', 'chat:' + ${JSON.stringify(THREAD_SUB)}, '')`)

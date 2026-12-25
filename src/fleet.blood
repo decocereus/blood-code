@@ -23,6 +23,8 @@ pub struct Fleet {
     /// What was just sent for an agent and when, and what the server said against it.
     sent: Map<str, str>, sent_at: Map<str, i64>, wrong: Map<str, str>
     writing: str, words: Map<str, str>
+    /// Replies that did not arrive and lie in `words` again, to tell them from what was typed since.
+    back: Map<str, str>
     /// Drafts left behind on a machine, by machine and thread. `led` is the thread last checked for one.
     left: Map<str, str>, led: str
     flow: Flow
@@ -35,7 +37,7 @@ pub struct Fleet {
 }
 
 pub fn Fleet.new() -> Fleet {
-    Fleet { ready: false, links: [], souls: [], nests: [], need: 0, html: "", side: "", shown: false, rest: false, wide: [], wishes: Map.new(), tales: Map.new(), picks: Map.new(), sent: Map.new(), sent_at: Map.new(), wrong: Map.new(), writing: "", words: Map.new(), left: Map.new(), led: "?", flow: Flow.new(), ambient: "", burn: Ledger.new(), fold: Fold.new(), told: 0, hush: false }
+    Fleet { ready: false, links: [], souls: [], nests: [], need: 0, html: "", side: "", shown: false, rest: false, wide: [], wishes: Map.new(), tales: Map.new(), picks: Map.new(), sent: Map.new(), sent_at: Map.new(), wrong: Map.new(), writing: "", words: Map.new(), back: Map.new(), left: Map.new(), led: "?", flow: Flow.new(), ambient: "", burn: Ledger.new(), fold: Fold.new(), told: 0, hush: false }
 }
 
 pub const FLEET_PAGE: str = "agents"
@@ -237,12 +239,45 @@ pub fn App.fleet_ask(mut s: App, link: u64, what: str, tag: str, payload: str) {
 /// One command about one agent. `note` is what the page says until the machine shows the change.
 priv fn App.fleet_do(mut s: App, key: str, kind: str, more: str, note: str) {
     let .Some(o) = s.soul(key) else { return }
+    // A reply travels with the name of its request, so `fleet_undone` has it.
+    let what = if kind == "message.dispatch" { "say:$key\n${(s.fleet.words.lookup(key) ?? "").trim()}" } else { "do:$key" }
+    if o.link != std.u64.MAX && s.fleet.links[o.link].tie != .Up { let name = s.machine_name(s.fleet.links[o.link].id); s.fleet_undone("do:$key", "$name does not answer."); return }
     let t = s.soul_thread(o)
     let n = if o.link == std.u64.MAX { s.next } else { s.fleet.links[o.link].next }
     let id = "blood-code-${s.nonce}-fleet${if o.link == std.u64.MAX { "" } else { "${o.link}" }}-$n"
-    s.fleet_ask(o.link, "do:$key", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${quote(t.id)}$more}")
+    s.fleet_ask(o.link, what, "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${quote(t.id)}$more}")
     let _ = s.fleet.wrong.remove(key)
     if !note.is_empty() { s.fleet.sent.insert(key.clone(), note.clone()); s.fleet.sent_at.insert(key.clone(), s.now) }
+}
+
+/// What was sent about an agent was refused, or its connection went before the answer: `what` is "do:" and the agent, or "say:", the agent and a line with the reply.
+/// A reply lies in its field again, and goes out only when the reader sends it. What they have typed since stays.
+pub fn App.fleet_undone(mut s: App, what: str, why: str) {
+    let say = what.starts_with("say:")
+    let cut = if say { what.find("\n") ?? what.len() } else { what.len() }
+    let key: str = some_of(what, if say { 4 } else { 3 }, cut)
+    let _ = s.fleet.sent.remove(key)
+    let _ = s.fleet.sent_at.remove(key)
+    s.fleet.wrong.insert(key.clone(), why.clone())
+    if s.place() != FLEET_PAGE { s.say(why) }
+    if cut == what.len() { return }
+    let text: str = some_of(what, cut + 1, what.len())
+    let now = s.fleet.words.lookup(key) ?? ""
+    let none = now.trim().is_empty()
+    if !none && now != (s.fleet.back.lookup(key) ?? "") { return }
+    let all = if none { text } else { "$now\n\n$text" }
+    s.fleet.words.insert(key.clone(), all.clone())
+    s.fleet.back.insert(key.clone(), all)
+    // Its field opens with it. One that is open and empty is made anew, and keeps the cursor.
+    if s.fleet.writing == key { s.dom.tell('J', "fleetFocus", key) } else if s.fleet.writing.is_empty() { s.fleet.writing = key }
+    s.fleet_keep()
+}
+
+/// The same for the machine in use. False when it was about something else.
+pub fn App.fleet_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !kind.starts_with("fleet:do:") && !kind.starts_with("fleet:say:") { return false }
+    s.fleet_undone(after_prefix(kind, "fleet:"), link_refusal(exit)?)
+    true
 }
 
 /// An answer to something asked with `fleet_ask`.
@@ -342,7 +377,7 @@ priv fn App.far_message(mut s: App, k: u64, m: std.json.Cursor) fails { std.json
             if what.starts_with("add:") { s.add_told(what[4..what.len()].clone(), "", link_refusal(exit)?); return }
             if what.starts_with("row:") { s.say(link_refusal(exit)?); return }
             if what.starts_with("home:remove:") { s.project_stays(what[12..what.len()].clone(), link_refusal(exit)?); return }
-            if what.starts_with("do:") { let key = what[3..what.len()].clone(); let _ = s.fleet.sent.remove(key); s.fleet.wrong.insert(key, link_refusal(exit)?) }
+            if what.starts_with("do:") || what.starts_with("say:") { s.fleet_undone(what, link_refusal(exit)?); return }
             if what.starts_with("wish:") { let key = what[5..what.len()].clone(); if s.fleet.wishes.get_view(key) is .Some(w) { let r = w.request.clone(); s.fleet.wishes.insert(key, Wish { request: r, prompt: "", reason: "", questions: [], missing: true }) } }
         } else if exit.str_or("_tag", "")? == "Success" {
             if exit.opt_field("value")? is .Some(v) { if what.starts_with("talk:tlink:") { s.thread_links_heard(what[11..what.len()].clone(), std.text.from_utf8_lossy(v.raw()?), true) } else { s.fleet_told(what, v)? } }
@@ -410,7 +445,10 @@ priv fn App.fleet_reply(mut s: App, key: str) {
     if text.is_empty() { return }
     let n = if o.link == std.u64.MAX { s.next } else { s.fleet.links[o.link].next }
     s.fleet_do(key, "message.dispatch", ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-blood-code-${s.nonce}-fleet${if o.link == std.u64.MAX { "" } else { "${o.link}" }}-$n\",\"text\":${quote(text)},\"attachments\":[],\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}", "Sent")
+    // It did not even go out, so it stays where it is.
+    if s.fleet.wrong.contains(key) { return }
     let _ = s.fleet.words.remove(key)
+    let _ = s.fleet.back.remove(key)
     s.fleet.writing = ""
     s.fleet_keep()
 }
