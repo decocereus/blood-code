@@ -3,6 +3,13 @@
 import { extra, hello } from './main.js'; import { stow, drop } from './menus_keep.js'
 const app = window.bloodCode, find = q => document.querySelector(q)
 export const held = new Map()
+// An address for a file of this page. A browser reads a page that names no encoding as Windows-1252, so one in UTF-8 gets the label it lacks.
+export const isPage = f => /^text\/html\b/i.test(f.type) || !f.type && /\.html?$/i.test(f.name)
+export const urlOf = async f => {
+  let bare = false
+  if (isPage(f)) try { bare = ![...new TextDecoder('utf-8', { fatal: true }).decode(await f.arrayBuffer()).matchAll(/<(?:meta|\?xml)\b[^>]*/gi)].some(([tag]) => (tag[1] === '?' ? /\bencoding\s*=/i : /\bcharset\s*=/i).test(tag)) } catch { }
+  return URL.createObjectURL(bare ? f.slice(0, f.size, 'text/html;charset=utf-8') : f)
+}
 const GENERIC = /^(|application\/octet-stream|binary\/octet-stream|application\/unknown|video\/mp2t|video\/vnd\.dlna\.mpeg-tts)$/
 const PICTURE = { apng: 'image/apng', avif: 'image/avif', bmp: 'image/bmp', heic: 'image/heic', heif: 'image/heif', gif: 'image/gif', ico: 'image/x-icon', jfif: 'image/jpeg', jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', svg: 'image/svg+xml', tif: 'image/tiff', tiff: 'image/tiff', webp: 'image/webp' }
 const FILM = { avi: 'video/x-msvideo', m2t: 'video/mp2t', m2ts: 'video/mp2t', m4v: 'video/mp4', mkv: 'video/x-matroska', mov: 'video/quicktime', mp4: 'video/mp4', ogv: 'video/ogg', webm: 'video/webm' }
@@ -115,7 +122,7 @@ Object.assign(extra, {
   'chips-again': () => { for (const v of [...states.values()]) extra['chip-state'](v) },
   // A file that was attached again takes the place of the one that was lost.
   rekey: v => { const [from, to] = v.split(' '), f = held.get(from); held.delete(from); drop([from]); if (f) { held.set(to, f); stow(to, f) } },
-'peek-url': k => { const f = held.get(k); setTimeout(() => app.event('comp-peek-url', k, f ? URL.createObjectURL(f) : '')) },
+  'peek-url': async k => { const f = held.get(k), url = f ? await urlOf(f) : ''; setTimeout(() => app.event('comp-peek-url', k, url)) },
   // A file the machine does not take is named by where it lies, if this computer is that machine.
   'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('talk-note-pill-wrong', no.join('\n'), '')) },
 })

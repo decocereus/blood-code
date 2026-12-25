@@ -8,6 +8,28 @@ const css = new CSSStyleSheet(); css.replaceSync(`/* TextLayer geometry follows 
 [data-pdf-text] .markedContent{display:contents}[data-pdf-text] ::selection{background:#4a90e266}[data-pdf-text] .found{background:#ffc80066!important}`)
 document.adoptedStyleSheets.push(css)
 const app = window.bloodCode, all = new Map()
+// Text as it is searched, by the rules of PDF.js: a word cut at the end of a line is whole again, and any white space is one blank.
+const plain = t => t.toLowerCase().replace(/[\uff10-\uff19\uff41-\uff5a\ufb00-\ufb06]/g, c => c.normalize('NFKC')).normalize('NFC').replace(/i\u0307/g, 'i').normalize('NFC').replace(/ς/g, 'σ').replace(/[\u2010\u2011]/g, '-').replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/¼/g, '1/4').replace(/½/g, '1/2').replace(/¾/g, '3/4')
+// "Wi-" and "Fi" keep their hyphen. Looked for while capitals can still be told.
+const NAME = /(?<=\p{Ll}\p{M}*[-\u2010\u2011])\n(?=\p{Lu})/gu, KANA = '[\\p{Ideographic}\\u3005\\u303b\\u3040-\\u30ff\\u31f0-\\u31ff\\uff66-\\uff9f]', EAST = new RegExp(`(${KANA})\n(?=${KANA})`, 'gu')
+export const fold = t => plain(t.replace(NAME, '')).replace(/(\p{L})-\n(?=\p{L})/gu, '$1').replace(EAST, '$1').replace(/\S-(?:\n-)*\n/gu, m => m.replace(/\n/g, '')).replace(/\s+/g, ' ')
+const asked = t => { const q = plain(t).replace(/\s+/g, ' '); return q.trim() ? q : '' }
+// Which of the pieces of a page hold a part of a match. How long the text is up to each piece says whose a place in it is.
+export const holds = (runs, query) => {
+  const q = asked(query), all = runs.join(''), hit = runs.map(() => false); if (!q) return hit
+  const text = fold(all); if (!text.includes(q)) return hit
+  // Every sign keeps its place while it is folded one at a time; what the rules join is left out.
+  const own = [], out = []; let from = 0; const gone = new Set([...all.matchAll(NAME)].map(m => m.index)); runs.forEach((r, i) => { for (let k = 0; k < r.length;) { const c = String.fromCodePoint(r.codePointAt(k)); if (!gone.has(from + k)) for (const x of plain(c)) { out.push(x); own.push(i) } k += c.length } from += r.length })
+  let t = ''; const who = [], east = new RegExp(KANA, 'u'), letter = /\p{L}/u
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i], last = t.at(-1) ?? ''
+    if (c === '\n' && (east.test(last) && east.test(out[i + 1] ?? '') || out[i - 1] === '-' && /\S/.test(t.at(-2) ?? ' '))) continue
+    if (/\s/.test(c)) { if (last !== ' ') { t += ' '; who.push(own[i]) } } else if (c === '-' && out[i + 1] === '\n' && letter.test(last) && letter.test(out[i + 2] ?? '')) i++
+    else { t += c; for (let u = 0; u < c.length; u++) who.push(own[i]) }
+  }
+  for (let at = t.indexOf(q); at >= 0; at = t.indexOf(q, at + q.length)) for (let u = at; u < at + q.length; u++) hit[who[u]] = true
+  return hit
+}
 export function show(e) {
   const key = e.dataset.key, say = (what, t = '') => app.event('panel-look', key, what + '\n' + t), v = { e, key, zoom: 0, at: 0, find: '', hits: [], hit: 0, boxes: [], sizes: [] }; all.set(key, v)
   const task = lib.getDocument({ url: e.dataset.src, isEvalSupported: false, enableXfa: false }), room = () => Math.max(120, e.clientWidth - 32), scale = i => v.zoom || room() / v.sizes[i].width
@@ -15,7 +37,7 @@ export function show(e) {
   let doc, note = '', gone = false; const wait = new ResizeObserver(() => { if (doc && !v.zoom) lay() })
   const tellAt = () => { const y = e.scrollTop + e.clientHeight / 3; let i = 0; while (i + 1 < v.boxes.length && top(i + 1) <= y) i++; v.at = i; const now = `${i + 1} ${v.boxes.length} ${Math.round(scale(i) * 100)} ${v.zoom ? 0 : 1}`; if (now !== note) { note = now; say('page', now) } }
   const wipe = i => { const b = v.boxes[i]; b.now?.cancel?.(); b.now = null; b.replaceChildren() }
-  const mark = i => { const l = v.boxes[i]?.querySelector('[data-pdf-text]'); if (!l) return; const q = v.find.toLowerCase(); for (const s of l.querySelectorAll('span')) s.classList.toggle('found', !!q && s.childElementCount === 0 && s.textContent.toLowerCase().includes(q)) }
+  const mark = i => { const l = v.boxes[i]?.querySelector('[data-pdf-text]'); if (!l) return; const all = [...l.querySelectorAll('span,br')].filter(s => !s.childElementCount), hit = holds(all.map(s => s.tagName === 'BR' ? '\n' : s.textContent), v.find); all.forEach((s, k) => s.classList.toggle('found', hit[k] && s.tagName !== 'BR')) }
   async function draw(i) {
     const b = v.boxes[i]; if (b.now || gone) return; const me = b.now = {}; const p = await doc.getPage(i + 1); if (b.now !== me) return
     const own = p.getViewport({ scale: 1 }); if (Math.abs(own.width - v.sizes[i].width) > .5 || Math.abs(own.height - v.sizes[i].height) > .5) { v.sizes[i] = own; size(i) }
@@ -33,8 +55,8 @@ export function show(e) {
     else if (q.do === 'word') v.word?.(q.text)
     else if (q.do === 'next') { if (v.hits.length) { v.hit = (v.hit + q.n + v.hits.length) % v.hits.length; go(v.hits[v.hit]); say('found', `${v.hit + 1} ${v.hits.length}`) } }
     else if (q.do === 'find') {
-      v.find = q.text; v.hits = []; v.hit = 0; v.boxes.forEach((_, i) => mark(i)); if (!q.text) return say('found', '0 0'); const mine = q.text, low = mine.toLowerCase(); let n = 0
-      try { for (let i = 0; i < doc.numPages; i++) { const t = v.texts?.[i] ?? ((v.texts ??= [])[i] = (await (await doc.getPage(i + 1)).getTextContent()).items.map(x => x.str + (x.hasEOL ? '\n' : '')).join('').toLowerCase()); if (v.find !== mine) return; n += t.length; if (n > 4 * 2 ** 20) return say('found', 'big'); if (t.includes(low)) v.hits.push(i) } } catch { return say('found', 'bad') }
+      v.find = q.text; v.hits = []; v.hit = 0; v.boxes.forEach((_, i) => mark(i)); if (!asked(q.text)) return say('found', '0 0'); const mine = q.text, low = asked(mine); let n = 0
+      try { for (let i = 0; i < doc.numPages; i++) { const t = v.texts?.[i] ?? ((v.texts ??= [])[i] = fold((await (await doc.getPage(i + 1)).getTextContent()).items.map(x => x.str + (x.hasEOL ? '\n' : '')).join(''))); if (v.find !== mine) return; n += t.length; if (n > 4 * 2 ** 20) return say('found', 'big'); if (t.includes(low)) v.hits.push(i) } } catch { return say('found', 'bad') }
       if (v.hits.length) go(v.hits[0]); say('found', `${v.hits.length ? 1 : 0} ${v.hits.length}`)
     }
   }
