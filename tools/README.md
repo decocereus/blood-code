@@ -3,6 +3,7 @@
 | Script | What it does |
 | --- | --- |
 | `build.sh` | builds `dist/` |
+| `kept.mjs` | names what the program is made of, so that `build.sh` compiles only when some of it changed. A source folder outside `src/` has to be added there |
 | `stamp.mjs` | gives all files of a build one version in their address, so that a page open during an update never mixes two builds |
 | `split.mjs`, `start.txt` | cut the program in two, so that a visit first downloads only what it needs. `start.txt` lists the functions of the first part. After larger changes, empty it and write it again: `node tools/split.mjs <a WHOLE=1 build> --record`, then `--add` for what a real server showed |
 | `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types |
