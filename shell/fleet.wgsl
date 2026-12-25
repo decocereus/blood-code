@@ -1,7 +1,8 @@
 // Draws what src/fleet_flow.blood computed. Every tube and drop first adds its thickness to a field, so they melt
 // together where they meet. The field is then lit once as one body: a wet, clear wall, blood that swallows light,
 // and the cells inside it. Last come its shadow on the page and the light it throws around.
-struct Page { size: vec2f, scale: f32, light: f32, time: f32, beat: f32, trunks: f32, flesh: f32, hard: f32 }
+// `flesh` is 2 in Blood Mode. These stay 32 bytes: a page that was open during an update asks for this file with the numbers it knows.
+struct Page { size: vec2f, scale: f32, light: f32, time: f32, beat: f32, trunks: f32, flesh: f32 }
 @group(0) @binding(0) var<uniform> page: Page;
 @group(0) @binding(1) var<storage, read> s: array<f32>;
 const M = 28u; const HEAD = 24u; const VEINS = 88u; const BLOBS = 120u;
@@ -168,7 +169,7 @@ fn fascia(uv: vec2f, radius: f32) -> vec2f {
     let meat = vec3f(0.245, 0.007, 0.012) * shade * fibre.x * fibre.x * exposure;
     let dew = vec3f(0.59, 0.29, 0.26) * fibre.y * lamp * lamp;
     // In Blood Mode the cells are seen rushing under it.
-    let flow = k.rgb * mix(vec3f(0.11, 0.026, 0.032), vec3f(0.62, 0.10, 0.10), page.hard);
+    let flow = k.rgb * mix(vec3f(0.11, 0.026, 0.032), vec3f(0.62, 0.10, 0.10), step(1.5, page.flesh));
     c = mix(c, meat + dew + flow + 0.1 * c, mask);
   }
   // A big one lights up from its wall inwards, not all at once.
@@ -177,7 +178,7 @@ fn fascia(uv: vec2f, radius: f32) -> vec2f {
   let fr = 0.97 * pow(1.0 - n.z, 4.6) + 0.02 * (1.0 - hall); let r = reflect(vec3f(0, 0, -1), n);
   let key = lamp(r.xy, vec2f(-0.36, -0.70), vec2f(0.46, 0.060), mix(0.34, 0.10, big)) * mix(0.62, 1.0, big); let side = lamp(r.xy, vec2f(0.80, 0.30), vec2f(0.03, 0.36), 0.08); let point_ = pow(max(dot(r, normalize(vec3f(-0.30, -0.52, 0.80))), 0.0), 220.0);
   let room = mix(vec3f(0.34, 0.09, 0.10), vec3f(0.95, 0.72, 0.68), smoothstep(0.5, -0.9, r.y)); let wet = smoothstep(0.02, 0.20, f.x - EDGE) * mix(0.42, 1.0, big);
-  c += (1.0 - 0.84 * page.flesh) * (room * fr * mix(0.38, 0.62, page.light) + wet * (vec3f(1.0, 0.92, 0.88) * (key * (0.52 + fr) + point_ * 2.6) + vec3f(1.0, 0.62, 0.56) * side * (0.09 + fr * 0.5)));
+  c += (1.0 - 0.84 * min(page.flesh, 1.0)) * (room * fr * mix(0.38, 0.62, page.light) + wet * (vec3f(1.0, 0.92, 0.88) * (key * (0.52 + fr) + point_ * 2.6) + vec3f(1.0, 0.62, 0.56) * side * (0.09 + fr * 0.5)));
   return vec4f(c * edge, edge);
 }
 
@@ -208,11 +209,11 @@ fn blur(at: vec2f, d: vec2f) -> vec4f {
   let shade = clamp(drop_ * 0.34 + thrown * 0.26, 0.0, 1.0) * (1.0 - b.a);
   if (page.light > 0.5) {
     // On paper: a warm shadow, and a blush where the blood shines through.
-    let blush = (1.0 - 0.65 * page.flesh) * clamp(near.r * 0.30 + wide.r * 0.42, 0.0, 0.5) * (1.0 - b.a);
-    let a = shade * mix(0.85, 0.29, page.flesh); let under = vec4f(vec3f(0.20, 0.035, 0.040) * a, a); let red = vec4f(vec3f(0.95, 0.20, 0.17) * blush * 0.55, blush * 0.55);
+    let blush = (1.0 - 0.65 * min(page.flesh, 1.0)) * clamp(near.r * 0.30 + wide.r * 0.42, 0.0, 0.5) * (1.0 - b.a);
+    let a = shade * mix(0.85, 0.29, min(page.flesh, 1.0)); let under = vec4f(vec3f(0.20, 0.035, 0.040) * a, a); let red = vec4f(vec3f(0.95, 0.20, 0.17) * blush * 0.55, blush * 0.55);
     let back = red + under * (1.0 - red.a); return vec4f(o + back.rgb, b.a + back.a) + (grain(at.xy) - 0.5) / 255.0 * step(0.004, b.a + back.a);
   }
-  let glow = (1.0 - 0.56 * page.flesh) * pow(max(near.rgb * 0.34 + wide.rgb * 0.62, vec3f(0.0)), vec3f(0.80)) * (1.0 - b.a) * (0.9 + 0.25 * page.beat);
+  let glow = (1.0 - 0.56 * min(page.flesh, 1.0)) * pow(max(near.rgb * 0.34 + wide.rgb * 0.62, vec3f(0.0)), vec3f(0.80)) * (1.0 - b.a) * (0.9 + 0.25 * page.beat);
   let a = shade * 0.8; let back = vec4f(glow, max(a, clamp(glow.r * 0.55, 0.0, 1.0)));
   return vec4f(o + back.rgb, b.a + back.a) + (grain(at.xy) - 0.5) / 255.0 * step(0.004, b.a + back.a);
 }

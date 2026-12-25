@@ -26,8 +26,8 @@ const OVER = 128, HEAD = 24, V = HEAD, B = HEAD + 88 * 28 * 8, C = B + 120 * 8
 let gpu, opening, running = false, last = 0, frames = 0, spent = 0, plain = false
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
-  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl', import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = (await app.ready(), x.blood_code_flow_size() >>> 0), half = 'rgba16float'
-  const page = d.createBuffer({ size: 40, usage: 72 }), nums = d.createBuffer({ size: n * 4, usage: 136 }), one = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
+  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch(new URL('./fleet.wgsl' + new URL(import.meta.url).search, import.meta.url))).text() }), format = navigator.gpu.getPreferredCanvasFormat(), n = (await app.ready(), x.blood_code_flow_size() >>> 0), half = 'rgba16float'
+  const page = d.createBuffer({ size: 32, usage: 72 }), nums = d.createBuffer({ size: n * 4, usage: 136 }), one = { srcFactor: 'one', dstFactor: 'one' }, over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
   const pipe = (vs, fs, topology, targets) => d.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: vs }, fragment: { module, entryPoint: fs, targets }, primitive: { topology } }), strip = 'triangle-strip', full = 'triangle-list', melt = [{ format: half, blend: { color: one, alpha: one } }, { format: half, blend: { color: one, alpha: one } }]
   const [tube, drop, cell, body, shrink, halve, across, down, show] = await Promise.all([pipe('tube', 'field', strip, melt), pipe('drop', 'field', strip, melt), pipe('cell', 'disc', strip, [{ format: half, blend: { color: over, alpha: over } }]), ...['body', 'shrink', 'halve', 'across', 'down'].map(f => pipe('all', f, full, [{ format: half }])), pipe('all', 'show', full, [{ format }])])
   const base = p => d.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: page } }, { binding: 1, resource: { buffer: nums } }] })
@@ -47,7 +47,7 @@ function fit(c, w, h) {
 }
 let at2, ink, ratio = 0
 function draw(t) {
-  const c = canvas(), list = scroller(); if (!c || !list || document.hidden) { running = false; return }
+  const c = canvas(), list = scroller(); if (!c || !list || document.hidden || (!gpu && !plain)) { running = false; return }
   // Everything that changed since the last frame is measured once, here.
   if (dirty) lay()
   // Do not let an expensive frame leave a trail of obsolete scroll positions.
@@ -57,10 +57,10 @@ function draw(t) {
   const k = Math.min(devicePixelRatio, 2), view = list.scrollTop, wide = c.clientWidth, deep = list.clientHeight + 2 * OVER, top = Math.round(view / OVER) * OVER - OVER, step = s => x.blood_code_flow(app.handle, s, view, top, deep, out, n)
   const more = calm.matches ? (step(-1), false) : step(dt)
   const w = Math.max(1, Math.round(wide * k)), h = Math.max(1, Math.round(deep * k)), f = new Float32Array(x.memory.buffer, out, n), [nv, nb, nc] = f; ratio = k
-  if (!gpu) sketch(c, f, k, w, h, nv, nb, B); else {
+  if (!gpu) { if (!sketch(c, f, k, w, h, nv, nb, B)) { requestAnimationFrame(draw); return } } else {
     fit(c, w, h); const { d } = gpu, put = (o, size) => size && d.queue.writeBuffer(gpu.nums, o * 4, x.memory.buffer, out + o * 4, size * 4)
     const flesh = doc.dataset.themeId === 'blood'
-    d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, doc.classList.contains('dark') ? 0 : 1, f[3], f[4], f[5], flesh ? 1 : 0, f[6], 0])); put(V, nv * 28 * 8); put(B, nb * 8); put(C, nc * 8)
+    d.queue.writeBuffer(gpu.page, 0, new Float32Array([w, h, k, doc.classList.contains('dark') ? 0 : 1, f[3], f[4], f[5], flesh ? 1 + f[6] : 0])); put(V, nv * 28 * 8); put(B, nb * 8); put(C, nc * 8)
     const e = d.createCommandEncoder(), clear = view => ({ view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }), pass = (p, group, into) => { const r = e.beginRenderPass({ colorAttachments: [clear(into)] }); r.setPipeline(p); r.setBindGroup(0, group); r.draw(3); r.end() }
     let p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[0]), clear(gpu.views[1])] }); p.setPipeline(gpu.tube); p.setBindGroup(0, gpu.groups[0]); if (nv) p.draw(56, nv * (flesh ? 3 : 1)); p.setPipeline(gpu.drop); p.setBindGroup(0, gpu.groups[1]); if (nb) p.draw(4, nb); p.end()
     p = e.beginRenderPass({ colorAttachments: [clear(gpu.views[2])] }); p.setPipeline(gpu.cell); p.setBindGroup(0, gpu.groups[2]); if (nc) p.draw(4, nc); p.end()
@@ -79,11 +79,13 @@ function draw(t) {
 }
 // Without WebGPU the same tubes are drawn as plain lines.
 function sketch(c, f, k, w, h, nv, nb, B) {
-  const g = ink?.canvas === c ? ink : ink = c.getContext('2d'); if (!g) return; if (c.width !== w || c.height !== h) { c.width = w; c.height = h }
+  // A canvas the graphics card drew on takes no lines: a new one stands in for it.
+  const g = ink?.canvas === c ? ink : ink = c.getContext('2d'); if (!g) { c.replaceWith(c.cloneNode()); return false } if (c.width !== w || c.height !== h) { c.width = w; c.height = h }
   const tone = o => f[o] > .5 ? 'rgb(214 158 32)' : f[o + 1] > .5 ? 'rgb(226 104 28)' : `rgb(${62 + 160 * f[o - 1] | 0} ${10 + 12 * f[o - 1] | 0} ${16 + 14 * f[o - 1] | 0})`
   g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, w, h); g.lineCap = 'round'
   for (let v = 0; v < nv; v++) for (let i = 0; i < 27; i++) { const o = V + (v * 28 + i) * 8; if (f[o + 2] < .3) continue; g.strokeStyle = tone(o + 4); g.lineWidth = f[o + 2] * 2; g.beginPath(); g.moveTo(f[o], f[o + 1]); g.lineTo(f[o + 8], f[o + 9]); g.stroke() }
   for (let b = 0; b < nb; b++) { const o = B + b * 8; g.fillStyle = tone(o + 4); g.beginPath(); g.arc(f[o], f[o + 1], Math.max(0, f[o + 2]), 0, 7); g.fill() }
+  return true
 }
 // Where every line of text begins, so its vessel ends there. Only asked for when the lines changed, never for a scroll.
 // A line that has a new place glides there by the rule the vessels follow (FLOW_GLIDE), and the line being read stays where it is.

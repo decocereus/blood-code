@@ -68,7 +68,9 @@ const on = {
 // Kick off EVERY independent boot fetch, IPC, discovery, and WebSocket handshake in parallel at t=0.
 const front = page.front.name
 // A chat beside this one is the same app in a frame: it takes the program this page already has.
-const one = parent !== window && new URLSearchParams(location.search).get('one'), lent = () => { try { return one ? parent.bloodCodeProgram : undefined } catch { } }
+const one = parent !== window && new URLSearchParams(location.search).get('one'), build = window.bloodCodeBuild = new URL(import.meta.url).search
+// Only from a page of the same build: the one around it may have been open since before an update.
+const lent = () => { try { return one && parent.bloodCodeBuild === build ? parent.bloodCodeProgram : undefined } catch { } }
 const wasmPromise = window.bloodCodeProgram = lent() ?? load()
 const servedPromise = served()
 const initialSettingsPromise = window.desktopBridge?.getClientSettings?.().catch(() => null) ?? Promise.resolve(null)

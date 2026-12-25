@@ -5,7 +5,7 @@ let mode = '', gpu, opening, plain = false, running = false, last = 0, frames = 
 const still = () => slow.matches, nums = new Float32Array(8)
 async function open() {
   const ad = await navigator.gpu?.requestAdapter({ powerPreference: 'low-power' }).catch(() => null); if (!ad) return null
-  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch('./reserve.wgsl')).text() }), format = navigator.gpu.getPreferredCanvasFormat()
+  const d = await ad.requestDevice(), module = d.createShaderModule({ code: await (await fetch('./reserve.wgsl' + new URL(import.meta.url).search)).text() }), format = navigator.gpu.getPreferredCanvasFormat()
   const bad = (await module.getCompilationInfo()).messages.find(m => m.type === 'error'); if (bad) throw Error(`reserve.wgsl:${bad.lineNum} ${bad.message}`)
   const pipe = await d.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: 'all' }, fragment: { module, entryPoint: 'tube', targets: [{ format }] } }), g = { d, pipe, format }
   d.lost.then(() => { if (gpu === g) { gpu = null; for (const t of list) t.ctx = null; wake() } })

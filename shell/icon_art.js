@@ -4,7 +4,7 @@ let arts = {}
 // The icons that are not built in. When they cannot be read, another try may follow half a minute later.
 extra['icon-pack'] = async () => {
   const app = () => window.bloodCode
-  try { const r = await fetch(new URL('./blood-icons.txt', import.meta.url)); if (!r.ok) throw Error(r.status); const t = await r.text(); app().event('icon-pack', '', t) }
+  try { const r = await fetch(new URL('./blood-icons.txt' + new URL(import.meta.url).search, import.meta.url)); if (!r.ok) throw Error(r.status); const t = await r.text(); app().event('icon-pack', '', t) }
   catch { setTimeout(() => app()?.event('icon-pack', '', ''), 30000) }
 }
 extra['icon-arts'] = v => { arts = v ? JSON.parse(v) : {} }

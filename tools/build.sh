@@ -28,6 +28,7 @@ cp "$icons/style/icons.css" "$out/.new/blood-icons.css"
 cp "$icons/pack/blood-icons.txt" "$out/.new/"
 cat "$icons/LICENSE" "$icons/NOTICE" > "$out/.new/BLOOD-ICONS-LICENSES"
 if command -v brotli >/dev/null 2>&1; then brotli -f -q 11 -k "$out/.new/blood-icons.txt"; fi
+node tools/stamp.mjs "$out/.new"
 find "$out" -mindepth 1 -maxdepth 1 ! -name .new -exec rm -rf {} +
 mv "$out"/.new/* "$out/" && rmdir "$out/.new"
 ls -l "$out" | awk '{print $5, $9}'

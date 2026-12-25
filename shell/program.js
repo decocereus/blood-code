@@ -1,7 +1,7 @@
 // The program: blood-code.wasm, and the part most visits need late or never, in a file of its own that `rest` of the first one names
 // (tools/split.mjs). A build without that part is whole, and `rest` is undefined.
-const compile = async (url, more) => {
-  const r = await fetch(new URL(url, import.meta.url), more); if (!r.ok) throw Object.assign(Error(`${url}: ${r.status}`), { gone: r.status < 500 })
+const V = new URL(import.meta.url).search, compile = async (url, more) => {
+  const r = await fetch(new URL(url + V, import.meta.url), more); if (!r.ok) throw Object.assign(Error(`${url}: ${r.status}`), { gone: r.status < 500 })
   // Only a server that says it is WebAssembly can have it compiled while it comes.
   if (WebAssembly.compileStreaming && /^application\/wasm/.test(r.headers.get('content-type') ?? '')) return WebAssembly.compileStreaming(r)
   return WebAssembly.compile(await r.arrayBuffer())
