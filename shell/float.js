@@ -7,11 +7,16 @@ const sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [...document.ad
 const probe = document.createElement('div'); probe.ariaHidden = 'true'; probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;height:0;width:var(--chat-content-max-width,768px);min-width:40rem'; document.body.append(probe)
 // Its place and width by thread, for as long as it floats there.
 const spots = new Map()
-let grip = null, drawn = null, watched = [], text = '', mem = null, inPtr = 0, outPtr = 0
+let grip = null, drawn = null, watched = [], text = '', mem = null, inPtr = 0, outPtr = 0, bar = 0
 export const held = () => !!grip
 const box = () => document.querySelector('[data-device-float]'), chat = e => e?.closest('[data-chat-canvas]'), key = e => e.dataset.home + '\t' + e.dataset.deviceFloat
 const source = e => {
-  if (e.dataset.platform === 'web') return shapes.web?.(e.dataset.page) ?? shapes.far?.(e.dataset.page) ?? { width: 1280, height: 800 }
+  if (e.dataset.platform === 'web') {
+    const own = shapes.web?.(e.dataset.page); if (own) return own
+    // The bar under a streamed page. Its last height is kept, so the next window starts at the right size.
+    bar = e.querySelector('[data-far-bar]')?.getBoundingClientRect().height || bar
+    return { ...shapes.far?.(e.dataset.page) ?? { width: 1280, height: 800 }, bar: e.querySelector('[data-server-browser-surface]') ? bar : 0 }
+  }
   const w = +e.dataset.w, h = +e.dataset.h, a = Math.max(w, h), b = Math.min(w, h); if (!w) return { width: 1000, height: 1000 / (e.dataset.platform === 'ios' ? 9 / 19.5 : 9 / 20) }
   return e.dataset.turn?.startsWith('landscape') ? { width: a, height: b } : { width: b, height: a }
 }
@@ -36,7 +41,7 @@ function lay() {
       area.width, area.height, kept?.width != null ? 1 : 0, kept?.width ?? 0, kept?.at ? 1 : 0, kept?.at?.x ?? 0, kept?.at?.y ?? 0,
       src.width, src.height, matchMedia('(min-width:40rem)').matches ? 48 : 12, parseFloat(size.width), parseFloat(size.minWidth),
       low ? area.height - low.top : 0, dc ? 1 : 0, dc?.left ?? 0, dc?.right ?? 0, dc?.bottom ?? 0,
-      fb ? 1 : 0, fb?.left ?? 0, fb?.right ?? 0, fb?.bottom ?? 0, e.dataset.platform === 'android' ? 1 : 0,
+      fb ? 1 : 0, fb?.left ?? 0, fb?.right ?? 0, fb?.bottom ?? 0, e.dataset.platform === 'android' ? 1 : 0, src.bar ?? 0,
     ], 12)
     if (res?.code) {
       const o = res.out, f = { x: o[1], y: o[2], width: o[3], height: o[4] }
@@ -48,14 +53,14 @@ function lay() {
   for (const f of laid) f()
 }
 const sizes = new ResizeObserver(() => lay())
-const watch = () => { const c = chat(box()), now = c ? [c, probe, ...c.querySelectorAll('[data-chat-composer-stack],[data-thread-details-card],[data-thread-find-bar]')] : []; if (now.length === watched.length && now.every((e, i) => e === watched[i])) return; sizes.disconnect(); watched = now; for (const e of now) sizes.observe(e) }
+const watch = () => { const c = chat(box()), now = c ? [c, probe, ...c.querySelectorAll('[data-chat-composer-stack],[data-thread-details-card],[data-thread-find-bar],[data-far-bar]')] : []; if (now.length === watched.length && now.every((e, i) => e === watched[i])) return; sizes.disconnect(); watched = now; for (const e of now) sizes.observe(e) }
 
 // A finished pull keeps the edges it left when the picture changed its shape under it.
 function end() {
   const g = grip; if (!g) return null; grip = null; const e = box()
   if (g.dir && e && key(e) === g.key && drawn) {
     const src = source(e), area = room(chat(e))
-    const res = callGeom('blood_code_float_settle', [g.dir, drawn.x, drawn.y, drawn.width, drawn.height, g.source.width, g.source.height, src.width, src.height, area.width, area.height], 4)
+    const res = callGeom('blood_code_float_settle', [g.dir, drawn.x, drawn.y, drawn.width, drawn.height, g.source.width, g.source.height, src.width, src.height, area.width, area.height, g.source.bar ?? 0, src.bar ?? 0], 4)
     if (res?.code) spots.set(e.dataset.home, { width: res.out[2], at: { x: res.out[0], y: res.out[1] } })
   }
   lay(); return g
@@ -70,7 +75,7 @@ addEventListener('pointerdown', e => {
 addEventListener('pointermove', e => {
   const g = grip, b = box(); if (!g || g.pointerId !== e.pointerId) return; if (!b || key(b) !== g.key) { grip = null; return lay() }
   const area = room(chat(b))
-  const res = callGeom('blood_code_float_step', [e.buttons, g.pointerX, g.pointerY, e.clientX, e.clientY, g.moved ? 1 : 0, g.dir, g.frame.x, g.frame.y, g.frame.width, g.frame.height, g.source.width, g.source.height, area.width, area.height], 4)
+  const res = callGeom('blood_code_float_step', [e.buttons, g.pointerX, g.pointerY, e.clientX, e.clientY, g.moved ? 1 : 0, g.dir, g.frame.x, g.frame.y, g.frame.width, g.frame.height, g.source.width, g.source.height, area.width, area.height, g.source.bar ?? 0], 4)
   if (!res || res.code === 0) return; if (res.code === 1) return end()
   g.moved = true; const kept = spots.get(b.dataset.home), o = res.out
   spots.set(b.dataset.home, res.code === 2 ? { width: kept?.width ?? null, at: { x: o[0], y: o[1] } } : { width: o[2], at: { x: o[0], y: o[1] } }); lay()
