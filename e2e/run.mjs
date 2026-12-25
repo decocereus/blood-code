@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Automated real-browser E2E UI-state & functional parity runner for Blood Code (blood-code).
 // Zero npm dependencies: talks directly to Chrome DevTools Protocol over native WebSocket.
-// Uses ONE browser tab sequentially to keep Mac CPU/RAM minimal, and cleans up ONLY processes it launched.
+// Uses ONE browser tab sequentially to keep Mac CPU/RAM minimal, or one per worker with --jobs N, and cleans up ONLY processes it launched.
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1469,43 +1469,67 @@ const SUITES = {
   },
 }
 
-let mock = null, browser = null, cdp = null
-try {
-  const baseUrl = externalUrl || (mock = await startMockServer()).url
-  const health = await (await fetch(`${baseUrl}/e2e/health`)).json()
-  if (!health.ok) throw new Error(`Server health check failed: ${JSON.stringify(health)}`)
+// Each worker has a server and a browser of its own, so tests that change what the server holds or the page keeps never meet.
+const names = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
+for (const name of names) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
+// A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
+const jobs = externalUrl || externalCdp || callsFile ? 1 : Math.max(1, Math.min(names.length, Number(arg('--jobs', '1')) || 1))
+// The longest first, so that none of them is left to run alone at the end.
+const LONG = ['groupIconControls', 'settingsKeys', 'mobileSidebar', 'panelResize', 'narrowDetails', 'cite', 'firstSend', 'appearance', 'usage', 'groups']
+const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
+// These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
+const ALONE = new Set(['bootDrop'])
+const all = names.map((name, i) => [name, i]), queue = jobs > 1 ? all.filter(([n]) => !ALONE.has(n)).sort((a, b) => rank(a[0]) - rank(b[0])) : all
+const last = jobs > 1 ? all.filter(([n]) => ALONE.has(n)) : []
+const report = { startedAt: new Date().toISOString(), baseUrl: externalUrl, wasmBytes: 0, jobs, suites: {} }, results = []
 
-  const wsUrl = externalCdp || (browser = await startBrowser()).wsUrl
-  cdp = new CDP(wsUrl)
-  await cdp.connect()
+async function worker(others) {
+  let mock = null, browser = null, cdp = null
+  try {
+    const baseUrl = externalUrl || (mock = await startMockServer()).url
+    const health = await (await fetch(`${baseUrl}/e2e/health`)).json()
+    if (!health.ok) throw new Error(`Server health check failed: ${JSON.stringify(health)}`)
+    report.baseUrl ||= baseUrl; report.wasmBytes = health.wasmBytes
 
-  const names = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
-  const report = { startedAt: new Date().toISOString(), baseUrl, wasmBytes: health.wasmBytes, suites: {} }
-  let passed = 0, failed = 0
+    const wsUrl = externalCdp || (browser = await startBrowser()).wsUrl
+    cdp = new CDP(wsUrl)
+    await cdp.connect()
 
-  for (const name of names) {
-    if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
-    const t0 = performance.now()
-    const result = await SUITES[name](cdp, baseUrl)
-    const ms = Math.round(performance.now() - t0)
-    const noUncaught = cdp.pageErrors.length === 0
-    const ok = Boolean(result?.ok) && noUncaught
-    report.suites[name] = { ...result, ok, ms, pageErrors: cdp.pageErrors }
-    if (ok) passed++; else failed++
-    console.log(`${ok ? 'PASS' : 'FAIL'} [${name}] (${ms}ms) ${JSON.stringify(result)}`)
-    if (callsFile) { await noteStarts(cdp, baseUrl); cdp.pageErrors.length = 0 }
+    const run = async ([name, at]) => {
+      const t0 = performance.now()
+      const result = await SUITES[name](cdp, baseUrl)
+      const ms = Math.round(performance.now() - t0)
+      const noUncaught = cdp.pageErrors.length === 0
+      const ok = Boolean(result?.ok) && noUncaught
+      results[at] = [name, { ...result, ok, ms, pageErrors: cdp.pageErrors }]
+      console.log(`${ok ? 'PASS' : 'FAIL'} [${name}] (${ms}ms) ${JSON.stringify(result)}`)
+      if (callsFile) { await noteStarts(cdp, baseUrl); cdp.pageErrors.length = 0 }
+    }
+    while (queue.length) await run(queue.shift())
+    if (others) { await others; while (last.length) await run(last.shift()) }
+  } catch (e) {
+    // Something broke, which is more than a test that fails: the others stop after the test they are in.
+    queue.length = last.length = 0
+    throw e
+  } finally {
+    cdp?.close()
+    if (browser?.proc) { try { browser.proc.kill('SIGTERM'); browser.proc.stderr.destroy(); browser.proc.stdout.destroy() } catch { } }
+    if (browser?.profileDir) { try { rmSync(browser.profileDir, { recursive: true, force: true }) } catch { } }
+    if (mock?.proc) { try { mock.proc.kill('SIGTERM'); mock.proc.stderr.destroy(); mock.proc.stdout.destroy() } catch { } }
   }
-
-  report.summary = { passed, failed, total: passed + failed }
-  if (evidenceDir) {
-    mkdirSync(evidenceDir, { recursive: true })
-    writeFileSync(join(evidenceDir, 'e2e-report.json'), JSON.stringify(report, null, 2))
-  }
-  console.log(`\nE2E Summary: ${passed}/${passed + failed} suites passed.`)
-  process.exitCode = failed > 0 ? 1 : 0
-} finally {
-  cdp?.close()
-  if (browser?.proc) { try { browser.proc.kill('SIGTERM'); browser.proc.stderr.destroy(); browser.proc.stdout.destroy() } catch { } }
-  if (browser?.profileDir) { try { rmSync(browser.profileDir, { recursive: true, force: true }) } catch { } }
-  if (mock?.proc) { try { mock.proc.kill('SIGTERM'); mock.proc.stderr.destroy(); mock.proc.stdout.destroy() } catch { } }
 }
+
+// All of them clean up before a failure is told.
+const beside = Array.from({ length: jobs - 1 }, () => worker())
+const broken = (await Promise.allSettled([worker(Promise.allSettled(beside)), ...beside])).find(r => r.status === 'rejected')
+if (broken) throw broken.reason
+
+for (const [name, result] of results) report.suites[name] = result
+const passed = results.filter(([, r]) => r.ok).length
+report.summary = { passed, failed: results.length - passed, total: results.length }
+if (evidenceDir) {
+  mkdirSync(evidenceDir, { recursive: true })
+  writeFileSync(join(evidenceDir, 'e2e-report.json'), JSON.stringify(report, null, 2))
+}
+console.log(`\nE2E Summary: ${passed}/${results.length} suites passed.`)
+process.exitCode = passed < results.length ? 1 : 0

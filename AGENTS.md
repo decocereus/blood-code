@@ -57,10 +57,11 @@ tools/blood.pl --db .db test src/formal_verify_tests.blood --show-output
 
 # 4. Release WASM build (uses --compress-relocations via tools/wasm-ld-compress.sh)
 # With Binaryen on the PATH the program is cut in two (tools/split.mjs, shell/program.js); WHOLE=1 keeps it in one file.
+# A program whose source did not change is used again (tools/kept.mjs), so after a change in shell/ alone this takes seconds: never copy shell/ into a build by hand. FRESH=1 compiles anyway.
 OUT=dist DB=.db ./tools/build.sh
 
-# 5. Automated real-browser E2E parity suite (zero upstream writes, 1 sequential tab)
-node e2e/run.mjs --dist dist --suite all --headless
+# 5. Automated real-browser E2E parity suite (zero upstream writes). --jobs 4 runs four browsers at once: a third of the time, up to 4 GB of RAM instead of 1.
+node e2e/run.mjs --dist dist --suite all --headless --jobs 4
 ```
 
 Project-local agent skills:
@@ -74,9 +75,11 @@ Often several agents work in one checkout.
 - Make the smallest possible edit in shared files (`app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`). Read them again right before it, and check at once.
 - Check, test and build only through `tools/blood.pl`, `check-all.sh` and `build.sh`. The first test run in a new store takes 13 to 18 GB of memory, for one file as for all of them, so two at once bring a machine to a halt. When it says it waits for a turn, let it wait: do not call `blood` past it.
 - An error in a file you did not touch may mean someone is mid-edit. Wait 20 seconds and check again before you change it.
-- Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`.
+- Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`. Make the store with `./tools/store.sh <name>`: it starts from the one used last, so the first check and build are not from nothing. Remove it when you are done.
 - `dist/` may be in use by a running T3 Code. Build somewhere else with `OUT=` and copy it over, `index.html` last.
 - Commit or push only when you were asked to.
+- Never wait with `sleep`, or with a loop around `pgrep`, `grep` or `tail`. Start a full test run, a build or a benchmark as a background task of your own tool, go on with what does not need it, and read the output when you are told that it ended. With nothing else to do, run the command itself in the foreground: it comes back the moment it is done.
+- Send long output to a file (`> .out/<name>.log 2>&1`) and read that, not through `| tail` or `| grep`: a second question about the same run then needs no second run.
 - Nothing personal in the repository: no captured threads, machine names, paths, addresses or tokens. Keep those in `.lab/`, which Git ignores.
 
 ## What went wrong before
