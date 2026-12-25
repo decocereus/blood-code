@@ -3,24 +3,13 @@
 (() => {
   const KEY = 'blood:boot-ghost:v1', TTL = 10 * 60 * 1000
   const skip = () => /^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname) || /[?&](pop|one)=/.test(location.search)
-  const wantDark = () => {
-    try {
-      const t = JSON.parse(localStorage.getItem('t3code:theme') || '"system"')
-      if (t === 'dark') return true
-      if (t === 'light') return false
-    } catch { }
-    return matchMedia('(prefers-color-scheme: dark)').matches
-  }
-  // The drop in index.html stands until Blood has drawn, on the colour the page had last time. A chat beside another one starts at once and needs none.
-  const drop = document.getElementById('boot-shell'), PAPER = 'blood:boot-paper'
-  try {
-    const last = JSON.parse(localStorage.getItem(PAPER) || 'null'), dark = wantDark()
-    if (drop) drop.style.background = last?.dark === dark && CSS.supports('color', last.paper) ? last.paper : dark ? '#101010' : '#f6f6f6'
-  } catch { }
+  const start = window.__bloodBoot, drop = document.getElementById('boot-shell')
   if (parent !== window) drop?.remove()
-  addEventListener('pagehide', () => { try { const paper = document.body.style.backgroundColor; if (parent === window && paper) localStorage.setItem(PAPER, JSON.stringify({ dark: document.documentElement.classList.contains('dark'), paper })) } catch { } })
+  addEventListener('pagehide', () => { try { if (parent === window && start.worn) localStorage.setItem('blood:boot-paper', JSON.stringify({ chosen: start.worn, dark: document.documentElement.classList.contains('dark'), paper: getComputedStyle(document.body).backgroundColor })) } catch { } })
+  // The page that Blood drew is shown once it wears its colours. When those do not come, it is shown without them.
   const clear = () => { drop?.remove(); document.getElementById('blood-boot-ghost')?.remove() }
-  window.__bloodGhostClear = clear
+  window.__bloodGhostClear = () => { if (start.worn) clear(); else setTimeout(clear, 1000) }
+  window.__bloodWorn = chosen => { const first = !start.worn; start.worn = chosen; if (first && document.getElementById('root')?.firstElementChild) clear() }
   window.__bloodGhostSave = () => {
     if (skip()) return
     const wrap = document.querySelector('[data-slot="sidebar-wrapper"]')
@@ -47,11 +36,11 @@
     const raw = sessionStorage.getItem(KEY)
     if (!raw) return
     const saved = JSON.parse(raw)
-    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== wantDark()) return
+    if (!saved?.html || Date.now() - saved.t > TTL || saved.dark !== start.dark) return
     const host = document.createElement('div')
     host.id = 'blood-boot-ghost'
     host.setAttribute('aria-hidden', 'true')
-    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--background,#101010)'
+    host.style.cssText = 'position:fixed;inset:0;z-index:45;pointer-events:none;background:var(--boot-paper)'
     host.innerHTML = saved.html
     document.body.appendChild(host)
     setTimeout(() => host.remove(), 2500)
