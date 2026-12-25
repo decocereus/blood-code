@@ -71,7 +71,7 @@ Object.assign(extra, {
   // The field of a shortcut, or the button it came from, once it is drawn; and the list that opens with a new row.
   'set-key-focus': q => setTimeout(() => q ? find(q)?.focus() : document.activeElement?.blur()),
   'set-key-press': q => setTimeout(() => find(q)?.click()),
-  'set-focus': k => setTimeout(() => find(`[data-set="${CSS.escape(k)}"]`)?.focus(), 40),
+  'set-focus': k => setTimeout(() => (find(`[data-set="${CSS.escape(k)}"]`) ?? document.getElementById(k))?.focus(), 40),
   // The rows of arguments moved: each field shows what its row holds now, and `k` gets the focus.
   'set-rows': k => setTimeout(() => { for (const e of document.querySelectorAll('[data-lines]')) if (e.value !== e.defaultValue) e.value = e.defaultValue; if (k) find(`[data-set="${CSS.escape(k)}"]`)?.focus() }, 40),
   // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
