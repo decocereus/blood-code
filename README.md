@@ -4,7 +4,7 @@ Custom frontend for [T3 Code](https://t3.codes), written in [Blood](https://gith
 
 Blood Code connects to your existing T3 Code server. Organize related threads into groups, review diffs and manage agents across machines without moving your projects or conversations.
 
-[Install](#install) · [Explore the Blood source](#inside-the-blood-client) · [Benchmarks](#speed) · [Build from source](#build-from-source)
+[Website](https://bloodcode.dev) ([source](apps/website)) · [Install](#install) · [Explore the Blood source](#inside-the-blood-client) · [Benchmarks](#speed) · [Build from source](#build-from-source)
 
 ![Blood Code in Blood Mode, with the Speed thread group expanded and three agents working on search performance.](docs/blood-code.webp)
 
