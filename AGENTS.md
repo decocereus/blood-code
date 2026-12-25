@@ -72,7 +72,7 @@ Project-local agent skills:
 Often several agents work in one checkout.
 
 - Make the smallest possible edit in shared files (`app.blood`, `view.blood`, `kit.blood`, `state.blood`, `shell/main.js`). Read them again right before it, and check at once.
-- Check, test and build only through `tools/blood.pl`, `check-all.sh` and `build.sh`. The first test run in a new store takes 13 to 16 GB of memory, for one file as for all of them, so two at once bring a machine to a halt. When it says it waits for a turn, let it wait: do not call `blood` past it.
+- Check, test and build only through `tools/blood.pl`, `check-all.sh` and `build.sh`. The first test run in a new store takes 13 to 18 GB of memory, for one file as for all of them, so two at once bring a machine to a halt. When it says it waits for a turn, let it wait: do not call `blood` past it.
 - An error in a file you did not touch may mean someone is mid-edit. Wait 20 seconds and check again before you change it.
 - Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`.
 - `dist/` may be in use by a running T3 Code. Build somewhere else with `OUT=` and copy it over, `index.html` last.
