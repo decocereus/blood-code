@@ -8,8 +8,8 @@ pub struct Said { host: str, thread: str, message: str, reader: bool, text: str,
 pub struct SaidFind {
     /// What is typed, what was asked, and what the messages on show were found for.
     typed: str, asked: str, about: str, said: Vec<Said>
-    /// Machines that have not answered, how many were asked and how many could not.
-    waits: Vec<str>, count: u64, failed: u64
+    /// Machines that have not answered, all that were asked and how many could not.
+    waits: Vec<str>, had: Vec<str>, failed: u64
     stream: u64, fresh: bool, locked: bool
     /// The threads in the order they are shown, how many of them, and the one that goes above threads found only by where they are.
     order: Vec<str>, shown: u64, lead: str
@@ -17,7 +17,7 @@ pub struct SaidFind {
     since: i64
 }
 
-pub fn SaidFind.new() -> SaidFind { SaidFind { typed: "", asked: "", about: "", said: [], waits: [], count: 0, failed: 0, stream: 0, fresh: false, locked: false, order: [], shown: 0, lead: "", since: 0 } }
+pub fn SaidFind.new() -> SaidFind { SaidFind { typed: "", asked: "", about: "", said: [], waits: [], had: [], failed: 0, stream: 0, fresh: false, locked: false, order: [], shown: 0, lead: "", since: 0 } }
 
 pub const SEEK_SIDE: u64 = 0
 pub const SEEK_PAL: u64 = 1
@@ -27,7 +27,7 @@ const SEEK_LATE: u64 = 3
 
 pub fn SaidFind.pending(f: SaidFind) -> bool { !f.typed.is_empty() && (f.asked != f.typed || !f.waits.is_empty()) }
 
-pub fn SaidFind.broken(f: SaidFind) -> bool { !f.typed.is_empty() && f.asked == f.typed && f.waits.is_empty() && f.count > 0 && f.failed == f.count }
+pub fn SaidFind.broken(f: SaidFind) -> bool { !f.typed.is_empty() && f.asked == f.typed && f.waits.is_empty() && !f.had.is_empty() && f.failed == f.had.len() }
 
 /// Something else is typed. What was found stays while the new words begin like the old ones or the other way round.
 pub fn App.seek_words(mut s: App, w: u64, query: str) {
@@ -50,29 +50,51 @@ pub fn App.seek_words(mut s: App, w: u64, query: str) {
     s.dom.tell('J', "seek-soon", "$w ${if more { "180" } else { "120" }}")
 }
 
+/// Which projects a box asks a machine for, as it goes into the request, or nothing when that machine has no part in it.
+priv fn App.seek_part(s: App, w: u64, host: str) -> Option<str> {
+    let k = s.link_of(host)
+    if !host.is_empty() && (k == std.u64.MAX || s.fleet.links[k].tie != .Up || !s.fleet.links[k].known) { return .None }
+    if w != SEEK_SIDE { return .Some("") }
+    if s.scope_hides(host) { return .None }
+    let only = s.scope_ids()
+    if only.is_empty() { return .Some("") }
+    let ids = joined([quote(p.id) for p in s.projects if p.host == host && only.contains(p.id)], ",")
+    if ids.is_empty() { .None } else { .Some(",\"projectIds\":[$ids]") }
+}
+
+priv fn App.seek_send(mut s: App, w: u64, host: str, part: str) {
+    let q = s.menus.seek.finds[w].asked.clone()
+    let ask = "{\"query\":${quote(q)}$part}"
+    if host.is_empty() { let id = s.ask("menus:seek:$w:$q", "orchestration.searchThreads", ask); s.menus.seek.finds[w].stream = id }
+    else { s.fleet_ask(s.link_of(host), "said:$host\n$w:$q", "orchestration.searchThreads", ask) }
+}
+
+/// A machine came up while a search is on show: it alone is asked too, unless it was. One that went away before its answer is asked again.
+pub fn App.seek_joins(mut s: App, host: str) {
+    for w in 0..s.menus.seek.finds.len() {
+        let f = s.menus.seek.finds[w].clone()
+        if f.typed.is_empty() || f.asked != f.typed || (w == SEEK_PAL && s.kit.layer != "menus:palette") { continue }
+        let waits = f.waits.contains(host)
+        if f.had.contains(host) && !waits { continue }
+        let about = "said:$host\n$w:${f.asked}"
+        if waits && s.fleet.links[s.link_of(host)].asks.values().any({ a => a == about }) { continue }
+        let .Some(part) = s.seek_part(w, host) else { continue }
+        if !waits { s.menus.seek.finds[w].waits.push(host.clone()); s.menus.seek.finds[w].had.push(host.clone()) }
+        s.seek_send(w, host, part)
+    }
+}
+
 /// The typing paused: every machine that is there is asked, only for the projects on show.
 pub fn App.seek_go(mut s: App, w: u64) {
     let q = s.menus.seek.finds[w].typed.clone()
     if q.is_empty() || s.menus.seek.finds[w].asked == q { return }
     s.hang_up(s.menus.seek.finds[w].stream)
-    let hosts: Vec<(u64, str, str)> = []
-    let only = if w == SEEK_SIDE { s.scope_ids() } else { [] }
-    let some = !only.is_empty()
-    for k in 0..s.fleet.links.len() + 1 {
-        if k > 0 && (s.fleet.links[k - 1].tie != .Up || !s.fleet.links[k - 1].known) { continue }
-        let host: str = if k == 0 { "" } else { s.fleet.links[k - 1].id.clone() }
-        if w == SEEK_SIDE && s.scope_hides(host) { continue }
-        let ids = ""
-        if some { for p in s.projects { if p.host == host && only.contains(p.id) { if !ids.is_empty() { ids.push(",") }; ids.push(quote(p.id)) } }; if ids.is_empty() { continue } }
-        hosts.push((k, host, if some { ",\"projectIds\":[$ids]" } else { "" }))
-    }
-    let f = SaidFind { waits: [h.1.clone() for h in hosts], count: hosts.len(), failed: 0, fresh: true, locked: false, asked: q.clone(), ..s.menus.seek.finds[w].clone() }
+    let hosts: Vec<(str, str)> = []
+    if s.seek_part(w, "") is .Some(part) { hosts.push(("", part)) }
+    for l in s.fleet.links { if s.seek_part(w, l.id) is .Some(part) { hosts.push((l.id.clone(), part)) } }
+    let f = SaidFind { waits: [h.0.clone() for h in hosts], had: [h.0.clone() for h in hosts], failed: 0, fresh: true, locked: false, asked: q.clone(), ..s.menus.seek.finds[w].clone() }
     s.menus.seek.finds[w] = move f
-    for (k, host, only) in hosts {
-        let ask = "{\"query\":${quote(q)}$only}"
-        if k == 0 { let id = s.ask("menus:seek:$w:$q", "orchestration.searchThreads", ask); s.menus.seek.finds[w].stream = id }
-        else { s.fleet_ask(k - 1, "said:$host\n$w:$q", "orchestration.searchThreads", ask) }
-    }
+    for (host, part) in hosts { s.seek_send(w, host, part) }
 }
 
 /// `about` is the box and what it asked for.

@@ -8,4 +8,4 @@ const asks = {
   // The app opens only once the copy is there, so it never gets an older one.
   hand: async q => { if (q.copy) await navigator.clipboard.writeText(q.copy); if (!q.own) extra['talk-open'](q.link); else if (window.desktopBridge?.openExternal) { if (!await Promise.resolve(window.desktopBridge.openExternal(q.own)).catch(() => false)) extra['talk-open'](q.link) } else location.assign(q.own); if (!q.copy) throw 0; return {} },
 }
-extra.mcpUse = raw => { const q = JSON.parse(raw); asks[q.what](q).then(v => app.event('use-said', q.what, JSON.stringify(v)), e => { if (e !== 0) app.event('use-no', q.what, String(e?.message ?? e)) }) }
+extra.mcpUse = raw => { const q = JSON.parse(raw); asks[q.what](q).then(v => app.event('use-said', `${q.what}\t${q.id}`, JSON.stringify(v)), e => { if (e !== 0) app.event('use-no', `${q.what}\t${q.id}`, String(e?.message ?? e)) }) }
