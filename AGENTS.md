@@ -23,6 +23,22 @@ The whole client is written in the Blood language and compiled to WebAssembly. B
 
 ## Hard Invariants (Never Break)
 
+### Quick Canonical Idioms (Edit Directly, Don't Probe `/tmp` or Cold DBs)
+
+Use the repo's existing helpers and check scripts (`./tools/check-all.sh`, `./tools/mini-check.mjs`, etc.) directly instead of spinning up scratch `blood new` packages in `/tmp` or grepping external checkouts. **Never run `blood --db <fresh-empty-dir> check` or `test`:** compiling the Blood stdlib into an empty cold DB takes 80s+ and times out. Only invoke `blood check`/`test` inside a checkout that has `package.blood` and a warm `.db` store; otherwise rely on the repo's lint/check script.
+
+```blood
+// Zero-copy JSON cursor + safe prefix stripping (never std.bytes.of_str, never unguarded x[N..x.len()])
+let cur = std.json.Cursor.new(raw)
+let val = cur.str_field("key")
+return after_prefix(val, "prefix:")
+```
+
+```js
+// ProseMirror composer chip mutation (never .remove() / .replaceWith() / .innerHTML)
+d.pen.edit((tr) => tr.removeChip(node));
+```
+
 - **Single DOM ownership:** Blood owns every `[data-r="..."]` region; ProseMirror (`shell/comp_pen.js` via `draft.pen`) owns `[data-input=draft]`. **Never** mutate composer chips via `.replaceWith()`, `.remove()`, or `.innerHTML` — always go through `d.pen.edit(...)` (enforced by `tools/bridge-check.mjs`).
 - **Checked JS↔Blood protocol:** Every `s.dom.tell('J', "cmd", ...)` in `src/` must have a matching `extra` handler in `shell/`, and every `app.event('name', ...)` in `shell/` must be handled in `src/` (enforced by `tools/bridge-check.mjs`).
 - **Never trap in WASM:** Any WASM trap kills the instance and falls back to the crash screen. Never slice `x[N..x.len()]` without proving `x.len() >= N` (prefer `after_prefix(x, prefix)` or `some_of(x, a, b)`). Reserve `0` for trap/error returns in WASM FFI exports (fail-closed: `1` safe, `2` blocked).
