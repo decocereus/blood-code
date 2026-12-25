@@ -4,7 +4,7 @@
 | --- | --- |
 | `build.sh` | builds `dist/` |
 | `stamp.mjs` | gives all files of a build one version in their address, so that a page open during an update never mixes two builds |
-| `split.mjs`, `start.txt` | cut the program in two, so that a visit first downloads only what it needs. `start.txt` lists the functions of the first part; after larger changes, write it again: `node tools/split.mjs <a WHOLE=1 build> --record` |
+| `split.mjs`, `start.txt` | cut the program in two, so that a visit first downloads only what it needs. `start.txt` lists the functions of the first part. After larger changes, empty it and write it again: `node tools/split.mjs <a WHOLE=1 build> --record`, then `--add` for what a real server showed |
 | `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types |
 | `bridge-check.mjs`, `blood-lint.mjs`, `icons.mjs`, `has.mjs` | the checks it runs; `icons.mjs` and `has.mjs` also write the file they check |
 | `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |

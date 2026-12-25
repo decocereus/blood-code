@@ -42,6 +42,6 @@ export async function run({ first, rest }, { dead, back, stale }) {
     }
   }
   // It is asked for once the page is there and quiet, so that it takes no time from the first conversation. Nothing has to be written down from then on.
-  const whole = () => { if (rest) setTimeout(() => (window.requestIdleCallback ?? setTimeout)(join1), 1500) }, join1 = () => { if (rest && log && !waits) join(raw).then(() => { if (!waits) log = null }, () => { if (!waits) log = null }) }
+  const whole = () => { if (rest) setTimeout(() => (window.requestIdleCallback ?? setTimeout)(join1), 800) }, join1 = () => { if (rest && log && !waits) join(raw).then(() => { if (!waits) log = null }, () => { if (!waits) log = null }) }
   return { x, held: () => !!waits, gone: () => over, whole, ready: async () => { while (waits) await waits } }
 }

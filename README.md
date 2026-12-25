@@ -50,7 +50,7 @@ The animated [Blood Icons](https://github.com/decocereus/blood-icons) and the [B
 
 ## Speed
 
-In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger download. The first visit starts with 4.8 MB compressed, and the other 5 MB arrive once the page is quiet.
+In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** with the browser cache disabled. T3 Code Nightly took **768 ms**. The trade-off is a larger download. The first visit starts with 4.3 MB compressed, and the other 5.5 MB arrive once the page is quiet.
 
 | Metric | T3 Code | Blood Code |
 | --- | ---: | ---: |
@@ -65,7 +65,7 @@ In Chrome on an M4 Pro, Blood Code reloaded a long conversation in **385 ms** wi
 | Longest pause while scrolling a long conversation | 20 ms | 22 ms |
 | Longest pause per keystroke | 1.6 ms | 1.9 ms |
 | First paint (logo) | 28 ms | 32 ms |
-| First download, compressed | 3.4 MB | 4.8 MB, then 5 MB |
+| First download, compressed | 3.4 MB | 4.3 MB, then 5.5 MB |
 
 ### How we measured
 
@@ -111,7 +111,7 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 
 ## Known limits
 
-- The WebAssembly module is 25 MB, 12 MB of it needed to start. The first visit over a slow connection takes a while.
+- The WebAssembly module is 25 MB, 10 MB of it needed to start. The first visit over a slow connection takes a while.
 - New T3 Code server features may take time to reach Blood Code.
 - Release builds take about a minute because Blood 0.0.19 links the entire program on each build.
 

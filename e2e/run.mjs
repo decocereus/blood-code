@@ -105,14 +105,21 @@ async function startBrowser() {
   return { proc, profileDir, wsUrl: pageTarget.webSocketDebuggerUrl }
 }
 
-// With --calls a build made by tools/split.mjs says which of its functions ran. What every page of the run called is put together in that file.
-const callsFile = arg('--calls', ''); let calls = null
+// With --calls a build made by tools/split.mjs says which of its functions ran. What every page of the run called is put together in that file,
+// and in <file>.starts only what the first pages call, opened again after each test with all that it left behind.
+const callsFile = arg('--calls', ''), calls = {}
 function noteCalls() {
   let last = 0
   const tell = () => { const x = window.bloodCode?.exports; if (!x?.blood_calls) return; const n = x.blood_calls(0, 0), p = x.blood_alloc(n, 16) >>> 0; x.blood_calls(p, n); const b = new Uint8Array(x.memory.buffer, p, n).slice(); x.blood_free(p, n); let k = 0; for (let i = 8; i < n; i++) if (b[i]) k++; if (k === last) return; last = k; let s = ''; for (const c of b) s += String.fromCharCode(c); window.bloodCalls(btoa(s)) }
   setInterval(tell, 250); addEventListener('pagehide', tell)
 }
-function addCalls(b) { if (!calls) calls = Buffer.from(b); else for (let i = 8; i < b.length; i += 4) if (!calls.readUInt32LE(i)) b.copy(calls, i, i, i + 4); writeFileSync(callsFile, calls) }
+function addCalls(b, file = callsFile) { const all = calls[file]; if (!all) calls[file] = Buffer.from(b); else for (let i = 8; i < b.length; i += 4) if (!all.readUInt32LE(i)) b.copy(all, i, i, i + 4); writeFileSync(file, calls[file]) }
+async function noteStarts(cdp, baseUrl) {
+  for (const path of ['/env-e2e-local/e2e-thread-main', '/agents']) {
+    await cdp.goto(baseUrl + path); await new Promise(r => setTimeout(r, 700))
+    addCalls(Buffer.from(await cdp.eval("(() => { const x = window.bloodCode.exports, n = x.blood_calls(0, 0), p = x.blood_alloc(n, 16) >>> 0; x.blood_calls(p, n); let s = ''; for (const c of new Uint8Array(x.memory.buffer, p, n)) s += String.fromCharCode(c); x.blood_free(p, n); return btoa(s) })()"), 'base64'), callsFile + '.starts')
+  }
+}
 
 class CDP {
   constructor(wsUrl) { this.wsUrl = wsUrl; this.seq = 0; this.navSeq = 0; this.pending = new Map(); this.consoleErrors = []; this.pageErrors = [] }
@@ -770,8 +777,8 @@ const SUITES = {
   // Blood Mode: every icon has blood in it, more of it flows on the page of all agents, and what was counted is red there and in Usage.
   async bloodMode(cdp, baseUrl) {
     const {waitFor} = controls(cdp), red = c => { const m = /oklch\(([\d.]+) ([\d.]+) ([\d.]+)/.exec(c); return !!m && m[2] > .15 && m[3] > 15 && m[3] < 30 }
-    const read = () => cdp.eval(`(() => {
-      const all = [...document.querySelectorAll('svg.blood-icon')], ink = q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : '' }
+    const read = () => cdp.eval(`(async () => {
+      await bloodCode.ready(); const all = [...document.querySelectorAll('svg.blood-icon')], ink = q => { const e = document.querySelector(q); return e ? getComputedStyle(e).color : '' }
       const x = bloodCode.exports, n = x.blood_code_flow_size() >>> 0, p = x.blood_alloc(n * 4, 16) >>> 0, at = document.querySelector('[data-fleet-scroll]').scrollTop; let f
       for (let i = 0; i < 240; i++) x.blood_code_flow(bloodCode.handle, .0167, at, -128, 1156, p, n)
       f = new Float32Array(x.memory.buffer, p, n); const B = 24 + 88 * 28 * 8, out = {icons:all.length, dry:all.filter(e => e.classList.contains('blood-icon-dry') && !/fill-current|blood-icon-full|bc-dry/.test(e.getAttribute('class'))).length, cells:f[2], hard:f[6], heart:[0, 1, 2, 3, 4].map(i => +(f[B + i * 8 + 2] / f[B + 2]).toFixed(3))}
@@ -891,6 +898,7 @@ const SUITES = {
     const opened = await waitFor("!!document.querySelector('[data-input=draft]')?.pen")
     if (!opened) return {ok:false, reason:'Thread did not open'}
     await click('[aria-label="New thread group"]')
+    if (!await waitFor("document.activeElement?.dataset.input === 'menus-grp-name'")) return {ok:false, reason:'Group dialog'}
     await click('[data-input=menus-grp-name]')
     await cdp.send('Input.insertText', {text:'Design review'})
     await click('[data-act=menus-grp-source][data-id=existing]')
@@ -1485,6 +1493,7 @@ try {
     report.suites[name] = { ...result, ok, ms, pageErrors: cdp.pageErrors }
     if (ok) passed++; else failed++
     console.log(`${ok ? 'PASS' : 'FAIL'} [${name}] (${ms}ms) ${JSON.stringify(result)}`)
+    if (callsFile) { await noteStarts(cdp, baseUrl); cdp.pageErrors.length = 0 }
   }
 
   report.summary = { passed, failed, total: passed + failed }
