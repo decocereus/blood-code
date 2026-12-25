@@ -87,6 +87,8 @@ extra['media-draw'] = v => {
 // Cmd (Ctrl elsewhere) on a file goes to the editor. A middle click must not follow the path as an address.
 const filed = e => e.target.closest?.('[data-act="media-link"]'), mac = /Mac|iP/.test(navigator.platform)
 document.addEventListener('click', e => { const f = filed(e); if (f && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) { e.preventDefault(); e.stopPropagation(); app.event('media-link-press', f.dataset.id) } }, true)
+// A file is named from where the agent worked, so what is done with it has to know which reply names it.
+for (const k of ['click', 'contextmenu', 'keydown']) addEventListener(k, e => { if (k === 'keydown' && !/^(Enter|ContextMenu|F10)$/.test(e.key)) return; const a = e.target.closest?.('.chat-markdown-file-link'); if (a) app.event('media-reply', a.closest('[data-r^="text:"]')?.dataset.r.slice(5) ?? '') }, true)
 document.addEventListener('auxclick', e => { if (e.button === 1 && filed(e)) e.preventDefault() })
 
 // The large preview: fits the window, grows to eight times around a point.

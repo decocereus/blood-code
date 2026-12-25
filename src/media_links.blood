@@ -69,7 +69,7 @@ priv fn has_ending(name: str) -> bool {
 
 priv fn path_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
-priv fn is_drive(t: str) -> bool { t.len() > 2 && path_letter(t.byte(0)) && t.byte(1) == ':' && (t.byte(2) == '/' || t.byte(2) == '\\') }
+pub fn is_drive(t: str) -> bool { t.len() > 2 && path_letter(t.byte(0)) && t.byte(1) == ':' && (t.byte(2) == '/' || t.byte(2) == '\\') }
 
 priv fn rooted(t: str) -> bool { if !t.starts_with("/") { return false }; let end = t.find_from("/", 1) ?? return false; listed(ROOTS, t[1..end].clone()) }
 
@@ -96,7 +96,7 @@ pub fn code_file(code: str) -> Option<FileSpot> {
     let at = file_spot(t)
     let p: view str = at.path
     let lines = at.line > 0
-    if p.contains("#") || p.contains("?") || p.contains("\t") || elided(p) || p == "/" || p == "~/" || p == "./" || p == "../" || p.starts_with("$$") { return .None }
+    if p.contains("#") || p.contains("?") || p.contains("*") || p.contains("\t") || elided(p) || p == "/" || p == "~/" || p == "./" || p == "../" || p.starts_with("$$") { return .None }
     let near = p.starts_with("./") || p.starts_with("../") || p.starts_with("~/")
     if p.contains(" ") {
         // Words after a path make it a command, unless a folder of the reader's own holds the space.
@@ -261,16 +261,21 @@ pub fn paths_in(t: str) -> str {
     let done: u64 = 0
     while at < t.len() {
         let from = t.find_from("/", at) ?? break
+        // `file:///Users/a.ts` starts before its first `/`. One with the name of a machine is none of ours.
+        let web = t[at..from].ends_with("file:") && t[from..t.len()].starts_with("///") && !t[from..t.len()].starts_with("////")
+        if web { from -= 5 }
         let free = from == 0 || t.byte(from - 1) == ' ' || t.byte(from - 1) == '\n' || t.byte(from - 1) == '(' || t.byte(from - 1) == '[' || t.byte(from - 1) == ','
         let end = from
-        while end < t.len() && t.byte(end) != ' ' && t.byte(end) != '\n' && t.byte(end) != '\t' && t.byte(end) != '&' { end += 1 }
+        while end < t.len() && t.byte(end) != ' ' && t.byte(end) != '\n' && t.byte(end) != '\t' && t.byte(end) != '&' && !(t.byte(end) == ',' && end > from && (t[end + 1..t.len()].starts_with("/") || t[end + 1..t.len()].starts_with("file:///"))) { end += 1 }
         let whole = end == t.len() || t.byte(end) != '&'
         while end > from && (t.byte(end - 1) == '.' || t.byte(end - 1) == ',' || t.byte(end - 1) == ';' || t.byte(end - 1) == ':' || t.byte(end - 1) == '!' || t.byte(end - 1) == '?' || t.byte(end - 1) == ')' || t.byte(end - 1) == ']') { end -= 1 }
         if end <= from { at = from + 1; continue }
         let p = t[from..end].clone()
-        let spot = file_spot(p)
+        // Only an address holds escapes: `%20` in a plain path is part of the file's name.
+        let spot = file_spot(if web { p[7..p.len()].clone() } else { p })
+        if web { spot.path = percent_read(spot.path) }
         let name = base_of(spot.path)
-        if free && whole && !p.contains("//") && !elided(p) && !spot.path.contains("?") && !spot.path.contains("#") && (rooted(p) || spot.line > 0) && (spot.line > 0 || has_ending(name) || listed(BARE_FILES, name)) {
+        if free && whole && !spot.path.contains("//") && !spot.path.contains("*") && !spot.path.contains("\0") && !(web && is_drive(spot.path[1..spot.path.len()])) && !elided(p) && !spot.path.contains("?") && !spot.path.contains("#") && (web || rooted(p) || spot.line > 0) && (spot.line > 0 || has_ending(name) || listed(BARE_FILES, name)) {
             h.push_str(t[done..from]); h.push_str(file_chip(spot, p)); done = end
         }
         at = end
@@ -285,9 +290,7 @@ pub fn paths_in(t: str) -> str {
 pub fn App.whole_path(s: App, path: str) -> str {
     let p = path.replace("\\", "/")
     if p.starts_with("/") || p.starts_with("~") || is_drive(p) { return p }
-    let parts: Vec<str> = []
-    for x in "${s.talk_root()}/$p".split("/") { if x == ".." { let _ = parts.pop() ?? "" } else if x != "." && !x.is_empty() { parts.push(x.clone()) } }
-    "/${std.text.join(parts, "/")}"
+    path_under(s.talk_root(), p)
 }
 
 /// Shows one medium large, alone.
@@ -394,6 +397,7 @@ pub fn App.address_refused(mut s: App, what: str, why: str) {
 
 /// The connection went while an address was on its way: nothing will answer now.
 pub fn App.files_lost(mut s: App) {
+    s.hunt_lost()
     let gone = [k.clone() for (k, v) in s.kit.asks.entries() if v.starts_with("${FILE_ASK}save") || v.starts_with("${FILE_ASK}take")]
     for k in gone { let kind = s.kit.asks.get(k) ?? ""; let _ = s.kit.asks.remove(k); s.address_refused(kind[FILE_ASK.len()..kind.len()].clone(), FILE_LOST) }
 }
@@ -433,6 +437,13 @@ pub fn App.seek_change(mut s: App) {
 }
 
 pub fn App.link_on(mut s: App, name: str, id: str) {
+    if name == "menu-media-link" { let _ = s.hunts("", id) }
+    else if one_of("media-link media-link-show media-link-press media-link-web media-link-find media-link-save media-link-take media-link-edit media-link-path", name) && s.hunts(name, id) { s.media_menu_off(); return }
+    s.link_do(name, id)
+}
+
+/// Does it with the file as it is named.
+pub fn App.link_do(mut s: App, name: str, id: str) {
     let at = file_spot(id)
     let path = s.whole_path(at.path)
     let near = s.within(path)
