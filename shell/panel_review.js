@@ -7,7 +7,7 @@ document.addEventListener('contextmenu', e => { const h = head(e); if (!h?.title
 let rest; document.addEventListener('pointerover', e => { const row = e.target.closest?.('[data-hover-act]'); clearTimeout(rest); if (row && row.getAttribute('aria-expanded') !== 'true') rest = setTimeout(() => row.isConnected && app.event(row.dataset.hoverAct), 90) })
 document.addEventListener('click', e => { const row = e.target.closest?.('[data-hover-act]'); if (!row) return; e.preventDefault(); e.stopImmediatePropagation(); clearTimeout(rest); app.event(row.dataset.hoverAct) }, true)
 document.addEventListener('keydown', e => { if (e.target.dataset?.input !== 'panel-find-ref' || !['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-ref-key', '', e.key) }, true)
-extra['panel-near'] = q => requestAnimationFrame(() => document.querySelector(q)?.scrollIntoView({ block: 'nearest' }))
+extra['panel-ref-near'] = q => requestAnimationFrame(() => document.querySelector(q)?.scrollIntoView({ block: 'nearest' }))
 // Text selected in a file of changes. The browser can only hold rows that are drawn, so both ends are kept as places in the file (a row and a column in one number),
 // drawn back after every scroll, and what lies between them is asked of Blood when it is copied.
 const VIEW = '[data-watch="panel-diff"],[data-watch="work-diff"]', LINE = 2 ** 30, BESIDE = 2 ** 22, mac = /Mac|iP/.test(navigator.platform)

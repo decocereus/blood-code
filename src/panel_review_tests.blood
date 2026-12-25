@@ -101,3 +101,89 @@ test "what goes wrong is said where the list would be, and a file's lines can be
     let _ = s.diff_event("panel-diff-retry", "a.ts", "")
     assert !s.panel.diff.files[0].bad && !s.panel.diff.files[0].asked
 }
+
+test "files whose names git writes in another way show their changes" {
+    for (path, there) in [("notes.md", "a/notes.md b/notes.md\nindex 7898192..422c2b7 100644\n--- a/notes.md\n+++ b/notes.md\n"), ("my notes.md", "a/my notes.md b/my notes.md\nindex 7898192..422c2b7 100644\n--- a/my notes.md\t\n+++ b/my notes.md\t\n"), ("café.md", "\"a/caf\\303\\251.md\" \"b/caf\\303\\251.md\"\nindex 7898192..422c2b7 100644\n--- \"a/caf\\303\\251.md\"\n+++ \"b/caf\\303\\251.md\"\n")] {
+        let s = client(thread("a", "10", ""))?
+        s.event("open", "a", "")
+        s.git_heard(std.json.Cursor.new("{\"_tag\":\"snapshot\",\"local\":{\"isRepo\":true,\"hasPrimaryRemote\":true,\"isDefaultRef\":false,\"refName\":\"x\",\"headSha\":null,\"hasWorkingTreeChanges\":true,\"workingTree\":{\"rootPath\":\"/tmp/boat\",\"files\":[{\"path\":${quote(path)},\"insertions\":1,\"deletions\":0}],\"insertions\":1,\"deletions\":0}},\"remote\":{\"hasUpstream\":true,\"aheadCount\":0,\"behindCount\":0,\"pr\":null}}"))
+        s.pages.settings.live.acts.folded = false
+        s.diff_paint()
+        let source = "\"kind\":\"${if s.panel.diff.scope == "tree" { "working-tree" } else { "branch-range" }}\",\"baseRef\":\"main\",\"mergeBase\":\"abc\""
+        ask_ends(mut s, "panel:diff-list", ask_good("{\"sources\":[{$source,\"files\":[{\"path\":${quote(path)},\"changeType\":\"change\",\"additions\":1,\"deletions\":0}]}]}"))?
+        s.diff_paint()
+        let patch = "diff --git $there@@ -1 +1,2 @@\n a\n+b\n"
+        ask_ends(mut s, "panel:diff-files:", ask_good("{\"sources\":[{$source,\"diff\":${quote(patch)},\"truncated\":false}]}"))?
+        let f = s.panel.diff.files[0].clone()
+        assert f.path == path && f.here && !f.bad && !v_file_state(f).contains("Retry loading diff")
+    }
+}
+
+test "hidden lines of an older turn are not taken from the file of today" {
+    let s = client(thread("a", "10", ""))?
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"x:ordinal:1\",\"status\":\"completed\"},{\"id\":\"x:ordinal:2\",\"status\":\"completed\"}],\"turnItems\":[{\"id\":\"c1\",\"runId\":\"x:ordinal:1\",\"type\":\"checkpoint\",\"ordinal\":1,\"status\":\"completed\"},{\"id\":\"c2\",\"runId\":\"x:ordinal:2\",\"type\":\"checkpoint\",\"ordinal\":2,\"status\":\"completed\"}]}}")))?
+    s.event("panel-open", "diff", "")
+    s.event("panel-scope", "turn:1", "")
+    ask_ends(mut s, "panel:diff-turn", ask_good("{\"diff\":${quote("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -3,2 +3,2 @@\n-three\n+THREE\n four\n")}}"))?
+    assert s.panel.diff.files.len() == 1
+    let _ = drain(mut s)
+    s.event("panel-more", "0 0", "")
+    assert !drain(mut s).contains("review.getDiffFileContents")
+}
+
+/// Two threads of one project, each in a work tree of its own.
+priv fn task_threads() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.start("test")
+    let rows = joined(["{\"id\":\"$id\",\"projectId\":\"p\",\"title\":\"$id\",\"status\":\"idle\",\"worktreePath\":\"/t/$id/port\",\"createdAt\":\"2026-12-23T07:10:00.000Z\"}" for id in ["one", "two"]], ",")
+    s.frame(std.bytes.of_str(chunk("${s.shell}", "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"port\",\"workspaceRoot\":\"/w/port\",\"trackedFolders\":[{\"path\":\"/w/quay\",\"name\":\"quay\"}]}],\"threads\":[$rows]}}")))?
+    s
+}
+
+priv fn task_folder(thread: str, name: str) -> str { "{\"root\":\"/t/$thread\",\"projectRoot\":\"/w/port\",\"repositories\":[{\"repositoryPath\":\"/w/$name\",\"worktreePath\":\"/t/$thread/$name\",\"name\":\"$name\"}]}" }
+
+test "the repositories of one thread are not listed in another" {
+    let s = task_threads()?
+    s.event("open", "one", "")
+    s.render()
+    let late = ask_of(s, "panel:repos-task")
+    assert !late.is_empty()
+    s.event("open", "two", "")
+    s.render()
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$late\",\"exit\":${ask_good("{\"taskFolder\":${task_folder("one", "anchor")}}")}}"))?
+    s.render()
+    assert !s.v_repo_lines().contains("anchor")
+    // One that is being added to the first thread.
+    let a = task_threads()?
+    a.event("open", "one", "")
+    a.render()
+    ask_ends(mut a, "panel:repos-task", ask_good("{\"taskFolder\":${task_folder("one", "anchor")}}"))?
+    a.render()
+    assert a.v_repo_lines().contains("anchor")
+    a.event("panel-repo-add", "/w/tide\ttide", "")
+    a.event("open", "two", "")
+    a.render()
+    ask_ends(mut a, "panel:repos-add:", ask_good(task_folder("one", "tide")))?
+    a.render()
+    assert !a.v_repo_lines().contains("anchor") && !a.v_repo_lines().contains("tide")
+}
+
+test "the picker of the changes lists the repositories of its own thread" {
+    let s = task_threads()?
+    s.pages.settings.data.insert("config.environment", "{}")
+    s.event("open", "one", "")
+    s.panel_show("diff")
+    s.rev_repos()
+    let first = ask_of(s, "panel:diff-task")
+    s.event("open", "two", "")
+    s.panel_show("diff")
+    s.rev_repos()
+    let next = ask_of(s, "panel:diff-task")
+    assert !first.is_empty() && !next.is_empty() && first != next
+    for (of, thread) in [(first, "one"), (next, "two")] {
+        s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":${ask_good("{\"taskFolder\":${task_folder(thread, "quay")}}")}}"))?
+    }
+    assert joined([r.cwd.clone() for r in s.panel.diff.more.repos], " ") == "/t/two/quay"
+}
