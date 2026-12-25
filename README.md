@@ -17,7 +17,13 @@ It adds a few things of its own:
 
 ## Install
 
-Take the newest build from [Releases](https://github.com/decocereus/blood-code/releases), unpack it, and choose the folder in T3 Code Desktop under **View > Use Custom Frontend**.
+```sh
+npx t3extensions install @decocereus/blood-code
+```
+
+It downloads the newest build, checks it, and prints the folder to choose in T3 Code Desktop under **View > Use Custom Frontend**. `npx t3extensions update` brings a newer one.
+
+Without it: take the newest build from [Releases](https://github.com/decocereus/blood-code/releases), unpack it, and choose the folder in T3 Code Desktop under **View > Use Custom Frontend**.
 
 To go back, choose **View > Restore Default Frontend**.
 
