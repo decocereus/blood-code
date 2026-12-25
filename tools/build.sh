@@ -6,6 +6,8 @@ turns="$PWD/tools/blood.pl"; blood() { "$turns" "$@"; }
 export PATH="/opt/homebrew/opt/lld/bin:$PATH" BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm/bin/clang}"
 # On Linux: the clang on the PATH, and Rust's own wasm-ld when no lld is installed.
 [ -x "$BLOOD_CC" ] || BLOOD_CC=$(command -v clang) || { echo "clang is missing" >&2; exit 1; }
+# Blood writes `getelementptr nuw`. An older clang only says "expected type" to that, after more than a minute.
+printf 'define ptr @f(ptr %%p) {\n  %%q = getelementptr nuw i8, ptr %%p, i64 1\n  ret ptr %%q\n}\n' | "$BLOOD_CC" -x ir -c -o /dev/null - 2>/dev/null || { echo "Blood needs clang 19 or later, and $BLOOD_CC is older. Name another one with BLOOD_CC." >&2; exit 1; }
 command -v wasm-ld >/dev/null || for d in "$HOME"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld; do [ ! -x "$d/wasm-ld" ] || PATH="$d:$PATH"; done
 REAL_WASM_LD=$(command -v wasm-ld || true)
 if [ -n "$REAL_WASM_LD" ] && [ -x tools/wasm-ld-compress.sh ]; then
