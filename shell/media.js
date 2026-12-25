@@ -175,7 +175,8 @@ const deeds = {
   add: async (u, name) => { const b = await read(u), d = new DataTransfer(), to = app.place('draft', 'data-input'); if (!to) throw Error("The chat isn't ready to accept input right now."); d.items.add(new File([b], name, { type: b.type })); to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) },
 }
 let slow
-if (!navigator.clipboard?.write || !window.ClipboardItem) setTimeout(() => app.event('media-no-copy'))
+const able = () => { if (!navigator.clipboard?.write || !window.ClipboardItem) app.event('media-no-copy'); if (typeof bridge?.copyFile === 'function') app.event('media-takes') }
+setTimeout(able); hello.push(able)
 Object.assign(extra, {
   'media-play': id => { const a = [...document.querySelectorAll('audio[data-media]')].find(e => key(e) === id); if (!a) return; if (a.paused) a.play().catch(e => { if (e.name !== 'AbortError') setTimeout(() => tell('media-failed', a)) }); else a.pause() },
   'media-view': v => {
@@ -184,7 +185,13 @@ Object.assign(extra, {
     else if (opener?.e.isConnected) { const { e, lit } = opener; opener = undefined; setTimeout(() => e.focus({ preventScroll: true, focusVisible: lit })) }
   },
   'media-page': u => new URL(u, location.href).origin === location.origin ? extra['panel-url']?.(u) : app.event('media-link-beside', u),
-  'media-wait': () => { clearTimeout(slow); slow = setTimeout(() => app.event('media-slow'), 300) },
+  // A copy has a number; a download has none, and only its wait is called off.
+  'media-wait': of => { if (of) return void setTimeout(() => app.event('media-slow', of), 300); clearTimeout(slow); slow = setTimeout(() => app.event('media-slow'), 300) },
+  'media-take': v => {
+    const { of, ...file } = JSON.parse(v), said = how => setTimeout(() => app.event('media-took', of, how))
+    try { file.url = new URL(file.url, location.href).href } catch { return said('fetch-failed') }
+    Promise.resolve().then(() => bridge.copyFile(file)).then(how => said(how || 'clipboard-failed'), e => said(e?.message ?? ''))
+  },
   // `what`, the address and the name, each on its own line.
   'media-deed': v => {
     const [what, rest] = cut(v), [u, name] = cut(rest), said = (ok, why) => setTimeout(() => { if (what === 'file') clearTimeout(slow); ok ? app.event('media-did', what, '1') : app.event('media-undone', what, why) })

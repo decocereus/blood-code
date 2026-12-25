@@ -95,18 +95,22 @@ const last = get('blood:model') ?? theirs(); if (last) app.event('menus-last', '
 let hunted = {}
 // What is cut off around a match opens: a long message, a plan, a script or folded details.
 const open = (r, b) => { for (let e = r.startContainer.parentElement?.closest('[data-thread-find-fold],details'); e; e = e.parentElement?.closest('[data-thread-find-fold],details')) if (e.localName === 'details') { if (!r.startContainer.parentElement.closest('summary')) e.open = true } else if (b.bottom > e.getBoundingClientRect().bottom) { const [act, id] = e.dataset.threadFindFold.split(' '); queueMicrotask(() => { app.event(act, id); requestAnimationFrame(() => mark(true)) }) } }
+const see = (rows, b) => { const h = innerHeight; if (b.top < 80 || b.bottom > h - 220) { let s = rows; while (s && !/auto|scroll/.test(getComputedStyle(s).overflowY)) s = s.parentElement; s?.scrollBy({ top: b.top - h * .4 }) } }
+// A page an agent drew holds words that cannot be marked from here: all of it is.
+const LIT = ['outline-2', 'outline-(color:--app-theme-search-match-active-background,oklch(0.774202_0.151946_74.331))']
 const mark = go => {
   const rows = app.place('rows'); if (!rows || !window.Highlight) return
   const q = hunted.query?.toLowerCase(), some = new Highlight(), one = new Highlight(); rows.toggleAttribute('data-thread-find-highlights', !!q)
-  CSS.highlights.set('t3-thread-find', some); CSS.highlights.set('t3-thread-find-active', one); if (!q) return
+  CSS.highlights.set('t3-thread-find', some); CSS.highlights.set('t3-thread-find-active', one); for (const v of rows.querySelectorAll('[data-thread-find-visual].outline-2')) v.classList.remove(...LIT); if (!q) return
   for (const row of rows.querySelectorAll('[data-r^="row:"]')) {
     let n = 0; const here = row.dataset.r === 'row:' + hunted.row, w = document.createTreeWalker(row, NodeFilter.SHOW_TEXT), nodes = []; let all = ''
-    for (let t; t = w.nextNode();) { if (t.parentElement.closest('button,.sr-only,time,[data-thread-find-ignore]')) continue; nodes.push([all.length, t]); all += t.data }
+    for (let t; t = w.nextNode();) { if (t.parentElement.closest('button,.sr-only,time,svg,[data-thread-find-ignore]')) continue; nodes.push([all.length, t]); all += t.data }
     all = all.toLowerCase(); const at = i => { let k = nodes.length - 1; while (nodes[k][0] > i) k--; return [nodes[k][1], i - nodes[k][0]] }
     for (let i = all.indexOf(q); i >= 0; i = all.indexOf(q, i + q.length), n++) {
       const r = document.createRange(); r.setStart(...at(i)); const [e, o] = at(i + q.length - 1); r.setEnd(e, o + 1)
-      if (here && n === hunted.nth) { one.add(r); if (go) { const b = r.getBoundingClientRect(), h = innerHeight; open(r, b); if (b.top < 80 || b.bottom > h - 220) { let s = rows; while (s && !/auto|scroll/.test(getComputedStyle(s).overflowY)) s = s.parentElement; s?.scrollBy({ top: b.top - h * .4 }) } } } else some.add(r)
+      if (here && n === hunted.nth) { one.add(r); if (go) { const b = r.getBoundingClientRect(); open(r, b); see(rows, b) } } else some.add(r)
     }
+    const page = here && row.querySelector('[data-thread-find-visual]'); if (page) { page.classList.add(...LIT); if (go && n <= hunted.nth) see(rows, page.getBoundingClientRect()) }
   }
 }
 let marks = 0

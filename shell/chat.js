@@ -60,7 +60,7 @@ document.addEventListener('pointerover', e => {
   else if (hovered && !e.target.closest?.('[data-r=layer]')) rest = setTimeout(() => { hovered = false; document.querySelector('[data-hover-opens][aria-expanded=true]')?.click() }, 120)
 })
 // Shimmers and spinners move only while they can be seen.
-const MOVING = '.visible-animate-spin,.live-activity-focus,.live-activity-focus-counter,.live-tool-shine', calm = matchMedia('(prefers-reduced-motion: reduce)'), inView = new Set()
+const MOVING = '.visible-animate-spin,.live-activity-focus,.live-activity-focus-counter', calm = matchMedia('(prefers-reduced-motion: reduce)'), inView = new Set()
 const move = e => { const on = inView.has(e) && !document.hidden && !calm.matches; e.style.setProperty('--visible-animation-state', on ? 'running' : 'paused'); e.style.setProperty('--visible-animation-will-change', on ? 'transform' : 'auto') }
 const sight = new IntersectionObserver(list => { for (const { target: e, isIntersecting: on } of list) { if (on) inView.add(e); else inView.delete(e); move(e) } }), known = new Set()
 function moves() {
