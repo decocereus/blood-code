@@ -9,7 +9,7 @@
   // The page that Blood drew is shown once it wears its colours. When those do not come, it is shown without them.
   const clear = () => { drop?.remove(); document.getElementById('blood-boot-ghost')?.remove() }
   window.__bloodGhostClear = () => { if (start.worn) clear(); else setTimeout(clear, 1000) }
-  window.__bloodWorn = () => { const first = !start.worn; start.worn = start.chosen(); if (first && document.getElementById('root')?.firstElementChild) clear() }
+  window.__bloodWorn = chosen => { const first = !start.worn; start.worn = chosen; if (first && document.getElementById('root')?.firstElementChild) clear() }
   window.__bloodGhostSave = () => {
     if (skip()) return
     const wrap = document.querySelector('[data-slot="sidebar-wrapper"]')

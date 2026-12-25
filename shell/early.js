@@ -9,9 +9,9 @@ if (parent === window || !/[?&]one=[^&]/.test(location.search)) { const l = docu
   const chosen = () => JSON.stringify([asked.matches, ...['blood:look', 'blood:palette', 't3code:theme', 't3code:theme-appearance-mode', 't3code:theme-follow-system', 't3code:theme-halves:v1'].map(raw)])
   const last = get('blood:boot-paper'), known = last?.chosen === chosen() && CSS.supports('color', last.paper)
   // Without that, as App.dress in src/theme.blood decides it.
-  const mode = get('t3code:theme-appearance-mode') || '', theme = get('t3code:theme') || 'system', t3 = get('blood:look') === 't3', want = mode || theme
+  const mode = get('t3code:theme-appearance-mode') ?? '', theme = get('t3code:theme') ?? 'system', t3 = get('blood:look') === 't3' && get('blood:palette') !== 'mode', want = mode || theme
   const system = mode === 'system' || !mode && (theme === 'system' || get('t3code:theme-follow-system') === true)
-  const dark = known ? last.dark : system ? asked.matches : want !== 'light' && (want === 'dark' || !t3 || asked.matches)
+  const dark = known ? !!last.dark : want === 'dark' || want !== 'light' && (system || t3 ? asked.matches : true)
   doc.classList.toggle('dark', dark)
   doc.style.setProperty('--boot-paper', known ? last.paper : dark ? '#101010' : t3 ? '#fff' : '#f6f6f6')
   // A chat beside another one starts at once and needs no drop.
