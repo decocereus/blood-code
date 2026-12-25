@@ -1166,6 +1166,20 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/fault', null) }
   },
 
+  // The drop stands on the page before the program has loaded, on the last colour, and is gone once Blood has drawn.
+  async bootDrop(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), shown = `document.querySelector('[data-slot=sidebar-wrapper]')`
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`requestAnimationFrame(() => { const d = document.getElementById('boot-shell'); window.__drop = {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, paper:d && getComputedStyle(d).backgroundColor, early:!document.getElementById('root')?.firstElementChild} })`})
+    try {
+      const seen = []
+      for (let i = 0; i < 2; i++) {
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`!!${shown}`)
+        seen.push(await cdp.eval(`({...window.__drop, left:!!document.getElementById('boot-shell'), page:getComputedStyle(document.body).backgroundColor})`))
+      }
+      return {ok:seen.every(x => x.there && x.early && !x.left) && seen[1].paper === seen[0].page, seen}
+    } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}) }
+  },
+
   async downloads(cdp, baseUrl) {
     const {waitFor} = controls(cdp), names = ['day1.md', 'paper.pdf', 'people.csv', 'a "b" <c> & d.md']
     await post(baseUrl + '/e2e/files', names)
