@@ -1,6 +1,6 @@
 # Blood Code
 
-A high-performance frontend for [T3 Code](https://t3.codes), written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
+Custom frontend for [T3 Code](https://t3.codes), written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
 
 Blood Code connects to your existing T3 Code server. Organize related threads into groups, review diffs and manage agents across machines without moving your projects or conversations.
 
