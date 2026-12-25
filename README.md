@@ -40,7 +40,7 @@ In T3 Code Desktop, choose **View → Use Custom Frontend**, paste the folder pa
 
 You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
-We tested v1.0.0 with T3 Code Nightly `0.1.18-nightly.20261224.6733`. Other versions may show a compatibility warning.
+We tested v1.1.0 with T3 Code Nightly `0.1.18-nightly.20261224.6733`. Other versions may show a compatibility warning.
 
 ## Themes and Blood Mode
 
