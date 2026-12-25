@@ -9,7 +9,7 @@ Blood Code is under the [MIT License](LICENSE). It is an independent, unofficial
 | `shell/heic.js` | [heic-to](https://github.com/hoppergee/heic-to) 1.5.2, unchanged | LGPL-3.0, `shell/HEIC-LICENSE` |
 | `shell/panel_pdfjs.js`, `shell/panel_pdfjs_worker.js` | [PDF.js](https://mozilla.github.io/pdf.js/) | Apache-2.0 |
 | `shell/panel_sql.js`, `shell/panel_sql.wasm` | [sql.js](https://github.com/sql-js/sql.js), SQLite | MIT, public domain |
-| `shell/diagram.js` | [pele](https://pele.run) | MIT |
+| `shell/diagram.js` | [pele](https://pele.run), [DOMPurify](https://github.com/cure53/DOMPurify) 3.4.17 | MIT; Apache-2.0 or MPL-2.0 |
 | `shell/diagram_math.js` | [KaTeX](https://katex.org) | MIT |
 | `shell/device_view.js` | [three.js](https://threejs.org) | MIT |
 | `shell/panel_locks.js`, `shell/panel_pics.js`, `shell/panel_dmg.js` | noble, saxes, zip.js, tiff, Effect | in each file |

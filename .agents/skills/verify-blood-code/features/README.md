@@ -4,8 +4,8 @@ This directory is the maintained source for verifying user-facing behavior of Bl
 
 ## Baseline preconditions
 
-- Build `dist/blood-code.wasm` from the current checkout (`OUT=dist DB=.db ./tools/build.sh`).
-- Launch `e2e/mock-server.mjs` on an ephemeral localhost port (`--port 0`) serving `dist/`.
+- Build `.out/verify/blood-code.wasm` from the current checkout (`OUT=.out/verify DB=.db ./tools/build.sh`).
+- Launch `e2e/mock-server.mjs` on an ephemeral localhost port (`--port 0`) serving `.out/verify/`.
 - Run `curl -sf "$BASE_URL/e2e/health"` and confirm `"ok": true`, owned `"pid"`, and matching `"wasmBytes"`.
 - Run `./tools/check-all.sh` and confirm 0 static/bridge/lint errors.
 - Never drive `:3773` or any user session not launched by this verification run.
@@ -31,6 +31,6 @@ Each feature file starts with an H1 title and one summary paragraph, followed by
 
 - [Composer & Highlight-to-Cite](./composer-and-cite.md) covers ProseMirror citations with long comments, Cancel cleanup, re-editing, optimistic send refusal rollback, and on-demand reasoning expansion.
 - [Subagent & Large Thread Loading](./subagent-thread-loading.md) covers sub-second opening of a 120-tool running subagent thread with `acceptCompactItemBodies` and zero layout freeze.
-- [Multi-Machine Settings](./multi-machine-settings.md) covers all 26 settings routes, unknown-slug crash safety (`settings/snapshot`), and streaming maintenance cleanup reports.
+- [Multi-Machine Settings](./multi-machine-settings.md) covers all 25 settings routes, unknown-slug crash safety (`settings/snapshot`), and streaming maintenance cleanup reports.
 - [Work Pages & Command Palette](./work-and-panels.md) covers Pull Requests, Issues, Workflows, Agents, Usage, and command palette open/close.
 - [Auth & Prompt Links](./auth-and-prompt-links.md) covers `/new?prompt=` hidden-character stripping, draft replacement guard, and `/connect-agent` OAuth consent surfaces.
