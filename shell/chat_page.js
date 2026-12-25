@@ -51,7 +51,7 @@ customElements.define('x-html-page', class extends HTMLElement {
     const to = new URL(url, baseAt('')); if (this.big) to.searchParams.set('t3-fullscreen', '')
     this.src = url; this.told = this.came = false; this.frame?.remove()
     const f = this.frame = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-forms'); f.allow = 'fullscreen'; f.loading = this.big ? 'eager' : 'lazy'; f.title = this.dataset.title; f.className = 'border-0 scheme-light block size-full' + (this.big ? ' outline-none' : '')
-    f.src = `${to.href.split('#', 1)[0]}#t3-theme=${encodeURIComponent(JSON.stringify(theme))}${this.big ? '' : '&t3-contain-scroll'}`
+    f.src = `${to.href.split('#', 1)[0]}#t3-theme=${encodeURIComponent(JSON.stringify(theme))}&t3-inert-links${this.big ? '' : '&t3-contain-scroll'}`
     f.onload = () => { f.style.colorScheme = theme?.appearance ?? ''; this.came = true; this.whole(); if (this.big && document.activeElement === f) f.contentWindow?.focus(); this.dress(); this.teach() }
     this.append(f); if (this.big) f.focus({ preventScroll: true })
   }

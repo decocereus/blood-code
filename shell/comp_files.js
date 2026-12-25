@@ -49,7 +49,7 @@ const twin = async f => { for (const h of held.values()) if (h.type === f.type &
 export const take = (list, id, source) => { const all = [...list].map(f => { const key = f.key ?? id ?? crypto.randomUUID(); held.set(key, f); stow(key, f); return { key, name: f.name || 'file', mime: f.type, size: f.size, url: /^image\//.test(f.type) ? URL.createObjectURL(f) : '', ...(source ? { source: JSON.stringify(source) } : {}) } }); if (all.length) app.event('menus-held', way(), JSON.stringify(all)) }
 // Pictures that are being made ready, and those of them that were taken out meanwhile.
 const making = new Set()
-export const hold = async list => { list = [...list]; if (!list.length) return; app.event('menus-busy', '', '1'); try { await sorted(list) } finally { app.event('menus-busy', '', '-1') } }
+export const hold = async list => { list = [...list]; if (list.length) await sorted(list) }
 const sorted = async list => {
   const files = [], shots = []; let no = ''
   for (const f of list) {
@@ -58,11 +58,15 @@ const sorted = async list => {
     if (k === 'image' && !f.size) { no = `'${f.name}' could not be read as an image.`; continue }
     const own = as(f, type); (k === 'image' ? shots : files).push(own)
   }
-  const fresh = []; for (const f of files) if (!await twin(f)) fresh.push(f)
-  take(fresh)
-  if (shots.length) {
-    const prep = shots.map(f => ({ f, key: crypto.randomUUID() })); for (const p of prep) making.add(p.key)
+  // Told before anything is waited for: they belong to the message that is open now, in the order they were added.
+  const prep = shots.map(f => ({ f, key: crypto.randomUUID() }))
+  if (prep.length) {
+    for (const p of prep) making.add(p.key)
     app.event('comp-prep', '', JSON.stringify(prep.map(p => ({ key: p.key, name: p.f.name, url: p.f.type === 'image/heic' ? '' : URL.createObjectURL(p.f) }))))
+  }
+  const fresh = []
+  if (files.length) { app.event('menus-busy', '', '1'); try { for (const f of files) if (!await twin(f)) fresh.push(f); take(fresh) } finally { app.event('menus-busy', '', '-1') } }
+  if (prep.length) {
     // One after another, in the order they came, so they also stand in it.
     const done = prep.map(p => shrink(p.f).catch(e => e))
     for (let i = 0; i < prep.length; i++) {

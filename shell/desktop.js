@@ -128,9 +128,6 @@ const say_of = n => { try { return bridge?.[n]?.() } catch (e) { console.warn('d
 const facts = () => { const relay = say_of('getRelayTelemetryEnabled') ?? null; app.event('desk-facts', '', JSON.stringify({ branding: say_of('getAppBranding') ?? null, platform, paste: say_of('getPrimaryPasteEnabled') !== false, relay })); return relay !== null }
 if (bridge && !facts() && bridge.getRelayTelemetryEnabled) { let n = 0; const ask = setInterval(() => { if (facts() || ++n > 24) clearInterval(ask) }, 5000) }
 on('onWindowHiddenStateChange', hidden => app.event('desk-hidden', hidden ? '1' : ''))
-// The token of the server the app runs itself. It goes to whoever signs in there and is never written down, drawn or told to Blood.
-let token
-export const bearer = () => bridge?.getLocalEnvironmentBearerToken ? token ??= bridge.getLocalEnvironmentBearerToken().catch(e => { token = undefined; throw e }) : Promise.resolve(null)
 // While this computer's server still updates its database, the page says how far it is. It is over when that server is ready: only then does the app
 // give a token for it. Nothing to report is no end by itself, as a server that starts anew goes on with its update.
 if (bridge?.getDatabaseMigrationProgress) {

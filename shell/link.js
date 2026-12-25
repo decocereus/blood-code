@@ -195,8 +195,14 @@ export async function machines() {
   for (const m of all) { m.off ??= off().includes(m.id); const open = m.socket; m.socket = async () => { const to = await open(); homes.set(m.id, to); return to } } return all
 }
 // The T3 server that serves this page, signed in to with the browser's own session as T3 Code's page is: a cookie, so nothing is kept here.
-let serving, localBearerToken
-const localBearer = () => { const b = bridge(); return b?.getLocalEnvironmentBearerToken ? localBearerToken ??= b.getLocalEnvironmentBearerToken().catch(() => { localBearerToken = undefined; return null }) : Promise.resolve(null) }
+let serving
+// The app keeps this token and renews it before it ends, so it is asked for every time. One that was taken back is told to the app, which then gets another.
+const localBearer = async http => {
+  const b = bridge(); if (!b?.getLocalEnvironmentBearerToken) return null
+  const token = await b.getLocalEnvironmentBearerToken().catch(() => null); if (!token) return null
+  const s = await fetch(new URL('/api/auth/session', http), { headers: { authorization: 'Bearer ' + token }, credentials: 'omit', signal: AbortSignal.timeout(3000) }).then(r => r.ok ? r.json() : null).catch(() => null)
+  return s?.authenticated === false ? await b.getLocalEnvironmentBearerToken(token).catch(() => null) ?? token : token
+}
 export const served = () => serving ??= (async () => {
   if (bridge() || native() || !/^https?:$/.test(location.protocol)) return
   try {
@@ -229,7 +235,7 @@ async function theirs() {
         about.set(e.id, live); bootstrapEnvs.set(e.id, live.environmentId)
       }
       freshAt = 0
-      const tok = e.id === 'primary' ? (await localBearer()) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
+      const tok = e.id === 'primary' ? (await localBearer(e.httpBaseUrl)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
       return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok)
     } })
   }

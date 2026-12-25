@@ -88,7 +88,7 @@ Object.assign(extra, {
   'set-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('set-from', id, here ? 'server' : 'client') },
   'gpt-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('gpt-from', id, (here && !bridge ? 'server' : bridge ? here ? 'desktop' : 'desktop-far' : 'client') + '\t' + location.href) },
   'auth-open': v => { try { if (bridge?.openExternal) bridge.openExternal(v).catch(() => app.event('auth-failed', 'open')); else window.open(v, '_blank', 'noreferrer') } catch { app.event('auth-failed', 'open') } },
-  'auth-copy': async v => { try { await navigator.clipboard.writeText(v) } catch { app.event('auth-failed', 'copy') } },
+  'auth-copy': async v => { try { await navigator.clipboard.writeText(v); app.event('auth-copied', '1'); setTimeout(() => app.event('auth-copied', ''), 2000) } catch { app.event('auth-failed', 'copy') } },
   'gpt-id': name => answer('gpt-id', 'codex_' + crypto.randomUUID(), name),
   'gpt-open': async v => { const [id, flow, url] = v.split('\t'); try { if (!bridge?.receiveProviderAuthCallback) return void window.open(url, '_blank', 'noreferrer'); const back = await bridge.receiveProviderAuthCallback(url); app.event('gpt-back', id + '\t' + flow, back) } catch { app.event('gpt-failed') } },
   'set-open': v => window.open(v, '_blank', 'noreferrer'),
