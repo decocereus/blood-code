@@ -75,6 +75,8 @@ Often several agents work in one checkout.
 - Use a compiler store and an output folder of your own, or commands refuse each other: `blood --db .db-<name> check`, `blood --db .db-<name> test`, `OUT=.out/<name> DB=.db-<name> ./tools/build.sh`.
 - `dist/` may be in use by a running T3 Code. Build somewhere else with `OUT=` and copy it over, `index.html` last.
 - Commit or push only when you were asked to.
+- Never wait with `sleep`, or with a loop around `pgrep`, `grep` or `tail`. Start a full test run, a build or a benchmark as a background task of your own tool, go on with what does not need it, and read the output when you are told that it ended. With nothing else to do, run the command itself in the foreground: it comes back the moment it is done.
+- Send long output to a file (`> .out/<name>.log 2>&1`) and read that, not through `| tail` or `| grep`: a second question about the same run then needs no second run.
 - Nothing personal in the repository: no captured threads, machine names, paths, addresses or tokens. Keep those in `.lab/`, which Git ignores.
 
 ## What went wrong before
