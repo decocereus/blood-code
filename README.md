@@ -115,9 +115,9 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 - New T3 Code server features may take time to reach Blood Code.
 - Release builds take about a minute because Blood 0.0.19 links the entire program on each build.
 
-## Contributing
+## Bug reports
 
-To share a change or report a bug, see [Contributing](CONTRIBUTING.md). The [developer guide](AGENTS.md) covers the codebase and project conventions.
+[Bug reports](https://github.com/decocereus/blood-code/issues/new) are welcome. We don’t accept pull requests. See the [reporting guidelines](CONTRIBUTING.md) for what to include.
 
 ## License
 
