@@ -132,7 +132,7 @@ priv fn host_miss(status: i64, b: str, via: str, bound: bool) -> Miss {
         "EnvironmentRequestInvalidError" => miss(true, "configuration", "server", "", "The environment rejected the authentication request."),
         "EnvironmentResourceNotFoundError" => miss(true, "configuration", "server", "", "The environment endpoint could not be found."),
         "EnvironmentConnectApprovalPendingError" => miss(false, "approval-pending", "server", "approval_pending", "This device is waiting for approval on the host."),
-        "EnvironmentInternalError" => miss(false, "remote-unavailable", "server", "", "The environment could not authorize the connection."),
+        "EnvironmentInternalError" => { let m = miss(false, "remote-unavailable", "server", "server_error", "The environment could not authorize the connection."); m.http = 500; m },
         _ => { let m = miss(false, "remote-unavailable", "server", "", "The environment returned an unexpected HTTP $status."); m.http = status; m },
     }
 }
@@ -147,7 +147,7 @@ pub fn miss_of(raw: str, name: str) -> Miss {
     let status = json_i64(raw, "status")
     let said = json_text(raw, "detail")
     let m = match step {
-        "device" => if kind == "session" { miss(false, "session-pending", "device", "", "Sign in to T3 Connect to connect this environment.") } else { miss(true, if kind.is_empty() { "authentication" } else { kind }, "device", "", said) },
+        "device" => if kind == "session" { if json_at(raw, "late") == "true" { miss(false, "session-pending", "device", "sign_in_missing", "The T3 Connect sign-in did not load.") } else { miss(false, "session-pending", "device", "", "Waiting for the T3 Connect sign-in to load.") } } else { miss(true, if kind.is_empty() { "authentication" } else { kind }, "device", "", said) },
         "relay" => if status > 0 { relay_miss(status, body) } else {
             let rd = relay_diag_detail(kind, raw)
             if !rd.is_empty() {
@@ -192,11 +192,14 @@ pub struct Diagnosis { headline: str, retry: i64, hops: Vec<Hop>, steps: Vec<str
 
 priv fn blames(m: Miss) -> bool { m.reason == "network" || m.reason == "transport" || m.reason == "timeout" }
 
+/// The T3 Connect sign-in never came. Asking again is no use then, loading the page again is.
+pub fn Miss.unsigned(m: Miss) -> bool { m.cause == "sign_in_missing" }
+
 /// Where it stopped and why. The hop is a guess when the failure names none.
 priv fn conn_found(offline: bool, m: Miss) -> (str, str, bool) {
     if offline { return ("device", "offline", false) }
     if m.held && m.update { return ("server", "outdated", false) }
-    if m.reason == "session-pending" { return ("device", "session_pending", false) }
+    if m.reason == "session-pending" { return ("device", if m.unsigned() { m.cause.clone() } else { "session_pending" }, false) }
     if !m.hop.is_empty() { return (m.hop.clone(), m.cause.clone(), false) }
     (if (blames(m) || m.reason.is_empty()) && m.via == "relay" { "tunnel" } else { "server" }, "", true)
 }
@@ -205,6 +208,8 @@ priv fn headline(h: str, hop: str, cause: str, m: Miss) -> str {
     match cause {
         "offline" => { return "This device is offline" },
         "session_pending" => { return "This device is still loading its T3 Connect sign-in" },
+        "sign_in_missing" => { return "This device's T3 Connect sign-in did not load" },
+        "server_error" => { return "T3 Code on $h returned an error" },
         "approval_pending" => { return "$h is waiting for someone to approve this device" },
         "outdated" => { return "$h runs an older T3 Code" },
         "clock_skew" => { return "This device's clock is off" },
@@ -241,6 +246,8 @@ priv fn steps_for(h: str, hop: str, cause: str, m: Miss, relay: bool) -> Vec<str
     match cause {
         "offline" => { return ["Connect this device to the internet. T3 Code reconnects on its own."] },
         "session_pending" => { return ["Wait a moment. T3 Code retries on its own.", "If it keeps waiting, reload or restart T3 Code on this device."] },
+        "sign_in_missing" => { return ["Reload or restart T3 Code on this device.", "If it still does not load, sign in to T3 Connect again in Settings."] },
+        "server_error" => { return ["Retry. If it keeps failing, restart T3 Code on $h.", "If that doesn't help, copy the diagnostics and check T3 Code's log on $h for the trace ID."] },
         "approval_pending" => { return ["On a device already connected to $h, open Settings > Sharing & access and approve ${if m.code.is_empty() { "this device" } else { "the device showing ${m.code}" }}.", "Or run `t3 auth connect-device approve ${if m.code.is_empty() { "<code>" } else { m.code.clone() }}` on $h."] },
         "outdated" => { return ["Update T3 Code on $h."] },
         "clock_skew" => { return ["Turn on automatic date and time on this device and on $h, then retry."] },
@@ -275,6 +282,7 @@ priv fn help_for(hop: str, cause: str, m: Miss) -> str {
         "outdated" => "the-host-runs-an-older-t3-code",
         "clock_skew" => "the-clock-is-off",
         "relay_error" => "t3-connect-returned-an-error",
+        "server_error" => "t3-code-on-the-host-returned-an-error",
         "released" => "the-hosts-tunnel-is-offline",
         "tunnel_down" => "the-hosts-tunnel-is-offline",
         "tunnel_pending" => "the-hosts-tunnel-is-offline",
@@ -304,7 +312,7 @@ pub fn diagnose(c: Conn, offline: bool, h: str) -> Option<Diagnosis> {
     let facts: Vec<(str, str)> = []
     let add: Vec<(str, str)> = [("Cause", if cause.is_empty() { m.reason.clone() } else { cause.clone() }), ("HTTP status", if m.http > 0 { "${m.http}" } else { "" }), ("Attempts", if c.attempt > 0 { "${c.attempt}" } else { "" }), ("Next retry", if c.retry_at > 0 { iso(c.retry_at) } else { "" }), ("Route", if relay { "T3 Connect" } else { "Direct" }), ("App version", "Blood Code"), ("Host version", c.server.clone()), ("Error", m.detail.clone()), ("Trace ID", m.trace.clone())]
     for (k, v) in add { if !v.is_empty() { facts.push((k.clone(), v.clone())) } }
-    .Some(Diagnosis { headline: headline(h, hop, cause, m), retry: if c.phase == "backoff" || (c.phase == "connecting" && c.failed) { c.attempt } else { 0 }, hops, steps: steps_for(h, hop, cause, m, relay), facts, more: if relay || cause == "session_pending" { "$HELP${help_for(hop, cause, m)}" } else { "" } })
+    .Some(Diagnosis { headline: headline(h, hop, cause, m), retry: if c.phase == "backoff" || (c.phase == "connecting" && c.failed) { c.attempt } else { 0 }, hops, steps: steps_for(h, hop, cause, m, relay), facts, more: if relay || cause == "session_pending" || m.unsigned() && cause == m.cause { "$HELP${help_for(hop, cause, m)}" } else { "" } })
 }
 
 /// One plain text for a report.
@@ -461,10 +469,11 @@ pub fn App.v_conn(s: App) -> str {
     let again = !s.connect.offline && c.phase != "blocked"
     if again && !approve && s.now - c.since < 2000 { return "" }
     let name = esc(s.machine_name(id))
-    let title = if approve { "$name is waiting to approve this device" } else if again { "$name is reconnecting" } else { "$name is offline" }
-    let about = if approve { c.miss.detail.clone() } else if diagnose(c, s.connect.offline, s.machine_name(id)) is .Some(d) { d.headline.clone() } else if c.failed { c.miss.detail.clone() } else { "" }
+    let gone = c.failed && !s.connect.offline && c.miss.unsigned()
+    let title = if approve { "$name is waiting to approve this device" } else if gone { "T3 Connect sign-in did not load" } else if again { "$name is reconnecting" } else { "$name is offline" }
+    let about = if approve { c.miss.detail.clone() } else if gone { "Reload to reconnect ${s.machine_name(id)}." } else if diagnose(c, s.connect.offline, s.machine_name(id)) is .Some(d) { d.headline.clone() } else if c.failed { c.miss.detail.clone() } else { "" }
     let off = c.away > 0 && s.now - c.away >= 20000 && !s.machine_local(id)
-    let acts = "${if off { v_button("ghost:xs", "conn-drop", id, "title=\"Hide this server's threads. Switch it on again in Environments.\"", "Disconnect server") } else { "" }}${v_button("ghost:xs", "conn-retry", id, if c.phase == "connecting" && !c.failed { "disabled=\"\"" } else { "" }, if again { "Retry now" } else { "Reconnect" })}"
+    let acts = "${if off { v_button("ghost:xs", "conn-drop", id, "title=\"Hide this server's threads. Switch it on again in Environments.\"", "Disconnect server") } else { "" }}${if gone { v_button("ghost:xs", "acct-again", "", "", "Reload") } else { v_button("ghost:xs", "conn-retry", id, if c.phase == "connecting" && !c.failed { "disabled=\"\"" } else { "" }, if again { "Retry now" } else { "Reconnect" }) }}"
     v_banner(if c.phase == "blocked" && c.miss.reason != "unsupported" { "error" } else { "warning" }, icon("wifi-off", ""), title, about, acts)
 }
 
@@ -509,7 +518,7 @@ pub fn App.v_conn_failure(s: App, id: str) -> str {
     let facts = ""
     for (k, v) in d.facts { facts.push("<div class=\"contents\"><dt>$k</dt><dd class=\"break-all text-foreground\">${esc(v)}</dd></div>") }
     let more = if d.more.is_empty() { "" } else { "<a href=\"${esc(d.more)}\" target=\"_blank\" rel=\"noreferrer\" class=\"text-muted-foreground underline underline-offset-2 hover:text-foreground\">More info</a>" }
-    "$head<div class=\"mt-2 grid gap-3 border-t border-border/50 pt-2 text-xs\"><ol class=\"grid gap-0.5\">$hops</ol><div><p class=\"font-medium text-foreground\">What to try</p><ol class=\"list-decimal pl-4 text-muted-foreground\">$steps</ol>$more</div><dl class=\"grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 font-mono text-muted-foreground\">$facts</dl><div class=\"flex flex-wrap gap-2\">${v_button("outline:xs", "conn-retry", id, "", "Retry now")}${v_button("outline:xs", "conn-copy", id, "", "Copy diagnostics")}</div></div>"
+    "$head<div class=\"mt-2 grid gap-3 border-t border-border/50 pt-2 text-xs\"><ol class=\"grid gap-0.5\">$hops</ol><div><p class=\"font-medium text-foreground\">What to try</p><ol class=\"list-decimal pl-4 text-muted-foreground\">$steps</ol>$more</div><dl class=\"grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 font-mono text-muted-foreground\">$facts</dl><div class=\"flex flex-wrap gap-2\">${if c.miss.unsigned() { v_button("outline:xs", "acct-again", "", "", "Reload") } else { v_button("outline:xs", "conn-retry", id, "", "Retry now") }}${v_button("outline:xs", "conn-copy", id, "", "Copy diagnostics")}</div></div>"
 }
 
 /// Says why a machine dropped, once per stall, when it reports one on connecting.

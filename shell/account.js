@@ -81,11 +81,13 @@ async function session() {
   for (let n = 0; n < 3; n++) {
     reading ??= clerk.session ? clerk.session.getToken({ template: place.template, skipCache: true }) : Promise.resolve(null); const mine = reading
     try { held = await late(mine, 4000, () => 'late') } catch (e) { if (e === 'late') continue; throw wrong('relay', { kind: 'network', detail: 'Could not obtain the T3 Connect session token.' }) } finally { if (reading === mine) reading = undefined }
-    if (!held) throw wrong('device', { kind: 'session' }); return held
+    if (!held) throw absent(); return held
   }
   throw wrong('relay', { kind: 'timeout', detail: 'Timed out obtaining the T3 Connect session token.' })
 }
-const ready = async () => { for (let n = 0; state === 'loading' && n < 100; n++) await wait(100); if (state !== 'in') throw wrong('device', { kind: 'session' }) }
+// Half a minute after the start a sign-in that is still not there does not come by itself: only loading the page again helps.
+const absent = () => wrong('device', { kind: 'session', late: performance.now() > 3e4 })
+const ready = async () => { for (let n = 0; state === 'loading' && n < 100; n++) await wait(100); if (state !== 'in') throw absent() }
 const call = (path, method, headers, body, form) => ask('relay', place.url + path, { method, signal: AbortSignal.timeout(10000), headers: { ...headers, ...(body ? { 'content-type': 'application/json' } : {}) }, body: form ? new URLSearchParams(form) : body && JSON.stringify(body) })
 const tokens = [], ACCESS = 'urn:ietf:params:oauth:token-type:access_token'
 async function scoped(scopes) {

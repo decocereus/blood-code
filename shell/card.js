@@ -4,12 +4,23 @@ const app = window.bloodCode, card = () => document.querySelector('[data-thread-
 // Lists that grow scroll inside the card. Counted, they would fold the rest away as soon as the reader asks for more.
 const LISTS = '[data-card=Lineage],[data-card="Side chats"],[data-card=Automations],[data-thread-details-pr-list],[data-thread-details-issue-list],[data-thread-details-server-overflow],[data-thread-details-repository-overflow],[data-thread-details-task-list]'
 const CARD_HOST = '[data-thread-details-card],[data-r=aside],[data-r=layer]'
+// In a low window where the thread runs stays too, below the fold. Counted, it would push the rest out.
+const KEPT = ['environment', 'workspace'], blockOf = b => b.dataset.threadDetailsBlockId
+const kept = c => {
+  const units = new Set(); let high = 0
+  for (const b of c.querySelectorAll(KEPT.map(k => `[data-thread-details-block-id=${k}]`).join())) {
+    const u = b.closest('[data-thread-details-unit]'); if (u && units.has(u)) continue
+    if (u && ![...u.querySelectorAll('[data-thread-details-block-id]')].some(x => !KEPT.includes(blockOf(x)) && x.offsetHeight)) { units.add(u); high += u.offsetHeight } else high += b.offsetHeight
+  }
+  return high
+}
 let told = ''
 const measure = () => {
   const c = card(), all = c?.querySelector('[data-card-key]'), body = c?.querySelector('[data-slot=scroll-area-viewport]>div')
   if (!all || !body) { if (seen) { sizes.unobserve(seen); seen = undefined } return }
   if (body !== seen) { if (seen) sizes.unobserve(seen); sizes.observe(seen = body) }
   let high = body.offsetHeight + c.offsetHeight - c.clientHeight; for (const l of c.querySelectorAll(LISTS)) high -= l.offsetHeight
+  if (all.dataset.cardFit === 'compact') high = Math.max(0, high - kept(c))
   const room = Math.round(parseFloat(getComputedStyle(c).maxHeight)) || innerHeight, now = `${all.dataset.cardKey}\n${all.dataset.cardFit} ${high} ${room}`
   if (now !== told) { told = now; app.event('talk-card-fit', all.dataset.cardKey, `${all.dataset.cardFit} ${high} ${room}`) }
 }

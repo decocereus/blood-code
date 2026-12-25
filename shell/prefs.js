@@ -42,10 +42,13 @@ const modes = () => {
   }
   if (wantsAudio && (bridge || navigator.userActivation?.isActive)) wake()
 }
-// Notes of the system, one for each thread, gone once the reader is back.
-const out = new Map()
-const badge = () => bridge?.setNotificationBadge?.({ count: out.size, image: null })?.catch?.(() => { })
-const clear = () => { for (const n of out.values()) n.close(); if (out.size) { out.clear(); badge() } }
+// Notes of the system, one for each thread, gone once the reader is back. macOS may give the window its focus before the note is
+// on the screen. Taken back then it stays as an empty note that opens nothing, so there only its count goes and the note stays.
+const out = new Map(), counted = new Set(), mac = (() => { try { return bridge?.getClientPlatform?.() === 'darwin' } catch { return false } })(); let nth = 0
+const badge = () => bridge?.setNotificationBadge?.({ count: counted.size, image: null })?.catch?.(() => { })
+const forget = (key, n) => { if (out.get(key) !== n) return; out.delete(key); if (counted.delete(key)) badge() }
+const clear = () => { if (!mac) { for (const n of out.values()) n.close(); out.clear() } if (counted.size) { counted.clear(); badge() } }
+const retire = key => { const n = out.get(key); if (n) { n.close(); forget(key, n) } }
 addEventListener('focus', clear); bridge?.onNotificationBadgeClear?.(clear)
 const go = n => { n.go ? app.event(n.go, n.goId || n.id) : n.act && n.act[0] !== '<' ? app.event(n.act, n.id) : n.place ? app.event('fleet-open', `${n.place}/${n.id}`) : app.event('open', n.id) }
 // Notes in the page: the newest in front, the others behind it, all of them side by side while the pointer is on them.
@@ -68,10 +71,11 @@ extra.note = v => {
   if (loud(n.mode)) ring(n.kind === 'completion' ? 'done' : 'input')
   if (here) { if (n.in && !n.here) show(n); return }
   if (!seen(n.mode) || typeof Notification === 'undefined' || Notification.permission !== 'granted') return
-  try { const key = `${n.place}/${n.id}`, o = new Notification(n.title, { body: n.text, tag: key, silent: true }); out.get(key)?.close(); out.set(key, o); badge(); o.addEventListener('click', () => { o.close(); window.focus(); bridge?.revealWindow?.()?.catch?.(() => { }); go(n) }) } catch { }
+  try { const key = `${n.place}/${n.id}`, tag = mac || /win/i.test(navigator.platform) ? `${key}-${nth += 1}` : key, o = new Notification(n.title, { body: n.text, tag, silent: true }); out.get(key)?.close(); out.set(key, o); counted.add(key); badge(); if (mac) o.addEventListener('close', () => forget(key, o)); o.addEventListener('click', () => { o.close(); forget(key, o); window.focus(); bridge?.revealWindow?.()?.catch?.(() => { }); go(n) }) } catch { }
 }
-// The note of a thread goes once that thread is open.
-const here = extra.here; extra.here = id => { here(id); for (const n of notes) if (!n.place && n.id === id) drop(n) }
+// The note of a thread goes once that thread is open, or was read somewhere else.
+const here = extra.here; extra.here = id => { here(id); if (!id) return; for (const n of notes) if (!n.place && n.id === id) drop(n); for (const key of [...out.keys()]) if (!counted.has(key) && key.endsWith('/' + id)) retire(key) }
+extra['note-read'] = v => { const cut = v.indexOf('\n'); if (v.slice(0, cut) && document.hasFocus()) return; retire(v.slice(cut + 1)) }
 // What a screen reader hears: one place for the state of the thread, one for messages and steps. A step waits until what came before it was read.
 const spot = () => { const e = document.createElement('div'); e.className = 'sr-only'; e.setAttribute('aria-live', 'polite'); document.body.append(e); return e }
 const heard = spot(), also = spot(); let calm = 0, later

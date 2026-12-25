@@ -47,25 +47,28 @@ const show = () => {
   c.firstChild.classList.toggle('opacity-100', k >= 1); c.firstChild.classList.toggle('opacity-40', k < 1)
 }
 const hide = () => { const c = disc?.firstChild; if (!c || c.style.opacity === '0') return; c.classList.add('transition-[opacity,transform]', 'duration-200', 'ease-out'); c.style.opacity = 0; c.style.transform = `translateX(${disc.way === 'back' ? -100 : 100}%)` }
-const lift = () => { if (g?.way && g.far >= FAR) app.event('desk-menu', 'navigation.' + g.way); g = { no: true }; hide() }
+// A mouse wheel turned sideways counts whole notches, 120 each and less where the page is enlarged. Fingers rarely stay on those numbers.
+const notch = e => { const one = 120 / ((() => { try { return bridge?.getWindowZoomFactor?.() } catch { } })() || 1), d = [e.wheelDeltaX || 0, e.wheelDeltaY || 0], n = d.map(v => Math.round(v / one)); return n.some(Boolean) && d.every((v, i) => Math.abs(v - n[i] * one) < 1.5) }
+const lift = () => { if (g?.way && !g.wheel && g.far >= FAR) app.event('desk-menu', 'navigation.' + g.way); g = { no: true }; hide() }
 const can = way => { const n = window.navigation; return !n || (way === 'back' ? n.canGoBack : n.canGoForward) }
 if (/mac/i.test(navigator.platform)) {
   on('onTrackpadScrollBegin', () => { if (g?.no) g = null }); on('onTrackpadScrollEnd', () => { if (g?.way) lift(); g = null })
   if (bridge?.onTrackpadScrollBegin) addEventListener('wheel', e => {
     if (e.shiftKey) { if (g?.way) hide(); g = { no: true }; return }
-    g ??= e.ctrlKey || e.deltaMode ? { no: true } : { path: e.composedPath(), y: e.clientY, x: 0, v: 0 }
+    g ??= e.ctrlKey || e.deltaMode ? { no: true } : { path: e.composedPath(), y: e.clientY, x: 0, v: 0, wheel: true }
     if (g.no) return
+    if (g.wheel && (e.deltaX || e.deltaY) && !notch(e)) g.wheel = false
     if (!g.way) {
       g.x += e.deltaX; g.v += e.deltaY; const x = Math.abs(g.x), v = Math.abs(g.v); if (x + v < LOCK) return
       const path = [...g.path, ...e.composedPath()], way = g.x < 0 ? 'back' : 'forward'
       if (x <= v || upright(x, v) || path.some(n => n instanceof Element && n.matches(OUTSIDE)) || slides(path) || !can(way)) { g = { no: true }; return }
-      g = { way, far: x, d: [], x, v, y: g.y, box: find('[data-slot=sidebar-inset]')?.getBoundingClientRect() ?? { left: 0, top: 0, width: innerWidth, height: innerHeight } }
+      g = { way, wheel: g.wheel, far: x, d: [], x, v, y: g.y, box: find('[data-slot=sidebar-inset]')?.getBoundingClientRect() ?? { left: 0, top: 0, width: innerWidth, height: innerHeight } }
     } else {
       const d = g.way === 'back' ? -e.deltaX : e.deltaX; if (!e.deltaX && !e.deltaY) return lift()
       g.x += Math.abs(e.deltaX); g.v += Math.abs(e.deltaY); if (upright(g.x, g.v)) { g = { no: true }; return hide() }
       g.d = [...g.d.slice(1 - TAIL), d]; if (coasts(g.d)) return lift(); g.far = Math.max(0, g.far + d)
     }
-    show()
+    if (!g.wheel) show()
   }, { capture: true, passive: true })
 }
 

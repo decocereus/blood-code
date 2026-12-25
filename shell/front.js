@@ -118,6 +118,9 @@ function startArm(gen) {
   schedule()
 }
 
+// The code the machine's owner compares, while they have not let this device in yet.
+const pendingCode = body => body?._tag === 'EnvironmentConnectApprovalPendingError' && typeof body.verificationCode === 'string' ? body.verificationCode : ''
+
 async function parseApprovalResponse(resp) {
   let body = null
   try { body = await resp.json() } catch { }
@@ -128,7 +131,7 @@ async function parseApprovalResponse(resp) {
     return { kind: 'details', details: { ...body, redirectHost } }
   }
   const msg = body && typeof body.message === 'string' && body.message.trim() ? body.message : UNREACHABLE
-  return { kind: 'refused', message: msg }
+  return { kind: 'refused', message: msg, code: pendingCode(body) }
 }
 
 async function callPrimaryOAuth(pathSuffix, payload) {
@@ -160,7 +163,7 @@ async function exchangeEnvDpopToken(httpBaseUrl, bootstrapCredential) {
     }),
     signal: AbortSignal.timeout(10000),
   })
-  if (!resp.ok) throw new Error(CONNECT_UNAVAILABLE)
+  if (!resp.ok) throw Object.assign(new Error(CONNECT_UNAVAILABLE), { code: pendingCode(await resp.json().catch(() => null)) })
   const data = await resp.json()
   if (!data?.access_token) throw new Error(CONNECT_UNAVAILABLE)
   return data.access_token
@@ -171,6 +174,7 @@ let cachedConnectAuth = null
 let activeBloodGen = 0
 
 async function callConnectOAuth(gen, environmentId, pathSuffix, payload, retryOnMissingCsrf = false) {
+  let label = ''
   try {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (gen !== activeBloodGen) return null
@@ -178,6 +182,7 @@ async function callConnectOAuth(gen, environmentId, pathSuffix, payload, retryOn
         const minted = await acct.mint(environmentId)
         if (gen !== activeBloodGen) return null
         const httpBaseUrl = minted?.endpoint?.httpBaseUrl
+        label = minted?.label ?? ''
         if (!httpBaseUrl || !minted?.credential) return { kind: 'error', message: CONNECT_UNAVAILABLE }
         const accessToken = await exchangeEnvDpopToken(httpBaseUrl, minted.credential)
         if (gen !== activeBloodGen) return null
@@ -221,8 +226,8 @@ async function callConnectOAuth(gen, environmentId, pathSuffix, payload, retryOn
       }
     }
     return { kind: 'error', message: CONNECT_UNAVAILABLE }
-  } catch {
-    return { kind: 'error', message: CONNECT_UNAVAILABLE }
+  } catch (e) {
+    return { kind: 'error', message: e?.code ? '' : CONNECT_UNAVAILABLE, code: e?.code || '', environmentLabel: label }
   }
 }
 

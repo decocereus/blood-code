@@ -18,7 +18,7 @@ pub struct Live {
     helpers: Map<str, i64>
 }
 
-pub struct Heard { asks: str, done: i64, quiet: bool, stopped: bool }
+pub struct Heard { asks: str, done: i64, read: i64, quiet: bool, stopped: bool }
 
 pub fn Live.new() -> Live {
     Live { acts: Effect.new(), aloud: Aloud.new(), hours: [], date: "", dated: "", unpin_asks: false, tools: "showAll", effort: "", title_status: false, quiet_title: false, notes: "off", notes_in: true, notes_need: false, working: false, tint: false, folders: false, two_lines: false, sorted: "manual", row: RowPlan.usual(), said: "", title: "", heard: Map.new(), helpers: Map.new() }
@@ -154,22 +154,27 @@ pub fn App.live_paint(mut s: App) {
 /// Compares a thread with what was last heard of it and tells what is new: `c` is the thread or the change of it.
 pub fn App.live_heard(mut s: App, place: str, t: Thread, c: std.json.Cursor) fails { std.json.Bad } {
     if place.is_empty() { if c.opt_field("runningSubagentCount")? is .Some(n) { s.pages.settings.live.helpers.insert(t.id.clone(), n.as_i64()?); s.list_near(t.id) } }
-    if t.relation == "subagent" || t.relation == "side" { return }
+    if t.relation == "subagent" { return }
+    let side = t.relation == "side"
     let w: view Live = s.pages.settings.live
     // Keep a baseline even with every cue disabled. Otherwise the first change
     // after enabling sound looks like the initial snapshot and is lost.
     let notices = w.notes != "off" || w.notes_in
     let key = "$place/${t.id}"
     let known = w.heard.get_view(key) is .Some(_)
-    let was = w.heard.get(key) ?? Heard { asks: "", done: 0, quiet: false, stopped: false }
+    let was = w.heard.get(key) ?? Heard { asks: "", done: 0, read: 0, quiet: false, stopped: false }
+    // One that rests when it is first seen has nothing to tell. It is followed from its next turn on.
+    if side && !known && t.rests() { return }
     let failed = t.status == "failed" || t.status == "error"
-    let asks = if !t.request.is_empty() { "${if t.request == "user_input" { "input" } else { "approval" }}:${t.word.ask}" } else if failed { "failed:${t.finished}" } else { "" }
-    let next = Heard { asks: asks.clone(), done: if t.status == "completed" { t.finished } else { 0 }, quiet: c.bool_or("latestRunQuiet", was.quiet)?, stopped: c.bool_or("latestRunStopRequested", was.stopped)? }
+    // What a side chat asks is told by the thread it stands beside.
+    let asks = if !t.request.is_empty() && !side { "${if t.request == "user_input" { "input" } else { "approval" }}:${t.word.ask}" } else if failed { "failed:${t.finished}" } else { "" }
+    let next = Heard { asks: asks.clone(), done: if t.status == "completed" { t.finished } else { 0 }, read: t.visited, quiet: c.bool_or("latestRunQuiet", was.quiet)?, stopped: c.bool_or("latestRunStopRequested", was.stopped)? }
     let done = next.done
     let silent = next.quiet || next.stopped || t.archived || t.snoozed_until > s.now
     if done < was.done { next.done = was.done }
     s.pages.settings.live.heard.insert(key, move next)
     if !known || t.archived || !notices { return }
+    if t.visited > was.read { s.dom.tell('J', "note-read", "${if s.live_shown(place, t) { "1" } else { "" }}\n$place/${t.id}") }
     let limit = t.word.error.contains("usage limit")
     if !asks.is_empty() && asks != was.asks {
         let kind: str = asks[0..asks.find(":") ?? 0].clone()
@@ -177,11 +182,30 @@ pub fn App.live_heard(mut s: App, place: str, t: Thread, c: std.json.Cursor) fai
     } else if done > was.done && !silent && t.visited < done { s.live_note("completion", "done", place, t) }
 }
 
+/// Nothing works in it or waits, and nothing that goes on holds its answer back.
+priv fn Thread.rests(t: Thread) -> bool { t.pending.is_empty() && (t.status.is_empty() || one_of("idle completed failed error interrupted cancelled rolled_back", t.status)) }
+
+/// Whether this window shows it: as the open thread, or as the tab in front beside it.
+priv fn App.live_shown(s: App, place: str, t: Thread) -> bool {
+    if !place.is_empty() || s.lk_on() || s.pop_here() { return false }
+    t.id == s.open || (t.relation == "side" && t.parent == s.open && s.panel_tab() == "chat:${t.id}")
+}
+
+/// Opens a side chat where it belongs: as a tab beside its thread. A thread in a window of its own has no such tab.
+pub fn App.live_side(mut s: App, id: str) {
+    let at = s.thread_at(id)
+    let up = if at == std.u64.MAX { "" } else { s.threads[at].parent.clone() }
+    if up.is_empty() || s.desk.pop.list.contains(thread_box_key(if s.threads[at].host.is_empty() { s.seat_env_here() } else { s.threads[at].host.clone() }, up)) { s.select(id); return }
+    if s.open == up && !s.lk_on() { s.page_off() } else { s.select(up) }
+    if s.open == up { s.panel_show("chat:$id") }
+}
+
 /// Sound, a note in the page or one of the system. The browser decides between the last two: it knows whether it is looked at.
 pub fn App.live_note(mut s: App, kind: str, state: str, place: str, t: Thread) {
     let note_env = if place.is_empty() { s.seat_env_here() } else { place.clone() }
     let note_key = thread_box_key(note_env, t.id)
-    if s.pop_is() || (!t.id.is_empty() && s.desk.pop.front == note_key) { return }
+    // A chat in a frame beside this one hears the same news as the window around it.
+    if s.panel.alone || s.pop_is() || (!t.id.is_empty() && s.desk.pop.front == note_key) { return }
     let w: view Live = s.pages.settings.live
     let (title, mark, tone) = match state {
         "approval" => ("Approval needed", "shield-question-mark", "text-warning-foreground"),
@@ -192,11 +216,11 @@ pub fn App.live_note(mut s: App, kind: str, state: str, place: str, t: Thread) {
     }
     let muted = kind == "completion" && w.notes_need
     let mode = if muted { "off" } else { w.notes.clone() }
-    let here = place.is_empty() && !s.lk_on() && t.id == s.open && !s.pop_here()
+    let here = s.live_shown(place, t)
     let popped = s.desk.pop.list.contains(note_key)
     let body = "<div class=\"flex min-w-0 flex-1 gap-2\"><div class=\"[&_svg]:pointer-events-none [&_svg]:shrink-0 [&>svg]:h-lh\" data-slot=\"toast-icon\">${icon(mark, "size-4 $tone")}</div><div class=\"flex min-w-0 flex-1 flex-col gap-0.5\"><h2 class=\"min-w-0 wrap-break-word font-medium\" data-slot=\"toast-title\">${esc(title)}</h2><p class=\"min-w-0 select-text wrap-break-word text-muted-foreground\" data-slot=\"toast-description\">${esc(t.title)}</p></div></div>"
     let act = v_button("default:xs", "live-open", "", "", "Open thread")
-    s.dom.tell('J', if s.desk.pop.front.is_empty() { "note" } else { "pop-note" }, "{${if popped { "\"go\":\"pop-go\",\"goId\":${quote(note_key)}," } else { "" }}\"kind\":\"$kind\",\"mode\":${quote(mode)},\"in\":${w.notes_in},\"here\":$here,\"place\":${quote(place)},\"id\":${quote(t.id)},\"title\":${quote(title)},\"text\":${quote(t.title)},\"body\":${quote(body)},\"act\":${quote(act)},\"close\":${quote(icon("x", "size-3"))}}")
+    s.dom.tell('J', if s.desk.pop.front.is_empty() { "note" } else { "pop-note" }, "{${if popped { "\"go\":\"pop-go\",\"goId\":${quote(note_key)}," } else if t.relation == "side" { "\"go\":\"live-side\"," } else { "" }}\"kind\":\"$kind\",\"mode\":${quote(mode)},\"in\":${w.notes_in},\"here\":$here,\"place\":${quote(place)},\"id\":${quote(t.id)},\"title\":${quote(title)},\"text\":${quote(t.title)},\"body\":${quote(body)},\"act\":${quote(act)},\"close\":${quote(icon("x", "size-3"))}}")
 }
 
 /// News of another machine's list: it takes the news, and what is new in it is told like that of this one.
