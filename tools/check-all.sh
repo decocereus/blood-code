@@ -14,6 +14,7 @@ echo "==> 3. Blood architectural & performance linter"
 node tools/blood-lint.mjs
 node tools/icons.mjs --check
 node tools/has.mjs --check
+node tools/any_list.mjs --check
 echo "==> 4. Blood type & ownership check"
 blood --db .db check
 echo "ALL STATIC GATES PASSED."
