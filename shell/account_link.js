@@ -4,9 +4,9 @@ import { pinned } from './link.js'
 import { account, place, relay, skip } from './account.js'
 const tell = (name, id, v) => setTimeout(() => window.bloodCode.event(name, id, typeof v === 'string' ? v : JSON.stringify(v)))
 // A refusal of the machine reads "<what failed>: <what it said>".
-const asker = go => async (what, path, body, method = 'POST') => {
-  let r; try { r = await go(path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body && JSON.stringify(body), signal: AbortSignal.timeout(60000) }) } catch { throw { said: what + '.' } }
-  const v = await r.json().catch(() => undefined); if (!r.ok) throw { said: v?.message ? `${what}: ${v.message}` : what + '.', trace: v?.traceId }; return v
+const asker = go => async (what, path, body, method = 'POST', ms = 60000) => {
+  let r; try { r = await go(path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body && JSON.stringify(body), signal: AbortSignal.timeout(ms) }) } catch { throw { said: what + '.', lost: true } }
+  const v = await r.json().catch(() => undefined); if (!r.ok) throw { said: v?.message ? `${what}: ${v.message}` : what + '.', trace: v?.traceId, lost: !v?.message }; return v
 }
 const ours = async (what, method, path, body) => { try { return await relay(method, path, body) } catch (e) { throw { what, why: e.why ?? { detail: e.message } } } }
 // The machine proves who it is for a challenge of T3 Connect, and gets what lets T3 Connect reach it. All of it goes to the one machine it began with.
@@ -19,23 +19,47 @@ async function link(id, managed, go) {
   if (got.endpoint?.providerKind !== providerKind) throw { said: 'Relay returned credentials for a different endpoint provider.' }
   await machine('Could not configure environment relay access', '/api/connect/relay-config', { relayUrl: place.url, relayIssuer: got.relayIssuer, cloudUserId: got.cloudUserId, environmentCredential: got.environmentCredential, cloudMintPublicKey: got.cloudMintPublicKey, endpointRuntime: got.endpointRuntime })
 }
+// What a machine says of its link. With `who` also the id it gives itself and what this sign-in may do there.
+async function look(go, who) {
+  const machine = asker(go), [state, may, self] = await Promise.all([machine('Could not read environment cloud link state', '/api/connect/link-state', undefined, 'GET'), who && machine('Could not read this session', '/api/auth/session', undefined, 'GET'), who && machine('Could not reach the environment', '/.well-known/t3/environment', undefined, 'GET')])
+  return who ? { id: self.environmentId, state, can: may.permissions ?? may.scopes ?? [] } : { state }
+}
+// Makes the link what is wanted. `through` when this device is connected by the very tunnel that goes away: it closes before the machine can answer, so only an answer counts as a refusal.
+async function change({ id, how, managed, publish, hold, through }, go) {
+  const machine = asker(go); let kept = false
+  try {
+    if (how === 'unlink') {
+      const gone = through && account()
+      try { await machine('Could not unlink the environment from cloud', '/api/connect/unlink', undefined, 'POST', gone ? 15000 : 60000) } catch (e) { if (!gone || !e.lost) throw e }
+      kept = true; if (account()) await ours('Disconnected locally, but T3 Connect did not confirm it removed this environment', 'DELETE', '/v1/client/environment-links/' + encodeURIComponent(id))
+    } else { if (how === 'link') await link(id, managed, go); await machine('Could not update environment cloud preferences', '/api/connect/preferences', { publishAgentActivity: publish, ...(hold === undefined ? {} : { holdWebhooksWhileOffline: hold }) }) }
+  } catch (e) { throw { said: e.said ?? '', what: e.what ?? '', why: e.why, trace: e.trace ?? e.why?.body?.traceId ?? '', kept } }
+}
 let at
+const held = new Map()
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tell('sets-shown', '', '') })
 export const acts = {
   // What the machine in use says of its link, and what this sign-in may do there.
-  linkRead: async id => {
-    const machine = asker(pinned())
-    try { const [state, who, self] = await Promise.all([machine('Could not read environment cloud link state', '/api/connect/link-state', undefined, 'GET'), machine('Could not read this session', '/api/auth/session', undefined, 'GET'), machine('Could not reach the environment', '/.well-known/t3/environment', undefined, 'GET')]); tell('link-state', id, { id: self.environmentId, state, can: who.permissions ?? who.scopes ?? [] }) } catch (e) { tell('link-state-no', id, e.said ?? 'Could not read environment cloud link state.') }
-  },
+  linkRead: async id => { try { tell('link-state', id, await look(pinned(), true)) } catch (e) { tell('link-state-no', id, e.said ?? 'Could not read environment cloud link state.') } },
   // The machine a change is for is held from the moment it is asked, through questions and an install.
   linkHold: () => { at = pinned() },
   linkDo: async v => {
-    const { id, env, how, managed, publish, hold } = JSON.parse(v), go = at ?? pinned(), machine = asker(go); at = undefined; let there = false
-    try {
-      if (how === 'unlink') { await machine('Could not unlink the environment from cloud', '/api/connect/unlink'); there = true; if (account()) await ours('Disconnected locally, but T3 Connect did not confirm it removed this environment', 'DELETE', '/v1/client/environment-links/' + encodeURIComponent(id)) }
-      else { if (how === 'link') await link(id, managed, go); await machine('Could not update environment cloud preferences', '/api/connect/preferences', { publishAgentActivity: publish, ...(hold === undefined ? {} : { holdWebhooksWhileOffline: hold }) }) }
-      tell('link-done', env, how)
-    } catch (e) { tell('link-no', env, { said: e.said ?? '', what: e.what ?? '', why: e.why, trace: e.trace ?? e.why?.body?.traceId ?? '', kept: there }) }
+    const job = JSON.parse(v), go = at ?? pinned(); at = undefined
+    try { await change(job, go); tell('link-done', job.env, job.how) } catch (e) { tell('link-no', job.env, e) }
   },
+  // The same for any machine, for the switches of all of them (src/access_save.blood). `key` names the change; one that ends with a tab only reads.
+  setsRead: async v => {
+    const [id, key] = JSON.parse(v), job = !key.endsWith('\t')
+    try { const go = pinned(id), got = await look(go, job || !id); if (job) held.set(key, go); tell('sets-state', key, got) } catch (e) { tell('sets-state-no', key, e.said ?? 'Could not read environment cloud link state.') }
+  },
+  setsDo: async v => {
+    const { key, ...job } = JSON.parse(v), go = held.get(key); held.delete(key); let no
+    try { if (!go) throw { said: '' }; await change(job, go) } catch (e) { no = e }
+    // Half of it may be done, so the machine is asked again either way. One whose tunnel went cannot answer.
+    const now = job.through || !go ? undefined : await look(go, true).catch(() => undefined)
+    tell(no ? 'sets-no' : 'sets-done', key, { ...no, now })
+  },
+  setsDrop: key => { held.delete(key) },
   linkCheck: async id => { try { await asker(pinned())('Could not check T3 Connect', '/api/connect/reachability') } catch { } acts.linkRead(id) },
   // T3 Code keeps the machines of this device; one more is written the way it writes them.
   linkAdd: async v => {
