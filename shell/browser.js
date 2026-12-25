@@ -20,6 +20,7 @@ async function open(want, home) {
   t.wrap = document.createElement('div'); t.wrap.id = 'browser-surface-' + encodeURIComponent(t.id); t.wrap.className = 'fixed overflow-hidden'; t.wrap.style.overscrollBehavior = 'contain'; t.wrap.dataset.previewViewport = t.id
   // The side buttons of a mouse go back and forward.
   t.wrap.addEventListener('mousedown', e => { if (e.button > 2) e.preventDefault() }); t.wrap.addEventListener('mouseup', e => { if (e.button < 3) return; e.preventDefault(); quiet(e.button === 3 ? bridge.goBack(t.id) : bridge.goForward(t.id)) })
+  t.guards = [-1, 1].map(edge => guard(t, edge)); t.wrap.append(...t.guards)
   box().append(t.wrap); fill(t, want.url || 'about:blank')
 }
 // A new page for the tab: the first one, or one in place of a page that crashed.
@@ -32,9 +33,37 @@ function fill(t, url) {
   // A press inside a page never reaches this document, so it is said again here: open menus close on it.
   const press = () => v.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }))
   v.addEventListener('did-attach', here); v.addEventListener('dom-ready', here); v.addEventListener('render-process-gone', again); v.addEventListener('focus', press); v.addEventListener('ipc-message', e => { if (e.channel === 'preview:pointer-down') press() })
-  t.wrap.append(v); t.drawn = ''; place()
+  t.guards[1].before(v); t.drawn = ''; place()
 }
 onFilm(() => follow())
+
+// Tab goes from the row above into the page and out of it again, as if the page stood in its place. An unseen stop at each edge is where the focus crosses.
+// The app never sees the keys of a page. So focus that reaches a stop came from the app only if the app saw the Tab.
+const GUARD = '[data-browser-surface-guard]', HOST = '[data-electron-browser-host]'
+let entering = false, tabbing = false
+const stops = e => e.tabIndex >= 0 && !e.matches(':disabled') && !e.closest('[inert],' + HOST) && e.checkVisibility({ visibilityProperty: true })
+const beside = (from, by) => {
+  const w = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, e => stops(e) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP)
+  w.currentNode = from; let to = by > 0 ? w.nextNode() : w.previousNode()
+  if (!to) { w.currentNode = document.body; if (by > 0) to = w.nextNode(); else for (let e = w.lastChild(); e; e = w.lastChild()) to = e }
+  return to
+}
+const slotOf = t => t.env === env ? find(`[data-browser-surface-slot="${CSS.escape(t.id)}"]`) : null
+function guard(t, edge) {
+  const g = document.createElement('span'); g.ariaHidden = 'true'; g.tabIndex = 0; g.hidden = true; g.className = 'pointer-events-none fixed top-0 left-0 opacity-0'; g.style.width = g.style.height = '1px'; g.dataset.browserSurfaceGuard = ''
+  g.addEventListener('focus', () => { if (entering) return; if (tabbing) { beside(box(), -edge)?.focus(); return } const slot = slotOf(t); if (slot) beside(slot, edge)?.focus() })
+  return g
+}
+addEventListener('keydown', e => {
+  if (e.key !== 'Tab' || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || !tabs.size) return
+  const on = document.activeElement; tabbing = !on?.closest('[data-preview-viewport]')
+  for (const t of tabs.values()) {
+    const g = t.guards?.[e.shiftKey ? 1 : 0], slot = g && !g.hidden && slotOf(t); if (!slot || beside(slot, e.shiftKey ? 1 : -1) !== on) continue
+    // The key goes on from here, into the page's own first or last stop.
+    entering = true; g.focus({ preventScroll: true }); entering = tabbing = false; return
+  }
+})
+addEventListener('focus', e => { if (e.target instanceof Element && !e.target.matches(GUARD)) tabbing = false }, true)
 function shut(t) { tabs.delete(t.id); clearTimeout(t.wait); t.wrap?.remove(); line(t, () => bridge.closeTab(t.id)) }
 const paintOn = (t, w) => { if (w.look !== t.look) { t.look = w.look; line(t, () => bridge.setColorScheme(t.id, w.look)) } if (w.zoom !== t.zoom) { t.zoom = w.zoom; line(t, () => bridge.setZoomFactor(t.id, w.zoom)) } }
 
@@ -51,6 +80,7 @@ function place() {
     const small = on && slot.dataset.fit !== undefined, whole = small ? sizeOf(t) : null, scale = small ? r.width / whole.w : on ? (+slot.dataset.scale || 1) / (slot.dataset.framed === undefined ? 1 : 1e5) : 1
     const size = small ? whole : on ? { w: r.width / scale, h: r.height / scale } : w.mode !== 'fill' ? { w: w.w * by, h: w.h * by } : t.state?.viewerSize && !live ? { w: t.state.viewerSize.width / w.by * by, h: t.state.viewerSize.height / w.by * by } : t.size ?? { w: 1280, h: 800 }
     if (on && !small) t.size = size
+    for (const g of t.guards) if (g.hidden === on) g.hidden = !on
     const fit = on ? scale : Math.min(1, (innerWidth || size.w) / size.w, (innerHeight || size.h) / size.h), depth = Math.sqrt(Math.max(0, 1 - fit * fit))
     const turn = fit === 1 ? 'none' : live && fit < 1 ? `matrix3d(${fit},0,${depth},0,0,${fit},${depth},0,0,0,1,0,0,0,0,1)` : `scale(${fit})`, framed = w.mode !== 'fill' && !small
     const drawn = JSON.stringify([on && [r.x, r.y, r.width, r.height], live, size, turn, framed, small, pulled, w.key])
@@ -200,11 +230,12 @@ if (bridge?.createTab) {
     'web-pages': v => {
       const d = JSON.parse(v), was = env === d.env ? wants : new Set(); env = d.env; wants = new Set(d.pages.map(p => p.id))
       for (const t of [...tabs.values()]) if (t.env === env && !wants.has(t.id)) shut(t)
-      for (const p of d.pages) { const t = tabs.get(p.id); if (!t) { open(p, env); continue } t.want = p; if (p.driven) paintOn(t, p); if (!was.has(p.id) && t.state) { const s = JSON.stringify(t.state); queueMicrotask(() => app.event('web-state', p.id, s)) } }
+      for (const p of d.pages) { const t = tabs.get(p.id); if (!t) { open(p, env); continue } if (t.tools && (p.put && !t.want.put || p.done && !t.want.done)) { t.tools = false; line(t, () => bridge.closeDevTools?.(t.id)) } t.want = p; if (p.driven) paintOn(t, p); if (!was.has(p.id) && t.state) { const s = JSON.stringify(t.state); queueMicrotask(() => app.event('web-state', p.id, s)) } }
       follow()
     },
-    'web-do': v => { const d = JSON.parse(v), t = tabs.get(d.id), path = d.do.split('.'), own = path.length > 1 ? bridge[path[0]] : bridge, f = own?.[path.at(-1)]; if (!f) return; const go = async () => f.call(own, ...(d.id ? [d.id] : []), ...d.with); (t ? line(t, go) : go()).catch(e => { if (path.length > 1) app.event('web-failed', 'window', String(e?.message ?? '')) }) },
+    'web-do': v => { const d = JSON.parse(v), t = tabs.get(d.id), path = d.do.split('.'), own = path.length > 1 ? bridge[path[0]] : bridge, f = own?.[path.at(-1)]; if (!f) return; if (t && d.do === 'openDevTools') t.tools = true; const go = async () => f.call(own, ...(d.id ? [d.id] : []), ...d.with); (t ? line(t, go) : go()).catch(e => { if (path.length > 1) app.event('web-failed', 'window', String(e?.message ?? '')) }) },
     'web-focus-page': id => requestAnimationFrame(() => tabs.get(id)?.view?.focus()),
+    'web-yield': id => { if (tabs.get(id)?.view === document.activeElement) requestAnimationFrame(() => app.place('draft', 'data-input')?.focus({ preventScroll: true })) },
     'web-keys': v => quiet(bridge.setForwardedShortcuts?.(JSON.parse(v))),
   })
 } else {
