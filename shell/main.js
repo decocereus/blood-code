@@ -61,7 +61,7 @@ const old = path => request(path, '', 'GET', '', true)
 let ws
 const on = {
   E: e => { errors.push(e); console.warn('blood-code', e) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
-  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: () => draft()?.focus(), R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: k => extra.enter ? extra.enter(k) : draft()?.focus(), R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }

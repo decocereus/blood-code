@@ -1,12 +1,19 @@
 // The small words that appear over a button after resting on it, as T3 Code's shared tooltip: `data-say` holds them.
 const OPEN = 600, AGAIN = 400, GAP = 4, EDGE = 5
 let on = null, box = null, timer = 0, gone = 0
-const hide = () => { clearTimeout(timer); if (box) { box.remove(); box = null; gone = performance.now() } on = null }
+// A screen reader reads the words as the button's description, not as loose text after the page. What describes it already stays.
+const ID = 'bc-tip', plain = t => (t ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+const tie = (e, there) => {
+  const had = (e.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(x => x && x !== ID)
+  if (there && plain(e.getAttribute('aria-label') ?? e.textContent) !== plain(e.dataset.say)) had.push(ID)
+  if (had.length) e.setAttribute('aria-describedby', had.join(' ')); else e.removeAttribute('aria-describedby')
+}
+const hide = () => { clearTimeout(timer); if (box) { box.remove(); box = null; tie(on, false); gone = performance.now() } on = null }
 const show = e => {
-  clearTimeout(timer); box?.remove(); const text = e.isConnected && e.dataset.say; if (!text) return hide()
-  on = e; box = document.createElement('div'); box.className = 'pointer-events-none fixed z-[140]'; box.dataset.tipFor = ''
-  box.innerHTML = '<div role="tooltip" data-slot="tooltip-popup" class="relative flex rounded-md text-popover-foreground text-xs border bg-popover not-dark:bg-clip-padding shadow-md/5 max-w-80 wrap-anywhere whitespace-normal leading-snug"><div class="min-w-0 px-2 py-1 [unicode-bidi:plaintext]"></div></div>'
-  box.querySelector('[class*=px-2]').textContent = text; document.body.append(box)
+  clearTimeout(timer); if (box && on !== e) tie(on, false); box?.remove(); const text = e.isConnected && e.dataset.say; if (!text) return hide()
+  on = e; box = document.createElement('div'); box.className = 'pointer-events-none fixed z-[140]'; box.dataset.tipFor = ''; box.setAttribute('aria-hidden', 'true')
+  box.innerHTML = `<div id="${ID}" role="tooltip" data-slot="tooltip-popup" class="relative flex rounded-md text-popover-foreground text-xs border bg-popover not-dark:bg-clip-padding shadow-md/5 max-w-80 wrap-anywhere whitespace-normal leading-snug"><div class="min-w-0 px-2 py-1 [unicode-bidi:plaintext]"></div></div>`
+  box.querySelector('[class*=px-2]').textContent = text; document.body.append(box); tie(e, true)
   const r = e.getBoundingClientRect(), b = box.getBoundingClientRect(), top = r.top - GAP - b.height
   box.style.top = (top >= EDGE ? top : r.bottom + GAP) + 'px'; box.style.left = Math.min(Math.max(EDGE, r.left + r.width / 2 - b.width / 2), innerWidth - EDGE - b.width) + 'px'
 }

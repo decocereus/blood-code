@@ -38,7 +38,7 @@ Object.assign(extra, {
   // Marks every match in the conversation and scrolls to the one that counts.
   hunt: v => { hunted = JSON.parse(v); requestAnimationFrame(() => mark(true)) },
   'hunt-row': id => { const go = n => { const e = find(`[data-r="row:${CSS.escape(id)}"]`); if (e) e.scrollIntoView({ block: 'center' }); else if (n) setTimeout(go, 60, n - 1) }; requestAnimationFrame(() => go(20)) },
-  'keep-scopes': v => localStorage.setItem('blood:scopes', v),
+  'keep-scopes': v => { localStorage.setItem('blood:scopes', v); sessionStorage.setItem('blood:scopes', v) },
   'keep-folds': v => localStorage.setItem('blood:folds', v),
   'keep-hides': v => localStorage.setItem('blood:hides', v),
   'keep-editor': v => localStorage.setItem('blood:editor', v),
@@ -66,7 +66,10 @@ const caret = edited => {
 }
 const fill = () => aside('[data-r=layer] [data-fill]')
 document.addEventListener('input', e => { if (e.target !== draft()) return; if (held.size) app.event('menus-check'); caret(1) })
-document.addEventListener('pen-moved', () => { if (fill()) caret(0) })
+// A search for a file can go on with nothing to show; it ends when the caret leaves it.
+let lurks = false
+extra['fill-lurks'] = v => { lurks = v === 'true' }
+document.addEventListener('pen-moved', () => { if (fill() || lurks) caret(0) })
 // Tab or → takes the suggested prompt, Escape puts it away.
 window.addEventListener('keydown', e => { const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (!to || e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !aside('[data-r=hint] [data-act=menus-tip]') || app.place('layer')?.firstElementChild) return; e.preventDefault(); e.stopImmediatePropagation(); app.event(to) }, true)
 addEventListener('resize', () => { if (fill()) caret(0) })
@@ -180,7 +183,9 @@ document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmedi
 document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app.event('menus-title-done')) })
 // What the reader set on this device.
 const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
-const scopes = localStorage.getItem('blood:scopes'); if (scopes) app.event('menus-scopes', '', scopes)
+// A tab keeps its own filter across reloads. What all tabs share is only where a new one begins.
+const scoped = () => { let v = sessionStorage.getItem('blood:scopes'); if (v === null) sessionStorage.setItem('blood:scopes', v = localStorage.getItem('blood:scopes') ?? '[]'); return v }
+const scopes = scoped(); if (scopes !== '[]') app.event('menus-scopes', '', scopes)
 const hides = localStorage.getItem('blood:hides'); if (hides) app.event('menus-hides', '', hides)
 const dresses = localStorage.getItem('blood:group-marks'); if (dresses) app.event('menus-grp-marks', '', dresses)
 // Another window of this device changed them.
@@ -191,7 +196,7 @@ document.addEventListener('click', e => { const row = e.shiftKey && !e.target.cl
 document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && aside('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
 const editor = localStorage.getItem('blood:editor'); if (editor) app.event('menus-editor-is', editor)
 // Said again to a machine that is in use from now on.
-hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })
+hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = k === 'blood:scopes' ? scoped() : localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })
 // A list that scrolls fades at its cut ends and shows a slim bar while it moves, as T3 Code's scroll areas do.
 let moving
 const area = v => {
