@@ -14,7 +14,7 @@ if (alone) {
   for (const s of document.styleSheets) look(s.cssRules); fit(); parent.addEventListener('resize', fit); addEventListener('pagehide', () => parent.removeEventListener('resize', fit))
 }
 extra['panel-near'] = () => requestAnimationFrame(() => find('[data-r="panel-tabs"] [data-active-tab="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
-extra['panel-up'] = tab => parent.bloodCode?.event('panel-tab', tab)
+extra['panel-up'] = tab => parent.bloodCode?.event('panel-tab', tab, alone)
 if (alone) window.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && /^Key[KP]$/.test(e.code) && !e.altKey && !e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); parent.focus(); parent.bloodCode?.event(e.code === 'KeyK' ? 'menu-palette' : 'menu-files') } }, true)
 const soon = new Map(), app = window.bloodCode, find = s => document.querySelector(s), text = u => fetch(u).then(r => r.text())
 const [codeCss, treeCss, codeIcons, fileIcons, findCss, findIcons] = await Promise.all(['./panel_code.css', './panel_tree.css', './panel_code.svg', './panel_icons.svg', './panel_find.css', './panel_find.svg'].map(text))
@@ -31,6 +31,32 @@ customElements.define('x-shade', class extends HTMLElement {
 customElements.define('x-chat', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.f || alone) return; const f = this.f = document.createElement('iframe'), to = new URL(location.pathname, location.origin); to.searchParams.set('one', this.dataset.on); to.hash = this.dataset.at; f.src = to; f.title = this.title; f.style.cssText = 'flex:1;min-width:0;border:0;background:transparent;color-scheme:inherit'; this.append(f) }) }
 })
+// A thread remembers whether its reader typed last in the side chat beside it or in its own message box, and going back there starts in the same one.
+const spoke = new Map(), box = d => d.querySelector('[data-input=draft]'), pane = id => find(`[data-side-chat-pane${id ? `="${CSS.escape(id)}"` : ''}] iframe`)
+let front = null
+const at = () => front ?? decodeURIComponent(location.hash.split('/')[2] ?? '')
+document.addEventListener('focusin', e => {
+  if (!e.target.closest?.('[data-input=draft],[data-term]')) return
+  if (alone) frameElement?.dispatchEvent(new CustomEvent('side-spoke', { bubbles: true })); else if (at()) spoke.set(at(), '')
+})
+if (!alone) document.addEventListener('side-spoke', e => { const id = e.target.closest('[data-side-chat-pane]')?.dataset.sideChatPane; if (id && at()) spoke.set(at(), id) })
+const went = extra.here; extra.here = id => { front = id; went(id) }
+extra.enter = id => {
+  // A side chat that is drawn along with its thread leaves the message box of the thread its focus.
+  if (alone) { const f = frameElement; if (f && 'quiet' in f.dataset) return void delete f.dataset.quiet; return box(document)?.focus() }
+  front = id; const side = spoke.get(id), on = document.activeElement
+  if (!side) { box(document)?.focus(); requestAnimationFrame(() => requestAnimationFrame(() => { const f = front === id && !spoke.get(id) && pane(); if (f) f.dataset.quiet = '' })); return }
+  const free = () => { const a = document.activeElement; return front === id && (a === on || !a || a === document.body) }
+  // Its frame loads anew, so the box in it comes a little later.
+  const until = performance.now() + 8000, look = () => {
+    if (!free()) return
+    const f = pane(side), b = f?.contentDocument && box(f.contentDocument)
+    if (!f) return box(document)?.focus()
+    if (matchMedia('(pointer: coarse)').matches) return
+    if (b) { f.contentWindow.focus(); b.focus({ preventScroll: true }) } else if (performance.now() < until) setTimeout(look, 100)
+  }
+  requestAnimationFrame(() => requestAnimationFrame(look))
+}
 // A website beside the thread. It never gets this page's own address, so it cannot reach into the app.
 customElements.define('x-page', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.f) return; let to; try { to = new URL(this.dataset.at) } catch { return } if (!/^https?:$/.test(to.protocol) || to.origin === location.origin) { this.textContent = 'Blood Code cannot be opened inside itself.'; this.style.cssText = 'padding:24px;color:#111'; return } const f = this.f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-downloads'); f.referrerPolicy = 'no-referrer'; f.src = to; f.title = this.title; f.style.cssText = 'flex:1;min-width:0;border:0;background:#fff'; this.append(f) }) }
@@ -83,8 +109,30 @@ const sizes = new ResizeObserver(all => { for (const { target: w } of all) if (w
 // A font that arrives late has other widths than the one that stood in for it.
 document.fonts.addEventListener('loadingdone', () => { clearLetterCache(); for (const w of document.querySelectorAll('[data-watch]')) if (watched.has(w)) { sizes.unobserve(w); sizes.observe(w) } })
 const drawnDue = new Map()
+// Several tabs of the browser share what is written down. Each writes only what it changed since it last read or wrote it: threads by name, and the rest one by one.
+let knew = null
+const parsed = t => { try { return JSON.parse(t) } catch { return null } }, same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+const NAMED = { sides: x => x.thread, kept: x => x.thread, repos: x => x.thread + '\n' + x.path, devices: x => x.split('\t', 2).join('\t'), undevices: x => x }
+const merged = (had, mine, was) => {
+  const out = { ...had }
+  for (const k of new Set([...Object.keys(mine), ...Object.keys(was ?? {})])) {
+    if (same(mine[k], was?.[k])) continue
+    const name = NAMED[k], m = mine[k]
+    if (k === 'diffs') { out[k] = merged(had[k] ?? {}, m ?? {}, was?.[k]); continue }
+    if (!name || !Array.isArray(m)) { out[k] = m; continue }
+    const old = new Map((was?.[k] ?? []).map(x => [name(x), x])), now = new Map(m.map(x => [name(x), x])), all = new Map((had[k] ?? []).map(x => [name(x), x]))
+    for (const [n, x] of now) if (!same(x, old.get(n))) all.set(n, x)
+    for (const n of old.keys()) if (!now.has(n)) all.delete(n)
+    out[k] = [...all.values()].slice(-60)
+  }
+  return out
+}
+const keep = v => {
+  const mine = parsed(v), had = parsed(localStorage.getItem('blood:panel')); if (!mine) return
+  try { localStorage.setItem('blood:panel', had ? JSON.stringify(merged(had, mine, knew)) : v); knew = mine } catch { }
+}
 Object.assign(extra, {
-  'panel-keep': v => popped ? main.say('pop-side', popped, v) : localStorage.setItem('blood:panel', v),
+  'panel-keep': v => popped ? main.say('pop-side', popped, v) : keep(v),
   'panel-focus': q => requestAnimationFrame(() => deep(q)?.focus({ preventScroll: true })),
   // After rows were drawn: watch a new scroller, and report rows that came out taller or shorter than was worked out.
   'panel-drawn': name => {
@@ -220,7 +268,7 @@ document.addEventListener('keydown', e => {
   if (e.target.closest?.('[data-surface-launcher-keys]') && !cmd && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) go('panel-key', e.key)
 }, true)
 app.event('panel-server', '', window.bloodCodeServer ?? '')
-const recall = () => { const last = localStorage.getItem('blood:panel'); if (last) app.event('panel-last', '', last); if (popped) app.event('pop-bare') }; recall(); hello.push(recall)
+const recall = () => { const last = localStorage.getItem('blood:panel'); knew = parsed(last); if (last) app.event('panel-last', '', last); if (popped) app.event('pop-bare') }; recall(); hello.push(recall)
 // Over the page, the panel closes with Escape unless something inside it used the key.
 document.addEventListener('keydown', e => { if (e.key !== 'Escape' || e.repeat || e.defaultPrevented || e.isComposing || !find('[data-panel-sheet]')?.getClientRects().length || app.place('layer')?.childElementCount) return; e.preventDefault(); app.event('panel-toggle') })
 // The edge of a list of files also moves with the arrow keys, 16px at a time, and to its ends.
