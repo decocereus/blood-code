@@ -62,6 +62,8 @@ export async function startBrowser() {
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',
+    // A machine without a mouse, such as a runner on GitHub, gets the large invisible touch targets, and the tests measure what a mouse sees.
+    '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2',
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     'about:blank',
