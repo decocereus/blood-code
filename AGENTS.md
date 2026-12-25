@@ -56,6 +56,7 @@ blood --db .db test src/formal_verify_tests.blood --show-output
 
 # 4. Release WASM build (uses --compress-relocations via tools/wasm-ld-compress.sh)
 # With Binaryen on the PATH the program is cut in two (tools/split.mjs, shell/program.js); WHOLE=1 keeps it in one file.
+# A program whose source did not change is used again (tools/kept.mjs), so after a change in shell/ alone this takes seconds: never copy shell/ into a build by hand. FRESH=1 compiles anyway.
 OUT=dist DB=.db ./tools/build.sh
 
 # 5. Automated real-browser E2E parity suite (zero upstream writes, 1 sequential tab)
