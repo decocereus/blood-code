@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'; import { join } from 'node:path'
 const words = process.argv.slice(2).filter(a => a !== '--check'), check = process.argv.includes('--check')
 const at = words[0] ?? '.', skip = new Set(readFileSync(join(at, 'tools/any_skip.txt'), 'utf8').split('\n').filter(l => l && !l.startsWith('#')).map(l => l.split(' ')[0]))
-const MADE = { bool: 'd.roll(2) == 0', i64: 'any_i64(mut d)', u64: 'd.roll(12)', f64: 'any_f64(mut d)' }, KNOWN = new Set([...Object.keys(MADE), 'str']), tests = []
+const MADE = { bool: 'd.roll(2) == 0', i64: 'any_i64(mut d)', u64: 'd.roll(12)', f64: 'any_f64(mut d)' }, KNOWN = new Set([...Object.keys(MADE), 'str', 'view str']), TEXT = new Set(['str', 'view str']), ESCAPE = /\\(?:[\\nrt"']|u\{(?!0*1\})[\da-fA-F]+\})/g, tests = []
 let count = 0
 const CUTS = /\.\.[^\]]*\]|\.byte\(/
 /** What a function looks for, as Blood writes it: its short texts and signs, and the words of a list. */
@@ -14,7 +14,7 @@ function looksFor(body) {
   const out = new Set()
   for (const m of body.matchAll(/"((?:[^"\\\n]|\\.)*)"|'(\\?.)'/g)) {
     const text = m[2] ? (m[2] === '"' ? '\\"' : m[2] === "\\'" ? "'" : m[2]) : m[1]
-    for (const w of /^[\w-]+( [\w-]+)+$/.test(text) ? text.split(' ') : [text]) if (w.trim() && w.length <= 24 && !/\$|\\[^nt"\\]|\(\)|[{}] | [{}|]/.test(w)) out.add(w)
+    for (const w of /^[\w-]+( [\w-]+)+$/.test(text) ? text.split(' ') : [text]) if (w.trim() && w.length <= 24 && !/\$|\\|\(\)|[{}] | [{}|]/.test(w.replace(ESCAPE, ''))) out.add(w)
   }
   return [...out].slice(0, 40)
 }
@@ -22,11 +22,11 @@ for (const f of readdirSync(join(at, 'src')).filter(f => f.endsWith('.blood') &&
   const lines = [], source = readFileSync(join(at, 'src', f), 'utf8')
   for (const m of source.matchAll(/^(pub |priv )?fn ([a-z][a-z0-9_]*)\(([^()]*)\)(?: -> ([^{\n]*?))?(?: (?:needs|fails|requires)[^{\n]*)? \{/gm)) {
     const args = m[3].split(',').map(a => a.trim()).filter(Boolean).map(a => a.replace(/ = .*$/, '').split(': '))
-    if (!args.some(([, t]) => t === 'str') || skip.has(m[2]) || args.some(([n, t]) => /^(mut|move) /.test(n) || !KNOWN.has(t)) || /\) [^{]*\b(needs|requires|fails)\b/.test(m[0])) continue
+    if (!args.some(([, t]) => TEXT.has(t)) || skip.has(m[2]) || args.some(([n, t]) => /^(mut|move) /.test(n) || !KNOWN.has(t)) || /\) [^{]*\b(needs|requires|fails)\b/.test(m[0])) continue
     const line = source.indexOf('\n', m.index), body = source.slice(m.index, /\}\s*$/.test(source.slice(m.index, line)) ? line : source.indexOf('\n}\n', m.index))
     const cuts = CUTS.test(body)
     if (m[1] !== 'pub ' && !cuts) continue
-    count++; const near = cuts ? looksFor(body).join('\\u{1}') : '', call = `${m[2]}(${args.map(([, t]) => t === 'str' ? (near ? `any_near(mut d, "${near}")` : 'any_said(mut d)') : MADE[t]).join(', ')})`
+    count++; const near = cuts ? looksFor(body).join('\\u{1}') : '', call = `${m[2]}(${args.map(([, t]) => TEXT.has(t) ? (near ? `any_near(mut d, "${near}")` : 'any_said(mut d)') : MADE[t]).join(', ')})`
     lines.push(m[4] ? `        let _ = ${call}` : `        ${call}`)
   }
   if (lines.length) tests.push(`test "any: ${f} takes any text" (seed: u64) {\n    let d = Dice { n: seed * 6700417 + ${f.length * 977 + tests.length} }\n    for _ in 0..8 {\n${lines.join('\n')}\n    }\n}\n`)
