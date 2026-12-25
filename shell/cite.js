@@ -8,7 +8,7 @@ const tell = typed => {
   if (e.selectionStart !== e.selectionEnd || e.readOnly) { if (open) app.event('work-cite-off'); return }
   const at = e.selectionStart, before = e.value.slice(Math.max(0, at - 300), at)
   if (!open && !/[@#!][^\s]*$/.test(before)) return
-  app.event('work-cite', e.dataset.input, `${side(e.getBoundingClientRect())}|${typed}|${at}|${/[|\n]/.test(e.value[at] ?? '') ? ' ' : e.value[at] ?? ''}\n${before}`)
+  app.event('work-cite', e.dataset.input, `${side(e.getBoundingClientRect())}|${typed}|${at}|${{ '\n': '\r', '|': '/' }[e.value[at]] ?? e.value[at] ?? ''}\n${before}`)
 }
 const place = () => {
   const p = host?.firstElementChild, e = field; if (!p || !e?.isConnected) return
