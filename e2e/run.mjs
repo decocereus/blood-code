@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { keep } from './keeper.mjs'
 
 const args = process.argv.slice(2)
 const flag = k => args.includes(k)
@@ -56,6 +57,7 @@ async function startMockServer() {
   const proc = spawn(bun, [join(root, 'e2e/mock-server.mjs'), '--dist', distDir, '--port', '0'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  keep({ server: proc, script: 'mock-server.mjs' })
   let errBuf = ''
   proc.stderr.on('data', d => { errBuf += d })
   const info = await new Promise((res, rej) => {
@@ -74,6 +76,7 @@ async function startMockServer() {
 async function startBrowser() {
   const bin = findBrowser()
   const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-e2e-chrome-'))
+  keep({ profileDir })
   const proc = spawn(bin, [
     '--headless=new',
     '--disable-gpu',

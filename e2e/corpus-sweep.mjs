@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { keep } from './keeper.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -231,6 +232,7 @@ async function startCorpusReplayServer(corpusFile) {
   const proc = spawn(bun, [join(root, 'e2e/corpus-replay-server.mjs'), '--dist', distDir, '--corpus', resolve(corpusFile), '--port', '0'], {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  keep({ server: proc, script: 'corpus-replay-server.mjs' })
   let errBuf = ''
   proc.stderr.on('data', d => { errBuf += d })
   const info = await new Promise((res, rej) => {
@@ -249,6 +251,7 @@ async function startCorpusReplayServer(corpusFile) {
 async function startBrowser() {
   const bin = findBrowser()
   const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-corpus-chrome-'))
+  keep({ profileDir })
   const proc = spawn(bin, [
     '--headless=new',
     '--disable-gpu',
