@@ -65,5 +65,3 @@ Object.assign(extra, {
   area: by => queueMicrotask(() => step(+by)),
 })
 extra.keyTake = take
-const light = () => app.event('menus-light', '', String(!document.documentElement.classList.contains('dark')))
-new MutationObserver(light).observe(document.documentElement, { attributeFilter: ['class'] }); light()
