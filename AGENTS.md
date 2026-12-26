@@ -93,7 +93,7 @@ node e2e/run.mjs --dist .out/<name> --suite all --jobs 4
 | `program` | definitions that nothing or only tests use, tests without an assert, unread locals | only for a definition: its name and the reason in `tools/new/dead_keep.txt` |
 | `copies` | nothing: it only warns about 70 copied tokens or more | |
 
-Delete the code before you reach for the last column. GitHub runs the same script, all tests, a release build and the browser suites for each pull request (`.github/workflows/check.yml`).
+Delete the code before you reach for the last column. GitHub runs the same script, all tests, a release build and the browser suites for each pull request (`.github/workflows/check.yml`). The tests run there in four shares (`tools/share.mjs`) and the suites in three (`e2e/run.mjs --share`). The compiler writes the whole program again for every 512 tests, so a share with more than that takes half a minute longer: then raise the number of shares.
 
 Project-local agent skills:
 - `.agents/skills/verify-blood-code/SKILL.md` — scripted real-browser verification & feature map (`e2e/mock-server.mjs`, `e2e/run.mjs`)
