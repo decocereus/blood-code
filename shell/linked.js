@@ -8,7 +8,6 @@ Object.assign(extra, {
   'lk-here': at => { if (at || hash().startsWith('#/linked/')) write(at ? '#/linked/' + at : '') },
   // A tab is a frame of the page around it.
   'lk-up': v => { if (parent !== window) parent.bloodCode?.event(...JSON.parse(v)) },
-  'lk-pick': () => extra.repick(),
   'lk-pair': async raw => {
     const p = JSON.parse(raw), say = (how, host = '') => app.event('lk-way', p.environmentId, JSON.stringify({ how, host })), tries = p.urls.map(u => reaches(u, p.environmentId)); let host
     // Asked together, taken in the order the machine prefers.

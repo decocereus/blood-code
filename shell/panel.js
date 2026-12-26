@@ -1,5 +1,5 @@
 // What the panel needs from the browser: shadow roots for T3's diff and tree styles, sizes, scrolling and drags. Decisions are in src/panel*.blood.
-import { aside, extra, hello } from './main.js'
+import { aside, extra, hello, save } from './main.js'
 import { hash } from './address.js'
 import { lay } from './panel_pen.js'
 import { drawn } from './panel_note.js'
@@ -64,7 +64,6 @@ extra.enter = id => {
 customElements.define('x-page', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.f) return; let to; try { to = new URL(this.dataset.at) } catch { return } if (!/^https?:$/.test(to.protocol) || to.origin === location.origin) { this.textContent = 'Blood Code cannot be opened inside itself.'; this.style.cssText = 'padding:24px;color:#111'; return } const f = this.f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-downloads'); f.referrerPolicy = 'no-referrer'; f.src = to; f.title = this.title; f.style.cssText = 'flex:1;min-width:0;border:0;background:#fff'; this.append(f) }) }
 })
-const save = (name, blob) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000) }
 // Watched scrollers say where they are when the drawn part runs out, and how big they are.
 const tell = (name, w, ...n) => app.event(name, w.dataset.watch, n.map(Math.round).join(' '))
 const scrolled = e => { const w = e.target; if (!w.dataset?.watch) return

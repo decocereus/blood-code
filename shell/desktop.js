@@ -128,8 +128,7 @@ Object.assign(extra, {
 
 // What the app says of itself.
 const say_of = n => { try { return bridge?.[n]?.() } catch (e) { console.warn('desktop', n, e) } }, platform = say_of('getClientPlatform') ?? ''
-const facts = () => { const relay = say_of('getRelayTelemetryEnabled') ?? null; app.event('desk-facts', '', JSON.stringify({ branding: say_of('getAppBranding') ?? null, platform, paste: say_of('getPrimaryPasteEnabled') !== false, relay })); return relay !== null }
-if (bridge && !facts() && bridge.getRelayTelemetryEnabled) { let n = 0; const ask = setInterval(() => { if (facts() || ++n > 24) clearInterval(ask) }, 5000) }
+if (bridge) app.event('desk-facts', '', JSON.stringify({ platform, paste: say_of('getPrimaryPasteEnabled') !== false }))
 on('onWindowHiddenStateChange', hidden => app.event('desk-hidden', hidden ? '1' : ''))
 // While this computer's server still updates its database, the page says how far it is. It is over when that server is ready: only then does the app
 // give a token for it. Nothing to report is no end by itself, as a server that starts anew goes on with its update.

@@ -1,15 +1,9 @@
 // Copies text, a thread also as the chip T3 Code pastes, and tells Blood how it went. src/copy_ref.blood decides what.
 import { extra } from './main.js'
-const digest = t => {
-  let a = 0x811c9dc5, b = 0x9dc5811c
-  for (let i = 0; i < t.length; i++) { a = Math.imul(a ^ t.charCodeAt(i), 0x01000193) >>> 0; b = Math.imul(b ^ t.charCodeAt(t.length - 1 - i), 0x01000193) >>> 0 }
-  return a.toString(16).padStart(8, '0') + b.toString(16).padStart(8, '0')
-}
-const idOf = t => /^[a-z0-9_-]{1,128}$/i.test(t) ? t : `${t.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'ctx'}-${digest(t)}`
 const safe = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const kinds = (text, c) => {
   if (!c) return { 'text/plain': text }
-  const part = JSON.stringify({ version: 1, source: { environmentId: c.environmentId }, records: [{ version: 1, kind: 'thread', contextId: idOf(`thread_${c.threadId}`), label: c.title, environmentId: c.environmentId, threadId: c.threadId, title: c.title }] })
+  const part = JSON.stringify({ version: 1, source: { environmentId: c.environmentId }, records: [{ version: 1, kind: 'thread', contextId: c.contextId, label: c.title, environmentId: c.environmentId, threadId: c.threadId, title: c.title }] })
   return { 'text/plain': text, 'web application/x-t3-context-fragment+json': part, 'text/html': `<pre data-t3-context-fragment="${encodeURIComponent(part)}">${safe(text)}</pre>` }
 }
 // A page without a secure address has no clipboard of its own, only the one of a copy event.

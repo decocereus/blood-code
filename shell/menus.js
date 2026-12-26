@@ -185,22 +185,22 @@ document.addEventListener('click', e => {
 const titled = e => e.target.dataset?.input === 'menus-title'
 document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmediatePropagation(); if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return; e.preventDefault(); const top = e.target.closest('[data-r=crumb]'), row = e.target.closest('[data-slot=sidebar] [data-act=open][data-id]')?.dataset.id; app.event(e.key === 'Enter' ? 'menus-title-done' : 'menus-title-stop'); setTimeout(() => (top ? find('[data-r=crumb] [data-act=menu-title]') : row && find(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(row)}"]`))?.focus({ preventScroll: true }), 30) }, true)
 document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app.event('menus-title-done')) })
-// What the reader set on this device.
-const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
 // A tab keeps its own filter across reloads. What all tabs share is only where a new one begins.
 const scoped = () => { let v = sessionStorage.getItem('blood:scopes'); if (v === null) sessionStorage.setItem('blood:scopes', v = localStorage.getItem('blood:scopes') ?? '[]'); return v }
-const scopes = scoped(); if (scopes !== '[]') app.event('menus-scopes', '', scopes)
-const hides = localStorage.getItem('blood:hides'); if (hides) app.event('menus-hides', '', hides)
+// What the reader set on this device.
+const kept = (key, name, v = localStorage.getItem(key)) => { if (v) app.event(name, '', v) }, editor = () => { const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e) }
+const mine = async () => { const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) }
+await mine(); if (scoped() !== '[]') kept('blood:scopes', 'menus-scopes', scoped()); kept('blood:hides', 'menus-hides')
+// Said again to a machine that is in use from now on.
+hello.push(async () => { kept('blood:acts', 'menus-act-last'); kept('blood:scopes', 'menus-scopes', scoped()); kept('blood:hides', 'menus-hides'); editor(); await mine() })
 const dresses = localStorage.getItem('blood:group-marks'); if (dresses) app.event('menus-grp-marks', '', dresses)
 // Another window of this device changed them.
 addEventListener('storage', e => { if (e.key === 'blood:group-marks') app.event('menus-grp-marks', '', e.newValue ?? '') })
 const folds = localStorage.getItem('blood:folds'); if (folds) app.event('menus-folds', '', folds)
+editor()
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
 document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && aside('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
-const editor = localStorage.getItem('blood:editor'); if (editor) app.event('menus-editor-is', editor)
-// Said again to a machine that is in use from now on.
-hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = k === 'blood:scopes' ? scoped() : localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })
 // A list that scrolls fades at its cut ends and shows a slim bar while it moves, as T3 Code's scroll areas do.
 let moving
 const area = v => {

@@ -1,5 +1,5 @@
 // What the message box needs from the browser: ⌘ held or not, the stash in localStorage, the arrows at the edge of the draft, long pastes. Decisions are in src/comp*.blood.
-import { extra, hello, beyond, aside } from './main.js'; import { held, shrink } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, pen } from './comp_rich.js'; import { link } from './desktop.js'; import './comp_drop.js'
+import { extra, hello, beyond, aside } from './main.js'; import { held } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, page, pen } from './comp_rich.js'; import { link } from './desktop.js'; import './comp_drop.js'
 const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
 // Send shows what a click would do while ⌘ is held, over it or on the keyboard.
 let other = false; const mod = on => { if (on !== other) { other = on; app.event('comp-other', '', on ? '1' : '') } }
@@ -78,19 +78,18 @@ extra['comp-still'] = on => { const e = box(); if (!e) return; pen().still(!!on)
 extra['comp-opening'] = id => { const all = (find(`[data-r="text:${CSS.escape(id)}"]`)?.innerText ?? '').replace(/\s+/g, ' ').trim(), text = all.slice(0, 300).replace(/[\ud800-\udbff]$/, '').trimEnd(); app.event('comp-reply', id, JSON.stringify({ text, start: 0, end: text.length, suffix: all.slice(text.length, text.length + 32).trimEnd() })) }
 
 // A long paste becomes a file unless ⇧ is held.
-let plain = 0, rest = null
+let rest = null
 const KEYS = /(?:^|[\s"'=])(?:sk-|gh[pousr]_|github_pat_|AIza|gsk_|xai-|hf_|pplx-|r8_|[sr]k_(?:live|test)_|npm_|lin_api_|SG\.|xox[bp]-)[\w-]{16}/
 extra['comp-keys-rest'] = v => { rest = v }
 extra['comp-keys-put'] = v => { pen()?.end(); extra['put-all'](v) }
 extra['comp-keys-cut'] = v => { const p = pen(), at = p?.said().indexOf(v) ?? -1; if (at >= 0) p.edit(at, at + v.length, '') }
 addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.target.dataset?.input === 'comp-key-name') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-key-rename', e.target.dataset.id) } }, true)
-addEventListener('keydown', e => { if (e.shiftKey && e[key] && !e.altKey && e.code === 'KeyV') plain = Date.now() }, true)
 document.addEventListener('paste', e => {
   if (!e.target.closest?.('[data-input=draft]') || e.clipboardData.files.length || carries(e.clipboardData)) return
   const t = e.clipboardData.getData('text/plain'); if (!t) return
   // A line that may be an API key: Blood takes the keys out and says what is left. ⇧ pastes everything as it is.
-  if (Date.now() - plain >= 1000 && KEYS.test(t)) { rest = null; app.event('comp-keys-paste', '', t); if (rest !== null) { e.preventDefault(); e.stopImmediatePropagation(); const { start, end } = pen().range(); if (rest) pen().paste(rest); else if (end > start) pen().edit(start, end, ''); return } }
-  paste = ''; app.event('comp-paste', `${t.length} ${(({ start, end }) => end - start)(pen().range())} ${Date.now() - plain < 1000 ? 1 : 0}`, String(t.length < 8000 ? t.length : new Blob([t]).size)); if (!paste) return
+  if (!page.bare() && KEYS.test(t)) { rest = null; app.event('comp-keys-paste', '', t); if (rest !== null) { e.preventDefault(); e.stopImmediatePropagation(); const { start, end } = pen().range(); if (rest) pen().paste(rest); else if (end > start) pen().edit(start, end, ''); return } }
+  paste = ''; app.event('comp-paste', `${t.length} ${(({ start, end }) => end - start)(pen().range())} ${page.bare() ? 1 : 0}`, String(t.length < 8000 ? t.length : new Blob([t]).size)); if (!paste) return
   e.preventDefault(); e.stopImmediatePropagation(); if (paste === 'no') return
   const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); extra.hold([f]).then(() => app.event('comp-pasted', f.name, String(f.size)))
 }, true)

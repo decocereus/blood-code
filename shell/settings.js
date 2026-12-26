@@ -1,5 +1,5 @@
 // What the settings need from the browser: storage of this device, keys, and fields that save when left. Decisions are in src/settings*.blood.
-import { extra, hello, aside } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
+import { extra, hello, aside } from './main.js'; import { request, base } from './link.js'; import { times, wear } from './prefs.js'; import './hue.js'; import './snapset.js'; import './rowedit.js'; import './tip.js'; import './themedit.js'; import './themeadd.js'; import { css, SANS, CODE } from './fonts.js'; import './mictest.js'; import './hear.js'; import './tasks.js'; import './map.js'
 import './share.js'
 import { changeLook, prepareReveal } from './mark.js'
 import './here.js'
@@ -22,10 +22,9 @@ const unsaved = e => app.event('say', '', `That could not be saved on this devic
 // A new look starts from a bare page, so nothing of the old one stays.
 const bare = () => { const d = document.documentElement; for (const k of [...d.style]) if (k.startsWith('--app-theme-')) d.style.removeProperty(k); d.style.removeProperty('background-color'); document.body.style.backgroundColor = ''; d.removeAttribute('data-theme-id'); d.removeAttribute('data-theme-selected'); document.adoptedStyleSheets[0]?.replaceSync('') }
 // Fonts, as T3's appearanceFonts.ts sets them.
-const names = v => String(v ?? '').split(',').map(n => n.trim()).filter(Boolean).map(n => /^(['"]).*\1$/.test(n) || /^[a-zA-Z][a-zA-Z0-9-]*$/.test(n) ? n : `"${n.replaceAll('"', '')}"`).join(', ')
 const fonts = async settings => {
   const s = document.documentElement.style, all = settings ?? await stored(), many = own('@separate') === true
-  for (const [k, v, base] of [['--font-sans', all.fontFamilySans, '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif'], ['--font-mono', all.fontFamilyCode, '"SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace'], ['--font-composer', many ? all.fontFamilyComposer : '', 'var(--font-sans)']]) { const n = names(v); if (n) s.setProperty(k, `${n}, ${base}`); else s.removeProperty(k) }
+  for (const [k, v, base] of [['--font-sans', all.fontFamilySans, SANS], ['--font-mono', all.fontFamilyCode, CODE], ['--font-composer', many ? all.fontFamilyComposer : '', 'var(--font-sans)']]) { const n = css(v); if (n) s.setProperty(k, `${n}, ${base}`); else s.removeProperty(k) }
   s.setProperty('--font-size-prompt', many ? `${all.fontSizePrompt ?? 14}px` : 'var(--text-sm)')
   if (all.fontSizeCode) s.setProperty('--diffs-font-size', all.fontSizeCode + 'px')
   wear(all)

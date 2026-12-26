@@ -1,10 +1,10 @@
 // Arranging the sidebar's rows needs the pointer: which lane it is over, and how wide the preview is pulled. src/settings_rowedit.blood decides the rest.
-import { extra } from './main.js'
+import { extra } from './main.js'; import { kept } from './side_width.js'
 const app = window.bloodCode, find = s => document.querySelector(s), root = document.documentElement.style, later = f => setTimeout(f), all = s => [...document.querySelectorAll(s)]
-const MIN = 208, stored = () => { const w = parseFloat(localStorage.getItem('chat_thread_sidebar_width')); return w ? Math.max(MIN, w) : 256 }
+const MIN = 208
 const width = w => app.event('set-row-width', String(Math.max(MIN, Math.round(w))))
 Object.assign(extra, {
-  'row-open': () => later(() => width(stored())),
+  'row-open': () => later(() => width(kept())),
   'row-mix': () => later(() => app.event('set-row-seed', String(Math.floor(Math.random() * 2 ** 32)))),
   'row-focus': k => later(() => find(k ? `[data-layout-key="${CSS.escape(k)}"]` : '[data-row-done]')?.focus({ preventScroll: true })),
 })
@@ -44,7 +44,7 @@ addEventListener('pointerup', e => { pull = null; if (held && e.pointerId === he
 addEventListener('pointercancel', () => { pull = null; end('') }, true)
 for (const what of ['blur', 'resize', 'pagehide']) addEventListener(what, () => end(''))
 document.addEventListener('visibilitychange', () => { if (document.hidden) end('') })
-addEventListener('dblclick', e => { if (e.target.closest?.('[data-row-width]')) width(stored()) })
+addEventListener('dblclick', e => { if (e.target.closest?.('[data-row-width]')) width(kept()) })
 addEventListener('contextmenu', e => { if (held?.at || e.target.closest?.('[data-row-samples]')) { e.preventDefault(); e.stopImmediatePropagation() } }, true)
 addEventListener('keydown', e => {
   const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }, t = e.target

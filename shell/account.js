@@ -16,7 +16,7 @@ const SKIP = 't3code:connect-onboarding-opt-out:v1', skipped = () => { try { ret
 export const skip = id => { const s = skipped(); if (id && !s.includes(id)) localStorage.setItem(SKIP, JSON.stringify({ optOutAccounts: [...s, id] })) }
 const quiet = () => 't3code:host-request-mute-until:' + (clerk?.user?.id ?? '')
 let clerk, state = place ? 'loading' : 'none'
-const tell = () => window.bloodCode?.event('acct', state, JSON.stringify({ id: clerk?.user?.id ?? '', relay: place?.url ?? '', muted: +(localStorage.getItem(quiet()) ?? 0) || 0, skip: skipped().includes(clerk?.user?.id) })), later = f => setTimeout(f)
+const tell = () => window.bloodCode?.event('acct', state, JSON.stringify({ id: clerk?.user?.id ?? '', muted: +(localStorage.getItem(quiet()) ?? 0) || 0, skip: skipped().includes(clerk?.user?.id) })), later = f => setTimeout(f)
 const script = (path, more = {}) => new Promise((ok, no) => { const s = Object.assign(document.createElement('script'), { src: `https://${place.host}/npm/${path}`, async: true, crossOrigin: 'anonymous', fetchPriority: 'high', onload: ok, onerror: () => { s.remove(); no(Error('T3 Connect sign-in did not load.')) } }); for (const k in more) s.setAttribute(k, more[k]); document.head.append(s) })
 const store = () => window.__clerk_internal_electron?.tokenCache, JWT = '__clerk_client_jwt'
 // The desktop app keeps the sign-in: every request to Clerk carries it, and every answer may bring a newer one.

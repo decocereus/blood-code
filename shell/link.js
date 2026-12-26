@@ -57,8 +57,7 @@ export const base = () => here?.http ?? ''
 export async function request(path, body, method = 'POST', id = '', bytes = false) {
   const at = seatOf(id)
   if (!at) throw Error('This machine cannot be asked from here.', { cause: 0 })
-  const url = new URL(path, at.http).href, sign = at.cookie ? {} : at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(method, url, at.token) } : { authorization: 'Bearer ' + at.token }
-  const r = await fetch(url, { method, headers: { ...sign, 'x-t3-orchestration-protocol': '2', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body || undefined, signal: AbortSignal.timeout(12000) })
+  const r = await fetchAt(at, path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body || undefined, signal: AbortSignal.timeout(12000) })
   if (!r.ok) throw Error(r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : `The machine answered ${r.status}.`, { cause: r.status })
   return bytes ? new Uint8Array(await r.arrayBuffer()) : r.text()
 }
@@ -234,11 +233,11 @@ async function theirs() {
         about.set(e.id, live); bootstrapEnvs.set(e.id, live.environmentId)
       }
       freshAt = 0
-      const tok = e.id === 'primary' ? (await localBearer(e.httpBaseUrl)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
+      const tok = (e.id === 'primary' && await localBearer(e.httpBaseUrl)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
       return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok)
     } })
   }
-  let c; try { c = JSON.parse(await b.getConnectionCatalog?.() ?? 'null') } catch { } if (!c) return out
+  const c = await catalog(); if (!c) return out
   const seen = new Map()
   for (const t of c.targets ?? []) {
     if (!seen.has(t.environmentId)) { seen.set(t.environmentId, { id: t.environmentId, label: t.label, ways: [], off: !!c.disabledEnvironmentIds?.includes(t.environmentId) }); out.push(seen.get(t.environmentId)) }
@@ -262,7 +261,7 @@ export const place = () => { const at = hash(), [, machine, thread] = at.match(/
 // Switching a machine off keeps it saved but leaves it alone. T3 Code's own list says so for its machines, a list of ours for the rest.
 const OFF = 'blood:off', off = () => { try { return JSON.parse(localStorage.getItem(OFF)) ?? [] } catch { return [] } }
 export async function enable(id, on) {
-  const b = bridge(); let c; try { c = JSON.parse(await b?.getConnectionCatalog?.() ?? 'null') } catch { }
-  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await b.setConnectionCatalog(JSON.stringify(c)) }
+  const c = await catalog()
+  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await keepCatalog(c) }
   else localStorage.setItem(OFF, JSON.stringify([...off().filter(x => x !== id), ...(on ? [] : [id])]))
 }
