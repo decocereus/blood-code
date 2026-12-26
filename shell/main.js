@@ -134,7 +134,7 @@ const stick = f => {
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 let firstLook = true
 async function look({ clientSettings } = {}) {
-  const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
+  const get = k => { const v = localStorage.getItem(k); if (v?.[0] !== '"' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(k)) return v; try { return JSON.parse(v) } catch { return v } }, b = window.desktopBridge
   const settings = clientSettings ?? (firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null))
   const chosen = window.__bloodBoot?.chosen()
   app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', bloodPalette: get('blood:palette') ?? '', icons: get('blood:icons') ?? '', iconWeight: get('blood:icon-weight') ?? '', marks: get('blood:lucide-marks') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
