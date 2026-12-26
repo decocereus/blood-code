@@ -110,6 +110,11 @@ function controls(cdp) {
   }
   return {click, waitFor, press, move, failing, tap, drag}
 }
+// Every page from now on keeps what its shell tells Blood in `e2eSaid`, as name, id and value. The answer ends that. `more` runs before the page.
+async function listen(cdp, more = '') {
+  const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `{ let app; const said = window.e2eSaid = []; Object.defineProperty(window, 'bloodCode', { get: () => app, set: v => { app = v; const event = v.event; v.event = (...a) => { said.push(a); return event.apply(v, a) } } }) } ${more}` })
+  return () => cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+}
 const post = (url, body) => fetch(url, {method:'POST', ...(body === undefined ? {} : {body:JSON.stringify(body)})})
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -1448,6 +1453,23 @@ const SUITES = {
     const ok = steps.every(s => s.field === 'combobox' && s.open === 'true' && s.focus && s.list === 'listbox' && s.right) && steps.map(s => s.row).join() === [0, 1, 2, 1].map(i => 'palette-item-' + i).join()
     await press('Escape')
     return {ok, steps}
+  },
+
+  // A start says what this device keeps in one order, the settings first, and says nothing of a filter that is empty.
+  async startOrder(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), KEYS = ['t3code:client-settings:v1', 'blood:scopes', 'blood:hides', 'blood:editor'], names = ['menus-settings', 'menus-scopes', 'menus-hides', 'menus-editor-is']
+    const deaf = await listen(cdp)
+    const start = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`e2eSaid.some(s => s[0] === 'menus-editor-is')`); return cdp.eval(`[...new Set(e2eSaid.map(s => s[0]))].filter(n => ${JSON.stringify(names)}.includes(n))`) }
+    const keep = (scopes, hides) => cdp.eval(`(() => { const v = ['{}', ${JSON.stringify(scopes)}, ${JSON.stringify(hides)}, 'cursor']; ${JSON.stringify(KEYS)}.forEach((k, i) => localStorage.setItem(k, v[i])); sessionStorage.removeItem('blood:scopes') })()`)
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      await keep('[]', '[]'); const empty = await start()
+      await keep('["e2e-proj"]', '[]'); const full = await start()
+      return {ok: empty.join() === 'menus-settings,menus-hides,menus-editor-is' && full.join() === names.join(), empty, full}
+    } finally {
+      await deaf()
+      await cdp.eval(`${JSON.stringify(KEYS)}.forEach(k => localStorage.removeItem(k)); sessionStorage.removeItem('blood:scopes')`).catch(() => {})
+    }
   },
 
   async auth(cdp, baseUrl) {
