@@ -7,17 +7,18 @@ const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const app = window.bloodCode, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
 // Settings T3 keeps beside its client settings.
 const OWN = { '@pins': 'blood:pins', '@repos': 't3code:worktree-repository-choices:v1', '@skew': 't3code:version-mismatch-dismissals:v1', '@resize': 't3code.resizeImageAttachments', '@nav': 't3code.hiddenNavigationEntries', '@bloodNav': 'blood:hidden-navigation', '@raw': 't3code:voice-raw-audio:v1', '@voice': 't3code:voice-audio-grant:v1', '@voiceclean': 't3code:voice-cleanup-grant:v1', '@theme': 't3code:theme', '@mode': 't3code:theme-appearance-mode', '@follow': 't3code:theme-follow-system', '@halves': 't3code:theme-halves:v1', '@themes': 't3code:themes:v1', '@look': 'blood:look', '@bloodPalette': 'blood:palette', '@bloodSeen': 'blood:mode-seen', '@bloodScare': 'blood:mode-scare', '@separate': 't3code:typography-advanced', '@published': 't3code:environment-themes:v1', '@usage': 't3code:usage-page-preferences:v1', '@fleetMuted': 'blood:agent-ambience-muted', '@icons': 'blood:icons', '@iconWeight': 'blood:icon-weight' }
-const parse = v => { try { return JSON.parse(v) } catch { return v } }, own = k => { const v = localStorage.getItem(OWN[k]); return v === null ? undefined : parse(v) }
+// These hold bare words, so a theme called Null or 123 is its name. Only one in quotes is JSON.
+const BARE = /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/, parse = v => { try { return JSON.parse(v) } catch { return v } }, own = k => { const v = localStorage.getItem(OWN[k]); return v === null ? undefined : BARE.test(OWN[k]) && v[0] !== '"' ? v : parse(v) }
 // What this browser took over from each machine, kept as T3 keeps it.
 const ADOPT = { theme: 't3code:default-theme-applied:v2:', mode: 't3code:default-appearance-applied:v1:' }
 const adopted = () => { const all = { theme: {}, mode: {} }; for (const [what, lead] of Object.entries(ADOPT)) for (const k of Object.keys(localStorage)) if (k.startsWith(lead)) all[what][k.slice(lead.length)] = localStorage.getItem(k); return all }
 const stored = async () => await bridge?.getClientSettings?.().catch(() => null) ?? parse(localStorage.getItem(KEY)) ?? {}
 const read = async () => { const all = { ...await stored() }; if (bridge && localStorage.getItem(OWN['@pins']) === null) try { all['@pins'] = JSON.parse(await bridge.getConnectionCatalog()).pinnedEnvironmentIds ?? [] } catch { } for (const k in OWN) { let v = own(k); if (k === '@voice' && v?.pending) { const kept = localStorage.getItem(OWN[k] + ':saved:' + v.pending.id); v = kept === null ? v.previous : kept === 'true' ? v.pending : 'off' } if (v !== undefined) all[k] = v } all['@adopted'] = adopted(); app.event('settings-device', bridge ? 'desktop' : '', JSON.stringify({ '@resize': true, '@zone': Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', ...times, ...all })) }
-// One change after another, so none is lost.
+// One change after another, so none is lost. When the desktop app cannot read what it keeps, nothing is written over it.
 let last = Promise.resolve()
 // An answer waits until the paint that asked is over: the painter cannot be entered twice.
 const answer = (...all) => setTimeout(() => app.event(...all))
-export const write = change => { const now = last.then(async () => { const all = { ...await stored(), ...change }; if (bridge?.setClientSettings) await bridge.setClientSettings(all); localStorage.setItem(KEY, JSON.stringify(all)); app.event('menus-settings', '', JSON.stringify(all)); await dress() }); last = now.catch(() => { }); return now }
+export const write = change => { const now = last.then(async () => { const all = { ...await bridge?.getClientSettings?.() ?? parse(localStorage.getItem(KEY)), ...change }; if (bridge?.setClientSettings) await bridge.setClientSettings(all); localStorage.setItem(KEY, JSON.stringify(all)); app.event('menus-settings', '', JSON.stringify(all)); await dress() }); last = now.catch(() => { }); return now }
 const unsaved = e => app.event('say', '', `That could not be saved on this device: ${e.message ?? e}`)
 // A new look starts from a bare page, so nothing of the old one stays.
 const bare = () => { const d = document.documentElement; for (const k of [...d.style]) if (k.startsWith('--app-theme-')) d.style.removeProperty(k); d.style.removeProperty('background-color'); document.body.style.backgroundColor = ''; d.removeAttribute('data-theme-id'); d.removeAttribute('data-theme-selected'); document.adoptedStyleSheets[0]?.replaceSync('') }
@@ -50,7 +51,7 @@ Object.assign(extra, {
     if (lost) return
     const all = JSON.parse(v), rest = {}, was = {}
     // Storage that is full or closed keeps none of a change, and the page takes back what it showed.
-    try { for (const k in all) if (OWN[k]) { was[k] = localStorage.getItem(OWN[k]); if (all[k] === null) localStorage.removeItem(OWN[k]); else localStorage.setItem(OWN[k], typeof all[k] === 'string' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(OWN[k]) ? all[k] : JSON.stringify(all[k])) } else rest[k] = all[k] }
+    try { for (const k in all) if (OWN[k]) { was[k] = localStorage.getItem(OWN[k]); if (all[k] === null) localStorage.removeItem(OWN[k]); else localStorage.setItem(OWN[k], typeof all[k] === 'string' && BARE.test(OWN[k]) ? all[k] : JSON.stringify(all[k])) } else rest[k] = all[k] }
     catch (e) { lost = true; for (const k in was) try { was[k] === null ? localStorage.removeItem(OWN[k]) : localStorage.setItem(OWN[k], was[k]) } catch { } return void setTimeout(async () => { lost = false; await read(); if (Object.keys(all).some(k => /^@(look|bloodPalette|theme|mode|follow|halves|themes|published)$/.test(k))) app.event('set-theme-lost'); else unsaved(e); dress() }) }
     if (('@bloodPalette' in all || '@look' in all) && !Object.keys(rest).length) {
       return changeLook(() => dress(true))

@@ -25,7 +25,7 @@ Object.assign(extra, {
   'keep-file': async k => { const f = await stow(k); if (f) held.set(k, f); app.event('menus-keep-file', k, f ? URL.createObjectURL(f) : '') },
   'caret-end': () => pen()?.end(),
   // Files of a message that came back to the draft are read again, so they can leave with it once more.
-  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return null } })); app.event('menus-held-back', '', JSON.stringify(all.filter(Boolean))) },
+  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return { key: f.key, name: f.name, lost: true } } })); app.event('menus-held-back', '', JSON.stringify(all)) },
   // The draft with its links drawn as chips.
   'draft-chips': h => { const p = pen(); if (!p) return; p.set(p.known(h)); extra['chips-again'](); p.tell(); p.end() },
   // A message that waits elsewhere now: its files are kept for it.
@@ -98,14 +98,16 @@ const open = (r, b) => { for (let e = r.startContainer.parentElement?.closest('[
 const see = (rows, b) => { const h = innerHeight; if (b.top < 80 || b.bottom > h - 220) { let s = rows; while (s && !/auto|scroll/.test(getComputedStyle(s).overflowY)) s = s.parentElement; s?.scrollBy({ top: b.top - h * .4 }) } }
 // A page an agent drew holds words that cannot be marked from here: all of it is.
 const LIT = ['outline-2', 'outline-(color:--app-theme-search-match-active-background,oklch(0.774202_0.151946_74.331))']
+// Lower case that keeps every place: a letter that would grow longer stays as it is.
+const low = t => { const l = t.toLowerCase(); return l.length === t.length ? l : Array.from(t, c => { const s = c.toLowerCase(); return s.length === c.length ? s : c }).join('') }
 const mark = go => {
   const rows = app.place('rows'); if (!rows || !window.Highlight) return
-  const q = hunted.query?.toLowerCase(), some = new Highlight(), one = new Highlight(); rows.toggleAttribute('data-thread-find-highlights', !!q)
+  const q = low(hunted.query ?? ''), some = new Highlight(), one = new Highlight(); rows.toggleAttribute('data-thread-find-highlights', !!q)
   CSS.highlights.set('t3-thread-find', some); CSS.highlights.set('t3-thread-find-active', one); for (const v of rows.querySelectorAll('[data-thread-find-visual].outline-2')) v.classList.remove(...LIT); if (!q) return
   for (const row of rows.querySelectorAll('[data-r^="row:"]')) {
     let n = 0; const here = row.dataset.r === 'row:' + hunted.row, w = document.createTreeWalker(row, NodeFilter.SHOW_TEXT), nodes = []; let all = ''
     for (let t; t = w.nextNode();) { if (t.parentElement.closest('button,.sr-only,time,svg,[data-thread-find-ignore]')) continue; nodes.push([all.length, t]); all += t.data }
-    all = all.toLowerCase(); const at = i => { let k = nodes.length - 1; while (nodes[k][0] > i) k--; return [nodes[k][1], i - nodes[k][0]] }
+    all = low(all); const at = i => { let k = nodes.length - 1; while (nodes[k][0] > i) k--; return [nodes[k][1], i - nodes[k][0]] }
     for (let i = all.indexOf(q); i >= 0; i = all.indexOf(q, i + q.length), n++) {
       const r = document.createRange(); r.setStart(...at(i)); const [e, o] = at(i + q.length - 1); r.setEnd(e, o + 1)
       if (here && n === hunted.nth) { one.add(r); if (go) { const b = r.getBoundingClientRect(); open(r, b); see(rows, b) } } else some.add(r)

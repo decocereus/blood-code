@@ -4,7 +4,7 @@ if (parent === window || !/[?&]one=[^&]/.test(location.search)) { const l = docu
 // it can be painted while the scripts after it are still on their way.
 {
   const doc = document.documentElement, beside = parent !== window, asked = matchMedia('(prefers-color-scheme: dark)')
-  const raw = k => { try { return localStorage.getItem(k) } catch { return null } }, get = k => { const v = raw(k); try { return JSON.parse(v) } catch { return v } }
+  const raw = k => { try { return localStorage.getItem(k) } catch { return null } }, get = k => { const v = raw(k); if (v?.[0] !== '"' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(k)) return v; try { return JSON.parse(v) } catch { return v } }
   // What the reader chose, as one text. The colour the page had last time holds for as long as this is the same.
   const chosen = () => JSON.stringify([asked.matches, ...['blood:look', 'blood:palette', 't3code:theme', 't3code:theme-appearance-mode', 't3code:theme-follow-system', 't3code:theme-halves:v1'].map(raw)])
   const last = get('blood:boot-paper'), known = last?.chosen === chosen() && CSS.supports('color', last.paper)
