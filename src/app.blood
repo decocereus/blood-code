@@ -187,12 +187,18 @@ priv fn App.is_flat_row(s: App, i: u64) -> bool {
     t.group.is_empty() && (sh is .Pinned || sh is .Active)
 }
 
-pub fn App.select(mut s: App, id: str) {
+pub fn App.select(mut s: App, id: str) { s.select_at(id, false) }
+
+/// Opens `id` directly on the currently seated machine without inferring or re-switching machines via `host_of(id)`.
+/// Used when the caller already knows or switched to the exact target environment (prevents colliding thread IDs from bouncing back).
+pub fn App.select_local(mut s: App, id: str) { s.select_at(id, true) }
+
+priv fn App.select_at(mut s: App, id: str, here: bool) {
     if id != s.desk.pop.me && s.pop_away("pop-go", id, "") { return }
     s.page_off()
     let was_lk = s.lk_on()
     if s.menus.astray.on { s.menus.astray = Astray.default() } else if s.open == id && !was_lk { return }
-    let far = s.host_of(id)
+    let far = if here { "" } else { s.host_of(id) }
     if !far.is_empty() {
         let had = s.box_stash()
         s.sit(far)
@@ -200,17 +206,6 @@ pub fn App.select(mut s: App, id: str) {
     } else {
         s.box_turn_to(s.seat_env_here(), id)
     }
-    s.select_opened(id, was_lk)
-}
-
-/// Opens `id` directly on the currently seated machine without inferring or re-switching machines via `host_of(id)`.
-/// Used when the caller already knows or switched to the exact target environment (prevents colliding thread IDs from bouncing back).
-pub fn App.select_local(mut s: App, id: str) {
-    if id != s.desk.pop.me && s.pop_away("pop-go", id, "") { return }
-    s.page_off()
-    let was_lk = s.lk_on()
-    if s.menus.astray.on { s.menus.astray = Astray.default() } else if s.open == id && !was_lk { return }
-    s.box_turn_to(s.seat_env_here(), id)
     s.select_opened(id, was_lk)
 }
 
@@ -680,7 +675,7 @@ pub fn App.on_config(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     s.media_config(v)?
     if v.opt_field("environment")? is .Some(e) { s.machine = e.str_or("label", "")?; s.pages.settings.stage = e.str_or("serverVersion", "")?; if e.opt_field("platform")? is .Some(p) { s.machines.kind = p.str_or("machine", "server")? } }
     // After the name, which the notice says.
-    if v.opt_field("lastEventLoopStall")? is .Some(x) { let stall: str = std.text.from_utf8_lossy(x.raw()?); s.conn_froze("", stall) }
+    if v.opt_field("lastEventLoopStall")? is .Some(x) { let stall: str = std.text.from_utf8_lossy(x.raw()?); s.conn_froze(stall) }
     if v.opt_field("settings")? is .Some(set) { text(set, "environmentIcon", mut s.machines.chosen)? }
     if v.opt_field("settings")? is .Some(set) { text(set, "defaultRuntimeMode", mut s.access)? }
     if v.opt_field("environment")? is .Some(e) {
@@ -870,11 +865,10 @@ pub fn App.on_thread(mut s: App, said: std.json.Cursor) fails { std.json.Bad } {
         if p.opt_field("thread")? is .Some(th) { s.work_ties(s.open.clone(), th)? }
         let runs = p.field("runs")?
         while runs.next_elem()? is .Some(r) { s.runs.push(read_run(r)?) }
-        let seen_idx: Map<str, u64> = Map.new()
-        let inh = s.inherited(p)?
-        for i in move inh { s.put_item_fast(move i, mut seen_idx) }
+        let news = s.inherited(p)?
         let list = p.field("turnItems")?
-        while list.next_elem()? is .Some(t) { s.put_item_fast(read_item(t)?, mut seen_idx) }
+        while list.next_elem()? is .Some(t) { news.push(read_item(t)?) }
+        s.items_join(move news)
         // One that is put back from memory is drawn when all of it was heard.
         if !s.connect.replays { s.render(); s.dom.tell('B', "", "") }
     } else if kind == "text-delta" {
@@ -908,14 +902,7 @@ pub fn App.put_item(mut s: App, new: Item) {
     let at = s.items.len()
     for i in 0..s.items.len() {
         if s.items[i].id == new.id {
-            let old: view Item = s.items[i]
-            let next = new.clone()
-            // The server may repeat an item with less text than the deltas already brought.
-            if next.live && old.text.starts_with(next.text) { next.text = old.text.clone() }
-            next.drawn = if next.text.starts_with(old.text) { old.drawn } else { 0 }
-            let redo = next.drawn < old.drawn
-            s.items[i] = move next
-            if redo { s.dom.paint("row:${new.id}", "") }
+            s.put_over(i, new)
             return
         }
         if s.items[i].order > new.order && at == s.items.len() { at = i }
@@ -923,7 +910,19 @@ pub fn App.put_item(mut s: App, new: Item) {
     s.items.insert(at, new.clone()) ?? {}
 }
 
-/// Puts many items in their places at once: the older part of a long thread, which goes before all that is here.
+/// Puts a newer version of an item in the place of the old one.
+priv fn App.put_over(mut s: App, i: u64, new: Item) {
+    let old: view Item = s.items[i]
+    let next = new.clone()
+    // The server may repeat an item with less text than the deltas already brought.
+    if next.live && old.text.starts_with(next.text) { next.text = old.text.clone() }
+    next.drawn = if next.text.starts_with(old.text) { old.drawn } else { 0 }
+    let redo = next.drawn < old.drawn
+    s.items[i] = move next
+    if redo { s.dom.paint("row:${new.id}", "") }
+}
+
+/// Puts many items in their places at once: all of a snapshot, or the older part of a long thread, which goes before all that is here.
 /// Rows never drawn are drawn because they are new, so only the last item, next to what is here, is told to its neighbours.
 pub fn App.items_join(mut s: App, move news: Vec<Item>) {
     let known: Set<str> = Set.new()
@@ -940,31 +939,6 @@ pub fn App.items_join(mut s: App, move news: Vec<Item>) {
         } else { for i in fresh { s.put_item(i) } }
     }
     for i in again { s.put_item(i) }
-}
-
-priv fn App.put_item_fast(mut s: App, move new: Item, mut seen_idx: Map<str, u64>) {
-    s.stale.push(new.id.clone())
-    if seen_idx.lookup(new.id) is .Some(i) {
-        let old: view Item = s.items[i]
-        let next = new.clone()
-        if next.live && old.text.starts_with(next.text) { next.text = old.text.clone() }
-        next.drawn = if next.text.starts_with(old.text) { old.drawn } else { 0 }
-        let redo = next.drawn < old.drawn
-        s.items[i] = move next
-        if redo { s.dom.paint("row:${new.id}", "") }
-        return
-    }
-    let n = s.items.len()
-    if n == 0 || new.order >= s.items[n - 1].order {
-        seen_idx.insert(new.id.clone(), n)
-        s.items.push(move new)
-        return
-    }
-    let at = n
-    for i in 0..n { if s.items[i].order > new.order { at = i; break } }
-    s.items.insert(at, move new) ?? {}
-    seen_idx.clear()
-    for i in 0..s.items.len() { seen_idx.insert(s.items[i].id.clone(), i) }
 }
 
 // Drawing
@@ -987,7 +961,7 @@ pub fn App.render(mut s: App) {
     s.dom.paint("strip", s.v_strip())
     if s.list_old || s.list_some { if s.list_old { s.rows_dirty = true } else { s.rows_again = true }; s.rows_learn(); s.branch_pulls_want(); s.tail_grow(); s.leave_look(); s.retitle_look(); s.scope_reveal(); s.faces_due(); s.side_near = !s.list_old; s.paint_sidebar(); s.side_near = false; s.list_some = false; { let line = s.crumb_named(s.v_crumb()); s.dom.paint("crumb", line) }; s.list_old = false }
     else if !s.side_stale.is_empty() { s.paint_side_stale() }
-    s.dom.paint("controls", s.v_controls())
+    s.dom.paint("controls", s.v_controls_menus())
     s.dom.paint("send", s.v_send())
     let show_aside = s.details && !s.lk_on() && s.roomy() && !s.panel_on()
     if s.aside_dirty || show_aside != s.aside_shown || s.dom.is_blank("aside") {
@@ -1002,7 +976,7 @@ pub fn App.render(mut s: App) {
     s.thread_links_want()
     s.setup_paint()
     s.echo_paint()
-    s.news_paint()
+    s.news_stray()
     s.live_paint()
     s.media_paint()
     s.living_paint()
