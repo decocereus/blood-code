@@ -17,48 +17,4 @@ Object.assign(extra, {
     if (!host) return say('unreachable')
     try { await pair({ host, code: p.credential }); say('paired', host); await extra.repick() } catch { say('manual', host) }
   },
-  // Prompt link landing & new-thread-link actions (src/prompt_links.blood)
-  // Always ensure standalone front mode is exited (`front('')`) before dispatching app routes/menus.
-  promptLinkChoose: raw => {
-    try {
-      const { choice, remember } = JSON.parse(raw)
-      if (remember && (choice === 'app' || choice === 'browser')) {
-        try { localStorage.setItem('t3code:prompt-link-opener', JSON.stringify(choice)) } catch { }
-      }
-      if (choice === 'browser') {
-        app.event('front', '', '')
-        const q = location.search || (hash().includes('?') ? '?' + hash().split('?')[1] : '')
-        if (q) app.event('page', 'new' + q, '')
-      }
-    } catch { }
-  },
-  // The box "Remember my choice" was ticked, with what was chosen last if anything was, or cleared.
-  promptLinkKeep: choice => { try { localStorage.setItem('t3code:prompt-link-opener', JSON.stringify(choice || null)) } catch { } },
-  promptLinkReopen: () => {
-    app.event('front', '', '')
-    const q = location.search || (hash().includes('?') ? '?' + hash().split('?')[1] : '')
-    if (q) app.event('page', 'new' + q, '')
-    else location.reload()
-  },
-  promptLinkClone: url => {
-    if (!url) return
-    requestAnimationFrame(() => {
-      const inp = document.querySelector('[data-input=menus-pal]')
-      if (inp) {
-        if (inp.value !== url) inp.value = url
-        inp.focus({ preventScroll: true })
-      }
-    })
-  },
-  promptLinkScratch: () => {
-    app.event('front', '', '')
-    app.event('no-project', '', '')
-    const q = location.search || (hash().includes('?') ? '?' + hash().split('?')[1] : '')
-    if (q) app.event('page', 'new' + q, '')
-  },
-  promptLinkCheckout: url => {
-    if (!url) return
-    app.event('front', '', '')
-    app.event('page', 'pull-requests?q=' + encodeURIComponent(url), '')
-  },
 })

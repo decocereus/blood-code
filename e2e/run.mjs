@@ -250,7 +250,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 100))
       const msgEl = document.querySelector('[data-r^="text:"]')
@@ -374,7 +373,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'no draft' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Test optimistic send + deterministic server refusal -> draft must roll back AND show refusal!
       const msg = 'FORCE_REFUSAL verify optimistic rollback'
       draft.pen.edit(0, draft.pen.said().length, msg)
@@ -410,7 +408,6 @@ const SUITES = {
     const res = await cdp.eval(`(async () => {
       const subId = ${JSON.stringify(THREAD_SUB)}
       for (let i = 0; i < 60 && !document.querySelector('[data-r=list] [data-act=open]'); i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Verify sidebar thread row <li> elements inside side:* regions have non-zero height & sidebar-section metadata (menus_drag compatibility)
       const listEl = document.querySelector('ul[data-r=list]')
       const rowLis = [...(listEl?.children ?? [])].filter(e => e.dataset?.r?.startsWith('side:')).flatMap(e => [...e.children]).filter(e => e.tagName === 'LI')
@@ -508,52 +505,23 @@ const SUITES = {
   },
 
   async 'prompt-link'(cdp, baseUrl) {
+    const {waitFor, click} = controls(cdp), said = "document.querySelector('[data-input=draft]')?.pen?.said()"
+    // The address of a shared link opens a new thread with its words, without the hidden character, and says so.
+    await cdp.goto(`${baseUrl}/new?prompt=Hello%E2%80%8Bworld`)
+    const cleaned = await waitFor(`${said} === 'Helloworld'`)
+    const hasWarning = await waitFor(`document.body.textContent.includes('This prompt had hidden characters, it may be malicious')`)
+    // A link to a thread where something is written asks before it replaces that.
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
-    const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !document.querySelector('[data-input=draft]')?.pen; i++) await new Promise(r => setTimeout(r, 100))
-      const draft = document.querySelector('[data-input=draft]')
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
-      // Open a new thread draft with existing user text, then open /new?prompt= with hidden zero-width char -> warning AND replace guard
-      window.bloodCode.event('new', '', '')
-      await new Promise(r => setTimeout(r, 100))
-      const newDraft = document.querySelector('[data-input=draft]')
-      newDraft.pen.edit(0, newDraft.pen.said().length, 'Existing user work')
-      window.bloodCode.event('draft', '', 'Existing user work')
-      await new Promise(r => setTimeout(r, 80))
-      window.bloodCode.event('page', 'new?prompt=Hello%E2%80%8Bworld', '')
-      await new Promise(r => setTimeout(r, 150))
-      const hasWarning = !!document.querySelector('[data-prompt-link-warning]')
-      const hasReplace = !!document.querySelector('[data-prompt-link-replace]')
-      // Confirm replacement -> draft becomes sanitized "Helloworld"
-      document.querySelector('[data-act="pl-replace-draft"]')?.click()
-      await new Promise(r => setTimeout(r, 120))
-      const replaced = newDraft.pen.said().includes('Helloworld') && !newDraft.pen.said().includes('\\u200B')
-
-      // Test standalone new-thread-link actions: Clone, Reopen, Checkout actually transition out of front & open target UI
-      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'missing-repository', search: '?repo=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code&prompt=hi' }))
-      await new Promise(r => setTimeout(r, 120))
-      document.querySelector('[data-act="pl-clone"]')?.click()
-      await new Promise(r => setTimeout(r, 140))
-      const cloneOpenedPal = (document.querySelector('[data-input=menus-pal]')?.value ?? '').includes('github.com/decocereus/blood-code')
-      window.bloodCode.event('layer-close', '', '')
-      await new Promise(r => setTimeout(r, 60))
-
-      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'pull-request-checkout', search: '?pr=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code%2Fpull%2F42' }))
-      await new Promise(r => setTimeout(r, 120))
-      document.querySelector('[data-act="pl-checkout"]')?.click()
-      await new Promise(r => setTimeout(r, 140))
-      const checkoutOpenedPr = !document.body.textContent.includes('Check out decocereus/blood-code#42?') && document.body.textContent.includes('Pull requests')
-
-      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'opened', search: '?prompt=reopened' }))
-      await new Promise(r => setTimeout(r, 120))
-      history.replaceState(null, '', '/?prompt=reopened')
-      document.querySelector('[data-act="pl-reopen"]')?.click()
-      await new Promise(r => setTimeout(r, 160))
-      const reopenExitedFront = !document.body.textContent.includes('This link is open')
-
-      return { ok: hasWarning && hasReplace && replaced && cloneOpenedPal && checkoutOpenedPr && reopenExitedFront && window.bloodCodeErrors.length === 0, hasWarning, hasReplace, replaced, cloneOpenedPal, checkoutOpenedPr, reopenExitedFront, errors: window.bloodCodeErrors }
+    await waitFor(`!!document.querySelector('[data-input=draft]')?.pen && !!document.querySelector('[data-r^="text:"]')`)
+    await cdp.eval(`(async () => {
+      const { pen } = document.querySelector('[data-input=draft]'), { link } = await import(new URL('desktop.js', document.querySelector('script[type=module]').src))
+      pen.edit(0, pen.said().length, 'Existing user work'); window.bloodCode.event('draft', '', 'Existing user work')
+      link('https://app.t3.codes/threads/env-e2e-local/e2e-thread-main?prompt=Second%E2%80%8Bprompt')
     })()`)
-    return res
+    const asked = await waitFor(`!!document.querySelector('[data-act=desk-prompt]') && ${said} === 'Existing user work'`)
+    if (asked) await click('[data-act=desk-prompt]')
+    const replaced = asked && await waitFor(`${said} === 'Secondprompt'`), errors = await cdp.eval('window.bloodCodeErrors')
+    return {ok:cleaned && hasWarning && replaced && !errors.length, cleaned, hasWarning, asked, replaced, errors}
   },
 
   async 'thread-links'(cdp, baseUrl) {
@@ -563,7 +531,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
 
       // Wait briefly for archived thread metadata lookup (orchestration.getThreadLinkMetadata)
       for (let i = 0; i < 30 && !document.body.textContent.includes('Archived Design Thread'); i++) await new Promise(r => setTimeout(r, 50))

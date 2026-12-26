@@ -146,6 +146,5 @@ if (bridge) {
     'web-film-end': id => void stop(id), 'web-attach': id => void attach(id), 'web-show-file': path => { bridge.revealArtifact(path).catch(() => { }) },
     'web-copy-path': path => navigator.clipboard.writeText(path).then(() => { app.event('web-copied', '1'); setTimeout(() => app.event('web-copied', ''), 2000) }, e => failed('copy', e)),
     'web-pick': v => void draw(JSON.parse(v)), 'web-pick-off': () => { const p = pick; pick = null; if (p) { bridge.cancelPickElement(p.id).catch(() => { }); setTimeout(() => app.event('web-pick-end')) } },
-    'web-pick-may': v => { if (pick) bridge.setAnnotationSendEnabled?.(pick.id, !!v)?.catch?.(() => { }) },
   })
 }

@@ -80,7 +80,7 @@ Stable UI handles used across recipes:
 - Composer: `[data-input=draft]` (ProseMirror surface via `draft.pen`), `[data-citation-comment-trigger]` (citation pencil)
 - Cite popover: `textarea[placeholder*="comment"]`, `[data-cite=save]`, `[data-cite=cancel]`
 - Sidebar & timeline: `[data-r=list]`, `[data-act=open]`, `[data-r=rows]`, `.messages-timeline-row-frame`, `[data-act=fold-turn]`, `[data-act=talk-open]`
-- Overlays & banners: `[data-r=layer]`, `[data-prompt-link-warning]`, `[data-prompt-link-replace]`, `[data-act=pl-replace-draft]`
+- Overlays & banners: `[data-r=layer]`, `[data-r=stack]` (notices), `[data-act=desk-prompt]` (a linked prompt replaces the draft)
 - Health invariants checked on every suite: `window.bloodCodeErrors.length === 0`, zero uncaught `Runtime.exceptionThrown` page errors, no `"Blood Code stopped"` or `"Something went wrong."` crash screen.
 
 Read [`features/README.md`](./features/README.md) before driving a feature.
