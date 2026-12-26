@@ -5,7 +5,7 @@ import { Paragraph } from "@tiptap/extension-paragraph"
 import StarterKit from "@tiptap/starter-kit"
 import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands"
 import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history"
-import { AllSelection, EditorState, NodeSelection, Plugin, PluginKey, Selection, TextSelection } from "@tiptap/pm/state"
+import { AllSelection, EditorState, NodeSelection, Plugin, PluginKey, TextSelection } from "@tiptap/pm/state"
 import { Decoration, DecorationSet } from "@tiptap/pm/view"
 import { Fragment, Slice } from "@tiptap/pm/model"
 import { caretLineDirection, ComposerTextDirectionExtension } from "@t3tools/client-runtime/composer-editor/text-direction"
@@ -412,7 +412,6 @@ export function mount(el: HTMLElement, page: Any) {
       const m = map(), { pos, size } = hit as { pos: number; size: number }
       return { start: mdAt(m, pos), end: mdAt(m, pos + size) }
     },
-    before: () => { const m = map(); return m.value.slice(0, mdAt(m, editor.state.selection.head)) },
     // No menu opens for words in code or beside a chip.
     mute: () => literal() || inCode(editor.view) || [editor.state.selection.$from.nodeBefore, editor.state.selection.$from.nodeAfter].some((n: Any) => n?.isInline && n.isAtom && !n.isText && n.type.name !== "hardBreak"),
     set: (text: string) => write(text),
@@ -472,8 +471,5 @@ export function mount(el: HTMLElement, page: Any) {
       for (const [from, to] of all.reverse()) { const after = tr.doc.resolve(to).nodeAfter?.text?.[0] === " ", ahead = tr.doc.resolve(from).nodeBefore?.text?.endsWith(" "); tr.delete(!after && ahead ? from - 1 : from, after ? to + 1 : to) } typed = { kind: "deleteContent" }; editor.view.dispatch(tr); return true
     },
     language: (next: string) => { const pos = blockAt?.(), node = typeof pos === "number" && editor.state.doc.nodeAt(pos); if (!node || !editor.isEditable) return; editor.view.dispatch(editor.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, language: withLanguage(node.attrs.language ?? "", next) })); editor.chain().focus(pos + 1 + node.content.size).run() },
-    // Pasted words while the caret stands elsewhere go into the code block the text ends with.
-    tail: (text: string) => { const { view } = editor, end = Selection.atEnd(view.state.doc); if (!editor.isEditable || !text || !end.$from.parent.type.spec.code) return false; view.focus(); view.dispatch(markAsClipboardEdit(view.state.tr.setSelection(end).insertText(text), "paste").scrollIntoView()); return true },
-    get editor() { return editor },
   }
 }

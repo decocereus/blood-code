@@ -1,11 +1,10 @@
-// Makes src/any_answers.blood: answers a T3 server may give, made up from T3's own types, for the tests with generated input.
+// Makes src/any_answers_tests.blood: answers a T3 server may give, made up from T3's own types, for the tests with generated input.
 //   node tools/any_answers.mjs <folder of t3code>
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'; import { join, resolve } from 'node:path'; import { pathToFileURL } from 'node:url'; import { createRequire } from 'node:module'
 const t3 = resolve(process.argv[2]), at = join(t3, 'packages/contracts'), of = createRequire(join(at, 'package.json'))
 const get = async p => import(pathToFileURL(of.resolve(p)).href), { Schema, Arbitrary, Effect } = await get('effect')
 const { WsRpcGroup } = await import(pathToFileURL(join(at, 'src/rpc.ts')).href)
 const src = readdirSync('src').filter(f => f.endsWith('.blood') && !/_tests|any_/.test(f)).map(f => readFileSync('src/' + f, 'utf8')).join('\n')
-// Some types have rules that made-up values rarely meet: smaller ones, one at a time, meet them more often.
 const HAND = {
   'assets.createUrl': [{ relativeUrl: '/api/assets/token/picture.png', expiresAt: '2026-12-24T10:00:00.000Z' }],
   'attachments.createUploadUrl': [{ relativeUrl: '/api/attachments/upload/token', attachmentId: 'a1', expiresAt: '2026-12-24T10:00:00.000Z' }],

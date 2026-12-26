@@ -2,7 +2,7 @@
 // addresses, `/<machine>/<thread>` and `/settings/general`; everything here still speaks the first form, and this file translates.
 let paths = false
 // A chat in a frame, beside this one or in a window of its own, is told its thread after the #: the path there is that of the page around it.
-const framed = (() => { try { return parent !== window && /[?&](one|pop)=/.test(location.search) } catch { return false } })()
+const framed = parent !== window && /[?&](one|pop)=/.test(location.search)
 export const usePaths = () => { paths = !framed }
 const PAGE = /^\/(settings|usage|pull-requests|issues|workflows|agents)(?=\/|$)/
 export const hash = () => {

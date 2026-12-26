@@ -228,11 +228,9 @@ const flushTermMove = () => {
   const e = termMoveEv; termMoveEv = null
   if (!e) return
   const p = spot(e)
-  if (held || (p && p.page.dataset.mouse >= 1002)) {
-    if (p && p.page.dataset.mouse >= 1002 && (held ? p.col !== held.col || p.row !== held.row : p.page.dataset.mouse === '1003')) {
-      if (held) Object.assign(held, { col: p.col, row: p.row })
-      poke(p, 32 + (held ? held.b : 3))
-    }
+  if (p && p.page.dataset.mouse >= 1002 && (held ? p.col !== held.col || p.row !== held.row : p.page.dataset.mouse === '1003')) {
+    if (held) Object.assign(held, { col: p.col, row: p.row })
+    poke(p, 32 + (held ? held.b : 3))
   }
   if (e.buttons) return
   if (!p) {

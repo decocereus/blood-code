@@ -1,7 +1,7 @@
 // Files on their way into a message: what kind each is, pictures made small enough, and the uploads. What is taken and
 // what is said about it is decided in src/comp_files.blood.
 import { extra, hello } from './main.js'; import { stow, drop } from './menus_keep.js'
-const app = window.bloodCode, find = q => document.querySelector(q)
+const app = window.bloodCode
 export const held = new Map()
 // An address for a file of this page. A browser reads a page that names no encoding as Windows-1252, so one in UTF-8 gets the label it lacks.
 export const isPage = f => /^text\/html\b/i.test(f.type) || !f.type && /\.html?$/i.test(f.name)
@@ -126,4 +126,4 @@ Object.assign(extra, {
   // A file the machine does not take is named by where it lies, if this computer is that machine.
   'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('talk-note-pill-wrong', no.join('\n'), '')) },
 })
-const draft = () => app.place('draft', 'data-input'), chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))
+const chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))

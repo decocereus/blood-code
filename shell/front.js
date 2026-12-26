@@ -12,6 +12,7 @@ const url = inHash ? new URL(hash[2] || '/', location.origin) : new URL(location
 const secret = () => new URLSearchParams(url.hash.slice(1)).get('token')?.trim() || url.searchParams.get('token')?.trim() || ''
 const home = () => location.assign(new URL('./', location.href).href.replace(/\/(pair|guest|approve-agent|connect-agent)\/?$/, '/'))
 const say = (...a) => window.bloodCode.event(...a)
+const framed = (() => { try { return window.top !== window.self } catch { return true } })()
 let token = '', guest
 
 const ARM_DELAY_MS = 700
@@ -84,26 +85,23 @@ async function session() { try { const r = await fetch(new URL('/api/auth/sessio
 // ── Agent OAuth transport (/connect-agent & /approve-agent) ──
 // Blood is the sole owner of `request_gen`; JS never invents or increments generations independently.
 
-let armTimer = 0, activeArmGen = '', armCleanup = null
+let armTimer = 0, armCleanup = null
 
 function cancelArm() {
   if (armTimer) { clearTimeout(armTimer); armTimer = 0 }
-  activeArmGen = ''
   if (armCleanup) { armCleanup(); armCleanup = null }
 }
 
 function startArm(gen) {
   cancelArm()
-  activeArmGen = String(gen)
   const schedule = () => {
     if (armTimer) clearTimeout(armTimer)
     armTimer = setTimeout(() => {
       armTimer = 0
-      if (activeArmGen === String(gen)) say('agent-arm', String(gen), 'on')
+      say('agent-arm', String(gen), 'on')
     }, ARM_DELAY_MS)
   }
   const rearm = () => {
-    if (activeArmGen !== String(gen)) return
     say('agent-arm', String(gen), 'off')
     schedule()
   }
@@ -234,18 +232,7 @@ async function callConnectOAuth(gen, environmentId, pathSuffix, payload, retryOn
 export async function about(extra) {
   if (front.name === 'guest') { guest = await import('./guest.js'); return guest.about(extra) }
   if (front.name === 'connect-agent') return { query: fallbackConnectQuery() }
-  if (front.name === 'approve-agent') {
-    const framed = (() => { try { return window.top !== window.self } catch { return true } })()
-    return {
-      environmentId: url.searchParams.get('environment')?.trim() ?? '',
-      query: fallbackConnectQuery(),
-      framed,
-      clerkLoaded: false,
-      clerkFailed: false,
-      signedIn: false,
-      sessionReady: false,
-    }
-  }
+  if (front.name === 'approve-agent') return { environmentId: url.searchParams.get('environment')?.trim() ?? '', query: fallbackConnectQuery(), framed }
   return pairing()
 }
 
@@ -312,7 +299,6 @@ export async function open({ pair, extra }) {
 
     if (!isApprove) return
     if (!envId) return
-    const framed = (() => { try { return window.top !== window.self } catch { return true } })()
     if (framed) return
 
     // Mirror Clerk session state from account.js into Blood; Blood owns generations and initiates loads via `agentLoad`.
@@ -322,11 +308,10 @@ export async function open({ pair, extra }) {
       if (name === 'acct') {
         let acctId = ''
         try { acctId = JSON.parse(value)?.id ?? '' } catch { }
-        const missing = id === 'none'
         const loaded = id !== 'loading'
-        const failed = id === 'error' || missing
+        const failed = id === 'error' || id === 'none'
         const signedIn = id === 'in'
-        say('agent-clerk', '', JSON.stringify({ loaded, failed, missing, signedIn, sessionReady: signedIn, accountId: acctId }))
+        say('agent-clerk', '', JSON.stringify({ loaded, failed, signedIn, accountId: acctId }))
       }
     }
     acct.start?.(() => { })

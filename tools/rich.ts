@@ -2,7 +2,6 @@
 // T3=<folder of T3 Code's source> bun tools/rich.ts
 const t3 = process.env.T3!, web = t3 + "/apps/web", shared = t3 + "/packages/shared/src/", run = t3 + "/packages/client-runtime/src/"
 const text = (f: string) => Bun.file(f).text(), grab = async (f: string, name: string) => new RegExp(`export const ${name}\\b[^=]*= ([^;]+);`).exec(await text(f))?.[1] ?? (() => { throw Error(name) })()
-const links = await text(shared + "markdownLinks.ts")
 // Checking of data and lists of providers would bring half a megabyte along for a few patterns, so those stand here by themselves.
 const stand: Record<string, string> = {
   contracts: `export const COMPOSER_CONTEXT_LABEL_MAX_CHARS = ${await grab([...new Bun.Glob("**/*.ts").scanSync(t3 + "/packages/contracts/src")].map(f => t3 + "/packages/contracts/src/" + f).find(f => require("fs").readFileSync(f, "utf8").includes("export const COMPOSER_CONTEXT_LABEL_MAX_CHARS"))!, "COMPOSER_CONTEXT_LABEL_MAX_CHARS")}; export const ComposerContextId = { make: x => x }; export const THREAD_SEARCH_QUERY_MAX_LENGTH = 200, MODEL_SLUG_ALIASES_BY_PROVIDER = {}, ModelCapabilities = {}, ProviderDriverKind = { make: x => x }`,

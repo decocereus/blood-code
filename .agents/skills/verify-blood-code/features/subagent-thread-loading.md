@@ -16,7 +16,7 @@ Opening a busy running subagent thread with hundreds of tool executions and reas
 
 Preconditions: Isolated mock server running at `$BASE_URL` with `e2e-thread-subagent` (242 turn items, active running run `sub-r1`).
 
-- **Open running subagent thread**: Run `node e2e/run.mjs --url "$BASE_URL" --suite subagent --headless --evidence "$EVIDENCE_DIR"`. Observable result: `loaded: true`, `loadMs < 1500`, `crashed: false`, `errors: []`, and `$EVIDENCE_DIR/subagent-loaded.png` captured.
+- **Open running subagent thread**: Run `node e2e/run.mjs --url "$BASE_URL" --suite subagent --evidence "$EVIDENCE_DIR"`. Observable result: `loaded: true`, `loadMs < 1500`, `crashed: false`, `errors: []`, and `$EVIDENCE_DIR/subagent-loaded.png` captured.
 
 ## Gotchas
 

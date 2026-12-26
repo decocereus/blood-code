@@ -37,7 +37,6 @@ Object.assign(extra, {
   // After sleep the socket may only look open: it is let go and made again at once. One that was up is lost like any other, so what was on its way ends.
   afresh: () => { const was = ws; if (was?.up) { was.onclose(); was.close(); app.event('conn-retry', at?.id) } else { ws = undefined; was?.close(); clearTimeout(timer); connect() } },
   base: () => ws ? new URL(ws.url.replace(/^ws/, 'http')).origin : location.origin,
-  // Playback asks for a frame at a time.
   // Machines: Blood draws the list, the sign-in happens in link.js.
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
   repick: () => at ? pick().catch(() => { }) : connect(), hereNow: () => at?.id,
@@ -51,13 +50,10 @@ Object.assign(extra, {
     if (was) setTimeout(() => was.close(), 2000); if (s) adopt(s); else { ws = undefined; queueMicrotask(connect) }
     extra.here(''); queueMicrotask(() => { for (const f of hello) f() })
   },
-  // The older part of a thread.
-  past: async v => { const [id, from, env = '', gen = ''] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', gen ? `${env}\t${id}\t${gen}` : id, raw)) },
+  // The older part of a thread. It is long and Blood reads bytes, so it is never made into text.
+  past: async v => { const [id, from, env, gen] = v.split('\n'); let raw = ''; try { raw = await request(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`, '', 'GET', '', true) } catch (e) { on.E(String(e)) } stick(() => app.event('past', `${env}\t${id}\t${gen}`, raw)) },
   'past-on': () => setTimeout(() => stick(() => app.event('past-on'))),
 })
-let beat
-// It is long and Blood reads bytes, so it is never made into text.
-const old = path => request(path, '', 'GET', '', true)
 let ws
 const on = {
   E: e => { errors.push(e); console.warn('blood-code', e) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
@@ -255,10 +251,9 @@ async function connect() {
 }
 // Takes a socket as the one in use. Coalesces bursts into one animation frame (or timer when hidden) so streaming triggers at most one layout per frame.
 // Reschedules pending work on visibility changes and drains received frames for the active socket before processing close.
-let wsGen = 0, wsCleanup = null
+let wsCleanup = null
 function adopt(s) {
   wsCleanup?.()
-  const gen = ++wsGen
   ws = s; s.up ||= s.readyState === 1; sit(s.url); window.bloodCodeServer = new URL(s.url).origin.replace(/^ws/, 'http')
   let q = [], raf = 0, hiddenTimer = 0; const after = new MessageChannel()
   const cancel = () => {
@@ -267,10 +262,9 @@ function adopt(s) {
   }
   const flush = () => {
     cancel()
-    if (ws !== s || gen !== wsGen || !q.length) { q = []; return }
+    if (ws !== s || !q.length) { q = []; return }
     const batch = q; q = []
     stick(() => app.frames(batch))
-    if (q.length && ws === s && gen === wsGen) schedule()
   }
   const schedule = () => {
     if (raf || hiddenTimer) return
@@ -279,22 +273,22 @@ function adopt(s) {
     else raf = requestAnimationFrame(() => { after.port1.onmessage = () => { if (raf) flush() }; after.port2.postMessage(0) })
   }
   const onVis = () => {
-    if (ws !== s || gen !== wsGen || !q.length) return
+    if (ws !== s || !q.length) return
     if (document.hidden && raf) { cancelAnimationFrame(raf); raf = 0; schedule() }
     else if (!document.hidden && hiddenTimer) { clearTimeout(hiddenTimer); hiddenTimer = 0; schedule() }
   }
   document.addEventListener('visibilitychange', onVis)
   wsCleanup = () => { cancel(); document.removeEventListener('visibilitychange', onVis); after.port1.close(); q = [] }
   s.onmessage = e => {
-    if (ws !== s || gen !== wsGen) return
+    if (ws !== s) return
     q.push(e.data)
     schedule()
   }
   s.onclose = () => {
     cancel(); document.removeEventListener('visibilitychange', onVis)
-    if (ws !== s || gen !== wsGen) { q = []; return }
+    if (ws !== s) { q = []; return }
     if (q.length) flush()
-    if (ws !== s || gen !== wsGen) return
+    if (ws !== s) return
     after.port1.close(); wsCleanup = null; ws = undefined; q = []
     s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' }))
   }

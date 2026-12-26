@@ -7,8 +7,8 @@ const src=`const pages=${JSON.stringify(pages)};${spec.replace("export const par
 const M=(k,n)=>'\\u0001'+k+':'+n+'\\u0002',docs={},out=[];
 const junk=/^(aria-describedby|aria-controls|data-id|data-testid|data-thread-item|data-sidebar-row|data-sidebar-parent|data-timeline-row-id|data-message-id|data-assistant-citation-.*|data-thread-find-key|data-workspace-focus-key|data-base-ui-.*|inert)$/;
 for(const p of parts){try{const d=docs[p.from]??=new DOMParser().parseFromString(pages[p.from],'text/html');const f=p.find(d);if(!f){out.push({name:p.name,error:'not found'});continue}
- const e=f.cloneNode(true),missing=[];if(p.name==='row_card'){}
- const pick=s=>s==='self'?[e]:s==='@title'?[...e.querySelectorAll('[data-sidebar-row] span[dir=ltr],[data-sidebar-row] div[dir=ltr]')].filter(x=>x.textContent.includes('Fix flaky')).slice(-1):s==='@changes'?[...e.querySelectorAll('span')].filter(x=>/^\\+\\d+/.test(x.textContent.trim())).slice(0,1):s==='@machine'?[...e.querySelectorAll('span[dir=ltr]')].slice(-1):s.startsWith('li > ')?[...e.children].filter(x=>x.matches(s.slice(5))):[...e.querySelectorAll(s)];
+ const e=f.cloneNode(true),missing=[];
+ const pick=s=>s==='self'?[e]:s==='@changes'?[...e.querySelectorAll('span')].filter(x=>/^\\+\\d+/.test(x.textContent.trim())).slice(0,1):s.startsWith('li > ')?[...e.children].filter(x=>x.matches(s.slice(5))):[...e.querySelectorAll(s)];
  for(const [q,a,v] of p.set??[])for(const x of pick(q))v===null?x.removeAttribute(a):a==='html'?x.innerHTML=v:x.setAttribute(a,v);
  p.edit?.(e,d);
  for(const [q,a] of p.act??[])for(const x of e.querySelectorAll(q))x.closest('button').setAttribute('data-act',a);
@@ -17,7 +17,7 @@ for(const p of parts){try{const d=docs[p.from]??=new DOMParser().parseFromString
  const slots=(p.slots??[]).map(([s,n])=>{const x=pick(s)[0];if(!x)missing.push(s);return[x,n]});
  // What an open menu puts around its button to hold the keyboard. Left in a list, each one, fixed to the window, makes the browser sort the whole page into layers anew.
  for(const x of e.querySelectorAll('span[style*="clip-path: inset(50%)"][style*="position: fixed"]'))if(!x.childNodes.length)x.remove();
- for(const x of [e,...e.querySelectorAll('*')])for(const a of [...x.attributes])if(junk.test(a.name)||a.name==='id'&&!/^_r_/.test(a.value)||a.name==='style'&&/--scroll-area/.test(a.value))x.removeAttribute(a.name);
+ for(const x of [e,...e.querySelectorAll('*')])for(const a of [...x.attributes])if(junk.test(a.name)||a.name==='id'&&!/^(_r_|script-)/.test(a.value)||a.name==='style'&&/--scroll-area/.test(a.value))x.removeAttribute(a.name);
  const names=[],use=n=>{if(n&&!names.includes(n))names.push(n)};
  for(const [x,n] of slots)if(x){x.innerHTML='';if(n[0]==='{'){use(n.slice(1,-1));x.setAttribute('data-r',M('attr',n.slice(1,-1)))}else x.setAttribute('data-r',n)}
  for(const [[s,k,n],els] of jobs)for(const x of els){use(n);

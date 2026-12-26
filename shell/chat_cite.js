@@ -73,7 +73,6 @@ const occOf = (d, chip, raw) => {
   }
   return pos
 }
-const told = () => draft()?.dispatchEvent(new InputEvent('input', { bubbles: true }))
 const countOcc = (text, needle) => {
   if (!needle) return 0
   let n = 0, at = 0
@@ -81,33 +80,26 @@ const countOcc = (text, needle) => {
   return n
 }
 extra['cite-new'] = v => {
-  const { raw, chip, box: html } = JSON.parse(v), from = html && picked, d = draft(); if (!d) return
+  const { raw, chip, box: html } = JSON.parse(v), from = html && picked, d = draft(); if (!d?.pen) return
   // The large window of a page keeps the focus until it is gone.
   if (!html && find('[data-page-big]')) return void requestAnimationFrame(() => extra['cite-new'](v))
   getSelection().removeAllRanges(); done()
-  if (d.pen) {
-    d.focus({ preventScroll: true })
-    const cur = d.pen.said(), { start, end } = d.pen.range(), replaced = cur.slice(start, end)
-    const lead = start > 0 && /\S/.test(cur[start - 1]) ? ' ' : ''
-    const hadTrail = cur[end] === ' '
-    const inserted = lead + raw + ' '
-    const chipStart = start + lead.length
-    const occIdx = countOcc(cur.slice(0, start), raw)
-    d.pen.known(chip)
-    d.pen.edit(start, hadTrail ? end + 1 : end, inserted, start + inserted.length, start + inserted.length)
-    const matches = [...d.querySelectorAll('[data-raw]')].filter(c => c.dataset.raw === raw)
-    const e = matches[occIdx] ?? matches.at(-1); if (!e || !html) return
-    show(e, html, '', { before: lead.length > 0, from, fresh: true, freshRange: { start, end: start + inserted.length, inserted, replaced, hadTrail, lead, raw, chipStart } })
-    return
-  }
-  const cur = d.textContent, had = cur.length, open = /\S$/.test(cur)
-  extra['put-all'](JSON.stringify([{ cut: '', text: raw, chip }])); const e = [...d.querySelectorAll('[data-raw]')].findLast(c => c.dataset.raw === raw); if (!e || !html) return
-  show(e, html, '', { before: open && had > 0, from, fresh: true })
+  d.focus({ preventScroll: true })
+  const cur = d.pen.said(), { start, end } = d.pen.range(), replaced = cur.slice(start, end)
+  const lead = start > 0 && /\S/.test(cur[start - 1]) ? ' ' : ''
+  const hadTrail = cur[end] === ' '
+  const inserted = lead + raw + ' '
+  const occIdx = countOcc(cur.slice(0, start), raw)
+  d.pen.known(chip)
+  d.pen.edit(start, hadTrail ? end + 1 : end, inserted, start + inserted.length, start + inserted.length)
+  const matches = [...d.querySelectorAll('[data-raw]')].filter(c => c.dataset.raw === raw)
+  const e = matches[occIdx] ?? matches.at(-1); if (!e || !html) return
+  show(e, html, '', { from, fresh: { start, end: start + inserted.length, inserted, replaced, hadTrail, lead } })
 }
 extra['cite-box'] = v => { const { raw, note, box: html, item, at } = JSON.parse(v); if (skip) { skip = false; return } const e = chipOf(raw); if (!e) return; show(e, html, note, {}); const source = item && answer(item), range = source && clip?.range(source, at); if (range) ink({ source, range }) }
-function show(chip, html, note, { before, from, fresh, freshRange }) {
+function show(chip, html, note, { from, fresh }) {
   close(); const el = node(html), text = el.querySelector('textarea'), mac = /Mac|iP/.test(navigator.platform), keys = mac ? '⌘↵' : 'Ctrl+↵'
-  box = { el, text, chip, note, fresh: !!fresh || !!from, before, from, freshRange }; document.body.append(el); el.querySelector('[data-keys]').textContent = keys; el.querySelector('[data-send]').title = `Save and send (${keys})`
+  box = { el, text, chip, note, fresh, from }; document.body.append(el); el.querySelector('[data-keys]').textContent = keys; el.querySelector('[data-send]').title = `Save and send (${keys})`
   if (from) ink(from)
   for (const n of ['click', 'input', 'keyup', 'submit', 'focusin']) el.addEventListener(n, e => { if (n !== 'click' || !e.target.closest('[data-act^=work-]')) e.stopPropagation() })
   text.addEventListener('input', () => { parts(); app.event('talk-cite-note', '', text.value) }); text.addEventListener('pointerdown', () => parts())
@@ -145,7 +137,7 @@ document.addEventListener('scroll', () => put(), true); addEventListener('resize
 const NOTE = 't3-assistant-citation-comment'
 function ink(from) { if (typeof Highlight === 'undefined' || !CSS.highlights) return; if (!from.source.contains(from.range.startContainer) || from.range.collapsed) { const r = clip?.range(from.source, from.selector); if (!r) return; from.range = r } CSS.highlights.set(NOTE, new Highlight(from.range)); document.body.setAttribute('data-citation-comment-highlights', '') }
 function close() { if (!box) return; later(() => { if (!box) app.event('talk-cite-shut') }); box.el.remove(); box = null; CSS.highlights?.delete(NOTE); document.body.removeAttribute('data-citation-comment-highlights') }
-const rest = chip => { const d = draft(); if (!d) return; d.focus({ preventScroll: true }); if (!chip?.isConnected || d.pen) return; const n = chip.nextSibling, s = getSelection(), end = n?.nodeType === 3 && /^\s$/.test(n.data) && !n.nextSibling; if (end) s.collapse(n, 1); else { const r = document.createRange(); r.setStartAfter(chip); s.removeAllRanges(); s.addRange(r) } }
+const rest = () => draft()?.focus({ preventScroll: true })
 const chipRangeOf = (d, chip, raw) => {
   const direct = chip && d.pen?.chipRange?.(chip)
   if (direct && d.pen.said().slice(direct.start, direct.end) === raw) return direct
@@ -153,32 +145,21 @@ const chipRangeOf = (d, chip, raw) => {
   return pos >= 0 ? { start: pos, end: pos + raw.length } : null
 }
 function drop() {
-  const { chip, fresh, before, freshRange } = box, raw = chip?.dataset?.raw ?? ''; close(); if (!fresh || !chip?.isConnected) return rest(chip)
-  const d = draft()
-  if (d?.pen) {
-    if (!raw) return
-    const t = d.pen.said()
-    if (freshRange && t.slice(freshRange.start, freshRange.end) === freshRange.inserted) {
-      const restore = freshRange.replaced + (freshRange.hadTrail ? ' ' : '')
-      const caret = freshRange.start + freshRange.replaced.length
-      d.pen.edit(freshRange.start, freshRange.end, restore, caret, caret)
-      d.focus({ preventScroll: true })
-      if (!d.pen.said()) extra['caret-end']?.()
-      return
-    }
-    const r = chipRangeOf(d, chip, raw)
-    if (r) {
-      let from = r.start, to = r.end
-      const ownTrail = freshRange ? !freshRange.hadTrail : true
-      const ownLead = freshRange ? freshRange.lead.length > 0 : before
-      if (ownTrail && t[to] === ' ') to += 1
-      if (ownLead && from > 0 && t[from - 1] === ' ') from -= 1
-      d.pen.edit(from, to, '', from, from); d.focus({ preventScroll: true }); if (!d.pen.said()) extra['caret-end']?.()
-    }
-    return
+  const { chip, fresh } = box, raw = chip?.dataset?.raw; close(); if (!fresh || !chip?.isConnected) return rest()
+  const d = draft(); if (!d?.pen || !raw) return
+  const t = d.pen.said()
+  if (t.slice(fresh.start, fresh.end) === fresh.inserted) {
+    const restore = fresh.replaced + (fresh.hadTrail ? ' ' : '')
+    const caret = fresh.start + fresh.replaced.length
+    d.pen.edit(fresh.start, fresh.end, restore, caret, caret)
+  } else {
+    const r = chipRangeOf(d, chip, raw); if (!r) return
+    let from = r.start, to = r.end
+    if (!fresh.hadTrail && t[to] === ' ') to += 1
+    if (fresh.lead && from > 0 && t[from - 1] === ' ') from -= 1
+    d.pen.edit(from, to, '', from, from)
   }
-  const n = chip.nextSibling, p = chip.previousSibling; if (n?.nodeType === 3 && /^\s/.test(n.data)) n.deleteData(0, 1); if (before && p?.nodeType === 3 && /\s$/.test(p.data)) p.deleteData(p.length - 1, 1)
-  chip.remove(); told(); d?.focus({ preventScroll: true }); if (!d?.textContent) extra['caret-end']?.()
+  d.focus({ preventScroll: true }); if (!d.pen.said()) extra['caret-end']?.()
 }
 const quit = () => { if (!changed()) return drop(); parts(true); put(); box.el.querySelector('[data-cite=stay]').focus() }
 let sends = false
@@ -194,24 +175,16 @@ extra['cite-said'] = how => later(() => { if (box) { box.hears = false; save(how
 extra['cite-ear'] = v => { if (!box) return; const { mic, bars, had, on } = JSON.parse(v), { el, text } = box; el.querySelector('[data-cite-ear]').innerHTML = mic; el.querySelector('[data-cite-cover]').innerHTML = bars; box.hears = ['on', 'open', 'write', 'clean'].includes(on); text.readOnly = !!bars; text.style.color = text.style.caretColor = bars && !had ? 'transparent' : ''; text.placeholder = bars && !had ? '' : 'Add an optional comment...'; put() }
 extra['cite-swap'] = v => {
   const { was, raw, chip } = JSON.parse(v), e = chipOf(was), send = sends, stayAway = away; sends = false; away = false
-  const d = draft()
-  if (d?.pen) {
-    const r = chipRangeOf(d, e, was)
-    if (r) {
-      const t = d.pen.said(), prevSel = stayAway ? d.pen.range() : null
-      const pos = r.start, endPos = r.end
-      const after = pos + raw.length, nextTrail = t[endPos] === ' ' ? 1 : 0, delta = raw.length - (endPos - pos)
-      const shift = p => p > endPos ? p + delta : p >= pos ? after + nextTrail : p
-      const cStart = stayAway && prevSel ? shift(prevSel.start) : after + nextTrail
-      const cEnd = stayAway && prevSel ? shift(prevSel.end) : after + nextTrail
-      d.pen.known(chip); d.pen.edit(pos, endPos, raw, cStart, cEnd)
-      if (!stayAway) d.focus({ preventScroll: true })
-      if (send) later(() => app.event('send'))
-    }
-    return
-  }
-  const n = node(chip); if (!e || !n) return
-  e.replaceWith(n); told(); if (!stayAway) rest(n); if (send) later(() => app.event('send'))
+  const d = draft(), r = d?.pen && chipRangeOf(d, e, was); if (!r) return
+  const t = d.pen.said(), prevSel = stayAway ? d.pen.range() : null
+  const pos = r.start, endPos = r.end
+  const after = pos + raw.length, nextTrail = t[endPos] === ' ' ? 1 : 0, delta = raw.length - (endPos - pos)
+  const shift = p => p > endPos ? p + delta : p >= pos ? after + nextTrail : p
+  const cStart = stayAway && prevSel ? shift(prevSel.start) : after + nextTrail
+  const cEnd = stayAway && prevSel ? shift(prevSel.end) : after + nextTrail
+  d.pen.known(chip); d.pen.edit(pos, endPos, raw, cStart, cEnd)
+  if (!stayAway) d.focus({ preventScroll: true })
+  if (send) later(() => app.event('send'))
 }
 addEventListener('pointerdown', e => {
   skip = false; if (!box || box.el.contains(e.target)) return

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Writes shell/diagram.js and shell/diagram_math.js, the only library code in the page. Run it to take a newer version of one.
+# Writes shell/diagram.js and shell/diagram_math.js. Run it to take a newer version of one.
 # The versions are the ones T3 Code uses. Both files are loaded by shell/media.js when a diagram needs them.
 set -e
 cd "$(dirname "$0")"

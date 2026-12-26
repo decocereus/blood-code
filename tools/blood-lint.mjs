@@ -21,7 +21,6 @@ const LAZY_SET = new Set(LAZY_ONLY_JS)
 // 1. Scan production Blood files
 let htmlReplaceCount = 0
 let ofStrCursorCount = 0
-let longLineCount = 0
 
 for (const f of readdirSync(srcDir).sort()) {
   if (!f.endsWith('.blood') || f.endsWith('_tests.blood')) continue
@@ -41,7 +40,6 @@ for (const f of readdirSync(srcDir).sort()) {
       ofStrCursorCount++
       errors.push(`src/${f}:${ln}: std.json.Cursor.new(std.bytes.of_str(...)) allocates a full copy; pass str directly (Blood auto-borrows str -> [u8])`)
     }
-    if (line.length > 1000) longLineCount++
     for (const _ of code.matchAll(/\.replace\(\s*"</g)) htmlReplaceCount++
   })
 }
@@ -55,9 +53,6 @@ for (const m of mainJs.matchAll(/import\(\s*['"](\.\/[a-zA-Z0-9_.-]+\.js)['"]\s*
 for (const [mod, count] of mainImports) {
   if (count > 1) errors.push(`shell/main.js: duplicate dynamic import('${mod}') (${count}x)`)
 }
-if (/fetch\(\s*['"]\.\/blood-code\.wasm['"]\s*\)\)\.arrayBuffer\(\)/.test(mainJs) && !mainJs.includes('compileStreaming')) {
-  errors.push(`shell/main.js: fetch('./blood-code.wasm').arrayBuffer() skips streaming compilation & retains 24+ MB buffer; use WebAssembly.compileStreaming`)
-}
 
 for (const f of readdirSync(shellDir).sort()) {
   if (!f.endsWith('.js') || LAZY_SET.has(f)) continue
@@ -65,7 +60,6 @@ for (const f of readdirSync(shellDir).sort()) {
   if (!statSync(p).isFile()) continue
   const text = readFileSync(p, 'utf8')
   for (const heavy of LAZY_ONLY_JS) {
-    if (f === heavy) continue
     const staticRe = new RegExp(`^\\s*import\\s+[^\\n]*['"]\\./${heavy.replace('.', '\\.')}['"]`, 'm')
     if (staticRe.test(text)) {
       errors.push(`shell/${f}: static import of lazy-only heavy module './${heavy}'; use dynamic import('./${heavy}') on demand`)
@@ -73,7 +67,7 @@ for (const f of readdirSync(shellDir).sort()) {
   }
 }
 
-console.log(`Blood lint metrics: of_str_cursor=${ofStrCursorCount} | html_tag_replaces=${htmlReplaceCount} | lines>1000=${longLineCount}`)
+console.log(`Blood lint metrics: of_str_cursor=${ofStrCursorCount} | html_tag_replaces=${htmlReplaceCount}`)
 if (warnings.length) {
   console.log('\nWarnings:')
   for (const w of warnings) console.log(`  - ${w}`)

@@ -38,7 +38,6 @@ let olderDue = 0, filled = ''; const older = () => { olderDue = 0; app.event('ta
 let base = ''
 const look = () => {
   due = 0; if (base !== extra.base()) app.event('talk-base', '', base = extra.base()); const s = scroller(), list = rows(); if (!s || !list) return
-  keep()
   const top = s.getBoundingClientRect(), turns = Array.from(list.querySelectorAll('[data-message-role=user]'), e => e.getBoundingClientRect()), last = list.getBoundingClientRect().bottom
   let a = -1, b = -1, now = -1; turns.forEach((r, i) => { if (r.top >= top.bottom - 140) return; if ((turns[i + 1]?.top ?? last) > top.top + 52) { if (a < 0) a = i; b = i } if (now < 0 || turns[now].bottom <= top.top + 52) now = i })
   const lane = list.querySelector('.chat-content-lane'), left = lane ? Math.round(lane.getBoundingClientRect().left + parseFloat(getComputedStyle(lane).paddingLeft) - top.left) : 0
@@ -49,8 +48,8 @@ const look = () => {
   // A tall window has room for more than was drawn at first.
   else if (s.scrollHeight <= s.clientHeight + 40) { const all = `${location.pathname} ${list.childElementCount}`; if (filled !== all) { filled = all; setTimeout(() => app.event('talk-older', '', 'fill')) } }
 }
-// Once the frame is on screen everything is measured already and nothing waits for it. Only a place that has to be kept comes before.
-const soon = () => { due ||= requestAnimationFrame(() => { if (stay !== undefined) look(); else setTimeout(look) }) }
+// Once the frame is on screen everything is measured already and nothing waits for it.
+const soon = () => { due ||= requestAnimationFrame(() => setTimeout(look)) }
 // The reader stays at the end while a picture loads or the message box grows: the space under the last row is as tall as the box.
 let tail = true, high = 0
 const end = () => { const s = scroller(); if (s && tail) s.scrollTop = s.scrollHeight }
@@ -95,7 +94,6 @@ document.addEventListener('wheel', e => { if (e.target.closest?.('[data-map-rail
 // Another machine is in use: what it was told about the page is told again.
 hello.push(() => { base = told = ''; look() })
 
-// Which parts of the card beside a thread are shut.
 // The parts of the card that are shut. The groups of the list are kept apart from them, in blood:folds.
 extra['keep-parts'] = v => localStorage.setItem('blood:parts', v)
 const folds = () => { const v = localStorage.getItem('blood:parts'); if (v !== null) app.event('talk-folds', v) }

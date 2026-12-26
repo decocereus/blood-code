@@ -2,26 +2,10 @@
 
 This directory is the maintained source for verifying user-facing behavior of Blood Code (`blood-code`). Read this index before driving the app, then follow the matching feature file.
 
-## Baseline preconditions
+Launch, health check, commands, proof and cleanup are in [SKILL.md](../SKILL.md). On top of that:
 
-- Build `.out/verify/blood-code.wasm` from the current checkout (`OUT=.out/verify DB=.db ./tools/build.sh`).
-- Launch `e2e/mock-server.mjs` on an ephemeral localhost port (`--port 0`) serving `.out/verify/`.
-- Run `curl -sf "$BASE_URL/e2e/health"` and confirm `"ok": true`, owned `"pid"`, and matching `"wasmBytes"`.
-- Run `./tools/check-all.sh` and confirm 0 static/bridge/lint errors.
 - Never drive `:3773` or any user session not launched by this verification run.
-
-## Driving conventions
-
-- Drive features through `node e2e/run.mjs --url "$BASE_URL" --suite <name> --headless --evidence "$EVIDENCE_DIR"`.
 - Prefer stable `data-*` attributes and accessible names over positional CSS selectors or coordinates.
-- Reset mock server RPC logs (`POST /e2e/reset`) before mutating journeys.
-- Preserve `$EVIDENCE_DIR` across teardown; kill only the exact `$SERVER_PID` launched by the run.
-
-## Proof and skip reporting
-
-- Every proof captures the user action, observable DOM state, zero `window.bloodCodeErrors` / page exceptions, and server RPC side effects from `/e2e/log`.
-- UI proofs include viewport PNG screenshots saved in `$EVIDENCE_DIR`.
-- Any path not covered by the isolated mock server (for example native Electron dialogs or live Clerk sign-in) must be reported explicitly as unverified rather than implied by mock runs.
 
 ## Feature entry contract
 
