@@ -8,10 +8,13 @@ hashes='
 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood-0.0.19-linux-x86_64.tar.gz
 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90  blood-0.0.19-linux-arm64.tar.gz
 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  blood-0.0.19-macos-arm64.tar.gz
+22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood-0.0.23-linux-x86_64.tar.gz
+d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e  blood-0.0.23-linux-arm64.tar.gz
+f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  blood-0.0.23-macos-arm64.tar.gz
 '
 want=${1:-$(sed -n 's/.*toolchain: *"\([0-9.]*\)".*/\1/p' workspace.blood)}
 [ -n "$want" ] || { echo "workspace.blood names no toolchain." >&2; exit 1; }
-case "$want" in *[!0-9.]*) echo "\"$want\" is not a version, like 0.0.19." >&2; exit 1 ;; esac
+case "$want" in *[!0-9.]*) echo "\"$want\" is not a version, like 0.0.23." >&2; exit 1 ;; esac
 to="$HOME/.blood/toolchains/v$want"
 [ ! -x "$to/blood" ] || { echo "Blood $want is there: $to"; exit 0; }
 case "$(uname -sm)" in
