@@ -39,7 +39,7 @@ return after_prefix(val, "prefix:")
 const r = d.pen.chipRange(chip); if (r) d.pen.edit(r.start, r.end, '', r.start, r.start)
 ```
 
-- **Single DOM ownership:** Blood owns every `[data-r="..."]` region; ProseMirror (`shell/comp_pen.js` via `draft.pen`) owns `[data-input=draft]`. **Never** mutate composer chips via `.replaceWith()`, `.remove()`, or `.innerHTML` — always go through `d.pen.edit(...)` (enforced by `tools/bridge-check.mjs`).
+- **Single DOM ownership:** Blood owns every `[data-r="..."]` region; ProseMirror (`shell/comp_pen.js` via `draft.pen`) owns `[data-input=draft]`. **Never** mutate composer chips via `.replaceWith()`, `.remove()`, or `.innerHTML` — always go through `d.pen.edit(...)`, or the citation URL is lost and the comment is cut to 64 characters (enforced by `tools/bridge-check.mjs`).
 - **Checked JS↔Blood protocol:** Every `s.dom.tell('J', "cmd", ...)` in `src/` must have a matching `extra` handler in `shell/`, and every `app.event('name', ...)` in `shell/` must be handled in `src/` (enforced by `tools/bridge-check.mjs`).
 - **Never trap in WASM:** Any WASM trap kills the instance and falls back to the crash screen. Never slice `x[N..x.len()]` without proving `x.len() >= N` (prefer `after_prefix(x, prefix)` or `some_of(x, a, b)`), and never cut inside a character: `x[0..x.len() - 1]` stops the program after an `é` (new ones are found by `tools/new.mjs`). Reserve `0` for trap/error returns in WASM FFI exports (fail-closed: `1` safe, `2` blocked).
 - **Verbatim upstream copy:** All user-facing strings must match upstream T3 Code verbatim (except branding `Blood Code`).
@@ -74,10 +74,10 @@ tools/blood.pl --db .db test src/formal_verify_tests.blood --show-output
 # 4. Release WASM build (uses --compress-relocations via tools/wasm-ld-compress.sh)
 # With Binaryen on the PATH the program is cut in two (tools/split.mjs, shell/program.js); WHOLE=1 keeps it in one file.
 # A program whose source did not change is used again (tools/kept.mjs), so after a change in shell/ alone this takes seconds: never copy shell/ into a build by hand. FRESH=1 compiles anyway.
-OUT=.out/<name> DB=.db ./tools/build.sh
+OUT=.out/<name> DB=.db-<name> ./tools/build.sh
 
 # 5. Automated real-browser E2E parity suite (zero upstream writes). --jobs 4 runs four browsers at once: a third of the time, up to 4 GB of RAM instead of 1.
-node e2e/run.mjs --dist .out/<name> --suite all --headless --jobs 4
+node e2e/run.mjs --dist .out/<name> --suite all --jobs 4
 ```
 
 ### Gates
@@ -117,7 +117,6 @@ Often several agents work in one checkout.
 - Checked only in the T3 look: icons vanished and hover was blue in our own. Check both looks, dark and light, and with T3's contrast setting at 170.
 - Checked by sending events: a button sat under something and could not be clicked. Click with the mouse at its place on screen.
 - Text from captured threads stayed in `aria-label`s and showed up in messages. Every name in a part is a hole or a plain word.
-- Direct DOM `.replaceWith()` / `.remove()` on ProseMirror citation chips inside `[data-input=draft]` destroyed the citation URL and truncated comments to 64 characters. Always mutate via `draft.pen.edit(...)`.
 - Stores of finished tasks filled the disk, and builds then failed at their last step. Remove your own store and builds when you are done. `node tools/tidy.mjs` lists what others forgot, in every checkout; `--yes` removes it, so read the list first.
 
 ## Blood in one minute

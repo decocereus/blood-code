@@ -17,14 +17,15 @@ This skill formally verifies the highest-consequence state-machine promise in Bl
 - **Tool:** Blood's first-party `pkg/verify` (`verify.Model`, `verify.Spec.explore`, `verify.Spec.conform`, `verify.Sut`, `verify.breaks`) pinned in `package.lock` (`verify 0.1.0`, commit `2d107f137191`, `test_deps` only so zero bytes enter `blood-code.wasm`).
 - **Why:** Runs directly against the real compiled `blood_code.App` methods in ~2 seconds with zero external runtime setup and zero risk of model-to-code drift (`Spec.conform` replays every reachable edge of the explored graph into a live `blood_code.App` instance).
 
-## Coverage record & sync commit
+## Coverage record
 
 - **Covered production files & functions:**
-  - `src/settings_across.blood`: `App.spot_on`, `App.spots`, `App.spots_for`, `App.spots_picked`
-  - `src/settings_scope.blood`: `App.scope_event`, `App.scope_pick`, `App.scope_clear`, `App.scope_selected`, `App.scope_spots`, `App.aims`, `App.set_put`
+  - `src/settings_across.blood`: `App.spot_on`, `App.spots_for`
+  - `src/settings_scope.blood`: `App.scope_event`, `App.scope_pick`, `App.scope_clear`, `App.scope_selected`, `App.aims`, `App.aim_put`
+  - `src/settings.blood`: `App.set_put`
 - **Verification suite:** `src/formal_verify_tests.blood`
   - `ScopeModel` (`verify.Model<ScopeState, ScopeAct>`) + `RealScopeSut` (`verify.Sut<ScopeState, ScopeAct>`)
-- **Last confirmed sync commit:** update to current commit SHA immediately after landing (check `git log -n 1 -- src/settings_across.blood src/settings_scope.blood src/formal_verify_tests.blood`). If covered files changed after the sync commit, inspect the diff before trusting a pass and only advance the sync commit once the model and `RealScopeSut` accurately reflect the new production code.
+- **Before trusting a pass:** read what changed in the covered files since the last commit that touched the suite (`git log -n 1 -- src/formal_verify_tests.blood`), and bring `ScopeModel` and `RealScopeSut` in line with it.
 
 ## Bounds & scope
 
@@ -43,7 +44,7 @@ tools/blood.pl --db .db test src/formal_verify_tests.blood --show-output
 ## Reading failures & updating the model
 
 - **Real bug vs modeling error:**
-  - `ConformDrift` or `custom:cross_machine_write_violation` gives the shortest sequence of `ScopeAct` names from the initial state that broke the invariant (e.g. `PickMachFar -> PickProjFarAlpha -> FarDropAlpha -> SaveTrue`).
+  - `ConformDrift` gives the shortest sequence of `ScopeAct` names from the initial state that broke the invariant (e.g. `PickMachFar -> PickProjFarAlpha -> FarDropAlpha -> SaveTrue`).
   - Open the covered functions in `src/settings_across.blood` and `src/settings_scope.blood` and trace that exact action sequence.
-  - If the real `App` wrote to `own` when `allowed_writes` forbade it or dropped `spot_on() == "far"` back to `"*"`, it is a **real product bug** — report or fix the product code, never weaken `allowed_writes` or `Model.check`.
-  - If an intentional product redesign changed legal transitions or selector semantics, update `ScopeModel` and `RealScopeSut` together, re-run `tools/blood.pl --db .db test src/formal_verify_tests.blood`, re-verify the mutation gate catches a broken variant, and advance the sync commit above.
+  - If the real `App` wrote to `own` when `allowed_writes` forbade it or dropped `spot_on() == "far"` back to `"*"`, it is a **real product bug** — report or fix the product code, never weaken `allowed_writes`.
+  - If an intentional product redesign changed legal transitions or selector semantics, update `ScopeModel` and `RealScopeSut` together, re-run `tools/blood.pl --db .db test src/formal_verify_tests.blood`, re-verify the mutation gate catches a broken variant, and correct the coverage record above.

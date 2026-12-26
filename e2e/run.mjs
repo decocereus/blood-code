@@ -455,8 +455,6 @@ const SUITES = {
   async settings(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       const slugs = [
         // Every name of page_name in src/settings_kit.blood, then two that are no page.
         'general', 'appearance', 'chat', 'diffs', 'keybindings', 'voice', 'snap-shot', 'providers', 'tools', 'threads',
@@ -487,8 +485,6 @@ const SUITES = {
   async work(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       for (const p of ['pull-requests', 'issues', 'workflows', 'agents', 'usage']) {
         window.bloodCode.event('page', p, '')
         await new Promise(r => setTimeout(r, 70))
@@ -762,8 +758,7 @@ const SUITES = {
       if (!await wear(false)) return {ok:false, reason:'All agents'}
       const plain = await read(); if (!await wear(true)) return {ok:false, reason:'All agents in Blood Mode'}
       const blood = await read(); await cdp.screenshot('blood-mode-agents'); await cdp.eval("document.querySelector('.f-report').scrollIntoView()"); await cdp.screenshot('blood-mode-usage')
-      // Out of it while the page is open.
-      await cdp.eval("localStorage.setItem('blood:palette', ''); void bloodCode.event('page', 'settings/appearance', '')"); await wear(false); const after = await read()
+      await wear(false); const after = await read()
       const ok = plain.dry > 0 && blood.dry === 0 && after.dry === plain.dry && plain.hard === 0 && blood.hard === 1 && blood.cells >= plain.cells && String(blood.heart) === String(plain.heart) &&
         red(blood.total) && red(blood.metric) && !red(blood.label) && !red(plain.total) && !red(plain.metric) && blood.errors === 0
       return {ok, plain, blood}

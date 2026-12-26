@@ -1,5 +1,5 @@
 // Drags and keys of T3's colour picker, and what closes something that lies over a settings window. The colours themselves are in src/settings_over.blood.
-const app = window.bloodCode, over = () => document.querySelector('[data-r=layer] [data-set-over],[data-r=layer] [data-set-list]'), deep = () => !!document.querySelector('[data-r=layer] [data-set-over]') || (document.querySelector('[data-r=layer] [data-set-list]') && document.querySelector('[data-r=layer] [role=dialog]'))
+const app = window.bloodCode, deep = () => !!document.querySelector('[data-r=layer] [data-set-over]') || (document.querySelector('[data-r=layer] [data-set-list]') && document.querySelector('[data-r=layer] [role=dialog]'))
 const share = n => Math.round(Math.min(1, Math.max(0, n)) * 10000)
 addEventListener('pointerdown', e => {
   const pad = e.target.closest?.('[data-hue-drag]')

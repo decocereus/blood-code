@@ -126,7 +126,7 @@ Object.assign(extra, {
   'desk-drag': v => { dragged = v },
 })
 
-// What the app says of itself. It reads the login shell only after it started, so whether traces are allowed is asked again until it knows.
+// What the app says of itself.
 const say_of = n => { try { return bridge?.[n]?.() } catch (e) { console.warn('desktop', n, e) } }, platform = say_of('getClientPlatform') ?? ''
 const facts = () => { const relay = say_of('getRelayTelemetryEnabled') ?? null; app.event('desk-facts', '', JSON.stringify({ branding: say_of('getAppBranding') ?? null, platform, paste: say_of('getPrimaryPasteEnabled') !== false, relay })); return relay !== null }
 if (bridge && !facts() && bridge.getRelayTelemetryEnabled) { let n = 0; const ask = setInterval(() => { if (facts() || ++n > 24) clearInterval(ask) }, 5000) }

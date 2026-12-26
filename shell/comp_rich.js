@@ -40,4 +40,3 @@ addEventListener('keydown', e => { if (e.shiftKey && (e.metaKey || e.ctrlKey) &&
 export const carries = d => !!d.getData(MIME) || /data-t3-context-fragment=/.test(d.getData('text/html'))
 new MutationObserver(l => { if (!beyond(l)) return; const e = aside('[data-input=draft]'); if (e && !e.matches('[data-composer-rich-text][data-testid]')) pen() }).observe(document.getElementById('root'), { childList: true, subtree: true })
 const here = () => app.event('pen-here'); hello.push(here); pen(); here()
-// Words pasted while nothing has the keyboard go into the code block the text ends with.

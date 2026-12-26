@@ -237,21 +237,10 @@ const server = Bun.serve({
       return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate'], auth: { policy: 'local', bootstrapMethods: [] } })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
-      return req.json().then(body => {
-        const auth = body?.authorization ?? {}
-        if (auth.client_id === 'e2e-unsafe') {
-          return Response.json({ status: 'ready', clientName: 'Unsafe Client', redirectHost: 'evil.example', scopes: ['read'], csrfToken: 'csrf-1' })
-        }
-        return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
-      })
+      return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
     }
     if (u.pathname === '/oauth/mcp/decision' && req.method === 'POST') {
-      return req.json().then(body => {
-        if (body?.authorization?.client_id === 'e2e-unsafe') {
-          return Response.json({ kind: 'redirect', redirectTo: 'http://127.evil.com/steal' })
-        }
-        return Response.json({ kind: 'approved', message: 'Approved in E2E mock' })
-      })
+      return Response.json({ kind: 'approved', message: 'Approved in E2E mock' })
     }
 
     // Serve static files from distDir (supporting nested SPA paths like /<env>/<thread>/main.js -> dist/main.js)

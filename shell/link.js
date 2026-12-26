@@ -177,12 +177,10 @@ export async function pair(link, { want, fresh, only, more = {}, instead } = {})
 // Several addresses of one machine are ways to one machine, in the order they are kept in.
 const paired = () => [...new Set(pairs().map(p => p.id))].map(id => { const list = pairs().filter(p => p.id === id), p = list[0]; return { id, label: p.label, ours: true, about: new URL(p.http).host, socket: () => first(id, list.map(p => ({ id: pairId(p), go: () => pairSocket(p) })), '') } })
 async function pairSocket(p) {
-  const ws = p.http.replace(/^http/, 'ws'), check = () => known(LAB.test(p.id) ? undefined : p.id, p.http)
+  const ws = p.http.replace(/^http/, 'ws'), check = () => known(p.id, p.http)
   if (!p.bound && p.until < Date.now()) throw wrong('host', { status: 401, body: { _tag: 'EnvironmentAuthInvalidError', reason: 'invalid_credential', credentialFailureReason: 'session_expired' } })
   const [to] = await Promise.all([p.bound ? bound(p.id, p.http).then(t => boundSocket(p.http, ws, t)) : bearerSocket(p.http, ws, p.token), check()]); return to
 }
-// Names given by hand in tests, where the id is not the machine's own.
-const LAB = /^[a-z]+$/
 
 // The ways to one machine: the next one starts when the one before failed or has not answered for a second, and the first to answer wins.
 const first = (id, ways, none) => new Promise((ok, no) => {

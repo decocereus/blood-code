@@ -72,9 +72,9 @@ addEventListener('keydown', e => {
   took = false; app.event('comp-past', e.key === 'ArrowUp' ? 'up' : 'down', pen()?.edge(e.key === 'ArrowUp') ? '1' : ''); if (took) { e.preventDefault(); e.stopImmediatePropagation(); setTimeout(() => app.event('comp-past-drawn')) }
 })
 
-// The first words of an answer as the reader sees them, for a reply to it.
 // A question that only takes its choices, or an answer on its way: the box takes no typing.
 extra['comp-still'] = on => { const e = box(); if (!e) return; pen().still(!!on); e.toggleAttribute('aria-disabled', !!on); if (on) e.setAttribute('aria-disabled', 'true'); e.classList.toggle('cursor-not-allowed', !!on); e.classList.toggle('opacity-60', !!on); const add = find('[data-act=menu-attach],[data-act=menus-attach]'); if (add) (add.closest('.me-2') ?? add).hidden = on === '2' }
+// The first words of an answer as the reader sees them, for a reply to it.
 extra['comp-opening'] = id => { const all = (find(`[data-r="text:${CSS.escape(id)}"]`)?.innerText ?? '').replace(/\s+/g, ' ').trim(), text = all.slice(0, 300).replace(/[\ud800-\udbff]$/, '').trimEnd(); app.event('comp-reply', id, JSON.stringify({ text, start: 0, end: text.length, suffix: all.slice(text.length, text.length + 32).trimEnd() })) }
 
 // A long paste becomes a file unless ⇧ is held.

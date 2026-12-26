@@ -29,4 +29,4 @@ These write files from T3 Code's source, and need a checkout of it. The first li
 | `any_answers.mjs`, `any_list.mjs`, `any_skip.txt` | the tests with made-up input |
 | `parity-check.mjs` | a report of what T3 Code has and Blood Code lacks |
 
-`bench.ts`, `cdp.ts`, `offline.ts`, `orig.ts`, `probe.ts`, `rpc.ts`, `seed.ts` and `serve.ts` are experiments against a private T3 Code server on port 3899 with its token in a file. They show how its protocol works and are not part of any check. Never point them at a server you work in.
+`bench.ts`, `cdp.ts`, `orig.ts`, `rpc.ts`, `seed.ts` and `serve.ts` are experiments against a private T3 Code server on port 3899 with its token in a file. They show how its protocol works and are not part of any check. Never point them at a server you work in.

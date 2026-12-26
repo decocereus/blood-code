@@ -62,7 +62,6 @@ Object.assign(extra, {
   // Says something once the time after its name is over; a second call starts the wait again.
   workLater: v => { const [name, ms] = v.split(' '); if (name === 'work-unsure') sureOf = pressedAct; clearTimeout(later[name]); waits[name] = +ms; if (+ms) later[name] = setTimeout(() => { if (name === 'work-unsure') sureOf = ''; app.event(name) }, +ms) },
   workLeap: y => requestAnimationFrame(() => { const e = find('[data-watch=work-diff]'); if (e) e.scrollTop = +y }),
-  workShow: path => requestAnimationFrame(() => find(`[data-work-file="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'start' })),
   // Words over the page come in from the right and leave the same way, or are dragged off.
   workToast: html => {
     let e = find('#work-toast'); const old = e?.querySelector('[data-work-toast]:not([data-ending-style])')
@@ -76,7 +75,7 @@ Object.assign(extra, {
   // The changes of a pull request are too big for the socket, so T3 Code reads them over HTTP.
   workDiff: async v => {
     const { key, seat, body } = JSON.parse(v)
-    try { const { api, apiAt } = await import('./link.js'), r = await (seat ? (p, o) => apiAt(seat, p, o) : api ?? ((p, o) => fetch(new URL(p, window.bloodCodeServer ?? location.origin), { credentials: 'include', ...o })))('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
+    try { const { api, apiAt } = await import('./link.js'), r = await (seat ? (p, o) => apiAt(seat, p, o) : api)('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
   },
 })
 document.addEventListener('mouseover', e => {
@@ -134,7 +133,7 @@ const peekOf = t => { let e = t.closest?.(PEEKS); while (e && !peekId(e)) e = e.
 const peekHide = () => { clearTimeout(peekDue); clearTimeout(peekEnd); peekFor = undefined; if (!peek) return; const p = peek; peek = undefined; peekShut = performance.now(); p.firstElementChild?.setAttribute('data-ending-style', ''); p.style.pointerEvents = 'none'; setTimeout(() => p.remove(), 150) }
 const peekShow = html => {
   const e = peekFor, a = e.getBoundingClientRect(), fresh = !peek, side = e.dataset.workSide ?? 'top', pad = 5
-  if (fresh) { peek = document.createElement('div'); peek.className = 'pointer-events-none fixed z-[140]'; peek.dataset.workPop = ''; document.body.append(peek) }
+  if (fresh) { peek = document.createElement('div'); peek.className = 'pointer-events-none fixed z-[140]'; document.body.append(peek) }
   peek.style.cssText = `left:0;top:0;width:max-content;max-width:${innerWidth - 2 * pad}px;--available-width:${innerWidth - 2 * pad}px;--available-height:${side === 'right' ? innerHeight - 2 * pad : side.startsWith('bottom') ? innerHeight - a.bottom - 4 - pad : a.top - 4 - pad}px`; peek.innerHTML = html
   const box = peek.firstElementChild, w = box.offsetWidth, h = box.offsetHeight
   let x = a.left + (a.width - w) / 2, y
@@ -190,7 +189,6 @@ document.addEventListener('pointerover', e => {
   clearTimeout(hoverDue); if (hovered && !hoverOff) hoverOff = setTimeout(() => { hoverOff = 0; if (hovered) { hovered = false; app.event('layer-close') } }, 100)
 }, true)
 document.addEventListener('pointerdown', e => { clearTimeout(hoverDue); if (hovered && e.target.closest?.('[data-work-hover]')) { hovered = false } }, true)
-// A field that asks for it gets the caret when it appears.
 const clips = () => { for (const e of all('[data-work-clip]')) { const more = e.nextElementSibling; if (more?.dataset.workMore != null) more.hidden = e.firstElementChild.offsetHeight <= 240 } }
 // Long words of a comment are cut: their height decides, and they open when something in them gets the keyboard.
 const talls = new ResizeObserver(l => { for (const { target: e, contentRect: r } of l) { if (!e.isConnected) continue; const on = r.height > 240 ? '1' : ''; if (on !== (e.dataset.tall ?? '')) app.event('work-tall', e.dataset.workTall, on) } }), tallSeen = new WeakSet()
@@ -212,7 +210,7 @@ const spots = {}, stays = () => { if (!find('[data-work-menu]')) { spots.main = 
 let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = app.place('work-side')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
 // In a list that is searched the first row is the one Enter takes.
 const first = () => { const m = find('[data-work-first]'); if (m && !m.querySelector('[data-highlighted]')) light(m, rows(m)[0]) }
-const WORK_ANY = '[data-work-page],[data-work-focus],[data-work-rest],[data-work-mid],[data-work-clip],[data-work-tall],[data-work-level],[data-work-menu],[data-work-first],[data-work-live]'
+const WORK_ANY = '[data-work-focus],[data-work-rest],[data-work-mid],[data-work-clip],[data-work-tall],[data-work-level],[data-work-menu],[data-work-first]'
 let workDue = 0, workAdded = []
 const flushWork = () => {
   workDue = 0; const added = workAdded; workAdded = []

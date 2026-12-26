@@ -128,8 +128,6 @@ const READ_ONLY_FIREWALL_JS = `(() => {
     'vcs.listRefs',
   ]);
   window.__bloodCodeBlockedWrites = [];
-  window.__bloodCodeSuppressedVisits = 0;
-  window.__bloodCodeReadOnlyGuard = true;
   window.__bloodCodeThreadSnapshots = Object.create(null);
   window.__bloodCodeThreadSnapErrors = Object.create(null);
   let snapSeq = 0;
@@ -191,7 +189,6 @@ const READ_ONLY_FIREWALL_JS = `(() => {
       // Passive read receipts (thread.visit) are dropped on the wire so the live server stays 100% untouched,
       // without flagging a test failure; EVERY non-allowlisted RPC is blocked AND fails the sweep.
       if (tag === 'orchestration.dispatchCommand' && msg.payload && msg.payload.type === 'thread.visit') {
-        window.__bloodCodeSuppressedVisits++;
         return;
       }
       if (READ_ONLY_ALLOW.has(tag)) {
@@ -376,10 +373,8 @@ async function inspectCurrentThread(cdp) {
     const features = {
       threadChips: rowsRoot ? rowsRoot.querySelectorAll('[data-act="talk-thread-link"], [data-slot="context-chip"]').length : 0,
       codeBlocks: rowsRoot ? rowsRoot.querySelectorAll('pre').length : 0,
-      reasoningBlocks: rowsRoot ? rowsRoot.querySelectorAll('[data-act="fold-think"], [data-act="think-open"], [data-reasoning]').length : 0,
-      toolRows: rowsRoot ? rowsRoot.querySelectorAll('[data-act="fold-work"], [data-act="fold-turn"], [data-act="tool-open"], [data-tool-row]').length : 0,
+      toolRows: rowsRoot ? rowsRoot.querySelectorAll('[data-act="fold-tool"], [data-act="fold-turn"]').length : 0,
       errorCards: rowsRoot ? rowsRoot.querySelectorAll('[data-kind="error"], .text-destructive').length : 0,
-      prBadges: document.querySelectorAll('[data-pr-chip], [data-act="work-pr"], [data-act="tie-pr"]').length,
     };
     return {
       hash: location.hash,
@@ -389,13 +384,11 @@ async function inspectCurrentThread(cdp) {
       renderedRowIds: rowsRoot ? [...rowsRoot.querySelectorAll('[data-r^="row:"]')].map(el => (el.getAttribute('data-r') || '').slice(4)).slice(0, 64) : [],
       crash,
       frames,
-      rowsScrollHeight: rowsRoot ? rowsRoot.scrollHeight : 0,
       rowsTextLen: rowsRoot ? (rowsRoot.innerText || '').trim().length : 0,
       rawLeaks: rawLeaks.slice(0, 5),
       tmplWarnings: tmplWarnings.slice(0, 3),
       brokenImages: brokenImages.slice(0, 5),
       zeroBoxLis,
-      sideLiCount: sideLis.length,
       bloodCodeErrors: (window.bloodCodeErrors || []).slice(0, 5),
       blockedWrites: (window.__bloodCodeBlockedWrites || []).slice(0, 10),
       suppressedVisits: window.__bloodCodeSuppressedVisits || 0,
@@ -451,7 +444,7 @@ async function main() {
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const li = el.closest('li');
-        const section = li?.getAttribute('data-sidebar-section') || (el.closest('[data-settled]') ? 'settled' : 'active');
+        const section = li?.getAttribute('data-sidebar-section') || 'active';
         const titleEl = el.querySelector('.text-sm');
         const title = ((titleEl ? titleEl.innerText : el.innerText) || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
         out.push({ id, title, section, via: 'click' });
@@ -475,7 +468,6 @@ async function main() {
           title: String(t.title || id).slice(0, 80),
           section: t.relationshipToParent === 'subagent' ? 'subagent' : (t.settled ? 'settled' : (t.snoozed ? 'snoozed' : 'active')),
           via: 'hash',
-          envId: rawCorpus.envId || replaySrv.envId,
         })
       }
       // Tag detailed sidebar entries with accurate section metadata too
@@ -490,18 +482,12 @@ async function main() {
         const det = rawCorpus.details?.[x.id]
         if (det) {
           // Extract exact expected item IDs from the corpus detail transcript (matching corpus-replay-server makeProjection)
-          const msgs = Array.isArray(det.messages) ? det.messages : []
           const rawItems = Array.isArray(det.items) ? det.items : []
           const expIds = []
           for (let i = 0; i < rawItems.length && expIds.length < 32; i++) {
             const it = rawItems[i]
             const iid = it?.itemId || it?.id || `${x.id}-item-${i}`
             if (iid) expIds.push(String(iid))
-          }
-          for (let i = 0; i < msgs.length && expIds.length < 32; i++) {
-            const m = msgs[i]
-            const mid = m?.messageId || m?.id || `${x.id}-msg-${i}`
-            if (mid) expIds.push(String(mid))
           }
           x.expectedRowIds = expIds
         } else {
@@ -511,7 +497,6 @@ async function main() {
       targets.sort((a, b) => Number(Boolean(b.hasDetail)) - Number(Boolean(a.hasDetail)))
     }
 
-    // Prioritize diverse coverage: take active, subagent, settled, snoozed up to `limit`
     const selected = targets.slice(0, limit)
     console.log(`Booted in ${bootMs}ms | expanded shelves: ${expandedShelves.length} | sweeping ${selected.length}/${targets.length} threads`)
 

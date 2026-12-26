@@ -16,7 +16,7 @@ All 25 settings pages and arbitrary/unknown settings slugs render safely without
 
 Preconditions: Isolated mock server running at `$BASE_URL` with `capabilities.storageCleanupRun: true` and `server.getStorageCleanupReport` streaming handler.
 
-- **Sweep all 25 settings routes + unknown slugs + Maintenance**: Run `node e2e/run.mjs --url "$BASE_URL" --suite settings --headless --evidence "$EVIDENCE_DIR"`. Observable result: `checkedSlugs: 27`, `failed: []`, `hasMaint: true` (the report of the last cleanup is on the page), `errors: []`, and `$EVIDENCE_DIR/settings-maint.png` captured.
+- **Sweep all 25 settings routes + unknown slugs + Maintenance**: Run `node e2e/run.mjs --url "$BASE_URL" --suite settings --evidence "$EVIDENCE_DIR"`. Observable result: `checkedSlugs: 27`, `failed: []`, `hasMaint: true` (the report of the last cleanup is on the page), `errors: []`, and `$EVIDENCE_DIR/settings-maint.png` captured.
 
 ## Gotchas
 

@@ -38,7 +38,6 @@ document.addEventListener('click', e => {
   const all = b.matches('[data-media-solo]') ? [b] : [...box.querySelectorAll('[data-act="media-open"]:not([data-media-solo])')]
   app.event('media-near', '', all.map(x => `${x === b ? '*' : ''}${x.dataset.id}\t${(x.getAttribute('alt') ?? x.dataset.name ?? '').replace(/\s+/g, ' ')}`).join('\n'))
 }, true)
-// A link around a picture wins. One to a medium shows it here.
 document.addEventListener('keydown', e => { if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && e.target.closest?.('[data-menu="menu-media"]')) { e.preventDefault(); const b = e.target.closest('[data-menu="menu-media"]'), r = b.getBoundingClientRect(); app.event('at', '', [r.left, r.bottom, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-media', b.dataset.id) } })
 
 // A message at least twice as tall as its folded form folds. This is told between layout and paint.

@@ -24,10 +24,6 @@ const WINDOWS_ONLY_IPC = new Set([
   'getWslState', 'setWslBackendEnabled', 'setWslDistro', 'setWslOnly', 'toLocalBackendPath', 'takeWslImagePaste',
 ]);
 
-const NON_GOAL_ORCH = new Set([
-  'checkpoint.rollback', 'checkpoint.rollback-requested', // user explicitly excluded rewind
-]);
-
 function walkTs(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
@@ -107,8 +103,8 @@ for (const f of fs.readdirSync(orchDir)) {
   }
 }
 const orchClientUsed = [...orchLiterals].filter(v => webJoined.includes(`"${v}"`) || webJoined.includes(`'${v}'`));
-const orchMissingAll = orchClientUsed.filter(v => !prodAll.includes(`"${v}"`) && !prodAll.includes(`'${v}'`)).sort();
-const orchMissingScoped = orchMissingAll.filter(v => !NON_GOAL_ORCH.has(v));
+const prodWords = new Set(prodAll.split(/["'\s]+/)); // Some names stand in a list with spaces between them.
+const orchMissing = orchClientUsed.filter(v => !prodWords.has(v)).sort();
 
 // 3. Electron desktopBridge methods (scoped: excluding Windows/WSL)
 const ipcSrc = fs.readFileSync(path.join(T, 'packages/contracts/src/ipc.ts'), 'utf8');
@@ -156,7 +152,7 @@ for (const [f, content] of webSources) {
 const report = {
   footprint: { prodBloodLines, prodJsLines, testFiles, testBlocks },
   rpcs: { total: rpcUsed.size, present: rpcUsed.size - rpcMissing.length, missing: rpcMissing },
-  orchestrationScoped: { total: orchClientUsed.length - NON_GOAL_ORCH.size, present: orchClientUsed.length - orchMissingAll.length, missing: orchMissingScoped },
+  orchestration: { total: orchClientUsed.length, present: orchClientUsed.length - orchMissing.length, missing: orchMissing },
   desktopBridgeScoped: { total: dbScoped.length, present: dbScoped.length - dbMissingScoped.length, missing: dbMissingScoped },
   textsStrict: {
     all: { total: totalTexts, present: totalTexts - missTexts, pct: +((1 - missTexts / totalTexts) * 100).toFixed(1) },
@@ -170,7 +166,7 @@ if (flag === '--json') {
   const pct = (a, b) => `${a}/${b} (${((a / Math.max(b, 1)) * 100).toFixed(1)}%)`;
   console.log(`Blood prod: ${prodBloodLines}L | Handwritten shell JS: ${prodJsLines}L | Tests: ${testBlocks} blocks in ${testFiles} files`);
   console.log(`RPCs (client-used):          ${pct(report.rpcs.present, report.rpcs.total)}  missing(${rpcMissing.length}): ${rpcMissing.join(', ')}`);
-  console.log(`Orchestration (scoped):      ${pct(report.orchestrationScoped.present, report.orchestrationScoped.total)}  missing(${orchMissingScoped.length}): ${orchMissingScoped.join(', ')}`);
+  console.log(`Orchestration:               ${pct(report.orchestration.present, report.orchestration.total)}  missing(${orchMissing.length}): ${orchMissing.join(', ')}`);
   console.log(`DesktopBridge (non-WSL):     ${pct(report.desktopBridgeScoped.present, report.desktopBridgeScoped.total)}  missing(${dbMissingScoped.length}): ${dbMissingScoped.join(', ')}`);
   console.log(`UI texts (strict all):       ${pct(report.textsStrict.all.present, report.textsStrict.all.total)}`);
   console.log(`UI phrases (>=15 chars):     ${pct(report.textsStrict.phrases15.present, report.textsStrict.phrases15.total)}`);

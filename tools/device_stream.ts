@@ -5,7 +5,6 @@ const from = process.env.T3 + "/packages/client-runtime/src/device/"
 const stand: Record<string, string> = {
   "effect/Option": "export const isSome = o => o.ok, isNone = o => !o.ok",
   "gt-i18n": "export const msg = (t, ...v) => typeof t === 'string' ? t : t.raw ? t.reduce((s, p, i) => s + p + (i < v.length ? Object.values(v[i])[0] : ''), '') : msg, mSource = t => t",
-  "@t3tools/contracts": "",
   "effect/Schema": `
     // A check takes a value and returns it, or throws.
     const no = () => { throw 0 }, is = (f, g) => Object.assign(v => f(v) ? v : no(), { check: (...c) => is(v => f(v) && c.every(x => x(v))), opt: g })
