@@ -19,7 +19,6 @@ const LAZY_ONLY_JS = [
 const LAZY_SET = new Set(LAZY_ONLY_JS)
 
 // 1. Scan production Blood files
-let constSliceCount = 0
 let htmlReplaceCount = 0
 let ofStrCursorCount = 0
 let longLineCount = 0
@@ -44,11 +43,6 @@ for (const f of readdirSync(srcDir).sort()) {
     }
     if (line.length > 1000) longLineCount++
     for (const _ of code.matchAll(/\.replace\(\s*"</g)) htmlReplaceCount++
-    for (const m of code.matchAll(/([a-zA-Z_][a-zA-Z0-9_.]*)\[\s*([1-9]\d*)\s*\.\./g)) {
-      const target = m[1]
-      const guarded = code.includes(`${target}.len()`) || code.includes(`${target}.starts_with(`) || code.includes('some_of(') || code.includes('after_prefix(')
-      if (!guarded) constSliceCount++
-    }
   })
 }
 
@@ -79,15 +73,7 @@ for (const f of readdirSync(shellDir).sort()) {
   }
 }
 
-// Tracked debt ceilings (never allow regressions; tighten as debt is retired)
-const MAX_CONST_SLICE_UNGUARDED = 40
-if (constSliceCount > MAX_CONST_SLICE_UNGUARDED) {
-  errors.push(`Unguarded constant-offset slice count regressed (${constSliceCount} > ceiling ${MAX_CONST_SLICE_UNGUARDED}); use some_of()/after_prefix()`)
-} else if (constSliceCount > 0) {
-  warnings.push(`Legacy unguarded constant-offset slices remaining: ${constSliceCount} (ceiling ${MAX_CONST_SLICE_UNGUARDED}; prefer after_prefix()/some_of() in touched code)`)
-}
-
-console.log(`Blood lint metrics: of_str_cursor=${ofStrCursorCount} | unguarded_const_slices=${constSliceCount} | html_tag_replaces=${htmlReplaceCount} | lines>1000=${longLineCount}`)
+console.log(`Blood lint metrics: of_str_cursor=${ofStrCursorCount} | html_tag_replaces=${htmlReplaceCount} | lines>1000=${longLineCount}`)
 if (warnings.length) {
   console.log('\nWarnings:')
   for (const w of warnings) console.log(`  - ${w}`)

@@ -11,6 +11,19 @@ my ($verb, $skip) = ('', 0);
 for (@ARGV) { if ($skip) { $skip = 0; next } if (/^--(db|store-branch|color|self-profile-trace)$/) { $skip = 1; next } next if /^-/; $verb = $_; last }
 my $need = grep({ /^(-h|--help|--list)$/ } @ARGV) ? 0 : $need{$verb} // 0;
 $ENV{PATH} = "$ENV{HOME}/.blood/bin:$ENV{PATH}" unless grep { -x "$_/blood" } split /:/, $ENV{PATH};
+# workspace.blood names the version of Blood this program is written for (`toolchain:`, Blood's own pin), and nothing else does. A newer blood refuses
+# an older pin instead of changing to it, so this does it. BLOOD_TOOLCHAIN=<version> tries another one.
+sub pinned { my $at = '.'; for (1 .. 40) { if (open my $f, '<', "$at/workspace.blood") { local $/; return <$f> =~ /\btoolchain:\s*"([^"]+)"/ ? $1 : '' } $at .= '/..' } '' }
+my $want = $ENV{BLOOD_TOOLCHAIN} || pinned();
+if ($want =~ /^\d+\.\d+\.\d+$/) {
+    my $own = "$ENV{HOME}/.blood/toolchains/v$want";
+    my $right = sub { (`blood --version 2>/dev/null` // '') =~ /^blood \Q$want\E\s/ };
+    # A blood outside ~/.blood that comes first on the PATH was put there on purpose, so it stays when it is of the right version.
+    my ($first) = grep { -x "$_/blood" } split /:/, $ENV{PATH};
+    if (-x "$own/blood") { $ENV{PATH} = "$own:$ENV{PATH}" if ($first // '') =~ m{^(?:\Q$ENV{HOME}\E/\.blood/|$)} || !$right->() }
+    elsif (!$right->()) { print STDERR "This program needs Blood $want, which is not installed. Install it with ./tools/blood-install.sh, which leaves other versions alone.\n"; exit 2 }
+    $ENV{BLOOD_TOOLCHAIN} = $want;
+}
 sub go { exec('nice', '-n', '10', 'blood', @ARGV) or die "nice: $!\n" }
 sub ram { my $n = `sysctl -n hw.memsize 2>/dev/null`; return $n / 2**30 if $n; open my $f, '<', '/proc/meminfo' or return 8; <$f> =~ /(\d+)/; $1 / 2**20 }
 my $room = $ENV{COMPILE_TURN_GB} // ''; $room = int($room =~ /^\d+(\.\d+)?$/ ? $room : ram() * 0.75);

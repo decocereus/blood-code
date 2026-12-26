@@ -461,10 +461,10 @@ const SUITES = {
       for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
       if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       const slugs = [
-        'general', 'appearance', 'themes', 'threads', 'composer', 'providers', 'models',
-        'tools', 'skills', 'keybindings', 'voice', 'notifications', 'projects', 'git',
-        'source-control', 'environments', 'access', 'maintenance', 'storage', 'diagnostics',
-        'telemetry', 'exports', 'workflows', 'widgets', 'about', 'advanced',
+        // Every name of page_name in src/settings_kit.blood, then two that are no page.
+        'general', 'appearance', 'chat', 'diffs', 'keybindings', 'voice', 'snap-shot', 'providers', 'tools', 'threads',
+        'browser', 'devices', 'scheduled-tasks', 'projects', 'source-control', 'worktrees', 'connections', 'access', 'secrets',
+        'maintenance', 'labs', 'about', 'archived', 'diagnostics', 'open-source-licenses',
         'snapshot', 'nonexistent-slug-guard',
       ]
       const failed = []
@@ -476,10 +476,11 @@ const SUITES = {
           break
         }
       }
-      // Verify maintenance cleanup report renders
+      // The report of the last cleanup, which nothing else on any page draws
       window.bloodCode.event('page', 'settings/maintenance', '')
-      await new Promise(r => setTimeout(r, 150))
-      const hasMaint = document.body.textContent.length > 100
+      const maint = () => { const e = document.getElementById('storage-cleanup-last-run'); return !!e?.checkVisibility() && e.textContent.includes('2 removed, 1 kept') }
+      for (let i = 0; i < 40 && !maint(); i++) await new Promise(r => setTimeout(r, 50))
+      const hasMaint = maint()
       return { ok: failed.length === 0 && hasMaint && window.bloodCodeErrors.length === 0, checkedSlugs: slugs.length, failed, hasMaint, errors: window.bloodCodeErrors }
     })()`)
     await cdp.screenshot('settings-maint')
