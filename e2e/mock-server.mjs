@@ -3,7 +3,8 @@
 // Serves dist/ + deterministic T3 Code RPC fixtures + read-only /e2e/health and /e2e/log endpoints.
 // Never touches :3773 or ~/.t3/userdata.
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -21,18 +22,6 @@ if (!existsSync(join(distDir, 'blood-code.wasm'))) {
 }
 let rest = ''; const kept = []
 const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.woff2': 'font/woff2',
-}
 
 let rpcLog = []
 let serverSettings = {
@@ -182,11 +171,6 @@ function makeSubagentProjection(compactBodies) {
   }
 }
 
-function sendJson(ws, obj) { ws.send(JSON.stringify(obj)) }
-function okExit(id, value) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Success', value } } }
-function failExit(id, message) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'Error', message } }] } } }
-function chunk(id, values) { return { _tag: 'Chunk', requestId: id, values } }
-
 const server = Bun.serve({
   hostname: '127.0.0.1',
   port: reqPort,
@@ -243,30 +227,8 @@ const server = Bun.serve({
       return Response.json({ kind: 'approved', message: 'Approved in E2E mock' })
     }
 
-    // Serve static files from distDir (supporting nested SPA paths like /<env>/<thread>/main.js -> dist/main.js)
-    let rel = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\/+/, '')
-    let filePath = join(distDir, rel)
-    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
-      const baseName = rel.split('/').pop() ?? ''
-      const baseFile = baseName ? join(distDir, baseName) : ''
-      if (baseFile && existsSync(baseFile) && !statSync(baseFile).isDirectory()) {
-        filePath = baseFile
-      } else {
-        filePath = join(distDir, 'index.html')
-      }
-    }
-    const ext = extname(filePath)
-    const ae = req.headers.get('accept-encoding') ?? ''
-    if (rest && /blood-code\.rest-/.test(filePath)) { if (rest === 'gone') return new Response('', { status: 404 }); return new Promise(go => kept.push(go)).then(() => new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext], 'cache-control': 'no-store' } })) }
-    if (ext === '.wasm') {
-      if (ae.includes('br') && existsSync(filePath + '.br')) {
-        return new Response(Bun.file(filePath + '.br'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'br', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })
-      }
-      if (ae.includes('gzip') && existsSync(filePath + '.gz')) {
-        return new Response(Bun.file(filePath + '.gz'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'gzip', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })
-      }
-    }
-    return new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' } })
+    if (rest && /blood-code\.rest-/.test(u.pathname)) { if (rest === 'gone') return new Response('', { status: 404 }); return new Promise(go => kept.push(go)).then(() => serveDist(req, distDir)) }
+    return serveDist(req, distDir)
   },
   websocket: {
     open(ws) { sockets.add(ws) },
@@ -357,8 +319,7 @@ const server = Bun.serve({
           return
         }
         case 'server.getConfig':
-        case 'subscribeServerConfig':
-        case 'server.subscribeConfig': {
+        case 'subscribeServerConfig': {
           const cfg = {
             version: '0.0.0-e2e',
             environmentId: envId,
@@ -396,9 +357,6 @@ const server = Bun.serve({
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))
           return
-        case 'server.probe':
-          sendJson(ws, okExit(id, { serverTimeMs: Date.now() }))
-          return
         case 'subscribeVcsStatus':
           sendJson(ws, chunk(id, [{ local: { isRepo: true, refName: 'main', workingTree: { insertions: 12, deletions: 3, files: [] } } }]))
           return
@@ -413,12 +371,6 @@ const server = Bun.serve({
           return
         case 'issues.templates':
           sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
-          return
-        case 'workflows.counts':
-          sendJson(ws, chunk(id, [{ running: 0, waiting: 0, completed: 2, failed: 0 }]))
-          return
-        case 'tools.list':
-          sendJson(ws, okExit(id, { tools: [] }))
           return
         default:
           sendJson(ws, okExit(id, {}))
