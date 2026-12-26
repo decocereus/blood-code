@@ -62,6 +62,9 @@ node e2e/run.mjs --url "$BASE_URL" --suite cite --headless --evidence "$EVIDENCE
 # Drive all mapped suites, four at a time. It starts its own servers, so give it --dist: with --url or --cdp everything shares one tab
 node e2e/run.mjs --dist .out/verify --suite all --jobs 4 --evidence "$EVIDENCE_DIR"
 
+# One of three shares of them, as GitHub does it
+node e2e/run.mjs --dist .out/verify --suite all --share 2/3 --jobs 2 --evidence "$EVIDENCE_DIR"
+
 # Drive all mapped suites sequentially, against the server started above
 node e2e/run.mjs --url "$BASE_URL" --suite all --evidence "$EVIDENCE_DIR"
 

@@ -64,16 +64,22 @@ class Page extends CDP {
 
 function controls(cdp) {
   const waitFor = async condition => {
-    for (let i = 0; i < 60; i++) {
+    for (const end = Date.now() + 12000; Date.now() < end;) {
       if (await cdp.eval(condition)) return true
       await new Promise(resolve => setTimeout(resolve, 50))
     }
     return false
   }
   const click = async selector => {
+    // Not before it is there and has stood still: a list that is still filling moves it away from under the mouse, and a row of the sidebar takes no
+    // press in the half second after it moved (shell/menus_drag.js).
+    await cdp.eval("window.stood_ = ['', 0]")
+    const still = await waitFor(`(() => { const e = document.querySelector(${JSON.stringify(selector)}), r = e?.getBoundingClientRect(), at = r?.width ? [r.x, r.y, r.width, r.height].join() : '', now = performance.now()
+      if (!at || at !== stood_[0]) stood_ = [at, now]; return !!at && now - stood_[1] > (e.closest('[data-r=list]') ? 600 : 80) })()`)
     const point = await cdp.eval(`(() => {
       const e = document.querySelector(${JSON.stringify(selector)})
       if (!e?.offsetWidth) throw Error('Missing visible control: ' + ${JSON.stringify(selector)})
+      if (!${still}) throw Error('Never stands still: ' + ${JSON.stringify(selector)})
       e.scrollIntoView({block:'nearest', behavior:'instant'})
       const r = e.getBoundingClientRect()
       return {x:r.x + r.width / 2, y:r.y + r.height / 2}
@@ -82,6 +88,9 @@ function controls(cdp) {
       await cdp.send('Input.dispatchMouseEvent', {type, ...point, button:'left', clickCount:1})
     }
   }
+  // The shell loads most of its files after the first picture. What a page asks of one before that waits, and a test of it must not begin then.
+  const loaded = file => cdp.eval(`(async () => { for (const end = Date.now() + 12000; Date.now() < end; await new Promise(r => setTimeout(r, 50))) {
+    const at = performance.getEntriesByType('resource').find(e => new URL(e.name).pathname.endsWith('/${file}'))?.name; if (at) return !!await import(at) } return false })()`)
   // Real keys, so a button is pressed by Enter and Tab moves the focus as they do for a person.
   const press = async (key, modifiers = 0) => {
     const [code, text] = {Enter:[13, '\r'], ' ':[32, ' '], Tab:[9], Escape:[27], ArrowUp:[38], ArrowDown:[40], ArrowRight:[39], ArrowLeft:[37], b:[66]}[key]
@@ -108,7 +117,7 @@ function controls(cdp) {
     for (const [name, condition] of checks) if (!await waitFor(condition)) return name
     return ''
   }
-  return {click, waitFor, press, move, failing, tap, drag}
+  return {click, waitFor, loaded, press, move, failing, tap, drag}
 }
 // Every page from now on keeps what its shell tells Blood in `e2eSaid`, as name, id and value. The answer ends that. `more` runs before the page.
 async function listen(cdp, more = '') {
@@ -1085,7 +1094,8 @@ const SUITES = {
       // With that machine away it stays in the list, and the reader is told.
       if (!await fresh()) return {ok:false, reason:'No other new thread', got}
       await pause(1000); await cdp.eval("void bloodCode.event('menus-run-on', 'env-e2e-two', '')"); await waitFor(on('env-e2e-two'))
-      await write('Fold a crane'); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
+      // The list of the machine it left comes once more, without what was started there. A press just before that is drawn hits a row that moves away.
+      await write('Fold a crane'); got.gone = await waitFor(`!document.querySelector('[data-r=list]').innerText.includes('Fold a lamp')`); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
       two.proc.kill('SIGTERM'); await pause(500); await click(row)
       got.away = await waitFor(shows('Could not open draft')) && await waitFor(shows('Second is not connected.')) && await cdp.eval(`${on('env-e2e-local')} && location.pathname.includes('e2e-thread-main') && !!document.querySelector('${row}')`); await cdp.screenshot('lost-seat-away')
       return {ok:Object.values(got).every(Boolean), ...got}
@@ -1221,8 +1231,10 @@ const SUITES = {
       ['a theme that is only light', 'dark', {'blood:look':'t3', 't3code:theme':'meadow', 't3code:theme-appearance-mode':'dark', 't3code:themes:v1':meadow}],
       ['Blood Mode over the T3 Code look', 'light', {'blood:look':'t3', 'blood:palette':'"mode"', 't3code:theme':'grove'}], ['light, and follows a dark system', 'dark', {'t3code:theme':'light', 't3code:theme-follow-system':'true'}]]
     const keys = [...new Set(cases.flatMap(c => Object.keys(c[2]))), 'blood:boot-paper'], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k); sessionStorage.removeItem('blood:boot-ghost:v1')`
-    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
-      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body; if (!n++) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!document.getElementById('root')?.firstElementChild, dark:document.documentElement.classList.contains('dark')})
+    // The first frame that counts is the first with the drop, or with the app in its place: on a busy machine one comes before the page is read that far.
+    // Chrome lets go of the system it plays a moment before a page is left. The page would follow, and keep its colour for a system nobody has.
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ MediaQueryList.prototype.addEventListener = () => {}; const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
+      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body, app = document.getElementById('root')?.firstElementChild; n++; if (!('there' in __boot) && (d || app)) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!app, dark:document.documentElement.classList.contains('dark')})
         if (top) { const c = getComputedStyle(top).backgroundColor; if (__boot.colours.at(-1) !== c) __boot.colours.push(c) } if (n < 600) requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
     try {
       await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
@@ -1262,13 +1274,14 @@ const SUITES = {
 
   // Settings as a dialog, wide and narrow: Tab stays inside, Escape gives the focus back.
   async settingsKeys(cdp, baseUrl) {
-    const {click, waitFor, press} = controls(cdp)
+    const {waitFor, press, loaded} = controls(cdp)
     const pane = `document.querySelector('[data-set-pane]')`, opener = '[data-slot=sidebar] [data-act=page][data-id=settings]', out = []
     try {
       for (const [name, width, height, page] of [['wide', 1440, 900, 'settings/chat'], ['narrow list', 480, 800, 'settings'], ['narrow page', 480, 800, 'settings/chat']]) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false})
         await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
         if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', name}
+        if (!await loaded('settings.js')) return {ok:false, reason:'settings.js did not load', name}
         const from = await cdp.eval(`(() => { const b = document.querySelector('${opener}'), e = b?.checkVisibility() && ${width} > 1000 ? b : document.querySelector('[data-input=draft]'); e.focus(); window.opener_ = e; return e.dataset.act ?? e.dataset.input })()`)
         if (from === 'page') await press('Enter'); else await cdp.eval(`bloodCode.event('page', 'settings', '')`)
         if (!await waitFor(`${pane}?.role === 'dialog' && ${pane}.ariaModal === 'true' && ${pane}.ariaLabel === 'Settings' && ${pane}.contains(document.activeElement)`)) return {ok:false, reason:'Not a dialog with the focus in it', name, from}
@@ -1442,24 +1455,27 @@ const SUITES = {
 
   // A press on a picture in the Files panel opens it large, as T3 Code does; the size it has in the panel stays.
   async panelPicture(cdp, baseUrl) {
-    const {click, waitFor, press} = controls(cdp), PICTURE = '[data-media-one]', big = `!!document.querySelector('[data-media-view] [role=dialog]')`, bad = []
+    const {click, waitFor, press, loaded} = controls(cdp), PICTURE = '[data-media-one]', big = `!!document.querySelector('[data-media-view] [role=dialog]')`, bad = []
     const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
     const size = () => cdp.eval(`(() => { const r = document.querySelector('${PICTURE} img').getBoundingClientRect(); return [r.width, r.height].join() })()`)
-    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
-    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
-    // The sign-in of the pretend server covers no files, so this page is told that it does.
-    await pause(300); await cdp.eval(`bloodCode.event('up-may', 'env-e2e-local', 'orchestration:read,orchestration:operate,filesystem:read')`)
-    await cdp.eval(`bloodCode.event('panel-tab', 'file:picture.png', '')`)
-    if (!await waitFor(`document.querySelector('${PICTURE} img')?.getBoundingClientRect().width > 0 && !document.querySelector('[aria-label="Zoom in"]').disabled`)) return {ok:false, reason:'No picture'}
-    await pause(300)
-    const was = await size()
-    await click(PICTURE); await want('opens large', `${big} && document.querySelector('[data-media-view] img')?.naturalWidth > 0`); await cdp.screenshot('panel-picture')
-    await press('Escape'); await want('Escape closes it', `!${big}`)
-    await want('the picture has the focus again', `document.activeElement === document.querySelector('${PICTURE}')`)
-    if (await size() !== was) bad.push('size changed')
-    await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
-    await press('Escape')
-    return {ok:!bad.length, bad, was}
+    // The sign-in of the pretend server covers files only for this page.
+    await post(baseUrl + '/e2e/reads?is=1')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+      if (!await loaded('panel.js')) return {ok:false, reason:'panel.js did not load'}
+      await cdp.eval(`bloodCode.event('panel-tab', 'file:picture.png', '')`)
+      if (!await waitFor(`document.querySelector('${PICTURE} img')?.getBoundingClientRect().width > 0 && !document.querySelector('[aria-label="Zoom in"]').disabled`)) return {ok:false, reason:'No picture'}
+      await pause(300)
+      const was = await size()
+      await click(PICTURE); await want('opens large', `${big} && document.querySelector('[data-media-view] img')?.naturalWidth > 0`); await cdp.screenshot('panel-picture')
+      await press('Escape'); await want('Escape closes it', `!${big}`)
+      await want('the picture has the focus again', `document.activeElement === document.querySelector('${PICTURE}')`)
+      if (await size() !== was) bad.push('size changed')
+      await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
+      await press('Escape')
+      return {ok:!bad.length, bad, was}
+    } finally { await post(baseUrl + '/e2e/reads') }
   },
 
   async paletteNames(cdp, baseUrl) {
@@ -1519,15 +1535,20 @@ const SUITES = {
 }
 
 // Each worker has a server and a browser of its own, so tests that change what the server holds or the page keeps never meet.
-const names = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
-for (const name of names) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
-// A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
-const jobs = externalUrl || externalCdp || callsFile ? 1 : Math.max(1, Math.min(names.length, Number(arg('--jobs', '1')) || 1))
+const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
+for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['groupIconControls', 'settingsKeys', 'mobileSidebar', 'panelResize', 'narrowDetails', 'cite', 'firstSend', 'appearance', 'usage', 'groups']
+const LONG = ['groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
 const ALONE = new Set(['bootDrop'])
+// --share 2/3 is the second of three shares, for a machine of its own. The long ones are dealt out first, and what runs alone goes to the last share.
+const [share, shares] = arg('--share', '1/1').split('/').map(Number)
+if (!(Number.isInteger(share) && Number.isInteger(shares) && share >= 1 && share <= shares)) throw new Error('Which share? Like 2/3.')
+const dealt = [...wanted.filter(n => !ALONE.has(n)).sort((a, b) => rank(a) - rank(b)), ...wanted.filter(n => ALONE.has(n))]
+const names = shares === 1 ? wanted : dealt.filter((n, i) => (ALONE.has(n) ? shares : i % shares + 1) === share)
+// A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
+const jobs = externalUrl || externalCdp || callsFile ? 1 : Math.max(1, Math.min(names.length, Number(arg('--jobs', '1')) || 1))
 const all = names.map((name, i) => [name, i]), queue = jobs > 1 ? all.filter(([n]) => !ALONE.has(n)).sort((a, b) => rank(a[0]) - rank(b[0])) : all
 const last = jobs > 1 ? all.filter(([n]) => ALONE.has(n)) : []
 const report = { startedAt: new Date().toISOString(), baseUrl: externalUrl, wasmBytes: 0, jobs, suites: {} }, results = []
@@ -1546,7 +1567,7 @@ async function worker(others) {
 
     const run = async ([name, at]) => {
       const t0 = performance.now()
-      const result = await SUITES[name](cdp, baseUrl)
+      const result = await SUITES[name](cdp, baseUrl).catch(e => { throw new Error(`[${name}] broke off: ${e?.message ?? e}`, { cause: e }) })
       const ms = Math.round(performance.now() - t0)
       const noUncaught = cdp.pageErrors.length === 0
       const ok = Boolean(result?.ok) && noUncaught
