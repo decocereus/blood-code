@@ -1520,15 +1520,20 @@ const SUITES = {
 }
 
 // Each worker has a server and a browser of its own, so tests that change what the server holds or the page keeps never meet.
-const names = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
-for (const name of names) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
-// A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
-const jobs = externalUrl || externalCdp || callsFile ? 1 : Math.max(1, Math.min(names.length, Number(arg('--jobs', '1')) || 1))
+const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
+for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['groupIconControls', 'settingsKeys', 'mobileSidebar', 'panelResize', 'narrowDetails', 'cite', 'firstSend', 'appearance', 'usage', 'groups']
+const LONG = ['groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
 const ALONE = new Set(['bootDrop'])
+// --share 2/3 is the second of three shares, for a machine of its own. The long ones are dealt out first, and what runs alone goes to the last share.
+const [share, shares] = arg('--share', '1/1').split('/').map(Number)
+if (!(share >= 1 && share <= shares)) throw new Error('Which share? Like 2/3.')
+const dealt = [...wanted.filter(n => !ALONE.has(n)).sort((a, b) => rank(a) - rank(b)), ...wanted.filter(n => ALONE.has(n))]
+const names = shares === 1 ? wanted : dealt.filter((n, i) => (ALONE.has(n) ? shares : i % shares + 1) === share)
+// A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
+const jobs = externalUrl || externalCdp || callsFile ? 1 : Math.max(1, Math.min(names.length, Number(arg('--jobs', '1')) || 1))
 const all = names.map((name, i) => [name, i]), queue = jobs > 1 ? all.filter(([n]) => !ALONE.has(n)).sort((a, b) => rank(a[0]) - rank(b[0])) : all
 const last = jobs > 1 ? all.filter(([n]) => ALONE.has(n)) : []
 const report = { startedAt: new Date().toISOString(), baseUrl: externalUrl, wasmBytes: 0, jobs, suites: {} }, results = []
