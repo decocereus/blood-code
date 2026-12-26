@@ -10,41 +10,6 @@ namespace blood_code
 pub const AUTH_AGENT_UNREACHABLE: str = "Could not reach this environment. Try again."
 pub const AUTH_AGENT_UNSAFE_REDIRECT: str = "The environment returned an address this page will not open."
 pub const AUTH_AGENT_DECISION_FAILED: str = "The sign-in could not continue."
-pub const AUTH_AGENT_ARM_DELAY_MS: i64 = 700
-
-/// Access metadata for `AuthMcpClientAccess` (verbatim from `ConnectAgentSurface.tsx` + `runtimeModeConfig.ts`).
-pub fn mcp_access_label(access: str) -> str {
-    match access {
-        "read-only" => "Read only",
-        "approval-required" => "Supervised",
-        "auto-accept-edits" => "Auto-accept edits",
-        "auto" => "Auto",
-        "full-access" => "Full access",
-        _ => access.clone(),
-    }
-}
-
-pub fn mcp_access_description(access: str) -> str {
-    match access {
-        "read-only" => "Read projects and threads. Cannot start, message or change anything.",
-        "approval-required" => "Ask before commands and file changes.",
-        "auto-accept-edits" => "Auto-approve edits, ask before other actions.",
-        "auto" => "Supported providers approve routine actions; others still ask.",
-        "full-access" => "Allow commands and edits without prompts.",
-        _ => "",
-    }
-}
-
-pub fn mcp_access_icon(access: str) -> str {
-    match access {
-        "read-only" => "eye",
-        "approval-required" => "lock",
-        "auto-accept-edits" => "pen-line",
-        "auto" => "shield-check",
-        "full-access" => "shield-off",
-        _ => "shield",
-    }
-}
 
 priv fn is_pairing_alphabet_byte(b: u8) -> bool {
     (b >= '2' && b <= '9') ||
@@ -103,16 +68,6 @@ priv fn is_valid_ipv4_octet(seg: str) -> i64 {
     if n >= 0 && n <= 255 { n } else { -1 }
 }
 
-priv fn is_loopback_ipv4(name: str) -> bool {
-    let parts = [p.clone() for p in name.split(".")]
-    if parts.len() != 4 { return false }
-    let o0 = is_valid_ipv4_octet(parts[0])
-    let o1 = is_valid_ipv4_octet(parts[1])
-    let o2 = is_valid_ipv4_octet(parts[2])
-    let o3 = is_valid_ipv4_octet(parts[3])
-    o0 == 127 && o1 >= 0 && o2 >= 0 && o3 >= 0
-}
-
 pub fn split_authority_host_port(authority: str) -> Option<(str, str)> {
     if authority.is_empty() { return .None }
     for i in 0..authority.len() {
@@ -138,10 +93,6 @@ pub fn split_authority_host_port(authority: str) -> Option<(str, str)> {
     .Some((host, port))
 }
 
-priv fn is_hex_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
-}
-
 priv fn is_valid_ipv4_address(addr: str) -> bool {
     let parts = [p.clone() for p in addr.split(".")]
     if parts.len() != 4 { return false }
@@ -153,7 +104,7 @@ priv fn is_valid_ipv4_address(addr: str) -> bool {
 
 priv fn is_valid_ipv6_group(seg: str) -> bool {
     if seg.is_empty() || seg.len() > 4 { return false }
-    for i in 0..seg.len() { if !is_hex_byte(seg.byte(i)) { return false } }
+    for i in 0..seg.len() { if !hex_byte(seg.byte(i)) { return false } }
     true
 }
 
@@ -193,17 +144,11 @@ priv fn is_valid_ipv6_literal(host: str) -> bool {
     lc >= 0 && rc >= 0 && (lc + rc) < 8
 }
 
-priv fn is_all_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return false } }
-    true
-}
-
 priv fn is_numeric_ipv4_like_label(lbl: str) -> bool {
-    if is_all_digits(lbl) { return true }
+    if all_digits(lbl) { return true }
     let low = lower(lbl)
     if low.starts_with("0x") && low.len() > 2 {
-        for i in 2..low.len() { if !is_hex_byte(low.byte(i)) { return false } }
+        for i in 2..low.len() { if !hex_byte(low.byte(i)) { return false } }
         return true
     }
     false
@@ -236,7 +181,7 @@ pub fn is_loopback_host(host: str) -> bool {
     let .Some((h_raw, _)) = split_authority_host_port(host.trim().clone()) else { return false }
     let h = lower(h_raw)
     if h == "localhost" || h == "[::1]" { return true }
-    is_loopback_ipv4(h)
+    h.starts_with("127.") && is_valid_ipv4_address(h)
 }
 
 /// Only strict `https://` (with valid host/port, no userinfo/backslash/control chars)
@@ -413,6 +358,16 @@ pub fn AuthAgent.can_approve(a: AuthAgent) -> bool {
     !resolve_approval_decision(a.pairing_code, access, a.details).is_empty()
 }
 
+/// Says why it cannot go on: in place of the request when that is over, else under the choice.
+priv fn AuthAgent.stop(mut a: AuthAgent, over: bool, why: str) {
+    a.pending = ""
+    if over {
+        a.status = "invalid"
+        a.armed = false
+        a.invalid_message = why.clone()
+    } else { a.error_message = why.clone() }
+}
+
 /// Applies an approval or decision transport answer (`details`, `redirect`, `refused`, `error`).
 /// Ignores stale answers whose `gen` does not match `a.request_gen`.
 /// Returns redirect URL when a safe redirect should be followed.
@@ -429,61 +384,27 @@ pub fn AuthAgent.apply_answer(mut a: AuthAgent, phase: str, raw: str) -> Option<
     let kind = json_text(raw, "kind")
     match kind {
         "redirect" => {
-            let url = json_text(raw, "url")
-            if agent_redirect_url(url) is .Some(safe) { return .Some(safe) }
-            if phase == "load" {
-                a.status = "invalid"
+            if agent_redirect_url(json_text(raw, "url")) is .Some(safe) { return .Some(safe) }
+            a.stop(phase == "load", AUTH_AGENT_UNSAFE_REDIRECT)
+        },
+        "details" if phase == "load" => {
+            let parsed = read_mcp_approval_details(json_at(raw, "details"))
+            let valid_host = if split_authority_host_port(parsed.redirect_host) is .Some((h, _)) { is_valid_dns_or_ip_host(h) } else { false }
+            if !valid_host {
+                a.stop(true, AUTH_AGENT_UNSAFE_REDIRECT)
+            } else {
+                a.details = parsed
+                a.status = "ready"
                 a.armed = false
-                a.invalid_message = AUTH_AGENT_UNSAFE_REDIRECT.clone()
-            } else {
-                a.pending = ""
-                a.error_message = AUTH_AGENT_UNSAFE_REDIRECT.clone()
+                a.error_message = ""
             }
         },
-        "ok" | "details" => {
-            if phase == "load" {
-                let d = json_at(raw, "details")
-                let parsed = read_mcp_approval_details(if d.is_empty() { json_at(raw, "value") } else { d })
-                let valid_host = if split_authority_host_port(parsed.redirect_host) is .Some((h, _)) { is_valid_dns_or_ip_host(h) } else { false }
-                if !valid_host {
-                    a.status = "invalid"
-                    a.armed = false
-                    a.invalid_message = AUTH_AGENT_UNSAFE_REDIRECT.clone()
-                } else {
-                    a.details = parsed
-                    a.status = "ready"
-                    a.armed = false
-                    a.error_message = ""
-                }
-            } else {
-                a.pending = ""
-                a.error_message = AUTH_AGENT_DECISION_FAILED.clone()
-            }
-        },
-        "refused" | "error" => {
+        "details" => a.stop(false, AUTH_AGENT_DECISION_FAILED),
+        _ => {
             let msg = json_text(raw, "message")
             a.device_code = json_text(raw, "code")
             if msg.is_empty() && !a.device_code.is_empty() { msg = auth_approval_pending_message(if a.environment_label.is_empty() { "the environment" } else { a.environment_label.clone() }, a.device_code) }
-            let shown = if msg.is_empty() { AUTH_AGENT_UNREACHABLE.clone() } else { msg }
-            if phase == "load" || !a.device_code.is_empty() {
-                a.pending = ""
-                a.status = "invalid"
-                a.armed = false
-                a.invalid_message = shown
-            } else {
-                a.pending = ""
-                a.error_message = shown
-            }
-        },
-        _ => {
-            if phase == "load" {
-                a.status = "invalid"
-                a.armed = false
-                a.invalid_message = AUTH_AGENT_UNREACHABLE.clone()
-            } else {
-                a.pending = ""
-                a.error_message = AUTH_AGENT_DECISION_FAILED.clone()
-            }
+            a.stop(phase == "load" || !a.device_code.is_empty(), if msg.is_empty() { AUTH_AGENT_UNREACHABLE.clone() } else { msg })
         },
     }
     .None
@@ -574,14 +495,14 @@ priv fn auth_ceiling_reason(d: McpApprovalDetails, access: str) -> str {
 }
 
 priv fn v_access_option(access: str, selected: bool, disabled_reason: str) -> str {
-    let label = mcp_access_label(access)
-    let detail = if !disabled_reason.is_empty() { disabled_reason.clone() } else { mcp_access_description(access) }
+    let label = peer_access(access)
+    let detail = if !disabled_reason.is_empty() { disabled_reason.clone() } else { peer_about(access) }
     let cls = if selected {
         "border-primary bg-background ring-2 ring-inset ring-primary/25 dark:border-transparent dark:bg-primary/10 dark:ring-1 dark:ring-primary/30"
     } else {
         "border-border bg-background hover:bg-muted/50 dark:border-transparent dark:bg-white/[0.035] dark:hover:bg-accent"
     }
-    let ic = icon(mcp_access_icon(access), "mt-0.5 size-4 shrink-0 ${if selected { "text-primary" } else { "text-muted-foreground" }}")
+    let ic = icon(peer_glyph(access), "mt-0.5 size-4 shrink-0 ${if selected { "text-primary" } else { "text-muted-foreground" }}")
     let dis = if disabled_reason.is_empty() { "" } else { "disabled=\"\" " }
     "<button type=\"button\" role=\"radio\" aria-checked=\"${yes(selected)}\" ${dis}data-act=\"agent-access\" data-id=\"$access\" class=\"flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 text-left outline-none transition-[background-color,border-color,box-shadow] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background $cls\">$ic<span class=\"min-w-0\"><span class=\"block text-sm font-medium text-foreground\">${esc(label)}</span><span class=\"block text-xs text-muted-foreground\">${esc(detail)}</span></span></button>"
 }
@@ -615,7 +536,7 @@ priv fn v_mcp_consent(a: AuthAgent, accepts_code: bool, footer: str) -> str {
     let code_access = parse_mcp_approval_code(a.pairing_code)
     let access = a.effective_access()
     let access_block = if !code_access.is_empty() {
-        "<p class=\"text-sm\"><span class=\"text-muted-foreground\">Access</span> <span class=\"font-medium\">${esc(mcp_access_label(code_access))}</span></p>"
+        "<p class=\"text-sm\"><span class=\"text-muted-foreground\">Access</span> <span class=\"font-medium\">${esc(peer_access(code_access))}</span></p>"
     } else {
         let radios = ""
         for opt in ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"] {
