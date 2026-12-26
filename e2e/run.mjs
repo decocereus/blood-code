@@ -1553,7 +1553,7 @@ async function worker(others) {
 
     const run = async ([name, at]) => {
       const t0 = performance.now()
-      const result = await SUITES[name](cdp, baseUrl)
+      const result = await SUITES[name](cdp, baseUrl).catch(e => { throw new Error(`[${name}] broke off: ${e?.message ?? e}`, { cause: e }) })
       const ms = Math.round(performance.now() - t0)
       const noUncaught = cdp.pageErrors.length === 0
       const ok = Boolean(result?.ok) && noUncaught

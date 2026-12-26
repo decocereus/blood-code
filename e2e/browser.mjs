@@ -70,7 +70,8 @@ export async function startBrowser() {
   ], { stdio: ['ignore', 'pipe', 'pipe'] })
   const wsUrl = await new Promise((res, rej) => {
     let err = ''
-    const t = setTimeout(() => rej(new Error(`Chrome startup timeout: ${err}`)), 12000)
+    // The first start on a machine that has just booted reads all of Chrome from the disk, and took more than 12 seconds.
+    const t = setTimeout(() => rej(new Error(`Chrome startup timeout: ${err}`)), 60000)
     proc.stderr.on('data', chunk => {
       err += chunk
       const m = err.match(/DevTools listening on (ws:\/\/[^\s]+)/)
