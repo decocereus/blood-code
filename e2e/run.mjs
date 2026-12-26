@@ -1440,6 +1440,28 @@ const SUITES = {
     } finally { await cdp.eval(`['${KEY}', 'blood:sidebar', 'blood:panel'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0'); await size(1440) }
   },
 
+  // A press on a picture in the Files panel opens it large, as T3 Code does; the size it has in the panel stays.
+  async panelPicture(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), PICTURE = '[data-media-one]', big = `!!document.querySelector('[data-media-view] [role=dialog]')`, bad = []
+    const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const size = () => cdp.eval(`(() => { const r = document.querySelector('${PICTURE} img').getBoundingClientRect(); return [r.width, r.height].join() })()`)
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+    // The sign-in of the pretend server covers no files, so this page is told that it does.
+    await pause(300); await cdp.eval(`bloodCode.event('up-may', 'env-e2e-local', 'orchestration:read,orchestration:operate,filesystem:read')`)
+    await cdp.eval(`bloodCode.event('panel-tab', 'file:picture.png', '')`)
+    if (!await waitFor(`document.querySelector('${PICTURE} img')?.getBoundingClientRect().width > 0 && !document.querySelector('[aria-label="Zoom in"]').disabled`)) return {ok:false, reason:'No picture'}
+    await pause(300)
+    const was = await size()
+    await click(PICTURE); await want('opens large', `${big} && document.querySelector('[data-media-view] img')?.naturalWidth > 0`); await cdp.screenshot('panel-picture')
+    await press('Escape'); await want('Escape closes it', `!${big}`)
+    await want('the picture has the focus again', `document.activeElement === document.querySelector('${PICTURE}')`)
+    if (await size() !== was) bad.push('size changed')
+    await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
+    await press('Escape')
+    return {ok:!bad.length, bad, was}
+  },
+
   async paletteNames(cdp, baseUrl) {
     const {waitFor, press} = controls(cdp)
     await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')

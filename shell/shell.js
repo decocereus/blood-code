@@ -43,7 +43,7 @@ export async function boot(program, { root, send, on = {} }) {
   const land = () => { if (held) { const e = held; held = null; put(e, heldIn, heldAfter) } }
   const add = (e, up, parent, prev) => { if (held && held.contains(up)) return put(e, parent, prev); land(); if (e.nodeType === 1 && up.isConnected) { held = e; heldIn = parent; heldAfter = prev } else put(e, parent, prev) }
   // Text from a model reaches the page through here, so nothing that runs code may pass.
-  const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^\s*(javascript|vbscript|data:text)/i.test(value))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
+  const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^(javascript|vbscript|data:text)/i.test(value.replace(/^[\0-\x20]+|[\t\n\r]/g, '')))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
   const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } } finally { busy = false } }

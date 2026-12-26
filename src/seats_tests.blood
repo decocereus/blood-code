@@ -227,3 +227,142 @@ test "the voices and keys of another machine are asked for after a move" {
     let said = drain(mut s)
     assert said.contains("/api/voice/synthesis/openai/models") && said.contains("/api/voice/cloud/keys")
 }
+
+test "a project that is deleted on one machine stays for the machine that still has it" {
+    let s = two_seats()?
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p1", "Copper", ["c"])}"))?
+    s.frame(std.bytes.of_str(chunk("${s.shell}", "{\"kind\":\"project.removed\",\"sequence\":9,\"projectId\":\"p1\"}")))?
+    assert !s.projects.any({ p => p.id == "p1" && p.host.is_empty() }) && s.projects.any({ p => p.id == "p1" && p.host == "m2" })
+}
+
+test "earlier searches come along to another machine" {
+    let s = two_seats()?
+    s.event("menus-seek-past", "", "{\"state\":{\"queries\":[\"zebra\",\"yak\"]},\"version\":0}")
+    s.event("search", "", "Thread c")
+    s.event("menus-seek-open", "c", "")
+    let _ = drain(mut s)
+    s.event("search", "", "lamp")
+    s.event("menus-seek-clear", "", "")
+    let said = drain(mut s)
+    assert said.contains("zebra") && said.contains("yak")
+}
+
+test "the search in the sidebar goes on after a thread of another machine is opened" {
+    let s = two_seats()?
+    s.event("search", "", "copper wire")
+    s.event("menus-seek-ask", "0", "")
+    ask_ends_far(mut s, "said:m2\n0:copper wire", ask_good("{\"matches\":[{\"threadId\":\"c\",\"projectId\":\"p2\",\"messageId\":\"m\",\"source\":\"user\",\"snippet\":\"copper wire\",\"messageCreatedAt\":\"2026-12-23T07:59:00.000Z\"}]}"))?
+    ask_ends(mut s, "menus:seek:0:copper wire", ask_good("{\"matches\":[]}"))?
+    assert s.v_seek_side().contains("Thread c")
+    let _ = drain(mut s)
+    s.event("menus-seek-open", "c", "")
+    assert s.open == "c" && s.search == "copper wire" && !s.v_seek_side().contains("No threads found")
+    assert drain(mut s).contains("seek-soon")
+}
+
+test "the words a thread was picked by go to its machine" {
+    for id in ["b", "c"] {
+        let s = two_seats()?
+        s.event("menu-palette", "", "")
+        s.event("menus-pal", "", "Thread $id")
+        s.event("menus-pal-pick", "open:$id", "")
+        assert s.open == id && drain(mut s).contains("searchQuery")
+    }
+}
+
+priv fn seat_asks(said: str) -> u64 { let n: u64 = 0; for _p in said.split("orchestration.searchThreads") { n += 1 }; n - 1 }
+
+test "a machine that comes up during a search is asked too, and only once" {
+    let s = two_seats()?
+    s.event("search", "", "copper wire")
+    s.event("menus-seek-ask", "0", "")
+    ask_ends_far(mut s, "said:m2\n0:copper wire", ask_good(seat_hit("c")))?
+    s.event("menus-seek-open", "c", "")
+    let _ = drain(mut s)
+    // The machine just left is not connected again when the typing pause is over.
+    s.event("menus-seek-ask", "0", "")
+    assert seat_asks(drain(mut s)) == 1
+    ask_ends(mut s, "menus:seek:0:copper wire", ask_good(seat_hit("c")))?
+    let list = list_of("1", "p1", "Copper", ["a", "b"])
+    for gone in [false, true] {
+        // Gone before it answered, it is asked again.
+        if gone { s.event("fleet-gone", "m1", "") }
+        s.event("fleet-up", "m1", "")
+        let _ = drain(mut s)
+        s.far(std.bytes.of_str("m1\n$list"))?
+        let said = drain(mut s)
+        assert seat_asks(said) == 1 && said.contains("fleetSend")
+        s.far(std.bytes.of_str("m1\n$list"))?
+        assert !drain(mut s).contains("orchestration.searchThreads")
+        assert s.v_seek_side().contains("Thread c") && s.menus.seek.finds[SEEK_SIDE].pending()
+    }
+    let of = ask_far(s, "said:m1\n0:copper wire")
+    s.far(std.bytes.of_str("m1\n{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":${ask_good(seat_hit("a"))}}"))?
+    assert !s.menus.seek.finds[SEEK_SIDE].pending() && s.v_seek_side().contains("Thread a") && s.v_seek_side().contains("Thread c")
+    // It has answered, so coming up once more asks nothing.
+    s.event("fleet-gone", "m1", "")
+    s.event("fleet-up", "m1", "")
+    s.far(std.bytes.of_str("m1\n$list"))?
+    assert !drain(mut s).contains("orchestration.searchThreads") && s.v_seek_side().contains("Thread a")
+}
+
+test "a search does not go on waiting for a machine that went away" {
+    for how in ["gone", "silent", "hidden", "removed"] {
+        let s = two_seats()?
+        s.event("search", "", "copper wire")
+        s.event("menus-seek-ask", "0", "")
+        ask_ends(mut s, "menus:seek:0:copper wire", ask_good(seat_hit("a")))?
+        assert s.menus.seek.finds[SEEK_SIDE].pending()
+        match how {
+            "silent" => s.tick(s.now + 60000, 0),
+            "removed" => s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true,\"ours\":true}]"),
+            _ => s.event("fleet-gone", "m2", ""),
+        }
+        if how == "hidden" {
+            s.menus.hides = ["m2"]
+            s.event("fleet-up", "m2", "")
+            let _ = drain(mut s)
+            s.far(std.bytes.of_str("m2\n${list_of("1", "p2", "copper", ["c", "d"])}"))?
+            assert seat_asks(drain(mut s)) == 0
+        }
+        assert !s.menus.seek.finds[SEEK_SIDE].pending() && !s.menus.seek.finds[SEEK_SIDE].broken() && s.v_seek_side().contains("Thread a")
+    }
+}
+
+/// The second list of a machine, which says the repository of p1.
+priv fn seat_home(of: str, name: str) -> str { "{\"_tag\":\"Chunk\",\"requestId\":\"$of\",\"values\":[{\"kind\":\"snapshot\",\"resolvedRepositoryIdentityRoots\":[\"/w/p1\"],\"snapshot\":{\"projects\":[{\"id\":\"p1\",\"title\":\"$name\",\"workspaceRoot\":\"/w/p1\",\"repositoryIdentity\":{\"provider\":\"github\",\"canonicalKey\":\"github.com/acme/$name\",\"webUrl\":\"https://github.com/acme/$name\"}}],\"threads\":[]}}]}" }
+
+/// p1 is on m1, in use, and on m2.
+priv fn same_ids() -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p1", "Attic", ["c"])}"))?
+    s
+}
+
+test "the repository of another machine's project is not taken for that of the one here with its id" {
+    let s = same_ids()?
+    let there = "m2\n${seat_home("${s.fleet.links[0].shell}", "attic")}"
+    s.far(std.bytes.of_str(there))?
+    let at = s.project("p1")
+    assert s.projects[at].host.is_empty() && s.projects[at].key.is_empty() && !s.projects[at].raw.contains("attic")
+    assert !s.pages.work.homes.contains("p1") && !s.pages.work.follow.kinds.contains("p1")
+    s.frame(std.bytes.of_str(seat_home("${s.shell}", "desk")))?
+    s.far(std.bytes.of_str(there))?
+    assert (s.pages.work.homes.get("p1") ?? "") == "https://github.com/acme/desk" && s.projects[s.project("p1")].raw.contains("acme/desk")
+}
+
+test "a project that takes the place of one with its id brings its own repository" {
+    for how in ["sit", "gone", "list"] {
+        let s = same_ids()?
+        s.far(std.bytes.of_str("m2\n${seat_home("${s.fleet.links[0].shell}", "attic")}"))?
+        s.frame(std.bytes.of_str(seat_home("${s.shell}", "desk")))?
+        if how == "sit" { s.sit("m2") } else { s.frame(std.bytes.of_str(chunk("${s.shell}", "{\"kind\":\"project.removed\",\"sequence\":9,\"projectId\":\"p1\"}")))? }
+        assert (s.pages.work.homes.get("p1") ?? "") == "https://github.com/acme/attic"
+        if how == "list" {
+            // The project comes back here, and nothing is known of its repository yet.
+            s.frame(std.bytes.of_str(list_of("${s.shell}", "p1", "Copper", ["a", "b"])))?
+            assert s.projects[s.project("p1")].host.is_empty() && !s.pages.work.homes.contains("p1")
+            assert s.projects[s.project("p1")].key.is_empty() && s.projects[s.project("p1")].name.is_empty()
+        }
+    }
+}

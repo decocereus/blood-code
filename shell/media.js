@@ -1,7 +1,7 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
-import { extra, hello, aside, scroller as pane, cut, save } from './main.js'; import { art } from './icon_art.js'
+import { extra, hello, aside, scroller as pane, cut, save } from './main.js'; import { art } from './icon_art.js'; import { pinned } from './link.js'
 const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
 const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0
@@ -30,8 +30,9 @@ new MutationObserver(dark).observe(document.documentElement, { attributes: true,
 // The pictures that stand around one that is pressed, in the order of the page.
 let opener
 document.addEventListener('click', e => {
-  const b = e.target.closest?.('[data-act="media-open"]'); if (!b) return
+  const b = e.target.closest?.('[data-act="media-open"],[data-media-one]'); if (!b) return
   opener = { e: b, lit: b.matches(':focus-visible') }
+  if (b.dataset.act !== 'media-open') return
   const box = b.closest('[data-image-gallery],.chat-markdown') ?? b.parentElement
   const all = b.matches('[data-media-solo]') ? [b] : [...box.querySelectorAll('[data-act="media-open"]:not([data-media-solo])')]
   app.event('media-near', '', all.map(x => `${x === b ? '*' : ''}${x.dataset.id}\t${(x.getAttribute('alt') ?? x.dataset.name ?? '').replace(/\s+/g, ' ')}`).join('\n'))
@@ -186,8 +187,8 @@ Object.assign(extra, {
   // A copy has a number; a download has none, and only its wait is called off.
   'media-wait': of => { if (of) return void setTimeout(() => app.event('media-slow', of), 300); clearTimeout(slow); slow = setTimeout(() => app.event('media-slow'), 300) },
   'media-take': v => {
-    const { of, ...file } = JSON.parse(v), said = how => setTimeout(() => app.event('media-took', of, how))
-    try { file.url = new URL(file.url, location.href).href } catch { return said('fetch-failed') }
+    const { of, place, ...file } = JSON.parse(v), said = how => setTimeout(() => app.event('media-took', of, how))
+    try { file.url = new URL(file.url, place ? pinned(place).http + '/' : location.href).href } catch { return said('fetch-failed') }
     Promise.resolve().then(() => bridge.copyFile(file)).then(how => said(how || 'clipboard-failed'), e => said(e?.message ?? ''))
   },
   // `what`, the address and the name, each on its own line.

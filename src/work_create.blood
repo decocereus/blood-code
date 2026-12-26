@@ -550,6 +550,7 @@ pub const STAR_SENT_KEY: str = "t3code:github-star-prompt:sent"
 pub const STAR_DISMISSED_KEY: str = "t3code:github-star-prompt:dismissed"
 pub const STAR_PROMPTS_BEFORE_ASKING: i64 = 5
 pub const STAR_IDLE_MS: i64 = 30000
+priv const STAR_NO: str = "{\"patch\":{\"githubStarPromptDismissed\":true}}"
 pub const STAR_SENT_MAX: i64 = 1000000
 
 pub fn asks_after_prompts(sent: i64) -> bool { sent > STAR_PROMPTS_BEFORE_ASKING }
@@ -563,13 +564,15 @@ pub struct StarPrompt {
     dismissed_session: bool, dismissed_local: bool
     shown: bool, checking: bool, starring: bool, open_fallback: bool
     active_toast: bool, awaiting_idle: bool, pending_env: str, prompt_gen: u64
+    /// What every other connected machine says of it: "false", "true", or "told" once it was asked to keep the refusal.
+    seats: Map<str, str>
 }
 
 pub fn StarPrompt.new() -> StarPrompt {
     StarPrompt {
         sent: 0, dismissed_session: false, dismissed_local: false
         shown: false, checking: false, starring: false, open_fallback: false
-        active_toast: false, awaiting_idle: false, pending_env: "", prompt_gen: 0
+        active_toast: false, awaiting_idle: false, pending_env: "", prompt_gen: 0, seats: Map.new()
     }
 }
 
@@ -577,13 +580,49 @@ pub fn StarPrompt.is_dismissed(p: StarPrompt) -> bool {
     p.dismissed_session || p.dismissed_local
 }
 
+/// Whether the reader said no to it before: here, on another device or at another machine.
+priv fn App.star_put_off(s: App) -> bool { s.pages.work.star.is_dismissed() || s.set_raw("d:githubStarPromptDismissed") == "true" || s.set_raw("s:githubStarPromptDismissed") == "true" || s.star_no_far() }
+
+priv fn App.star_no_far(s: App) -> bool { for v in s.pages.work.star.seats.values() { if v == "true" { return true } }; false }
+
+/// A connected machine that has not said yet might know of a refusal, so nobody is asked before.
+priv fn App.star_waits(s: App) -> bool {
+    for l in s.fleet.links { if l.tie == .Up && !s.pages.work.star.seats.contains(l.id) { return true } }
+    false
+}
+
+/// What another machine keeps about it. A refusal found there counts everywhere, and one made here is written there too.
+/// `word` is empty when it said nothing of it: a server too old to know it, or news of something else.
+pub fn App.star_heard(mut s: App, host: str, word: str) {
+    let no = word == "true"
+    if s.link_of(host) == std.u64.MAX || word.is_empty() && s.pages.work.star.seats.contains(host) { return }
+    if no || (s.pages.work.star.seats.lookup(host) ?? "") != "told" { s.pages.work.star.seats.insert(host.clone(), if no { "true" } else { "false" }) }
+    if s.pages.work.star.is_dismissed() { s.star_stamp() } else if s.star_put_off() { s.star_dismiss() }
+}
+
+/// It may be another server when it comes back, so it is asked again.
+pub fn App.star_left(mut s: App, host: str) { let _ = s.pages.work.star.seats.remove(host) }
+
+/// Tells the reader's other devices and the machine that it is not wanted any more.
+pub fn App.star_stamp(mut s: App) {
+    if s.set_raw("d:githubStarPromptDismissed") != "true" { s.dom.tell('J', "set-device", "{\"githubStarPromptDismissed\":true}") }
+    if s.set_raw("s:githubStarPromptDismissed") != "true" && (s.set_data("access").is_empty() || s.set_can("settings:write")) && !s.lost && !s.pages.work.star.seats.contains("") { s.pages.work.star.seats.insert("", "told"); let _ = s.ask("work:star:stamp", "server.updateSettings", STAR_NO) }
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        if s.fleet.links[k].tie != .Up || (s.pages.work.star.seats.lookup(id) ?? "") != "false" { continue }
+        if s.up_place(id) is .Some(p) { if !p.can("settings:write") { continue } } else { continue }
+        s.pages.work.star.seats.insert(id.clone(), "told")
+        s.fleet_ask(k, "star:$id", "server.updateSettings", STAR_NO)
+    }
+}
+
 /// Records a sent prompt; clamps the counter before incrementing, and once past 5 prompts checks `sourceControl.starred`.
 pub fn App.star_record_prompt(mut s: App) {
-    if s.pages.work.star.shown || s.pages.work.star.checking || s.pages.work.star.awaiting_idle || s.pages.work.star.is_dismissed() { return }
+    if s.pages.work.star.shown || s.pages.work.star.checking || s.pages.work.star.awaiting_idle || s.star_put_off() { return }
     if s.pages.work.star.sent < STAR_SENT_MAX { s.pages.work.star.sent += 1 }
     let sent = s.pages.work.star.sent
     s.dom.tell('J', "workKeep", "{\"key\":${quote(STAR_SENT_KEY)},\"value\":$sent}")
-    if !asks_after_prompts(sent) || s.lost { return }
+    if !asks_after_prompts(sent) || s.lost || s.star_waits() { return }
     s.star_check()
 }
 
@@ -606,7 +645,7 @@ pub fn App.star_idle_ready(mut s: App) {
 }
 
 pub fn App.star_show(mut s: App) {
-    if s.pages.work.star.is_dismissed() { return }
+    if s.star_put_off() || s.star_waits() { return }
     s.work_tell("Enjoying T3 Code?\nGive us a star on GitHub to let us know!", "info")
     s.pages.work.star.shown = true
     s.pages.work.star.active_toast = true
@@ -637,6 +676,7 @@ pub fn App.star_dismiss(mut s: App) {
     s.pages.work.star.starring = false
     s.pages.work.star.prompt_gen += 1
     s.dom.tell('J', "workKeep", "{\"key\":${quote(STAR_DISMISSED_KEY)},\"value\":true}")
+    s.star_stamp()
     if s.pages.work.said == "Enjoying T3 Code?" {
         s.pages.work.said = ""
         s.pages.work.said_more = ""
@@ -679,6 +719,7 @@ pub fn App.star_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
             s.pages.work.star.dismissed_session = true
             s.pages.work.star.dismissed_local = true
             s.dom.tell('J', "workKeep", "{\"key\":${quote(STAR_DISMISSED_KEY)},\"value\":true}")
+            s.star_stamp()
             s.work_tell("Thanks for the star!\nIt really helps T3 Code grow.", "success")
             return
         }

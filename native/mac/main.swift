@@ -4,7 +4,7 @@ import WebKit
 
 let web = Bundle.main.resourceURL!.appendingPathComponent("web").standardizedFileURL
 let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8", "wasm": "application/wasm", "svg": "image/svg+xml", "woff2": "font/woff2", "wgsl": "text/plain; charset=utf-8"]
-let policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http: https:; media-src 'self' blob: http: https:; font-src 'self' data:; connect-src 'self' blob: http: https: ws: wss:; frame-src blob: http: https:; object-src 'none'; base-uri 'none'; form-action 'none'"
+let policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http: https:; media-src 'self' blob: http: https:; font-src 'self' data:; connect-src 'self' blob: http: https: ws: wss:; frame-src 'self' blob: http: https:; object-src 'none'; base-uri 'none'; form-action 'none'"
 
 final class Files: NSObject, WKURLSchemeHandler {
     func webView(_ view: WKWebView, start task: WKURLSchemeTask) {
@@ -19,7 +19,7 @@ final class Files: NSObject, WKURLSchemeHandler {
     func webView(_ view: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
-final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     var window: NSWindow!, view: WKWebView!, press: NSEvent?
     let files = Files()
 
@@ -59,11 +59,30 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
     // Only the app's own page loads in the window. Everything else opens in the browser.
     func webView(_ v: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler done: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         guard let url = a.request.url else { return done(.cancel) }
+        if a.shouldPerformDownload { return done(["bloodcode", "http", "https", "blob", "data"].contains(url.scheme) ? .download : .cancel) }
         if url.scheme == "bloodcode" { return done(url.host == "app" ? .allow : .cancel) }
         if a.targetFrame?.isMainFrame == false { return done(["http", "https", "blob", "about"].contains(url.scheme) ? .allow : .cancel) }
         outside(url); done(.cancel)
     }
     func webView(_ v: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures f: WKWindowFeatures) -> WKWebView? { if let url = a.request.url { outside(url) }; return nil }
+    // Files the page saves, and files it asks for.
+    func webView(_ v: WKWebView, navigationAction a: WKNavigationAction, didBecome d: WKDownload) { d.delegate = self }
+    func download(_ d: WKDownload, decideDestinationUsing r: URLResponse, suggestedFilename name: String, completionHandler done: @escaping @MainActor (URL?) -> Void) {
+        let panel = NSSavePanel(); panel.nameFieldStringValue = name; panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { answer in
+            guard answer == .OK, let url = panel.url else { return done(nil) }
+            // The panel asked before about a file that is there, and a download does not write over one.
+            try? FileManager.default.removeItem(at: url); done(url)
+        }
+    }
+    func download(_ d: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if (error as? URLError)?.code == .cancelled { return }
+        NSAlert(error: error).beginSheetModal(for: window)
+    }
+    func webView(_ v: WKWebView, runOpenPanelWith p: WKOpenPanelParameters, initiatedByFrame f: WKFrameInfo, completionHandler done: @escaping @MainActor ([URL]?) -> Void) {
+        let panel = NSOpenPanel(); panel.allowsMultipleSelection = p.allowsMultipleSelection; panel.canChooseDirectories = p.allowsDirectories; panel.canChooseFiles = true
+        panel.beginSheetModal(for: window) { done($0 == .OK ? panel.urls : nil) }
+    }
     func outside(_ url: URL) { if ["http", "https", "mailto"].contains(url.scheme) { NSWorkspace.shared.open(url) } }
     func webViewWebContentProcessDidTerminate(_ v: WKWebView) { v.reload() }
     #if DEBUG

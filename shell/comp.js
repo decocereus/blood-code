@@ -81,6 +81,8 @@ extra['comp-opening'] = id => { const all = (find(`[data-r="text:${CSS.escape(id
 let rest = null
 const KEYS = /(?:^|[\s"'=])(?:sk-|gh[pousr]_|github_pat_|AIza|gsk_|xai-|hf_|pplx-|r8_|[sr]k_(?:live|test)_|npm_|lin_api_|SG\.|xox[bp]-)[\w-]{16}/
 extra['comp-keys-rest'] = v => { rest = v }
+// The menu of the app pastes without a key.
+extra['paste-plain'] = () => { plain = Date.now() }
 extra['comp-keys-put'] = v => { pen()?.end(); extra['put-all'](v) }
 extra['comp-keys-cut'] = v => { const p = pen(), at = p?.said().indexOf(v) ?? -1; if (at >= 0) p.edit(at, at + v.length, '') }
 addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.target.dataset?.input === 'comp-key-name') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-key-rename', e.target.dataset.id) } }, true)

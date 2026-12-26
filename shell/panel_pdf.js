@@ -14,12 +14,14 @@ const plain = t => t.toLowerCase().replace(/[\uff10-\uff19\uff41-\uff5a\ufb00-\u
 const NAME = /(?<=\p{Ll}\p{M}*[-\u2010\u2011])\n(?=\p{Lu})/gu, KANA = '[\\p{Ideographic}\\u3005\\u303b\\u3040-\\u30ff\\u31f0-\\u31ff\\uff66-\\uff9f]', EAST = new RegExp(`(${KANA})\n(?=${KANA})`, 'gu')
 export const fold = t => plain(t.replace(NAME, '')).replace(/(\p{L})-\n(?=\p{L})/gu, '$1').replace(EAST, '$1').replace(/\S-(?:\n-)*\n/gu, m => m.replace(/\n/g, '')).replace(/\s+/g, ' ')
 const asked = t => { const q = plain(t).replace(/\s+/g, ' '); return q.trim() ? q : '' }
+// A letter with the accents after it, or a Korean syllable in its parts: they become one sign together.
+const SIGN = /^[^][\p{M}\u1160-\u11ff]*/u
 // Which of the pieces of a page hold a part of a match. How long the text is up to each piece says whose a place in it is.
 export const holds = (runs, query) => {
   const q = asked(query), all = runs.join(''), hit = runs.map(() => false); if (!q) return hit
   const text = fold(all); if (!text.includes(q)) return hit
   // Every sign keeps its place while it is folded one at a time; what the rules join is left out.
-  const own = [], out = []; let from = 0; const gone = new Set([...all.matchAll(NAME)].map(m => m.index)); runs.forEach((r, i) => { for (let k = 0; k < r.length;) { const c = String.fromCodePoint(r.codePointAt(k)); if (!gone.has(from + k)) for (const x of plain(c)) { out.push(x); own.push(i) } k += c.length } from += r.length })
+  const own = [], out = []; let from = 0; const gone = new Set([...all.matchAll(NAME)].map(m => m.index)); runs.forEach((r, i) => { for (let k = 0; k < r.length;) { const c = SIGN.exec(r.slice(k, k + 40))[0]; if (!gone.has(from + k)) for (const x of plain(c)) { out.push(x); own.push(i) } k += c.length } from += r.length })
   let t = ''; const who = [], east = new RegExp(KANA, 'u'), letter = /\p{L}/u
   for (let i = 0; i < out.length; i++) {
     const c = out[i], last = t.at(-1) ?? ''

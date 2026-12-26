@@ -12,7 +12,7 @@ if (bridge) { hello.push(() => quiet(seek())); quiet(seek()); let n = 0; const w
 
 // The menu. A paste as text comes in as a paste right after; T3 Code takes only its words, whatever else was copied.
 let plain = 0
-on('onMenuAction', a => { if (a === 'paste-as-text') { plain = Date.now() + 1000; quiet(bridge.pasteAsText?.()) } else app.event('desk-menu', a) })
+on('onMenuAction', a => { if (a === 'paste-as-text') { plain = Date.now() + 1000; extra['paste-plain']?.(); quiet(bridge.pasteAsText?.()) } else app.event('desk-menu', a) })
 addEventListener('keydown', e => { if (e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyV') plain = Date.now() + 1000 }, true)
 addEventListener('paste', e => {
   const armed = Date.now() <= plain; plain = 0; const t = e.clipboardData?.getData('text/plain'), box = e.target.closest?.('[data-input=draft]')
