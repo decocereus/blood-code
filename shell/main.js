@@ -34,8 +34,8 @@ Object.assign(extra, {
   here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + encodeURIComponent(id) : '')) },
   // And the page open in place of it or over it.
   page: p => { const at = hash().split('?')[0]; write(p ? (at || '#') + '?' + p : at) },
-  // After sleep the socket may only look open: it is let go and made again at once.
-  afresh: () => { const was = ws; ws = undefined; was?.close(); clearTimeout(timer); connect() },
+  // After sleep the socket may only look open: it is let go and made again at once. One that was up is lost like any other, so what was on its way ends.
+  afresh: () => { const was = ws; if (was?.up) { was.onclose(); was.close(); app.event('conn-retry', at?.id) } else { ws = undefined; was?.close(); clearTimeout(timer); connect() } },
   base: () => ws ? new URL(ws.url.replace(/^ws/, 'http')).origin : location.origin,
   // Playback asks for a frame at a time.
   // Machines: Blood draws the list, the sign-in happens in link.js.
