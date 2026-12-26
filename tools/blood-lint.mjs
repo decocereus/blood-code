@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Repo-level architectural, performance & safety linter for Blood Code (blood-code).
-// Complements Blood 0.0.19's native `blood lint` (which has no custom plugin DSL yet).
+// Complements Blood 0.0.23's native `blood lint` (which has no custom plugin DSL yet).
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 

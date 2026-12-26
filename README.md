@@ -77,7 +77,7 @@ Opening a long conversation took about the same time in both frontends. Chromeâ€
 
 ## Build from source
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19 with `./tools/blood-install.sh`, which leaves other versions alone, and install `clang` and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.23 with `./tools/blood-install.sh`, which leaves other versions alone, and install `clang` and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
 
 ```sh
 git clone https://github.com/decocereus/blood-code.git
@@ -117,7 +117,7 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 
 - The WebAssembly module is 25.5 MB, 10.6 MB of it needed to start. The first visit over a slow connection takes a while.
 - New T3 Code server features may take time to reach Blood Code.
-- Release builds take about a minute because Blood 0.0.19 links the entire program on each build.
+- Release builds take about a minute because Blood 0.0.23 links the entire program on each build.
 
 ## Bug reports
 

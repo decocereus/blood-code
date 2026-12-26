@@ -55,7 +55,7 @@ const r = d.pen.chipRange(chip); if (r) d.pen.edit(r.start, r.end, '', r.start, 
 
 ## Linting & Verification Workflow
 
-Blood 0.0.19 ships a native linter (`blood lint [--fix] [--dead]`) covering soundness, style, and performance (`map_double_probe`, `remove_front_in_loop`, `needless_clone`, `clone_in_loop`, `large_copy_struct`, `silent_catch`), though it does not yet expose a user-defined custom lint plugin DSL. Repo-specific rules therefore live in `tools/bridge-check.mjs` and `tools/blood-lint.mjs`.
+Blood 0.0.23 ships a native linter (`blood lint [--fix] [--dead]`) covering soundness, style, and performance (`map_double_probe`, `remove_front_in_loop`, `needless_clone`, `clone_in_loop`, `large_copy_struct`, `silent_catch`), though it does not yet expose a user-defined custom lint plugin DSL. Repo-specific rules therefore live in `tools/bridge-check.mjs` and `tools/blood-lint.mjs`.
 
 `workspace.blood` names the version of Blood (`toolchain:`). The scripts in `tools/` use that one whatever the default of the machine is, and `./tools/blood-install.sh` installs it. Calling `blood` yourself needs `BLOOD_TOOLCHAIN=<version>` when the default is newer.
 
