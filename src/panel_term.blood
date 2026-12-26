@@ -190,12 +190,6 @@ priv fn App.term_clear_apply(mut s: App, i: u64) {
     s.panel.terms.list[i].version += 1
 }
 
-/// Confirms a `terminal.clear` RPC acknowledgment for `key` (`threadId/terminalId`).
-pub fn App.term_cleared_ack(mut s: App, key: str) {
-    let i = s.term_at(key)
-    if i != std.u64.MAX { s.term_clear_apply(i) }
-}
-
 priv fn App.end_term(mut s: App, id: str) {
     if s.types_here() { let _ = s.ask("panel:term-end", "terminal.close", "{\"threadId\":${quote(s.open)},\"terminalId\":${quote(id)},\"deleteHistory\":true}") }
     let at = s.term_at("${s.open}/$id")
@@ -231,7 +225,7 @@ priv fn App.attach(mut s: App, i: u64) {
     let key = t.key()
     let tree = s.thread_at(s.open)
     let place = if tree != std.u64.MAX && !s.threads[tree].worktree.is_empty() { quote(s.threads[tree].worktree) } else { "null" }
-    let body = "{\"threadId\":${quote(t.thread)},\"terminalId\":${quote(t.id)},\"cwd\":${quote(s.panel_cwd())},\"worktreePath\":$place,\"cols\":${t.screen.cols},\"rows\":${t.screen.rows},\"restartIfNotRunning\":true${if t.stop { ",\"stopOnSettle\":true" } else { "" }}}"
+    let body = "{\"threadId\":${quote(t.thread)},\"terminalId\":${quote(t.id)},\"cwd\":${quote(s.root())},\"worktreePath\":$place,\"cols\":${t.screen.cols},\"rows\":${t.screen.rows},\"restartIfNotRunning\":true${if t.stop { ",\"stopOnSettle\":true" } else { "" }}}"
     s.panel.terms.list[i].wait = s.ask("panel:term-on:$key", "terminal.attach", body)
 }
 
@@ -256,10 +250,8 @@ priv fn App.term_type(mut s: App, i: u64, text: str) {
 }
 
 priv fn App.term_known(mut s: App, thread: str, id: str, label: str) {
-    let left: Vec<(str, str, str)> = []
-    for (a, b, c) in s.panel.terms.known { if a != thread || b != id { left.push((a.clone(), b.clone(), c.clone())) } }
-    left.push((thread.clone(), id.clone(), label.clone()))
-    s.panel.terms.known = move left
+    s.panel.terms.known.retain { k => k.0 != thread || k.1 != id }
+    s.panel.terms.known.push((thread.clone(), id.clone(), label.clone()))
 }
 
 /// Unified terminal exit/close handler guarded solely by `exit_handled` (reset only on a running session),
@@ -278,7 +270,7 @@ priv fn App.term_handle_exit(mut s: App, i: u64, what: str, close_active: bool) 
 }
 
 pub fn App.term_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
-    if kind.starts_with("term-clear:") { s.term_cleared_ack(kind[11..kind.len()].clone()); return }
+    if kind.starts_with("term-clear:") { let i = s.term_at(kind[11..kind.len()].clone()); if i != std.u64.MAX { s.term_clear_apply(i) }; return }
     if kind.starts_with("term-link:") { s.link_known(kind[10..kind.len()].clone(), v)?; return }
     if kind == "term-known" {
         let what = v.str_or("type", "")?
@@ -289,9 +281,7 @@ pub fn App.term_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
         } else if what == "upsert" { let t = v.field("terminal")?; s.term_busy(t)?; s.term_known(t.str_or("threadId", "")?, t.str_or("terminalId", "")?, t.str_or("label", "")?) }
         else if what == "remove" {
             let (thread, id) = (v.str_or("threadId", "")?, v.str_or("terminalId", "")?)
-            let left: Vec<(str, str, str)> = []
-            for (a, b, c) in s.panel.terms.known { if a != thread || b != id { left.push((a.clone(), b.clone(), c.clone())) } }
-            s.panel.terms.known = move left
+            s.panel.terms.known.retain { k => k.0 != thread || k.1 != id }
         }
         s.term_found()
         return
@@ -498,16 +488,12 @@ pub fn App.term_paint(mut s: App, tab: str) {
     if s.panel.sides[i].drawer { let front = s.panel.sides[i].front.clone(); for g in s.panel.sides[i].groups { if g.drawer && (g.ids.contains(front) || front.is_empty()) { for id in g.ids { shown.push(id.clone()) } } } }
     for id in shown {
         let k = s.term_here(id)
-        let slot = "term-${s.panel.terms.list[k].key()}"
-        let blank = s.dom.is_blank(slot)
+        let blank = s.dom.is_blank("term-${s.panel.terms.list[k].key()}")
         // The size is known once the empty screen is on the page; only then does the shell start.
-        if s.panel.terms.list[k].room > 0 && s.panel.terms.list[k].wait == 0 && !s.lost && !s.panel_cwd().is_empty() { s.attach(k) }
+        if s.panel.terms.list[k].room > 0 && s.panel.terms.list[k].wait == 0 && !s.lost && !s.root().is_empty() { s.attach(k) }
         if blank || (!s.panel.terms.rest && s.panel.terms.list[k].drawn != s.panel.terms.list[k].version) {
             fresh = true
-            s.panel.terms.list[k].drawn = s.panel.terms.list[k].version
-            let html = s.v_screen(k)
-            s.dom.paint(slot, html)
-            s.dom.tell('J', "panel-term-drawn", "${if s.panel.terms.list[k].pin { "+" } else { "-" }}${s.panel.terms.list[k].key()}")
+            s.term_draw(k)
         }
     }
     // A flood of output is drawn once per frame.
@@ -568,7 +554,7 @@ pub fn App.term_event(mut s: App, name: str, id: str, value: str) -> bool {
         "panel-term-paste" => { let t = value.replace("\r\n", "\r").replace("\n", "\r").replace("\u{1b}", ""); s.term_type(i, if s.panel.terms.list[i].screen.bracket { "\u{1b}[200~$t\u{1b}[201~" } else { t }) },
         "panel-term-over" => { let n = value.split(" "); if n.len() < 2 { return true }; let (row, col) = ((n[0].parse_i64() ?? 0).to_u64(), (n[1].parse_i64() ?? 0).to_u64()); s.link_over(i, row, col) },
         "panel-term-link" => s.link_open(i, value == "out"),
-        "panel-term-clip-no" => s.term_clip_failed(i, value),
+        "panel-term-clip-no" => s.term_says(i, term_clip_message(value)),
         "panel-term-waited" => { if s.panel.terms.list[i].hold && (value == "end" || value == "${s.panel.terms.list[i].heard}") { s.panel.terms.list[i].hold = false; s.term_send(i) }; return true },
         "panel-term-mouse" => {
             let n = value.split(" ")
