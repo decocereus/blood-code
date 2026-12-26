@@ -4,9 +4,13 @@ const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adop
 // are told: on the root element every line typed would restyle the whole page.
 const below = new CSSStyleSheet(), high = {}; document.adoptedStyleSheets.push(below)
 export const under = (name, px) => { if (high[name] === px) return; high[name] = px; below.replaceSync(`[data-r=rows] [style*="--chat-tail"],[data-r=end]>*{${Object.entries(high).map(([k, n]) => `${k}:${n}px;`).join('')}}`) }
+// Splits at the first line break. Saves a blob, or what is at an address, as a file.
+export const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
+export const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 30000) }
 const errors = window.bloodCodeErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 let scCache = null
-const draft = () => app.place('draft', 'data-input'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
+const draft = () => app.place('draft', 'data-input')
+export const scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
 // What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
 // Blood may ask for something before the script that does it has loaded: it flushes the exact microtask its handler registers (0ms latency).
@@ -79,8 +83,7 @@ let preConnect = null
 if (!front) {
   preConnect = (async () => {
     const discovered = await machines()
-    const want = [hintSeat.thread && hintSeat.machine, localStorage.getItem('blood:machine'), hintSeat.machine], liveList = discovered.filter(m => !m.off)
-    const chosen = want.map(w => liveList.find(m => m.id === w)).find(Boolean) ?? liveList[0]
+    const chosen = starts(discovered, hintSeat)
     if (!chosen) return { list: discovered, at: undefined, ws: null, earlyFrames: [], err: null }
     try {
       const to = await chosen.socket()
@@ -152,11 +155,24 @@ app.tick(); await look()
 await app.ready()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
 setInterval(() => stick(app.tick), 1000)
-/** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
 // Whether something changed inside `place`. Hundreds of changes in a row are often to the same element, which is asked once.
 export function within(records, place) { let was; for (const m of records) { const t = m.target; if (brings(m, place)) return true; if (t === was) continue; was = t; if (t.closest?.(place)) return true } return false }
 // What is new comes with everything in it, as one change to the element around it.
-export function brings(m, s) { for (const n of m.addedNodes) if (n.nodeType === 1 && (n.matches(s) || (n.firstElementChild && n.querySelector(s)))) return true; return false }
+function brings(m, s) { for (const n of m.addedNodes) if (n.nodeType === 1 && (n.matches(s) || (n.firstElementChild && n.querySelector(s)))) return true; return false }
+/** Whether something changed in one of these places. `own` says which changed attributes count. */
+export function touches(records, places, own) {
+  let was
+  for (const m of records) {
+    const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
+    if (m.type === 'childList' && brings(m, places)) return true
+    if (!el || (el === was && m.type === 'childList')) continue
+    was = el
+    if (m.type === 'attributes') { if (own(el, m.attributeName)) return true; continue }
+    if (el.id === 'root' || el.closest?.(places)) return true
+  }
+  return false
+}
+/** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
 export function beyond(records) { let was, at; for (const { target: t } of records) { if (t === was) continue; was = t; at = (t.nodeType === 1 ? t : t.parentElement)?.closest('[data-r=list],[data-r=fleet]'); if (!at) return true } return false }
 // The page without its two long lists. With thousands of rows they are most of it, and to search them for something that is never there takes longer than the change that asked.
 let threads, agents
@@ -201,9 +217,9 @@ document.addEventListener('keydown', e => {
 })
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
 let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
+function starts(all, seat, now) { const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]; return want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0] }
 function applyPicked(discovered) {
-  list = discovered; const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
-  at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
+  list = discovered; at = starts(list, seat, at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')

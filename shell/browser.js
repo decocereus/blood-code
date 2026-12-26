@@ -1,6 +1,6 @@
 // The pages of the browser tab. T3 Code's desktop app draws a page in a <webview>; this holds one for each, lays it over the place Blood keeps free, and passes on what the app says about it.
 // Which pages there are and what happens to them is decided in src/browser.blood. In a plain browser only the row above a page needs this; its pages are streamed by browser_far.js.
-import { extra, hello, aside, brings } from './main.js'; import './link_in.js'; import { apiAt, baseAt } from './link.js'; import { filmed, onFilm } from './browser_film.js'; import { held, laid, shapes } from './float.js'; import { floats, pass, point } from './browser_far.js'
+import { extra, hello, aside, touches } from './main.js'; import './link_in.js'; import { apiAt, baseAt } from './link.js'; import { filmed, onFilm } from './browser_film.js'; import { held, laid, shapes } from './float.js'; import { floats, pass, point } from './browser_far.js'
 const app = window.bloodCode, main = window.desktopBridge, bridge = main?.preview, find = q => document.querySelector(q), all = q => [...document.querySelectorAll(q)], quiet = p => { p?.catch?.(() => { }) }
 const tabs = new Map(), GONE = -100000
 let env = '', wants = new Set()
@@ -108,18 +108,7 @@ const measure = () => { const e = find('[data-web-room]'); if (!e) { roomSaid = 
 const sizes = new ResizeObserver(() => { measure(); follow() })
 const look = () => { const e = find('[data-web-room]'); if (e !== room) { if (room) sizes.unobserve(room); room = e; if (e) sizes.observe(e) } measure(); if (tabs.size) follow() }
 const lookSoon = () => { lookDue ||= requestAnimationFrame(() => { lookDue = 0; look() }) }
-const touchesWeb = records => {
-  let was
-  for (const m of records) {
-    const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
-    if (m.type === 'childList' && brings(m, WEB_HOST)) return true
-    if (!el || (el === was && m.type === 'childList')) continue
-    was = el
-    if (m.type === 'attributes') { if (m.attributeName !== 'style' || el.matches?.(WEB_STYLE)) return true; continue }
-    if (el.id === 'root' || el.closest?.(WEB_HOST)) return true
-  }
-  return false
-}
+const touchesWeb = records => touches(records, WEB_HOST, (el, name) => name !== 'style' || el.matches?.(WEB_STYLE))
 
 // A handle at the edge of a page that is shown as on a device.
 let pull = null

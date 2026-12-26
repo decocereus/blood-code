@@ -56,8 +56,7 @@ const twin = async f => { for (const h of held.values()) if (h.type === f.type &
 export const take = (list, id, source) => { const all = [...list].map(f => { const key = f.key ?? id ?? crypto.randomUUID(); held.set(key, f); stow(key, f); return { key, name: f.name || 'file', mime: f.type, size: f.size, url: /^image\//.test(f.type) ? URL.createObjectURL(f) : '', ...(source ? { source: JSON.stringify(source) } : {}) } }); if (all.length) app.event('menus-held', way(), JSON.stringify(all)) }
 // Pictures that are being made ready, and those of them that were taken out meanwhile.
 const making = new Set()
-export const hold = async list => { list = [...list]; if (list.length) await sorted(list) }
-const sorted = async list => {
+export const hold = async list => {
   const files = [], shots = []; let no = ''
   for (const f of list) {
     const [k, type] = kind(f)

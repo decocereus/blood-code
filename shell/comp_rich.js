@@ -1,10 +1,10 @@
 // Ties T3 Code's editor (comp_pen.js) to the page: it takes the message box over as soon as there is one, asks Blood what chips
 // and code look like (src/comp_rich.blood), and is what every other script reads and writes the draft through.
-import { mount } from './comp_pen.js'; import { extra, hello, beyond, aside } from './main.js'
+import { mount } from './comp_pen.js'; import { extra, hello, beyond, aside, cut } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), MIME = 'web application/x-t3-context-fragment+json'
 let mode = 'rich', offer = { skills: [], models: [] }, turned = '', plain = 0, brought = '', linked = '', copied = '', inks = 0, fresh = 0
 const waits = new Map(), layer = () => !!app.place('layer')?.firstElementChild
-const page = {
+export const page = {
   ask: raw => app.event('pen-ask', '', raw),
   ink: (lang, code, cb) => { const n = String(++inks); waits.set(n, cb); app.event('pen-ink', `${n} ${lang}`, code) },
   fresh: () => { if (fresh) return; fresh = 1; queueMicrotask(() => { fresh = 0; extra['chips-again']?.() }) },
@@ -23,7 +23,6 @@ export const pen = () => {
   p.offer(offer.skills, offer.models); p.mode(mode); const text = p.known(had).replace(/\n$/, ''); if (turned) p.turn(turned, text); else if (text) p.set(text); if (on) p.end(); return p
 }
 extra.pen = pen
-const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 Object.assign(extra, {
   'pen-is': v => { const [raw, html] = cut(v); pen()?.drawn(raw, html) },
   'pen-relabel': v => { try { const d = JSON.parse(v); pen()?.relabel(d.old, d.next, d.label, d.html) } catch { } },

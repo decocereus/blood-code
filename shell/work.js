@@ -217,6 +217,7 @@ const flushWork = () => {
   if (!app.region('work-side') && !aside(WORK_ANY)) return
   mark(); first(); middles(); stays(); rowed(); lived(); clips(); lengths(); listen()
   const more = find('[data-work-rest]'); if (more) { rest.unobserve(more); rest.observe(more) }
+  // A field that asks for it gets the caret when it appears.
   for (const n of added) {
     if (!n.isConnected) continue
     const f = n.matches('[data-work-focus]') ? n : n.querySelector('[data-work-focus]')
@@ -240,14 +241,10 @@ window.addEventListener('blur', unsure)
 window.addEventListener('keydown', e => { if (e.key === 'Escape' && sureOf && later['work-unsure']) { e.preventDefault(); e.stopImmediatePropagation(); unsure() } }, true)
 document.addEventListener('pointerdown', e => {
   const grip = e.target.closest?.('[data-work-grip]'); if (!grip) return
-  if (grip.dataset.workGrip === 'tree') {
-    e.preventDefault(); const box = grip.parentElement, from = e.clientX, wide = box.offsetWidth; let now = wide
-    const move = m => { now = Math.min(Math.max(wide + from - m.clientX, 192), +grip.ariaValueMax); box.style.setProperty('--resizable-width', now + 'px') }
-    addEventListener('pointermove', move); addEventListener('pointerup', () => { removeEventListener('pointermove', move); treeWide(now) }, { once: true }); return
-  }
-  e.preventDefault(); const box = grip.parentElement, from = e.clientX, wide = box.offsetWidth; let now = wide
-  const move = m => { now = Math.min(Math.max(wide + from - m.clientX, 360), Math.max(360, Math.min(Math.floor(innerWidth * .7), box.parentElement.closest(':has(>[data-r=work-side])').clientWidth - 360))); box.style.setProperty('--resizable-width', now + 'px') }
-  addEventListener('pointermove', move); addEventListener('pointerup', () => { removeEventListener('pointermove', move); localStorage.setItem(find('[data-workspace-area=issues]') ? 't3code:issue-panel-width' : 't3code:pull-request-panel-width', now); app.event('work-drag', '', String(Math.round(now))) }, { once: true })
+  e.preventDefault(); const tree = grip.dataset.workGrip === 'tree', box = grip.parentElement, from = e.clientX, wide = box.offsetWidth; let now = wide
+  const most = () => tree ? +grip.ariaValueMax : Math.max(360, Math.min(Math.floor(innerWidth * .7), box.parentElement.closest(':has(>[data-r=work-side])').clientWidth - 360))
+  const move = m => { now = Math.min(Math.max(wide + from - m.clientX, tree ? 192 : 360), most()); box.style.setProperty('--resizable-width', now + 'px') }
+  addEventListener('pointermove', move); addEventListener('pointerup', () => { removeEventListener('pointermove', move); if (tree) return treeWide(now); localStorage.setItem(find('[data-workspace-area=issues]') ? 't3code:issue-panel-width' : 't3code:pull-request-panel-width', now); app.event('work-drag', '', String(Math.round(now))) }, { once: true })
 })
 const treeWide = n => { localStorage.setItem('t3code:diff-file-tree-width', n); app.event('work-tree-wide', '', String(Math.round(n))) }
 document.addEventListener('keydown', e => {

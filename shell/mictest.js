@@ -6,8 +6,6 @@ const tell = v => { state = v; setTimeout(() => app.event('set-mic-test', '', v.
 const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 const drop = () => { if (!tape) return; tape.sound.pause(); URL.revokeObjectURL(tape.sound.src); tape = null }
 const release = () => { const t = take; take = null; if (!t) return; clearTimeout(t.end); clearInterval(t.beat); if (t.recorder && t.recorder.state !== 'inactive') t.recorder.stop(); t.stream?.getTracks().forEach(x => x.stop()); t.context?.close().catch(() => { }) }
-// The chosen microphone, or any when it is gone.
-const open = id => openMic(id)
 const play = () => {
   const { sound, long } = tape, at = Math.min(sound.currentTime, long), part = long > 0 ? at / long * 100 : 0, bar = find('[data-mic-place]'), said = find('[data-mic-clock]')
   if (bar) { bar.value = at; bar.style.background = `linear-gradient(to right, var(--primary) ${part}%, var(--muted) ${part}%)` } if (said) said.textContent = `${clock(sound.currentTime)} / ${clock(long)}`
@@ -18,7 +16,7 @@ Object.assign(extra, {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') return tell({ wrong: 'none' })
     const t = take = {}, mine = () => take === t
     try {
-      const stream = await open(id); if (!mine()) return stream.getTracks().forEach(x => x.stop())
+      const stream = await openMic(id); if (!mine()) return stream.getTracks().forEach(x => x.stop())
       t.stream = stream; extra['set-mics']('')
       const r = t.recorder = new MediaRecorder(stream), bits = [], broken = () => { if (!mine()) return; release(); tell({ wrong: 'broken' }) }
       r.ondataavailable = e => { if (mine() && e.data.size) bits.push(e.data) }; r.onerror = broken

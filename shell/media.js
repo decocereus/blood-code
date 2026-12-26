@@ -1,14 +1,12 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
-import { extra, hello, aside } from './main.js'; import { art } from './icon_art.js'
+import { extra, hello, aside, scroller as pane, cut, save } from './main.js'; import { art } from './icon_art.js'
 const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
-const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
 const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0
 // A medium above the reader grows without moving what they read; at the end they stay at the end.
-let scroller, tail = true
-const pane = () => scroller?.isConnected ? scroller : scroller = (() => { let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e })()
+let tail = true
 document.addEventListener('scroll', e => { const s = e.target; if (s === pane()) tail = s.scrollHeight - s.scrollTop - s.clientHeight < 80 }, true)
 const held = f => { const s = pane(), end = tail; f(); if (s && end) s.scrollTop = s.scrollHeight }
 const seen = new WeakMap()
@@ -52,7 +50,7 @@ new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes)
 
 // The buttons of a code block. Wrapped lines light the button up; a copy shows a check mark for a moment.
 const CHECK = '<path d="M20 6 9 17l-5-5"/>', ticks = new WeakMap()
-const ticked = b => {
+export const ticked = b => {
   const svg = b.querySelector('svg'), was = ticks.get(b) ?? { mark: svg.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); svg.innerHTML = art('check', CHECK); b.setAttribute('aria-label', 'Copied')
   was.off = setTimeout(() => { ticks.delete(b); svg.innerHTML = was.mark; b.setAttribute('aria-label', was.name) }, 1200); ticks.set(b, was)
 }
@@ -163,7 +161,6 @@ const read = async u => {
   }
   if (b.type.split(';')[0] === 'text/html') throw Error('page'); return b
 }
-const keep = (b, name) => { const o = URL.createObjectURL(b), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000) }
 const deeds = {
   copy: u => {
     // The clipboard is asked for while the press still counts; the picture may come later.
@@ -196,7 +193,7 @@ Object.assign(extra, {
   // `what`, the address and the name, each on its own line.
   'media-deed': v => {
     const [what, rest] = cut(v), [u, name] = cut(rest), said = (ok, why) => setTimeout(() => { if (what === 'file') clearTimeout(slow); ok ? app.event('media-did', what, '1') : app.event('media-undone', what, why) })
-    let run; try { run = Promise.resolve((deeds[what] ?? (async (u, name) => keep(await read(u), name)))(u, name)) } catch (e) { run = Promise.reject(e) }
+    let run; try { run = Promise.resolve((deeds[what] ?? (async (u, name) => save(name, await read(u))))(u, name)) } catch (e) { run = Promise.reject(e) }
     run.then(() => said(true), e => said(false, e?.message ?? ''))
   },
 })

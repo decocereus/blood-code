@@ -1,10 +1,7 @@
 // What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
-import { extra, hello, beyond, under, aside } from './main.js'
+import { extra, hello, beyond, under, aside, scroller, cut, save } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]')
-let scCache = null
-const rows = () => app.place('rows'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = rows(); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
-const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 1000) }
-const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
+const rows = () => app.place('rows')
 let later, stay
 const keep = () => { const s = scroller(); if (s && stay !== undefined) s.scrollTop = s.scrollHeight - stay; stay = undefined }
 Object.assign(extra, {

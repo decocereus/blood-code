@@ -1,5 +1,5 @@
 // What only the browser knows about the conversation: which text is cut off, and where a running command's output is scrolled to.
-import { beyond, around } from './main.js'; import { art } from './icon_art.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
+import { beyond, around } from './main.js'; import { ticked } from './media.js'; import './chat_cite.js'; import './chat_asks.js'; import './card.js'
 const all = around
 // Output stays at its end while the reader is there.
 const left = new WeakSet(), high = new WeakMap(), SLACK = 8
@@ -113,11 +113,7 @@ document.addEventListener('click', e => {
   const from = row && copier?.isConnected && copier, t = from && from.closest('.chat-markdown-table-container')?.querySelector('table'); if (!t) return
   const kind = row.dataset.id, both = kind === 'html' || kind === 'chat'
   const going = kind === 'png' ? navigator.clipboard.write([new ClipboardItem({ 'image/png': clips().then(m => m.png(t)) })]) : put({ kinds: both ? { 'text/plain': 1, 'text/html': 1 } : { 'text/plain': 1 }, all: clips().then(m => TABLE[kind](m, t)) })
-  going.then(() => copied(from), why => console.error('[chat-markdown] action failed', { operation: 'copy-table', format: kind }, why))
+  going.then(() => ticked(from), why => console.error('[chat-markdown] action failed', { operation: 'copy-table', format: kind }, why))
 }, true)
-const copied = b => {
-  const s = b.querySelector('svg'), was = b._was ??= { mark: s.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); s.innerHTML = art('check', '<path d="M20 6 9 17l-5-5"/>'); b.setAttribute('aria-label', 'Copied')
-  was.off = setTimeout(() => { s.innerHTML = was.mark; b.setAttribute('aria-label', was.name); delete b._was }, 1200)
-}
 // A thread's chip is a link: with a modifier it opens its own tab, as any link does.
 addEventListener('click', e => { if ((e.metaKey || e.ctrlKey || e.shiftKey) && e.target.closest?.('a[data-own-tab]')) e.stopImmediatePropagation() }, true)

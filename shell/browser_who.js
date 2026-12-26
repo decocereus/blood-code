@@ -10,7 +10,7 @@ Object.assign(extra, {
   'who-again': n => list().then(v => app.event('who-seen', n, v), () => app.event('who-seen', n)),
   // A machine that is gone gives no answer, so this one ends the wait.
   'who-wipe': async v => {
-    const { n, id, places } = JSON.parse(v); setTimeout(() => app.event('who-late', String(n)), 30000)
+    const { n, id, places } = JSON.parse(v); setTimeout(() => app.event('who-wiped', String(n)), 30000)
     try { await Promise.all(places.flatMap(p => [web.clearCookies(p, id), web.clearCache(p, id)])); app.event('who-wiped', String(n), 'yes') } catch { app.event('who-wiped', String(n)) }
   },
   'who-import': async v => { const { n, ask } = JSON.parse(v); try { app.event('who-got', String(n), JSON.stringify(await web.importBrowserCookies(ask))) } catch (e) { app.event('who-not', String(n), words(e)) } },
