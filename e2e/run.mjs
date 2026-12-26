@@ -1472,6 +1472,19 @@ const SUITES = {
     }
   },
 
+  // What the desktop app saved about other machines reaches Blood with its addresses as the browser writes them, and one that is no address as it is.
+  async savedWays(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), way = (id, tag, connectionId) => ({ _tag: tag + 'ConnectionTarget', environmentId: id, label: id, ...(connectionId ? { connectionId } : {}) }), bearer = (connectionId, httpBaseUrl, wsBaseUrl) => ({ _tag: 'BearerConnectionProfile', ...(connectionId ? { connectionId } : {}), httpBaseUrl, wsBaseUrl })
+    const kept = { targets: [way('odd', 'Bearer', 'c1'), way('bad', 'Bearer', 'c2'), way('loose', 'Bearer')], profiles: [bearer('', 'http://loose.test', 'ws://loose.test'), bearer('c1', 'HTTP://[0:0:0:0:0:0:0:1]:9/', 'ws://[0:0:0:0:0:0:0:1]:9/'), bearer('c2', 'ftp://bad.test', 'ws://bad.test')], credentials: [] }
+    const deaf = await listen(cdp, `window.desktopBridge = { getConnectionCatalog: async () => ${JSON.stringify(JSON.stringify(kept))} }`)
+    try {
+      await cdp.goto(baseUrl + '/settings/connections')
+      if (!await waitFor(`e2eSaid.some(s => s[0] === 'routing-ends' && s[2].includes('odd'))`)) return {ok:false, reason:'The ways were not told'}
+      const all = JSON.parse(await cdp.eval(`e2eSaid.findLast(s => s[0] === 'routing-ends')[2]`)), of = id => all.find(w => w.target.environmentId === id)?.profile, odd = of('odd'), bad = of('bad')
+      return {ok: odd?.httpBaseUrl === 'http://[::1]:9' && odd.wsBaseUrl === 'ws://[::1]:9' && bad?.httpBaseUrl === 'ftp://bad.test' && of('loose') === null, odd, bad, loose: of('loose')}
+    } finally { await deaf() }
+  },
+
   async auth(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/connect-agent?client_id=e2e-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&response_type=code&scope=read&state=s1`)
     const res = await cdp.eval(`(async () => {
