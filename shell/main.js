@@ -315,7 +315,7 @@ import('./chat_page.js'); import('./media.js'); import('./sidebar.js'); import('
 // What the first picture does not need comes when the page has a moment. What Blood asks of it before that waits in `early`.
 const moment = new Promise(ok => window.requestIdleCallback ? requestIdleCallback(ok, { timeout: 2000 }) : setTimeout(ok, 400))
 moment.then(() => Promise.allSettled([import('./update.js'), import('./welcome.js'), import('./home.js'), import('./linked.js'),
-  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./reserve.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
+  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
 // Blood Code's own Mac app: the bar at the top moves the window.
 if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[role=separator],[data-drag],[data-work-grip],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 

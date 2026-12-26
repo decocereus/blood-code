@@ -2,7 +2,7 @@
 // Static JS <-> Blood WASM bridge contract & composer DOM-safety linter.
 // Catches unwired dom.tell('J', ...) commands, unhandled app.event(...) names,
 // and direct DOM mutations on ProseMirror-owned composer chips.
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { VENDORED } from './vendored.mjs'
 
@@ -15,6 +15,7 @@ const bloodStrings = new Set()
 const jsHandlers = new Set()
 const jsEvents = new Map()
 const domViolations = []
+const goneFiles = []
 
 for (const f of readdirSync(srcDir)) {
   if (!f.endsWith('.blood') || f.endsWith('_tests.blood')) continue
@@ -110,6 +111,7 @@ for (const f of readdirSync(shellDir)) {
   }
   const lines = text.split('\n')
   lines.forEach((line, idx) => {
+    for (const m of line.matchAll(/(?:\bimport\(|\bfrom |\bimport )\s*'\.\/([\w.-]+)'/g)) if (!existsSync(join(shellDir, m[1]))) goneFiles.push(`${f}:${idx + 1}: ${m[1]}`)
     for (const m of line.matchAll(/\b(?:app|bloodCode)\.event\(\s*['"]([a-z][a-zA-Z0-9_:-]+)['"]/g)) {
       const k = m[1]
       if (!jsEvents.has(k)) jsEvents.set(k, [])
@@ -142,7 +144,11 @@ if (domViolations.length) {
   console.log(`\nChips changed in the page while the editor may hold them; use pen.edit(), or leave the function first when there is a pen (${domViolations.length}):`)
   for (const v of domViolations) console.log(`  - ${v}`)
 }
-if (!missingJsHandlers.length && !missingBloodEvents.length && !domViolations.length) {
-  console.log('OK: all J-commands, JS->Blood events, and composer chip mutations clean.')
+if (goneFiles.length) {
+  console.log(`\nImports of a file that is not in shell/ (${goneFiles.length}):`)
+  for (const v of goneFiles) console.log(`  - ${v}`)
 }
-process.exit(missingJsHandlers.length || missingBloodEvents.length || domViolations.length ? 1 : 0)
+if (!missingJsHandlers.length && !missingBloodEvents.length && !domViolations.length && !goneFiles.length) {
+  console.log('OK: all J-commands, JS->Blood events, imports, and composer chip mutations clean.')
+}
+process.exit(missingJsHandlers.length || missingBloodEvents.length || domViolations.length || goneFiles.length ? 1 : 0)
