@@ -22,28 +22,8 @@ const normUrl = (raw, ok) => {
     return u.href.replace(/\/+$/, '')
   } catch { return '' }
 }
-const cleanTarget = t => {
-  if (!t || typeof t !== 'object') return null
-  if (t._tag === 'PrimaryConnectionTarget') {
-    const httpBaseUrl = normUrl(t.httpBaseUrl, ['http:', 'https:']), wsBaseUrl = normUrl(t.wsBaseUrl, ['ws:', 'wss:'])
-    return t.environmentId && httpBaseUrl && wsBaseUrl ? { _tag: 'PrimaryConnectionTarget', environmentId: t.environmentId, httpBaseUrl, wsBaseUrl } : null
-  }
-  if (t._tag === 'RelayConnectionTarget') return t.environmentId ? { _tag: 'RelayConnectionTarget', environmentId: t.environmentId } : null
-  if (t._tag === 'BearerConnectionTarget' || t._tag === 'SshConnectionTarget') return t.environmentId && t.connectionId ? { _tag: t._tag, environmentId: t.environmentId, connectionId: t.connectionId } : null
-  return null
-}
-const cleanProfile = p => {
-  if (!p || typeof p !== 'object') return null
-  if (p._tag === 'BearerConnectionProfile') {
-    const httpBaseUrl = normUrl(p.httpBaseUrl, ['http:', 'https:']), wsBaseUrl = normUrl(p.wsBaseUrl, ['ws:', 'wss:'])
-    return p.connectionId && httpBaseUrl && wsBaseUrl ? { _tag: 'BearerConnectionProfile', connectionId: p.connectionId, httpBaseUrl, wsBaseUrl, ...(p.learned ? { learned: true } : {}) } : null
-  }
-  if (p._tag === 'SshConnectionProfile' && p.target && typeof p.target === 'object') {
-    const s = p.target
-    return { _tag: 'SshConnectionProfile', connectionId: p.connectionId, target: { alias: s.alias ?? null, hostname: s.hostname ?? null, username: s.username ?? null, port: s.port ?? null } }
-  }
-  return null
-}
+// Addresses are written as the browser writes them. One it does not take stays as it was saved, and Blood does not trust it.
+const plain = p => p && typeof p === 'object' ? { ...p, ...Object.fromEntries([['httpBaseUrl', ['http:', 'https:']], ['wsBaseUrl', ['ws:', 'wss:']]].filter(([k]) => k in p).map(([k, ok]) => [k, normUrl(p[k], ok) || p[k]])) } : null
 // Exact normalized endpoint identities for PR routing trust, matching T3 Code's pullRequestRoutingPermissions.ts.
 let endsSeq = 0, endsLast = 0, endsWant = 0
 const ends = async (gen = '') => {
@@ -67,10 +47,8 @@ const ends = async (gen = '') => {
     else { const cid = `local:${e.id}`; out.push({ target: { _tag: 'BearerConnectionTarget', environmentId: envId, connectionId: cid }, profile: { _tag: 'BearerConnectionProfile', connectionId: cid, httpBaseUrl: h, wsBaseUrl: w } }) }
   }
   for (const t of T) {
-    const ct = cleanTarget(t); if (!ct) continue
-    seenIds.add(ct.environmentId)
-    const cp = cleanProfile(c.profiles?.find(p => p.connectionId === t.connectionId))
-    out.push({ target: ct, profile: cp })
+    if (!t?.environmentId) continue
+    seenIds.add(t.environmentId); out.push({ target: plain(t), profile: t.connectionId ? plain(c.profiles?.find(p => p?.connectionId === t.connectionId)) : null })
   }
   for (const p of pairs()) {
     if (seenIds.has(p.id)) continue
