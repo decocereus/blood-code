@@ -385,9 +385,13 @@ const server = Bun.serve({
           return
         case 'server.getStorageCleanupReport':
           sendJson(ws, chunk(id, [{
-            generatedAt: NOW,
-            totalBytes: 4096,
-            categories: [{ id: 'worktrees', label: 'Worktrees', bytes: 4096, count: 1 }],
+            trigger: 'manual', startedAt: NOW, finishedAt: NOW, bytesFreed: 4096, omittedCount: 0,
+            counts: { removed: 2, kept: 1, failed: 0 },
+            entries: [
+              { kind: 'worktree', path: '/tmp/e2e/one', outcome: 'removed', reason: '', bytes: 4096, files: 1 },
+              { kind: 'logs', path: null, outcome: 'removed', reason: '', bytes: null, files: null },
+              { kind: 'worktree', path: '/tmp/e2e/two', outcome: 'kept', reason: 'Has changes', bytes: null, files: null },
+            ],
           }]))
           return
         case 'homeWidgets.subscribe':

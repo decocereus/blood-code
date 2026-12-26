@@ -4,16 +4,11 @@
 // and direct DOM mutations on ProseMirror-owned composer chips.
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { VENDORED } from './vendored.mjs'
 
 const root = process.argv[2] ?? join(import.meta.dirname, '..')
 const srcDir = join(root, 'src')
 const shellDir = join(root, 'shell')
-
-const VENDORED = new Set([
-  'comp_pen.js', 'diagram.js', 'diagram_math.js', 'heic.js', 'device_view.js',
-  'panel_pdfjs.js', 'panel_pdfjs_worker.js', 'panel_locks.js', 'panel_pics.js',
-  'panel_dmg.js', 'panel_sql.js', 'clip.js', 'device_stream.js', 'browser_stream.js',
-])
 
 const bloodTells = new Map()
 const bloodStrings = new Set()
@@ -79,6 +74,20 @@ function extractObjKeys(src, openIdx) {
   return keys
 }
 
+// Whether the function around line `at` has left before it when an editor holds the text: `if (d?.pen) { ... return }` above it, in the same block or one
+// around it. There a chip is ours to move. A line further out than the guard, in between, ends the block the guard is in.
+function leftForPen(lines, at) {
+  let from = at
+  while (from > 0 && !/^[^\s})\]]/.test(lines[from])) from--
+  for (let i = from; i < at; i++) {
+    const open = /^(\s*)if \(\w+(?:\?)?\.pen\) \{$/.exec(lines[i])
+    if (!open) continue
+    const end = lines.findIndex((l, k) => k > i && l === `${open[1]}}`)
+    if (end > 0 && end < at && lines[end - 1].trim() === 'return' && !lines.slice(end + 1, at + 1).some(l => l.trim() && l.search(/\S/) < open[1].length)) return true
+  }
+  return false
+}
+
 for (const f of readdirSync(shellDir)) {
   if (!f.endsWith('.js') || VENDORED.has(f)) continue
   const p = join(shellDir, f)
@@ -106,10 +115,8 @@ for (const f of readdirSync(shellDir)) {
       if (!jsEvents.has(k)) jsEvents.set(k, [])
       jsEvents.get(k).push(`${f}:${idx + 1}`)
     }
-    if (/(?:chip|e)\.replaceWith\(|chip\.remove\(/.test(line) && f !== 'shell.js') {
-      if (!text.includes('.pen.edit(') && !text.includes('pen().edit(')) {
-        domViolations.push(`${f}:${idx + 1}: ${line.trim()}`)
-      }
+    if (/\b(?:chip|e)\.replaceWith\(|\bchip\.(?:remove\(|(?:inner|outer)HTML\s*=[^=])/.test(line) && f !== 'shell.js' && !leftForPen(lines, idx)) {
+      domViolations.push(`${f}:${idx + 1}: ${line.trim()}`)
     }
   })
 }
@@ -132,7 +139,7 @@ if (missingBloodEvents.length) {
   for (const [k, locs] of missingBloodEvents) console.log(`  - ${k}  (${locs.slice(0, 3).join(', ')})`)
 }
 if (domViolations.length) {
-  console.log(`\nUnsafe direct DOM chip mutations without pen().edit() (${domViolations.length}):`)
+  console.log(`\nChips changed in the page while the editor may hold them; use pen.edit(), or leave the function first when there is a pen (${domViolations.length}):`)
   for (const v of domViolations) console.log(`  - ${v}`)
 }
 if (!missingJsHandlers.length && !missingBloodEvents.length && !domViolations.length) {

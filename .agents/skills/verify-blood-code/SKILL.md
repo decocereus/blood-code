@@ -5,14 +5,13 @@ description: "Drive and verify the Blood Code (blood-code) web frontend end-to-e
 
 # Verify Blood Code (`blood-code`)
 
-This skill drives the compiled Blood Code custom frontend (`dist/blood-code.wasm` + `dist/*.js`) in a real headless Chromium browser against an isolated, zero-upstream-write local T3 RPC fixture server (`e2e/mock-server.mjs`). It never connects to or mutates `:3773` or `~/.t3/userdata`.
+This skill drives the compiled Blood Code custom frontend (`.out/verify/blood-code.wasm` + `.out/verify/*.js`) in a real headless Chromium browser against an isolated, zero-upstream-write local T3 RPC fixture server (`e2e/mock-server.mjs`). It never connects to or mutates `:3773` or `~/.t3/userdata`.
 
 ## Launch
 
-1. Ensure `dist/blood-code.wasm` is built from the current checkout:
+1. Ensure `.out/verify/blood-code.wasm` is built from the current checkout:
    ```sh
-   export PATH="$HOME/.blood/bin:$PATH"
-   OUT=dist DB=.db ./tools/build.sh
+   OUT=.out/verify DB=.db ./tools/build.sh
    ```
 2. Start an isolated mock T3 server on an ephemeral localhost port (zero shared state; multiple runs can execute side by side on separate ports):
    ```sh
@@ -20,10 +19,10 @@ This skill drives the compiled Blood Code custom frontend (`dist/blood-code.wasm
    EVIDENCE_DIR="/tmp/blood-code-evidence-$RUN_ID"
    mkdir -p "$EVIDENCE_DIR"
    SERVER_LOG="/tmp/blood-code-server-$RUN_ID.log"
-   ~/.bun/bin/bun e2e/mock-server.mjs --dist dist --port 0 >"$SERVER_LOG" 2>&1 &
+   ~/.bun/bin/bun e2e/mock-server.mjs --dist .out/verify --port 0 >"$SERVER_LOG" 2>&1 &
    SERVER_PID=$!
    ```
-3. Wait for readiness — the server prints a single `READY {...}` JSON line once listening and serving `dist/blood-code.wasm`:
+3. Wait for readiness — the server prints a single `READY {...}` JSON line once listening and serving `.out/verify/blood-code.wasm`:
    ```sh
    for _ in $(seq 1 40); do
      grep -q '^READY ' "$SERVER_LOG" && break
@@ -43,8 +42,8 @@ curl -sf "$BASE_URL/e2e/health"
 Expected JSON:
 - `"ok": true`
 - `"pid"` matches `$SERVER_PID` (proves we own this port)
-- `"dist"` matches the checkout's `dist/` directory
-- `"wasmBytes"` matches `stat -f%z dist/blood-code.wasm` (proves the running server serves the freshly built WASM)
+- `"dist"` matches the checkout's `.out/verify/` directory
+- `"wasmBytes"` matches `stat -f%z .out/verify/blood-code.wasm` (proves the running server serves the freshly built WASM)
 
 Also verify static JS↔WASM contracts and Blood lints pass before spending browser time:
 
@@ -61,7 +60,7 @@ Drive one or all mapped features using `e2e/run.mjs` (connects over raw CDP to h
 node e2e/run.mjs --url "$BASE_URL" --suite cite --headless --evidence "$EVIDENCE_DIR"
 
 # Drive all mapped suites, four at a time. It starts its own servers, so give it --dist: with --url or --cdp everything shares one tab
-node e2e/run.mjs --dist dist --suite all --headless --jobs 4 --evidence "$EVIDENCE_DIR"
+node e2e/run.mjs --dist .out/verify --suite all --headless --jobs 4 --evidence "$EVIDENCE_DIR"
 
 # Drive all mapped suites sequentially, against the server started above
 node e2e/run.mjs --url "$BASE_URL" --suite all --headless --evidence "$EVIDENCE_DIR"
@@ -74,7 +73,7 @@ node e2e/run.mjs --url "$BASE_URL" --suite cite --cdp "ws://127.0.0.1:<port>/dev
 node e2e/corpus-sweep.mjs --url "http://127.0.0.1:3909" --limit 20 --evidence "$EVIDENCE_DIR-live"
 
 # Mode B — Replay a read-only corpus JSON assembled from sanctioned t3_thread_list / t3_thread_read outputs (keep JSON in /tmp, never commit)
-node e2e/corpus-sweep.mjs --corpus "/tmp/real-corpus.json" --dist dist --limit 25 --evidence "$EVIDENCE_DIR-corpus"
+node e2e/corpus-sweep.mjs --corpus "/tmp/real-corpus.json" --dist .out/verify --limit 25 --evidence "$EVIDENCE_DIR-corpus"
 ```
 
 Stable UI handles used across recipes:
@@ -117,8 +116,8 @@ Confirm `$EVIDENCE_DIR/e2e-report.json` and screenshots still exist after teardo
 - `e2e/mock-server.mjs`: isolated Bun HTTP+WS T3 fixture server.
   - Invoke: `~/.bun/bin/bun e2e/mock-server.mjs --dist <dir> --port 0`
 - `e2e/run.mjs`: zero-dep CDP browser test driver (can also auto-launch/teardown `mock-server.mjs` when `--url` is omitted).
-  - Invoke: `node e2e/run.mjs --dist dist --suite <all|name,name> --headless --evidence <dir>` (the names are the keys of `SUITES` in that file)
+  - Invoke: `node e2e/run.mjs --dist .out/verify --suite <all|name,name> --headless --evidence <dir>` (the names are the keys of `SUITES` in that file)
 - `e2e/corpus-sweep.mjs` & `e2e/corpus-replay-server.mjs`: strictly read-only real-thread sweep across active, snoozed, settled, and subagent threads with a browser-side WebSocket+Fetch read-only firewall (blocks mutating RPCs and passive `thread.visit` receipts) and raw-link/broken-image/drag-geometry/latency checks.
-  - Invoke: `node e2e/corpus-sweep.mjs (--url <http://...> | --corpus <tmp.json> --dist dist) --limit 25 --evidence <dir>`
-- `tools/check-all.sh`: static JS syntax, JS↔WASM bridge contract (`tools/bridge-check.mjs`), Blood arch lint (`tools/blood-lint.mjs`), and `blood check`.
+  - Invoke: `node e2e/corpus-sweep.mjs (--url <http://...> | --corpus <tmp.json> --dist .out/verify) --limit 25 --evidence <dir>`
+- `tools/check-all.sh`: static JS syntax, JS↔WASM bridge contract (`tools/bridge-check.mjs`), Blood arch lint (`tools/blood-lint.mjs`), `blood check`, and nothing new that is dead or may crash (`tools/new.mjs`).
   - Invoke: `./tools/check-all.sh`

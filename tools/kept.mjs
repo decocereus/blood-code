@@ -6,11 +6,11 @@ const root = join(import.meta.dirname, '..'), h = createHash('sha256'), add = (n
 const files = readdirSync(join(root, 'src'), { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => join(f.parentPath, f.name).slice(root.length + 1)).sort()
 for (const f of [...files, 'package.blood', 'package.lock', 'workspace.blood', 'tools/build.sh', 'tools/kept.mjs', 'tools/split.mjs', 'tools/start.txt', 'tools/wasm-ld-compress.sh']) add(f, readFileSync(join(root, f)))
 // The tools that make it. One that is not there changes the name as well.
-for (const [tool, ...args] of [['blood', '--version'], [process.env.BLOOD_CC || 'clang', '--version'], ['wasm-ld', '--version'], ['wasm-split', '--version'], ['brotli', '--version'], ['gzip', '--version']]) {
+for (const [tool, ...args] of [[join(root, 'tools/blood.pl'), '--version'], [process.env.BLOOD_CC || 'clang', '--version'], ['wasm-ld', '--version'], ['wasm-split', '--version'], ['brotli', '--version'], ['gzip', '--version']]) {
   let said = 'none'; try { said = execFileSync(tool, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) } catch { }
-  add(tool, said)
+  add(args.length && tool.endsWith('blood.pl') ? 'blood' : tool, said)
 }
 // Every setting of the compiler, but not how many of it may run at once.
-for (const [k, v] of Object.entries(process.env).filter(([k]) => /^BLOOD_/.test(k) && !/^BLOOD_(JOBS|SLOT|WASM_LD|CODE_REAL_WASM_LD)$/.test(k)).sort()) add(k, v)
+for (const [k, v] of Object.entries(process.env).filter(([k]) => /^BLOOD_/.test(k) && !/^BLOOD_(JOBS|SLOT|TOOLCHAIN|WASM_LD|CODE_REAL_WASM_LD)$/.test(k)).sort()) add(k, v)
 for (const a of process.argv.slice(2)) add('with', a)
 console.log(h.digest('hex').slice(0, 20))
