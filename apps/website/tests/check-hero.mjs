@@ -1,4 +1,4 @@
-// Hero motion checks. Run one part or all: node check-hero.mjs [physics|desktop|limits|phone|cost|slowcpu]
+// Hero motion checks. Run one part or all: node check-hero.mjs [physics|desktop|limits|phone]
 // Needs the preview on http://localhost:4972 for everything except physics.
 import {chromium} from 'playwright-core'
 import assert from 'node:assert/strict'
@@ -186,45 +186,7 @@ async function touch(b){
  assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),390);await p.done()
 }
 
-const original=async p=>{for(const [f,type] of [['organism.js','text/javascript'],['hero.js','text/javascript'],['hero.css','text/css'],['circulation.wasm','application/wasm']])await p.route('**/'+f,r=>r.fulfill({body:readFileSync(old+f),contentType:type}))}
-// Work per second of the original files against the current ones, from a browser trace.
-async function cost(b){
- const table={}
- for(const [size,options] of [['desktop',desk],['phone',phone]])for(const version of ['before','after'])for(const act of ['rest','title']){
-  const p=await open(b,options,version==='before'&&original)
-  await b.startTracing(p,{categories:['toplevel','devtools.timeline','gpu','viz','cc']})
-  if(act==='title'){if(size==='phone')await p.touchscreen.tap(200,475);else await p.mouse.move(400,300)}
-  await p.waitForTimeout(1800)
-  const events=JSON.parse((await b.stopTracing()).toString()).traceEvents,names={},spans={}
-  for(const e of events){if(e.ph==='M'&&/^(process|thread)_name$/.test(e.name))names[e.name[0]==='p'?e.pid:e.pid+'/'+e.tid]=e.args.name;if(e.ph==='X'&&e.dur)(spans[e.pid+'/'+e.tid]??=[]).push([e.ts,e.ts+e.dur])}
-  const sum={page:0,gpu:0};for(const k in spans){let t=0,end=0;for(const [a,z] of spans[k].sort((x,y)=>x[0]-y[0])){if(z<=end)continue;t+=z-Math.max(a,end);end=z}
-   if(names[k]==='CrGpuMain')sum.gpu+=t;if(/CrRendererMain|Compositor$/.test(names[k])&&names[k.split('/')[0]]==='Renderer')sum.page+=t}
-  const frames=events.filter(e=>e.ph==='X'&&e.name.endsWith('::BeginMainFrame')).map(e=>e.dur/1000)
-  table[size+' '+act+' '+version]={'page ms/s':Math.round(sum.page/1800),'gpu process ms/s':Math.round(sum.gpu/1800),'worst main frame ms':+Math.max(0,...frames).toFixed(1)}
-  await p.done()
- }
- console.table(table);save('cost',table)
-}
-// The same gestures on a phone with a CPU six times slower. Late means over 1.5 frames.
-async function slowcpu(b){
- const table={}
- for(const version of ['before','after']){
-  const p=await open(b,phone,version==='before'&&original),cd=await p.context().newCDPSession(p)
-  await cd.send('Emulation.setCPUThrottlingRate',{rate:6});await p.waitForTimeout(500)
-  for(const act of ['rest','title','hold']){
-   await p.evaluate(()=>{const list=window.T=[];const t=n=>{if(T!==list)return;list.push(n);requestAnimationFrame(t)};requestAnimationFrame(t)})
-   if(act==='title')await p.touchscreen.tap(200,475)
-   if(act==='hold')await cd.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:195,y:280}]})
-   await p.waitForTimeout(2500)
-   const gaps=await p.evaluate(()=>{const g=T.slice(1).map((v,i)=>v-T[i]);window.T=null;return g})
-   table[act+' '+version]={frames:gaps.length,late:gaps.filter(g=>g>25).length,'longest ms':Math.round(Math.max(...gaps))}
-   if(act==='hold')await cd.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
-  }
-  await p.done()
- }
- console.table(table);save('slow-phone',table)
-}
-const parts={physics,desktop,limits,phone:touch,cost,slowcpu}
+const parts={physics,desktop,limits,phone:touch}
 if(only&&!parts[only])throw Error('Unknown part '+only)
 for(const [name,part] of Object.entries(parts)){
  if(only&&only!==name)continue

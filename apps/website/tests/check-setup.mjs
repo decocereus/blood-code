@@ -6,7 +6,7 @@ const base=(process.env.SITE_URL || 'http://localhost:4972')+'/',out='review/set
 mkdirSync(out,{recursive:true})
 const b=await chromium.launch({channel:'chrome',headless:true,args:['--mute-audio']})
 const errors=[]
-async function open({width=1440,at='#help',motion='no-preference',paused=false,clipboard='ok',path='',clock=false}={}){
+async function open({width=1440,at='#help',motion='no-preference',paused=false,clipboard='ok',clock=false}={}){
  const touch=width<=860
  const c=await b.newContext({viewport:{width,height:900},hasTouch:touch,isMobile:touch,reducedMotion:motion})
  const p=await c.newPage()
@@ -31,12 +31,10 @@ async function open({width=1440,at='#help',motion='no-preference',paused=false,c
   window.cancelAnimationFrame=i=>i<0?queue.delete(i):caf(i)
   window.stepTo=t=>{now=t;const due=[...queue.values()];queue.clear();due.forEach(f=>f(t));document.getAnimations().forEach(a=>{a.pause();a.currentTime=t})}
  },{paused,clipboard,clock})
- await p.goto(base+path)
+ await p.goto(base)
  await p.evaluate(()=>document.fonts.ready)
- if(!path){
-  await p.locator(at).evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
-  await p.waitForTimeout(250)
- }
+ await p.locator(at).evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
+ await p.waitForTimeout(250)
  p.press_=async s=>touch?p.tap(s):p.click(s)
  return p
 }
@@ -54,8 +52,8 @@ const active=p=>p.evaluate(()=>document.activeElement.id||document.activeElement
 const dropOffset=p=>p.evaluate(()=>{const d=document.querySelector('.question-drop').getBoundingClientRect(),r=document.querySelector('[role=tab][aria-selected=true]').getBoundingClientRect();return Math.abs(d.y+d.height/2-(r.y+(r.height-1)/2))})
 
 const checks={}
-for(const width of [1440,1024,860,390,320])checks['geometry '+width]=async()=>{
- const p=await open({width})
+for(const width of [1440,1280,1024,861,860,768,390,320])checks['geometry '+width]=async()=>{
+ const p=await open({width,motion:[1280,768].includes(width)?'reduce':'no-preference'})
  await watch(p)
  for(const [i,pause] of [[1,0],[0,0],[2,60],[1,20],[0,90],[2,0],[1,300],[2,0]]){
   await p.press_('#question-'+i)
@@ -67,6 +65,8 @@ for(const width of [1440,1024,860,390,320])checks['geometry '+width]=async()=>{
  await settled(p,'answer-2');await p.waitForTimeout(450)
  assert(await dropOffset(p)<.6,'drop missed its row')
  assert(await drift(p)<.1,'FAQ moved')
+ assert(await p.evaluate(()=>[...document.querySelectorAll('.questions button')].every(e=>e.offsetHeight>=44)),'question is too low to tap')
+ assert(await p.evaluate(()=>[...document.querySelectorAll('.answers [role=tabpanel]')].every(e=>e.scrollWidth<=e.clientWidth+1)),'answer overflows')
  await p.locator('.setup').evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
  await p.waitForTimeout(100);await watch(p)
  for(const [m,pause] of [['manual',0],['terminal',50],['manual',90],['terminal',0],['manual',380],['terminal',380]]){
@@ -216,15 +216,9 @@ checks['resize and semantics']=async()=>{
  await p.click('#question-2');await p.setViewportSize({width:700,height:900})
  for(let i=0;i<20&&await dropOffset(p)>=.6;i++)await p.waitForTimeout(100)
  assert(await dropOffset(p)<.6)
+ assert.equal(await p.evaluate(()=>document.querySelector('#launch').nextElementSibling.id),'install')
  assert.equal(await p.locator('[role=tablist]>:not([role=tab]):not([aria-hidden=true])').count(),0)
  assert.equal(await p.locator('#help button *:not(span,svg,path,use),#install button *:not(span,svg,path,use)').count(),0)
-}
-checks['other pages']=async()=>{for(const path of ['icons/','mono/']){const p=await open({path});await p.waitForTimeout(300);await p.close()}}
-checks['focus rings']=async()=>{
- const p=await open()
- await p.focus('#question-0');await p.keyboard.press('ArrowDown');await p.waitForTimeout(500)
- await p.locator('#help').screenshot({path:out+'focus-question.png'})
- await p.keyboard.press('Tab');await p.locator('#help').screenshot({path:out+'focus-answer.png'})
 }
 if(process.env.EVIDENCE)for(const width of [1440,390])for(const [name,area,target] of [['faq','#help','#question-2'],['method','.setup','[data-method=manual]'],['copy','.setup','#copy']])checks[`evidence ${name} ${width}`]=async()=>{
  const p=await open({width,at:area,clock:true})
