@@ -372,6 +372,10 @@ const server = Bun.serve({
         case 'issues.templates':
           sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
           return
+        // A picture of the project is one that the page itself carries.
+        case 'assets.createUrl':
+          sendJson(ws, okExit(id, payload.resource?.path === 'picture.png' ? { relativeUrl: '/mcp-claude.png' } : {}))
+          return
         default:
           sendJson(ws, okExit(id, {}))
       }
