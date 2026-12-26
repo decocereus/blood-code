@@ -64,13 +64,18 @@ class Page extends CDP {
 
 function controls(cdp) {
   const waitFor = async condition => {
-    for (let i = 0; i < 60; i++) {
+    for (const end = Date.now() + 12000; Date.now() < end;) {
       if (await cdp.eval(condition)) return true
       await new Promise(resolve => setTimeout(resolve, 50))
     }
     return false
   }
   const click = async selector => {
+    // Not before it is there and has stood still: a list that is still filling moves it away from under the mouse, and a row of the sidebar takes no
+    // press in the half second after it moved (shell/menus_drag.js).
+    await cdp.eval("window.stood_ = ['', 0]")
+    await waitFor(`(() => { const e = document.querySelector(${JSON.stringify(selector)}), r = e?.getBoundingClientRect(), at = r?.width ? [r.x, r.y, r.width, r.height].join() : '', now = performance.now()
+      if (!at || at !== stood_[0]) stood_ = [at, now]; return !!at && now - stood_[1] > (e.closest('[data-r=list]') ? 600 : 80) })()`)
     const point = await cdp.eval(`(() => {
       const e = document.querySelector(${JSON.stringify(selector)})
       if (!e?.offsetWidth) throw Error('Missing visible control: ' + ${JSON.stringify(selector)})
@@ -82,6 +87,9 @@ function controls(cdp) {
       await cdp.send('Input.dispatchMouseEvent', {type, ...point, button:'left', clickCount:1})
     }
   }
+  // The shell loads most of its files after the first picture. What a page asks of one before that waits, and a test of it must not begin then.
+  const loaded = file => cdp.eval(`(async () => { for (const end = Date.now() + 12000; Date.now() < end; await new Promise(r => setTimeout(r, 50))) {
+    const at = performance.getEntriesByType('resource').find(e => new URL(e.name).pathname.endsWith('/${file}'))?.name; if (at) return !!await import(at) } return false })()`)
   // Real keys, so a button is pressed by Enter and Tab moves the focus as they do for a person.
   const press = async (key, modifiers = 0) => {
     const [code, text] = {Enter:[13, '\r'], ' ':[32, ' '], Tab:[9], Escape:[27], ArrowUp:[38], ArrowDown:[40], ArrowRight:[39], ArrowLeft:[37], b:[66]}[key]
@@ -108,7 +116,7 @@ function controls(cdp) {
     for (const [name, condition] of checks) if (!await waitFor(condition)) return name
     return ''
   }
-  return {click, waitFor, press, move, failing, tap, drag}
+  return {click, waitFor, loaded, press, move, failing, tap, drag}
 }
 // Every page from now on keeps what its shell tells Blood in `e2eSaid`, as name, id and value. The answer ends that. `more` runs before the page.
 async function listen(cdp, more = '') {
@@ -1085,7 +1093,8 @@ const SUITES = {
       // With that machine away it stays in the list, and the reader is told.
       if (!await fresh()) return {ok:false, reason:'No other new thread', got}
       await pause(1000); await cdp.eval("void bloodCode.event('menus-run-on', 'env-e2e-two', '')"); await waitFor(on('env-e2e-two'))
-      await write('Fold a crane'); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
+      // The list of the machine it left comes once more, without what was started there. A press just before that is drawn hits a row that moves away.
+      await write('Fold a crane'); await waitFor(`!document.querySelector('[data-r=list]').innerText.includes('Fold a lamp')`); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
       two.proc.kill('SIGTERM'); await pause(500); await click(row)
       got.away = await waitFor(shows('Could not open draft')) && await waitFor(shows('Second is not connected.')) && await cdp.eval(`${on('env-e2e-local')} && location.pathname.includes('e2e-thread-main') && !!document.querySelector('${row}')`); await cdp.screenshot('lost-seat-away')
       return {ok:Object.values(got).every(Boolean), ...got}
@@ -1264,13 +1273,14 @@ const SUITES = {
 
   // Settings as a dialog, wide and narrow: Tab stays inside, Escape gives the focus back.
   async settingsKeys(cdp, baseUrl) {
-    const {click, waitFor, press} = controls(cdp)
+    const {waitFor, press, loaded} = controls(cdp)
     const pane = `document.querySelector('[data-set-pane]')`, opener = '[data-slot=sidebar] [data-act=page][data-id=settings]', out = []
     try {
       for (const [name, width, height, page] of [['wide', 1440, 900, 'settings/chat'], ['narrow list', 480, 800, 'settings'], ['narrow page', 480, 800, 'settings/chat']]) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false})
         await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
         if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', name}
+        if (!await loaded('settings.js')) return {ok:false, reason:'settings.js did not load', name}
         const from = await cdp.eval(`(() => { const b = document.querySelector('${opener}'), e = b?.checkVisibility() && ${width} > 1000 ? b : document.querySelector('[data-input=draft]'); e.focus(); window.opener_ = e; return e.dataset.act ?? e.dataset.input })()`)
         if (from === 'page') await press('Enter'); else await cdp.eval(`bloodCode.event('page', 'settings', '')`)
         if (!await waitFor(`${pane}?.role === 'dialog' && ${pane}.ariaModal === 'true' && ${pane}.ariaLabel === 'Settings' && ${pane}.contains(document.activeElement)`)) return {ok:false, reason:'Not a dialog with the focus in it', name, from}
@@ -1444,24 +1454,27 @@ const SUITES = {
 
   // A press on a picture in the Files panel opens it large, as T3 Code does; the size it has in the panel stays.
   async panelPicture(cdp, baseUrl) {
-    const {click, waitFor, press} = controls(cdp), PICTURE = '[data-media-one]', big = `!!document.querySelector('[data-media-view] [role=dialog]')`, bad = []
+    const {click, waitFor, press, loaded} = controls(cdp), PICTURE = '[data-media-one]', big = `!!document.querySelector('[data-media-view] [role=dialog]')`, bad = []
     const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
     const size = () => cdp.eval(`(() => { const r = document.querySelector('${PICTURE} img').getBoundingClientRect(); return [r.width, r.height].join() })()`)
-    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
-    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
-    // The sign-in of the pretend server covers no files, so this page is told that it does.
-    await pause(300); await cdp.eval(`bloodCode.event('up-may', 'env-e2e-local', 'orchestration:read,orchestration:operate,filesystem:read')`)
-    await cdp.eval(`bloodCode.event('panel-tab', 'file:picture.png', '')`)
-    if (!await waitFor(`document.querySelector('${PICTURE} img')?.getBoundingClientRect().width > 0 && !document.querySelector('[aria-label="Zoom in"]').disabled`)) return {ok:false, reason:'No picture'}
-    await pause(300)
-    const was = await size()
-    await click(PICTURE); await want('opens large', `${big} && document.querySelector('[data-media-view] img')?.naturalWidth > 0`); await cdp.screenshot('panel-picture')
-    await press('Escape'); await want('Escape closes it', `!${big}`)
-    await want('the picture has the focus again', `document.activeElement === document.querySelector('${PICTURE}')`)
-    if (await size() !== was) bad.push('size changed')
-    await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
-    await press('Escape')
-    return {ok:!bad.length, bad, was}
+    // The sign-in of the pretend server covers files only for this page.
+    await post(baseUrl + '/e2e/reads?is=1')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+      if (!await loaded('panel.js')) return {ok:false, reason:'panel.js did not load'}
+      await cdp.eval(`bloodCode.event('panel-tab', 'file:picture.png', '')`)
+      if (!await waitFor(`document.querySelector('${PICTURE} img')?.getBoundingClientRect().width > 0 && !document.querySelector('[aria-label="Zoom in"]').disabled`)) return {ok:false, reason:'No picture'}
+      await pause(300)
+      const was = await size()
+      await click(PICTURE); await want('opens large', `${big} && document.querySelector('[data-media-view] img')?.naturalWidth > 0`); await cdp.screenshot('panel-picture')
+      await press('Escape'); await want('Escape closes it', `!${big}`)
+      await want('the picture has the focus again', `document.activeElement === document.querySelector('${PICTURE}')`)
+      if (await size() !== was) bad.push('size changed')
+      await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
+      await press('Escape')
+      return {ok:!bad.length, bad, was}
+    } finally { await post(baseUrl + '/e2e/reads') }
   },
 
   async paletteNames(cdp, baseUrl) {
