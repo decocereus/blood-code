@@ -74,11 +74,12 @@ function controls(cdp) {
     // Not before it is there and has stood still: a list that is still filling moves it away from under the mouse, and a row of the sidebar takes no
     // press in the half second after it moved (shell/menus_drag.js).
     await cdp.eval("window.stood_ = ['', 0]")
-    await waitFor(`(() => { const e = document.querySelector(${JSON.stringify(selector)}), r = e?.getBoundingClientRect(), at = r?.width ? [r.x, r.y, r.width, r.height].join() : '', now = performance.now()
+    const still = await waitFor(`(() => { const e = document.querySelector(${JSON.stringify(selector)}), r = e?.getBoundingClientRect(), at = r?.width ? [r.x, r.y, r.width, r.height].join() : '', now = performance.now()
       if (!at || at !== stood_[0]) stood_ = [at, now]; return !!at && now - stood_[1] > (e.closest('[data-r=list]') ? 600 : 80) })()`)
     const point = await cdp.eval(`(() => {
       const e = document.querySelector(${JSON.stringify(selector)})
       if (!e?.offsetWidth) throw Error('Missing visible control: ' + ${JSON.stringify(selector)})
+      if (!${still}) throw Error('Never stands still: ' + ${JSON.stringify(selector)})
       e.scrollIntoView({block:'nearest', behavior:'instant'})
       const r = e.getBoundingClientRect()
       return {x:r.x + r.width / 2, y:r.y + r.height / 2}
@@ -1094,7 +1095,7 @@ const SUITES = {
       if (!await fresh()) return {ok:false, reason:'No other new thread', got}
       await pause(1000); await cdp.eval("void bloodCode.event('menus-run-on', 'env-e2e-two', '')"); await waitFor(on('env-e2e-two'))
       // The list of the machine it left comes once more, without what was started there. A press just before that is drawn hits a row that moves away.
-      await write('Fold a crane'); await waitFor(`!document.querySelector('[data-r=list]').innerText.includes('Fold a lamp')`); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
+      await write('Fold a crane'); got.gone = await waitFor(`!document.querySelector('[data-r=list]').innerText.includes('Fold a lamp')`); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
       two.proc.kill('SIGTERM'); await pause(500); await click(row)
       got.away = await waitFor(shows('Could not open draft')) && await waitFor(shows('Second is not connected.')) && await cdp.eval(`${on('env-e2e-local')} && location.pathname.includes('e2e-thread-main') && !!document.querySelector('${row}')`); await cdp.screenshot('lost-seat-away')
       return {ok:Object.values(got).every(Boolean), ...got}
@@ -1543,7 +1544,7 @@ const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length 
 const ALONE = new Set(['bootDrop'])
 // --share 2/3 is the second of three shares, for a machine of its own. The long ones are dealt out first, and what runs alone goes to the last share.
 const [share, shares] = arg('--share', '1/1').split('/').map(Number)
-if (!(share >= 1 && share <= shares)) throw new Error('Which share? Like 2/3.')
+if (!(Number.isInteger(share) && Number.isInteger(shares) && share >= 1 && share <= shares)) throw new Error('Which share? Like 2/3.')
 const dealt = [...wanted.filter(n => !ALONE.has(n)).sort((a, b) => rank(a) - rank(b)), ...wanted.filter(n => ALONE.has(n))]
 const names = shares === 1 ? wanted : dealt.filter((n, i) => (ALONE.has(n) ? shares : i % shares + 1) === share)
 // A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
