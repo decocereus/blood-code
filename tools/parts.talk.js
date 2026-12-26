@@ -1,11 +1,10 @@
 // Pieces of T3's conversation: questions, plans, queued messages, files and pictures, cards and the minimap.
 const one = (q, n = 0) => (d) => d.querySelectorAll(q)[n]
-const banner = '[data-slot=composer-banner-attachment]', key = ['self', 'attr:data-k', 'key']
+const key = ['self', 'attr:data-k', 'key']
 const mark = (name) => { const e = document.createElement('i'); e.dataset.hole = name; return e }, hole = (name) => [`[data-hole=${name}]`, 'outer', name]
 const button = (label) => one(`button[aria-label^="${label}"]`)
 export const parts = [
   { name: 'talk_ask_panel', from: 'talk-ask.html', find: one('[data-slot=collapsible-panel]'), drop: ['[data-slot=scroll-area-scrollbar]'], set: [['self', 'style', '--collapsible-panel-height: auto;'], ['[data-slot=scroll-area-viewport]', 'style', 'overflow: auto;']], holes: [['.chat-markdown', 'html', 'question'], ['[role=group]', 'html', 'options']] },
-  { name: 'talk_ask_toggle', from: 'talk-ask.html', find: one('[data-slot=composer-banner-actions] [data-slot=button]'), holes: [['svg', 'outer', 'icon']] },
   { name: 'talk_ask_count', from: 'talk-ask.html', find: one('[data-slot=composer-banner-actions] > span'), holes: [['self', 'text', 'count']] },
   ...[['talk_check', 'talk-ask.html'], ['talk_radio', 'talk-one.html']].map(([name, from]) => ({ name, from, find: one('[data-pending-user-input-options] [role=group] > div'), set: [['button', 'data-act', 'talk-pick']], holes: [['self', 'attr:data-k', 'id'], ['button', 'attr:data-id', 'id'], ['button', 'attr:aria-pressed', 'on'], ['button', 'class+:text-foreground/70 hover:bg-muted/30|', 'tone'], ['button > span:first-child', 'html', 'mark'], ['button > div', 'html', 'words'], ['button > span:last-child', 'html', 'badge']] })),
   { name: 'talk_check_off', from: 'talk-picked.html', find: one('[role=group] [data-slot=checkbox][data-unchecked]'), holes: [] },
