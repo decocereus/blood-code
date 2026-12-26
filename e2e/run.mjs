@@ -136,7 +136,7 @@ class CDP {
         this.pending.delete(m.id)
         if (m.error) rej(new Error(m.error.message)); else res(m.result)
       } else if (m.method === 'Runtime.bindingCalled') { addCalls(Buffer.from(m.params.payload, 'base64'))
-      } else if (m.method === 'Fetch.requestPaused') { setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }).catch(() => { }), 300)
+      } else if (m.method === 'Fetch.requestPaused') { setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }).catch(() => { }), this.late ?? 300)
       } else if (m.method === 'Runtime.exceptionThrown') {
         this.pageErrors.push(m.params?.exceptionDetails?.exception?.description ?? m.params?.exceptionDetails?.text ?? 'exception')
       } else if (m.method === 'Console.messageAdded' && m.params?.message?.level === 'error') {
@@ -1237,8 +1237,29 @@ const SUITES = {
       const there = await starts(two.url), here = await starts(baseUrl)
       await pause(1500); await click('[data-input=draft]'); await press('Enter'); await pause(500)
       got.goes = await starts(two.url) === there + 1 && await starts(baseUrl) === here
+      // Written on the first machine and loaded again on the other, whose list is there before what was kept is read: that one can send at once, and the draft waits for its own.
+      const last = async url => (await (await fetch(url + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').at(-1)?.payload
+      await click(main); await waitFor(on('env-e2e-local')); await pause(500)
+      if (!await fresh()) return {ok:false, reason:'No new thread to load again', ...got}
+      await write('Fold a lamp'); await pause(500)
+      await cdp.eval("localStorage.setItem('blood:machine', 'env-e2e-two')")
+      const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const get = Storage.prototype.getItem; Storage.prototype.getItem = function (k) { if (k === 'blood:unsent') window.listFirst = !!window.listSeen; return get.call(this, k) }
+        const Old = WebSocket; window.WebSocket = class extends Old { constructor(...a) { super(...a); this.addEventListener('message', e => { if (String(e.data).includes('proj-second')) setTimeout(() => { window.listSeen = true }, 200) }) } } }`})
+      cdp.late = 2500; await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/menus_keep.js*'}]})
+      await cdp.goto(baseUrl)
+      got.waits = await waitFor(`${on('env-e2e-two')} && !!document.querySelector('${row}')?.innerText.includes('Fold a lamp') && ${said('')}`)
+      got.late = !!await cdp.eval('window.listFirst'); await cdp.screenshot('lost-seat-reload')
+      await cdp.send('Fetch.disable'); delete cdp.late; await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier})
+      const two1 = await starts(two.url), one1 = await starts(baseUrl)
+      await write('Paint a gull'); await press('Enter'); await pause(500)
+      got.atOnce = await starts(two.url) === two1 + 1 && await starts(baseUrl) === one1 && (await last(two.url)).projectId === 'proj-second'
+      await pause(1500); await click(row); got.home = await waitFor(`${on('env-e2e-local')} && ${said('Fold a lamp')}`); await pause(1500)
+      await click('[data-input=draft]'); await press('Enter'); await pause(500)
+      const own = await last(baseUrl)
+      got.itsOwn = await starts(baseUrl) === one1 + 1 && own.initialMessage?.text === 'Fold a lamp' && own.projectId !== 'proj-second'
       // With that machine away it stays in the list, and the reader is told.
       if (!await fresh()) return {ok:false, reason:'No other new thread', got}
+      await pause(1000); await cdp.eval("void bloodCode.event('menus-run-on', 'env-e2e-two', '')"); await waitFor(on('env-e2e-two'))
       await write('Fold a crane'); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
       two.proc.kill('SIGTERM'); await pause(500); await click(row)
       got.away = await waitFor(shows('Could not open draft')) && await waitFor(shows('Second is not connected.')) && await cdp.eval(`${on('env-e2e-local')} && location.pathname.includes('e2e-thread-main') && !!document.querySelector('${row}')`); await cdp.screenshot('lost-seat-away')
