@@ -373,7 +373,7 @@ async function inspectCurrentThread(cdp) {
     const features = {
       threadChips: rowsRoot ? rowsRoot.querySelectorAll('[data-act="talk-thread-link"], [data-slot="context-chip"]').length : 0,
       codeBlocks: rowsRoot ? rowsRoot.querySelectorAll('pre').length : 0,
-      toolRows: rowsRoot ? rowsRoot.querySelectorAll('[data-act="fold-tool"], [data-act="fold-turn"]').length : 0,
+      toolRows: rowsRoot ? rowsRoot.querySelectorAll('[data-act="talk-open"], [data-act="fold-turn"]').length : 0,
       errorCards: rowsRoot ? rowsRoot.querySelectorAll('[data-kind="error"], .text-destructive').length : 0,
     };
     return {
