@@ -31,8 +31,12 @@ if [ -z "$FRESH" ] && [ -f "$kept/blood-code.wasm" ]; then
   touch "$kept"; cp "$kept"/* "$out/.new/"
 else
   blood ${DB:+--db "$DB"} build blood-code --release --opt "$opt" --lto "$lto" --emit cdylib --target wasm32-unknown-unknown -o "$out/.new/blood-code.wasm" "$@"
+  # The ride into Blood Mode is a program of its own, fetched only when it plays.
+  new="$(cd "$out/.new" && pwd)" ride_cc="$(pwd)/tools/ride-cc.sh"
+  case "$DB" in /*) ride_db="$DB-ride" ;; *) ride_db="$(pwd)/${DB:-.db}-ride" ;; esac
+  (cd ride && RIDE_CC="$BLOOD_CC" BLOOD_CC="$ride_cc" BLOOD_CODE_NAMES= blood --db "$ride_db" build blood-ride --release --opt 3 --emit cdylib --target wasm32-unknown-unknown -o "$new/ride.wasm")
   if [ -n "$BLOOD_CODE_NAMES" ] && [ -z "$WHOLE" ]; then node tools/split.mjs "$out/.new"; fi
-  for f in "$out"/.new/blood-code*.wasm; do
+  for f in "$out"/.new/blood-code*.wasm "$out/.new/ride.wasm"; do
     if command -v brotli >/dev/null 2>&1; then pack brotli -f -q 9 -k "$f"; fi
     if command -v gzip >/dev/null 2>&1; then pack gzip -f -9 -k "$f"; fi
   done
@@ -48,7 +52,7 @@ packed
 # Not when someone changed the source while the compiler was reading it: nobody can say what this program was made of.
 if { [ ! -f "$kept/blood-code.wasm" ] || [ -n "$FRESH" ]; } && [ "$(name "$@")" = "$key" ]; then
   half=".out/.program/.$key.$$"; mkdir -p "$half"
-  cp "$out"/.new/blood-code*.wasm* "$half/"; [ ! -f "$out/.new/blood-icons.txt.br" ] || cp "$out/.new/blood-icons.txt.br" "$half/"
+  cp "$out"/.new/blood-code*.wasm* "$out"/.new/ride.wasm* "$half/"; [ ! -f "$out/.new/blood-icons.txt.br" ] || cp "$out/.new/blood-icons.txt.br" "$half/"
   rm -rf "$kept"; mv "$half" "$kept"
   ls -t .out/.program | tail -n +4 | while read -r old; do rm -rf ".out/.program/${old:?}"; done
 fi
