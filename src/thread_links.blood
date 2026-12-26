@@ -158,20 +158,11 @@ priv fn App.env_saved(s: App, env: str) -> bool {
 }
 
 /// True when `id` is already loaded in `s.threads` OR in a connected remote tether's thread list for `env`.
-pub fn App.thread_known_in(s: App, env: str, id: str) -> bool {
-    if id.is_empty() { return false }
-    if s.thread_at_in(env, id) != std.u64.MAX { return true }
-    if !env.is_empty() && !s.is_here(env) {
-        let host = s.host_for_env(env)
-        let k = if host.is_empty() { std.u64.MAX } else { s.link_of(host) }
-        if k != std.u64.MAX && s.fleet.links[k].thread_at(id) != std.u64.MAX { return true }
-    }
-    false
-}
+pub fn App.thread_known_in(s: App, env: str, id: str) -> bool { !id.is_empty() && s.thread_info_in(env, id).0 }
 
 /// Environment-scoped thread lookup returning `(found, title, project_id)` across `s.threads` and connected remote tethers
 /// (so colliding remote IDs deduplicated by `far_mirror` still resolve accurately).
-priv fn App.thread_info_in(s: App, env: str, id: str) -> (bool, str, str) {
+pub fn App.thread_info_in(s: App, env: str, id: str) -> (bool, str, str) {
     let i = s.thread_at_in(env, id)
     if i != std.u64.MAX { return (true, s.threads[i].title.clone(), s.threads[i].project.clone()) }
     if !env.is_empty() && !s.is_here(env) {
@@ -369,12 +360,7 @@ priv fn fence_close_at(rest: view str, ch: u8, min_len: u64) -> bool {
     cnt >= min_len && rest[cnt..rest.len()].trim_view().is_empty()
 }
 
-priv fn in_ranges(ranges: Vec<(u64, u64)>, pos: u64) -> bool {
-    for (s, e) in ranges {
-        if pos >= s && pos < e { return true }
-    }
-    false
-}
+priv fn in_ranges(ranges: Vec<(u64, u64)>, pos: u64) -> bool { range_end_at(ranges, pos) > pos }
 
 priv fn range_end_at(ranges: Vec<(u64, u64)>, pos: u64) -> u64 {
     for (s, e) in ranges {
@@ -424,16 +410,7 @@ priv fn ref_parse_title_eol(b: [u8], pos: u64, depth: u64) -> Option<u64> {
         if c == '\\' && i + 1 < n { i += 2; continue }
         if c == close { i += 1; closed = true; break }
         if open == '(' && c == '(' { return .None }
-        if c == '\n' {
-            let k = i + 1
-            let q: u64 = 0
-            while q < depth {
-                while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
-                if k < n && b[k] == '>' { q += 1; k += 1 } else { break }
-            }
-            while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
-            if k < n && b[k] == '\n' { return .None }
-        }
+        if c == '\n' && !ref_skip_ws_opt_nl(b, i, depth).1 { return .None }
         i += 1
     }
     if !closed { return .None }
@@ -458,14 +435,7 @@ priv fn match_ref_def_end(b: [u8], start: u64, depth: u64) -> Option<u64> {
         if c == '[' { return .None }
         if c == ']' { break }
         if c == '\n' {
-            let k = i + 1
-            let q: u64 = 0
-            while q < depth {
-                while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
-                if k < n && b[k] == '>' { q += 1; k += 1 } else { break }
-            }
-            while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
-            if k < n && b[k] == '\n' { return .None }
+            if !ref_skip_ws_opt_nl(b, i, depth).1 { return .None }
             i += 1; chars += 1; continue
         }
         if c != ' ' && c != '\t' && c != '\r' { has_non_ws = true }
@@ -662,25 +632,6 @@ pub fn markdown_excluded_ranges(text: str) -> Vec<(u64, u64)> {
     out
 }
 
-priv fn extract_href_attr(tag_html: str) -> str {
-    let at = tag_html.find(" href=\"") ?? return ""
-    let start = at + 7
-    let end = tag_html.find_from("\"", start) ?? return ""
-    unescape(tag_html[start..end].clone())
-}
-
-priv fn plain_between_tags(t: str) -> str {
-    let out = ""
-    let at: u64 = 0
-    while at < t.len() {
-        let lt = t.find_from("<", at) ?? t.len()
-        out.push(t[at..lt])
-        if lt >= t.len() { break }
-        at = (t.find_from(">", lt) ?? t.len() - 1) + 1
-    }
-    unescape(out)
-}
-
 priv fn is_url_stop(c: u8) -> bool {
     c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '<' || c == '>' || c == '"' || c == '\''
 }
@@ -693,6 +644,16 @@ priv fn is_url_lead_bad(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '%' || c == '/' || c == '?' || c == '#' || c == '=' || c == '&' || c == '@' || c == '+' || c == '-'
 }
 
+/// Where the next thread address starts at or after `at`, or the length of the text.
+priv fn next_thread_url(text: str, origin: str, at: u64) -> u64 {
+    let hit = text.len()
+    for pfx in [HOSTED_THREAD_PREFIX, V2_THREAD_PREFIX, V1_THREAD_PREFIX, origin.clone()] {
+        let k = if pfx.is_empty() { hit } else { text.find_from(pfx, at) ?? hit }
+        if k < hit { hit = k }
+    }
+    hit
+}
+
 priv fn App.replace_bare_thread_urls(s: App, text: str, origin: str) -> str {
     if !text.contains(HOSTED_THREAD_PREFIX) && !text.contains("t3-thread://v") && (origin.is_empty() || !text.contains(origin)) { return text.clone() }
     let out = std.bytes.Bytes.with_capacity(text.len() + 64)
@@ -700,15 +661,7 @@ priv fn App.replace_bare_thread_urls(s: App, text: str, origin: str) -> str {
     let done: u64 = 0
     let n = text.len()
     while at < n {
-        let hit = n
-        for pfx in [HOSTED_THREAD_PREFIX, V2_THREAD_PREFIX, V1_THREAD_PREFIX] {
-            let k = text.find_from(pfx, at) ?? n
-            if k < hit { hit = k }
-        }
-        if !origin.is_empty() {
-            let k = text.find_from(origin, at) ?? n
-            if k < hit { hit = k }
-        }
+        let hit = next_thread_url(text, origin, at)
         if hit >= n { break }
         if hit > 0 && is_url_lead_bad(text.byte(hit - 1)) { at = hit + 1; continue }
         let end = hit
@@ -822,11 +775,11 @@ pub fn App.thread_links_in(s: App, html: str) -> str {
         while k < gt && ((html.byte(k) >= 'a' && html.byte(k) <= 'z') || (html.byte(k) >= 'A' && html.byte(k) <= 'Z') || (html.byte(k) >= '0' && html.byte(k) <= '9') || html.byte(k) == '-') { k += 1 }
         let tag = lower(html[head..k].clone())
         if !close && tag == "a" && shut == 0 && in_a == 0 {
-            let href = extract_href_attr(html[lt..gt + 1].clone())
+            let href = unescape(attr_of(html[lt..gt + 1].clone(), "href"))
             if parse_thread_href(href, origin) is .Some(link) {
                 let end_a = html.find_from("</a>", gt + 1) ?? n
                 if end_a < n {
-                    let written = plain_between_tags(html[gt + 1..end_a].clone())
+                    let written = unescape(words_between(html[gt + 1..end_a]))
                     out.push_str(s.v_thread_link_chip(link, written))
                     at = end_a + 4
                     continue
@@ -1036,10 +989,6 @@ pub fn App.thread_links_drop_env(mut s: App, env_or_host: str) {
 
 /// Requests `orchestration.getThreadLinkMetadata` for an unknown reachable thread (including optional decoded fallback ID
 /// for custom-scheme `t3-thread://` links). Enforces per-target retry backoff and a bounded retry cap on transient failure.
-pub fn App.thread_link_fetch(mut s: App, env: str, thread: str) {
-    s.thread_link_fetch_pair(env, thread, "")
-}
-
 pub fn App.thread_link_fetch_pair(mut s: App, env: str, thread: str, alt_thread: str) {
     if thread.is_empty() || s.lost || s.shell == 0 { return }
     let eff = if env.is_empty() { s.menus.place.clone() } else { env.clone() }
@@ -1081,15 +1030,7 @@ pub fn App.thread_links_want(mut s: App) {
         while at < n {
             let skip = range_end_at(excluded, at)
             if skip > at { at = skip; continue }
-            let hit = n
-            for pfx in [HOSTED_THREAD_PREFIX, V2_THREAD_PREFIX, V1_THREAD_PREFIX] {
-                let k = owned.find_from(pfx, at) ?? n
-                if k < hit { hit = k }
-            }
-            if !origin.is_empty() {
-                let k = owned.find_from(origin, at) ?? n
-                if k < hit { hit = k }
-            }
+            let hit = next_thread_url(owned, origin, at)
             if hit >= n { break }
             if in_ranges(excluded, hit) { at = range_end_at(excluded, hit); continue }
             let end = hit
@@ -1150,15 +1091,12 @@ pub fn App.thread_links_invalidate(mut s: App, tid: str) {
     }
 }
 
-/// Refreshes any live AND boxed composer thread context records & matching ProseMirror atom chips when metadata or target title updates,
-/// updating `threadId` to `canonical_tid` when a decoded candidate matched, without touching literal code blocks or disturbing focus/selection.
-priv fn App.thread_links_refresh_composer(mut s: App, env: str, match_tid: str, canonical_tid: str, title: str) {
-    let clean = clean_thread_label(title)
-    let target_tid = if canonical_tid.is_empty() { match_tid.clone() } else { canonical_tid.clone() }
-    let changed_cids: Vec<(str, str)> = []
-    let any_ref_changed = false
-    for i in 0..s.menus.fill.refs.len() {
-        let r = s.menus.fill.refs[i].clone()
+/// Gives the references to a thread its ID and title. Returns whether any changed, and the old and new link of those with another label.
+priv fn App.refs_retitled(s: App, mut refs: Vec<str>, env: str, match_tid: str, target_tid: str, clean: str) -> (bool, Vec<(str, str)>) {
+    let changed = false
+    let links: Vec<(str, str)> = []
+    for i in 0..refs.len() {
+        let r = refs[i].clone()
         if field(r, "kind") != "thread" { continue }
         let rtid = field(r, "threadId")
         if rtid != match_tid && rtid != target_tid { continue }
@@ -1166,19 +1104,26 @@ priv fn App.thread_links_refresh_composer(mut s: App, env: str, match_tid: str, 
         if !env.is_empty() && !renv.is_empty() && renv != env && !(s.is_here(env) && s.is_here(renv)) { continue }
         let old_label = field(r, "label")
         let cid = field(r, "contextId")
-        let tid_changed = rtid != target_tid
-        if old_label == clean && !tid_changed { continue }
-        let updated = json_put(json_put(json_put(r, "threadId", quote(target_tid)), "label", quote(clean)), "title", quote(clean))
-        s.menus.fill.refs[i] = updated
-        any_ref_changed = true
-        if old_label != clean { changed_cids.push((cid, old_label)) }
+        if old_label == clean && rtid == target_tid { continue }
+        refs[i] = json_put(json_put(json_put(r, "threadId", quote(target_tid)), "label", quote(clean)), "title", quote(clean))
+        changed = true
+        if old_label != clean { links.push(("[$old_label](t3-context://v1/thread/$cid)", "[$clean](t3-context://v1/thread/$cid)")) }
     }
-    if !changed_cids.is_empty() {
+    (changed, links)
+}
+
+/// Refreshes any live AND boxed composer thread context records & matching ProseMirror atom chips when metadata or target title updates,
+/// updating `threadId` to `canonical_tid` when a decoded candidate matched, without touching literal code blocks or disturbing focus/selection.
+priv fn App.thread_links_refresh_composer(mut s: App, env: str, match_tid: str, canonical_tid: str, title: str) {
+    let clean = clean_thread_label(title)
+    let target_tid = if canonical_tid.is_empty() { match_tid.clone() } else { canonical_tid.clone() }
+    let refs = std.mem.replace(mut s.menus.fill.refs, [])
+    let (any_ref_changed, links) = s.refs_retitled(mut refs, env, match_tid, target_tid, clean)
+    s.menus.fill.refs = move refs
+    if !links.is_empty() {
         let next_draft = s.draft.clone()
         let draft_changed = false
-        for (cid, old_label) in changed_cids {
-            let old_tok = "[$old_label](t3-context://v1/thread/$cid)"
-            let new_tok = "[$clean](t3-context://v1/thread/$cid)"
+        for (old_tok, new_tok) in links {
             let (replaced, did) = replace_outside_code(next_draft, old_tok, new_tok)
             if did {
                 next_draft = replaced
@@ -1194,25 +1139,9 @@ priv fn App.thread_links_refresh_composer(mut s: App, env: str, match_tid: str, 
     let box_keys: Vec<str> = [k.clone() for k in s.menus.aid.boxes.keys()]
     for bk in box_keys {
         let .Some(b) = s.menus.aid.boxes.remove(bk) else { continue }
-        let box_cids: Vec<(str, str)> = []
-        for i in 0..b.refs.len() {
-            let r = b.refs[i].clone()
-            if field(r, "kind") != "thread" { continue }
-            let rtid = field(r, "threadId")
-            if rtid != match_tid && rtid != target_tid { continue }
-            let renv = field(r, "environmentId")
-            if !env.is_empty() && !renv.is_empty() && renv != env && !(s.is_here(env) && s.is_here(renv)) { continue }
-            let old_label = field(r, "label")
-            let cid = field(r, "contextId")
-            let tid_changed = rtid != target_tid
-            if old_label == clean && !tid_changed { continue }
-            b.refs[i] = json_put(json_put(json_put(r, "threadId", quote(target_tid)), "label", quote(clean)), "title", quote(clean))
-            any_ref_changed = true
-            if old_label != clean { box_cids.push((cid, old_label)) }
-        }
-        for (cid, old_label) in box_cids {
-            let old_tok = "[$old_label](t3-context://v1/thread/$cid)"
-            let new_tok = "[$clean](t3-context://v1/thread/$cid)"
+        let (hit, links) = s.refs_retitled(mut b.refs, env, match_tid, target_tid, clean)
+        if hit { any_ref_changed = true }
+        for (old_tok, new_tok) in links {
             let (replaced, did) = replace_outside_code(b.draft, old_tok, new_tok)
             if did { b.draft = replaced }
         }
@@ -1227,10 +1156,7 @@ priv fn App.thread_links_refresh_composer(mut s: App, env: str, match_tid: str, 
 /// `ok == true` caches matched canonical metadata (marking an unmatched written ID absent so `resolve_thread_link` uses the canonical decoded ID)
 /// and settles absence only when no candidate matched.
 pub fn App.thread_links_heard(mut s: App, meta_key: str, raw: str, ok: bool) {
-    let parts = meta_key.split("\t")
-    let env = if parts.len() > 0 { parts[0].clone() } else { "" }
-    let asked_tid = if parts.len() > 1 { parts[1].clone() } else { "" }
-    let alt_tid = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let (env, asked_tid, alt_tid) = (field_of(meta_key, 0), field_of(meta_key, 1), field_of(meta_key, 2))
     let key = "$env/$asked_tid"
     s.talk.names.tasked.retain { k => k != key }
     if !ok {

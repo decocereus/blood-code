@@ -172,7 +172,7 @@ pub fn App.compact_tokens(s: App) -> i64 {
     let u: view Usage = s.living.usage
     let t = s.thread_at(s.open)
     if t == std.u64.MAX || s.living.thread != s.open || u.used < 200000 || s.lost || s.menus.fill.fresh || s.talk.held || s.hands_over() is .Some(_) { return -1 }
-    if !s.threads[t].run.is_empty() || !s.running().is_empty() || s.asking() || s.waiting() { return -1 }
+    if !s.threads[t].run.is_empty() || !s.running().is_empty() || s.asking() || s.waiting_on() is .Some(_) { return -1 }
     let pick = s.pick_now()
     let i = s.agent_at(pick.agent)
     if i == std.u64.MAX || s.menus.agents[i].driver != "claudeAgent" || pick.agent != s.threads[t].agent { return -1 }
@@ -191,8 +191,6 @@ priv fn App.idle_mode(s: App, agent: str) -> str {
     let old = s.set_raw("s:compactIdleThreads")
     if old == "true" { "beforeCacheExpires" } else if old.starts_with("\"") { unquoted(old) } else { "onReturn" }
 }
-
-priv fn App.waiting(s: App) -> bool { for i in s.items { if i.kind == "approval_request" && (i.status == "waiting" || i.status == "pending") { return true } }; false }
 
 // Sending to a thread
 
@@ -248,7 +246,7 @@ pub fn App.comp_ended(mut s: App, kind: str, why: str) -> bool {
     if !kind.starts_with("comp:") { return false }
     if kind == "comp:life" { return true }
     if kind == "comp:life-open" { s.work_tell("Unable to open keybindings file\n${if why.is_empty() { "Unknown error opening file." } else { why }}", "error"); return true }
-    if s.kids_ended(kind, why) || s.lay_heard(kind, false, why) || s.ref_heard(kind, false, why) || s.clones_heard(kind, false, why) { return true }
+    if s.kids_ended(kind, why) || s.lay_heard(kind, false, why) || s.ref_heard(kind, false, why) || s.clones_heard(kind, why) { return true }
     if kind.starts_with("comp:report:") { s.report_ended(kind[12..kind.len()].clone(), "failed", why); return true }
     if kind.starts_with("comp:folder:") { s.drift_seen(kind[12..kind.len()].clone(), ""); return true }
     if kind.starts_with("comp:bars:") { return true }
@@ -299,7 +297,7 @@ priv fn App.comp_back(mut s: App, id: str, why: str, unsure: bool) {
     for i in 0..s.comp.out.len() { if s.comp.out[i].id == id { at = i } }
     if at == std.u64.MAX { return }
     let o = s.comp.out.remove(at) ?? return
-    s.queue_back(o.id)
+    s.sent_drop([o.id.clone()])
     let title = if unsure { "Message may not have been sent" } else { "Message not sent" }
     let because = if why.is_empty() { "The server refused that." } else { why.clone() }
     let okey = o.box_key.clone()
@@ -307,11 +305,7 @@ priv fn App.comp_back(mut s: App, id: str, why: str, unsure: bool) {
     if same_box && s.nothing() && s.talk.editing.is_empty() {
         s.follow_note()
         s.follow_back(okey)
-        s.menus.held = o.held.clone()
-        s.menus.fill.refs = o.refs.clone()
-        s.draft = reply_off(o.text)
-        let html = s.draft_html(s.draft)
-        s.dom.tell('J', "draft-chips", html)
+        s.box_wear(Box { draft: reply_off(o.text), held: o.held.clone(), refs: o.refs.clone() })
         s.work_tell("$title\n$because", "error")
         return
     }
@@ -354,7 +348,7 @@ pub fn App.comp_event(mut s: App, name: str, id: str, value: str) -> bool {
         "comp-unreply" => { s.reply_drop(); s.menus.focus = "draft" },
         "comp-past-drawn" => s.past_drawn(),
         "comp-paste" => { let n = value.parse_i64() ?? 0; s.paste_take(id, n) },
-        "comp-pasted" => s.work_tell("Large paste attached as $id\n${size_name(value.parse_i64() ?? 0)} · Use ⌘⇧V to keep a large paste inline.", "info"),
+        "comp-pasted" => s.work_tell("Large paste attached as $id\n${size_text(value.parse_i64() ?? 0)} · Use ⌘⇧V to keep a large paste inline.", "info"),
         _ => { return false },
     }
     true
@@ -389,7 +383,7 @@ pub fn n_button(act: str, id: str, label: str) -> str {
 }
 
 pub fn n_banner(n: Notice, free: bool) -> str {
-    let off = if n.off.is_empty() { "" } else { "<button type=\"button\" class=\"$A_ONE\" data-slot=\"button\" data-act=\"${esc(n.off)}\" data-id=\"${esc(n.key)}\" aria-label=\"${esc(n.off_said)}\">${icon("x", "size-3.5")}</button>" }
+    let off = if n.off.is_empty() { "" } else { "<button type=\"button\" class=\"${esc(css("ghost:icon-xs"))}\" data-slot=\"button\" data-act=\"${esc(n.off)}\" data-id=\"${esc(n.key)}\" aria-label=\"${esc(n.off_said)}\">${icon("x", "size-3.5")}</button>" }
     let acts = if n.acts.is_empty() && off.is_empty() { "" } else { "<span data-slot=\"composer-banner-actions\" class=\"${A_ACTS.replace(" flex-nowrap", " flex-wrap min-w-14 sm:min-w-12")}\">${n.acts}$off</span>" }
     let more = if n.more.is_empty() { "" } else { "${n_words(n.more, "w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only", n.title)}" }
     let role = if n.kind == "error" || n.kind == "warning" { " role=\"alert\"" } else { "" }
@@ -398,19 +392,12 @@ pub fn n_banner(n: Notice, free: bool) -> str {
     else { "<div data-slot=\"composer-banner-attachment\" data-composer-banner-stack=\"true\" data-k=\"n:${esc(n.key)}\" class=\"$A_ATT\">$card</div>" }
 }
 
-/// Those that stand nearest to the words.
-priv fn App.notices_near(s: App) -> Vec<Notice> {
-    let out: Vec<Notice> = []
-    if s.reply_notice() is .Some(n) { out.push(n) }
-    out
-}
-
 /// The notices of the open thread or of the new one, first to last.
 priv fn App.notices(s: App) -> Vec<Notice> {
     let out = s.notes()
     if s.ceiling_notice() is .Some(n) { out.push(n) }
     if s.fan_notice() is .Some(n) { out.push(n) }
-    if s.menus.fill.fresh && !s.waiting() { out.push(Notice { key: "fresh-session", kind: "default", icon: icon("eraser", ""), title: "Your next message starts a fresh session", more: "The agent won't see earlier messages in this thread.", acts: "", off: "comp-unfresh", off_said: "Keep the current session" }) }
+    if s.menus.fill.fresh && s.waiting_on() is .None { out.push(Notice { key: "fresh-session", kind: "default", icon: icon("eraser", ""), title: "Your next message starts a fresh session", more: "The agent won't see earlier messages in this thread.", acts: "", off: "comp-unfresh", off_said: "Keep the current session" }) }
     if s.menus.sending && !s.nothing() {
         let here = s.box_here()
         let n: u64 = 0
@@ -445,7 +432,7 @@ pub fn App.comp_paint(mut s: App) {
         if !new {
             let asks = s.asking()
             for n in list { if !asks || n.key == "held-composer-send" { cards.push(n_banner(n, false)) } }
-            if !asks { cards.push(limits); for n in s.notices_near() { cards.push(n_banner(n, false)) } }
+            if !asks { cards.push(limits); if s.reply_notice() is .Some(n) { cards.push(n_banner(n, false)) } }
         }
         cards.push(s.v_aloud())
         s.dom.paint("stack", "<div data-slot=\"composer-banner-attachment\" class=\"$N_DOCK\"><div class=\"$N_COLUMN\">$cards</div>${s.v_stash_badge()}</div>${s.v_stash_drawer()}")
@@ -475,19 +462,18 @@ const PASTE_MOST: i64 = 120000
 /// Decides what becomes of pasted text: `n` is its size in bytes, `about` "letters picked plain". The page asks before it
 /// lets the paste through and is told "file <name>", "no" or nothing.
 priv fn App.paste_take(mut s: App, about: str, n: i64) {
-    let parts: Vec<i64> = []
-    for p in about.split(" ") { parts.push(p.parse_i64() ?? 0) }
+    let parts = [p.parse_i64() ?? 0 for p in about.split(" ")]
     if parts.len() != 3 || parts[2] == 1 || n == 0 { return }
     let full = s.draft.len().to_i64() - parts[1] + parts[0] > PASTE_MOST
     if !full && n < 32768 { return }
-    let can = s.menus.held.len() < 100 && (!s.asking() || s.ask_takes_files())
+    let can = s.menus.held.len() < HELD_MOST && (!s.asking() || s.ask_takes_files())
     if !can {
         if !full { return }
         s.work_tell("Pasted text is too large for this message\nRemove some text or an attachment, then paste again.", "error")
         s.dom.tell('J', "comp-paste-is", "no")
         return
     }
-    if n > 52428800 {
+    if n > FILE_CAP {
         if !full { return }
         s.work_tell("Pasted text is too large to attach\nReduce the clipboard contents or save a smaller excerpt as a file.", "error")
         s.dom.tell('J', "comp-paste-is", "no")
