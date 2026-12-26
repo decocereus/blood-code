@@ -23,6 +23,8 @@ pub struct Fleet {
     /// What was just sent for an agent and when, and what the server said against it.
     sent: Map<str, str>, sent_at: Map<str, i64>, wrong: Map<str, str>
     writing: str, words: Map<str, str>
+    /// Replies that did not arrive and lie in `words` again, above what was typed since.
+    back: Map<str, str>
     /// Drafts left behind on a machine, by machine and thread. `led` is the thread last checked for one.
     left: Map<str, str>, led: str
     flow: Flow
@@ -35,7 +37,7 @@ pub struct Fleet {
 }
 
 pub fn Fleet.new() -> Fleet {
-    Fleet { ready: false, links: [], souls: [], nests: [], need: 0, html: "", side: "", shown: false, rest: false, wide: [], wishes: Map.new(), tales: Map.new(), picks: Map.new(), sent: Map.new(), sent_at: Map.new(), wrong: Map.new(), writing: "", words: Map.new(), left: Map.new(), led: "?", flow: Flow.new(), ambient: "", burn: Ledger.new(), fold: Fold.new(), told: 0, hush: false }
+    Fleet { ready: false, links: [], souls: [], nests: [], need: 0, html: "", side: "", shown: false, rest: false, wide: [], wishes: Map.new(), tales: Map.new(), picks: Map.new(), sent: Map.new(), sent_at: Map.new(), wrong: Map.new(), writing: "", words: Map.new(), back: Map.new(), left: Map.new(), led: "?", flow: Flow.new(), ambient: "", burn: Ledger.new(), fold: Fold.new(), told: 0, hush: false }
 }
 
 pub const FLEET_PAGE: str = "agents"
@@ -234,15 +236,54 @@ pub fn App.fleet_ask(mut s: App, link: u64, what: str, tag: str, payload: str) {
     s.link_send(link, frame)
 }
 
+/// Nothing can be read there now. What is not marked as asked is asked for when the machine is back.
+pub fn App.fleet_away(s: App, link: u64) -> bool { if link == std.u64.MAX { s.lost } else { s.fleet.links[link].tie != .Up } }
+
 /// One command about one agent. `note` is what the page says until the machine shows the change.
 priv fn App.fleet_do(mut s: App, key: str, kind: str, more: str, note: str) {
     let .Some(o) = s.soul(key) else { return }
+    // A reply travels with the name of its request, so `fleet_undone` has it.
+    let what = if kind == "message.dispatch" { "say:$key\n${(s.fleet.words.lookup(key) ?? "").trim()}" } else { "do:$key" }
+    let away = s.fleet_away(o.link)
+    if away { let name = s.machine_name(if o.link == std.u64.MAX { s.machine_id() } else { s.fleet.links[o.link].id.clone() }); s.fleet_undone("do:$key", "$name does not answer."); return }
     let t = s.soul_thread(o)
     let n = if o.link == std.u64.MAX { s.next } else { s.fleet.links[o.link].next }
     let id = "blood-code-${s.nonce}-fleet${if o.link == std.u64.MAX { "" } else { "${o.link}" }}-$n"
-    s.fleet_ask(o.link, "do:$key", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${quote(t.id)}$more}")
+    s.fleet_ask(o.link, what, "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"$id\",\"threadId\":${quote(t.id)}$more}")
     let _ = s.fleet.wrong.remove(key)
     if !note.is_empty() { s.fleet.sent.insert(key.clone(), note.clone()); s.fleet.sent_at.insert(key.clone(), s.now) }
+}
+
+/// What was sent about an agent was refused, or its connection went before the answer: `what` is "do:" and the agent, or "say:", the agent and a line with the reply.
+/// A reply lies in its field again, above what was typed since, and goes out only when the reader sends it.
+pub fn App.fleet_undone(mut s: App, what: str, why: str) {
+    let say = what.starts_with("say:")
+    let cut = if say { what.find("\n") ?? what.len() } else { what.len() }
+    let key: str = some_of(what, if say { 4 } else { 3 }, cut)
+    let _ = s.fleet.sent.remove(key)
+    let _ = s.fleet.sent_at.remove(key)
+    s.fleet.wrong.insert(key.clone(), why.clone())
+    if s.place() != FLEET_PAGE { s.say(why) }
+    if cut == what.len() { return }
+    let text: str = some_of(what, cut + 1, what.len())
+    let now = s.fleet.words.lookup(key) ?? ""
+    // One that came back before was sent before.
+    let had = s.fleet.back.lookup(key) ?? ""
+    let rest: str = if had.is_empty() || !now.starts_with(had) { now.clone() } else { now[had.len()..now.len()].clone() }
+    let top = if rest.len() == now.len() { text } else { "$had\n\n$text" }
+    let all = if rest.trim().is_empty() { top.clone() } else if rest.len() == now.len() { "$top\n\n$rest" } else { "$top$rest" }
+    s.fleet.words.insert(key.clone(), all.clone())
+    s.fleet.back.insert(key.clone(), top)
+    // Its field opens with it. One that is open gets the words here, since the browser keeps what was typed in it.
+    if s.fleet.writing == key { s.dom.tell('J', "fleetBack", "$key\n$all") } else if s.fleet.writing.is_empty() { s.fleet.writing = key }
+    s.fleet_keep()
+}
+
+/// The same for the machine in use. False when it was about something else.
+pub fn App.fleet_ended(mut s: App, kind: str, exit: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !kind.starts_with("fleet:do:") && !kind.starts_with("fleet:say:") { return false }
+    s.fleet_undone(after_prefix(kind, "fleet:"), link_refusal(exit)?)
+    true
 }
 
 /// An answer to something asked with `fleet_ask`.
@@ -342,7 +383,7 @@ priv fn App.far_message(mut s: App, k: u64, m: std.json.Cursor) fails { std.json
             if what.starts_with("add:") { s.add_told(what[4..what.len()].clone(), "", link_refusal(exit)?); return }
             if what.starts_with("row:") { s.say(link_refusal(exit)?); return }
             if what.starts_with("home:remove:") { s.project_stays(what[12..what.len()].clone(), link_refusal(exit)?); return }
-            if what.starts_with("do:") { let key = what[3..what.len()].clone(); let _ = s.fleet.sent.remove(key); s.fleet.wrong.insert(key, link_refusal(exit)?) }
+            if what.starts_with("do:") || what.starts_with("say:") { s.fleet_undone(what, link_refusal(exit)?); return }
             if what.starts_with("wish:") { let key = what[5..what.len()].clone(); if s.fleet.wishes.get_view(key) is .Some(w) { let r = w.request.clone(); s.fleet.wishes.insert(key, Wish { request: r, prompt: "", reason: "", questions: [], missing: true }) } }
         } else if exit.str_or("_tag", "")? == "Success" {
             if exit.opt_field("value")? is .Some(v) { if what.starts_with("talk:tlink:") { s.thread_links_heard(what[11..what.len()].clone(), std.text.from_utf8_lossy(v.raw()?), true) } else { s.fleet_told(what, v)? } }
@@ -410,7 +451,10 @@ priv fn App.fleet_reply(mut s: App, key: str) {
     if text.is_empty() { return }
     let n = if o.link == std.u64.MAX { s.next } else { s.fleet.links[o.link].next }
     s.fleet_do(key, "message.dispatch", ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":\"m-blood-code-${s.nonce}-fleet${if o.link == std.u64.MAX { "" } else { "${o.link}" }}-$n\",\"text\":${quote(text)},\"attachments\":[],\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}", "Sent")
+    // It did not even go out, so it stays where it is.
+    if s.fleet.wrong.contains(key) { return }
     let _ = s.fleet.words.remove(key)
+    let _ = s.fleet.back.remove(key)
     s.fleet.writing = ""
     s.fleet_keep()
 }
@@ -484,6 +528,8 @@ priv fn App.fleet_kept(mut s: App, raw: str) fails { std.json.Bad } {
     if raw.is_empty() { return }
     let c = std.json.Cursor.new(raw)
     while c.next_field()? is .Some(e) {
+        // They once lay together with what src/menus_keep.blood keeps, which is no text.
+        if !(e.value.kind()? is .Str) { continue }
         let key = std.json.decode<str>("\"${std.text.from_utf8_lossy(e.key_raw)}\"")?
         let v = e.value.as_str()?
         if key.starts_with("draft:") { s.fleet.left.insert(key[6..key.len()].clone(), v) } else if key.starts_with("reply:") { s.fleet.words.insert(key[6..key.len()].clone(), v) }
@@ -505,9 +551,9 @@ pub fn App.fleet_event(mut s: App, name: str, id: str, value: str) -> bool {
     for i in 0..s.fleet.links.len() { if s.fleet.links[i].id == id { link = i } }
     match name {
         "fleet-mute" => s.set_put("d:@fleetMuted", yes(!s.fleet_muted())),
-        "fleet-ready" => { s.fleet.ready = true; let _ = try { s.fleet_kept(value)?; true } catch { std.json.Bad { .. } => false } },
+        "fleet-ready" => { s.fleet.ready = true; let _ = try { s.fleet_kept(value)?; true } catch { std.json.Bad { .. } => false }; if id == "old" { s.fleet_keep() } },
         "fleet-try" => s.conn_far(id, "try", ""),
-        "fleet-up" => { if link != std.u64.MAX { s.conn_far(id, "up", ""); s.thread_links_drop_env(id.clone()); let f = s.fleet.links[link].up(s.now); s.link_send(link, f) } },
+        "fleet-up" => { if link != std.u64.MAX { s.far_keep(); s.conn_far(id, "up", ""); s.thread_links_drop_env(id.clone()); let f = s.fleet.links[link].up(s.now); s.link_send(link, f) } },
         "fleet-gone" => { if link != std.u64.MAX && s.fleet.links[link].tie != .Off { s.fleet.links[link].down(s.now); s.thread_links_drop_env(id.clone()); s.conn_far(id, "gone", value); s.conn_next(id, s.fleet.links[link].again); if (s.connect.all.get(id) ?? Conn.default()).phase == "blocked" { s.fleet.links[link].again = s.now + 300000 } } },
         "fleet-toggle" => { if s.place() == FLEET_PAGE && !is_window(s.kit.page) { s.page_off() } else { s.page_to(FLEET_PAGE) } },
         "fleet-open" => s.fleet_open(id),
@@ -617,7 +663,7 @@ priv fn App.fleet_wishes(mut s: App) {
         if s.soul_view(s.fleet.souls[i]).word.ask.is_empty() && !s.fleet.wishes.contains(key) { continue }
         let t = s.soul_thread(s.fleet.souls[i])
         let known = if s.fleet.wishes.get_view(key) is .Some(w) { w.request.clone() } else { "" }
-        if known == t.word.ask { continue }
+        if known == t.word.ask || (!t.word.ask.is_empty() && s.fleet_away(link)) { continue }
         let _ = s.fleet.sent.remove(key)
         let _ = s.fleet.picks.remove(key)
         if t.word.ask.is_empty() { let _ = s.fleet.wishes.remove(key); continue }
@@ -634,7 +680,7 @@ priv fn App.fleet_tales(mut s: App) {
     let asked: u64 = 0
     for i in 0..s.fleet.souls.len() {
         let set = s.fleet.souls[i].set
-        if set == 3 || asked >= 4 { continue }
+        if set == 3 || asked >= 4 || s.fleet_away(s.fleet.souls[i].link) { continue }
         let key = s.fleet.souls[i].key.clone()
         let t: view Thread = s.soul_view(s.fleet.souls[i])
         if (set == 0 && !t.request.is_empty()) || t.word.count == 0 { continue }

@@ -11,6 +11,9 @@ const distDir = resolve(arg('--dist', join(import.meta.dir, '..', 'dist')))
 const reqPort = Number(arg('--port', '0'))
 const envId = arg('--env-id', 'env-e2e-local')
 const label = arg('--label', 'E2E Local')
+// A machine beside the one that serves the page: it has one project of its own and no threads, and pages of other addresses may ask it.
+const second = args.includes('--second')
+const CORS = second ? { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' } : {}
 
 if (!existsSync(join(distDir, 'blood-code.wasm'))) {
   console.error(`Missing ${join(distDir, 'blood-code.wasm')}. Build dist first with tools/build.sh.`)
@@ -81,6 +84,8 @@ let crowd = 0, low = false, fault = null, files = []
 let groups = null
 const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
 const sockets = new Set()
+// Methods that get no answer, as when the connection goes while one is on its way.
+let mute = []
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
 // Threads that a first message made: the turn runs until /e2e/finish.
 const launched = new Map()
@@ -187,6 +192,8 @@ const server = Bun.serve({
   port: reqPort,
   fetch(req, srv) {
     const u = new URL(req.url)
+    if (second && req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS })
+    if (second && u.pathname === '/api/auth/websocket-ticket') return Response.json({ ticket: 'e2e' }, { headers: CORS })
     if (u.pathname === '/ws' || u.pathname === '/rpc') {
       if (srv.upgrade(req, { data: {} })) return undefined
       return new Response('upgrade failed', { status: 400 })
@@ -199,6 +206,8 @@ const server = Bun.serve({
     }
     if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/groups' && req.method === 'POST') return req.json().then(all => { groups = all; return Response.json({ ok: true }) })
+    if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/finish' && req.method === 'POST') {
@@ -208,7 +217,7 @@ const server = Bun.serve({
     // The late part of the program (tools/split.mjs): 'hold' keeps it back until it is told otherwise, 'gone' has no such file.
     if (u.pathname === '/e2e/rest' && req.method === 'POST') { rest = u.searchParams.get('is') ?? ''; for (const go of kept.splice(0)) go(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/health') {
-      return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, rpcCount: rpcLog.length })
+      return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, sockets: sockets.size, rpcCount: rpcLog.length })
     }
     if (u.pathname === '/e2e/log') {
       return Response.json({ rpcLog })
@@ -222,7 +231,7 @@ const server = Bun.serve({
         environmentId: envId, label, orchestrationProtocolVersion: 2,
         httpBaseUrl: u.origin, wsBaseUrl: u.origin.replace(/^http/, 'ws'),
         capabilities: { storageCleanupRun: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
-      })
+      }, { headers: CORS })
     }
     if (u.pathname === '/api/auth/session') {
       return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate'], auth: { policy: 'local', bootstrapMethods: [] } })
@@ -280,6 +289,7 @@ const server = Bun.serve({
       if (msg._tag !== 'Request') return
       const { id, tag, payload } = msg
       rpcLog.push({ id, tag, payload, at: Date.now() })
+      if (mute.includes(tag)) return
 
       switch (tag) {
         case 'orchestration.launchThread': {
@@ -297,7 +307,7 @@ const server = Bun.serve({
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId

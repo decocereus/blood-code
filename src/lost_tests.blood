@@ -1,0 +1,859 @@
+/// What a dropped connection leaves behind: nothing that was typed is lost, and nothing waits for an answer that cannot come.
+namespace blood_code
+
+/// The number of the newest request to the machine in use whose name starts so.
+priv fn lo_id(s: App, kind: str) -> str { lo_new(s.kit.asks, kind) }
+priv fn lo_far(s: App, kind: str) -> str { lo_new(s.fleet.links[0].asks, kind) }
+priv fn lo_new(asks: Map<str, str>, kind: str) -> str {
+    let (out, top) = ("", 0u64)
+    for (n, k) in asks.entries() { let at = n.parse_u64() ?? 0; if k.starts_with(kind) && at >= top { out = n.clone(); top = at } }
+    out
+}
+priv fn lo_ok(id: str, value: str) -> str { "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}" }
+priv fn lo_no(id: str, why: str) -> str { "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":${quote(why)}}}]}}" }
+/// The machine in use answers what was asked under this name.
+priv fn lo_says(mut s: App, kind: str, value: str) fails { std.json.Bad } { let id = lo_id(s, kind); assert "$kind $id" != "$kind "; s.frame(std.bytes.of_str(lo_ok(id, value)))? }
+
+/// The socket closes and a new one opens, as shell/main.js tells it.
+priv fn lo_drop(mut s: App) {
+    let me = s.machine_id()
+    s.event("conn-lost", me, "")
+    s.render()
+    s.tick(s.now + 5000, 330)
+    s.event("conn-up", me, "")
+    s.start("again")
+    s.render()
+}
+
+/// Only the first half of that: the connection is away.
+priv fn lo_away(mut s: App) {
+    let _ = told(mut s)
+    let me = s.machine_id()
+    s.event("conn-lost", me, "")
+    s.render()
+}
+
+/// Nothing is asked of a machine that is away.
+priv fn lo_quiet(out: str) -> bool { !out.contains("\"_tag\":\"Request\"") }
+
+/// The second half.
+priv fn lo_home(mut s: App) -> str {
+    s.tick(s.now + 5000, 330)
+    let _ = told(mut s)
+    let me = s.machine_id()
+    s.event("conn-up", me, "")
+    s.start("again")
+    s.render()
+    told(mut s)
+}
+
+/// A page of the client, with the hint about kept pages out of the way.
+priv fn lo_page(page: str) -> App fails { std.json.Bad } {
+    let s = client(thread("a", "10", ""))?
+    s.event("work-kept", "", "")
+    s.event("page", page, "")
+    s.render()
+    s
+}
+
+// A new thread
+
+priv fn lo_sent() -> App fails { std.json.Bad } {
+    let s = client(thread("a", "10", ""))?
+    s.event("new", "", "")
+    s.home = "p"
+    s.event("draft", "", "Fold a boat")
+    s.event("send", "", "")
+    assert s.launch > 0 && told(mut s).contains("orchestration.launchThread")
+    s
+}
+
+test "the words of a new thread come back when the connection drops, and are not sent by themselves" {
+    let s = lo_sent()?
+    lo_drop(mut s)
+    let out = told(mut s)
+    assert s.launch == 0 && !out.contains("orchestration.launchThread")
+    // The words themselves wait in shell/menus.js. The browser suite lostWork sees them in the message box again.
+    assert out.contains("undraft") && s.v_woe().contains(G_CUT)
+}
+
+test "the words of a new thread are back while the connection is still away, and only once" {
+    let s = lo_sent()?
+    lo_away(mut s)
+    let out = told(mut s)
+    assert s.launch == 0 && out.contains("undraft") && lo_quiet(out) && s.v_woe().contains(G_CUT)
+    assert !lo_home(mut s).contains("undraft")
+}
+
+test "a new thread that was starting waits as a draft after the reader moved to another machine" {
+    let s = two_seats()?
+    s.event("new", "", "")
+    s.home = "p1"
+    s.event("draft", "", "Fold a boat")
+    s.event("send", "", "")
+    assert s.launch > 0
+    s.sit("m2")
+    assert s.menus.unsent.list.len() == 1 && s.menus.unsent.list[0].home == "p1" && s.menus.unsent.list[0].words == "Fold a boat"
+    let id = s.menus.unsent.list[0].id.clone()
+    assert s.menus.aid.boxes.get_view("@$id") is .Some(b) && b.draft == "Fold a boat"
+    assert s.pages.work.said == "Could not start thread" && s.pages.work.said_do.2 == "Open draft"
+    // The list goes along the next time too.
+    s.event("fleet-up", "m1", "")
+    s.sit("m1")
+    assert s.menus.unsent.list.len() == 1
+}
+
+test "a new thread can be sent again after the connection dropped" {
+    let s = lo_sent()?
+    lo_drop(mut s)
+    let _ = told(mut s)
+    s.event("draft", "", "Fold a boat")
+    s.event("send", "", "")
+    let out = told(mut s)
+    assert !s.pages.work.said.contains("Still sending your previous message")
+    assert out.contains("orchestration.launchThread") && out.contains("Fold a boat")
+}
+
+test "a thread without a project can be started after the connection dropped" {
+    let s = client(thread("a", "10", ""))?
+    s.event("no-project", "", "")
+    assert told(mut s).contains("projects.ensureScratch")
+    lo_drop(mut s)
+    let _ = told(mut s)
+    s.event("no-project", "", "")
+    assert told(mut s).contains("projects.ensureScratch")
+}
+
+// Requests in general
+
+test "a request that holds nothing goes with its socket" {
+    let s = client(thread("a", "10", ""))?
+    let _ = s.ask("menus:some-list", "projects.list", "{}")
+    lo_drop(mut s)
+    assert lo_id(s, "menus:some-list").is_empty()
+}
+
+test "what asks for a change of a thread or its agent ends when the connection drops" {
+    let s = client(thread("a", "10", ""))?
+    s.event("comp-stand-again", "codex", "")
+    assert s.comp.asking == "codex"
+    s.comp.drift.saving = true
+    let _ = s.ask("comp:moved:project-directory:a", "threads.moveWorkspace", "{}")
+    s.menus.mv.busy = true
+    let _ = s.ask("menus:mv-away", "threadHandoff.start", "{}")
+    lo_away(mut s)
+    assert s.comp.asking.is_empty() && !s.comp.drift.saving && !s.menus.mv.busy && lo_quiet(told(mut s))
+}
+
+test "the edit of a queued message can be saved again after the connection dropped" {
+    let s = client(thread("a", "10", ""))?
+    s.event("open", "a", "")
+    s.comp.edits.push(QEdit { env: s.box_env_here(), thread: "a", run: "r", text: "", refs: 0, ups: [], saving: true, sent: "", steer: false })
+    let _ = s.ask("comp:edit:${s.box_env_here()}\ta\tr", "orchestration.dispatchCommand", "{}")
+    lo_away(mut s)
+    assert !s.comp.edits[0].saving && s.pages.work.said_more == G_CUT
+}
+
+test "a command about a thread of another machine fails when that machine goes away" {
+    let s = two_seats()?
+    s.act_send("Failed to settle thread", "thread.settle", "id-1", "c", "")
+    lo_far_drop(mut s)
+    assert s.pages.work.said == "Failed to settle thread" && s.pages.work.said_more == "Two does not answer."
+}
+
+// The open thread
+
+const LO_RUN: str = "{\"id\":\"r\",\"status\":\"failed\",\"workspacePreparation\":{\"type\":\"worktree\"}}"
+const LO_WOE: str = "{\"id\":\"e\",\"runId\":\"r\",\"type\":\"error\",\"ordinal\":2,\"status\":\"failed\",\"failure\":{\"code\":\"workspace_preparation_failed\",\"message\":\"no\"}}"
+const LO_KID: str = "{\"id\":\"k\",\"runId\":\"r\",\"type\":\"subagent\",\"ordinal\":2,\"status\":\"running\",\"subagentId\":\"s1\",\"title\":\"Helper\"}"
+
+/// Clicks something, loses the connection before the answer, and clicks it again.
+priv fn lo_twice(run: str, item: str, act: str, id: str, method: str) fails { std.json.Bad } {
+    let s = client("${thread("a", "10", "")},${thread("u", "11", ",\"lineage\":{\"relationshipToParent\":\"fork\",\"parentThreadId\":\"a\",\"sideChat\":true}")}")?
+    let shot = "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[$run],\"turnItems\":[$item]}}"
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", shot)))?
+    s.event(act, id, "")
+    assert "$act ${told(mut s).contains(method)}" == "$act true"
+    lo_drop(mut s)
+    s.frame(std.bytes.of_str(chunk("${s.sub}", shot)))?
+    let _ = told(mut s)
+    s.event(act, id, "")
+    assert "$act again ${told(mut s).contains(method)}" == "$act again true"
+}
+
+test "what was clicked in a thread can be clicked again after the connection dropped" {
+    lo_twice(LO_RUN, LO_WOE, "talk-setup-retry", "r", "prepared-run.retry")?
+    lo_twice("{\"id\":\"r\",\"status\":\"running\"}", LO_KID, "talk-agent-stop", "k", "subagent.stop")?
+    lo_twice("", "", "panel-side-gone", "u", "thread.delete")?
+    lo_twice("", "", "panel-open", "chat", "thread.fork")?
+}
+
+priv fn lo_broken() -> App fails { std.json.Bad } {
+    let s = client("${thread("a", "10", "")},${thread("b", "11", "")}")?
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[],\"turnItems\":[]}}")))?
+    s.frame(std.bytes.of_str(lo_no("${s.sub}", "Broke")))?
+    assert s.talk.sync.again > 0
+    s
+}
+
+test "the retry of one thread leaves the next one's stream alone" {
+    let s = lo_broken()?
+    s.event("open", "b", "")
+    let sub = s.sub
+    s.tick(s.now + 4000, 330)
+    assert s.sub == sub
+}
+
+test "the retry of a thread asks for nothing on the page for a new one" {
+    let s = lo_broken()?
+    s.event("new", "", "")
+    let _ = told(mut s)
+    s.tick(s.now + 4000, 330)
+    assert !told(mut s).contains("subscribeThread")
+}
+
+test "the retry of a thread still reads it again" {
+    let s = lo_broken()?
+    let _ = told(mut s)
+    s.tick(s.now + 4000, 330)
+    assert told(mut s).contains("subscribeThread")
+}
+
+// Pull requests and issues
+
+test "lists that were lost with the connection are asked for again" {
+    for (page, method) in [("pull-requests", "\"pullRequests.list\""), ("issues", "\"issues.list\"")] {
+        let s = lo_page(page)?
+        assert told(mut s).contains(method)
+        lo_drop(mut s)
+        assert "$page ${told(mut s).contains(method)}" == "$page true"
+    }
+}
+
+test "a list whose own part was lost is asked for again, although another machine answered" {
+    let s = lo_page("pull-requests")?
+    let what = s.pages.work.pulls.asked[0].what.clone()
+    s.pages.work.pulls.asked[0].parts.push(PullPart { seat: "m2", waiting: true, error: "", page: PullPage.new(), cursors: "" })
+    s.event("page-close", "", "")
+    lo_drop(mut s)
+    s.pulls_part("@m2\n$what", .Some(PullPage.new()), "", "")
+    assert !s.pages.work.pulls.asked[0].waiting
+    let t = lo_page("issues")?
+    let of = t.pages.work.tickets.asked[0].what.clone()
+    t.pages.work.tickets.asked[0].parts.push(TicketPart { seat: "m2", waiting: true, error: "", page: .None })
+    t.pages.work.tickets.refreshing = true
+    t.event("page-close", "", "")
+    lo_drop(mut t)
+    assert !t.pages.work.tickets.refreshing
+    t.tickets_part("@m2\n$of", .None, "")
+    assert !t.pages.work.tickets.asked[0].waiting
+}
+
+test "a change that was lost ends at once, and what is in front is read again with the next connection" {
+    for what in ["title", "body"] {
+        let s = lo_open()?
+        let _ = lo_edit(mut s, what, "First")
+        lo_away(mut s)
+        assert s.pages.work.one.saving.is_empty() && s.pages.work.one.edit == what && s.pages.work.one.draft == "First" && lo_quiet(told(mut s))
+        let back = lo_home(mut s)
+        assert back.contains("pullRequests.detail") && !back.contains("pullRequests.update")
+    }
+    let t = lo_page("issues")?
+    t.event("work-issue", "i:github|github.com|o/r|1", "")
+    lo_says(mut t, "work:case:detail:", fr_issue("1"))?
+    t.event("work-i-comment", "", "Thanks")
+    t.event("work-i-send", "", "")
+    lo_away(mut t)
+    assert t.pages.work.case.doing.is_empty() && t.pages.work.case.comment == "Thanks" && lo_quiet(told(mut t))
+    let there = lo_home(mut t)
+    assert there.contains("issues.detail") && !there.contains("issues.comment")
+}
+
+test "a Load more that was lost with the connection can be pressed again" {
+    let s = lo_page("pull-requests")?
+    lo_says(mut s, "work:pulls:list:", "{\"viewers\":{},\"providers\":[],\"entries\":[],\"errors\":[],\"truncated\":true,\"nextCursors\":{\"a\":\"c\"}}")?
+    s.render()
+    s.event("work-more", "", "")
+    assert !lo_id(s, "work:pulls:more:").is_empty()
+    lo_drop(mut s)
+    assert !s.pages.work.pulls.loading
+    let _ = told(mut s)
+    s.event("work-more", "", "")
+    assert told(mut s).contains("\"pullRequests.list\"") && s.pages.work.pulls.loading
+}
+
+test "the dialog for a new issue goes on after its templates were lost" {
+    let s = lo_page("issues")?
+    let page = TicketPage {
+        trackers: [Tracker { tracker: "github", host: "github.com", projectCount: 1, configured: true, detail: .None, capabilities: .Some(TrackerPowers { search: .Some(true), labels: .Some(true), assignees: .Some(true), create: .Some(true), templates: .Some(true) }) }]
+        entries: [], errors: []
+        scopes: .Some([TicketScope { projectId: "p", tracker: "github", host: .Some("github.com"), scope: "acme/app" }])
+        nextCursors: Map.new()
+    }
+    let req = s.pages.work.tickets.request()
+    s.pages.work.tickets.asked = [TicketAsked { what: req, id: 1, waiting: false, error: "", page: .Some(page), loading: "", failed: "", aim: "", parts: [], bad_at: "" }]
+    s.event("menu-work-i-create", "", "")
+    assert s.create_layer().contains("Loading…")
+    s.event("work-create-title", "", "Leaks")
+    lo_drop(mut s)
+    assert s.kit.layer == "menu:work-i-create" && s.pages.work.create.title == "Leaks"
+    assert s.create_layer().contains("work-create-tpl-retry")
+    // An issue that was on its way says why it is not there, also when the machine only went silent.
+    s.pages.work.create.submitting = true
+    s.pages.work.create.submit_gen = s.pages.work.create.gen
+    s.tick(s.now + 16000, 330)
+    s.render()
+    assert s.lost && !s.pages.work.create.submitting && s.pages.work.create.error == G_CUT && s.create_layer().contains(G_CUT)
+}
+
+priv fn lo_pull(number: str) -> str { "{\"provider\":\"github\",\"capabilities\":{\"diff\":true,\"comment\":true,\"edit\":{\"changeRequest\":true,\"comment\":true},\"actions\":[\"close\"],\"mergeMethods\":[],\"reactions\":true,\"review\":{\"inlineComment\":true,\"reply\":true,\"resolve\":true,\"verdicts\":[\"approve\"]},\"reviewers\":{\"request\":true,\"listCandidates\":true}},\"viewerPermissions\":{\"actions\":[\"close\"],\"comment\":true,\"resolve\":true,\"verdicts\":[\"approve\"],\"requestReviewers\":true},\"projectId\":\"p\",\"projectTitle\":\"P\",\"workspaceRoot\":\"/w\",\"repository\":\"a/b\",\"number\":$number,\"title\":\"T\",\"body\":\"words\",\"url\":\"https://github.com/a/b/pull/$number\",\"author\":null,\"state\":\"open\",\"isDraft\":false,\"mergeability\":\"mergeable\",\"additions\":1,\"deletions\":1,\"changedFiles\":1,\"headBranch\":\"h\",\"headSha\":\"abc\",\"baseBranch\":\"main\",\"createdAt\":\"2026-12-01T10:00:00.000Z\",\"updatedAt\":\"2026-12-01T10:00:00.000Z\",\"reviewers\":[],\"labels\":[],\"checks\":[],\"mergeCapabilities\":{\"merge\":true,\"squash\":false,\"rebase\":false},\"viewer\":\"me\"}" }
+
+/// Pull request 7 is open on its page.
+priv fn lo_open() -> App fails { std.json.Bad } {
+    let s = lo_page("pull-requests")?
+    s.event("work-pull", "github.com:a/b#7", "")
+    s.render()
+    lo_says(mut s, "work:one:detail:", lo_pull("7"))?
+    s.render()
+    let _ = told(mut s)
+    s
+}
+
+priv fn lo_title(mut s: App, to: str) -> str { lo_edit(mut s, "title", to) }
+
+priv fn lo_edit(mut s: App, what: str, to: str) -> str {
+    s.event("work-edit", what, "")
+    s.event("work-text", "", to)
+    s.event("work-edit-save", "", "")
+    s.render()
+    told(mut s)
+}
+
+test "a pull request can be changed after a change was lost with the connection" {
+    let s = lo_open()?
+    assert lo_title(mut s, "First").contains("pullRequests.update")
+    lo_drop(mut s)
+    let _ = told(mut s)
+    assert lo_title(mut s, "Second").contains("pullRequests.update")
+}
+
+test "another pull request can be changed after that, and the same one closed" {
+    let s = lo_open()?
+    let _ = lo_title(mut s, "First")
+    lo_drop(mut s)
+    s.event("work-pull", "github.com:a/b#8", "")
+    s.render()
+    lo_says(mut s, "work:one:detail:github.com:a/b#8", lo_pull("8"))?
+    s.render()
+    let _ = told(mut s)
+    assert lo_title(mut s, "Second").contains("pullRequests.update")
+    let t = lo_open()?
+    let _ = lo_title(mut t, "First")
+    lo_drop(mut t)
+    let _ = told(mut t)
+    t.event("work-shut", "", "")
+    t.event("work-shut", "", "")
+    t.render()
+    assert told(mut t).contains("pullRequests.runAction")
+}
+
+test "changes that waited behind a lost one are refused, not sent by themselves" {
+    let s = lo_open()?
+    let _ = lo_title(mut s, "First")
+    assert !lo_edit(mut s, "body", "Second").contains("pullRequests.update") && s.pages.work.lane.len() == 1
+    lo_drop(mut s)
+    assert !told(mut s).contains("pullRequests.update") && s.pages.work.lane.is_empty()
+    assert lo_title(mut s, "Third").contains("Third")
+}
+
+// Workflows and tools
+
+const LO_FILES: str = "{\"directory\":\"/f\",\"single\":false,\"problems\":[],\"revision\":1,\"files\":[{\"name\":\"a.ts\",\"source\":\"one\",\"workflows\":[],\"problems\":[]}]}"
+
+test "a workflow file whose save was lost can be saved again" {
+    let s = client(thread("a", "10", ""))?
+    s.frame(std.bytes.of_str(chunk(lo_id(s, "menus:acts-live"), "{\"type\":\"snapshot\",\"config\":{\"environment\":{\"label\":\"One\"},\"settings\":{\"workflowsEnabled\":true}}}")))?
+    s.event("page", "workflows/file/a.ts", "")
+    lo_says(mut s, "flow:file-list", LO_FILES)?
+    s.render()
+    s.event("flow-file-text", "", "two")
+    s.event("flow-file-save", "", "")
+    assert !lo_id(s, "flow:file-save").is_empty()
+    lo_drop(mut s)
+    lo_says(mut s, "flow:file-list", LO_FILES)?
+    assert s.pages.flow.files.text == "two" && !s.v_file_acts().contains("Checking…")
+    let _ = told(mut s)
+    s.event("flow-file-save", "", "")
+    assert !lo_id(s, "flow:file-save").is_empty()
+}
+
+test "the workflows of another machine are followed again after its connection came back" {
+    let s = two_seats()?
+    s.page_to("workflows")
+    lo_seat(mut s)?
+    s.event("set-text", "flow:seat", "m2")
+    s.render()
+    s.far(std.bytes.of_str("m2\n${chunk(lo_far(s, "flow:live"), flow_live(flow_run_json("r1", "ship", "running", ""), ""))}"))?
+    assert s.pages.flow.runs.len() == 1
+    s.event("fleet-gone", "m2", "")
+    s.tick(s.now + 1000, 0)
+    s.render()
+    s.event("fleet-up", "m2", "")
+    for _i in 0..2 { lo_seat(mut s)?; s.tick(s.now + 1000, 0) }
+    s.render()
+    assert s.flow_seats().contains("m2") && s.pages.flow.host == "m2"
+    assert !lo_far(s, "flow:live").is_empty()
+}
+
+priv fn lo_seat(mut s: App) fails { std.json.Bad } {
+    s.render()
+    let of = lo_far(s, "flow:on")
+    if !of.is_empty() { s.far(std.bytes.of_str("m2\n${lo_ok(of, "{\"workflowsEnabled\":true}")}"))? }
+    s.render()
+}
+
+test "the list of MCP servers is asked for again on a new socket" {
+    let s = lo_page("settings/tools")?
+    assert !lo_id(s, "flow:gate:list").is_empty() && s.v_gate().contains("Checking your MCP servers")
+    let _ = told(mut s)
+    lo_drop(mut s)
+    for _i in 0..3 { s.tick(s.now + 1000, 330); s.render() }
+    assert told(mut s).contains("mcpGateway.servers")
+}
+
+test "a server can be signed out of again after the first try was lost with the connection" {
+    let s = lo_page("settings/tools")?
+    let _ = s.gate_event("gate-out", "mail")
+    let _ = told(mut s)
+    lo_drop(mut s)
+    let _ = told(mut s)
+    let _ = s.gate_event("gate-out", "mail")
+    assert told(mut s).contains("mcpGateway.signOut")
+}
+
+priv fn lo_flow() -> App fails { std.json.Bad } {
+    let s = opened_with(",\"lineage\":{\"parentThreadId\":\"top\",\"relationshipToParent\":\"subagent\"}", "{\"id\":\"u\",\"type\":\"user_message\",\"ordinal\":1,\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"messageId\":\"m\",\"text\":\"export const meta = { name: 'x' }\"}")?
+    lo_says(mut s, FLOW_ASK, "{\"subagents\":[{\"childThreadId\":\"a\",\"status\":\"running\",\"workflow\":{\"name\":\"review\",\"agents\":[]}}]}")?
+    s.now += 4000
+    s.render()
+    assert !lo_id(s, FLOW_ASK).is_empty()
+    s
+}
+
+test "the news of a workflow goes on after a request for it was refused or lost" {
+    let s = lo_flow()?
+    let of = lo_id(s, FLOW_ASK)
+    s.frame(std.bytes.of_str(lo_no(of, "busy")))?
+    s.now += 60000
+    s.render()
+    assert !lo_id(s, FLOW_ASK).is_empty()
+    let t = lo_flow()?
+    let was = lo_id(t, FLOW_ASK)
+    lo_drop(mut t)
+    t.now += 60000
+    t.render()
+    assert !lo_id(t, FLOW_ASK).is_empty() && lo_id(t, FLOW_ASK) != was
+}
+
+// All agents
+
+/// Threads that work. The page of all agents only counts those that rest.
+priv fn lo_busy(of: str, project: str, title: str, threads: Vec<str>) -> str {
+    list_of(of, project, title, threads).replace("\"status\":\"idle\"", "\"status\":\"running\",\"activeRunId\":\"r\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\"")
+}
+
+/// The page of all agents, with threads of the machine in use and of another one, and a reply on its way to `key`.
+priv fn lo_reply(key: str, words: str) -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    s.frame(std.bytes.of_str(lo_busy("${s.shell}", "p1", "Copper", ["a", "b"])))?
+    s.far(std.bytes.of_str("m2\n${lo_busy("${s.fleet.links[0].shell}", "p2", "copper", ["c", "d"])}"))?
+    s.event("fleet-toggle", "", "")
+    s.render()
+    lo_write(mut s, key, words)
+    s
+}
+
+/// The number of the reply that went out last. A name of its own keeps it apart from other commands about the same agent.
+priv fn lo_said(s: App) -> str { let of = lo_id(s, "fleet:say:"); if of.is_empty() { lo_id(s, "fleet:do:") } else { of } }
+priv fn lo_far_said(s: App) -> str { let of = lo_far(s, "say:"); if of.is_empty() { lo_far(s, "do:") } else { of } }
+
+priv fn lo_write(mut s: App, key: str, words: str) {
+    if s.fleet.writing != key { s.event("fleet-reply", key, "") }
+    s.event("fleet-say:$key", "", words)
+    let _ = told(mut s)
+    s.event("fleet-send", "", "")
+    let out = told(mut s)
+    assert out.contains("message.dispatch") && out.contains(words) && !out.contains("reply:$key")
+    assert s.fleet.words.lookup(key) is .None
+    s.render()
+}
+
+/// The words stand in the field again, are kept for a reload, and the reason is beside them. Nothing went out.
+priv fn lo_again(mut s: App, key: str, words: str, why: str) {
+    let out = told(mut s)
+    s.render()
+    assert (s.fleet.words.lookup(key) ?? "") == words
+    assert (s.fleet.wrong.lookup(key) ?? "") == why
+    assert s.fleet.sent.lookup(key) is .None
+    assert out.contains("fleetKeep") && out.contains("reply:$key") && !out.contains("message.dispatch")
+    assert s.fleet.writing == key
+    let page = s.v_fleet()
+    assert page.contains(">$words</textarea>") && page.contains(why)
+}
+
+priv fn lo_far_drop(mut s: App) {
+    s.event("fleet-gone", "m2", "")
+    s.render()
+}
+
+priv fn lo_far_back(mut s: App) fails { std.json.Bad } {
+    s.tick(s.now + 5000, 0)
+    s.event("fleet-up", "m2", "")
+    s.far(std.bytes.of_str("m2\n${lo_busy("${s.fleet.links[0].shell}", "p2", "copper", ["c", "d"])}"))?
+    s.render()
+}
+
+test "a reply that the machine in use refused is back in its field" {
+    let s = lo_reply("m1/a", "go on")?
+    s.frame(std.bytes.of_str(lo_no(lo_said(s), "No room.")))?
+    lo_again(mut s, "m1/a", "go on", "No room.")
+}
+
+test "a reply that another machine refused is back in its field" {
+    let s = lo_reply("m2/c", "go on")?
+    s.far(std.bytes.of_str("m2\n${lo_no(lo_far_said(s), "No room.")}"))?
+    lo_again(mut s, "m2/c", "go on", "No room.")
+}
+
+test "a reply is back when the connection of the machine in use dropped" {
+    let s = lo_reply("m1/a", "go on")?
+    lo_drop(mut s)
+    lo_again(mut s, "m1/a", "go on", G_CUT)
+}
+
+test "a reply is back and kept while the machine in use is still away" {
+    let s = lo_reply("m1/a", "go on")?
+    s.event("conn-lost", "m1", "")
+    s.render()
+    let out = told(mut s)
+    assert (s.fleet.words.lookup("m1/a") ?? "") == "go on" && out.contains("fleetKeep") && out.contains("reply:m1/a") && lo_quiet(out)
+    // One that is sent now does not go out, so it stays.
+    s.event("fleet-send", "", "")
+    assert (s.fleet.words.lookup("m1/a") ?? "") == "go on" && (s.fleet.wrong.lookup("m1/a") ?? "") == "One does not answer." && lo_quiet(told(mut s))
+}
+
+test "a reply is back when the connection of another machine dropped" {
+    let s = lo_reply("m2/c", "go on")?
+    lo_far_drop(mut s)
+    assert (s.fleet.words.lookup("m2/c") ?? "") == "go on" && told(mut s).contains("reply:m2/c")
+    lo_far_back(mut s)?
+    assert !told(mut s).contains("message.dispatch")
+    assert s.fleet.wrong.contains("m2/c") && s.fleet.sent.lookup("m2/c") is .None && s.v_fleet().contains(">go on</textarea>")
+}
+
+test "a reply that arrived does not come back" {
+    let s = lo_reply("m1/a", "go on")?
+    s.frame(std.bytes.of_str(lo_ok(lo_said(s), "{\"sequence\":1}")))?
+    lo_drop(mut s)
+    assert s.fleet.words.lookup("m1/a") is .None && !s.fleet.wrong.contains("m1/a")
+    let t = lo_reply("m2/c", "go on")?
+    t.far(std.bytes.of_str("m2\n${lo_ok(lo_far_said(t), "{\"sequence\":1}")}"))?
+    lo_far_drop(mut t)
+    lo_far_back(mut t)?
+    assert t.fleet.words.lookup("m2/c") is .None && !t.fleet.wrong.contains("m2/c")
+}
+
+test "a reply that is refused or lost stands above what was typed since" {
+    let s = lo_reply("m1/a", "go on")?
+    let of = lo_said(s)
+    s.event("fleet-reply", "m1/a", "")
+    s.event("fleet-say:m1/a", "", "or rather stop")
+    let _ = told(mut s)
+    s.frame(std.bytes.of_str(lo_no(of, "No room.")))?
+    assert (s.fleet.words.lookup("m1/a") ?? "") == "go on\n\nor rather stop" && s.fleet.wrong.contains("m1/a")
+    // The field that is open shows it, and is not made anew: that would take the cursor.
+    let out = told(mut s)
+    assert out.contains("fleetBack") && !out.contains("fleetFocus") && !s.v_fleet().contains("data-k=\"back\"")
+    let t = lo_reply("m2/c", "go on")?
+    t.event("fleet-reply", "m2/c", "")
+    t.event("fleet-say:m2/c", "", "or rather stop")
+    lo_far_drop(mut t)
+    assert (t.fleet.words.lookup("m2/c") ?? "") == "go on\n\nor rather stop" && t.fleet.wrong.contains("m2/c")
+}
+
+test "each reply that comes back is shown, also in a field that was edited in between" {
+    let s = lo_reply("m1/a", "first")?
+    lo_write(mut s, "m1/a", "second")
+    s.event("fleet-reply", "m1/a", "")
+    let (one, two) = ("", "")
+    for (n, k) in s.kit.asks.entries() { if k.starts_with("fleet:say:m1/a\nfirst") { one = n.clone() } else if k.starts_with("fleet:say:m1/a\nsecond") { two = n.clone() } }
+    s.frame(std.bytes.of_str(lo_no(one, "No room.")))?
+    s.event("fleet-say:m1/a", "", "first\n\nthird")
+    let _ = told(mut s)
+    s.frame(std.bytes.of_str(lo_no(two, "No room.")))?
+    assert (s.fleet.words.lookup("m1/a") ?? "") == "first\n\nsecond\n\nthird" && told(mut s).contains("fleetBack")
+    s.event("fleet-say:m1/a", "", "firs")
+    s.fleet_undone("say:m1/a\nfourth", "No room.")
+    assert (s.fleet.words.lookup("m1/a") ?? "") == "fourth\n\nfirs"
+}
+
+test "two replies lost at once come back together, in order" {
+    let s = lo_reply("m1/a", "first")?
+    lo_write(mut s, "m1/a", "second")
+    lo_drop(mut s)
+    lo_again(mut s, "m1/a", "first\n\nsecond", G_CUT)
+    let t = lo_reply("m2/c", "first")?
+    lo_write(mut t, "m2/c", "second")
+    lo_far_drop(mut t)
+    assert (t.fleet.words.lookup("m2/c") ?? "") == "first\n\nsecond"
+}
+
+test "a reply to a machine that just went away stays in its field" {
+    let s = two_seats()?
+    s.event("fleet-toggle", "", "")
+    s.render()
+    s.event("fleet-reply", "m2/c", "")
+    s.event("fleet-say:m2/c", "", "go on")
+    let _ = told(mut s)
+    s.event("fleet-gone", "m2", "")
+    s.event("fleet-send", "", "")
+    assert !told(mut s).contains("message.dispatch")
+    assert (s.fleet.words.lookup("m2/c") ?? "") == "go on" && s.fleet.sent.lookup("m2/c") is .None
+    // Also one that came back before.
+    let t = lo_reply("m2/c", "go on")?
+    t.far(std.bytes.of_str("m2\n${lo_no(lo_far_said(t), "No room.")}"))?
+    t.render()
+    t.event("fleet-gone", "m2", "")
+    t.event("fleet-send", "", "")
+    assert (t.fleet.words.lookup("m2/c") ?? "") == "go on"
+}
+
+test "a reply still finds its answer after the reader moved to its machine" {
+    let s = lo_reply("m2/c", "go on")?
+    let of = lo_far_said(s)
+    s.sit("m2")
+    assert !s.fleet.words.contains("m2/c")
+    s.frame(std.bytes.of_str(lo_no(of, "No room.")))?
+    assert (s.fleet.words.lookup("m2/c") ?? "") == "go on" && (s.fleet.wrong.lookup("m2/c") ?? "") == "No room."
+    let t = lo_reply("m1/a", "go on")?
+    t.sit("m2")
+    assert (t.fleet.words.lookup("m1/a") ?? "") == "go on"
+}
+
+test "stopping an agent and answering one end when the connection drops" {
+    let s = pair_of(far_thread("run", ",\"status\":\"running\",\"activeRunId\":\"r9\",\"latestRunStartedAt\":\"2026-12-23T07:50:00.000Z\""))?
+    s.event("fleet-stop", "m2/run", "")
+    assert (s.fleet.sent.lookup("m2/run") ?? "") == "Stopping"
+    lo_far_drop(mut s)
+    assert s.fleet.sent.lookup("m2/run") is .None && s.fleet.wrong.contains("m2/run")
+    let t = pair_of(far_thread("ask", FAR_ASK))?
+    far_says(mut t, lo_ok(lo_far(t, "wish:m2/ask"), "{\"turnItems\":[{\"requestId\":\"ask-1\",\"prompt\":\"May I?\"}]}"))?
+    t.event("fleet-yes", "m2/ask", "")
+    assert (t.fleet.sent.lookup("m2/ask") ?? "") == "Allowed"
+    lo_far_drop(mut t)
+    assert t.fleet.sent.lookup("m2/ask") is .None && t.fleet.wrong.contains("m2/ask")
+    let u = client(thread("a", "10", ",\"status\":\"running\",\"activeRunId\":\"r1\",\"latestRunStartedAt\":\"2026-12-23T07:10:00.000Z\""))?
+    u.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"a\",\"on\":true,\"ours\":true}]")
+    u.event("fleet-ready", "", "")
+    u.event("fleet-toggle", "", "")
+    u.render()
+    u.event("fleet-stop", "m1/a", "")
+    assert (u.fleet.sent.lookup("m1/a") ?? "") == "Stopping"
+    lo_drop(mut u)
+    assert u.fleet.sent.lookup("m1/a") is .None && (u.fleet.wrong.lookup("m1/a") ?? "") == G_CUT
+}
+
+test "a request of an agent is read again after its machine was away" {
+    let s = pair_of(far_thread("ask", FAR_ASK))?
+    assert s.far_asked(0, "wish:m2/ask")
+    s.event("fleet-gone", "m2", "")
+    s.tick(s.now + 5000, 0)
+    s.event("fleet-up", "m2", "")
+    far_says(mut s, far_chunk("${s.fleet.links[0].shell}", far_list(far_thread("ask", FAR_ASK))))?
+    for _i in 0..5 { s.tick(s.now + 1000, 0) }
+    assert s.far_asked(0, "wish:m2/ask")
+}
+
+test "a request that was being read is shown after the reader moved to its machine, and read again for the one left behind" {
+    let s = pair_of(far_thread("ask", FAR_ASK))?
+    assert s.far_asked(0, "wish:m2/ask")
+    let of = lo_far(s, "wish:m2/ask")
+    s.sit("m2")
+    s.frame(std.bytes.of_str(lo_ok(of, "{\"turnItems\":[{\"requestId\":\"ask-1\",\"prompt\":\"May I?\"}]}")))?
+    assert s.fleet.wishes.get_view("m2/ask") is .Some(w) && w.prompt == "May I?"
+    let t = two_seats()?
+    t.fleet.wishes.insert("m1/a", Wish { request: "ask-1", prompt: "", reason: "", questions: [], missing: false })
+    let _ = t.ask("fleet:wish:m1/a", "orchestration.getThreadProjection", "{}")
+    t.sit("m2")
+    assert !t.fleet.wishes.contains("m1/a")
+}
+
+test "text kept by the page of all agents is taken back, and nothing else that lay there" {
+    let s = App.new()
+    s.start("test")
+    let _ = told(mut s)
+    s.event("fleet-ready", "old", "{\"sheets\":[],\"boxes\":{\"t\":{\"draft\":\"x\"}},\"reply:m2/b\":\"nearly done\",\"draft:m2/c\":\"half a word\"}")
+    assert (s.fleet.words.get("m2/b") ?? "") == "nearly done" && (s.fleet.left.get("m2/c") ?? "") == "half a word"
+    let out = told(mut s)
+    assert out.contains("fleetKeep") && out.contains("draft:m2/c") && !out.contains("boxes")
+}
+
+// What was still shut, said twice, or sent by itself after a drop
+
+/// The machine goes away: what waited under this name has ended, with this said about it. It is not said again when the machine is back.
+priv fn lo_once(mut s: App, kind: str, title: str) {
+    assert "$kind ${lo_id(s, kind)}" != "$kind "
+    s.pages.work.said = ""
+    let me = s.machine_id()
+    let _ = told(mut s)
+    s.event("conn-lost", me, "")
+    assert "$kind ${lo_id(s, kind)}" == "$kind "
+    assert "$kind ${s.pages.work.said}" == "$kind $title"
+    assert "${s.pages.work.said}\n${s.pages.work.said_more}".contains(G_CUT)
+    assert "$kind ${lo_quiet(told(mut s))}" == "$kind true"
+    s.pages.work.said = ""
+    s.render()
+    let _ = lo_home(mut s)
+    assert "$kind late ${s.pages.work.said}" == "$kind late "
+}
+
+test "an answer to a question ends when the connection drops, wherever the reader is by then" {
+    for how in ["comp:answer:", "comp:shoo:"] {
+        let s = client("${thread("a", "10", "")},${thread("b", "11", "")}")?
+        s.event("open", "a", "")
+        s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:00.000Z\"}],\"turnItems\":[{\"id\":\"q\",\"runId\":\"r\",\"type\":\"user_input_request\",\"ordinal\":2,\"status\":\"waiting\",\"requestId\":\"rq\",\"questions\":[{\"id\":\"b\",\"question\":\"Where?\",\"options\":[{\"label\":\"Here\"}]}]}]}}")))?
+        s.render()
+        s.event("talk-pick", "Here", "")
+        if how == "comp:shoo:" { s.ask_dismiss() } else { s.event("send", "", "") }
+        assert s.talk.ask.sent
+        s.event("open", "b", "")
+        lo_once(mut s, how, G_CUT)
+    }
+}
+
+test "a new thread that was waiting for its worktree commands can be sent after the connection dropped" {
+    for step in ["comp:tree-lay:", "comp:tree-ok:"] {
+        let s = tree_app()
+        s.menus.spot.base = "main"
+        s.event("draft", "", "Moor the boat")
+        assert s.lay_holds()
+        if step == "comp:tree-ok:" {
+            lo_says(mut s, "comp:tree-lay:", "{\"commands\":[{\"kind\":\"create\",\"command\":\"make\",\"approved\":false}]}")?
+            s.lay_approve()
+        }
+        assert s.lay_busy() && !lo_id(s, step).is_empty()
+        lo_away(mut s)
+        assert !s.lay_busy() && s.v_woe().contains(G_CUT) && s.draft == "Moor the boat"
+        assert lo_quiet(told(mut s)) && !lo_home(mut s).contains("orchestration.launchThread")
+        assert s.lay_holds() && !lo_id(s, "comp:tree-lay:").is_empty()
+    }
+}
+
+test "another branch can be picked after the connection dropped on the way to one" {
+    let s = rp_app("")?
+    assert s.ref_heard("comp:refs:${s.menus.spot.pick.turn}:first", true, RP_PAGE)
+    s.ref_take("sand")
+    assert s.menus.spot.pick.soon == "sand"
+    lo_once(mut s, "comp:ref-switch:", "Failed to switch ref.")
+    assert s.menus.spot.pick.soon.is_empty()
+    s.ref_create("wave")
+    lo_once(mut s, "comp:ref-made:", "Failed to create and switch ref.")
+    assert s.menus.spot.pick.soon.is_empty()
+}
+
+test "every git action ends once when the connection drops, and says so beside its thread" {
+    for (name, kind, title) in [("work-git-quick", "work:git:pull:", "Pull failed"), ("work-git-init", "work:git:init:", "Git initialization failed"), ("work-git-push", "work:git:run:", "Action failed")] {
+        let s = git_client(0)?
+        if name == "work-git-quick" { s.pages.work.git.now.remote.behindCount = 1 }
+        s.event(name, "", "")
+        assert "$name ${s.pages.work.git.jobs.len()}" == "$name 1"
+        s.event("new", "", "")
+        lo_once(mut s, kind, title)
+        assert s.pages.work.git.jobs.is_empty() && s.pages.work.git.said_at == "a"
+    }
+}
+
+test "a worktree that was being made says that the connection was lost" {
+    let s = git_client(0)?
+    s.git_create_worktree("/tmp/boat", "main", "berth", "")
+    lo_once(mut s, "work:git:tree:make:", "Action failed")
+    assert !s.pages.work.git.make.busy && s.pages.work.git.make.error == G_CUT
+}
+
+test "a thread is not deleted by itself after the connection dropped on the question about its worktree" {
+    let s = git_client(0)?
+    s.pages.work.git.drops.push(TreeDrop { thread: "a", project: "p", root: "/tmp/boat", path: "/tmp/tree", drops: false })
+    let _ = s.ask("work:git:tree:who:a", "orchestration.getWorktreeThreadIds", "{}")
+    lo_away(mut s)
+    assert s.pages.work.said == "Failed to delete thread" && s.pages.work.said_more == G_CUT
+    assert !lo_home(mut s).contains("thread.delete") && s.pages.work.git.drops.is_empty()
+}
+
+test "a branch that was read by itself is read again after a drop, and nobody is told" {
+    let s = git_client(0)?
+    s.git_set_branch_capability(true)
+    s.git_refresh_branch_auto("/tmp/boat")
+    let _ = lo_away(mut s)
+    assert !s.pages.work.git.branch_busy && lo_id(s, "work:git:branch:").is_empty() && s.pages.work.said.is_empty()
+    let _ = lo_home(mut s)
+    assert s.pages.work.said.is_empty()
+}
+
+test "what a machine that is not back yet should tell is asked for once it is" {
+    let s = lo_reply("m2/c", "go on")?
+    s.sit("m2")
+    s.home = "p2"
+    // The one left behind is still in the list, and its second connection is not there yet.
+    let k = s.link_of("m1")
+    for t in mut s.fleet.links[k].threads { t.word.count = 3; if t.id == "a" { t.word.ask = "ask-1"; t.request = "command" } }
+    s.event("fleet-toggle", "", "")
+    s.event("fleet-figures", "", "")
+    for _i in 0..3 { s.tick(s.now + 1000, 0); s.render() }
+    let there = std.text.join([o.key.clone() for o in s.fleet.souls], " ")
+    assert there.contains("m1/a") && there.contains("m1/b")
+    assert !s.fleet.wishes.contains("m1/a") && s.fleet.tales.get_view("m1/b") is .None && !s.fleet.burn.burns.contains("m1/b")
+    s.event("fleet-up", "m1", "")
+    for _i in 0..2 { s.tick(s.now + 1000, 0); s.render() }
+    for what in ["wish:m1/a", "tale:m1/b", "tale:burn:m1/b"] { assert "$what ${s.far_asked(k, what)}" == "$what true" }
+}
+
+test "the use of an agent is asked for again at once after a drop" {
+    let s = lo_reply("m1/a", "go on")?
+    s.event("fleet-figures", "", "")
+    for _i in 0..2 { s.tick(s.now + 1000, 0); s.render() }
+    assert !lo_id(s, "fleet:tale:burn:m1/a").is_empty() && s.fleet.burn.burns.get_view("m1/a") is .Some(b) && b.busy
+    lo_away(mut s)
+    let at = s.now
+    for _i in 0..3 { s.tick(s.now + 1000, 0); s.render() }
+    assert lo_quiet(told(mut s))
+    let _ = lo_home(mut s)
+    s.frame(std.bytes.of_str(lo_busy("${s.shell}", "p1", "Copper", ["a", "b"])))?
+    s.render()
+    s.tick(s.now + 1000, 0)
+    s.render()
+    assert s.fleet.burn.burns.get_view("m1/a") is .Some(c) && c.busy && c.asked > at
+    assert !lo_id(s, "fleet:tale:burn:m1/a").is_empty()
+}
+
+test "a change that waits behind one of another machine does not go into a socket that is gone" {
+    let s = two_seats()?
+    s.lane_send("work:one:act:far", "pullRequests.runAction", "{\"projectId\":\"p2\",\"action\":\"close\"}")
+    s.lane_send("work:one:act:own", "pullRequests.runAction", "{\"projectId\":\"p1\",\"action\":\"close\"}")
+    assert s.pages.work.lane_at == "work:one:act:far" && s.pages.work.lane.len() == 1
+    lo_away(mut s)
+    let _ = told(mut s)
+    s.lane_over("work:one:act:far")
+    assert lo_quiet(told(mut s)) && s.pages.work.lane_at.is_empty() && s.pages.work.lane.is_empty()
+}
+
+test "a refusal is still told after the reader moved to the machine that gave it" {
+    let s = two_seats()?
+    s.command("thread.pin", "c", "")
+    let of = lo_far(s, "act:")
+    assert !of.is_empty()
+    s.sit("m2")
+    s.frame(std.bytes.of_str(lo_no(of, "No room.")))?
+    assert s.pages.work.said == "Failed to pin thread" && s.pages.work.said_more == "No room."
+}
