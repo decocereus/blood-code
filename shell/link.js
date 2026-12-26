@@ -57,8 +57,7 @@ export const base = () => here?.http ?? ''
 export async function request(path, body, method = 'POST', id = '', bytes = false) {
   const at = seatOf(id)
   if (!at) throw Error('This machine cannot be asked from here.', { cause: 0 })
-  const url = new URL(path, at.http).href, sign = at.cookie ? {} : at.bound ? { authorization: 'DPoP ' + at.token, dpop: await proof(method, url, at.token) } : { authorization: 'Bearer ' + at.token }
-  const r = await fetch(url, { method, headers: { ...sign, 'x-t3-orchestration-protocol': '2', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body || undefined, signal: AbortSignal.timeout(12000) })
+  const r = await fetchAt(at, path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body || undefined, signal: AbortSignal.timeout(12000) })
   if (!r.ok) throw Error(r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : `The machine answered ${r.status}.`, { cause: r.status })
   return bytes ? new Uint8Array(await r.arrayBuffer()) : r.text()
 }
@@ -177,12 +176,10 @@ export async function pair(link, { want, fresh, only, more = {}, instead } = {})
 // Several addresses of one machine are ways to one machine, in the order they are kept in.
 const paired = () => [...new Set(pairs().map(p => p.id))].map(id => { const list = pairs().filter(p => p.id === id), p = list[0]; return { id, label: p.label, ours: true, about: new URL(p.http).host, socket: () => first(id, list.map(p => ({ id: pairId(p), go: () => pairSocket(p) })), '') } })
 async function pairSocket(p) {
-  const ws = p.http.replace(/^http/, 'ws'), check = () => known(LAB.test(p.id) ? undefined : p.id, p.http)
+  const ws = p.http.replace(/^http/, 'ws'), check = () => known(p.id, p.http)
   if (!p.bound && p.until < Date.now()) throw wrong('host', { status: 401, body: { _tag: 'EnvironmentAuthInvalidError', reason: 'invalid_credential', credentialFailureReason: 'session_expired' } })
   const [to] = await Promise.all([p.bound ? bound(p.id, p.http).then(t => boundSocket(p.http, ws, t)) : bearerSocket(p.http, ws, p.token), check()]); return to
 }
-// Names given by hand in tests, where the id is not the machine's own.
-const LAB = /^[a-z]+$/
 
 // The ways to one machine: the next one starts when the one before failed or has not answered for a second, and the first to answer wins.
 const first = (id, ways, none) => new Promise((ok, no) => {
@@ -236,11 +233,11 @@ async function theirs() {
         about.set(e.id, live); bootstrapEnvs.set(e.id, live.environmentId)
       }
       freshAt = 0
-      const tok = e.id === 'primary' ? (await localBearer(e.httpBaseUrl)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token : (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
+      const tok = (e.id === 'primary' && await localBearer(e.httpBaseUrl)) || (await trade(e.httpBaseUrl, e.bootstrapToken, BOOT, { client_label: 'Blood Code (unofficial)' })).access_token
       return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok)
     } })
   }
-  let c; try { c = JSON.parse(await b.getConnectionCatalog?.() ?? 'null') } catch { } if (!c) return out
+  const c = await catalog(); if (!c) return out
   const seen = new Map()
   for (const t of c.targets ?? []) {
     if (!seen.has(t.environmentId)) { seen.set(t.environmentId, { id: t.environmentId, label: t.label, ways: [], off: !!c.disabledEnvironmentIds?.includes(t.environmentId) }); out.push(seen.get(t.environmentId)) }
@@ -264,7 +261,7 @@ export const place = () => { const at = hash(), [, machine, thread] = at.match(/
 // Switching a machine off keeps it saved but leaves it alone. T3 Code's own list says so for its machines, a list of ours for the rest.
 const OFF = 'blood:off', off = () => { try { return JSON.parse(localStorage.getItem(OFF)) ?? [] } catch { return [] } }
 export async function enable(id, on) {
-  const b = bridge(); let c; try { c = JSON.parse(await b?.getConnectionCatalog?.() ?? 'null') } catch { }
-  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await b.setConnectionCatalog(JSON.stringify(c)) }
+  const c = await catalog()
+  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await keepCatalog(c) }
   else localStorage.setItem(OFF, JSON.stringify([...off().filter(x => x !== id), ...(on ? [] : [id])]))
 }

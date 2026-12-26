@@ -25,7 +25,7 @@ Object.assign(extra, {
   'keep-file': async k => { const f = await stow(k); if (f) held.set(k, f); app.event('menus-keep-file', k, f ? URL.createObjectURL(f) : '') },
   'caret-end': () => pen()?.end(),
   // Files of a message that came back to the draft are read again, so they can leave with it once more.
-  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return null } })); app.event('menus-held-back', '', JSON.stringify(all.filter(Boolean))) },
+  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return { key: f.key, name: f.name, lost: true } } })); app.event('menus-held-back', '', JSON.stringify(all)) },
   // The draft with its links drawn as chips.
   'draft-chips': h => { const p = pen(); if (!p) return; p.set(p.known(h)); extra['chips-again'](); p.tell(); p.end() },
   // A message that waits elsewhere now: its files are kept for it.
@@ -98,14 +98,16 @@ const open = (r, b) => { for (let e = r.startContainer.parentElement?.closest('[
 const see = (rows, b) => { const h = innerHeight; if (b.top < 80 || b.bottom > h - 220) { let s = rows; while (s && !/auto|scroll/.test(getComputedStyle(s).overflowY)) s = s.parentElement; s?.scrollBy({ top: b.top - h * .4 }) } }
 // A page an agent drew holds words that cannot be marked from here: all of it is.
 const LIT = ['outline-2', 'outline-(color:--app-theme-search-match-active-background,oklch(0.774202_0.151946_74.331))']
+// Lower case that keeps every place: a letter that would grow longer stays as it is.
+const low = t => { const l = t.toLowerCase(); return l.length === t.length ? l : Array.from(t, c => { const s = c.toLowerCase(); return s.length === c.length ? s : c }).join('') }
 const mark = go => {
   const rows = app.place('rows'); if (!rows || !window.Highlight) return
-  const q = hunted.query?.toLowerCase(), some = new Highlight(), one = new Highlight(); rows.toggleAttribute('data-thread-find-highlights', !!q)
+  const q = low(hunted.query ?? ''), some = new Highlight(), one = new Highlight(); rows.toggleAttribute('data-thread-find-highlights', !!q)
   CSS.highlights.set('t3-thread-find', some); CSS.highlights.set('t3-thread-find-active', one); for (const v of rows.querySelectorAll('[data-thread-find-visual].outline-2')) v.classList.remove(...LIT); if (!q) return
   for (const row of rows.querySelectorAll('[data-r^="row:"]')) {
     let n = 0; const here = row.dataset.r === 'row:' + hunted.row, w = document.createTreeWalker(row, NodeFilter.SHOW_TEXT), nodes = []; let all = ''
     for (let t; t = w.nextNode();) { if (t.parentElement.closest('button,.sr-only,time,svg,[data-thread-find-ignore]')) continue; nodes.push([all.length, t]); all += t.data }
-    all = all.toLowerCase(); const at = i => { let k = nodes.length - 1; while (nodes[k][0] > i) k--; return [nodes[k][1], i - nodes[k][0]] }
+    all = low(all); const at = i => { let k = nodes.length - 1; while (nodes[k][0] > i) k--; return [nodes[k][1], i - nodes[k][0]] }
     for (let i = all.indexOf(q); i >= 0; i = all.indexOf(q, i + q.length), n++) {
       const r = document.createRange(); r.setStart(...at(i)); const [e, o] = at(i + q.length - 1); r.setEnd(e, o + 1)
       if (here && n === hunted.nth) { one.add(r); if (go) { const b = r.getBoundingClientRect(); open(r, b); see(rows, b) } } else some.add(r)
@@ -185,22 +187,22 @@ document.addEventListener('click', e => {
 const titled = e => e.target.dataset?.input === 'menus-title'
 document.addEventListener('keydown', e => { if (!titled(e)) return; e.stopImmediatePropagation(); if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return; e.preventDefault(); const top = e.target.closest('[data-r=crumb]'), row = e.target.closest('[data-slot=sidebar] [data-act=open][data-id]')?.dataset.id; app.event(e.key === 'Enter' ? 'menus-title-done' : 'menus-title-stop'); setTimeout(() => (top ? find('[data-r=crumb] [data-act=menu-title]') : row && find(`[data-slot=sidebar] [data-act=open][data-id="${CSS.escape(row)}"]`))?.focus({ preventScroll: true }), 30) }, true)
 document.addEventListener('focusout', e => { if (titled(e)) setTimeout(() => app.event('menus-title-done')) })
-// What the reader set on this device.
-const mine = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (mine) app.event('menus-settings', '', JSON.stringify(mine))
 // A tab keeps its own filter across reloads. What all tabs share is only where a new one begins.
 const scoped = () => { let v = sessionStorage.getItem('blood:scopes'); if (v === null) sessionStorage.setItem('blood:scopes', v = localStorage.getItem('blood:scopes') ?? '[]'); return v }
-const scopes = scoped(); if (scopes !== '[]') app.event('menus-scopes', '', scopes)
-const hides = localStorage.getItem('blood:hides'); if (hides) app.event('menus-hides', '', hides)
+// What the reader set on this device.
+const kept = (key, name, v = localStorage.getItem(key)) => { if (v) app.event(name, '', v) }, editor = () => { const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e) }
+const mine = async () => { const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) }
+await mine(); if (scoped() !== '[]') kept('blood:scopes', 'menus-scopes', scoped()); kept('blood:hides', 'menus-hides')
+// Said again to a machine that is in use from now on.
+hello.push(async () => { kept('blood:acts', 'menus-act-last'); kept('blood:scopes', 'menus-scopes', scoped()); kept('blood:hides', 'menus-hides'); editor(); await mine() })
 const dresses = localStorage.getItem('blood:group-marks'); if (dresses) app.event('menus-grp-marks', '', dresses)
 // Another window of this device changed them.
 addEventListener('storage', e => { if (e.key === 'blood:group-marks') app.event('menus-grp-marks', '', e.newValue ?? '') })
 const folds = localStorage.getItem('blood:folds'); if (folds) app.event('menus-folds', '', folds)
+editor()
 // ⇧click and ⇧Enter in the project filter add to it.
 document.addEventListener('click', e => { const row = e.shiftKey && !e.target.closest('button') && e.target.closest('[data-act=menus-scope]'); if (row) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also', row.dataset.id) } }, true)
 document.addEventListener('keydown', e => { if (e.shiftKey && e.key === 'Enter' && aside('[data-r=layer] [data-act=menus-scope]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-scope-also') } }, true)
-const editor = localStorage.getItem('blood:editor'); if (editor) app.event('menus-editor-is', editor)
-// Said again to a machine that is in use from now on.
-hello.push(async () => { for (const [k, n] of [['blood:acts', 'menus-act-last'], ['blood:scopes', 'menus-scopes'], ['blood:hides', 'menus-hides']]) { const v = k === 'blood:scopes' ? scoped() : localStorage.getItem(k); if (v) app.event(n, '', v) } const e = localStorage.getItem('blood:editor'); if (e) app.event('menus-editor-is', e); const m = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? get('t3code:client-settings:v1'); if (m) app.event('menus-settings', '', JSON.stringify(m)) })
 // A list that scrolls fades at its cut ends and shows a slim bar while it moves, as T3 Code's scroll areas do.
 let moving
 const area = v => {

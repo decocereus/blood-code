@@ -1,7 +1,7 @@
 // T3 Connect: the sign-in the desktop app already keeps, the machines it opens, and Clerk's own windows.
 // What is shown of it, and in which words, is decided in src/account*.blood.
 import { ask, lender, proof, thumb, wrong } from './link.js'
-const DAY = 864e5, late = (p, ms, no) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(no()), ms))]), wait = ms => new Promise(r => setTimeout(r, ms))
+const late = (p, ms, no) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(no()), ms))]), wait = ms => new Promise(r => setTimeout(r, ms))
 const secure = v => { try { const u = new URL(String(v).trim()); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash && /^\/+$/.test(u.pathname) ? u.origin : undefined } catch { } }
 // Only the desktop app says where T3 Connect is. Without it there is nothing to sign in to.
 export const place = (() => {
@@ -16,7 +16,7 @@ const SKIP = 't3code:connect-onboarding-opt-out:v1', skipped = () => { try { ret
 export const skip = id => { const s = skipped(); if (id && !s.includes(id)) localStorage.setItem(SKIP, JSON.stringify({ optOutAccounts: [...s, id] })) }
 const quiet = () => 't3code:host-request-mute-until:' + (clerk?.user?.id ?? '')
 let clerk, state = place ? 'loading' : 'none'
-const tell = () => window.bloodCode?.event('acct', state, JSON.stringify({ id: clerk?.user?.id ?? '', relay: place?.url ?? '', muted: +(localStorage.getItem(quiet()) ?? 0) || 0, skip: skipped().includes(clerk?.user?.id) })), later = f => setTimeout(f)
+const tell = () => window.bloodCode?.event('acct', state, JSON.stringify({ id: clerk?.user?.id ?? '', muted: +(localStorage.getItem(quiet()) ?? 0) || 0, skip: skipped().includes(clerk?.user?.id) })), later = f => setTimeout(f)
 const script = (path, more = {}) => new Promise((ok, no) => { const s = Object.assign(document.createElement('script'), { src: `https://${place.host}/npm/${path}`, async: true, crossOrigin: 'anonymous', fetchPriority: 'high', onload: ok, onerror: () => { s.remove(); no(Error('T3 Connect sign-in did not load.')) } }); for (const k in more) s.setAttribute(k, more[k]); document.head.append(s) })
 const store = () => window.__clerk_internal_electron?.tokenCache, JWT = '__clerk_client_jwt'
 // The desktop app keeps the sign-in: every request to Clerk carries it, and every answer may bring a newer one.
@@ -123,7 +123,7 @@ export const account = () => who ?? ''
 
 // Clerk's windows. T3's pages in the account window are drawn by Blood: their place on the page moves into it while it is open.
 
-const PAGES = [['mobile-clients', 'Mobile clients', 'smartphone'], ['t3-connect', 'T3 Connect', 'server'], ['t3-chat', 'T3 Chat', 'message-square']]
+const PAGES = [['mobile-clients', 'Mobile clients'], ['t3-connect', 'T3 Connect'], ['t3-chat', 'T3 Chat']]
 const drawn = k => document.querySelector(`[data-r="acct-${k}"]`), shelf = () => document.querySelector('[data-acct-shelf]'), icon = (k, e) => { const i = document.querySelector(`[data-acct-icon="${k}"]`)?.firstElementChild; if (i) e.replaceChildren(i.cloneNode(true)) }
 const custom = () => PAGES.map(([url, label]) => ({
   url, label, mount: e => { const d = drawn(url); if (d) e.append(d); later(() => window.bloodCode.event('acct-page', url, 'on')) }, unmount: () => { const d = drawn(url); if (d) shelf()?.append(d); later(() => window.bloodCode.event('acct-page', url, '')) }, mountIcon: e => icon(url, e), unmountIcon: () => { },

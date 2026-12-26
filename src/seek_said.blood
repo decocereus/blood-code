@@ -2,14 +2,14 @@
 namespace blood_code
 
 /// A message that holds what is typed. `when` is its time as the server wrote it.
-pub struct Said { host: str, thread: str, project: str, message: str, reader: bool, text: str, at: i64, when: str, quality: f64, hits: i64, rated: bool }
+pub struct Said { host: str, thread: str, message: str, reader: bool, text: str, at: i64, when: str, quality: f64, hits: i64, rated: bool }
 
 /// One box that searches messages: the sidebar's, or the palette's.
 pub struct SaidFind {
     /// What is typed, what was asked, and what the messages on show were found for.
     typed: str, asked: str, about: str, said: Vec<Said>
-    /// Machines that have not answered, how many were asked and how many could not.
-    waits: Vec<str>, count: u64, failed: u64
+    /// Machines that have not answered, all that were asked and how many could not.
+    waits: Vec<str>, had: Vec<str>, failed: u64
     stream: u64, fresh: bool, locked: bool
     /// The threads in the order they are shown, how many of them, and the one that goes above threads found only by where they are.
     order: Vec<str>, shown: u64, lead: str
@@ -17,7 +17,7 @@ pub struct SaidFind {
     since: i64
 }
 
-pub fn SaidFind.new() -> SaidFind { SaidFind { typed: "", asked: "", about: "", said: [], waits: [], count: 0, failed: 0, stream: 0, fresh: false, locked: false, order: [], shown: 0, lead: "", since: 0 } }
+pub fn SaidFind.new() -> SaidFind { SaidFind { typed: "", asked: "", about: "", said: [], waits: [], had: [], failed: 0, stream: 0, fresh: false, locked: false, order: [], shown: 0, lead: "", since: 0 } }
 
 pub const SEEK_SIDE: u64 = 0
 pub const SEEK_PAL: u64 = 1
@@ -25,22 +25,13 @@ pub const SEEK_PAL: u64 = 1
 /// Rows more than the most, for what a slow machine found.
 const SEEK_LATE: u64 = 3
 
-/// A long paste searches by how it starts.
-priv fn seek_cut(q: str) -> str {
-    let out = ""
-    let n: u64 = 0
-    let t: str = q.trim()
-    for c in t.chars() { let x: u32 = c + 0; n += if x > 0xFFFF { 2 } else { 1 }; if n > 200 { break }; std.text.push_scalar(mut out, x) }
-    out.trim()
-}
-
 pub fn SaidFind.pending(f: SaidFind) -> bool { !f.typed.is_empty() && (f.asked != f.typed || !f.waits.is_empty()) }
 
-pub fn SaidFind.broken(f: SaidFind) -> bool { !f.typed.is_empty() && f.asked == f.typed && f.waits.is_empty() && f.count > 0 && f.failed == f.count }
+pub fn SaidFind.broken(f: SaidFind) -> bool { !f.typed.is_empty() && f.asked == f.typed && f.waits.is_empty() && !f.had.is_empty() && f.failed == f.had.len() }
 
 /// Something else is typed. What was found stays while the new words begin like the old ones or the other way round.
 pub fn App.seek_words(mut s: App, w: u64, query: str) {
-    let q = seek_cut(query)
+    let q = seek_picked(query.trim(), 200)
     let long = seek_long(q)
     let had = seek_ask(s.menus.seek.finds[w].about)
     let now = seek_ask(q)
@@ -59,29 +50,59 @@ pub fn App.seek_words(mut s: App, w: u64, query: str) {
     s.dom.tell('J', "seek-soon", "$w ${if more { "180" } else { "120" }}")
 }
 
+/// Which projects a box asks a machine for, as it goes into the request, or nothing when that machine has no part in it.
+priv fn App.seek_part(s: App, w: u64, host: str) -> Option<str> {
+    let k = s.link_of(host)
+    if !host.is_empty() && (k == std.u64.MAX || s.fleet.links[k].tie != .Up || !s.fleet.links[k].known) { return .None }
+    if w != SEEK_SIDE { return .Some("") }
+    if s.scope_hides(host) { return .None }
+    let only = s.scope_ids()
+    if only.is_empty() { return .Some("") }
+    let ids = joined([quote(p.id) for p in s.projects if p.host == host && only.contains(p.id)], ",")
+    if ids.is_empty() { .None } else { .Some(",\"projectIds\":[$ids]") }
+}
+
+priv fn App.seek_send(mut s: App, w: u64, host: str, part: str) {
+    let q = s.menus.seek.finds[w].asked.clone()
+    let ask = "{\"query\":${quote(q)}$part}"
+    if host.is_empty() { let id = s.ask("menus:seek:$w:$q", "orchestration.searchThreads", ask); s.menus.seek.finds[w].stream = id }
+    else { s.fleet_ask(s.link_of(host), "said:$host\n$w:$q", "orchestration.searchThreads", ask) }
+}
+
+/// A machine came up while a search is on show: it alone is asked too, unless it was.
+pub fn App.seek_joins(mut s: App, host: str) {
+    for w in 0..s.menus.seek.finds.len() {
+        let f = s.menus.seek.finds[w].clone()
+        if f.typed.is_empty() || f.asked != f.typed || (w == SEEK_PAL && s.kit.layer != "menus:palette") { continue }
+        if f.had.contains(host) { continue }
+        let .Some(part) = s.seek_part(w, host) else { continue }
+        s.menus.seek.finds[w].waits.push(host.clone())
+        s.menus.seek.finds[w].had.push(host.clone())
+        s.seek_send(w, host, part)
+    }
+}
+
+/// A machine went away: a search does not wait for it, and counts it as never asked, so that it is asked when it is back.
+pub fn App.seek_leaves(mut s: App, host: str) {
+    for w in 0..s.menus.seek.finds.len() {
+        if !s.menus.seek.finds[w].waits.contains(host) { continue }
+        s.menus.seek.finds[w].had = [h.clone() for h in s.menus.seek.finds[w].had if h != host]
+        if s.menus.seek.finds[w].waits.len() == 1 { s.seek_first(w) }
+        s.seek_done(w, host)
+    }
+}
+
 /// The typing paused: every machine that is there is asked, only for the projects on show.
 pub fn App.seek_go(mut s: App, w: u64) {
     let q = s.menus.seek.finds[w].typed.clone()
     if q.is_empty() || s.menus.seek.finds[w].asked == q { return }
     s.hang_up(s.menus.seek.finds[w].stream)
-    let hosts: Vec<(u64, str, str)> = []
-    let only = if w == SEEK_SIDE { s.scope_ids() } else { [] }
-    let some = !only.is_empty()
-    for k in 0..s.fleet.links.len() + 1 {
-        if k > 0 && (s.fleet.links[k - 1].tie != .Up || !s.fleet.links[k - 1].known) { continue }
-        let host: str = if k == 0 { "" } else { s.fleet.links[k - 1].id.clone() }
-        if w == SEEK_SIDE && s.scope_hides(host) { continue }
-        let ids = ""
-        if some { for p in s.projects { if p.host == host && only.contains(p.id) { if !ids.is_empty() { ids.push(",") }; ids.push(quote(p.id)) } }; if ids.is_empty() { continue } }
-        hosts.push((k, host, if some { ",\"projectIds\":[$ids]" } else { "" }))
-    }
-    let f = SaidFind { waits: [h.1.clone() for h in hosts], count: hosts.len(), failed: 0, fresh: true, locked: false, asked: q.clone(), ..s.menus.seek.finds[w].clone() }
+    let hosts: Vec<(str, str)> = []
+    if s.seek_part(w, "") is .Some(part) { hosts.push(("", part)) }
+    for l in s.fleet.links { if s.seek_part(w, l.id) is .Some(part) { hosts.push((l.id.clone(), part)) } }
+    let f = SaidFind { waits: [h.0.clone() for h in hosts], had: [h.0.clone() for h in hosts], failed: 0, fresh: true, locked: false, asked: q.clone(), ..s.menus.seek.finds[w].clone() }
     s.menus.seek.finds[w] = move f
-    for (k, host, only) in hosts {
-        let ask = "{\"query\":${quote(q)}$only}"
-        if k == 0 { let id = s.ask("menus:seek:$w:$q", "orchestration.searchThreads", ask); s.menus.seek.finds[w].stream = id }
-        else { s.fleet_ask(k - 1, "said:$host\n$w:$q", "orchestration.searchThreads", ask) }
-    }
+    for (host, part) in hosts { s.seek_send(w, host, part) }
 }
 
 /// `about` is the box and what it asked for.
@@ -99,7 +120,7 @@ pub fn App.seek_heard(mut s: App, about: str, host: str, v: std.json.Cursor) fai
     while list.next_elem()? is .Some(m) {
         let when: str = m.str_or("messageCreatedAt", "")?
         let quality = m.f64_or("quality", -1.0)?
-        found.push(Said { host: host.clone(), thread: m.str_or("threadId", "")?, project: m.str_or("projectId", "")?, message: m.str_or("messageId", "")?, reader: m.str_or("source", "")? == "user", text: m.str_or("snippet", "")?, at: iso_ms(when), when, quality: if quality < 0.0 { 1.0 } else { quality }, hits: m.i64_or("hits", 1)?, rated: quality >= 0.0 })
+        found.push(Said { host: host.clone(), thread: m.str_or("threadId", "")?, message: m.str_or("messageId", "")?, reader: m.str_or("source", "")? == "user", text: m.str_or("snippet", "")?, at: iso_ms(when), when, quality: if quality < 0.0 { 1.0 } else { quality }, hits: m.i64_or("hits", 1)?, rated: quality >= 0.0 })
     }
     s.seek_first(w)
     for x in found { s.menus.seek.finds[w].said.push(x.clone()) }
@@ -137,12 +158,15 @@ pub fn App.seek_failed(mut s: App, kind: str) { s.seek_missed(kind[11..kind.len(
 
 // Threads as they are searched
 
-/// Top-level conversations: no side chats, helpers or what is archived.
+/// Top-level conversations: no side chats, helpers, what is archived, or a copy of a thread that another machine has.
 pub fn App.seek_listed(s: App) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..s.threads.len() { let t: view Thread = s.threads[i]; if !t.archived && !t.beside() { out.push(i) } }
+    for i in 0..s.threads.len() { let t: view Thread = s.threads[i]; if !t.archived && !t.beside() && !t.left() { out.push(i) } }
     out
 }
+
+/// Continued on another machine, or started from one.
+priv fn Thread.left(t: Thread) -> bool { !t.woe.from.is_empty() || t.woe.handoff.contains("\"departed\"") && field(t.woe.handoff, "state") == "departed" }
 
 /// One thread with everything it is found by.
 pub fn App.seek_of(s: App, i: u64) -> SeekItem {
@@ -158,7 +182,7 @@ pub fn App.seek_of(s: App, i: u64) -> SeekItem {
     ages.sort_by { a, b => match std.text.cmp(b.0, a.0) { .Equal => a.1.cmp(b.1), o => o } }
     for n in 0..ages.len() {
         let l: view PullTie = ties.pulls[ages[n].1]
-        x.pulls.push(SeekPull { number: l.number, title: if n < 3 { if l.snapshot is .Some(look) { look.title.clone() } else { "" } } else { "" }, links: ["${l.repository}#${l.number}", l.url.clone()] })
+        x.pulls.push(SeekPull { number: l.number, title: if n < 3 { if l.snapshot is .Some(look) { look.title.clone() ?? "" } else { "" } } else { "" }, links: ["${l.repository}#${l.number}", l.url.clone()] })
     }
     for l in ties.tickets { x.issues.push(SeekIssue { key: l.displayKey.clone(), title: l.title.clone(), scope: l.scope.clone(), url: l.url.clone() }) }
     seek_item(x)
@@ -183,7 +207,7 @@ priv fn App.seek_order(mut s: App, w: u64) {
             let m: view Said = f.said[i]
             let t = s.thread_at(m.thread)
             // Machines with the same thread: only the one it is listed under counts.
-            if t == std.u64.MAX || s.threads[t].host != m.host || s.threads[t].archived || s.threads[t].beside() { continue }
+            if t == std.u64.MAX || s.threads[t].host != m.host || s.threads[t].archived || s.threads[t].beside() || s.threads[t].left() { continue }
             if w == SEEK_SIDE && s.scoped([t]).is_empty() { continue }
             list.push(SeekSaid { thread: s.seek_of(t), reader: m.reader, quality: m.quality, hits: m.hits, at: m.when.clone() })
             from.push(i)
@@ -239,7 +263,7 @@ pub fn seek_find_for(m: Said, query: str) -> (str, u64, u64) {
     let a = seek_ask(query)
     let f = seek_field(m.text)
     let whole: Vec<(u64, u64)> = []
-    if a.exact { whole = seek_places(a, f) } else if !m.rated || m.quality >= 1.25 { let one = seek_asked_again(a.text, true); if one.tokens.len() > 0 { whole = seek_places(one, f) } }
+    if a.exact { whole = seek_places(a, f) } else if !m.rated || m.quality >= 1.25 { let one = seek_asked(a.text, true); if one.tokens.len() > 0 { whole = seek_places(one, f) } }
     if whole.len() > 0 { return (m.text[whole[0].0..whole[0].1].clone(), whole[0].0, whole[0].1) }
     let words: Vec<(u64, u64)> = []
     for i in 0..a.tokens.len() { words.push((a.tokens[i].t.len(), i)) }
@@ -250,8 +274,8 @@ pub fn seek_find_for(m: Said, query: str) -> (str, u64, u64) {
         for c in a.tokens[i].t { std.text.push_scalar(mut w, c) }
         if !seek_long(w) { continue }
         if first.is_empty() { first = w.clone() }
-        let one = seek_asked_again(w, false)
-        let at = seek_places(seek_asked_again(w, true), f)
+        let one = seek_asked(w, false)
+        let at = seek_places(seek_asked(w, true), f)
         if at.is_empty() { at = seek_places(one, f) }
         if !at.is_empty() { return (m.text[at[0].0..at[0].1].clone(), at[0].0, at[0].1) }
     }

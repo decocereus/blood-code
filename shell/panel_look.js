@@ -99,7 +99,6 @@ Object.assign(extra, {
     const e = o.list[q.at]; try { const b = await o.take(e), pic = PICTURE[ending(e.path)], t = pic ? null : plain(b); say(o.key, 'entry', `${q.at} ${pic ? 'picture' : t === null ? 'no' : b.length > 2 ** 20 ? 'cut' : 'text'}\n${pic ? blob(o, b, pic) : t ?? ''}`) } catch (x) { say(o.key, 'entry', `${q.at} bad\n${x.code ?? 'archive-entry-damaged'}`) }
   },
   'look-drop': drop,
-  'look-size': async v => { const [key, url] = v.split('\n'); try { const r = await fetch(url, { method: 'HEAD' }), n = +r.headers.get('content-length'); if (n) say(key, 'size', String(n)) } catch { } },
 })
 // A page or a sample in a frame that can never reach this app: it has no origin of its own.
 customElements.define('x-box', class extends HTMLElement {

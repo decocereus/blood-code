@@ -16,7 +16,7 @@ test "checkouts of one repository are one project until one is kept apart" {
     assert s.project_kin("a").len() == 2
     assert s.project_kin("c").len() == 1
     s.pages.settings.vals.insert("d:sidebarProjectGroupingOverrides", rules_with("{}", ":/w/site-two", "separate"))
-    assert s.group_own("b") == "separate"
+    assert s.group_own_project(s.projects[1]) == "separate"
     assert s.project_kin("a").len() == 1
     s.pages.settings.vals.insert("d:sidebarProjectGroupingOverrides", rules_with("{\":/w/site-two\":\"separate\"}", ":/w/site-two", "inherit"))
     assert s.project_kin("a").len() == 2
@@ -89,4 +89,125 @@ test "an import says what came and what did not" {
     assert bring_said(0, 1, 0) == "1 thread could not be imported."
     assert bring_said(0, 0, 1) == "Could not import thread history."
     assert bring_said(5, 0, 1) == "Imported 5 threads. Some thread history could not be imported."
+}
+
+priv fn second_say(mut s: App, frame: str) fails { std.json.Bad } { s.frame(std.bytes.of_str(frame))? }
+priv fn second_two() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.start("test")
+    let of = ",\"repositoryIdentity\":{\"canonicalKey\":\"g/x/site\"}"
+    second_say(mut s, "{\"_tag\":\"Chunk\",\"requestId\":\"${s.shell}\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"a\",\"title\":\"a\",\"workspaceRoot\":\"/w/site\"$of},{\"id\":\"b\",\"title\":\"b\",\"workspaceRoot\":\"/w/site-two\"$of}],\"threads\":[{\"id\":\"t\",\"projectId\":\"b\",\"title\":\"One\"}]}}]}")?
+    s
+}
+priv fn second_scope(from: str) -> App fails { std.json.Bad } {
+    let s = second_two()?
+    s.event("open", "t", "")
+    if from == "thread" { s.event("menu-title", "", ""); s.event("menus-do", "project-settings", "") } else { s.project_settings(from) }
+    s.event("page", "settings/projects", "")
+    assert s.scope_members().len() == 2
+    s
+}
+
+test "the picture files show when the settings were opened from the second checkout" {
+    let s = second_scope("thread")?
+    assert s.pages.settings.scope == "b"
+    s.event("menu-set-project-file", "", "")
+    let of = ask_of(s, "settings:got:pics:")
+    assert !of.is_empty()
+    second_say(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"entries\":[{\"path\":\"logo.png\",\"kind\":\"file\"}]}}}")?
+    assert !s.v_home_file().contains("Indexing project files…")
+    assert s.v_home_file().contains("logo.png")
+}
+
+test "the import menu lists the scripts when opened from the second checkout" {
+    let s = second_scope("thread")?
+    let of = ask_of(s, "settings:got:t3file:")
+    assert !of.is_empty()
+    second_say(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"contents\":\"{\\\"scripts\\\":[{\\\"name\\\":\\\"Dev\\\",\\\"command\\\":\\\"bun dev\\\"}]}\"}}}")?
+    assert s.v_projects().contains("Import scripts")
+    s.event("menu-set-scripts", "", "")
+    assert s.v_import_menu().contains("bun dev")
+}
+priv fn shared_two(theirs: str, mine: str) -> App {
+    let s = App.new()
+    s.start("test")
+    s.machine = "Studio"
+    s.shell = 1
+    s.kit.page = "settings/projects"
+    s.pages.settings.data.insert("config", "{}")
+    s.machines.list = [Machine { id: "lab", label: "Studio", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "env-a", label: "Workshop", about: "", on: false, ours: true, off: false, relay: false }]
+    s.projects = [Project { id: "own", title: "Local", root: "/lab/alpha", key: "repo:alpha", archived: mine == "archived", pinned: mine == "pinned", ..Project.default() }]
+    let l = Tether.new("env-a", "Workshop")
+    l.tie = .Up
+    l.projects = [Project { id: "far", title: "Remote", root: "/work/alpha", key: "repo:alpha", archived: theirs.contains("archived"), pinned: theirs.contains("pinned"), ..Project.default() }]
+    s.fleet.links = [l]
+    let g = s.scope_groups()
+    s.scope_pick("${g[0].lead.id}\t${g[0].key}")
+    s
+}
+
+test "Archive archives when another machine has the project archived" {
+    let s = shared_two("archived", "")
+    assert s.scope_groups().len() == 1 && s.scope_members().len() == 2
+    assert s.v_projects().contains(">Archive<") && !s.v_projects().contains(">Unarchive<")
+    let _ = drain(mut s)
+    s.event("set-project-archive", "", "")
+    let sent = drain(mut s)
+    assert sent.contains("project.update")
+    assert sent.contains("archived\":true") || sent.contains("archived\\\":true")
+}
+
+test "the switch pins when another machine has the project pinned" {
+    let s = shared_two("archived pinned", "")
+    let _ = drain(mut s)
+    s.event("set-project-pin", "", "")
+    let sent = drain(mut s)
+    assert sent.contains("project.update")
+    assert sent.contains("pinned\":true") || sent.contains("pinned\\\":true")
+}
+
+test "the name of the first checkout is sent when the page shows another" {
+    let s = shared_two("archived", "")
+    let _ = drain(mut s)
+    s.event("set-text", "project:name", "Remote")
+    assert drain(mut s).contains("project.update")
+}
+priv fn stays_exit(mut s: App, id: str, exit: str) fails { std.json.Bad } { s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":$exit}"))? }
+
+/// The oldest request still open whose name starts with `kind`.
+priv fn stays_id(s: App, kind: str) -> str {
+    let best: i64 = 0
+    for (n, k) in s.kit.asks.entries() { if k.starts_with(kind) { let v = std.num.parse_i64(n) ?? 0; if best == 0 || v < best { best = v } } }
+    "$best"
+}
+
+test "a refused removal names the project that stayed" {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"a\",\"title\":\"Boat\",\"workspaceRoot\":\"/lab/boat\",\"repositoryIdentity\":{\"canonicalKey\":\"github.com/x/boat\"}},{\"id\":\"b\",\"title\":\"Boat old\",\"workspaceRoot\":\"/lab/boat-old\",\"repositoryIdentity\":{\"canonicalKey\":\"github.com/x/boat\"}}],\"threads\":[]}}]}"))?
+    s.event("page", "settings/projects", "")
+    s.pages.settings.data.insert("config", "{}")
+    let list = s.v_projects()
+    let at = list.find("data-act=\"menu-set-project-drop\"") ?? list.find("on:") ?? 0
+    let from = list.find_from("on:", at) ?? 0
+    let id = list[from..list.find_from("\"", from) ?? from].clone()
+    s.event("set-project-drop", id, "")
+    let first = stays_id(s, "settings:did:project:remove")
+    let sent = drain(mut s)
+    assert sent.split("project.delete").len() == 3 && (sent.find("\\\"projectId\\\":\\\"a\\\"") ?? sent.find("\"projectId\":\"a\"") ?? 0) < (sent.find("\"projectId\":\"b\"") ?? 0)
+    stays_exit(mut s, first, "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"X\",\"message\":\"Busy.\"}}]}")?
+    assert s.pages.work.said == "Failed to remove \"Boat\""
+}
+
+test "the icon picker starts from the icon of the checkout the page shows" {
+    let s = shared_two("archived", "")
+    s.fleet.links[0].projects[0].icon = Icon { kind: "emoji", name: "⛵", color: "" }
+    let g = s.scope_groups()
+    let first = s.scope_members()[0].clone()
+    let lead = s.scope_member_full(g[0].lead.host, g[0].lead.id) ?? first
+    s.event("menu-set-project-icon", "", "")
+    assert first.id != lead.id
+    assert s.menus.grp.was == lead.title
 }

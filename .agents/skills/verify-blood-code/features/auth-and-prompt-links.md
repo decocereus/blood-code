@@ -4,8 +4,8 @@ Users opening `/new?prompt=...` links get hidden characters stripped with a visi
 
 ## Sub-features
 
-- `prompt-link-hidden-strip`: `/new?prompt=Hello%E2%80%8Bworld` removes zero-width characters and displays `[data-prompt-link-warning]`.
-- `prompt-link-replace-guard`: When the composer already contains user text, `[data-prompt-link-replace]` blocks silent overwrite until the user clicks `[data-act=pl-replace-draft]`.
+- `prompt-link-hidden-strip`: `/new?prompt=Hello%E2%80%8Bworld` opens a new thread without zero-width characters and says so in a notice.
+- `prompt-link-replace-guard`: When a link names a thread whose composer already contains user text, a dialog blocks silent overwrite until the user clicks `[data-act=desk-prompt]`.
 - `connect-agent-surface`: Visiting `/connect-agent?...` calls `POST /oauth/mcp/approval` and renders the requesting client identity cleanly.
 
 ## How to get to it (user POV)
@@ -16,8 +16,8 @@ Users opening `/new?prompt=...` links get hidden characters stripped with a visi
 
 Preconditions: Isolated mock server running at `$BASE_URL` serving `/oauth/mcp/approval` and `/oauth/mcp/decision`.
 
-- **Prompt link sanitization & replace guard**: Run `node e2e/run.mjs --url "$BASE_URL" --suite prompt-link --headless --evidence "$EVIDENCE_DIR"`. Observable result: `hasWarning: true`, `hasReplace: true`, `replaced: true`, `errors: []`.
-- **OAuth connect-agent surface**: Run `node e2e/run.mjs --url "$BASE_URL" --suite auth --headless --evidence "$EVIDENCE_DIR"`. Observable result: `loaded: true`, `errors: []`.
+- **Prompt link sanitization & replace guard**: Run `node e2e/run.mjs --url "$BASE_URL" --suite prompt-link --evidence "$EVIDENCE_DIR"`. Observable result: `cleaned: true`, `hasWarning: true`, `asked: true`, `replaced: true`, `errors: []`.
+- **OAuth connect-agent surface**: Run `node e2e/run.mjs --url "$BASE_URL" --suite auth --evidence "$EVIDENCE_DIR"`. Observable result: `loaded: true`, `errors: []`.
 
 ## Gotchas
 

@@ -24,17 +24,21 @@ test "a gateway is an address and nothing more" {
     assert !src_origin("gateway.example") && !src_origin("https://a.b/path") && !src_origin("https://me@a.b") && !src_origin("https://")
 }
 
+/// These machines (id, name) are there: the first is in use, the others are connected.
+priv fn places_up(mut s: App, all: Vec<(str, str)>) {
+    s.machine = all[0].1.clone()
+    s.machines.list = [Machine { id: id.clone(), label: name.clone(), about: "", on: id == all[0].0, ours: true, off: false, relay: false } for (id, name) in all]
+    s.fleet.links = []
+    for (id, name) in all[1..all.len()] { let l = Tether.new(id, name); l.tie = .Up; s.fleet.links.push(move l) }
+}
+
 /// Two machines that answer: the one in use and "far". `mine` and `theirs` are their settings.
 priv fn two_places(mine: Vec<(str, str)>, theirs: str) -> App {
     let s = App.new()
-    s.machine = "Desk"
     s.shell = 1
     s.pages.settings.data.insert("config", "{}")
     for (k, v) in mine { s.pages.settings.vals.insert("s:$k", v.clone()) }
-    s.machines.list = [Machine { id: "here", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "far", label: "Attic", about: "", on: false, ours: true, off: false, relay: false }]
-    let l = Tether.new("far", "Attic")
-    l.tie = .Up
-    s.fleet.links = [l]
+    places_up(mut s, [("here", "Desk"), ("far", "Attic")])
     s.pages.settings.data.insert("far:sets@far", theirs.clone())
     s
 }
@@ -88,13 +92,22 @@ test "a source has one row and tells of each machine that has trouble" {
     assert one.len() == 1 && !v_src_row(one[0], false, false).contains("Attic") && v_src_row(one[0], false, false).contains("It broke")
 }
 
+test "each platform of a source wears its own mark" {
+    let s = two_places([("enableDeviceSupport", "true")], "{}")
+    s.pages.settings.data.insert("devices", "{\"hosts\":[{\"id\":\"local\",\"kind\":\"local\",\"platforms\":[{\"platform\":\"ios\",\"available\":true},{\"platform\":\"android\",\"available\":true}]}],\"hostStatuses\":{\"local\":{\"status\":\"ready\"}}}")
+    let marks = v_src_row(s.src_rows()[0], false, false).split("menu-set-devplat")
+    assert marks.len() == 3
+    assert marks[1].contains("iOS available") && marks[1].contains("class=\"size-3.5 -translate-y-px\"><path d=\"M12.152 6.896c") && !marks[1].contains("lucide-bot")
+    assert marks[2].contains("Android available") && marks[2].contains("class=\"size-3.5\"><path d=\"m8 3-1-2m9 2 1-2\"") && !marks[2].contains("lucide-bot")
+}
+
 test "a switch that differs between machines stands halfway and turns on everywhere" {
     let s = two_places([("enableDeviceSupport", "true")], "{\"enableDeviceSupport\":false}")
     s.pages.settings.data.insert("devices", "{\"hosts\":[]}")
     assert s.spot_mixed("enableDeviceSupport")
     let html = s.device_switch("s:enableDeviceSupport", "<button aria-checked=\"true\" data-checked=\"\"><span data-slot=\"switch-thumb\" class=\"a\"></span></button>")
     assert html.contains("aria-checked=\"mixed\"") && html.contains("opacity-70 a\"")
-    assert s.device_flip("s:enableDeviceSupport", false)
+    assert s.device_flip("s:enableDeviceSupport")
     assert s.runs("hub") && asked_far(s) == "set:dev:hub:far"
     // Both answered, one of them badly: the switch is free again and says who refused.
     s.run_in("hub", "own", true, "{}")
@@ -109,7 +122,7 @@ test "a change goes to the chosen machine alone" {
     assert s.spot_label(s.spot_on()) == "Attic" && s.spots_picked().len() == 1
     s.pages.settings.data.insert("devices@far", "{\"hosts\":[]}")
     assert !s.device_waits("s:enableDeviceSupport")
-    let _ = s.device_flip("s:enableDeviceSupport", false)
+    let _ = s.device_flip("s:enableDeviceSupport")
     assert s.set_data("run:hub") == "far"
     // A machine that is gone is not waited for.
     s.fleet.links[0].tie = .Off
@@ -181,4 +194,41 @@ test "a connection is tried from every machine" {
     assert html.contains("1 of 2 failed") && html.contains("No route") && html.contains("iOS available")
     s.type_put("dev:target", "me@other")
     assert s.v_source_form().contains("Check access before saving")
+}
+
+test "a test version stands after the version before it and after an earlier test version" {
+    assert tool_version("{\"requiredVersion\":\"1.3.0\",\"installedVersions\":[\"1.2.2\",\"1.2.3-beta.1\"]}") == "1.2.3-beta.1"
+    assert tool_version("{\"requiredVersion\":\"1.3.0\",\"installedVersions\":[\"1.2.3-alpha.5\",\"1.2.3-beta.1\"]}") == "1.2.3-beta.1"
+}
+
+priv fn port_ssh(port: str) -> App {
+    let s = App.new()
+    s.start("test")
+    s.shell = 1
+    s.machine = "Desk"
+    s.pages.settings.data.insert("config", "{}")
+    s.machines.list = [Machine { id: "here", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }]
+    s.source_edit("deviceHosts\t")
+    s.type_put("dev:label", "Mini")
+    s.type_put("dev:target", "me@mini")
+    s.type_put("dev:port", port)
+    let _ = drain(mut s)
+    s
+}
+
+test "a port with a zero in front is the number" {
+    let ok = port_ssh("2222")
+    ok.event("set-dev-save", "", "")
+    let fine = drain(mut ok)
+    assert fine.contains("\"port\":2222")
+    let s = port_ssh("022")
+    let (_, problem) = s.src_problem()
+    assert problem.is_empty()
+    let _ = s.source_form_event("set-dev-test", "")
+    let sent = drain(mut s)
+    assert sent.contains("device.testHost") && sent.contains("\"port\":22") && !sent.contains("\"port\":022")
+    let t = port_ssh("02222")
+    t.event("set-dev-save", "", "")
+    let out = drain(mut t)
+    assert out.contains("\"port\":2222")
 }

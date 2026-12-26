@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // Automated real-browser E2E UI-state & functional parity runner for Blood Code (blood-code).
 // Zero npm dependencies: talks directly to Chrome DevTools Protocol over native WebSocket.
-// Uses ONE browser tab sequentially to keep Mac CPU/RAM minimal, and cleans up ONLY processes it launched.
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+// Uses ONE browser tab sequentially to keep Mac CPU/RAM minimal, or one per worker with --jobs N, and cleans up ONLY processes it launched.
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { CDP, startBrowser, startServer } from './browser.mjs'
 
 const args = process.argv.slice(2)
-const flag = k => args.includes(k)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
 
 const root = resolve(import.meta.dirname, '..')
@@ -17,93 +15,6 @@ const suiteFilter = arg('--suite', 'all')
 const evidenceDir = arg('--evidence', '')
 const externalUrl = arg('--url', '')
 const externalCdp = arg('--cdp', '')
-const headless = flag('--headless') || !externalCdp
-
-function findBrowser() {
-  const candidates = [process.env.BLOOD_CODE_CHROME]
-  const hfDir = join(process.env.HOME ?? '', '.cache/hyperframes/chrome/chrome-headless-shell')
-  if (existsSync(hfDir)) {
-    try {
-      for (const ver of readdirSync(hfDir)) {
-        for (const arch of ['chrome-headless-shell-mac-arm64', 'chrome-headless-shell-mac-x64', 'chrome-headless-shell-linux64']) {
-          candidates.push(join(hfDir, ver, arch, 'chrome-headless-shell'))
-        }
-      }
-    } catch { }
-  }
-  candidates.push(
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  )
-  for (const c of candidates.filter(Boolean)) {
-    if (existsSync(c) && statSync(c).isFile()) return c
-  }
-  throw new Error(`No Chrome/chrome-headless-shell binary found. Set BLOOD_CODE_CHROME or pass --cdp <wsUrl>.`)
-}
-
-function findBun() {
-  const candidates = [
-    process.env.BLOOD_CODE_BUN,
-    join(process.env.HOME ?? '', '.bun/bin/bun'),
-    'bun',
-  ].filter(Boolean)
-  for (const c of candidates) if (c === 'bun' || existsSync(c)) return c
-  return 'bun'
-}
-
-async function startMockServer() {
-  const bun = findBun()
-  const proc = spawn(bun, [join(root, 'e2e/mock-server.mjs'), '--dist', distDir, '--port', '0'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  let errBuf = ''
-  proc.stderr.on('data', d => { errBuf += d })
-  const info = await new Promise((res, rej) => {
-    let buf = ''
-    const t = setTimeout(() => rej(new Error(`Mock server startup timeout. stderr=${errBuf}`)), 10000)
-    proc.stdout.on('data', chunk => {
-      buf += chunk
-      const line = buf.split('\n').find(l => l.startsWith('READY '))
-      if (line) { clearTimeout(t); res(JSON.parse(line.slice(6))) }
-    })
-    proc.on('exit', code => { clearTimeout(t); rej(new Error(`Mock server exited ${code}: ${errBuf}`)) })
-  })
-  return { proc, ...info }
-}
-
-async function startBrowser() {
-  const bin = findBrowser()
-  const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-e2e-chrome-'))
-  const proc = spawn(bin, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
-  const wsUrl = await new Promise((res, rej) => {
-    let err = ''
-    const t = setTimeout(() => rej(new Error(`Chrome startup timeout: ${err}`)), 12000)
-    proc.stderr.on('data', chunk => {
-      err += chunk
-      const m = err.match(/DevTools listening on (ws:\/\/[^\s]+)/)
-      if (m) { clearTimeout(t); res(m[1]) }
-    })
-    proc.on('exit', code => { clearTimeout(t); rej(new Error(`Chrome exited ${code}: ${err}`)) })
-  })
-  // Get first page target WS URL
-  const httpBase = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '')
-  const listResp = await fetch(`${httpBase}/json/list`)
-  const targets = await listResp.json()
-  let pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
-  if (!pageTarget) {
-    const newResp = await fetch(`${httpBase}/json/new?about:blank`, { method: 'PUT' }).catch(() => fetch(`${httpBase}/json/new?about:blank`))
-    pageTarget = await newResp.json()
-  }
-  return { proc, profileDir, wsUrl: pageTarget.webSocketDebuggerUrl }
-}
 
 // With --calls a build made by tools/split.mjs says which of its functions ran. What every page of the run called is put together in that file,
 // and in <file>.starts only what the first pages call, opened again after each test with all that it left behind.
@@ -121,45 +32,17 @@ async function noteStarts(cdp, baseUrl) {
   }
 }
 
-class CDP {
-  constructor(wsUrl) { this.wsUrl = wsUrl; this.seq = 0; this.navSeq = 0; this.pending = new Map(); this.consoleErrors = []; this.pageErrors = [] }
+class Page extends CDP {
+  navSeq = 0
   async connect() {
-    this.ws = new WebSocket(this.wsUrl)
-    await new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej })
-    this.ws.onmessage = e => {
-      const m = JSON.parse(String(e.data))
-      if (m.id && this.pending.has(m.id)) {
-        const { res, rej } = this.pending.get(m.id)
-        this.pending.delete(m.id)
-        if (m.error) rej(new Error(m.error.message)); else res(m.result)
-      } else if (m.method === 'Runtime.bindingCalled') { addCalls(Buffer.from(m.params.payload, 'base64'))
-      } else if (m.method === 'Runtime.exceptionThrown') {
-        this.pageErrors.push(m.params?.exceptionDetails?.exception?.description ?? m.params?.exceptionDetails?.text ?? 'exception')
-      } else if (m.method === 'Console.messageAdded' && m.params?.message?.level === 'error') {
-        this.consoleErrors.push(m.params.message.text)
-      }
-    }
-    await this.send('Page.enable')
-    await this.send('Runtime.enable')
-    await this.send('Console.enable')
-    if (callsFile) { await this.send('Runtime.addBinding', { name: 'bloodCalls' }); await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${noteCalls})()` }) }
-    await this.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-  }
-  send(method, params = {}) {
-    const id = ++this.seq
-    return new Promise((res, rej) => {
-      this.pending.set(id, { res, rej })
-      this.ws.send(JSON.stringify({ id, method, params }))
-    })
-  }
-  async eval(expr) {
-    const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'eval error')
-    return r.result?.value
+    await super.connect()
+    this.ws.addEventListener('message', e => { const m = JSON.parse(String(e.data)); if (m.method === 'Fetch.requestPaused') setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }).catch(() => { }), this.late ?? 300) })
+    if (!callsFile) return
+    this.ws.addEventListener('message', e => { const m = JSON.parse(String(e.data)); if (m.method === 'Runtime.bindingCalled') addCalls(Buffer.from(m.params.payload, 'base64')) })
+    await this.send('Runtime.addBinding', { name: 'bloodCalls' }); await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${noteCalls})()` })
   }
   async goto(url) {
     this.pageErrors = []
-    this.consoleErrors = []
     // Force a fresh document navigation even when only the hash matches the previous suite.
     const [base, hashPart] = url.split('#')
     const sep = base.includes('?') ? '&' : '?'
@@ -173,14 +56,10 @@ class CDP {
     await new Promise(r => setTimeout(r, 250))
   }
   async screenshot(name) {
-    if (!evidenceDir) return null
+    if (!evidenceDir) return
     mkdirSync(evidenceDir, { recursive: true })
-    const { data } = await this.send('Page.captureScreenshot', { format: 'png' })
-    const out = join(evidenceDir, `${name}.png`)
-    writeFileSync(out, Buffer.from(data, 'base64'))
-    return out
+    await super.screenshot(join(evidenceDir, `${name}.png`))
   }
-  close() { try { this.ws?.close() } catch { } }
 }
 
 function controls(cdp) {
@@ -231,6 +110,11 @@ function controls(cdp) {
   }
   return {click, waitFor, press, move, failing, tap, drag}
 }
+// Every page from now on keeps what its shell tells Blood in `e2eSaid`, as name, id and value. The answer ends that. `more` runs before the page.
+async function listen(cdp, more = '') {
+  const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `{ let app; const said = window.e2eSaid = []; Object.defineProperty(window, 'bloodCode', { get: () => app, set: v => { app = v; const event = v.event; v.event = (...a) => { said.push(a); return event.apply(v, a) } } }) } ${more}` })
+  return () => cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+}
 const post = (url, body) => fetch(url, {method:'POST', ...(body === undefined ? {} : {body:JSON.stringify(body)})})
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -246,7 +130,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 100))
       const msgEl = document.querySelector('[data-r^="text:"]')
@@ -254,46 +137,44 @@ const SUITES = {
       const sel = JSON.stringify({ text: 'Optional perf/size pass', start: 0, end: 23, prefix: '', suffix: '' })
       const c1 = 'First sentence here. And a second sentence with (parens) and more words that definitely exceed sixty four characters cleanly.'
       const c2 = 'Updated longer comment with [brackets], (parens), and extra detail beyond 64 characters to verify re-edit works!'
+      const cite = async button => {
+        window.bloodCode.event('talk-cite-put', mid, sel)
+        await new Promise(r => setTimeout(r, 140))
+        document.querySelector('[data-cite=' + button + ']')?.click()
+        await new Promise(r => setTimeout(r, 120))
+      }
+      const save = async words => {
+        const box = document.querySelector('textarea[placeholder*="comment"]')
+        box.value = words
+        box.dispatchEvent(new Event('input', { bubbles: true }))
+        document.querySelector('[data-cite=save]')?.click()
+        await new Promise(r => setTimeout(r, 140))
+      }
 
       // 1. Fresh cite -> Cancel on empty draft must leave empty draft
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelEmpty = draft.pen.said() === ''
 
       // 2. Fresh cite with existing prefix -> Cancel must restore exact prefix (no stray space)
       draft.pen.edit(0, 0, 'prefix')
       await new Promise(r => setTimeout(r, 80))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelPrefix = draft.pen.said() === 'prefix'
 
       // 2b. Fresh cite inserted mid-draft ("a| b") -> Cancel must preserve "a b" (not "ab")
       draft.pen.edit(0, draft.pen.said().length, 'a b', 1, 1)
       await new Promise(r => setTimeout(r, 80))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelMidSpace = draft.pen.said() === 'a b'
 
       // 2c. Duplicate citation inserted before an existing identical citation -> Cancel removes ONLY the new one
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 60))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 120))
+      await cite('save')
       const existingCite = draft.pen.said()
       draft.pen.edit(0, 0, '', 0, 0)
       await new Promise(r => setTimeout(r, 60))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelDupKeep = draft.pen.said() === existingCite
 
       // 3. Fresh cite -> long comment1 -> Save -> check pen URL + surviving pencil trigger
@@ -301,11 +182,7 @@ const SUITES = {
       await new Promise(r => setTimeout(r, 80))
       window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
-      const ta1 = document.querySelector('textarea[placeholder*="comment"]')
-      ta1.value = c1
-      ta1.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 140))
+      await save(c1)
       const raw1 = draft.pen.said()
       const pencil1 = draft.querySelector('[data-citation-comment-trigger]')
 
@@ -314,10 +191,7 @@ const SUITES = {
       await new Promise(r => setTimeout(r, 140))
       const ta2 = document.querySelector('textarea[placeholder*="comment"]')
       const reloadedExact = ta2?.value === c1
-      ta2.value = c2
-      ta2.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 140))
+      await save(c2)
       const raw2 = draft.pen.said()
       const pencil2 = draft.querySelector('[data-citation-comment-trigger]')
 
@@ -340,11 +214,7 @@ const SUITES = {
       const realChip = draft.querySelector('[data-citation-comment-trigger]')
       realChip?.click()
       await new Promise(r => setTimeout(r, 140))
-      const ta3 = document.querySelector('textarea[placeholder*="comment"]')
-      ta3.value = 'Edited real chip only'
-      ta3.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 140))
+      await save('Edited real chip only')
       const afterFencedEdit = draft.pen.said()
       const fencedUntouched = afterFencedEdit.startsWith(fence + '\\n' + rawChipOnly + '\\n' + fence + '\\n') && afterFencedEdit.includes('Edited+real+chip+only')
 
@@ -370,7 +240,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'no draft' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Test optimistic send + deterministic server refusal -> draft must roll back AND show refusal!
       const msg = 'FORCE_REFUSAL verify optimistic rollback'
       draft.pen.edit(0, draft.pen.said().length, msg)
@@ -406,7 +275,6 @@ const SUITES = {
     const res = await cdp.eval(`(async () => {
       const subId = ${JSON.stringify(THREAD_SUB)}
       for (let i = 0; i < 60 && !document.querySelector('[data-r=list] [data-act=open]'); i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       // Verify sidebar thread row <li> elements inside side:* regions have non-zero height & sidebar-section metadata (menus_drag compatibility)
       const listEl = document.querySelector('ul[data-r=list]')
       const rowLis = [...(listEl?.children ?? [])].filter(e => e.dataset?.r?.startsWith('side:')).flatMap(e => [...e.children]).filter(e => e.tagName === 'LI')
@@ -454,13 +322,11 @@ const SUITES = {
   async settings(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       const slugs = [
-        'general', 'appearance', 'themes', 'threads', 'composer', 'providers', 'models',
-        'tools', 'skills', 'keybindings', 'voice', 'notifications', 'projects', 'git',
-        'source-control', 'environments', 'access', 'maintenance', 'storage', 'diagnostics',
-        'telemetry', 'exports', 'workflows', 'widgets', 'about', 'advanced',
+        // Every name of page_name in src/settings_kit.blood, then two that are no page.
+        'general', 'appearance', 'chat', 'diffs', 'keybindings', 'voice', 'snap-shot', 'providers', 'tools', 'threads',
+        'browser', 'devices', 'scheduled-tasks', 'projects', 'source-control', 'worktrees', 'connections', 'access', 'secrets',
+        'maintenance', 'labs', 'about', 'archived', 'diagnostics', 'open-source-licenses',
         'snapshot', 'nonexistent-slug-guard',
       ]
       const failed = []
@@ -472,10 +338,11 @@ const SUITES = {
           break
         }
       }
-      // Verify maintenance cleanup report renders
+      // The report of the last cleanup, which nothing else on any page draws
       window.bloodCode.event('page', 'settings/maintenance', '')
-      await new Promise(r => setTimeout(r, 150))
-      const hasMaint = document.body.textContent.length > 100
+      const maint = () => { const e = document.getElementById('storage-cleanup-last-run'); return !!e?.checkVisibility() && e.textContent.includes('2 removed, 1 kept') }
+      for (let i = 0; i < 40 && !maint(); i++) await new Promise(r => setTimeout(r, 50))
+      const hasMaint = maint()
       return { ok: failed.length === 0 && hasMaint && window.bloodCodeErrors.length === 0, checkedSlugs: slugs.length, failed, hasMaint, errors: window.bloodCodeErrors }
     })()`)
     await cdp.screenshot('settings-maint')
@@ -485,8 +352,6 @@ const SUITES = {
   async work(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !window.bloodCode; i++) await new Promise(r => setTimeout(r, 100))
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
       for (const p of ['pull-requests', 'issues', 'workflows', 'agents', 'usage']) {
         window.bloodCode.event('page', p, '')
         await new Promise(r => setTimeout(r, 70))
@@ -503,52 +368,23 @@ const SUITES = {
   },
 
   async 'prompt-link'(cdp, baseUrl) {
+    const {waitFor, click} = controls(cdp), said = "document.querySelector('[data-input=draft]')?.pen?.said()"
+    // The address of a shared link opens a new thread with its words, without the hidden character, and says so.
+    await cdp.goto(`${baseUrl}/new?prompt=Hello%E2%80%8Bworld`)
+    const cleaned = await waitFor(`${said} === 'Helloworld'`)
+    const hasWarning = await waitFor(`document.body.textContent.includes('This prompt had hidden characters, it may be malicious')`)
+    // A link to a thread where something is written asks before it replaces that.
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
-    const res = await cdp.eval(`(async () => {
-      for (let i = 0; i < 60 && !document.querySelector('[data-input=draft]')?.pen; i++) await new Promise(r => setTimeout(r, 100))
-      const draft = document.querySelector('[data-input=draft]')
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
-      // Open a new thread draft with existing user text, then open /new?prompt= with hidden zero-width char -> warning AND replace guard
-      window.bloodCode.event('new', '', '')
-      await new Promise(r => setTimeout(r, 100))
-      const newDraft = document.querySelector('[data-input=draft]')
-      newDraft.pen.edit(0, newDraft.pen.said().length, 'Existing user work')
-      window.bloodCode.event('draft', '', 'Existing user work')
-      await new Promise(r => setTimeout(r, 80))
-      window.bloodCode.event('page', 'new?prompt=Hello%E2%80%8Bworld', '')
-      await new Promise(r => setTimeout(r, 150))
-      const hasWarning = !!document.querySelector('[data-prompt-link-warning]')
-      const hasReplace = !!document.querySelector('[data-prompt-link-replace]')
-      // Confirm replacement -> draft becomes sanitized "Helloworld"
-      document.querySelector('[data-act="pl-replace-draft"]')?.click()
-      await new Promise(r => setTimeout(r, 120))
-      const replaced = newDraft.pen.said().includes('Helloworld') && !newDraft.pen.said().includes('\\u200B')
-
-      // Test standalone new-thread-link actions: Clone, Reopen, Checkout actually transition out of front & open target UI
-      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'missing-repository', search: '?repo=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code&prompt=hi' }))
-      await new Promise(r => setTimeout(r, 120))
-      document.querySelector('[data-act="pl-clone"]')?.click()
-      await new Promise(r => setTimeout(r, 140))
-      const cloneOpenedPal = (document.querySelector('[data-input=menus-pal]')?.value ?? '').includes('github.com/decocereus/blood-code')
-      window.bloodCode.event('layer-close', '', '')
-      await new Promise(r => setTimeout(r, 60))
-
-      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'pull-request-checkout', search: '?pr=https%3A%2F%2Fgithub.com%2Fdecocereus%2Fblood-code%2Fpull%2F42' }))
-      await new Promise(r => setTimeout(r, 120))
-      document.querySelector('[data-act="pl-checkout"]')?.click()
-      await new Promise(r => setTimeout(r, 140))
-      const checkoutOpenedPr = !document.body.textContent.includes('Check out decocereus/blood-code#42?') && document.body.textContent.includes('Pull requests')
-
-      window.bloodCode.event('front', 'new-thread-link', JSON.stringify({ status: 'opened', search: '?prompt=reopened' }))
-      await new Promise(r => setTimeout(r, 120))
-      history.replaceState(null, '', '/?prompt=reopened')
-      document.querySelector('[data-act="pl-reopen"]')?.click()
-      await new Promise(r => setTimeout(r, 160))
-      const reopenExitedFront = !document.body.textContent.includes('This link is open')
-
-      return { ok: hasWarning && hasReplace && replaced && cloneOpenedPal && checkoutOpenedPr && reopenExitedFront && window.bloodCodeErrors.length === 0, hasWarning, hasReplace, replaced, cloneOpenedPal, checkoutOpenedPr, reopenExitedFront, errors: window.bloodCodeErrors }
+    await waitFor(`!!document.querySelector('[data-input=draft]')?.pen && !!document.querySelector('[data-r^="text:"]')`)
+    await cdp.eval(`(async () => {
+      const { pen } = document.querySelector('[data-input=draft]'), { link } = await import(new URL('desktop.js', document.querySelector('script[type=module]').src))
+      pen.edit(0, pen.said().length, 'Existing user work'); window.bloodCode.event('draft', '', 'Existing user work')
+      link('https://app.t3.codes/threads/env-e2e-local/e2e-thread-main?prompt=Second%E2%80%8Bprompt')
     })()`)
-    return res
+    const asked = await waitFor(`!!document.querySelector('[data-act=desk-prompt]') && ${said} === 'Existing user work'`)
+    if (asked) await click('[data-act=desk-prompt]')
+    const replaced = asked && await waitFor(`${said} === 'Secondprompt'`), errors = await cdp.eval('window.bloodCodeErrors')
+    return {ok:cleaned && hasWarning && replaced && !errors.length, cleaned, hasWarning, asked, replaced, errors}
   },
 
   async 'thread-links'(cdp, baseUrl) {
@@ -558,7 +394,6 @@ const SUITES = {
       for (let i = 0; i < 60 && !(document.querySelector('[data-input=draft]')?.pen && document.querySelector('[data-r^="text:"]')); i++) await new Promise(r => setTimeout(r, 100))
       const draft = document.querySelector('[data-input=draft]')
       if (!draft?.pen) return { ok: false, why: 'draft or pen missing' }
-      if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0
 
       // Wait briefly for archived thread metadata lookup (orchestration.getThreadLinkMetadata)
       for (let i = 0; i < 30 && !document.body.textContent.includes('Archived Design Thread'); i++) await new Promise(r => setTimeout(r, 50))
@@ -696,7 +531,7 @@ const SUITES = {
 
   async usage(cdp, baseUrl) {
     const url = baseUrl + '/env-e2e-local/e2e-thread-main'
-    const {click, waitFor} = controls(cdp)
+    const {click, waitFor, tap, press} = controls(cdp)
     const open = async () => {
       await cdp.goto(url)
       if (!await cdp.eval("!!document.querySelector('[data-fleet]')")) await click('[data-act=fleet-toggle]')
@@ -727,10 +562,7 @@ const SUITES = {
     for (const id of ['tokens','limits','cost']) {
       const point = targets.find(t => t.id === id)
       if (!point) return {ok:false, reason:'Missing metric '+id}
-      const {x,y} = point
-      for (const type of ['mousePressed','mouseReleased']) {
-        await cdp.send('Input.dispatchMouseEvent', {type,x,y,button:'left',clickCount:1})
-      }
+      await tap(point.x, point.y)
       const fixed = await waitFor(`document.querySelector('.f-report [data-act=set-use-metric][aria-pressed=true]')?.dataset.id === '${id}' &&
         ${JSON.stringify(targets)}.every(t => document.elementFromPoint(t.x,t.y)?.closest('[data-act=set-use-metric]')?.dataset.id === t.id)`)
       if (!fixed) return {ok:false, reason:'Metric targets shifted on '+id}
@@ -750,9 +582,7 @@ const SUITES = {
       if (metric === 'tokens') {
         await click('.f-report [data-act=menu-set-use-limit]')
         if (!await waitFor("!!document.querySelector('[data-slot=popover-popup]')")) return {ok:false, reason:'Limit detail'}
-        for (const type of ['keyDown','keyUp']) {
-          await cdp.send('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27})
-        }
+        await press('Escape')
         if (!await waitFor("!!document.querySelector('.f-report') && !document.querySelector('[data-slot=popover-popup]')")) {
           return {ok:false, reason:'Escape should close just the account details'}
         }
@@ -790,8 +620,7 @@ const SUITES = {
       if (!await wear(false)) return {ok:false, reason:'All agents'}
       const plain = await read(); if (!await wear(true)) return {ok:false, reason:'All agents in Blood Mode'}
       const blood = await read(); await cdp.screenshot('blood-mode-agents'); await cdp.eval("document.querySelector('.f-report').scrollIntoView()"); await cdp.screenshot('blood-mode-usage')
-      // Out of it while the page is open.
-      await cdp.eval("localStorage.setItem('blood:palette', ''); void bloodCode.event('page', 'settings/appearance', '')"); await wear(false); const after = await read()
+      await wear(false); const after = await read()
       const ok = plain.dry > 0 && blood.dry === 0 && after.dry === plain.dry && plain.hard === 0 && blood.hard === 1 && blood.cells >= plain.cells && String(blood.heart) === String(plain.heart) &&
         red(blood.total) && red(blood.metric) && !red(blood.label) && !red(plain.total) && !red(plain.metric) && blood.errors === 0
       return {ok, plain, blood}
@@ -1122,6 +951,151 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/crowd?n=0') }
   },
 
+  // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
+  async lostWork(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp)
+    const said = words => `document.querySelector('[data-input=draft]')?.pen?.said() === ${JSON.stringify(words)}`
+    const sent = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag)
+    const drop = async () => { await cdp.eval("window.dropped = 0, bloodCode.event = (e => (...a) => { if (a[0] === 'conn-lost') dropped = 1; if (a[0] === 'conn-up' && dropped) dropped = 2; return e.apply(bloodCode, a) })(bloodCode.event)"); await post(baseUrl + '/e2e/drop'); return waitFor('dropped === 2') }
+    const write = async text => { await click('[data-input=draft]'); await cdp.send('Input.insertText', {text}) }
+    const thread = baseUrl + '/env-e2e-local/e2e-thread-main', got = {}
+    try {
+      await cdp.goto(thread)
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+      await click('[data-act=new][aria-label^="New thread in"]')
+      if (!await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`)) return {ok:false, reason:'No new thread'}
+      // The first message of a thread goes out, and the connection drops before the answer.
+      await post(baseUrl + '/e2e/mute?tags=orchestration.launchThread'); await write('Fold a boat'); await pause(150)
+      const before = (await sent('orchestration.launchThread')).length
+      await press('Enter'); await pause(200)
+      if ((await sent('orchestration.launchThread')).length !== before + 1) return {ok:false, reason:'Not sent'}
+      got.again = await drop(); got.back = await waitFor(said('Fold a boat')); got.told = await waitFor("document.body.innerText.includes('The connection was lost.')"); await cdp.screenshot('lost-work')
+      got.once = (await sent('orchestration.launchThread')).length === before + 1
+      await post(baseUrl + '/e2e/mute'); await click('[data-input=draft]'); await press('Enter'); await pause(200)
+      const calls = await sent('orchestration.launchThread')
+      got.sends = calls.length === before + 2 && calls.at(-1).payload.initialMessage?.text === 'Fold a boat'
+      // A tab that is reloaded before the connection is back still has the words.
+      await cdp.goto(thread); if (!await waitFor("!!document.querySelector('[data-act=new][aria-label^=\"New thread in\"]')")) return {ok:false, reason:'No sidebar', got}
+      await click('[data-act=new][aria-label^="New thread in"]')
+      if (!await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`)) return {ok:false, reason:'No other new thread', got}
+      await post(baseUrl + '/e2e/mute?tags=orchestration.launchThread'); await write('Fold a crane'); await pause(150); await press('Enter'); await pause(300)
+      got.gone = await cdp.eval(said(''))
+      await cdp.eval("window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0 } send() {} close() {} }, 0"); await post(baseUrl + '/e2e/drop')
+      got.held = await waitFor("(localStorage.getItem('blood:unsent') ?? '').includes('Fold a crane')")
+      await post(baseUrl + '/e2e/mute'); await cdp.goto(baseUrl); got.reloaded = await waitFor(said('Fold a crane'))
+      // A reply to an agent leaves the drafts of the threads alone.
+      await post(baseUrl + '/e2e/activity?view=working'); await cdp.goto(thread)
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer', got}
+      await write('a long unsent thought')
+      got.kept = await waitFor("(localStorage.getItem('blood:unsent') ?? '').includes('a long unsent thought')")
+      // An earlier suite may have left a draft there, so this is what the box holds and not only what was typed now.
+      const words = await cdp.eval("document.querySelector('[data-input=draft]').pen.said()")
+      await cdp.eval("void bloodCode.event('fleet-toggle')")
+      if (!await waitFor("!!document.querySelector('[data-act=fleet-reply]')?.offsetWidth")) return {ok:false, reason:'No agent to reply to', got}
+      await click('[data-act=fleet-reply]')
+      if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No reply field', got}
+      const told = (await sent('orchestration.dispatchCommand')).length
+      await cdp.send('Input.insertText', {text:'go on'}); await press('Enter'); await pause(500)
+      got.replied = (await sent('orchestration.dispatchCommand')).slice(told).some(r => r.payload.text === 'go on')
+      // One whose connection drops before the answer is back in its field, and goes out again only when the reader sends it.
+      const replies = async words => (await sent('orchestration.dispatchCommand')).filter(r => r.payload.text === words).length, field = "document.querySelector('[data-fleet-say]')"
+      await post(baseUrl + '/e2e/mute?tags=orchestration.dispatchCommand'); await click('[data-act=fleet-reply]')
+      if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No second reply field', got}
+      await cdp.send('Input.insertText', {text:'and fold it twice'}); await press('Enter'); await pause(300)
+      got.away = await replies('and fold it twice') === 1 && await cdp.eval(`!${field}`)
+      await drop(); got.returned = await waitFor(`${field}?.value === 'and fold it twice' && document.querySelector('.f-wrong')?.innerText === 'The connection was lost.'`); await cdp.screenshot('lost-work-reply')
+      got.unsent = await replies('and fold it twice') === 1
+      await post(baseUrl + '/e2e/mute')
+      if (got.returned) { await click('[data-fleet-say]'); await press('Enter'); await pause(300); got.resent = await replies('and fold it twice') === 2 }
+      // One that comes back while the next is typed stands above it, and the cursor stays where it was.
+      await post(baseUrl + '/e2e/mute?tags=orchestration.dispatchCommand'); await click('[data-act=fleet-reply]'); if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No third reply field', got}
+      await cdp.send('Input.insertText', {text:'first one'}); await press('Enter'); await pause(300); await click('[data-act=fleet-reply]'); if (!await waitFor("document.activeElement?.matches('[data-fleet-say]')")) return {ok:false, reason:'No fourth reply field', got}
+      await cdp.send('Input.insertText', {text:'and that'}); await cdp.eval(`${field}.setSelectionRange(3, 3)`); await drop()
+      got.above = await waitFor(`${field}?.value === 'first one\\n\\nand that'`); got.caret = await cdp.eval(`document.activeElement === ${field} && ${field}.selectionStart === 14`); await cdp.screenshot('lost-work-above'); await post(baseUrl + '/e2e/mute')
+      await cdp.goto(thread); got.stays = words.includes('a long unsent thought') && await waitFor(said(words)); if (!got.stays) got.reason = 'The box held ' + JSON.stringify(words) + ', then ' + JSON.stringify(await cdp.eval("document.querySelector('[data-input=draft]')?.pen?.said()"))
+      // After a reload the message box has the cursor, not the side chat beside it. The page does not remember who typed last.
+      await cdp.eval(`void bloodCode.event('panel-tab', 'chat:' + ${JSON.stringify(THREAD_SUB)}, '')`)
+      const beside = "!!document.querySelector('[data-side-chat-pane] iframe')?.contentDocument?.querySelector('[data-input=draft]')?.pen"
+      if (!await waitFor(beside)) return {ok:false, reason:'No side chat', got}
+      await pause(300); await click('[data-input=draft]'); await pause(100); await cdp.goto(thread)
+      if (!await waitFor(beside)) return {ok:false, reason:'No side chat after a reload', got}
+      await pause(600); got.cursor = await cdp.eval("!!document.activeElement?.matches('[data-input=draft]')")
+      await cdp.screenshot('lost-work-beside')
+      return {ok:!got.reason && Object.values(got).every(Boolean), ...got}
+    } finally {
+      await post(baseUrl + '/e2e/mute'); await post(baseUrl + '/e2e/activity?view=')
+      await cdp.eval("['blood:unsent', 'blood:replies', 'blood:panel'].forEach(k => localStorage.removeItem(k))").catch(() => {})
+    }
+  },
+
+  // What is written for one machine stays with it, and a socket that is let go by the page itself is a lost one.
+  async lostSeat(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), got = {}, two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
+    const said = words => `document.querySelector('[data-input=draft]')?.pen?.said() === ${JSON.stringify(words)}`, on = id => `localStorage.getItem('blood:machine') === '${id}'`, shows = text => `document.body.innerText.includes(${JSON.stringify(text)})`
+    const write = async text => { await click('[data-input=draft]'); await cdp.send('Input.insertText', {text}); await waitFor(said(text)) }
+    const starts = async url => (await (await fetch(url + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').length
+    const thread = baseUrl + '/env-e2e-local/e2e-thread-main', main = '[data-slot=sidebar] [data-act=open][data-id=e2e-thread-main]', row = '[data-act=menu-unsent-open]'
+    const fresh = async () => { await click('[data-act=new][aria-label^="New thread in"]'); return waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`) }
+    try {
+      await cdp.goto(baseUrl)
+      await cdp.eval(`localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:two.url, until:Date.now() + 1e9, token:'e2e'}]))})`)
+      await cdp.goto(thread)
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen") || !await fresh()) return {ok:false, reason:'No new thread'}
+      // Let go as after sleep: the message that was on its way is back, once, on one new socket.
+      const before = await starts(baseUrl), sockets = async () => (await (await fetch(baseUrl + '/e2e/health')).json()).sockets
+      await post(baseUrl + '/e2e/mute?tags=orchestration.launchThread'); await write('Fold a boat'); await press('Enter'); await pause(300)
+      got.sent = await starts(baseUrl) === before + 1
+      await cdp.eval("window.heard = [], bloodCode.event = (e => (...a) => { if (/^conn-(lost|up)$/.test(a[0]) && a[1] === 'env-e2e-local') heard.push(a[0]); return e.apply(bloodCode, a) })(bloodCode.event)")
+      await cdp.eval("import(performance.getEntriesByType('resource').find(r => r.name.includes('/main.js')).name).then(m => m.extra.afresh())")
+      got.back = await waitFor(said('Fold a boat')) && await waitFor(shows('The connection was lost.')); await pause(1200)
+      got.heard = String(await cdp.eval('heard.join()')) === 'conn-lost,conn-up'; got.sockets = await sockets() === 1; got.once = await starts(baseUrl) === before + 1
+      await post(baseUrl + '/e2e/mute'); await cdp.screenshot('lost-seat-afresh')
+      if (!got.back) return {ok:false, reason:'The message did not come back', ...got, box:await cdp.eval("document.querySelector('[data-input=draft]')?.pen?.said()"), heardAll:await cdp.eval('heard.join()')}
+      // The page goes to the other machine and is left there; its draft opens there again.
+      // Its projects have no known repository, so no button offers the way there: this is what a row of "Run on" sends.
+      for (let i = 0; i < 40 && !(await (await fetch(two.url + '/e2e/health')).json()).sockets; i++) await pause(100)
+      await pause(500); await cdp.eval("void bloodCode.event('menus-run-on', 'env-e2e-two', '')")
+      got.moved = await waitFor(`${on('env-e2e-two')} && ${said('Fold a boat')}`)
+      await click(main); got.left = await waitFor(`${on('env-e2e-local')} && location.pathname.includes('e2e-thread-main') && !!document.querySelector('${row}')`)
+      await waitFor(`${said('')}`); await pause(1500)
+      await click(row); got.opens = await waitFor(`${on('env-e2e-two')} && ${said('Fold a boat')}`); await cdp.screenshot('lost-seat-draft')
+      const there = await starts(two.url), here = await starts(baseUrl)
+      await pause(1500); await click('[data-input=draft]'); await press('Enter'); await pause(500)
+      got.goes = await starts(two.url) === there + 1 && await starts(baseUrl) === here
+      // Written on the first machine and loaded again on the other, whose list is there before what was kept is read: that one can send at once, and the draft waits for its own.
+      const last = async url => (await (await fetch(url + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').at(-1)?.payload
+      await click(main); await waitFor(on('env-e2e-local')); await pause(500)
+      if (!await fresh()) return {ok:false, reason:'No new thread to load again', ...got}
+      await write('Fold a lamp'); await pause(500)
+      await cdp.eval("localStorage.setItem('blood:machine', 'env-e2e-two')")
+      const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const get = Storage.prototype.getItem; Storage.prototype.getItem = function (k) { if (k === 'blood:unsent') window.listFirst = !!window.listSeen; return get.call(this, k) }
+        const Old = WebSocket; window.WebSocket = class extends Old { constructor(...a) { super(...a); this.addEventListener('message', e => { if (String(e.data).includes('proj-second')) setTimeout(() => { window.listSeen = true }, 200) }) } } }`})
+      cdp.late = 2500; await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/menus_keep.js*'}]})
+      await cdp.goto(baseUrl)
+      got.waits = await waitFor(`${on('env-e2e-two')} && !!document.querySelector('${row}')?.innerText.includes('Fold a lamp') && ${said('')}`)
+      got.late = !!await cdp.eval('window.listFirst'); await cdp.screenshot('lost-seat-reload')
+      await cdp.send('Fetch.disable'); delete cdp.late; await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier})
+      const two1 = await starts(two.url), one1 = await starts(baseUrl)
+      await write('Paint a gull'); await press('Enter'); await pause(500)
+      got.atOnce = await starts(two.url) === two1 + 1 && await starts(baseUrl) === one1 && (await last(two.url)).projectId === 'proj-second'
+      await pause(1500); await click(row); got.home = await waitFor(`${on('env-e2e-local')} && ${said('Fold a lamp')}`); await pause(1500)
+      await click('[data-input=draft]'); await press('Enter'); await pause(500)
+      const own = await last(baseUrl)
+      got.itsOwn = await starts(baseUrl) === one1 + 1 && own.initialMessage?.text === 'Fold a lamp' && own.projectId !== 'proj-second'
+      // With that machine away it stays in the list, and the reader is told.
+      if (!await fresh()) return {ok:false, reason:'No other new thread', got}
+      await pause(1000); await cdp.eval("void bloodCode.event('menus-run-on', 'env-e2e-two', '')"); await waitFor(on('env-e2e-two'))
+      await write('Fold a crane'); await click(main); await waitFor(`${on('env-e2e-local')} && !!document.querySelector('${row}')`); await pause(1500)
+      two.proc.kill('SIGTERM'); await pause(500); await click(row)
+      got.away = await waitFor(shows('Could not open draft')) && await waitFor(shows('Second is not connected.')) && await cdp.eval(`${on('env-e2e-local')} && location.pathname.includes('e2e-thread-main') && !!document.querySelector('${row}')`); await cdp.screenshot('lost-seat-away')
+      return {ok:Object.values(got).every(Boolean), ...got}
+    } finally {
+      try { two.proc.kill('SIGTERM'); two.proc.stderr.destroy(); two.proc.stdout.destroy() } catch { }
+      await post(baseUrl + '/e2e/mute')
+      await cdp.eval("['blood:unsent', 'blood:pairs', 'blood:machine'].forEach(k => localStorage.removeItem(k))").catch(() => {})
+    }
+  },
+
   // Permissions and right-click menus from the keyboard and the pointer, with the focus where Base UI puts it.
   async menuKeys(cdp, baseUrl) {
     const {click, waitFor, press, move, failing} = controls(cdp)
@@ -1237,18 +1211,41 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/fault', null) }
   },
 
-  // The drop stands on the page before the program has loaded, on the last colour, and is gone once Blood has drawn.
+  // The drop stands on the page before the program has loaded, and is gone once Blood has drawn. From the first frame on, what covers the page has
+  // the colour the page ends with, whatever the reader chose and whatever the system has. The script after the drop comes late here.
   async bootDrop(cdp, baseUrl) {
-    const {waitFor} = controls(cdp), shown = `document.querySelector('[data-slot=sidebar-wrapper]')`
-    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`requestAnimationFrame(() => { const d = document.getElementById('boot-shell'); window.__drop = {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, paper:d && getComputedStyle(d).backgroundColor, early:!document.getElementById('root')?.firstElementChild} })`})
+    const {waitFor} = controls(cdp), url = baseUrl + '/env-e2e-local/e2e-thread-main', seen = []
+    const meadow = JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])
+    const cases = [['nothing chosen', 'light', {}], ['light in a dark system', 'dark', {'t3code:theme-appearance-mode':'light'}], ['dark in a light system', 'light', {'t3code:theme-appearance-mode':'dark'}],
+      ['light Blood Mode', 'dark', {'t3code:theme-appearance-mode':'light', 'blood:palette':'"red"'}], ['light T3 Code look', 'dark', {'blood:look':'t3', 't3code:theme':'light'}],
+      ['a theme that is only light', 'dark', {'blood:look':'t3', 't3code:theme':'meadow', 't3code:theme-appearance-mode':'dark', 't3code:themes:v1':meadow}],
+      ['Blood Mode over the T3 Code look', 'light', {'blood:look':'t3', 'blood:palette':'"mode"', 't3code:theme':'grove'}], ['light, and follows a dark system', 'dark', {'t3code:theme':'light', 't3code:theme-follow-system':'true'}]]
+    const keys = [...new Set(cases.flatMap(c => Object.keys(c[2]))), 'blood:boot-paper'], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k); sessionStorage.removeItem('blood:boot-ghost:v1')`
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
+      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body; if (!n++) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!document.getElementById('root')?.firstElementChild, dark:document.documentElement.classList.contains('dark')})
+        if (top) { const c = getComputedStyle(top).backgroundColor; if (__boot.colours.at(-1) !== c) __boot.colours.push(c) } if (n < 600) requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
     try {
-      const seen = []
-      for (let i = 0; i < 2; i++) {
-        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`!!${shown}`)
-        seen.push(await cdp.eval(`({...window.__drop, left:!!document.getElementById('boot-shell'), page:getComputedStyle(document.body).backgroundColor})`))
+      await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
+      for (const [name, scheme, chosen] of cases) {
+        await cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:scheme}]})
+        // Gone before the page that writes on leaving is left, and set by the next one before anything else runs.
+        const set = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`if (parent === window) { ${clear}; for (const [k, v] of Object.entries(${JSON.stringify(chosen)})) localStorage.setItem(k, v) }`})
+        await cdp.goto(url); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', set)
+        for (const again of [false, true]) {
+          if (again) await cdp.goto(url)
+          await waitFor(`!!document.querySelector('[data-slot=sidebar-wrapper]') && !document.getElementById('boot-shell')`)
+          const at = await cdp.eval(`({...window.__boot, left:!!document.getElementById('boot-shell'), night:document.documentElement.classList.contains('dark'), page:getComputedStyle(document.body).backgroundColor})`)
+          // The first time, the colour of a palette or a theme of one's own is not known yet, only whether it is dark. Of the theme not even that.
+          const right = at.colours.length === 1 && at.colours[0] === at.page
+          seen.push({name, again, ok:at.there && at.early && !at.left && (right || !again && (/Mode/.test(name) && at.dark === at.night || /only/.test(name))), ...at})
+        }
       }
-      return {ok:seen.every(x => x.there && x.early && !x.left) && seen[1].paper === seen[0].page, seen}
-    } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}) }
+      const pages = seen.filter(x => x.again).map(x => x.page), want = ['rgb(246, 246, 246)', 'rgb(246, 246, 246)', 'rgb(16, 16, 16)', 'rgb(253, 249, 248)', 'rgb(255, 255, 255)', 'oklch(0.942292 0.022533 141.233)', 'rgb(24, 16, 16)', 'rgb(246, 246, 246)']
+      return {ok:seen.every(x => x.ok) && pages.join() === want.join(), pages, wrong:seen.filter(x => !x.ok)}
+    } finally {
+      await cdp.send('Fetch.disable'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier})
+      await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await cdp.eval(clear).catch(() => {})
+    }
   },
 
   async downloads(cdp, baseUrl) {
@@ -1443,6 +1440,28 @@ const SUITES = {
     } finally { await cdp.eval(`['${KEY}', 'blood:sidebar', 'blood:panel'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0'); await size(1440) }
   },
 
+  // A press on a picture in the Files panel opens it large, as T3 Code does; the size it has in the panel stays.
+  async panelPicture(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), PICTURE = '[data-media-one]', big = `!!document.querySelector('[data-media-view] [role=dialog]')`, bad = []
+    const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const size = () => cdp.eval(`(() => { const r = document.querySelector('${PICTURE} img').getBoundingClientRect(); return [r.width, r.height].join() })()`)
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'Missing composer'}
+    // The sign-in of the pretend server covers no files, so this page is told that it does.
+    await pause(300); await cdp.eval(`bloodCode.event('up-may', 'env-e2e-local', 'orchestration:read,orchestration:operate,filesystem:read')`)
+    await cdp.eval(`bloodCode.event('panel-tab', 'file:picture.png', '')`)
+    if (!await waitFor(`document.querySelector('${PICTURE} img')?.getBoundingClientRect().width > 0 && !document.querySelector('[aria-label="Zoom in"]').disabled`)) return {ok:false, reason:'No picture'}
+    await pause(300)
+    const was = await size()
+    await click(PICTURE); await want('opens large', `${big} && document.querySelector('[data-media-view] img')?.naturalWidth > 0`); await cdp.screenshot('panel-picture')
+    await press('Escape'); await want('Escape closes it', `!${big}`)
+    await want('the picture has the focus again', `document.activeElement === document.querySelector('${PICTURE}')`)
+    if (await size() !== was) bad.push('size changed')
+    await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
+    await press('Escape')
+    return {ok:!bad.length, bad, was}
+  },
+
   async paletteNames(cdp, baseUrl) {
     const {waitFor, press} = controls(cdp)
     await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
@@ -1458,6 +1477,36 @@ const SUITES = {
     return {ok, steps}
   },
 
+  // A start says what this device keeps in one order, the settings first, and says nothing of a filter that is empty.
+  async startOrder(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), KEYS = ['t3code:client-settings:v1', 'blood:scopes', 'blood:hides', 'blood:editor'], names = ['menus-settings', 'menus-scopes', 'menus-hides', 'menus-editor-is']
+    const deaf = await listen(cdp)
+    const start = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`e2eSaid.some(s => s[0] === 'menus-editor-is')`); return cdp.eval(`[...new Set(e2eSaid.map(s => s[0]))].filter(n => ${JSON.stringify(names)}.includes(n))`) }
+    const keep = (scopes, hides) => cdp.eval(`(() => { const v = ['{}', ${JSON.stringify(scopes)}, ${JSON.stringify(hides)}, 'cursor']; ${JSON.stringify(KEYS)}.forEach((k, i) => localStorage.setItem(k, v[i])); sessionStorage.removeItem('blood:scopes') })()`)
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      await keep('[]', '[]'); const empty = await start()
+      await keep('["e2e-proj"]', '[]'); const full = await start()
+      return {ok: empty.join() === 'menus-settings,menus-hides,menus-editor-is' && full.join() === names.join(), empty, full}
+    } finally {
+      await deaf()
+      await cdp.eval(`${JSON.stringify(KEYS)}.forEach(k => localStorage.removeItem(k)); sessionStorage.removeItem('blood:scopes')`).catch(() => {})
+    }
+  },
+
+  // What the desktop app saved about other machines reaches Blood with its addresses as the browser writes them, and one that is no address as it is.
+  async savedWays(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), way = (id, tag, connectionId) => ({ _tag: tag + 'ConnectionTarget', environmentId: id, label: id, ...(connectionId ? { connectionId } : {}) }), bearer = (connectionId, httpBaseUrl, wsBaseUrl) => ({ _tag: 'BearerConnectionProfile', ...(connectionId ? { connectionId } : {}), httpBaseUrl, wsBaseUrl })
+    const kept = { targets: [way('odd', 'Bearer', 'c1'), way('bad', 'Bearer', 'c2'), way('loose', 'Bearer')], profiles: [bearer('', 'http://loose.test', 'ws://loose.test'), bearer('c1', 'HTTP://[0:0:0:0:0:0:0:1]:9/', 'ws://[0:0:0:0:0:0:0:1]:9/'), bearer('c2', 'ftp://bad.test', 'ws://bad.test')], credentials: [] }
+    const deaf = await listen(cdp, `window.desktopBridge = { getConnectionCatalog: async () => ${JSON.stringify(JSON.stringify(kept))} }`)
+    try {
+      await cdp.goto(baseUrl + '/settings/connections')
+      if (!await waitFor(`e2eSaid.some(s => s[0] === 'routing-ends' && s[2].includes('odd'))`)) return {ok:false, reason:'The ways were not told'}
+      const all = JSON.parse(await cdp.eval(`e2eSaid.findLast(s => s[0] === 'routing-ends')[2]`)), of = id => all.find(w => w.target.environmentId === id)?.profile, odd = of('odd'), bad = of('bad')
+      return {ok: odd?.httpBaseUrl === 'http://[::1]:9' && odd.wsBaseUrl === 'ws://[::1]:9' && bad?.httpBaseUrl === 'ftp://bad.test' && of('loose') === null, odd, bad, loose: of('loose')}
+    } finally { await deaf() }
+  },
+
   async auth(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/connect-agent?client_id=e2e-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&response_type=code&scope=read&state=s1`)
     const res = await cdp.eval(`(async () => {
@@ -1469,43 +1518,67 @@ const SUITES = {
   },
 }
 
-let mock = null, browser = null, cdp = null
-try {
-  const baseUrl = externalUrl || (mock = await startMockServer()).url
-  const health = await (await fetch(`${baseUrl}/e2e/health`)).json()
-  if (!health.ok) throw new Error(`Server health check failed: ${JSON.stringify(health)}`)
+// Each worker has a server and a browser of its own, so tests that change what the server holds or the page keeps never meet.
+const names = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
+for (const name of names) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
+// A given server or browser, and a recording of calls, are one thing that all tests share: they stay in one tab.
+const jobs = externalUrl || externalCdp || callsFile ? 1 : Math.max(1, Math.min(names.length, Number(arg('--jobs', '1')) || 1))
+// The longest first, so that none of them is left to run alone at the end.
+const LONG = ['groupIconControls', 'settingsKeys', 'mobileSidebar', 'panelResize', 'narrowDetails', 'cite', 'firstSend', 'appearance', 'usage', 'groups']
+const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
+// These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
+const ALONE = new Set(['bootDrop'])
+const all = names.map((name, i) => [name, i]), queue = jobs > 1 ? all.filter(([n]) => !ALONE.has(n)).sort((a, b) => rank(a[0]) - rank(b[0])) : all
+const last = jobs > 1 ? all.filter(([n]) => ALONE.has(n)) : []
+const report = { startedAt: new Date().toISOString(), baseUrl: externalUrl, wasmBytes: 0, jobs, suites: {} }, results = []
 
-  const wsUrl = externalCdp || (browser = await startBrowser()).wsUrl
-  cdp = new CDP(wsUrl)
-  await cdp.connect()
+async function worker(others) {
+  let mock = null, browser = null, cdp = null
+  try {
+    const baseUrl = externalUrl || (mock = await startServer('mock-server.mjs', ['--dist', distDir])).url
+    const health = await (await fetch(`${baseUrl}/e2e/health`)).json()
+    if (!health.ok) throw new Error(`Server health check failed: ${JSON.stringify(health)}`)
+    report.baseUrl ||= baseUrl; report.wasmBytes = health.wasmBytes
 
-  const names = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
-  const report = { startedAt: new Date().toISOString(), baseUrl, wasmBytes: health.wasmBytes, suites: {} }
-  let passed = 0, failed = 0
+    const wsUrl = externalCdp || (browser = await startBrowser()).wsUrl
+    cdp = new Page(wsUrl)
+    await cdp.connect()
 
-  for (const name of names) {
-    if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
-    const t0 = performance.now()
-    const result = await SUITES[name](cdp, baseUrl)
-    const ms = Math.round(performance.now() - t0)
-    const noUncaught = cdp.pageErrors.length === 0
-    const ok = Boolean(result?.ok) && noUncaught
-    report.suites[name] = { ...result, ok, ms, pageErrors: cdp.pageErrors }
-    if (ok) passed++; else failed++
-    console.log(`${ok ? 'PASS' : 'FAIL'} [${name}] (${ms}ms) ${JSON.stringify(result)}`)
-    if (callsFile) { await noteStarts(cdp, baseUrl); cdp.pageErrors.length = 0 }
+    const run = async ([name, at]) => {
+      const t0 = performance.now()
+      const result = await SUITES[name](cdp, baseUrl)
+      const ms = Math.round(performance.now() - t0)
+      const noUncaught = cdp.pageErrors.length === 0
+      const ok = Boolean(result?.ok) && noUncaught
+      results[at] = [name, { ...result, ok, ms, pageErrors: cdp.pageErrors }]
+      console.log(`${ok ? 'PASS' : 'FAIL'} [${name}] (${ms}ms) ${JSON.stringify(result)}`)
+      if (callsFile) { await noteStarts(cdp, baseUrl); cdp.pageErrors.length = 0 }
+    }
+    while (queue.length) await run(queue.shift())
+    if (others) { await others; while (last.length) await run(last.shift()) }
+  } catch (e) {
+    // Something broke, which is more than a test that fails: the others stop after the test they are in.
+    queue.length = last.length = 0
+    throw e
+  } finally {
+    cdp?.close()
+    if (browser?.proc) { try { browser.proc.kill('SIGTERM'); browser.proc.stderr.destroy(); browser.proc.stdout.destroy() } catch { } }
+    if (browser?.profileDir) { try { rmSync(browser.profileDir, { recursive: true, force: true }) } catch { } }
+    if (mock?.proc) { try { mock.proc.kill('SIGTERM'); mock.proc.stderr.destroy(); mock.proc.stdout.destroy() } catch { } }
   }
-
-  report.summary = { passed, failed, total: passed + failed }
-  if (evidenceDir) {
-    mkdirSync(evidenceDir, { recursive: true })
-    writeFileSync(join(evidenceDir, 'e2e-report.json'), JSON.stringify(report, null, 2))
-  }
-  console.log(`\nE2E Summary: ${passed}/${passed + failed} suites passed.`)
-  process.exitCode = failed > 0 ? 1 : 0
-} finally {
-  cdp?.close()
-  if (browser?.proc) { try { browser.proc.kill('SIGTERM'); browser.proc.stderr.destroy(); browser.proc.stdout.destroy() } catch { } }
-  if (browser?.profileDir) { try { rmSync(browser.profileDir, { recursive: true, force: true }) } catch { } }
-  if (mock?.proc) { try { mock.proc.kill('SIGTERM'); mock.proc.stderr.destroy(); mock.proc.stdout.destroy() } catch { } }
 }
+
+// All of them clean up before a failure is told.
+const beside = Array.from({ length: jobs - 1 }, () => worker())
+const broken = (await Promise.allSettled([worker(Promise.allSettled(beside)), ...beside])).find(r => r.status === 'rejected')
+if (broken) throw broken.reason
+
+for (const [name, result] of results) report.suites[name] = result
+const passed = results.filter(([, r]) => r.ok).length
+report.summary = { passed, failed: results.length - passed, total: results.length }
+if (evidenceDir) {
+  mkdirSync(evidenceDir, { recursive: true })
+  writeFileSync(join(evidenceDir, 'e2e-report.json'), JSON.stringify(report, null, 2))
+}
+console.log(`\nE2E Summary: ${passed}/${results.length} suites passed.`)
+process.exitCode = passed < results.length ? 1 : 0

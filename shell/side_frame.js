@@ -1,5 +1,5 @@
 // The main sidebar: open or away, the sheet it is in a narrow window, and the edges that make it wider or bring it back.
-import { extra } from './main.js'; import { USUAL, frame, keep, kept, least, most, wear } from './side_width.js'
+import { extra } from './main.js'; import { USUAL, frame, keep, least, most, wear } from './side_width.js'
 const narrow = matchMedia('(max-width: 767px)'), TOGGLE = '[aria-label="Toggle main sidebar"]'
 // `wide` is kept on this device. `sheet` is not: it begins closed, and a window that is made wide and narrow again finds it as it was.
 let wide = localStorage.getItem('blood:sidebar') !== 'closed', sheet = false

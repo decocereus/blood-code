@@ -1,5 +1,6 @@
 // What the panel needs from the browser: shadow roots for T3's diff and tree styles, sizes, scrolling and drags. Decisions are in src/panel*.blood.
-import { aside, extra, hello } from './main.js'
+import { aside, extra, hello, save } from './main.js'
+import { hash } from './address.js'
 import { lay } from './panel_pen.js'
 import { drawn } from './panel_note.js'
 import './panel_look.js'
@@ -34,18 +35,20 @@ customElements.define('x-chat', class extends HTMLElement {
 // A thread remembers whether its reader typed last in the side chat beside it or in its own message box, and going back there starts in the same one.
 const spoke = new Map(), box = d => d.querySelector('[data-input=draft]'), pane = id => find(`[data-side-chat-pane${id ? `="${CSS.escape(id)}"` : ''}] iframe`)
 let front = null
-const at = () => front ?? decodeURIComponent(location.hash.split('/')[2] ?? '')
+const at = () => front ?? decodeURIComponent(hash().split('?')[0].split('/')[2] ?? '')
 document.addEventListener('focusin', e => {
   if (!e.target.closest?.('[data-input=draft],[data-term]')) return
   if (alone) frameElement?.dispatchEvent(new CustomEvent('side-spoke', { bubbles: true })); else if (at()) spoke.set(at(), '')
 })
 if (!alone) document.addEventListener('side-spoke', e => { const id = e.target.closest('[data-side-chat-pane]')?.dataset.sideChatPane; if (id && at()) spoke.set(at(), id) })
 const went = extra.here; extra.here = id => { front = id; went(id) }
+// Also for a thread that was there before this file was.
+extra.entered = id => { if (!alone) { front = id; requestAnimationFrame(() => requestAnimationFrame(() => { const f = front === id && !spoke.get(id) && pane(); if (f) f.dataset.quiet = '' })) } }
 extra.enter = id => {
   // A side chat that is drawn along with its thread leaves the message box of the thread its focus.
   if (alone) { const f = frameElement; if (f && 'quiet' in f.dataset) return void delete f.dataset.quiet; return box(document)?.focus() }
   front = id; const side = spoke.get(id), on = document.activeElement
-  if (!side) { box(document)?.focus(); requestAnimationFrame(() => requestAnimationFrame(() => { const f = front === id && !spoke.get(id) && pane(); if (f) f.dataset.quiet = '' })); return }
+  if (!side) { box(document)?.focus(); return void extra.entered(id) }
   const free = () => { const a = document.activeElement; return front === id && (a === on || !a || a === document.body) }
   // Its frame loads anew, so the box in it comes a little later.
   const until = performance.now() + 8000, look = () => {
@@ -61,7 +64,6 @@ extra.enter = id => {
 customElements.define('x-page', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.f) return; let to; try { to = new URL(this.dataset.at) } catch { return } if (!/^https?:$/.test(to.protocol) || to.origin === location.origin) { this.textContent = 'Blood Code cannot be opened inside itself.'; this.style.cssText = 'padding:24px;color:#111'; return } const f = this.f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-downloads'); f.referrerPolicy = 'no-referrer'; f.src = to; f.title = this.title; f.style.cssText = 'flex:1;min-width:0;border:0;background:#fff'; this.append(f) }) }
 })
-const save = (name, blob) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000) }
 // Watched scrollers say where they are when the drawn part runs out, and how big they are.
 const tell = (name, w, ...n) => app.event(name, w.dataset.watch, n.map(Math.round).join(' '))
 const scrolled = e => { const w = e.target; if (!w.dataset?.watch) return
@@ -171,7 +173,7 @@ document.addEventListener('click', e => {
 }, true)
 // A link in a message that names a file of the project opens it here, not in a new page.
 document.addEventListener('click', e => {
-  const a = e.target.closest?.('.chat-markdown a[href]'), to = a?.getAttribute('href'); if (!to || a.hasAttribute('data-act') || a.hasAttribute('data-own-tab') || /^(https?|mailto|tel|data|blob):|^[#]/i.test(to)) return
+  const a = e.target.closest?.('.chat-markdown a[href]'), to = a?.getAttribute('href'); if (!to || a.hasAttribute('data-act') || a.hasAttribute('data-own-tab') || /^(https?|mailto|tel|data|blob|ircs?|xmpp|vscode(-insiders)?|cursor|zed):|^[#]/i.test(to)) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-path', '', decodeURI(to))
 }, true)
 // Terminals. Letters go through a hidden field so accents and other input methods work; every other key is named.
@@ -225,11 +227,9 @@ const flushTermMove = () => {
   const e = termMoveEv; termMoveEv = null
   if (!e) return
   const p = spot(e)
-  if (held || (p && p.page.dataset.mouse >= 1002)) {
-    if (p && p.page.dataset.mouse >= 1002 && (held ? p.col !== held.col || p.row !== held.row : p.page.dataset.mouse === '1003')) {
-      if (held) Object.assign(held, { col: p.col, row: p.row })
-      poke(p, 32 + (held ? held.b : 3))
-    }
+  if (p && p.page.dataset.mouse >= 1002 && (held ? p.col !== held.col || p.row !== held.row : p.page.dataset.mouse === '1003')) {
+    if (held) Object.assign(held, { col: p.col, row: p.row })
+    poke(p, 32 + (held ? held.b : 3))
   }
   if (e.buttons) return
   if (!p) {

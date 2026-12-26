@@ -60,7 +60,6 @@ export const acts = {
     tell(no ? 'sets-no' : 'sets-done', key, { ...no, now })
   },
   setsDrop: key => { held.delete(key) },
-  linkCheck: async id => { try { await asker(pinned())('Could not check T3 Connect', '/api/connect/reachability') } catch { } acts.linkRead(id) },
   // T3 Code keeps the machines of this device; one more is written the way it writes them.
   linkAdd: async v => {
     const { id, label } = JSON.parse(v), b = window.desktopBridge

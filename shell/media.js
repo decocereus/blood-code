@@ -1,14 +1,12 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
-import { extra, hello, aside } from './main.js'; import { art } from './icon_art.js'
+import { extra, hello, aside, scroller as pane, cut, save } from './main.js'; import { art } from './icon_art.js'; import { pinned } from './link.js'
 const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
-const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
 const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0
 // A medium above the reader grows without moving what they read; at the end they stay at the end.
-let scroller, tail = true
-const pane = () => scroller?.isConnected ? scroller : scroller = (() => { let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e })()
+let tail = true
 document.addEventListener('scroll', e => { const s = e.target; if (s === pane()) tail = s.scrollHeight - s.scrollTop - s.clientHeight < 80 }, true)
 const held = f => { const s = pane(), end = tail; f(); if (s && end) s.scrollTop = s.scrollHeight }
 const seen = new WeakMap()
@@ -32,13 +30,13 @@ new MutationObserver(dark).observe(document.documentElement, { attributes: true,
 // The pictures that stand around one that is pressed, in the order of the page.
 let opener
 document.addEventListener('click', e => {
-  const b = e.target.closest?.('[data-act="media-open"]'); if (!b) return
+  const b = e.target.closest?.('[data-act="media-open"],[data-media-one]'); if (!b) return
   opener = { e: b, lit: b.matches(':focus-visible') }
+  if (b.dataset.act !== 'media-open') return
   const box = b.closest('[data-image-gallery],.chat-markdown') ?? b.parentElement
   const all = b.matches('[data-media-solo]') ? [b] : [...box.querySelectorAll('[data-act="media-open"]:not([data-media-solo])')]
   app.event('media-near', '', all.map(x => `${x === b ? '*' : ''}${x.dataset.id}\t${(x.getAttribute('alt') ?? x.dataset.name ?? '').replace(/\s+/g, ' ')}`).join('\n'))
 }, true)
-// A link around a picture wins. One to a medium shows it here.
 document.addEventListener('keydown', e => { if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && e.target.closest?.('[data-menu="menu-media"]')) { e.preventDefault(); const b = e.target.closest('[data-menu="menu-media"]'), r = b.getBoundingClientRect(); app.event('at', '', [r.left, r.bottom, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event('menu-media', b.dataset.id) } })
 
 // A message at least twice as tall as its folded form folds. This is told between layout and paint.
@@ -53,7 +51,7 @@ new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes)
 
 // The buttons of a code block. Wrapped lines light the button up; a copy shows a check mark for a moment.
 const CHECK = '<path d="M20 6 9 17l-5-5"/>', ticks = new WeakMap()
-const ticked = b => {
+export const ticked = b => {
   const svg = b.querySelector('svg'), was = ticks.get(b) ?? { mark: svg.innerHTML, name: b.getAttribute('aria-label') }; clearTimeout(was.off); svg.innerHTML = art('check', CHECK); b.setAttribute('aria-label', 'Copied')
   was.off = setTimeout(() => { ticks.delete(b); svg.innerHTML = was.mark; b.setAttribute('aria-label', was.name) }, 1200); ticks.set(b, was)
 }
@@ -164,7 +162,6 @@ const read = async u => {
   }
   if (b.type.split(';')[0] === 'text/html') throw Error('page'); return b
 }
-const keep = (b, name) => { const o = URL.createObjectURL(b), a = document.createElement('a'); a.href = o; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(o), 30000) }
 const deeds = {
   copy: u => {
     // The clipboard is asked for while the press still counts; the picture may come later.
@@ -190,14 +187,14 @@ Object.assign(extra, {
   // A copy has a number; a download has none, and only its wait is called off.
   'media-wait': of => { if (of) return void setTimeout(() => app.event('media-slow', of), 300); clearTimeout(slow); slow = setTimeout(() => app.event('media-slow'), 300) },
   'media-take': v => {
-    const { of, ...file } = JSON.parse(v), said = how => setTimeout(() => app.event('media-took', of, how))
-    try { file.url = new URL(file.url, location.href).href } catch { return said('fetch-failed') }
+    const { of, place, ...file } = JSON.parse(v), said = how => setTimeout(() => app.event('media-took', of, how))
+    try { file.url = new URL(file.url, place ? pinned(place).http + '/' : location.href).href } catch { return said('fetch-failed') }
     Promise.resolve().then(() => bridge.copyFile(file)).then(how => said(how || 'clipboard-failed'), e => said(e?.message ?? ''))
   },
   // `what`, the address and the name, each on its own line.
   'media-deed': v => {
     const [what, rest] = cut(v), [u, name] = cut(rest), said = (ok, why) => setTimeout(() => { if (what === 'file') clearTimeout(slow); ok ? app.event('media-did', what, '1') : app.event('media-undone', what, why) })
-    let run; try { run = Promise.resolve((deeds[what] ?? (async (u, name) => keep(await read(u), name)))(u, name)) } catch (e) { run = Promise.reject(e) }
+    let run; try { run = Promise.resolve((deeds[what] ?? (async (u, name) => save(name, await read(u))))(u, name)) } catch (e) { run = Promise.reject(e) }
     run.then(() => said(true), e => said(false, e?.message ?? ''))
   },
 })

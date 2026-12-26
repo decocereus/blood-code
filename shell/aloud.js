@@ -219,7 +219,6 @@ document.addEventListener('click', e => { if (!job || e.defaultPrevented || e.bu
 document.addEventListener('click', e => { if (e.target.closest?.('[data-act="aloud-toggle"],[data-act="aloud-sample"]') && !['system', 'off', undefined].includes(want.set?.provider)) prime() }, true)
 // A film or a sound in the page has the word.
 document.addEventListener('play', () => pause(), true)
-export const reading = () => ({ ...state, spot: job?.spot, text: job?.talk.text, away })
 extra.aloud = v => later(() => {
   const [act, id, more] = JSON.parse(v)
   if (act === 'toggle') { if (state.id === id && ['playing', 'loading'].includes(state.status)) stop(); else if (state.id === id && state.status === 'paused') resume(); else start(id) }
@@ -238,7 +237,7 @@ extra['aloud-ask'] = v => later(async () => {
   if (name === 'aloud:sign') { const u = new URL('/api/voice/cloud/openrouter/callback', baseAt(id)); paste = !(u.protocol === 'https:' || u.hostname === 'localhost'); send = JSON.stringify({ callbackUrl: paste ? null : u.href }) }
   try {
     const o = { method: send ? 'POST' : 'GET', ...(send ? { headers: { 'content-type': 'application/json' }, body: send } : {}) }, r = await (id ? apiAt(id, path, o) : api(path, o)), text = await r.text(); let j = {}; try { j = JSON.parse(text || '{}') } catch { }
-    if (!r.ok) return app.event('aloud-no', name, j.reason === 'speech_busy' ? j.reason : r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : typeof j.detail === 'string' && j.detail ? j.detail : j._tag === 'OpenRouterSignInError' && j.message ? j.message : `The machine answered ${r.status}.`)
+    if (!r.ok) return app.event('aloud-no', name, j.reason === 'speech_busy' || (name === 'voice-do' && j.reason === 'speech_model_unmatched') ? j.reason : r.status === 401 || r.status === 403 ? 'This device is not allowed to do that.' : typeof j.detail === 'string' && j.detail ? j.detail : j._tag === 'OpenRouterSignInError' && j.message ? j.message : `The machine answered ${r.status}.`)
     app.event('aloud-got', name, name === 'aloud:sign' ? JSON.stringify({ ...j, pasteCode: paste }) : text)
   } catch (e) { app.event('aloud-no', name, String(e?.message ?? e)) }
 })
@@ -247,4 +246,3 @@ let page; extra['aloud-window'] = () => { page = window.desktopBridge?.openExter
 extra['aloud-sign'] = v => { const [url] = JSON.parse(v); if (!/^https:/.test(url)) return; if (page) { page.opener = null; page.location = url } else window.desktopBridge?.openExternal?.(url) }
 for (const [on, n] of [[window, 'focus'], [document, 'visibilitychange']]) on.addEventListener(n, () => { if (document.visibilityState === 'visible') app.event('aloud-back-here') })
 document.addEventListener('keydown', e => { const act = e.key === 'Enter' && e.target.dataset?.enter; if (!act) return; e.preventDefault(); app.event(act, e.target.dataset.enterId ?? '') })
-window.bloodCodeAloud = reading

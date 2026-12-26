@@ -15,7 +15,7 @@ Users can open Pull Requests, Issues, Workflows, Agents, and Usage views as well
 
 Preconditions: Isolated mock server running at `$BASE_URL`.
 
-- **Navigate work pages & toggle command palette**: Run `node e2e/run.mjs --url "$BASE_URL" --suite work --headless --evidence "$EVIDENCE_DIR"`. Observable result: `palOpen: true`, `errors: []`.
+- **Navigate work pages & toggle command palette**: Run `node e2e/run.mjs --url "$BASE_URL" --suite work --evidence "$EVIDENCE_DIR"`. Observable result: `palOpen: true`, `errors: []`.
 
 ## Gotchas
 

@@ -13,10 +13,6 @@ const HELD_MOST: u64 = 100
 
 priv fn takes_image(mime: str) -> bool { mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp" }
 
-pub fn size_name(n: i64) -> str {
-    size_text(n)
-}
-
 pub fn Held.kind(h: Held) -> str { if h.image { "image" } else { "file" } }
 
 /// What the message says about it, for the link that names it.
@@ -42,24 +38,27 @@ priv fn App.hold(mut s: App, json: str, way: str) fails { std.json.Bad } {
     let said = !s.draft.trim().is_empty() || s.asking()
     let shut = s.asking() && !s.ask_takes_files()
     let told = false
+    let here = s.box_here()
     while list.next_elem()? is .Some(f) {
         let mime = lower(f.str_or("mime", "")?)
         let h = Held { key: f.str_or("key", "")?, name: f.str_or("name", "file")?, mime: if mime.is_empty() { "application/octet-stream" } else { mime.clone() }, size: f.i64_or("size", 0)?, url: f.str_or("url", "")?, image: takes_image(mime), chip: false, seen: false, up: "", pct: -1, bad: "", source: capture_of(f)? }
         if !h.source.is_empty() && (s.menus.held.len() >= HELD_MOST || h.size == 0 || h.size > 10485760) { s.dom.tell('J', "capture-no", h.key); continue }
-        if shut && h.source.is_empty() { if !told { told = true; s.work_tell("This question cannot accept attachments.", "error") }; s.dom.tell('J', "drop-file", h.key); continue }
-        if s.menus.held.len() >= HELD_MOST { s.say("You can attach up to $HELD_MOST files per message."); break }
+        // A picture that was made ready for another message goes there, whatever is in front now.
+        let away = s.comp.prep.any({ p => p.key == h.key && p.at != here })
+        if !away && shut && h.source.is_empty() { if !told { told = true; s.work_tell("This question cannot accept attachments.", "error") }; s.dom.tell('J', "drop-file", h.key); continue }
+        if !away && s.menus.held.len() >= HELD_MOST { s.say("You can attach up to $HELD_MOST files per message."); break }
         if h.size == 0 { s.say("'${h.name}' is empty or could not be read."); continue }
         if h.image && h.size > 10485760 { s.dom.tell('J', "file-no", "${h.key}\n'${h.name}' is too large to attach, even after compression."); continue }
         if !h.image { let no = s.file_refused(h.name, h.size, way); if !no.is_empty() { s.dom.tell('J', "file-no", "${h.key}\n$no"); continue } }
         // An answer has no message its pictures could be stored for, so a server without uploads takes none.
-        if h.image && s.asking() && h.source.is_empty() && s.comp2_inline() { s.dom.tell('J', "file-no", "${h.key}\nThis server does not support file attachments."); continue }
-        if s.held_found(h) { continue }
+        if !away && h.image && s.asking() && h.source.is_empty() && s.comp2_inline() { s.dom.tell('J', "file-no", "${h.key}\nThis server does not support file attachments."); continue }
+        if !away && s.held_found(h) { continue }
         if s.held_elsewhere(h) { continue }
         let marks = s.annotated(h.key)
         h.chip = marks || !h.image || (said && h.source.is_empty())
         if h.chip && !marks {
             let raw = h.raw()
-            let part = "{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(p_menus_token(raw, "${if h.image { "Image" } else { "File" }} attachment, ${h.name}, ${size_name(h.size)}", "--context-chip-accent:currentColor", icon(if h.image { "image" } else { "paperclip" }, ""), h.name))}}"
+            let part = "{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(p_menus_token(raw, "${if h.image { "Image" } else { "File" }} attachment, ${h.name}, ${size_text(h.size)}", "--context-chip-accent:currentColor", icon(if h.image { "image" } else { "paperclip" }, ""), h.name))}}"
             if h.image { shots.push("${if shots.is_empty() { "" } else { "," }}$part") } else { chips.push("${if chips.is_empty() { "" } else { "," }}$part") }
         }
         s.held_ask(h)
@@ -74,22 +73,13 @@ pub fn App.held_back(mut s: App, json: str) fails { std.json.Bad } {
     s.menus.aid.busy -= 1
     let list = std.json.Cursor.new(json)
     while list.next_elem()? is .Some(f) {
+        if f.bool_or("lost", false)? { s.rich_unbrought(f.str_or("name", "file")?); continue }
         let mime = f.str_or("mime", "")?
         let h = Held { key: f.str_or("key", "")?, name: f.str_or("name", "file")?, mime: mime.clone(), size: f.i64_or("size", 0)?, url: f.str_or("url", "")?, image: takes_image(mime), chip: false, seen: false, up: "", pct: -1, bad: "", source: "" }
         h.chip = s.draft.contains("_${h.key})")
         h.seen = h.chip
         s.held_ask(h)
         s.menus.held.push(move h)
-    }
-}
-
-/// The files of the message go to the machine that is in use now.
-pub fn App.held_again(mut s: App) {
-    if s.lost || s.shell == 0 { return }
-    for i in 0..s.menus.held.len() {
-        if s.menus.keep.asleep.contains(s.menus.held[i].key) { continue }
-        s.menus.held[i].up = ""
-        s.held_lift(i)
     }
 }
 
@@ -155,17 +145,9 @@ pub fn App.held_lift(mut s: App, i: u64) {
 /// The server said where to send one.
 pub fn App.held_url(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
     let raw_key: str = kind[9..kind.len()].clone()
-    let cut = raw_key.find("\t") ?? raw_key.len()
-    let key: str = raw_key[0..cut].clone()
-    let seq_str: str = if cut < raw_key.len() { raw_key[cut + 1..raw_key.len()].clone() } else { "" }
+    let (key, seq_str) = split_first(raw_key, "\t")
     let machine = s.machine_id()
-    if !seq_str.is_empty() {
-        if !s.up_attempt_ok(key, "$machine\t$seq_str") { return }
-    } else {
-        s.menus.keep.up_seq += 1
-        seq_str = "${s.menus.keep.up_seq}"
-        s.menus.keep.up_of.insert(key.clone(), "$machine\t$seq_str")
-    }
+    if !s.up_attempt_ok(key, "$machine\t$seq_str") { return }
     if s.held_at(key) == std.u64.MAX && !s.rich_has(key) && !s.box_has(key) { return }
     s.dom.tell('J', "upload", "{\"key\":${quote(key)},\"id\":${quote(v.str_or("attachmentId", "")?)},\"url\":${quote(v.str_or("relativeUrl", "")?)},\"machine\":${quote(machine)},\"seq\":${quote(seq_str)}}")
 }
@@ -186,21 +168,17 @@ pub fn App.files_held_event(mut s: App, name: str, id: str, value: str) -> bool 
     match name {
         "menus-held" => { let _ = try { s.hold(value, id)?; true } catch { std.json.Bad { .. } => false } },
         "menus-held-up" => {
-            let cut = value.find("\t") ?? value.len()
-            let att_id: str = value[0..cut].clone()
-            let tag: str = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+            let (att_id, tag) = split_first(value, "\t")
             if !s.up_attempt_ok(id, tag) { return true }
             let _ = s.menus.keep.up_of.remove(id)
             let i = s.held_at(id)
-            if i == std.u64.MAX { if s.rich_up(id, att_id, "") || s.box_up(id, att_id) { return true }; let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(att_id)}}"); return true }
+            if i == std.u64.MAX { if s.rich_up(id, att_id, "") || s.box_up(id, att_id, "") { return true }; let _ = s.ask("menus:gone", "attachments.delete", "{\"attachmentId\":${quote(att_id)}}"); return true }
             s.menus.held[i].up = att_id
             s.held_told(i)
             s.comp2_on()
         },
         "menus-held-bad" => {
-            let cut = value.find("\t") ?? value.len()
-            let why: str = value[0..cut].clone()
-            let tag: str = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+            let (why, tag) = split_first(value, "\t")
             if !s.up_attempt_ok(id, tag) { return true }
             let _ = s.menus.keep.up_of.remove(id)
             s.held_broke(id, why)
@@ -210,7 +188,7 @@ pub fn App.files_held_event(mut s: App, name: str, id: str, value: str) -> bool 
         "menus-held-off" => s.let_go(id),
         "menus-peek" => { let i = s.held_at(id); if i != std.u64.MAX && !s.menus.held[i].image { let h = s.menus.held[i].clone(); s.peek_open(id, h.name, h.mime, h.size, "", id) } else { s.draw_open(id) } },
         "menu-attach" => { s.menus_open("menus:attach", ""); s.menus.focus = "" },
-        "menus-attach" => { s.menus_close(); if id == "files" { s.dom.tell('J', "pick-files", "") } else if id == "folder" { s.dom.tell('J', "desk-pick-put", s.talk_root()) } else { s.secret_open() } },
+        "menus-attach" => { s.menus_close(); if id == "files" { s.dom.tell('J', "pick-files", "") } else if id == "folder" { s.dom.tell('J', "desk-pick-put", s.root()) } else { s.secret_open() } },
         _ => { return false },
     }
     true
@@ -271,18 +249,10 @@ pub fn said_plain(text: str) -> str {
         let from = out[0..mid].rfind("[") ?? mid
         let to = out.find_from(")", mid) ?? out.len()
         if from == mid || to == out.len() { return out }
-        let start = if from > 0 && out[from - 1..from] == "!" { from - 1 } else { from }
+        let start = if from > 0 && out.byte(from - 1) == '!' { from - 1 } else { from }
         out = "${out[0..start]}${out[from + 1..mid]}${out[to + 1..out.len()]}"
     }
     out
-}
-
-/// A group without a picture of its own shows only its name.
-pub fn group_head(html: str) -> str {
-    let end = html.find("size-4 shrink-0\"></span>") ?? html.len()
-    if end == html.len() { return html.clone() }
-    let at = html[0..end].rfind("<span") ?? end
-    "${html[0..at]}${html[end + 24..html.len()]}"
 }
 
 /// How a message for a running thread goes out: at once as steering, or after the run. `;` more fields for the command.
@@ -317,12 +287,6 @@ pub fn App.v_attach(s: App) -> str {
         rows.push(marked(row, "data-hover=\"$id\"${if s.menus.hover == id { " data-highlighted=\"\"" } else { "" }}"))
     }
     "<div class=\"z-[130]\" style=\"${s.near(66, .Below, false)}\">${p_menus_popup(rows)}</div>"
-}
-
-pub fn App.v_peek(s: App) -> str {
-    let i = s.held_at(s.kit.about)
-    if i == std.u64.MAX { return "" }
-    "<div class=\"fixed inset-0 z-[130] flex items-center justify-center bg-black/80 p-8\" data-act=\"layer-close\"><img class=\"max-h-full max-w-full rounded-lg object-contain\" alt=\"${esc(s.menus.held[i].name)}\" src=\"${esc(s.menus.held[i].url)}\"></div>"
 }
 
 /// The page with this area's places and buttons in it.

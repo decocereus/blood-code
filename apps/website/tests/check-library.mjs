@@ -17,12 +17,11 @@ async function section(name,run){
 const ok=(value,message)=>{assert(value,message);checks++}
 const same=(a,b,message='')=>{assert.deepEqual(a,b,message+' got '+JSON.stringify(a)?.slice(0,300)+' want '+JSON.stringify(b)?.slice(0,300));checks++}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms))
-async function open(path,{width=1440,touch=false,reduced=false,before=false,routes}={}){
+async function open(path,{width=1440,touch=false,reduced=false,routes}={}){
  const context=await browser.newContext({viewport:{width,height:900},hasTouch:touch,isMobile:touch,reducedMotion:reduced?'reduce':'no-preference',permissions:['clipboard-read','clipboard-write']})
  const p=await context.newPage()
  p.setDefaultTimeout(6000)
  p.on('pageerror',e=>errors.push([path,width,e.message]))
- if(before)for(const type of ['js','css'])await p.route('**/motion/library.'+type,r=>r.fulfill({path:'tests/fixtures/library/library.'+type}))
  if(routes)await routes(p)
  await p.addInitScript(()=>{
   window.sounds=0;window.direct=0
@@ -62,11 +61,9 @@ const still=(p,selector)=>p.locator(selector+' svg').first().evaluate(s=>!s.clas
 try{
 /* Leaving, repeating and re-entering a gesture must continue from the pose on screen. */
 await section('continuity',async()=>{
-const jumps={}
-await Promise.all([true,false].map(async before=>{
- const p=await open('/icons/',{before}),side=jumps[before?'before':'after']={}
+ const p=await open('/icons/'),jumps={}
  for(const name of ['bell','rocket','flame','audio-lines','folder-open','git-branch']){
-  side[name]={}
+  jumps[name]={}
   for(const gesture of ['leave','press']){
    const [x,y]=await middle(p,icon(name))
    await p.mouse.move(3,400);await sleep(650)
@@ -78,19 +75,16 @@ await Promise.all([true,false].map(async before=>{
    else{await p.mouse.down();await p.mouse.up()}
    await sleep(420)
    // The largest change between two frames around the turn, scaled to one 60Hz frame.
-   side[name][gesture]=await p.evaluate(()=>{const s=stop();const base=s.at(-1)[0]-(performance.now()-window.t0);return Math.max(...s.filter(r=>r[0]>base+act-20&&r[0]<base+act+70).map(r=>r[2]/Math.max(1,r[1]/16.7)))}).then(v=>+v.toFixed(2))
+   jumps[name][gesture]=await p.evaluate(()=>{const s=stop();const base=s.at(-1)[0]-(performance.now()-window.t0);return Math.max(...s.filter(r=>r[0]>base+act-20&&r[0]<base+act+70).map(r=>r[2]/Math.max(1,r[1]/16.7)))}).then(v=>+v.toFixed(2))
   }
  }
- if(!before){
-  await p.mouse.move(3,400)
-  await sleep(1500)
-  for(const name of Object.keys(side))ok(await still(p,icon(name)),name+' did not come to rest')
- }
+ await p.mouse.move(3,400)
+ await sleep(1500)
+ for(const name of Object.keys(jumps))ok(await still(p,icon(name)),name+' did not come to rest')
  await close(p)
-}))
 report.jumps=jumps
-console.log('Largest step at the turn, icon units per frame');console.table(Object.fromEntries(Object.keys(jumps.after).map(n=>[n,{leaveBefore:jumps.before[n].leave,leaveAfter:jumps.after[n].leave,pressBefore:jumps.before[n].press,pressAfter:jumps.after[n].press}])))
-for(const name in jumps.after)for(const g of ['leave','press'])ok(jumps.after[name][g]<3.2,`${name} ${g} jumped ${jumps.after[name][g]}`)
+console.log('Largest step at the turn, icon units per frame');console.table(jumps)
+for(const name in jumps)for(const g of ['leave','press'])ok(jumps[name][g]<3.2,`${name} ${g} jumped ${jumps[name][g]}`)
 })
 const rest=[]
 
@@ -153,6 +147,12 @@ for(const path of ['/','/icons/'])rest.push(()=>section('input '+path,async()=>{
   await sleep(250)
   const jumping=await p.evaluate(()=>[...document.querySelectorAll('.strip .blood-icon')].filter(s=>new DOMMatrix(getComputedStyle(s).transform).f<-7).length)
   ok(jumping>=2,mode+' easter egg '+jumping)
+ }
+ // The other four examples have voices of their own.
+ for(const [name,count] of [['bug',4],['terminal',4],['flame',6],['folder-open',2]]){
+  const [a,b]=await middle(p,icon(name))
+  await makes(count,name+' hover',()=>p.mouse.move(a,b))
+  await makes(count,name+' click',()=>p.mouse.click(a,b))
  }
  await close(p)
 }))
@@ -351,7 +351,7 @@ rest.push(()=>section('reduced',async()=>{
  same(await p.locator('#display svg').count(),1);same(await p.locator('.strip-ghost').count(),0)
  await close(p)
 }))
-/* Render one icon from every motion family without speakers. */
+/* Render the six named icons and one from every motion family without speakers. */
 rest.push(()=>section('voices',async()=>{
  const p=await open('/icons/')
  await p.keyboard.press('Shift')
@@ -360,7 +360,8 @@ rest.push(()=>section('voices',async()=>{
  for(let i=0;i<names.length;i++){
   if(i%64===0)set=JSON.parse(readFileSync('dist/icons/set-'+i/64+'.json'))
   const motion=set[i%64].match(/\bbi-(?!body|part|blood|ink|dry|wet)([a-z]{3,})/)?.[1]
-  if(motion&&!picked.has(motion)&&i>11)picked.set(motion,[names[i],set[i%64]])
+  if(i<6)picked.set(names[i],[names[i],set[i]])
+  else if(motion&&!picked.has(motion)&&i>11)picked.set(motion,[names[i],set[i%64]])
  }
  const levels=await p.evaluate(async icons=>{
   const result={}
@@ -379,7 +380,7 @@ rest.push(()=>section('voices',async()=>{
  report.voices=levels
  if(only)console.table(levels)
  const list=Object.values(levels)
- same(list.length,22,'every family that leads an icon')
+ same(list.length,28,'the six named icons and every family that leads an icon')
  for(const v of list)ok(v.peak>.015&&v.peak<.35,JSON.stringify(v))
  ok(new Set(list.map(v=>v.crossings)).size>list.length*.8,'families sound different')
  await close(p)

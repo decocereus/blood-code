@@ -1,5 +1,5 @@
 // The card beside a conversation: how much of it fits, its right click, and moving its blocks. What it shows is in src/chat_card.blood.
-import { extra, hello, brings } from './main.js'
+import { extra, hello, touches } from './main.js'
 const app = window.bloodCode, card = () => document.querySelector('[data-thread-details-card]')
 // Lists that grow scroll inside the card. Counted, they would fold the rest away as soon as the reader asks for more.
 const LISTS = '[data-card=Lineage],[data-card="Side chats"],[data-card=Automations],[data-thread-details-pr-list],[data-thread-details-issue-list],[data-thread-details-server-overflow],[data-thread-details-repository-overflow],[data-thread-details-task-list]'
@@ -24,21 +24,9 @@ const measure = () => {
   const room = Math.round(parseFloat(getComputedStyle(c).maxHeight)) || innerHeight, now = `${all.dataset.cardKey}\n${all.dataset.cardFit} ${high} ${room}`
   if (now !== told) { told = now; app.event('talk-card-fit', all.dataset.cardKey, `${all.dataset.cardFit} ${high} ${room}`) }
 }
-const touchesCard = records => {
-  let was
-  for (const m of records) {
-    const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
-    if (m.type === 'childList' && brings(m, CARD_HOST)) return true
-    if (!el || (el === was && m.type === 'childList')) continue
-    was = el
-    if (m.type === 'attributes') { if (el.closest?.('[data-thread-details-card]')) return true; continue }
-    if (el.id === 'root' || el.closest?.(CARD_HOST)) return true
-  }
-  return false
-}
 let seen, resizeDue = 0; const sizes = new ResizeObserver(measure)
 // Before the page is painted, so a card that is too high never shows; ignore mutations outside the card hosts.
-new MutationObserver(records => { if (touchesCard(records)) measure() }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-card-key', 'data-card-fit'] })
+new MutationObserver(records => { if (touches(records, CARD_HOST, el => el.closest?.('[data-thread-details-card]'))) measure() }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-card-key', 'data-card-fit'] })
 addEventListener('resize', () => { resizeDue ||= requestAnimationFrame(() => { resizeDue = 0; measure() }) })
 // Which limits are folded, in T3 Code's own place.
 const SHUT = 't3code:thread-details:collapsed-limits:'

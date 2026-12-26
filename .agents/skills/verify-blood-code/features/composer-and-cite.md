@@ -21,8 +21,8 @@ Users can highlight assistant text, attach multi-sentence citation comments (inc
 
 Preconditions: Isolated mock server running at `$BASE_URL` with `e2e-thread-main` seeded (`item-assist-1` and `item-reason-1` with `textOmitted: true`).
 
-- **Highlight & Cite lifecycle**: Run `node e2e/run.mjs --url "$BASE_URL" --suite cite --headless --evidence "$EVIDENCE_DIR"`. Observable result: `cancelEmpty: true`, `cancelPrefix: true`, `pencil1: true`, `reloadedExact: true`, `pencil2: true`, `reloaded2: true`, `hasFollowUp: true`, `errors: []`, and `$EVIDENCE_DIR/cite-verified.png` captured.
-- **Optimistic send rollback & compacted reasoning expand**: Run `node e2e/run.mjs --url "$BASE_URL" --suite composer --headless --evidence "$EVIDENCE_DIR"`. Observable result: `restored: true`, `expandedReasoning: true`, `gotTurnItem: true`, `sentCompactFlag: true`, `errors: []`.
+- **Highlight & Cite lifecycle**: Run `node e2e/run.mjs --url "$BASE_URL" --suite cite --evidence "$EVIDENCE_DIR"`. Observable result: `cancelEmpty: true`, `cancelPrefix: true`, `pencil1: true`, `reloadedExact: true`, `pencil2: true`, `reloaded2: true`, `hasFollowUp: true`, `errors: []`, and `$EVIDENCE_DIR/cite-verified.png` captured.
+- **Optimistic send rollback & compacted reasoning expand**: Run `node e2e/run.mjs --url "$BASE_URL" --suite composer --evidence "$EVIDENCE_DIR"`. Observable result: `restored: true`, `expandedReasoning: true`, `gotTurnItem: true`, `sentCompactFlag: true`, `errors: []`.
 
 ## Gotchas
 

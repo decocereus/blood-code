@@ -18,15 +18,6 @@ pub fn App.project_link(s: App, p: Project) -> (bool, u64) {
     (k != std.u64.MAX, k)
 }
 
-/// A change of one checkout, sent to the machine it is on.
-pub fn App.checkout_put(mut s: App, i: u64, name: str, more: str) {
-    let p = s.projects[i].clone()
-    let (there, k) = s.project_link(p)
-    if !there { s.say("${s.machine_name(p.host)} is not connected."); return }
-    let load = "{\"type\":\"project.update\",\"commandId\":${quote("blood-${s.now}-$i-$name")},\"projectId\":${quote(p.id)}$more}"
-    if k == std.u64.MAX { s.set_do("project:$name", "projects.mutate", load) } else { s.fleet_ask(k, "home:$name", "projects.mutate", load) }
-}
-
 /// Resolves the full `Project` record (including `raw`) for an exact `(host, id)` pair, never matching another host.
 pub fn App.scope_member_full(s: App, host: str, id: str) -> Option<Project> {
     if host.is_empty() {
@@ -58,6 +49,12 @@ pub fn App.scope_members(s: App) -> Vec<Project> {
     out
 }
 
+/// The checkout the page shows the name, the pin and the icon of.
+pub fn App.scope_first(s: App, members: Vec<Project>) -> Project {
+    if s.scope_selected() is .Some(g) { if s.scope_member_full(g.lead.host, g.lead.id) is .Some(p) { return p.clone() } }
+    members[0].clone()
+}
+
 priv fn App.may_member(s: App, p: Project, scope: str) -> bool {
     if p.host.is_empty() { return s.may_here(scope) }
     let k = s.link_of(p.host)
@@ -78,12 +75,6 @@ pub fn App.scope_project_put(mut s: App, name: str, more: str) {
     let members = s.scope_members()
     if members.is_empty() { return }
     for idx in 0..members.len() { s.project_member_put(members[idx], idx, name, more) }
-}
-
-/// A change of a project: all its checkouts take it.
-pub fn App.project_put(mut s: App, id: str, name: str, more: str) {
-    if !id.is_empty() && id == s.pages.settings.scope { s.scope_project_put(name, more); return }
-    for i in s.project_kin(id) { s.checkout_put(i, name, more) }
 }
 
 pub fn App.v_projects(s: App) -> str {
@@ -134,13 +125,13 @@ pub fn mark_said(p: Project) -> str {
 }
 
 priv fn App.v_project_page_group(s: App, g: ScopeGroup, members: Vec<Project>) -> str {
-    let p = s.scope_member_full(g.lead.host, g.lead.id) ?? members[0].clone()
+    let p = s.scope_first(members)
     let can = !members.is_empty() && !members.any({ m => !s.may_member(m, "orchestration:operate") })
     let off = if can { "" } else { "disabled=\"\"" }
     let busy = s.set_busy("project:icon")
     let plain = mark_said(p) == "Automatic"
     let gone = p.archived
-    let scratch = json_at(p.raw, "isScratch") == "true" && p.title != "Scratch"
+    let scratch = s.kin_loose(p) && p.title != "No project"
     let info = "<div class=\"relative rounded-xl border px-3.5 py-3 text-sm border-info/32 bg-info/4 text-foreground [&amp;_svg]:text-info\" data-slot=\"alert\" role=\"note\"><div class=\"flex items-start gap-2\">${icon("info", "mt-0.5 size-4 shrink-0")}<p class=\"text-muted-foreground\">Can't find a setting? Keep this project picked above and hop to any other settings page.</p></div></div>"
     let why = if can { "" } else { v_note(if members.len() > 1 { "Shared settings require permission to change every checkout in this group." } else { "This connection cannot change this project." }) }
     let name = v_line("project-name", "Name", if scratch { v_row_icon("set-project-scratch", "", "Reset project name to default", "undo-2", false) } else { "" }, "The shared name for this project group in the sidebar and thread lists.", v_text("project:name", p.title, "Project name", "Project name", "w-full sm:w-64", off), "", !can)
@@ -155,7 +146,7 @@ priv fn App.v_project_page_group(s: App, g: ScopeGroup, members: Vec<Project>) -
 priv fn App.v_project_end_group(s: App, g: ScopeGroup, members: Vec<Project>) -> str {
     let many = members.len() > 1
     let can = !members.is_empty() && !members.any({ m => !s.may_member(m, "orchestration:operate") })
-    let off = if s.set_busy("project:remove") || !can { "disabled=\"\"" } else { "" }
+    let off = if (s.pages.settings.busy.any { b => b.starts_with("project:remove:") }) || !can { "disabled=\"\"" } else { "" }
     v_part("project-danger", "Danger", "", v_line("project-remove", if many { "Remove this project everywhere" } else { "Remove project" }, "", if many { "Deletes all ${members.len()} checkout entries and their threads on every machine. Files on disk are not touched." } else { "Deletes the project entry and its threads. Files on disk are not touched." }, v_button("destructive-outline:sm", "menu-set-ask", "project\tkey:${g.key}", off, "${icon("trash-2", "")}${if many { "Remove all entries" } else { "Remove project" }}"), "", false), false)
 }
 
@@ -171,21 +162,13 @@ priv fn App.kin_threads(s: App, members: Vec<Project>) -> i64 {
 
 /// Resolves the target `(host, project)` members for a delete confirmation or action.
 priv fn App.resolve_drop_targets(s: App, id: str) -> (Vec<Project>, bool) {
-    if id.starts_with("key:") {
-        let key: str = id[4..id.len()].clone()
+    let chosen = id.starts_with("on:")
+    if chosen || id.starts_with("key:") {
+        let key = after_prefix(id, if chosen { "on:" } else { "key:" })
         for g in s.scope_groups_raw() {
-            if g.key == key {
-                let out: Vec<Project> = []
-                for c in g.all { if s.scope_member_full(c.host, c.id) is .Some(full) { out.push(full) } }
-                return (out, false)
-            }
-        }
-        return ([], false)
-    }
-    if id.starts_with("on:") {
-        for g in s.scope_groups_raw() {
-            if id[3..id.len()] != g.key { continue }
-            let mine = s.kin_chosen(g)
+            if g.key != key { continue }
+            // "on:" is what the machine chosen above the page holds, "key:" every checkout on every machine.
+            let mine = if chosen { s.kin_chosen(g) } else { g.all.clone() }
             let out: Vec<Project> = []
             for c in mine { if s.scope_member_full(c.host, c.id) is .Some(full) { out.push(full) } }
             return (out, mine.len() < g.all.len())
@@ -200,11 +183,6 @@ priv fn App.resolve_drop_targets(s: App, id: str) -> (Vec<Project>, bool) {
             let pid: str = rest[tab + 1..rest.len()].clone()
             if s.scope_member_full(host, pid) is .Some(full) { return ([full], true) }
             return ([], true)
-        }
-        for m in s.scope_members() { if m.id == rest { return ([m.clone()], true) } }
-        if s.set_data("across:key").is_empty() {
-            let at = s.project(rest)
-            if at != std.u64.MAX { return ([s.projects[at].clone()], true) }
         }
         return ([], true)
     }
@@ -237,7 +215,7 @@ pub fn App.project_event(mut s: App, name: str, id: str, value: str) -> bool {
         "set-project-pin" => {
             let members = s.scope_members()
             if members.is_empty() { return true }
-            let on = !members[0].pinned
+            let on = !s.scope_first(members).pinned
             for m in members {
                 if m.host.is_empty() {
                     for i in 0..s.projects.len() { if s.projects[i].host.is_empty() && s.projects[i].id == m.id { s.projects[i].pinned = on } }
@@ -252,10 +230,10 @@ pub fn App.project_event(mut s: App, name: str, id: str, value: str) -> bool {
         "set-project-archive" => {
             let members = s.scope_members()
             if members.is_empty() { return true }
-            let on = !members[0].archived
+            let on = !s.scope_first(members).archived
             s.scope_project_put("archive", ",\"archived\":${yes(on)}")
         },
-        "set-project-scratch" => s.scope_project_put("name", ",\"title\":\"Scratch\""),
+        "set-project-scratch" => s.scope_project_put("name", ",\"title\":\"No project\""),
         "set-project-icon" => s.scope_project_put("icon", ",\"projectIcon\":null,\"faviconPath\":null"),
         "set-project-drop" => {
             s.close_layer()
@@ -282,7 +260,7 @@ pub fn App.project_event(mut s: App, name: str, id: str, value: str) -> bool {
                 let p = targets[idx].clone()
                 let (_, k) = s.project_link(p)
                 let load = "{\"type\":\"project.delete\",\"commandId\":${quote("blood-${s.now}-$idx-remove")},\"projectId\":${quote(p.id)},\"force\":true}"
-                if k == std.u64.MAX { s.pages.settings.data.insert("drop:title", p.title.clone()); s.set_do("project:remove", "projects.mutate", load) } else { s.fleet_ask(k, "home:remove:${p.title}", "projects.mutate", load) }
+                if k == std.u64.MAX { s.set_do("project:remove:${p.title}", "projects.mutate", load) } else { s.fleet_ask(k, "home:remove:${p.title}", "projects.mutate", load) }
             }
         },
         _ => return s.home_event(name, id, value) || s.bring_event(name, id),
@@ -298,7 +276,7 @@ pub fn App.project_typed(mut s: App, value: str) {
     if members.is_empty() { return }
     let name = value.trim()
     if name.is_empty() { s.say("Project title cannot be empty"); return }
-    if name != members[0].title { s.scope_project_put("name", ",\"title\":${quote(name)}") }
+    if name != s.scope_first(members).title { s.scope_project_put("name", ",\"title\":${quote(name)}") }
 }
 
 pub fn App.project_layer(s: App, layer: str, about: str) -> str { match layer { "menu:set-project-icon" => s.v_home_mark(), "menu:set-project-file" => s.v_home_file(), "menu:set-folder" => s.v_folder_form(about), "menu:set-scripts" => s.v_import_menu(), "menu:src-rule" => s.v_rule_menu(about), _ => "" } }

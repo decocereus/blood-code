@@ -34,7 +34,7 @@ export async function boot(program, { root, send, on = {} }) {
   // a new `Dom` sends them again. A copy and not a <use>: that costs the browser more, and no rule reaches into it from around the icon.
   const icons = new Map(), regions = new Map()
   // How many elements carry each of these, which only Blood writes and which most of the time nothing has. Scripts look for them on every change, and this answers without a look through the page.
-  const rare = new Map(['git-dialog', 'git-tall', 'git-since', 'echo', 'echo-command', 'approval-scroll', 'thread-now-line', 'work-page', 'work-focus', 'work-rest', 'work-mid', 'work-clip', 'work-tall', 'work-level', 'work-menu', 'work-first', 'work-live', 'work-of'].map(n => ['data-' + n, 0]))
+  const rare = new Map(['git-dialog', 'git-tall', 'git-since', 'echo', 'echo-command', 'approval-scroll', 'thread-now-line', 'work-focus', 'work-rest', 'work-mid', 'work-clip', 'work-tall', 'work-level', 'work-menu', 'work-first', 'work-of'].map(n => ['data-' + n, 0]))
   const wear = (e, name, on) => { const has = e._rare?.has(name) ?? false; if (on === has) return; if (on) (e._rare ??= new Set()).add(name); else e._rare.delete(name); rare.set(name, rare.get(name) + (on ? 1 : -1)) }
   const drop = n => { if (n._id) nodes.delete(n._id); if (n._rare) for (const k of [...n._rare]) wear(n, k, false); if (n._place && regions.get(n._place) === n) regions.delete(n._place); for (let c = n.firstChild; c; c = c.nextSibling) drop(c) }
   const put = (n, parent, prev) => { const p = nodes.get(parent), before = prev ? nodes.get(prev).nextSibling : p.firstChild; if (n !== before) p.insertBefore(n, before) }
@@ -43,7 +43,7 @@ export async function boot(program, { root, send, on = {} }) {
   const land = () => { if (held) { const e = held; held = null; put(e, heldIn, heldAfter) } }
   const add = (e, up, parent, prev) => { if (held && held.contains(up)) return put(e, parent, prev); land(); if (e.nodeType === 1 && up.isConnected) { held = e; heldIn = parent; heldAfter = prev } else put(e, parent, prev) }
   // Text from a model reaches the page through here, so nothing that runs code may pass.
-  const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^\s*(javascript|vbscript|data:text)/i.test(value))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
+  const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^(javascript|vbscript|data:text)/i.test(value.replace(/^[\0-\x20]+|[\t\n\r]/g, '')))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
   const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } } finally { busy = false } }

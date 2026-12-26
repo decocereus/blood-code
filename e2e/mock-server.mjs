@@ -3,7 +3,8 @@
 // Serves dist/ + deterministic T3 Code RPC fixtures + read-only /e2e/health and /e2e/log endpoints.
 // Never touches :3773 or ~/.t3/userdata.
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -11,6 +12,9 @@ const distDir = resolve(arg('--dist', join(import.meta.dir, '..', 'dist')))
 const reqPort = Number(arg('--port', '0'))
 const envId = arg('--env-id', 'env-e2e-local')
 const label = arg('--label', 'E2E Local')
+// A machine beside the one that serves the page: it has one project of its own and no threads, and pages of other addresses may ask it.
+const second = args.includes('--second')
+const CORS = second ? { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' } : {}
 
 if (!existsSync(join(distDir, 'blood-code.wasm'))) {
   console.error(`Missing ${join(distDir, 'blood-code.wasm')}. Build dist first with tools/build.sh.`)
@@ -18,18 +22,6 @@ if (!existsSync(join(distDir, 'blood-code.wasm'))) {
 }
 let rest = ''; const kept = []
 const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.woff2': 'font/woff2',
-}
 
 let rpcLog = []
 let serverSettings = {
@@ -81,6 +73,8 @@ let crowd = 0, low = false, fault = null, files = []
 let groups = null
 const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
 const sockets = new Set()
+// Methods that get no answer, as when the connection goes while one is on its way.
+let mute = []
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
 // Threads that a first message made: the turn runs until /e2e/finish.
 const launched = new Map()
@@ -177,16 +171,13 @@ function makeSubagentProjection(compactBodies) {
   }
 }
 
-function sendJson(ws, obj) { ws.send(JSON.stringify(obj)) }
-function okExit(id, value) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Success', value } } }
-function failExit(id, message) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'Error', message } }] } } }
-function chunk(id, values) { return { _tag: 'Chunk', requestId: id, values } }
-
 const server = Bun.serve({
   hostname: '127.0.0.1',
   port: reqPort,
   fetch(req, srv) {
     const u = new URL(req.url)
+    if (second && req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS })
+    if (second && u.pathname === '/api/auth/websocket-ticket') return Response.json({ ticket: 'e2e' }, { headers: CORS })
     if (u.pathname === '/ws' || u.pathname === '/rpc') {
       if (srv.upgrade(req, { data: {} })) return undefined
       return new Response('upgrade failed', { status: 400 })
@@ -199,6 +190,8 @@ const server = Bun.serve({
     }
     if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/groups' && req.method === 'POST') return req.json().then(all => { groups = all; return Response.json({ ok: true }) })
+    if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/finish' && req.method === 'POST') {
@@ -208,7 +201,7 @@ const server = Bun.serve({
     // The late part of the program (tools/split.mjs): 'hold' keeps it back until it is told otherwise, 'gone' has no such file.
     if (u.pathname === '/e2e/rest' && req.method === 'POST') { rest = u.searchParams.get('is') ?? ''; for (const go of kept.splice(0)) go(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/health') {
-      return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, rpcCount: rpcLog.length })
+      return Response.json({ ok: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, sockets: sockets.size, rpcCount: rpcLog.length })
     }
     if (u.pathname === '/e2e/log') {
       return Response.json({ rpcLog })
@@ -222,53 +215,20 @@ const server = Bun.serve({
         environmentId: envId, label, orchestrationProtocolVersion: 2,
         httpBaseUrl: u.origin, wsBaseUrl: u.origin.replace(/^http/, 'ws'),
         capabilities: { storageCleanupRun: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
-      })
+      }, { headers: CORS })
     }
     if (u.pathname === '/api/auth/session') {
       return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate'], auth: { policy: 'local', bootstrapMethods: [] } })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
-      return req.json().then(body => {
-        const auth = body?.authorization ?? {}
-        if (auth.client_id === 'e2e-unsafe') {
-          return Response.json({ status: 'ready', clientName: 'Unsafe Client', redirectHost: 'evil.example', scopes: ['read'], csrfToken: 'csrf-1' })
-        }
-        return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
-      })
+      return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
     }
     if (u.pathname === '/oauth/mcp/decision' && req.method === 'POST') {
-      return req.json().then(body => {
-        if (body?.authorization?.client_id === 'e2e-unsafe') {
-          return Response.json({ kind: 'redirect', redirectTo: 'http://127.evil.com/steal' })
-        }
-        return Response.json({ kind: 'approved', message: 'Approved in E2E mock' })
-      })
+      return Response.json({ kind: 'approved', message: 'Approved in E2E mock' })
     }
 
-    // Serve static files from distDir (supporting nested SPA paths like /<env>/<thread>/main.js -> dist/main.js)
-    let rel = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\/+/, '')
-    let filePath = join(distDir, rel)
-    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
-      const baseName = rel.split('/').pop() ?? ''
-      const baseFile = baseName ? join(distDir, baseName) : ''
-      if (baseFile && existsSync(baseFile) && !statSync(baseFile).isDirectory()) {
-        filePath = baseFile
-      } else {
-        filePath = join(distDir, 'index.html')
-      }
-    }
-    const ext = extname(filePath)
-    const ae = req.headers.get('accept-encoding') ?? ''
-    if (rest && /blood-code\.rest-/.test(filePath)) { if (rest === 'gone') return new Response('', { status: 404 }); return new Promise(go => kept.push(go)).then(() => new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext], 'cache-control': 'no-store' } })) }
-    if (ext === '.wasm') {
-      if (ae.includes('br') && existsSync(filePath + '.br')) {
-        return new Response(Bun.file(filePath + '.br'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'br', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })
-      }
-      if (ae.includes('gzip') && existsSync(filePath + '.gz')) {
-        return new Response(Bun.file(filePath + '.gz'), { headers: { 'content-type': MIME[ext], 'content-encoding': 'gzip', 'vary': 'Accept-Encoding', 'cache-control': 'no-store' } })
-      }
-    }
-    return new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' } })
+    if (rest && /blood-code\.rest-/.test(u.pathname)) { if (rest === 'gone') return new Response('', { status: 404 }); return new Promise(go => kept.push(go)).then(() => serveDist(req, distDir)) }
+    return serveDist(req, distDir)
   },
   websocket: {
     open(ws) { sockets.add(ws) },
@@ -280,6 +240,7 @@ const server = Bun.serve({
       if (msg._tag !== 'Request') return
       const { id, tag, payload } = msg
       rpcLog.push({ id, tag, payload, at: Date.now() })
+      if (mute.includes(tag)) return
 
       switch (tag) {
         case 'orchestration.launchThread': {
@@ -297,7 +258,7 @@ const server = Bun.serve({
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
@@ -358,8 +319,7 @@ const server = Bun.serve({
           return
         }
         case 'server.getConfig':
-        case 'subscribeServerConfig':
-        case 'server.subscribeConfig': {
+        case 'subscribeServerConfig': {
           const cfg = {
             version: '0.0.0-e2e',
             environmentId: envId,
@@ -385,16 +345,17 @@ const server = Bun.serve({
           return
         case 'server.getStorageCleanupReport':
           sendJson(ws, chunk(id, [{
-            generatedAt: NOW,
-            totalBytes: 4096,
-            categories: [{ id: 'worktrees', label: 'Worktrees', bytes: 4096, count: 1 }],
+            trigger: 'manual', startedAt: NOW, finishedAt: NOW, bytesFreed: 4096, omittedCount: 0,
+            counts: { removed: 2, kept: 1, failed: 0 },
+            entries: [
+              { kind: 'worktree', path: '/tmp/e2e/one', outcome: 'removed', reason: '', bytes: 4096, files: 1 },
+              { kind: 'logs', path: null, outcome: 'removed', reason: '', bytes: null, files: null },
+              { kind: 'worktree', path: '/tmp/e2e/two', outcome: 'kept', reason: 'Has changes', bytes: null, files: null },
+            ],
           }]))
           return
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))
-          return
-        case 'server.probe':
-          sendJson(ws, okExit(id, { serverTimeMs: Date.now() }))
           return
         case 'subscribeVcsStatus':
           sendJson(ws, chunk(id, [{ local: { isRepo: true, refName: 'main', workingTree: { insertions: 12, deletions: 3, files: [] } } }]))
@@ -411,11 +372,9 @@ const server = Bun.serve({
         case 'issues.templates':
           sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
           return
-        case 'workflows.counts':
-          sendJson(ws, chunk(id, [{ running: 0, waiting: 0, completed: 2, failed: 0 }]))
-          return
-        case 'tools.list':
-          sendJson(ws, okExit(id, { tools: [] }))
+        // A picture of the project is one that the page itself carries.
+        case 'assets.createUrl':
+          sendJson(ws, okExit(id, payload.resource?.path === 'picture.png' ? { relativeUrl: '/mcp-claude.png' } : {}))
           return
         default:
           sendJson(ws, okExit(id, {}))

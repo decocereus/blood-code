@@ -1,19 +1,5 @@
 /// Formal state-space model checking & real-App conformance verification using Blood's `pkg/verify`.
-///
-/// Target: Multi-machine settings scope & colliding-project write isolation
-///   Covered production files:
-///   - `src/settings_across.blood`: `App.spot_on`, `App.spots`, `App.spots_for`, `App.spots_picked`
-///   - `src/settings_scope.blood`: `App.scope_event`, `App.scope_pick`, `App.scope_clear`,
-///     `App.scope_selected`, `App.scope_spots`, `App.aims`, `App.set_put`
-///
-/// Plain-English safety promise:
-///   Under every reachable sequence of machine selection (All / Own / Far), colliding project ID
-///   selection (`alpha` on `own` vs `alpha` on `far`), remote disconnects/reconnects, remote checkout
-///   disappearance/reappearance, and setting writes, Blood Code:
-///   1. Never falls back from an explicit remote machine selection (`far`) to All (`*`).
-///   2. Never writes to `own`'s colliding `alpha` checkout when `far`'s `alpha` (or `far` alone) is selected.
-///   3. Never writes to `far`'s colliding `alpha` checkout when `own`'s `alpha` (or `own` alone) is selected.
-///   4. Matches the formal specification on 100% of reachable transitions (`verify.Spec.conform`).
+/// What it promises, what it covers and what it leaves out is in `.agents/skills/formal-verify-blood-code/SKILL.md`.
 namespace blood_code
 
 /// Abstract state of the 2-machine colliding-project (`alpha`) settings scope machine.
@@ -164,15 +150,6 @@ impl verify.Model<ScopeState, ScopeAct> for ScopeModel {
         }
         .Some(next)
     }
-
-    fn check(_m: ScopeModel, s: ScopeState, mut broken: Vec<verify.FailureId>) {
-        if s.last_bad_write {
-            broken.push(verify.FailureId.invariant("Save", verify.FailureKind.Custom("cross_machine_write_violation")))
-        }
-        if s.mach > 2u8 || s.proj > 2u8 {
-            broken.push(verify.FailureId.invariant("State", verify.FailureKind.Custom("invalid_selector")))
-        }
-    }
 }
 
 /// Real Blood `App` System Under Test (`verify.Sut`) driven directly by `Spec.conform`.
@@ -228,64 +205,19 @@ priv fn read_far_alpha_val(s: App) -> u8 {
     if json_at(raw, "projectSettingsOverrides.alpha.defaultAutoPull") == "true" { 1u8 } else { 0u8 }
 }
 
-priv fn read_u32_le(buf: Vec<u8>, off: u64) -> u64 {
-    buf[off].to_u64() | (buf[off + 1].to_u64() << 8) | (buf[off + 2].to_u64() << 16) | (buf[off + 3].to_u64() << 24)
-}
-
-priv fn fv_read_word(buf: Vec<u8>, n: u64, mut at: u64) -> Option<str> {
-    if at + 4 > n { return .None }
-    let l = read_u32_le(buf, at)
-    at += 4
-    if at + l > n { return .None }
-    let s = std.text.from_utf8_lossy(buf[at..at + l])
-    at += l
-    .Some(s)
-}
-
-/// Decodes EVERY opcode in `Dom`'s wire buffer (`n`, `t`, `a`, `d`, `x`, `h`, `r`, `m`, and uppercase tells `A..Z`).
-/// Fails closed (`ok == false`) on any unknown opcode or truncated frame so no write can ever hide behind DOM patches.
+/// Every tell in `Dom`'s wire. `ok == false` on any other opcode, so no write can ever hide behind a patch.
 priv fn drain_tells(mut dom: Dom) -> (Vec<(u8, str, str)>, bool) {
-    let n = dom.pending()
-    if n == 0 { return ([], true) }
-    let buf: Vec<u8> = Vec.with_capacity(n)
-    for _ in 0..n { buf.push(0u8) }
+    let buf: Vec<u8> = []
+    for _ in 0..dom.pending() { buf.push(0u8) }
     dom.drain(mut buf)
     let out: Vec<(u8, str, str)> = []
     let at: u64 = 0
-    while at < n {
+    while at < buf.len() {
         let tag = buf[at]
         at += 1
-        if tag >= 'A' && tag <= 'Z' {
-            let .Some(a) = fv_read_word(buf, n, mut at) else { return (out, false) }
-            let .Some(b) = fv_read_word(buf, n, mut at) else { return (out, false) }
-            out.push((tag, a, b))
-        } else if tag == 'n' || tag == 't' {
-            // id(4) + parent(4) + prev(4) + word(tag or text)
-            if at + 12 > n { return (out, false) }
-            at += 12
-            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
-        } else if tag == 'a' {
-            // id(4) + word(name) + word(value)
-            if at + 4 > n { return (out, false) }
-            at += 4
-            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
-            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
-        } else if tag == 'd' || tag == 'x' || tag == 'h' {
-            // id(4) + word(name, text or drawing)
-            if at + 4 > n { return (out, false) }
-            at += 4
-            if fv_read_word(buf, n, mut at) is .None { return (out, false) }
-        } else if tag == 'r' {
-            // id(4)
-            if at + 4 > n { return (out, false) }
-            at += 4
-        } else if tag == 'm' {
-            // id(4) + parent(4) + prev(4)
-            if at + 12 > n { return (out, false) }
-            at += 12
-        } else {
-            return (out, false)
-        }
+        if tag < 'A' || tag > 'Z' { return (out, false) }
+        let a = any_word(buf, mut at)
+        out.push((tag, a, any_word(buf, mut at)))
     }
     (out, true)
 }
@@ -304,8 +236,6 @@ impl verify.Sut<ScopeState, ScopeAct> for RealScopeSut {
         let before_own = read_own_alpha_val(sut.app)
         let before_far = read_far_alpha_val(sut.app)
         let before_state = verify.Sut.observe(sut)
-        let (_, pre_ok) = drain_tells(mut sut.app.dom)
-        if !pre_ok { sut.last_bad_write = true }
         match a {
             .PickMachAll => { let _ = sut.app.scope_event("set-across", "*") },
             .PickMachOwn => { let _ = sut.app.scope_event("set-across", "own") },

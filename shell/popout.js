@@ -1,6 +1,6 @@
 // Threads in windows of their own, both sides of it: the page that opens and closes the windows, and what a page in one asks of it. Decisions are in src/popout.blood.
 import { extra } from './main.js'; import { popped, main } from './popped.js'
-const app = window.bloodCode, bridge = window.desktopBridge, doc = document.documentElement, find = s => document.querySelector(s)
+const app = window.bloodCode, bridge = window.desktopBridge, doc = document.documentElement
 
 if (!popped && bridge?.allowThreadPopout && bridge.revealThreadPopout) {
   const outs = new Map(), later = f => setTimeout(f), quiet = p => p?.catch?.(() => { }); let n = 0

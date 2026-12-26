@@ -4,9 +4,13 @@ const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adop
 // are told: on the root element every line typed would restyle the whole page.
 const below = new CSSStyleSheet(), high = {}; document.adoptedStyleSheets.push(below)
 export const under = (name, px) => { if (high[name] === px) return; high[name] = px; below.replaceSync(`[data-r=rows] [style*="--chat-tail"],[data-r=end]>*{${Object.entries(high).map(([k, n]) => `${k}:${n}px;`).join('')}}`) }
+// Splits at the first line break. Saves a blob, or what is at an address, as a file.
+export const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
+export const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 30000) }
 const errors = window.bloodCodeErrors = [], find = s => document.querySelector(s), nonce = crypto.randomUUID().slice(0, 8)
 let scCache = null
-const draft = () => app.place('draft', 'data-input'), scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
+const draft = () => app.place('draft', 'data-input')
+export const scroller = () => { if (scCache && scCache.isConnected) return scCache; let e = app.place('rows'); while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return (scCache = e) }
 const bottom = () => { const s = scroller(); if (s) s.scrollTop = s.scrollHeight }, near = () => { const s = scroller(); return !s || s.scrollHeight - s.scrollTop - s.clientHeight < 80 }
 // What an area needs from the browser: its own shell/<area>.js puts functions here and Blood calls them with tell('J', name, value).
 // Blood may ask for something before the script that does it has loaded: it flushes the exact microtask its handler registers (0ms latency).
@@ -34,10 +38,9 @@ Object.assign(extra, {
   here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + encodeURIComponent(id) : '')) },
   // And the page open in place of it or over it.
   page: p => { const at = hash().split('?')[0]; write(p ? (at || '#') + '?' + p : at) },
-  // After sleep the socket may only look open: it is let go and made again at once.
-  afresh: () => { const was = ws; ws = undefined; was?.close(); clearTimeout(timer); connect() },
+  // After sleep the socket may only look open: it is let go and made again at once. One that was up is lost like any other, so what was on its way ends.
+  afresh: () => { const was = ws; if (was?.up) { was.onclose(); was.close(); app.event('conn-retry', at?.id) } else { ws = undefined; was?.close(); clearTimeout(timer); connect() } },
   base: () => ws ? new URL(ws.url.replace(/^ws/, 'http')).origin : location.origin,
-  // Playback asks for a frame at a time.
   // Machines: Blood draws the list, the sign-in happens in link.js.
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
   repick: () => at ? pick().catch(() => { }) : connect(), hereNow: () => at?.id,
@@ -51,17 +54,14 @@ Object.assign(extra, {
     if (was) setTimeout(() => was.close(), 2000); if (s) adopt(s); else { ws = undefined; queueMicrotask(connect) }
     extra.here(''); queueMicrotask(() => { for (const f of hello) f() })
   },
-  // The older part of a thread.
-  past: async v => { const [id, from, env = '', gen = ''] = v.split('\n'); let raw = ''; try { raw = await old(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`) } catch (e) { on.E(String(e)) } stick(() => app.event('past', gen ? `${env}\t${id}\t${gen}` : id, raw)) },
+  // The older part of a thread. It is long and Blood reads bytes, so it is never made into text.
+  past: async v => { const [id, from, env, gen] = v.split('\n'); let raw = ''; try { raw = await request(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`, '', 'GET', '', true) } catch (e) { on.E(String(e)) } stick(() => app.event('past', `${env}\t${id}\t${gen}`, raw)) },
   'past-on': () => setTimeout(() => stick(() => app.event('past-on'))),
 })
-let beat
-// It is long and Blood reads bytes, so it is never made into text.
-const old = path => request(path, '', 'GET', '', true)
 let ws
 const on = {
-  E: e => { errors.push(e); console.warn('blood-code', e) }, B: () => requestAnimationFrame(bottom), Y: t => navigator.clipboard.writeText(t),
-  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: k => extra.enter ? extra.enter(k) : draft()?.focus(), R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
+  E: e => { errors.push(e); console.warn('blood-code', e) }, B: () => requestAnimationFrame(bottom), Y: async t => { try { await navigator.clipboard.writeText(t) } catch { app.event('copy-no') } },
+  C: () => { const d = draft(); if (d?.pen) d.pen.set(''); else if (d) d.textContent = ''; requestAnimationFrame(bottom) }, F: k => find(`[data-input=${k || 'draft'}]`)?.focus(), J: (k, v) => { if (extra[k]) ask(k, v); else early?.push([k, v]) }, T: k => { if (extra.enter) return extra.enter(k); const f = one && frameElement; if (f && 'quiet' in f.dataset) return void delete f.dataset.quiet; early?.push(['entered', k]); draft()?.focus() }, R: () => { const s = ws; ws = undefined; s?.close(); queueMicrotask(() => app.event('conn-lost', at?.id)) }, Q: () => window.desktopBridge?.restoreBundledFrontend?.(),
   V: (k, v) => { doc.style.setProperty(k, v); if (k === 'background-color') document.body.style.backgroundColor = v }, H: (k, v) => k === 'class' ? doc.classList.toggle('dark', v === 'dark') : doc.setAttribute(k, v),
   K: css => wearCss(sheet, css),
 }
@@ -83,8 +83,7 @@ let preConnect = null
 if (!front) {
   preConnect = (async () => {
     const discovered = await machines()
-    const want = [hintSeat.thread && hintSeat.machine, localStorage.getItem('blood:machine'), hintSeat.machine], liveList = discovered.filter(m => !m.off)
-    const chosen = want.map(w => liveList.find(m => m.id === w)).find(Boolean) ?? liveList[0]
+    const chosen = starts(discovered, hintSeat)
     if (!chosen) return { list: discovered, at: undefined, ws: null, earlyFrames: [], err: null }
     try {
       const to = await chosen.socket()
@@ -109,7 +108,7 @@ let app, over = false
 // Blood stopped: what was being written goes where the next page looks for it, and a new copy of the app draws the page that says so.
 on.dead = e => {
   over = true; const s = ws, d = draft(), text = (d?.value ?? d?.innerText ?? '').trim(), [, id, thread = ''] = hash().split('?')[0].split('/'); ws = undefined; s?.close(); clearTimeout(timer); errors.push(e)
-  if (text && id) try { const k = 'blood:unsent', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })) } catch { }
+  if (text && id) try { const k = 'blood:replies', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })) } catch { }
   const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
   setTimeout(async () => {
     root.replaceChildren(); extra['front-reload'] = () => location.reload()
@@ -135,10 +134,15 @@ const stick = f => {
 // The desktop app gives a custom frontend T3's own origin, so what the reader chose there is here too.
 let firstLook = true
 async function look({ clientSettings } = {}) {
-  const get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return localStorage.getItem(k) } }, b = window.desktopBridge
+  const get = k => { const v = localStorage.getItem(k); if (v?.[0] !== '"' && /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/.test(k)) return v; try { return JSON.parse(v) } catch { return v } }, b = window.desktopBridge
   const settings = clientSettings ?? (firstLook ? (firstLook = false, await initialSettingsPromise) : await b?.getClientSettings?.().catch(() => null))
+  const chosen = window.__bloodBoot?.chosen()
   app.event('look', '', JSON.stringify({ look: get('blood:look') ?? '', bloodPalette: get('blood:palette') ?? '', icons: get('blood:icons') ?? '', iconWeight: get('blood:icon-weight') ?? '', marks: get('blood:lucide-marks') ?? '', theme: get('t3code:theme') ?? 'system', mode: get('t3code:theme-appearance-mode') ?? '', follow: get('t3code:theme-follow-system') === true, halves: get('t3code:theme-halves:v1'), themes: [get('t3code:environment-themes:v1') ?? [], get('t3code:themes:v1') ?? []], editor: get('t3code:last-editor'), settings: settings ?? get('t3code:client-settings:v1') ?? {}, dark: matchMedia('(prefers-color-scheme: dark)').matches }))
   wear()
+  // The look may need the late part of the program (program.js). A look that brings no colour of its own leaves the one the page began with, which goes.
+  await app.ready()
+  for (const e of [doc, document.body]) if (e.style.backgroundColor.includes('--boot-paper')) e.style.backgroundColor = ''
+  window.__bloodWorn?.(chosen)
 }
 if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
 extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
@@ -151,11 +155,24 @@ app.tick(); await look()
 await app.ready()
 const area = front ? document.body : find('[data-chat-canvas]'), room = () => app.event('room', '', `${area.clientWidth} ${Math.round(area.querySelector('[class*="--chat-content-max-width"]')?.getBoundingClientRect().width ?? 784)}`); new ResizeObserver(room).observe(area); room()
 setInterval(() => stick(app.tick), 1000)
-/** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
 // Whether something changed inside `place`. Hundreds of changes in a row are often to the same element, which is asked once.
 export function within(records, place) { let was; for (const m of records) { const t = m.target; if (brings(m, place)) return true; if (t === was) continue; was = t; if (t.closest?.(place)) return true } return false }
 // What is new comes with everything in it, as one change to the element around it.
-export function brings(m, s) { for (const n of m.addedNodes) if (n.nodeType === 1 && (n.matches(s) || (n.firstElementChild && n.querySelector(s)))) return true; return false }
+function brings(m, s) { for (const n of m.addedNodes) if (n.nodeType === 1 && (n.matches(s) || (n.firstElementChild && n.querySelector(s)))) return true; return false }
+/** Whether something changed in one of these places. `own` says which changed attributes count. */
+export function touches(records, places, own) {
+  let was
+  for (const m of records) {
+    const el = m.target.nodeType === 1 ? m.target : m.target.parentElement
+    if (m.type === 'childList' && brings(m, places)) return true
+    if (!el || (el === was && m.type === 'childList')) continue
+    was = el
+    if (m.type === 'attributes') { if (own(el, m.attributeName)) return true; continue }
+    if (el.id === 'root' || el.closest?.(places)) return true
+  }
+  return false
+}
+/** True when something changed outside the two long lists, the sidebar's and that of all agents. Nothing in them concerns the parts that ask, and to search the whole page for it takes longer than the change. */
 export function beyond(records) { let was, at; for (const { target: t } of records) { if (t === was) continue; was = t; at = (t.nodeType === 1 ? t : t.parentElement)?.closest('[data-r=list],[data-r=fleet]'); if (!at) return true } return false }
 // The page without its two long lists. With thousands of rows they are most of it, and to search them for something that is never there takes longer than the change that asked.
 let threads, agents
@@ -200,9 +217,9 @@ document.addEventListener('keydown', e => {
 })
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
 let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
+function starts(all, seat, now) { const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]; return want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0] }
 function applyPicked(discovered) {
-  list = discovered; const want = [seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine], live = list.filter(m => !m.off)
-  at = live.find(m => m.id === at?.id) ?? want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0]
+  list = discovered; at = starts(list, seat, at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
@@ -250,10 +267,9 @@ async function connect() {
 }
 // Takes a socket as the one in use. Coalesces bursts into one animation frame (or timer when hidden) so streaming triggers at most one layout per frame.
 // Reschedules pending work on visibility changes and drains received frames for the active socket before processing close.
-let wsGen = 0, wsCleanup = null
+let wsCleanup = null
 function adopt(s) {
   wsCleanup?.()
-  const gen = ++wsGen
   ws = s; s.up ||= s.readyState === 1; sit(s.url); window.bloodCodeServer = new URL(s.url).origin.replace(/^ws/, 'http')
   let q = [], raf = 0, hiddenTimer = 0; const after = new MessageChannel()
   const cancel = () => {
@@ -262,10 +278,9 @@ function adopt(s) {
   }
   const flush = () => {
     cancel()
-    if (ws !== s || gen !== wsGen || !q.length) { q = []; return }
+    if (ws !== s || !q.length) { q = []; return }
     const batch = q; q = []
     stick(() => app.frames(batch))
-    if (q.length && ws === s && gen === wsGen) schedule()
   }
   const schedule = () => {
     if (raf || hiddenTimer) return
@@ -274,22 +289,22 @@ function adopt(s) {
     else raf = requestAnimationFrame(() => { after.port1.onmessage = () => { if (raf) flush() }; after.port2.postMessage(0) })
   }
   const onVis = () => {
-    if (ws !== s || gen !== wsGen || !q.length) return
+    if (ws !== s || !q.length) return
     if (document.hidden && raf) { cancelAnimationFrame(raf); raf = 0; schedule() }
     else if (!document.hidden && hiddenTimer) { clearTimeout(hiddenTimer); hiddenTimer = 0; schedule() }
   }
   document.addEventListener('visibilitychange', onVis)
   wsCleanup = () => { cancel(); document.removeEventListener('visibilitychange', onVis); after.port1.close(); q = [] }
   s.onmessage = e => {
-    if (ws !== s || gen !== wsGen) return
+    if (ws !== s) return
     q.push(e.data)
     schedule()
   }
   s.onclose = () => {
     cancel(); document.removeEventListener('visibilitychange', onVis)
-    if (ws !== s || gen !== wsGen) { q = []; return }
+    if (ws !== s) { q = []; return }
     if (q.length) flush()
-    if (ws !== s || gen !== wsGen) return
+    if (ws !== s) return
     after.port1.close(); wsCleanup = null; ws = undefined; q = []
     s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' }))
   }
@@ -310,7 +325,7 @@ import('./chat_page.js'); import('./media.js'); import('./sidebar.js'); import('
 // What the first picture does not need comes when the page has a moment. What Blood asks of it before that waits in `early`.
 const moment = new Promise(ok => window.requestIdleCallback ? requestIdleCallback(ok, { timeout: 2000 }) : setTimeout(ok, 400))
 moment.then(() => Promise.allSettled([import('./update.js'), import('./welcome.js'), import('./home.js'), import('./linked.js'),
-  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./reserve.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
+  ...(front ? [] : [import('./flow.js'), import('./mcp_app.js'), import('./mcp_use.js'), import('./device.js')])])).then(() => setTimeout(() => { early = undefined }, 15000))
 // Blood Code's own Mac app: the bar at the top moves the window.
 if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[role=separator],[data-drag],[data-work-grip],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 

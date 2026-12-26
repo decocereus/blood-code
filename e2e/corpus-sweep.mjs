@@ -10,10 +10,10 @@
 //   2. Replay corpus mode (replays real threads exported via sanctioned t3_thread_list / t3_thread_read):
 //        node e2e/corpus-sweep.mjs --corpus /tmp/real-corpus.json --dist dist --limit 20 --evidence /tmp/blood-code-corpus
 //      Spins up an ephemeral read-only local replay server that refuses any mutating RPC.
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { CDP, startBrowser, startServer } from './browser.mjs'
+import { READ_ONLY_ALLOW } from './read-only.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -31,104 +31,13 @@ if (!corpusPath && !externalUrl) {
   process.exit(2)
 }
 
-function findBrowser() {
-  const candidates = [process.env.BLOOD_CODE_CHROME]
-  const hfDir = join(process.env.HOME ?? '', '.cache/hyperframes/chrome/chrome-headless-shell')
-  if (existsSync(hfDir)) {
-    try {
-      for (const ver of readdirSync(hfDir)) {
-        for (const arch of ['chrome-headless-shell-mac-arm64', 'chrome-headless-shell-mac-x64', 'chrome-headless-shell-linux64']) {
-          candidates.push(join(hfDir, ver, arch, 'chrome-headless-shell'))
-        }
-      }
-    } catch { }
-  }
-  candidates.push(
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  )
-  for (const c of candidates.filter(Boolean)) {
-    if (existsSync(c) && statSync(c).isFile()) return c
-  }
-  throw new Error('No Chrome/chrome-headless-shell binary found. Set BLOOD_CODE_CHROME or pass --cdp <wsUrl>.')
-}
-
-function findBun() {
-  const candidates = [process.env.BLOOD_CODE_BUN, join(process.env.HOME ?? '', '.bun/bin/bun'), 'bun'].filter(Boolean)
-  for (const c of candidates) if (c === 'bun' || existsSync(c)) return c
-  return 'bun'
-}
-
 // Strict fail-closed browser-side read-only firewall injected BEFORE any app JS executes.
 // ONLY explicitly allowlisted read-only WebSocket control/RPC frames and read-only HTTP requests may leave the browser.
 // Unknown RPCs, write RPCs, and malformed/non-JSON frames are blocked and recorded in window.__bloodCodeBlockedWrites.
 const READ_ONLY_FIREWALL_JS = `(() => {
   const WS_CONTROL_ALLOW = new Set(['Ping', 'Pong', 'Ack', 'Interrupt']);
-  const READ_ONLY_ALLOW = new Set([
-    'assets.createUrl',
-    'orchestration.subscribeShell',
-    'orchestration.subscribeThread',
-    'orchestration.getTurnItem',
-    'orchestration.getThreadFamily',
-    'orchestration.getThreadLinkMetadata',
-    'orchestration.getWorkflowScript',
-    'orchestration.listOlderSettledThreads',
-    'orchestration.getOlderSettledThreads',
-    'orchestration.subscribePromptSuggestion',
-    'peerLinks.names',
-    'peerLinks.subscribeThread',
-    'peerLinks.threadItem',
-    'peerLinks.threadHistoryPage',
-    'preview.list',
-    'review.getDiffPreview',
-    'server.getConfig',
-    'subscribeServerConfig',
-    'server.subscribeConfig',
-    'server.getStorageCleanupReport',
-    'server.getProviderRuntimeModeLimits',
-    'server.reportClientActivity',
-    'server.probe',
-    'server.subscribeUsageLimits',
-    'server.subscribeBackgroundActivity',
-    'server.getProjectFile',
-    'homeWidgets.subscribe',
-    'subscribeVcsStatus',
-    'subscribeProjectClones',
-    'subscribeServerLifecycle',
-    'subscribeDiscoveredLocalServers',
-    'subscribeWorktreeSetup',
-    'subscribePreviewEvents',
-    'subscribeTerminalMetadata',
-    'scheduledTasks.subscribe',
-    'pullRequests.list',
-    'pullRequests.summary',
-    'pullRequests.detail',
-    'pullRequests.checks',
-    'pullRequests.activity',
-    'pullRequests.linkedThreads',
-    'pullRequests.filesViewed',
-    'pullRequests.subscribeRefreshes',
-    'pullRequests.subscribeLinkedThreadRefreshes',
-    'issues.list',
-    'issues.templates',
-    'issues.summaries',
-    'issues.linkedThreads',
-    'workflows.counts',
-    'workflows.list',
-    'tools.list',
-    'sourceControl.starred',
-    'projects.listEntries',
-    'projects.searchEntries',
-    'scheduledTasks.list',
-    'git.status',
-    'git.listBranches',
-    'vcs.status',
-    'vcs.diff',
-    'vcs.listRefs',
-  ]);
+  const READ_ONLY_ALLOW = new Set(${JSON.stringify(READ_ONLY_ALLOW)});
   window.__bloodCodeBlockedWrites = [];
-  window.__bloodCodeSuppressedVisits = 0;
-  window.__bloodCodeReadOnlyGuard = true;
   window.__bloodCodeThreadSnapshots = Object.create(null);
   window.__bloodCodeThreadSnapErrors = Object.create(null);
   let snapSeq = 0;
@@ -190,7 +99,6 @@ const READ_ONLY_FIREWALL_JS = `(() => {
       // Passive read receipts (thread.visit) are dropped on the wire so the live server stays 100% untouched,
       // without flagging a test failure; EVERY non-allowlisted RPC is blocked AND fails the sweep.
       if (tag === 'orchestration.dispatchCommand' && msg.payload && msg.payload.type === 'thread.visit') {
-        window.__bloodCodeSuppressedVisits++;
         return;
       }
       if (READ_ONLY_ALLOW.has(tag)) {
@@ -226,122 +134,6 @@ const READ_ONLY_FIREWALL_JS = `(() => {
   };
 })();`
 
-async function startCorpusReplayServer(corpusFile) {
-  const bun = findBun()
-  const proc = spawn(bun, [join(root, 'e2e/corpus-replay-server.mjs'), '--dist', distDir, '--corpus', resolve(corpusFile), '--port', '0'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  let errBuf = ''
-  proc.stderr.on('data', d => { errBuf += d })
-  const info = await new Promise((res, rej) => {
-    let buf = ''
-    const t = setTimeout(() => rej(new Error(`Replay server startup timeout. stderr=${errBuf}`)), 10000)
-    proc.stdout.on('data', chunk => {
-      buf += chunk
-      const line = buf.split('\n').find(l => l.startsWith('READY '))
-      if (line) { clearTimeout(t); res(JSON.parse(line.slice(6))) }
-    })
-    proc.on('exit', code => { clearTimeout(t); rej(new Error(`Replay server exited ${code}: ${errBuf}`)) })
-  })
-  return { proc, ...info }
-}
-
-async function startBrowser() {
-  const bin = findBrowser()
-  const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-corpus-chrome-'))
-  const proc = spawn(bin, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
-  const wsUrl = await new Promise((res, rej) => {
-    let err = ''
-    const t = setTimeout(() => rej(new Error(`Chrome startup timeout: ${err}`)), 12000)
-    proc.stderr.on('data', chunk => {
-      err += chunk
-      const m = err.match(/DevTools listening on (ws:\/\/[^\s]+)/)
-      if (m) { clearTimeout(t); res(m[1]) }
-    })
-    proc.on('exit', code => { clearTimeout(t); rej(new Error(`Chrome exited ${code}: ${err}`)) })
-  })
-  const httpBase = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '')
-  const listResp = await fetch(`${httpBase}/json/list`)
-  const targets = await listResp.json()
-  let pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
-  if (!pageTarget) {
-    const newResp = await fetch(`${httpBase}/json/new?about:blank`, { method: 'PUT' }).catch(() => fetch(`${httpBase}/json/new?about:blank`))
-    pageTarget = await newResp.json()
-  }
-  return { proc, profileDir, pageWsUrl: pageTarget.webSocketDebuggerUrl }
-}
-
-class CDP {
-  constructor(wsUrl) {
-    this.wsUrl = wsUrl
-    this.id = 0
-    this.pending = new Map()
-    this.exceptions = []
-    this.consoleErrors = []
-  }
-  async connect() {
-    this.ws = new WebSocket(this.wsUrl)
-    await new Promise((res, rej) => {
-      const t = setTimeout(() => rej(new Error('CDP connect timeout')), 8000)
-      this.ws.onopen = () => { clearTimeout(t); res() }
-      this.ws.onerror = e => { clearTimeout(t); rej(e) }
-    })
-    this.ws.onmessage = ev => {
-      const msg = JSON.parse(String(ev.data))
-      if (msg.id && this.pending.has(msg.id)) {
-        const { res, rej } = this.pending.get(msg.id)
-        this.pending.delete(msg.id)
-        if (msg.error) rej(new Error(`${msg.error.code}: ${msg.error.message}`))
-        else res(msg.result)
-      } else if (msg.method === 'Runtime.exceptionThrown') {
-        const d = msg.params?.exceptionDetails
-        this.exceptions.push(d?.exception?.description ?? d?.text ?? 'Unknown exception')
-      } else if (msg.method === 'Console.messageAdded' && msg.params?.message?.level === 'error') {
-        this.consoleErrors.push(msg.params.message.text)
-      }
-    }
-    await this.send('Page.enable')
-    await this.send('Runtime.enable')
-    await this.send('Console.enable')
-    await this.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-  }
-  send(method, params = {}) {
-    const id = ++this.id
-    return new Promise((res, rej) => {
-      const t = setTimeout(() => { this.pending.delete(id); rej(new Error(`CDP timeout on ${method}`)) }, 15000)
-      this.pending.set(id, { res: v => { clearTimeout(t); res(v) }, rej: e => { clearTimeout(t); rej(e) } })
-      this.ws.send(JSON.stringify({ id, method, params }))
-    })
-  }
-  async eval(expr) {
-    const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'Eval exception')
-    return r.result?.value
-  }
-  async waitFor(fnExpr, timeoutMs = 12000, label = 'condition') {
-    const t0 = Date.now()
-    while (Date.now() - t0 < timeoutMs) {
-      const v = await this.eval(`(() => { try { return Boolean(${fnExpr}) } catch { return false } })()`)
-      if (v) return Date.now() - t0
-      await new Promise(r => setTimeout(r, 40))
-    }
-    throw new Error(`Timeout waiting for ${label} after ${timeoutMs}ms`)
-  }
-  async screenshot(path) {
-    const { data } = await this.send('Page.captureScreenshot', { format: 'png' })
-    writeFileSync(path, Buffer.from(data, 'base64'))
-  }
-  close() { try { this.ws?.close() } catch { } }
-}
-
 async function inspectCurrentThread(cdp) {
   return cdp.eval(`(() => {
     const bodyText = document.body?.innerText ?? '';
@@ -373,10 +165,8 @@ async function inspectCurrentThread(cdp) {
     const features = {
       threadChips: rowsRoot ? rowsRoot.querySelectorAll('[data-act="talk-thread-link"], [data-slot="context-chip"]').length : 0,
       codeBlocks: rowsRoot ? rowsRoot.querySelectorAll('pre').length : 0,
-      reasoningBlocks: rowsRoot ? rowsRoot.querySelectorAll('[data-act="fold-think"], [data-act="think-open"], [data-reasoning]').length : 0,
-      toolRows: rowsRoot ? rowsRoot.querySelectorAll('[data-act="fold-work"], [data-act="fold-turn"], [data-act="tool-open"], [data-tool-row]').length : 0,
+      toolRows: rowsRoot ? rowsRoot.querySelectorAll('[data-act="talk-open"], [data-act="fold-turn"]').length : 0,
       errorCards: rowsRoot ? rowsRoot.querySelectorAll('[data-kind="error"], .text-destructive').length : 0,
-      prBadges: document.querySelectorAll('[data-pr-chip], [data-act="work-pr"], [data-act="tie-pr"]').length,
     };
     return {
       hash: location.hash,
@@ -386,16 +176,13 @@ async function inspectCurrentThread(cdp) {
       renderedRowIds: rowsRoot ? [...rowsRoot.querySelectorAll('[data-r^="row:"]')].map(el => (el.getAttribute('data-r') || '').slice(4)).slice(0, 64) : [],
       crash,
       frames,
-      rowsScrollHeight: rowsRoot ? rowsRoot.scrollHeight : 0,
       rowsTextLen: rowsRoot ? (rowsRoot.innerText || '').trim().length : 0,
       rawLeaks: rawLeaks.slice(0, 5),
       tmplWarnings: tmplWarnings.slice(0, 3),
       brokenImages: brokenImages.slice(0, 5),
       zeroBoxLis,
-      sideLiCount: sideLis.length,
       bloodCodeErrors: (window.bloodCodeErrors || []).slice(0, 5),
       blockedWrites: (window.__bloodCodeBlockedWrites || []).slice(0, 10),
-      suppressedVisits: window.__bloodCodeSuppressedVisits || 0,
       features,
     };
   })()`)
@@ -409,16 +196,16 @@ async function main() {
   try {
     let baseUrl = externalUrl
     if (corpusPath) {
-      replaySrv = await startCorpusReplayServer(corpusPath)
+      replaySrv = await startServer('corpus-replay-server.mjs', ['--dist', distDir, '--corpus', resolve(corpusPath)])
       baseUrl = replaySrv.url
       console.log(`Started read-only corpus replay server at ${baseUrl} (${replaySrv.threadCount} threads, env=${replaySrv.envId})`)
     }
-    let pageWsUrl = externalCdp
-    if (!pageWsUrl) {
+    let wsUrl = externalCdp
+    if (!wsUrl) {
       browser = await startBrowser()
-      pageWsUrl = browser.pageWsUrl
+      wsUrl = browser.wsUrl
     }
-    cdp = new CDP(pageWsUrl)
+    cdp = new CDP(wsUrl, 15000)
     await cdp.connect()
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: READ_ONLY_FIREWALL_JS })
 
@@ -448,7 +235,7 @@ async function main() {
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const li = el.closest('li');
-        const section = li?.getAttribute('data-sidebar-section') || (el.closest('[data-settled]') ? 'settled' : 'active');
+        const section = li?.getAttribute('data-sidebar-section') || 'active';
         const titleEl = el.querySelector('.text-sm');
         const title = ((titleEl ? titleEl.innerText : el.innerText) || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
         out.push({ id, title, section, via: 'click' });
@@ -469,10 +256,7 @@ async function main() {
         targetIds.add(id)
         targets.push({
           id,
-          title: String(t.title || id).slice(0, 80),
-          section: t.relationshipToParent === 'subagent' ? 'subagent' : (t.settled ? 'settled' : (t.snoozed ? 'snoozed' : 'active')),
           via: 'hash',
-          envId: rawCorpus.envId || replaySrv.envId,
         })
       }
       // Tag detailed sidebar entries with accurate section metadata too
@@ -480,25 +264,19 @@ async function main() {
       for (const x of targets) {
         const meta = rawById.get(x.id)
         if (meta) {
-          x.title = String(meta.title || x.title).slice(0, 80)
+          x.title = String(meta.title || x.title || x.id).slice(0, 80)
           x.section = meta.relationshipToParent === 'subagent' ? 'subagent' : (meta.settled ? 'settled' : (meta.snoozed ? 'snoozed' : 'active'))
         }
         x.hasDetail = detailIds.has(x.id)
         const det = rawCorpus.details?.[x.id]
         if (det) {
           // Extract exact expected item IDs from the corpus detail transcript (matching corpus-replay-server makeProjection)
-          const msgs = Array.isArray(det.messages) ? det.messages : []
           const rawItems = Array.isArray(det.items) ? det.items : []
           const expIds = []
           for (let i = 0; i < rawItems.length && expIds.length < 32; i++) {
             const it = rawItems[i]
             const iid = it?.itemId || it?.id || `${x.id}-item-${i}`
             if (iid) expIds.push(String(iid))
-          }
-          for (let i = 0; i < msgs.length && expIds.length < 32; i++) {
-            const m = msgs[i]
-            const mid = m?.messageId || m?.id || `${x.id}-msg-${i}`
-            if (mid) expIds.push(String(mid))
           }
           x.expectedRowIds = expIds
         } else {
@@ -508,7 +286,6 @@ async function main() {
       targets.sort((a, b) => Number(Boolean(b.hasDetail)) - Number(Boolean(a.hasDetail)))
     }
 
-    // Prioritize diverse coverage: take active, subagent, settled, snoozed up to `limit`
     const selected = targets.slice(0, limit)
     console.log(`Booted in ${bootMs}ms | expanded shelves: ${expandedShelves.length} | sweeping ${selected.length}/${targets.length} threads`)
 
@@ -534,7 +311,7 @@ async function main() {
 
     for (let idx = 0; idx < selected.length; idx++) {
       const target = selected[idx]
-      cdp.exceptions = []
+      cdp.pageErrors = []
       await cdp.eval(`if (Array.isArray(window.bloodCodeErrors)) window.bloodCodeErrors.length = 0`)
       // Capture rendered content signature + last seen snapshot seq STRICTLY excluding URL!
       const before = await cdp.eval(`(() => {
@@ -575,15 +352,8 @@ async function main() {
       const normTitle = String(target.title || '').trim().replace(/\s+/g, ' ')
       try {
         await cdp.waitFor(`(() => {
-          const decodeStrict = s => { try { return decodeURIComponent(s); } catch { return null; } };
-          const segsOf = raw => String(raw || '').replace(/^#/, '').split('?')[0].split('/').filter(Boolean);
-          const cands = [];
-          const hSegs = segsOf(location.hash);
-          if (hSegs.length) cands.push(hSegs[hSegs.length - 1]);
-          const pSegs = segsOf(location.pathname);
-          if (pSegs.length) cands.push(pSegs[pSegs.length - 1]);
           const wantId = ${JSON.stringify(target.id)};
-          const onTarget = cands.some(seg => { const d = decodeStrict(seg); return d !== null && d === wantId; });
+          const onTarget = (${routeMatchesThread})(location.pathname, location.hash, wantId);
           const r = document.querySelector('[data-r="rows"]');
           if (!onTarget || !r) return false;
           const activeId = document.querySelector('[data-act="open"][aria-current="page"], [data-act="open"].bg-sidebar-row-active')?.getAttribute('data-id') || '';
@@ -632,7 +402,7 @@ async function main() {
       if (expectNonEmpty && !detailEvidenceOk) issues.push('missing_target_rows')
       if (check.crash) issues.push('crash_screen')
       if (check.bloodCodeErrors.length) issues.push(`bloodCodeErrors:${check.bloodCodeErrors.length}`)
-      if (cdp.exceptions.length) issues.push(`pageExceptions:${cdp.exceptions.length}`)
+      if (cdp.pageErrors.length) issues.push(`pageExceptions:${cdp.pageErrors.length}`)
       if (check.blockedWrites.length) issues.push(`blockedWrites:${check.blockedWrites.map(w => w.tag || w.url).join(',')}`)
       if (check.rawLeaks.length) issues.push(`rawLinkLeak:${check.rawLeaks[0]}`)
       if (check.brokenImages.length) issues.push(`brokenImages:${check.brokenImages.length}`)
@@ -656,7 +426,7 @@ async function main() {
         issues,
         warnings: check.tmplWarnings.length ? [`templateSyntaxInText:${check.tmplWarnings[0]}`] : [],
         bloodCodeErrors: check.bloodCodeErrors,
-        pageExceptions: cdp.exceptions,
+        pageExceptions: cdp.pageErrors,
       }
       results.push(rec)
       console.log(`  [${ok ? 'PASS' : 'FAIL'}] (${target.section}) ${target.title.slice(0, 52)} — ${loadMs}ms, ${check.frames} rows${issues.length ? ' | ' + issues.join('; ') : ''}`)

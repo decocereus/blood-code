@@ -1,6 +1,6 @@
 // The page of an MCP app, shown in a thread. It is a stranger's page: it runs in a sandboxed frame without this page's origin,
 // and talks only over a private port its document handed over. What an app may do, and what the reader is asked first, is decided in src/mcp_app.blood.
-import { extra } from './main.js'; import { art, worn } from './icon_art.js'; import { baseAt } from './link.js'
+import { extra } from './main.js'; import { art, worn } from './icon_art.js'; import { baseAt } from './link.js'; import { hex } from './chat_page.js'
 const app = window.bloodCode, VERSION = '2026-01-26', DOC = 't3-mcp-app-document', LOW = 80, FIRST = 320, HIGH = 2000, SOON = 5000, bytesOf = t => new TextEncoder().encode(t)
 const is = v => typeof v === 'object' && v !== null && !Array.isArray(v), isId = v => typeof v === 'string' || Number.isFinite(v), full = 'popover' in HTMLElement.prototype
 const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]), make = html => { const t = document.createElement('template'); t.innerHTML = html; return t.content.firstElementChild }
@@ -15,8 +15,6 @@ extra.mcpAppSaid = raw => { const { n, value, why } = JSON.parse(raw), p = open.
 
 // The page's colours and fonts, by the names the protocol gives them.
 const NAMES = 'color-background-primary background|color-background-secondary card|color-background-tertiary muted|color-background-inverse foreground|color-background-info info|color-background-danger destructive-surface|color-background-warning warning-surface|color-text-primary foreground|color-text-secondary muted-foreground|color-text-tertiary muted-foreground|color-text-inverse background|color-text-info info-foreground|color-text-danger destructive-foreground|color-text-success success-foreground|color-text-warning warning-foreground|color-border-primary border|color-border-secondary input|color-border-danger destructive|color-ring-primary ring|font-sans font-sans|font-mono font-mono|border-radius-md radius'.split('|').map(l => l.split(' '))
-const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
-const hex = c => { pen.clearRect(0, 0, 1, 1); pen.fillStyle = '#0000'; pen.fillStyle = c; pen.fillRect(0, 0, 1, 1); const [r, g, b, a] = pen.getImageData(0, 0, 1, 1).data; return '#' + [r, g, b, ...(a < 255 ? [a] : [])].map(n => n.toString(16).padStart(2, '0')).join('') }
 const looks = () => { const css = getComputedStyle(document.documentElement), probe = document.createElement('i'), out = {}; probe.style.display = 'none'; document.body.append(probe)
   for (const [to, from] of NAMES) { const v = css.getPropertyValue('--' + from).trim(); if (!v) continue; if (!to.startsWith('color')) { out['--' + to] = v; continue } probe.style.color = `var(--${from})`; out['--' + to] = hex(getComputedStyle(probe).color) }
   probe.remove(); return out }
