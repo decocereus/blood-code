@@ -155,10 +155,10 @@ const build=`<section id="blood" class="inside">
 <p>When you open a large diff, Blood Code indexes it once. As you scroll, it draws only the lines in view.</p></div>
 </section>`
 const groups=[
- ['Reload','385 ms','Blood Code cut reload time in half with the cache off.',[['Cold cache',385,768,'ms'],['Warm cache',386,483,'ms']]],
- ['Memory','12 MB','for code and data after a reload. The whole page used 138 MB.',[['After reload',12,58,'MB'],['After navigation',29,71,'MB'],['Whole page',138,182,'MB']]],
- ['Interaction','38 ms','to display a large diff. T3 Code had shorter pauses when typing and scrolling.',[['Short thread',35,52,'ms'],['Large diff',38,102,'ms'],['Streaming pause',2.6,9.6,'ms'],['Scroll pause',22,20,'ms'],['Typing pause',1.9,1.6,'ms']]],
- ['Download','4.3 MB','The first download is 4.3 MB. Another 5.5 MB loads in the background.',[['Initial download',4.3,3.4,'MB'],['First paint',32,28,'ms']]]
+ ['Reload','344 ms','Blood Code cut reload time by more than half with the cache off.',[['Cold cache',344,744,'ms'],['Warm cache',354,475,'ms']]],
+ ['Memory','12 MB','for code and data after a reload. The whole page used 132 MB.',[['After reload',12,57,'MB'],['After navigation',33,78,'MB'],['Whole page',132,179,'MB']]],
+ ['Interaction','42 ms','to display a large diff. T3 Code had shorter pauses when typing.',[['Short thread',35,52,'ms'],['Large diff',42,93,'ms'],['Streaming pause',2.7,9.3,'ms'],['Scroll pause',6.2,22,'ms'],['Typing pause',2.2,1.6,'ms']]],
+ ['Download','3.6 MB','The first download is 3.6 MB. Another 5 MB loads in the background.',[['Initial download',3.6,3.4,'MB'],['First paint',32,20,'ms']]]
 ]
 const rows=tests=>tests.map(([name,a,b,unit])=>`<tr><th scope="row">${name}</th><td><i style="--a:${100*a/Math.max(a,b)}%;--b:${100*b/Math.max(a,b)}%"></i></td><td>${a}&nbsp;${unit}</td><td>${b}&nbsp;${unit}</td></tr>`).join('')
 const speed=`<section id="speed"><div class="content"><h2>Benchmarks</h2>
@@ -167,7 +167,7 @@ const speed=`<section id="speed"><div class="content"><h2>Benchmarks</h2>
 ${groups.map(([label,number,summary,tests],i)=>`<div class="measure" id="measure-${i}" ${i?'inert':''}>
 <div class="stat"><strong>${number}</strong><p>${summary}</p></div><table aria-label="${label} comparisons"><thead><tr><th scope="col">${i===0?'Long thread':'Test'}</th><th aria-label="Relative amounts"></th><th scope="col">Blood Code</th><th scope="col">T3 Code</th></tr></thead><tbody>${rows(tests)}</tbody></table></div>`).join('')}
 </div>
-<p class="note">I tested Blood Code and T3 Code Nightly in Chrome on a MacBook Pro with an M4 Pro chip and 22 open threads. These are medians. Results vary by machine and workload. The film shows a separate run. <a href="${repo}/tree/v1.1.0#speed">How I tested</a></p></div></section>`
+<p class="note">I tested Blood Code and T3 Code Nightly in Chrome on a MacBook Pro with an M4 Pro chip and 22 open threads. These are medians. Results vary by machine and workload. The film shows a separate run. <a href="${repo}#speed">How I tested</a></p></div></section>`
 const pitch=`<section class="content samples"><h2>Blood Icons</h2>
 <div class="strip">${chosen.slice(0,6).map(stamp).join('')}</div><a class="textlink" href="/icons/">Browse 2,234 icons ${out}</a></section>
 <section class="mono-band"><div class="content"><h2>Blood Mono</h2><p>A drop distinguishes zero from the letter O.</p><div class="glyphs" aria-label="Blood Mono sample"></div><label class="quick-weight">Weight <input aria-label="Blood Mono weight" min="300" max="700" value="500" type="range"><output>500</output></label><a class="textlink" href="/mono/">Try Blood Mono ${out}</a></div></section>
@@ -192,7 +192,7 @@ page(2,`<section class="content iconpage"><h1>Blood Icons</h1><p>2,234 SVGs with
 <div class="install-icons"><h2>In your app</h2><p>Pasting an SVG into a page? Add the <a download href="/blood-icons.css">stylesheet</a> once. Downloaded files already include it.</p><p><a href="${git}blood-icons">Source and installation ${out}</a></p><p class="note">Based on Lucide, with original icons for Blood Code. Keep the <a href="/BLOOD-ICONS-LICENSE.txt">license and notices</a> with your copy.</p></div></section>`)
 save('robots.txt','User-agent: *\nAllow: /\nSitemap: '+base+'/sitemap.xml\n')
 save('sitemap.xml','<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+pages.map(p=>'<url><loc>'+base+'/'+p[0]+'</loc></url>').join('')+'</urlset>')
-save('llms.txt','# Blood Code\n\n> Open-source custom frontend for T3 Code, written in Blood and compiled to WebAssembly. It connects to an existing T3 Code server.\n\nTesting is still limited. [Report bugs on GitHub]('+repo+'/issues). Benchmark medians come from the developer’s tests in Chrome on a MacBook Pro with an M4 Pro chip. Results vary by hardware, workload and cache settings.\n\n## Pages\n\n'+pages.map(([path,title,desc])=>'- ['+title+']('+base+'/'+path+'): '+desc).join('\n')+'\n\n## Installation and source\n\n- [Install Blood Code](https://bloodcode.dev/#install)\n- [Compatibility on T3 Extensions](https://t3extensions.com/decocereus/blood-code)\n- [Manual installation](https://bloodcode.dev/#manual-install)\n- [Installation help](https://bloodcode.dev/#help)\n- [Benchmarks and methodology]('+repo+'/tree/v1.1.0#speed)\n- [Source]('+repo+')\n')
+save('llms.txt','# Blood Code\n\n> Open-source custom frontend for T3 Code, written in Blood and compiled to WebAssembly. It connects to an existing T3 Code server.\n\nTesting is still limited. [Report bugs on GitHub]('+repo+'/issues). Benchmark medians come from the developer’s tests in Chrome on a MacBook Pro with an M4 Pro chip. Results vary by hardware, workload and cache settings.\n\n## Pages\n\n'+pages.map(([path,title,desc])=>'- ['+title+']('+base+'/'+path+'): '+desc).join('\n')+'\n\n## Installation and source\n\n- [Install Blood Code](https://bloodcode.dev/#install)\n- [Compatibility on T3 Extensions](https://t3extensions.com/decocereus/blood-code)\n- [Manual installation](https://bloodcode.dev/#manual-install)\n- [Installation help](https://bloodcode.dev/#help)\n- [Benchmarks and methodology]('+repo+'#speed)\n- [Source]('+repo+')\n')
 
 if(process.env.VERCEL_ENV==='production'){
  const host=process.env.NEXT_PUBLIC_POSTHOG_HOST
