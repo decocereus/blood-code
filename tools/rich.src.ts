@@ -319,8 +319,7 @@ export function mount(el: HTMLElement, page: Any) {
       // The page sends; anything else is a new line, which goes on with a list.
       if (page.sends(e)) return true
       e.preventDefault(); e.stopPropagation(); const task = styled() && editor.isActive("taskItem"), item = task || (styled() && editor.isActive("listItem"))
-      if (!item && listEdit(e, (v: string, a: number, b: number) => a === b ? listContinuationForEnter(v, a) : null)) return true
-      if (item && !task && listEdit(e, (v: string, a: number, b: number) => a === b ? listContinuationForEnter(v, a) : null)) return true
+      if (!task && listEdit(e, (v: string, a: number, b: number) => a === b ? listContinuationForEnter(v, a) : null)) return true
       if (item && splitOrLiftListItem(editor, collapseShownMarkdownSource)) return true
       if (styled() && has(view.state.selection.$from, "blockquote") && view.state.selection.$from.parent.content.size === 0 && editor.commands.lift("blockquote")) return true
       return editor.chain().command(collapseShownMarkdownSource).command(({ state, dispatch }: Any) => splitBlockKeepMarks(state, dispatch)).scrollIntoView().run()

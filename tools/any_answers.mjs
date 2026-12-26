@@ -10,6 +10,7 @@ const HAND = {
   'attachments.createUploadUrl': [{ relativeUrl: '/api/attachments/upload/token', attachmentId: 'a1', expiresAt: '2026-12-24T10:00:00.000Z' }],
   'mcpGateway.signIn.start': [{ authorizationUrl: 'https://example.com/authorize', signInId: 's1' }],
 }
+// Some types have rules that made-up values rarely meet: smaller ones, one at a time, meet them more often.
 const sample = (s, main) => {
   const a = Arbitrary.schema(s), run = o => Effect.runSync(Arbitrary.sampleEffect(a, o))
   try { return run({ count: main ? 2500 : 60, seed: 7 }) } catch (e) { const got = []; for (let i = 0; i < 40; i++) try { got.push(...run({ count: 1, seed: i, size: i % 12, maxDiscards: 3000 })) } catch { } if (!got.length) throw e; return got }

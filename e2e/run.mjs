@@ -2,14 +2,11 @@
 // Automated real-browser E2E UI-state & functional parity runner for Blood Code (blood-code).
 // Zero npm dependencies: talks directly to Chrome DevTools Protocol over native WebSocket.
 // Uses ONE browser tab sequentially to keep Mac CPU/RAM minimal, or one per worker with --jobs N, and cleans up ONLY processes it launched.
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { keep } from './keeper.mjs'
+import { CDP, startBrowser, startServer } from './browser.mjs'
 
 const args = process.argv.slice(2)
-const flag = k => args.includes(k)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
 
 const root = resolve(import.meta.dirname, '..')
@@ -18,95 +15,6 @@ const suiteFilter = arg('--suite', 'all')
 const evidenceDir = arg('--evidence', '')
 const externalUrl = arg('--url', '')
 const externalCdp = arg('--cdp', '')
-const headless = flag('--headless') || !externalCdp
-
-function findBrowser() {
-  const candidates = [process.env.BLOOD_CODE_CHROME]
-  const hfDir = join(process.env.HOME ?? '', '.cache/hyperframes/chrome/chrome-headless-shell')
-  if (existsSync(hfDir)) {
-    try {
-      for (const ver of readdirSync(hfDir)) {
-        for (const arch of ['chrome-headless-shell-mac-arm64', 'chrome-headless-shell-mac-x64', 'chrome-headless-shell-linux64']) {
-          candidates.push(join(hfDir, ver, arch, 'chrome-headless-shell'))
-        }
-      }
-    } catch { }
-  }
-  candidates.push(
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  )
-  for (const c of candidates.filter(Boolean)) {
-    if (existsSync(c) && statSync(c).isFile()) return c
-  }
-  throw new Error(`No Chrome/chrome-headless-shell binary found. Set BLOOD_CODE_CHROME or pass --cdp <wsUrl>.`)
-}
-
-function findBun() {
-  const candidates = [
-    process.env.BLOOD_CODE_BUN,
-    join(process.env.HOME ?? '', '.bun/bin/bun'),
-    'bun',
-  ].filter(Boolean)
-  for (const c of candidates) if (c === 'bun' || existsSync(c)) return c
-  return 'bun'
-}
-
-async function startMockServer(more = []) {
-  const bun = findBun()
-  const proc = spawn(bun, [join(root, 'e2e/mock-server.mjs'), '--dist', distDir, '--port', '0', ...more], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  keep({ server: proc, script: 'mock-server.mjs' })
-  let errBuf = ''
-  proc.stderr.on('data', d => { errBuf += d })
-  const info = await new Promise((res, rej) => {
-    let buf = ''
-    const t = setTimeout(() => rej(new Error(`Mock server startup timeout. stderr=${errBuf}`)), 10000)
-    proc.stdout.on('data', chunk => {
-      buf += chunk
-      const line = buf.split('\n').find(l => l.startsWith('READY '))
-      if (line) { clearTimeout(t); res(JSON.parse(line.slice(6))) }
-    })
-    proc.on('exit', code => { clearTimeout(t); rej(new Error(`Mock server exited ${code}: ${errBuf}`)) })
-  })
-  return { proc, ...info }
-}
-
-async function startBrowser() {
-  const bin = findBrowser()
-  const profileDir = mkdtempSync(join(tmpdir(), 'blood-code-e2e-chrome-'))
-  keep({ profileDir })
-  const proc = spawn(bin, [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
-  const wsUrl = await new Promise((res, rej) => {
-    let err = ''
-    const t = setTimeout(() => rej(new Error(`Chrome startup timeout: ${err}`)), 12000)
-    proc.stderr.on('data', chunk => {
-      err += chunk
-      const m = err.match(/DevTools listening on (ws:\/\/[^\s]+)/)
-      if (m) { clearTimeout(t); res(m[1]) }
-    })
-    proc.on('exit', code => { clearTimeout(t); rej(new Error(`Chrome exited ${code}: ${err}`)) })
-  })
-  // Get first page target WS URL
-  const httpBase = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '')
-  const listResp = await fetch(`${httpBase}/json/list`)
-  const targets = await listResp.json()
-  let pageTarget = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
-  if (!pageTarget) {
-    const newResp = await fetch(`${httpBase}/json/new?about:blank`, { method: 'PUT' }).catch(() => fetch(`${httpBase}/json/new?about:blank`))
-    pageTarget = await newResp.json()
-  }
-  return { proc, profileDir, wsUrl: pageTarget.webSocketDebuggerUrl }
-}
 
 // With --calls a build made by tools/split.mjs says which of its functions ran. What every page of the run called is put together in that file,
 // and in <file>.starts only what the first pages call, opened again after each test with all that it left behind.
@@ -124,46 +32,17 @@ async function noteStarts(cdp, baseUrl) {
   }
 }
 
-class CDP {
-  constructor(wsUrl) { this.wsUrl = wsUrl; this.seq = 0; this.navSeq = 0; this.pending = new Map(); this.consoleErrors = []; this.pageErrors = [] }
+class Page extends CDP {
+  navSeq = 0
   async connect() {
-    this.ws = new WebSocket(this.wsUrl)
-    await new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej })
-    this.ws.onmessage = e => {
-      const m = JSON.parse(String(e.data))
-      if (m.id && this.pending.has(m.id)) {
-        const { res, rej } = this.pending.get(m.id)
-        this.pending.delete(m.id)
-        if (m.error) rej(new Error(m.error.message)); else res(m.result)
-      } else if (m.method === 'Runtime.bindingCalled') { addCalls(Buffer.from(m.params.payload, 'base64'))
-      } else if (m.method === 'Fetch.requestPaused') { setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }).catch(() => { }), this.late ?? 300)
-      } else if (m.method === 'Runtime.exceptionThrown') {
-        this.pageErrors.push(m.params?.exceptionDetails?.exception?.description ?? m.params?.exceptionDetails?.text ?? 'exception')
-      } else if (m.method === 'Console.messageAdded' && m.params?.message?.level === 'error') {
-        this.consoleErrors.push(m.params.message.text)
-      }
-    }
-    await this.send('Page.enable')
-    await this.send('Runtime.enable')
-    await this.send('Console.enable')
-    if (callsFile) { await this.send('Runtime.addBinding', { name: 'bloodCalls' }); await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${noteCalls})()` }) }
-    await this.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-  }
-  send(method, params = {}) {
-    const id = ++this.seq
-    return new Promise((res, rej) => {
-      this.pending.set(id, { res, rej })
-      this.ws.send(JSON.stringify({ id, method, params }))
-    })
-  }
-  async eval(expr) {
-    const r = await this.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'eval error')
-    return r.result?.value
+    await super.connect()
+    this.ws.addEventListener('message', e => { const m = JSON.parse(String(e.data)); if (m.method === 'Fetch.requestPaused') setTimeout(() => this.send('Fetch.continueRequest', { requestId: m.params.requestId }).catch(() => { }), this.late ?? 300) })
+    if (!callsFile) return
+    this.ws.addEventListener('message', e => { const m = JSON.parse(String(e.data)); if (m.method === 'Runtime.bindingCalled') addCalls(Buffer.from(m.params.payload, 'base64')) })
+    await this.send('Runtime.addBinding', { name: 'bloodCalls' }); await this.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${noteCalls})()` })
   }
   async goto(url) {
     this.pageErrors = []
-    this.consoleErrors = []
     // Force a fresh document navigation even when only the hash matches the previous suite.
     const [base, hashPart] = url.split('#')
     const sep = base.includes('?') ? '&' : '?'
@@ -177,14 +56,10 @@ class CDP {
     await new Promise(r => setTimeout(r, 250))
   }
   async screenshot(name) {
-    if (!evidenceDir) return null
+    if (!evidenceDir) return
     mkdirSync(evidenceDir, { recursive: true })
-    const { data } = await this.send('Page.captureScreenshot', { format: 'png' })
-    const out = join(evidenceDir, `${name}.png`)
-    writeFileSync(out, Buffer.from(data, 'base64'))
-    return out
+    await super.screenshot(join(evidenceDir, `${name}.png`))
   }
-  close() { try { this.ws?.close() } catch { } }
 }
 
 function controls(cdp) {
@@ -257,46 +132,44 @@ const SUITES = {
       const sel = JSON.stringify({ text: 'Optional perf/size pass', start: 0, end: 23, prefix: '', suffix: '' })
       const c1 = 'First sentence here. And a second sentence with (parens) and more words that definitely exceed sixty four characters cleanly.'
       const c2 = 'Updated longer comment with [brackets], (parens), and extra detail beyond 64 characters to verify re-edit works!'
+      const cite = async button => {
+        window.bloodCode.event('talk-cite-put', mid, sel)
+        await new Promise(r => setTimeout(r, 140))
+        document.querySelector('[data-cite=' + button + ']')?.click()
+        await new Promise(r => setTimeout(r, 120))
+      }
+      const save = async words => {
+        const box = document.querySelector('textarea[placeholder*="comment"]')
+        box.value = words
+        box.dispatchEvent(new Event('input', { bubbles: true }))
+        document.querySelector('[data-cite=save]')?.click()
+        await new Promise(r => setTimeout(r, 140))
+      }
 
       // 1. Fresh cite -> Cancel on empty draft must leave empty draft
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelEmpty = draft.pen.said() === ''
 
       // 2. Fresh cite with existing prefix -> Cancel must restore exact prefix (no stray space)
       draft.pen.edit(0, 0, 'prefix')
       await new Promise(r => setTimeout(r, 80))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelPrefix = draft.pen.said() === 'prefix'
 
       // 2b. Fresh cite inserted mid-draft ("a| b") -> Cancel must preserve "a b" (not "ab")
       draft.pen.edit(0, draft.pen.said().length, 'a b', 1, 1)
       await new Promise(r => setTimeout(r, 80))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelMidSpace = draft.pen.said() === 'a b'
 
       // 2c. Duplicate citation inserted before an existing identical citation -> Cancel removes ONLY the new one
       draft.pen.edit(0, draft.pen.said().length, '')
       await new Promise(r => setTimeout(r, 60))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 120))
+      await cite('save')
       const existingCite = draft.pen.said()
       draft.pen.edit(0, 0, '', 0, 0)
       await new Promise(r => setTimeout(r, 60))
-      window.bloodCode.event('talk-cite-put', mid, sel)
-      await new Promise(r => setTimeout(r, 140))
-      document.querySelector('[data-cite=cancel]')?.click()
-      await new Promise(r => setTimeout(r, 100))
+      await cite('cancel')
       const cancelDupKeep = draft.pen.said() === existingCite
 
       // 3. Fresh cite -> long comment1 -> Save -> check pen URL + surviving pencil trigger
@@ -304,11 +177,7 @@ const SUITES = {
       await new Promise(r => setTimeout(r, 80))
       window.bloodCode.event('talk-cite-put', mid, sel)
       await new Promise(r => setTimeout(r, 140))
-      const ta1 = document.querySelector('textarea[placeholder*="comment"]')
-      ta1.value = c1
-      ta1.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 140))
+      await save(c1)
       const raw1 = draft.pen.said()
       const pencil1 = draft.querySelector('[data-citation-comment-trigger]')
 
@@ -317,10 +186,7 @@ const SUITES = {
       await new Promise(r => setTimeout(r, 140))
       const ta2 = document.querySelector('textarea[placeholder*="comment"]')
       const reloadedExact = ta2?.value === c1
-      ta2.value = c2
-      ta2.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 140))
+      await save(c2)
       const raw2 = draft.pen.said()
       const pencil2 = draft.querySelector('[data-citation-comment-trigger]')
 
@@ -343,11 +209,7 @@ const SUITES = {
       const realChip = draft.querySelector('[data-citation-comment-trigger]')
       realChip?.click()
       await new Promise(r => setTimeout(r, 140))
-      const ta3 = document.querySelector('textarea[placeholder*="comment"]')
-      ta3.value = 'Edited real chip only'
-      ta3.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('[data-cite=save]')?.click()
-      await new Promise(r => setTimeout(r, 140))
+      await save('Edited real chip only')
       const afterFencedEdit = draft.pen.said()
       const fencedUntouched = afterFencedEdit.startsWith(fence + '\\n' + rawChipOnly + '\\n' + fence + '\\n') && afterFencedEdit.includes('Edited+real+chip+only')
 
@@ -664,7 +526,7 @@ const SUITES = {
 
   async usage(cdp, baseUrl) {
     const url = baseUrl + '/env-e2e-local/e2e-thread-main'
-    const {click, waitFor} = controls(cdp)
+    const {click, waitFor, tap, press} = controls(cdp)
     const open = async () => {
       await cdp.goto(url)
       if (!await cdp.eval("!!document.querySelector('[data-fleet]')")) await click('[data-act=fleet-toggle]')
@@ -695,10 +557,7 @@ const SUITES = {
     for (const id of ['tokens','limits','cost']) {
       const point = targets.find(t => t.id === id)
       if (!point) return {ok:false, reason:'Missing metric '+id}
-      const {x,y} = point
-      for (const type of ['mousePressed','mouseReleased']) {
-        await cdp.send('Input.dispatchMouseEvent', {type,x,y,button:'left',clickCount:1})
-      }
+      await tap(point.x, point.y)
       const fixed = await waitFor(`document.querySelector('.f-report [data-act=set-use-metric][aria-pressed=true]')?.dataset.id === '${id}' &&
         ${JSON.stringify(targets)}.every(t => document.elementFromPoint(t.x,t.y)?.closest('[data-act=set-use-metric]')?.dataset.id === t.id)`)
       if (!fixed) return {ok:false, reason:'Metric targets shifted on '+id}
@@ -718,9 +577,7 @@ const SUITES = {
       if (metric === 'tokens') {
         await click('.f-report [data-act=menu-set-use-limit]')
         if (!await waitFor("!!document.querySelector('[data-slot=popover-popup]')")) return {ok:false, reason:'Limit detail'}
-        for (const type of ['keyDown','keyUp']) {
-          await cdp.send('Input.dispatchKeyEvent', {type, key:'Escape', code:'Escape', windowsVirtualKeyCode:27})
-        }
+        await press('Escape')
         if (!await waitFor("!!document.querySelector('.f-report') && !document.querySelector('[data-slot=popover-popup]')")) {
           return {ok:false, reason:'Escape should close just the account details'}
         }
@@ -1168,7 +1025,7 @@ const SUITES = {
 
   // What is written for one machine stays with it, and a socket that is let go by the page itself is a lost one.
   async lostSeat(cdp, baseUrl) {
-    const {click, waitFor, press} = controls(cdp), got = {}, two = await startMockServer(['--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
+    const {click, waitFor, press} = controls(cdp), got = {}, two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
     const said = words => `document.querySelector('[data-input=draft]')?.pen?.said() === ${JSON.stringify(words)}`, on = id => `localStorage.getItem('blood:machine') === '${id}'`, shows = text => `document.body.innerText.includes(${JSON.stringify(text)})`
     const write = async text => { await click('[data-input=draft]'); await cdp.send('Input.insertText', {text}); await waitFor(said(text)) }
     const starts = async url => (await (await fetch(url + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').length
@@ -1621,13 +1478,13 @@ const report = { startedAt: new Date().toISOString(), baseUrl: externalUrl, wasm
 async function worker(others) {
   let mock = null, browser = null, cdp = null
   try {
-    const baseUrl = externalUrl || (mock = await startMockServer()).url
+    const baseUrl = externalUrl || (mock = await startServer('mock-server.mjs', ['--dist', distDir])).url
     const health = await (await fetch(`${baseUrl}/e2e/health`)).json()
     if (!health.ok) throw new Error(`Server health check failed: ${JSON.stringify(health)}`)
     report.baseUrl ||= baseUrl; report.wasmBytes = health.wasmBytes
 
     const wsUrl = externalCdp || (browser = await startBrowser()).wsUrl
-    cdp = new CDP(wsUrl)
+    cdp = new Page(wsUrl)
     await cdp.connect()
 
     const run = async ([name, at]) => {

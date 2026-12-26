@@ -2,8 +2,10 @@
 // Strictly READ-ONLY local replay server for real-thread corpus sweeps (`e2e/corpus-sweep.mjs --corpus <file>`).
 // Replays a corpus JSON (assembled from sanctioned read-only t3_thread_list / t3_thread_read outputs)
 // over T3 Code's Orchestration v2 WebSocket protocol, and explicitly refuses & logs ANY mutating RPC.
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { READ_ONLY_ALLOW } from './read-only.mjs'
+import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -23,19 +25,6 @@ if (!corpusFile || !existsSync(corpusFile)) {
 const corpus = JSON.parse(readFileSync(corpusFile, 'utf8'))
 const envId = corpus.envId || 'env-corpus-readonly'
 const label = corpus.label || 'Corpus Replay (Read-Only)'
-const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.woff2': 'font/woff2',
-}
 
 const NOW = new Date().toISOString()
 
@@ -190,77 +179,11 @@ function makeProjection(tid, compactBodies) {
   }
 }
 
-// Strict fail-closed read-only allowlist (mirrors e2e/corpus-sweep.mjs browser firewall).
-const READ_ONLY_ALLOW = new Set([
-  'assets.createUrl',
-  'orchestration.subscribeShell',
-  'orchestration.subscribeThread',
-  'orchestration.getTurnItem',
-  'orchestration.getThreadFamily',
-  'orchestration.getThreadLinkMetadata',
-  'orchestration.getWorkflowScript',
-  'orchestration.listOlderSettledThreads',
-  'orchestration.getOlderSettledThreads',
-  'orchestration.subscribePromptSuggestion',
-  'peerLinks.names',
-  'peerLinks.subscribeThread',
-  'peerLinks.threadItem',
-  'peerLinks.threadHistoryPage',
-  'preview.list',
-  'review.getDiffPreview',
-  'server.getConfig',
-  'subscribeServerConfig',
-  'server.subscribeConfig',
-  'server.getStorageCleanupReport',
-  'server.getProviderRuntimeModeLimits',
-  'server.reportClientActivity',
-  'server.probe',
-  'server.subscribeUsageLimits',
-  'server.subscribeBackgroundActivity',
-  'server.getProjectFile',
-  'homeWidgets.subscribe',
-  'subscribeVcsStatus',
-  'subscribeProjectClones',
-  'subscribeServerLifecycle',
-  'subscribeDiscoveredLocalServers',
-  'subscribeWorktreeSetup',
-  'subscribePreviewEvents',
-  'subscribeTerminalMetadata',
-  'scheduledTasks.subscribe',
-  'pullRequests.list',
-  'pullRequests.summary',
-  'pullRequests.detail',
-  'pullRequests.checks',
-  'pullRequests.activity',
-  'pullRequests.linkedThreads',
-  'pullRequests.filesViewed',
-  'pullRequests.subscribeRefreshes',
-  'pullRequests.subscribeLinkedThreadRefreshes',
-  'issues.list',
-  'issues.templates',
-  'issues.summaries',
-  'issues.linkedThreads',
-  'workflows.counts',
-  'workflows.list',
-  'tools.list',
-  'sourceControl.starred',
-  'projects.listEntries',
-  'projects.searchEntries',
-  'scheduledTasks.list',
-  'git.status',
-  'git.listBranches',
-  'vcs.status',
-  'vcs.diff',
-  'vcs.listRefs',
-])
+// Strict fail-closed read-only allowlist, the same as the browser firewall's.
+const READ_ONLY_RPCS = new Set(READ_ONLY_ALLOW)
 const WS_CONTROL_ALLOW = new Set(['Ping', 'Pong', 'Ack', 'Interrupt'])
 const rpcLog = []
 const writeAttempts = []
-
-function sendJson(ws, obj) { ws.send(JSON.stringify(obj)) }
-function okExit(id, value) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Success', value } } }
-function failExit(id, message) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'Error', message } }] } } }
-function chunk(id, values) { return { _tag: 'Chunk', requestId: id, values } }
 
 const server = Bun.serve({
   hostname: '127.0.0.1',
@@ -270,9 +193,6 @@ const server = Bun.serve({
     if (u.pathname === '/ws' || u.pathname === '/rpc') {
       if (srv.upgrade(req)) return undefined
       return new Response('upgrade failed', { status: 400 })
-    }
-    if (u.pathname === '/e2e/health') {
-      return Response.json({ ok: true, readOnly: true, pid: process.pid, envId, label, dist: distDir, wasmBytes: wasmSize, threadCount: THREADS.length, detailCount: DETAIL_BY_ID.size })
     }
     if (u.pathname === '/e2e/log') {
       return Response.json({ rpcLog, writeAttempts })
@@ -292,16 +212,7 @@ const server = Bun.serve({
       return Response.json({ error: 'Read-only corpus replay server refuses writes' }, { status: 403 })
     }
 
-    let rel = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\/+/, '')
-    let filePath = join(distDir, rel)
-    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
-      const baseName = rel.split('/').pop() ?? ''
-      const baseFile = baseName ? join(distDir, baseName) : ''
-      if (baseFile && existsSync(baseFile) && !statSync(baseFile).isDirectory()) filePath = baseFile
-      else filePath = join(distDir, 'index.html')
-    }
-    const ext = extname(filePath)
-    return new Response(Bun.file(filePath), { headers: { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' } })
+    return serveDist(req, distDir)
   },
   websocket: {
     message(ws, raw) {
@@ -327,7 +238,7 @@ const server = Bun.serve({
       const { id, tag, payload } = msg
       rpcLog.push({ id, tag, at: Date.now() })
 
-      if (!READ_ONLY_ALLOW.has(String(tag))) {
+      if (!READ_ONLY_RPCS.has(String(tag))) {
         writeAttempts.push({ kind: 'ws', tag: String(tag), at: Date.now() })
         sendJson(ws, failExit(id, `Read-only corpus replay server blocked non-allowlisted RPC: ${tag}`))
         return
@@ -357,8 +268,7 @@ const server = Bun.serve({
           return
         }
         case 'server.getConfig':
-        case 'subscribeServerConfig':
-        case 'server.subscribeConfig': {
+        case 'subscribeServerConfig': {
           const cfg = {
             version: '0.0.0-corpus-readonly',
             environmentId: envId,
@@ -377,9 +287,6 @@ const server = Bun.serve({
         }
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets: [] }]))
-          return
-        case 'server.probe':
-          sendJson(ws, okExit(id, { serverTimeMs: Date.now() }))
           return
         case 'subscribeVcsStatus':
           sendJson(ws, chunk(id, [{ local: { isRepo: true, refName: 'main', workingTree: { insertions: 0, deletions: 0, files: [] } } }]))
@@ -437,9 +344,6 @@ const server = Bun.serve({
         case 'issues.list':
           sendJson(ws, okExit(id, { viewers: {}, trackers: [], entries: [], errors: [], truncated: false, nextCursors: {} }))
           return
-        case 'workflows.counts':
-          sendJson(ws, chunk(id, [{ running: 0, waiting: 0, completed: 0, failed: 0 }]))
-          return
         case 'assets.createUrl':
           sendJson(ws, okExit(id, { relativeUrl: '' }))
           return
@@ -451,14 +355,8 @@ const server = Bun.serve({
           sendJson(ws, okExit(id, { rootThreadId: rootId, threads: family }))
           return
         }
-        case 'git.listBranches':
-          sendJson(ws, okExit(id, { branches: [] }))
-          return
         case 'server.getProviderRuntimeModeLimits':
           sendJson(ws, okExit(id, { limits: [] }))
-          return
-        case 'tools.list':
-          sendJson(ws, okExit(id, { tools: [] }))
           return
         default:
           sendJson(ws, okExit(id, {}))
