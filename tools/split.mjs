@@ -3,7 +3,8 @@
 //   node tools/split.mjs <folder> --record   runs the browser tests on a copy that notes what is called, and adds to tools/start.txt what the first pages need after each of them,
 //                                            and what all of them use of the libraries
 //   node tools/split.mjs <folder> --add <calls>   adds all that another such copy noted: visits to a real server, from the first page to the first messages
-// To write the list again, empty it and do both.
+// To write the list again, empty it and do both. Then add all that two suites call (e2e/run.mjs --suite <name> --calls <file> on such a copy): `lostWork`, as a page whose line is down
+// cannot fetch the late part, and `thread-links`, as a paste wants its answer at once. What the old list had besides and the program still has is worth keeping.
 // It needs the names of the functions, which tools/build.sh keeps for it, and wasm-split and wasm-opt from Binaryen.
 import { execFileSync } from 'node:child_process'; import { createHash } from 'node:crypto'; import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { join } from 'node:path'
 const root = join(import.meta.dirname, '..'), [dir, how] = process.argv.slice(2), whole = join(dir, 'blood-code.wasm'), list = join(root, 'tools/start.txt'), tmp = mkdtempSync(join(tmpdir(), 'blood-split-')), at = n => join(tmp, n)

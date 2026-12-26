@@ -84,7 +84,7 @@ function View() {
     const cam3 = new Float32Array([...C.rt, ...C.uu, ...C.fw]); gl.depthMask(false); { const q = P.sky; gl.useProgram(q.p); common(q); bind(q, { nz: [nz], bolt: [bolt.t] }); gl.uniformMatrix3fv(q.u.cam, false, cam3); gl.uniform2f(q.u.lens, C.tx, C.ty); gl.drawArrays(gl.TRIANGLES, 0, 3) } gl.depthMask(true)
     page(C, [W, H], 0); dropsDraw(dt, common, C, new Float32Array([...C.rt, ...C.uu, ...C.fw.map(q => -q)])); gl.disable(gl.DEPTH_TEST); finish(o, K.rain * o.let_, [ss(m.UNDER - .55, m.UNDER - .03, t), 0, 0, 0]) }
   // Under it.
-  v.deep = o => { room(); const { t, m } = o, d = t - m.UNDER, shutEye = ss(10.15, m.GONE - m.UNDER, d), dt = Math.min(.05, Math.max(0, t - wasT)); wasT = t; if (!wreck) { const b = L?.boat ?? [0, 0, 50, 0, 0, 0, 0, 0, 0, 1]; wreck = { x: b[0], z: b[2] } } const X = wreck.x, Zz = wreck.z
+  v.deep = o => { room(); const { t, m } = o, d = t - m.UNDER, shutEye = ss(10.15, m.GONE - m.UNDER, d); wasT = t; if (!wreck) { const b = L?.boat ?? [0, 0, 50, 0, 0, 0, 0, 0, 0, 1]; wreck = { x: b[0], z: b[2] } } const X = wreck.x, Zz = wreck.z
     const rise = ss(5.2, 9.6, d), coreY = mix(-54, -36, rise) + 13 * ss(9.4, 11.3, d) * .5, pull = ss(9.2, 11.3, d)
     const eyeY = -1.3 - 2.3 * d + .10 * d * d * .3 - 3.0 * ss(3, 6, d), eye = [X + .5 * Math.sin(d * .7), mix(eyeY, coreY - 2.2, pull ** 1.4), Zz + .4 * Math.cos(d * .5)]
     // Up at the way out; down at what is coming; up once more as it shuts; and down its throat.
