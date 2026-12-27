@@ -20,6 +20,15 @@ for(const width of [1440,390,768,320,375,570,674,840,1024,1120,1280,1920]){
   assert.equal(await p.locator('footer').count(),landing?1:0)
   assert.equal(await p.locator('footer .swarm').count(),landing?1:0)
   assert.equal(await p.locator('script[src="/motion/scenes.js"],link[href="/motion/scenes.css"]').count(),landing?2:0)
+  if(width===1440){
+   const favicons=await p.locator('link[rel="icon"]').evaluateAll(links=>Promise.all(links.map(async link=>{
+    const image=new Image()
+    image.src=link.href
+    await image.decode()
+    return [new URL(link.href).pathname,image.naturalWidth,image.naturalHeight]
+   })))
+   assert.deepEqual(favicons,[['/favicon.ico',48,48],['/favicon.png',96,96],['/favicon.svg',96,96]])
+  }
   if(![390,1440].includes(width))continue
   if(path==='/'){
    for(const state of ['mode','usage','agents']){

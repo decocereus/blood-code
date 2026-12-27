@@ -117,7 +117,10 @@ function page(i,body){
 <html lang="en" id="top"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title}</title><meta name="description" content="${desc}">
-<link rel="canonical" href="${url}"><link rel="icon" href="/media/icon.svg">
+<link rel="canonical" href="${url}">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="96x96">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
 <meta name="robots" content="index,follow,max-image-preview:large,max-video-preview:-1,max-snippet:-1">
 <link rel="preload" href="/fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
 <meta name="theme-color" content="#0b0b0a"><meta name="author" content="Amartya Singh">
