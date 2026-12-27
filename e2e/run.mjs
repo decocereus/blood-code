@@ -729,24 +729,26 @@ const SUITES = {
     const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body)
     const failed = (kind, message) => ({ run: 'run-failed', class: kind, code: 'x', message }), wide = [1440, 900], phone = [390, 844]
     const T3 = {'blood:look':'t3'}, light = {'t3code:theme-appearance-mode':'light'}, own = {'t3code:theme':'meadow', 't3code:themes:v1':JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])}
-    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} },
+    // The library sorts more than 256 threads another way than a few, and reads a number with an exponent by a function that no other needs.
+    const fine = {'t3code:theme':'fine', 't3code:themes:v1':JSON.stringify([{id:'fine', label:'Fine', appearance:'light', colors:{chrome:'oklch(0.94 2.1e-7 145)', canvas:'#f4faf3'}}])}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 },
       ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
     const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
     try {
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!whole) await ask('rest?is=hold')
-      for (const { name, size = wide, keep = {}, activity = '', fault = null } of visits) {
-        await ask('scene?is=' + name); await ask('activity?view=' + activity); await ask('fault', fault)
+      for (const { name, size = wide, keep = {}, activity = '', fault = null, crowd = 0 } of visits) {
+        await ask('scene?is=' + name); await ask('crowd?n=' + crowd); await ask('activity?view=' + activity); await ask('fault', fault)
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: size[0], height: size[1], deviceScaleFactor: 1, mobile: size === phone })
         await cdp.eval(`${clear}; for (const [k, v] of Object.entries(${JSON.stringify(keep)})) localStorage.setItem(k, v)`)
         await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
-        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen)`
+        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen && document.querySelectorAll('[data-r="side:e2e-crowd-${crowd - 1}"]').length === ${crowd ? 1 : 0})`
         await waitFor(`(async () => ${shown} || await ${HELD})()`)
         // The answers to what the page asks for on its way come after the conversation.
-        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, ...cdp.pageErrors].filter(Boolean).join(' '))
+        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, crowd && crowd + ' threads', ...cdp.pageErrors].filter(Boolean).join(' '))
       }
       return {ok: waits.length === 0, visits: visits.length, whole, waits}
     } finally {
-      for (const path of ['rest', 'scene', 'activity?view=']) await ask(path); await ask('fault', null)
+      for (const path of ['rest', 'scene', 'crowd', 'activity?view=']) await ask(path); await ask('fault', null)
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await cdp.eval(clear).catch(() => {})
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')

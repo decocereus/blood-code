@@ -11,8 +11,8 @@ const root = join(import.meta.dirname, '..'), [dir, how] = process.argv.slice(2)
 // What Blood and the browsers T3 Code supports both know.
 const KNOWS = ['bulk-memory', 'bulk-memory-opt', 'sign-ext', 'mutable-globals', 'nontrapping-float-to-int', 'multivalue', 'reference-types', 'simd', 'extended-const'].map(f => '--enable-' + f)
 const run = (tool, ...args) => execFileSync(tool, ['--mvp-features', ...KNOWS, ...args], { maxBuffer: 1 << 28, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-// A name without what changes from build to build. What is listed from the libraries only comes along when something of ours that is there calls it.
-const plain = n => n.replace(/\.llvm\.\d+$/, '').replace(/\$[0-9a-f]{32}$/, '').replace(/_[0-9a-f]{32,}$/, '').replace(/^blood\$(\w+?)_\1\./, '$1.'), ours = n => /^blood\$(?!std\.)/.test(n)
+// A name without what changes from build to build. A function inside another one is named like it, with a number behind.
+const plain = n => n.replace(/\.llvm\.\d+$/, '').replace(/\$[0-9a-f]{32}$/, '').replace(/_[0-9a-f]{32,}$/, '').replace(/^blood\$(\w+?)_\1\./, '$1.'), ours = n => /^blood\$(?!std\.)/.test(n), home = n => plain(n).replace(/_[0-9a-f]{12,31}$/, '')
 // What any start can need though the tests do not always reach it: a kept draft with its mentions and files, and a short notice. The helpers they call come with them, but not what `App` can do.
 const ALWAYS = /_chip$|\.with_chips$|\.p_menus_token$|\.App\.(say|work_say|page_told|held_told|unsent_put|unsent_keep|unsent_do)$/
 // What hears, reads and draws a conversation, and says which theme it wears, comes with all it can call, but for what only the settings of another machine ask.
@@ -55,8 +55,11 @@ try {
     const talk = new Set([...all].filter(n => TALK.includes(plain(n).replace(/^\w+\.(?=App\.)/, '')) || (types(n) && !named.has(n) && !plain(n).endsWith('_App'))))
     const lost = TALK.filter(t => ![...all].some(n => plain(n).endsWith('.' + t))); if (lost.length) throw Error(`the program has no ${lost.join(' and no ')}: say in TALK what does that now`)
     for (const n of talk) { keep.add(n); for (const m of calls.get(n) ?? []) if (!APART.test(plain(m))) talk.add(m) }
+    // What a function hands to a library, as the comparison to a sort, is called through a pointer, so the graph does not show it: it comes with the function it is written in.
+    const homes = new Set([...keep].map(home)); for (const n of all) if (n.startsWith('qfnthunk_')) for (const m of calls.get(n) ?? []) if (homes.has(home(m))) keep.add(m)
     const long = sizes(readFileSync(whole)); for (const n of [...keep].filter(ours)) for (const m of calls.get(n) ?? []) if (long.get(m) <= SMALL) keep.add(m)
-    for (const n of keep) for (const m of calls.get(n) ?? []) if (!ours(m) && start.has(plain(m))) keep.add(m)
+    // All that this can call of the libraries comes along, listed or not, and what they call of ours. A recorded visit shows only the ways it took: a sort takes another from 257 items on, a number with an exponent too.
+    for (const n of keep) for (const m of calls.get(n) ?? []) if (!ours(m) || n.startsWith('blood$std.')) keep.add(m)
     writeFileSync(at('keep'), [...keep].join('\n'))
     run('wasm-split', whole, '--keep-funcs=@' + at('keep'), '-o1', at('first'), '-o2', at('rest'))
     const rest = readFileSync(at('rest')), name = `blood-code.rest-${createHash('sha256').update(rest).digest('hex').slice(0, 12)}.wasm`
