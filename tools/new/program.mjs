@@ -12,6 +12,7 @@ export function find(tree, base, db) {
   let said
   try { said = JSON.parse(r.stdout) } catch { throw Error(`blood lint --dead did not run in ${tree}. ${r.error ?? r.stdout.slice(-2000)}`.trim()) }
   if (!said.dead && said.diagnostics?.length) throw Error(`the program in ${tree} does not compile: ${said.diagnostics[0].message ?? JSON.stringify(said.diagnostics[0])}`)
+  if (said.ok === false && said.message) throw Error(`blood lint --dead failed in ${tree}: ${said.message}`)
   if (!Array.isArray(said.dead?.dead) || !Array.isArray(said.dead.test_only) || !Array.isArray(said.findings)) throw Error('blood lint --dead --json looks different from what this script reads. Has the version of Blood changed?')
   // The compiler may say src/x, ./src/x or the full path, with or without the links on the way.
   const path = f => [tree, realpathSync(tree)].map(t => relative(t, resolve(t, f))).find(p => !p.startsWith('..')) ?? f, list = l => l.map(d => ({ ...d, file: path(d.file) }))

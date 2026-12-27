@@ -108,7 +108,7 @@ let app, over = false
 // Blood stopped: what was being written goes where the next page looks for it, and a new copy of the app draws the page that says so.
 on.dead = e => {
   over = true; const s = ws, d = draft(), text = (d?.value ?? d?.innerText ?? '').trim(), [, id, thread = ''] = hash().split('?')[0].split('/'); ws = undefined; s?.close(); clearTimeout(timer); errors.push(e)
-  if (text && id) try { const k = 'blood:replies', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })) } catch { }
+  if (text && id) try { const k = 'blood:replies', tid = (() => { try { return decodeURIComponent(thread) } catch { return thread } })(); localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k) || '{}'), [`draft:${decodeURIComponent(id)}/${tid}`]: text })); window.desktopBridge?.flushLocalStorage?.().catch(() => { }) } catch { }
   const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
   setTimeout(async () => {
     root.replaceChildren(); extra['front-reload'] = () => location.reload()

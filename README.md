@@ -42,7 +42,7 @@ When a new version is out, an update button appears at the bottom of the sidebar
 
 You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
-We tested v1.3.0 in Chrome with T3 Code `0.1.17` and `0.1.18`, and with T3 Code Nightly `0.1.18-nightly.20261225.6774` and `0.1.19-nightly.20261226.6820`. Changes T3 Code made on screen after `0.1.18-nightly.20261225.6774` are not in 1.3. Other versions may show a compatibility warning.
+We tested v1.3.0 in Chrome with T3 Code `0.1.17` and `0.1.18`, and with T3 Code Nightly `0.1.18-nightly.20261225.6774`, `0.1.19-nightly.20261226.6820`, and `0.1.19-nightly.20261227.6872`. Other versions may show a compatibility warning.
 
 ## Themes and Blood Mode
 
@@ -78,7 +78,7 @@ Chrome’s overall memory use was similar after navigating. With ten times as ma
 
 ## Build from source
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.23 with `./tools/blood-install.sh`, which leaves other versions alone, and install `clang` 19 or later and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.25 with `./tools/blood-install.sh`, which leaves other versions alone, and install `clang` 19 or later and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
 
 ```sh
 git clone https://github.com/decocereus/blood-code.git
@@ -118,7 +118,7 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 
 - The WebAssembly module is 21.3 MB, 8.6 MB of it needed to start. The first visit over a slow connection takes a while.
 - New T3 Code server features may take time to reach Blood Code.
-- Release builds take about a minute because Blood 0.0.23 links the entire program on each build.
+- Release builds take about a minute because Blood 0.0.25 links the entire program on each build.
 
 ## Bug reports
 

@@ -165,7 +165,7 @@ export const openMic = async (id = '', signal) => {
 }
 const waits = new Map()
 Object.assign(extra, {
-  'desk-menu-show': async v => { let id = null, key = ''; try { const m = JSON.parse(v); key = m.key; id = await bridge.showContextMenu(m.items, { x: m.x, y: m.y }, 'mouse') } catch (e) { console.warn('desktop', e) } app.event('desk-menu-took', id ?? '', key) },
+  'desk-menu-show': async v => { let id = null, key = ''; try { const m = JSON.parse(v); key = m.key; if (bridge?.showContextMenu) id = await bridge.showContextMenu(m.items, { x: m.x, y: m.y }, 'mouse') } catch (e) { console.warn('desktop', e) } app.event('desk-menu-took', id ?? '', key) },
   // Each sign-in page has a key, which everything said of it names. One that is given up stays known until the app is done waiting for it, however long
   // that takes and even when the app refuses to stop: only then is it over, and what came of it is not told.
   'desk-auth-open': async v => {

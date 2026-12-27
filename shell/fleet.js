@@ -160,7 +160,7 @@ Object.assign(extra, {
   fleetFocus: key => requestAnimationFrame(() => { const at = row(key); (at?.querySelector('textarea') ?? at?.querySelector('[data-act=fleet-reply]') ?? at?.querySelector('h3 button'))?.focus() }),
   // Words that came back stand above what is typed in an open field. The cursor stays in its place.
   fleetBack: v => { const i = v.indexOf('\n'), e = row(v.slice(0, i))?.querySelector('textarea'); if (!e) return; const n = e.value.length, [from, to] = [n - e.selectionStart, n - e.selectionEnd]; e.value = v.slice(i + 1); e.setSelectionRange(Math.max(0, e.value.length - from), Math.max(0, e.value.length - to)) },
-  fleetKeep: v => localStorage.setItem(KEPT, v),
+  fleetKeep: v => { localStorage.setItem(KEPT, v); window.desktopBridge?.flushLocalStorage?.().catch(() => { }) },
   // The machine's socket goes over to main.js, which is in use from then on.
   fleetAfresh: () => { for (const id of [...socks.keys()]) { hang(id); app.event('fleet-gone', id) } },
   fleetTake: id => { const s = socks.get(id); socks.delete(id); if (s?.readyState === 1) return s; s?.close() },
