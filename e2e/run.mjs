@@ -482,6 +482,12 @@ const SUITES = {
         results[state] = initially === (state !== 'working') && toggled && command && restored && value && one
         await cdp.screenshot('activity-'+state)
       }
+      // A lost connection is the pill itself: its icon stands level with its words.
+      await set('working'); await cdp.goto(baseUrl+'/env-e2e-local/e2e-thread-main'); await waitFor("!!document.querySelector('[data-pill-toggle]')?.offsetWidth")
+      await cdp.eval("window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0 } send() {} close() {} }, 0"); await fetch(baseUrl+'/e2e/drop',{method:'POST'})
+      const middle = e => `(r => r.y + r.height / 2)(document.querySelector('[data-pill-notice=conn] ${e}').getBoundingClientRect())`
+      results.lost = await waitFor("!!document.querySelector('[data-pill-notice=conn] svg')") && await cdp.eval(`Math.abs(${middle('[data-slot=composer-banner-icon] svg')} - ${middle('[data-slot=composer-banner-content]')}) < 1`)
+      await cdp.screenshot('activity-lost')
     } finally {
       await set('')
     }
