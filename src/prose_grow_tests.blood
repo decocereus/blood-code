@@ -1,0 +1,129 @@
+namespace blood_code
+
+priv fn grow_app() -> App fails { std.json.Bad } { opened_with("", "{\"id\":\"m\",\"type\":\"assistant_message\",\"ordinal\":1,\"text\":\"\",\"streaming\":true}")? }
+
+/// What a server sends for more words of the message.
+priv fn grow_hear(mut s: App, from: u64, words: str) fails { std.json.Bad } {
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"text-delta\",\"target\":\"turn-item\",\"id\":\"m\",\"offset\":$from,\"chunk\":${quote(words)}}")))?
+}
+priv fn grow_ends(mut s: App, text: str) fails { std.json.Bad } {
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":{\"id\":\"m\",\"type\":\"assistant_message\",\"ordinal\":1,\"text\":${quote(text)},\"streaming\":false}}}")))?
+}
+
+/// The message as it stands on the page.
+priv fn grow_seen(s: App) -> str { (s.dom.regions.get("text:m") ?? Painted { html: "none" }).html }
+
+/// The same text drawn as a whole by a page that saw nothing of it before.
+priv fn grow_whole(text: str, live: bool) -> str fails { std.json.Bad } {
+    grow_seen(opened_with("", "{\"id\":\"m\",\"type\":\"assistant_message\",\"ordinal\":1,\"text\":${quote(text)},\"streaming\":$live}")?)
+}
+priv fn grow_follows(s: App) -> bool { if s.dom.regions.all.get_view("text:m") is .Some(r) { !r.grown.is_empty() } else { false } }
+
+priv fn grow_forgets(mut s: App) { if s.dom.regions.all.remove("text:m") is .Some(r) { r.grown = []; s.dom.regions.all.insert("text:m", move r) } }
+
+priv fn grow_code(lines: u64) -> str { let t = ""; for i in 0..lines { t.push("let v$i = f($i) // é $i\n") }; t }
+
+test "a long code block stands in pieces and reads the same" {
+    let lines = ["<span class=\"line\">$i</span>" for i in 0..PIECE * 2 + 1]
+    let few = joined(["<span class=\"line\">$i</span>" for i in 0..PIECE], "\n")
+    assert in_pieces(few, true) == few
+    let html = in_pieces(joined(lines, "\n"), true)
+    assert html.starts_with("<span class=\"line\">0</span>\n") && html.split("<span class=\"block\">").len() == 3
+    assert html.contains("</span>\n<span class=\"block\"><span class=\"line\">64</span>\n") && html.contains("127</span>\n</span><span class=\"block\"><span class=\"line\">128</span></span>")
+    assert html.replace("<span class=\"block\">", "").replace("</span>\n</span>", "</span>\n").replace("</span></span>", "</span>") == joined(lines, "\n")
+    let short = render_reply("```ts\n${grow_code(PIECE)}```\n", "")
+    let long = render_reply("```ts\n${grow_code(PIECE + 1)}```\n", "")
+    assert !short.contains("class=\"block") && long.contains("<code class=\"block w-fit min-w-full\"><span class=\"line\">") && long.contains("<span class=\"block\">")
+}
+
+test "only the last piece of a code block that is being written is drawn again" {
+    let s = grow_app()?
+    let text = "Here it is:\n\n```ts\n${grow_code(300)}"
+    grow_hear(mut s, 0, text)?
+    let _ = drain(mut s)
+    assert grow_follows(s)
+    let more = "let newest = 1\nlet"
+    grow_hear(mut s, text.len(), more)?
+    let told = drain(mut s)
+    assert grow_follows(s) && told.contains("newest") && !told.contains("v299") && !told.contains("v30")
+    text.push(more)
+    assert grow_seen(s) == grow_whole(text, true)?
+    // The end of the fence draws all of it once and finds nothing to change in it.
+    grow_hear(mut s, text.len(), " x\n```\n\nDone.\n\nBye")?
+    let end = drain(mut s)
+    assert !grow_follows(s) && end.contains("Done.") && !end.contains("v299") && !end.contains("newest")
+    text.push(" x\n```\n\nDone.\n\nBye")
+    assert grow_seen(s) == grow_whole(text, true)?
+}
+
+test "a code block that grows starts over when its text or its look is another one" {
+    let s = grow_app()?
+    let text = "```ts\n${grow_code(150)}"
+    grow_hear(mut s, 0, text)?
+    assert grow_follows(s)
+    // An edit far above, of the same length.
+    let other = text.replace("let v3 =", "let w3 =")
+    s.items[0].text = other.clone()
+    s.stale.push("m")
+    s.render()
+    assert grow_seen(s) == grow_whole(other, true)?
+    // A letter of several bytes where the last piece began.
+    let wide = ""
+    while wide.len() < text.len() { wide.push("日") }
+    s.items[0].text = wide.clone()
+    s.stale.push("m")
+    s.render()
+    assert grow_seen(s) == grow_whole(wide, true)?
+    let n = grow_app()?
+    grow_hear(mut n, 0, text)?
+    n.pages.settings.live.acts.wrap = false
+    n.wrap_again()
+    n.render()
+    assert grow_seen(n).contains("data-wrap=\"false\"")
+    // Sent again with less than the parts brought: nothing is lost, and it goes on from there.
+    let r = grow_app()?
+    grow_hear(mut r, 0, text)?
+    r.frame(std.bytes.of_str(chunk("${r.sub}", "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":{\"id\":\"m\",\"type\":\"assistant_message\",\"ordinal\":1,\"text\":${quote(text[0..60].clone())},\"streaming\":true}}}")))?
+    grow_hear(mut r, text.len(), "one more\n")?
+    assert grow_seen(r) == grow_whole("${text}one more\n", true)?
+}
+
+priv const GROW_LANGS: str = "ts|ts title=\"a b.ts\"|python|rust|css|html|diff|json|sql|mermaid|math|sh|md|nothing|| go src/a.go"
+priv const GROW_LINES: str = "/* open|*/|`tpl $${a|end`|\"\"\"|'''|+ added|- gone|@@ -1,2 +1,2 @@|é = \"日本 🩸\"|<b>&amp;</b>| |      deep|return x // note|# head|  ```|    ```|``|~~|\ttab|---|* a|> b|{\"a\": [1, null]}|<!--|-->|select * from t -- all|a very long line that goes on and on, with words enough in it to break at least once or twice on any page there is|日|let x = 1;"
+
+test "any: a reply cut into parts anywhere shows what it shows as a whole" (seed: u64) {
+    let d = Dice { n: seed * 6700417 + 5 }
+    let langs = [l.clone() for l in GROW_LANGS.split("|")]
+    let bits = [l.clone() for l in GROW_LINES.split("|")]
+    let text = ["", "Look:\n\n", "Look:\n", "- a point\n\n", "# Head\n\nWords[^1]\n\n", "| a |\n| --- |\n| b |\n\n"][d.roll(6)].clone()
+    for _ in 0..1 + d.roll(2) {
+        let fence = ["```", "```", "```", "````", "~~~"][d.roll(5)].clone()
+        // At the start of a line most of the time, else in a list or a quote, or a little further in.
+        let lead = ["", "", "", "", "  ", "   ", "> "][d.roll(7)].clone()
+        if lead == "   " { text.push("1. a step\n\n") }
+        text.push("$lead$fence${langs[d.roll(langs.len())]}\n")
+        for _ in 0..d.roll(170) { text.push("$lead${bits[d.roll(bits.len())]}\n") }
+        // One in five never closes.
+        if d.roll(5) > 0 { text.push("$lead$fence\n\nAfter `it`.\n\n") }
+    }
+    let s = grow_app()?
+    // Hears the same parts and draws all that is open each time.
+    let slow = grow_app()?
+    let at: u64 = 0
+    let most = [300u64, 900, 2500][d.roll(3)]
+    while at < text.len() {
+        let to = at + 1 + d.roll(most)
+        to = if to >= text.len() { text.len() } else { text.floor_char_boundary(to) }
+        if to <= at { to = at + 1; while !text.is_char_boundary(to) { to += 1 } }
+        grow_hear(mut s, at, text[at..to].clone())?
+        grow_forgets(mut slow)
+        grow_hear(mut slow, at, text[at..to].clone())?
+        at = to
+        let _ = drain(mut s)
+        let _ = drain(mut slow)
+        assert grow_seen(s) == grow_seen(slow)
+    }
+    grow_ends(mut s, text)?
+    grow_ends(mut slow, text)?
+    assert grow_seen(s) == grow_seen(slow)
+}
