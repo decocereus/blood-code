@@ -15,6 +15,7 @@
 | `dev.mjs` | serves `dist/` to T3 Code on another machine, signed |
 | `blood.pl` | `blood`, after waiting until the memory it needs is free. `build.sh` and `check-all.sh` go through it |
 | `wasm-ld-compress.sh` | the linker wrapper `build.sh` uses |
+| `share.mjs` | runs one share of the tests, for GitHub: `node tools/share.mjs 2/4`. It fails when it ran fewer tests than it was given. `--check` fails when a test is in no share |
 | `store.sh` | gives an agent or a worktree a compiler store of its own that already knows the program |
 
 These write files from T3 Code's source, and need a checkout of it. The first lines of each say how to run it.

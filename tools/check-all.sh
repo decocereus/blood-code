@@ -18,6 +18,7 @@ echo "==> 4. Blood type & ownership check"
 blood --db "${DB:-.db}" check
 case "$DB" in /*) ride_db="$DB-ride" ;; *) ride_db="$PWD/${DB:-.db}-ride" ;; esac
 (cd ride && blood --db "$ride_db" check)
+node tools/share.mjs --check
 echo "==> 5. No new dead code, no new test that checks nothing"
 node tools/new.mjs program
 echo "ALL STATIC GATES PASSED."

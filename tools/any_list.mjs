@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'; import { join } from 'node:path'
 const words = process.argv.slice(2).filter(a => a !== '--check'), check = process.argv.includes('--check')
 const at = words[0] ?? '.', skip = new Set(readFileSync(join(at, 'tools/any_skip.txt'), 'utf8').split('\n').filter(l => l && !l.startsWith('#')).map(l => l.split(' ')[0]))
-const MADE = { bool: 'd.roll(2) == 0', i64: 'any_i64(mut d)', u64: 'd.roll(12)', f64: 'any_f64(mut d)' }, KNOWN = new Set([...Object.keys(MADE), 'str', 'view str']), TEXT = new Set(['str', 'view str']), ESCAPE = /\\(?:[\\nrt"']|u\{(?!0*1\})[\da-fA-F]+\})/g, tests = []
+const MADE = { bool: 'd.roll(2) == 0', i64: 'any_i64(mut d)', u64: 'd.roll(12)', f64: 'any_f64(mut d)' }, KNOWN = new Set([...Object.keys(MADE), 'str', 'view str']), TEXT = new Set(['str', 'view str']), ESCAPE = /\\(?:[\\nrt"']|u\{(?!0*1\})[\da-fA-F]+\})/g, files = []
 let count = 0
 const CUTS = /\.\.[^\]]*\]|\.byte\(/
 /** What a function looks for, as Blood writes it: its short texts and signs, and the words of a list. */
@@ -29,10 +29,19 @@ for (const f of readdirSync(join(at, 'src')).filter(f => f.endsWith('.blood') &&
     count++; const near = cuts ? looksFor(body).join('\\u{1}') : '', call = `${m[2]}(${args.map(([, t]) => TEXT.has(t) ? (near ? `any_near(mut d, "${near}")` : 'any_said(mut d)') : MADE[t]).join(', ')})`
     lines.push(m[4] ? `        let _ = ${call}` : `        ${call}`)
   }
-  if (lines.length) tests.push(`test "any: ${f} takes any text" (seed: u64) {\n    let d = Dice { n: seed * 6700417 + ${f.length * 977 + tests.length} }\n    for _ in 0..8 {\n${lines.join('\n')}\n    }\n}\n`)
+  if (lines.length) files.push({ f, n: lines.length, code: `priv fn any_of_${f.slice(0, -6)}(seed: u64) {\n    let d = Dice { n: seed * 6700417 + ${f.length * 977 + files.length} }\n    for _ in 0..8 {\n${lines.join('\n')}\n    }\n}\n` })
+}
+// A test for each hundred functions or so, not one for each file: the compiler writes the whole program again for every 512 tests, which takes it half a minute.
+// Nothing is lost by it, for a crash names the function and its line.
+const tests = []
+for (let i = 0; i < files.length;) {
+  const from = i; let n = 0
+  while (i < files.length && n < 100) n += files[i++].n
+  const some = files.slice(from, i), name = x => x.f.slice(0, -6)
+  tests.push(`${some.map(x => x.code).join('\n')}\ntest "any: ${name(some[0])} to ${name(some.at(-1))} take any text" (seed: u64) {\n${some.map(x => `    any_of_${name(x)}(seed)`).join('\n')}\n}\n`)
 }
 const to = join(at, 'src/any_list_tests.blood'), text = `namespace blood_code\n\n// Made by tools/any_list.mjs. Do not edit: a reason not to call a function goes into tools/any_skip.txt.\n\n${tests.join('\n')}`
 const old = !existsSync(to) || readFileSync(to, 'utf8') !== text
 if (old && check) { console.error('src/any_list_tests.blood is old: run node tools/any_list.mjs'); process.exit(1) }
 if (old) writeFileSync(to, text)
-console.log(count, 'functions in', tests.length, 'files')
+console.log(count, 'functions of', files.length, 'files in', tests.length, 'tests')
