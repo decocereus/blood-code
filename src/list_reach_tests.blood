@@ -1,0 +1,239 @@
+namespace blood_code
+
+/// Two projects and five threads, one of them pinned to a group, as a server says them with a number and a log.
+priv const REACH_PROJECTS: str = "{\"id\":\"p\",\"title\":\"paper-boat\",\"workspaceRoot\":\"/tmp/boat\"},{\"id\":\"q\",\"title\":\"kite\",\"workspaceRoot\":\"/tmp/kite\"}"
+priv fn reach_threads() -> Vec<str> { [
+    "{\"id\":\"a\",\"projectId\":\"p\",\"title\":\"Fold a boat\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:01:00.000Z\"}",
+    "{\"id\":\"b\",\"projectId\":\"p\",\"title\":\"Cut the sail\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:02:00.000Z\"}",
+    "{\"id\":\"c\",\"projectId\":\"p\",\"title\":\"Paint it\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:03:00.000Z\"}",
+    "{\"id\":\"d\",\"projectId\":\"q\",\"title\":\"Fly a kite\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:04:00.000Z\",\"group\":{\"id\":\"g\",\"name\":\"Wind\"}}",
+    "{\"id\":\"e\",\"projectId\":\"q\",\"title\":\"Tie the tail\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:05:00.000Z\"}",
+] }
+
+priv fn reach_list(projects: str, threads: str, seq: i64, log: str) -> str { "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[$projects],\"threads\":[$threads],\"snapshotSequence\":$seq,\"eventLogId\":\"$log\"}}" }
+
+priv fn reach_says(mut s: App, v: str) fails { std.json.Bad } { s.frame(std.bytes.of_str(chunk("${s.shell}", v)))? }
+
+/// A client that has the list up to 7.
+priv fn reach_client() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.start("one")
+    reach_says(mut s, reach_list(REACH_PROJECTS, std.text.join(reach_threads(), ","), 7, "log-1"))?
+    s
+}
+
+/// Its connection drops and comes back. Gives what it asks for its list with.
+priv fn reach_again(mut s: App) -> str {
+    let _ = drain(mut s)
+    s.event("conn-lost", "", "")
+    s.event("conn-up", "", "")
+    let _ = drain(mut s)
+    s.start("again")
+    let out = drain(mut s)
+    let from = out.find("orchestration.subscribeShell") ?? out.len()
+    let rest = some_of(out, from, out.len())
+    some_of(rest, 0, rest.find("\"headers\"") ?? rest.len())
+}
+
+/// The list as a reader has it: every thread with what its row shows, and every project, whatever order they came in.
+priv fn reach_seen(s: App) -> str {
+    let all = ["${t.id} ${t.project} ${t.title} ${t.settled} ${t.group}" for t in s.threads]
+    for p in s.projects { all.push("${p.id} ${p.title}") }
+    all.sort()
+    "${std.text.join(all, "\n")}${s.v_sidebar()}"
+}
+
+test "what was missed while the connection was gone makes the list that a reload gives" {
+    let s = reach_client()?
+    let ask = reach_again(mut s)
+    assert ask.contains("\"afterSequence\":7,\"eventLogId\":\"log-1\",\"requestCompletionMarker\":true,\"omitIdleSubagents\":true")
+    let a = "{\"id\":\"a\",\"projectId\":\"p\",\"title\":\"Fold a ship\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:01:00.000Z\"}"
+    let c = "{\"id\":\"c\",\"projectId\":\"p\",\"title\":\"Paint it\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:03:00.000Z\",\"settledAt\":\"2026-12-23T07:50:00.000Z\",\"settledOverride\":\"settled\"}"
+    let d = "{\"id\":\"d\",\"projectId\":\"p\",\"title\":\"Fly a kite\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:04:00.000Z\"}"
+    let f = "{\"id\":\"f\",\"projectId\":\"r\",\"title\":\"Sew a flag\",\"status\":\"completed\",\"createdAt\":\"2026-12-23T07:06:00.000Z\"}"
+    let p = "{\"id\":\"p\",\"title\":\"paper-ship\",\"workspaceRoot\":\"/tmp/boat\"}"
+    let r = "{\"id\":\"r\",\"title\":\"flag\",\"workspaceRoot\":\"/tmp/flag\"}"
+    // Renamed, archived, settled, moved out of its group and to the other project, one gone with its project, one new in a new one.
+    let news: Vec<str> = [
+        "{\"kind\":\"thread.updated\",\"sequence\":8,\"thread\":$a}", "{\"kind\":\"thread.removed\",\"sequence\":9,\"threadId\":\"b\"}",
+        "{\"kind\":\"thread.updated\",\"sequence\":10,\"thread\":$c}", "{\"kind\":\"thread.updated\",\"sequence\":11,\"thread\":$d}",
+        "{\"kind\":\"thread.removed\",\"sequence\":12,\"threadId\":\"e\"}", "{\"kind\":\"project.removed\",\"sequence\":13,\"projectId\":\"q\"}",
+        "{\"kind\":\"project.updated\",\"sequence\":14,\"project\":$p}", "{\"kind\":\"project.updated\",\"sequence\":15,\"project\":$r}",
+        "{\"kind\":\"thread.updated\",\"sequence\":16,\"thread\":$f}",
+    ]
+    reach_says(mut s, "${std.text.join(news, ",")},{\"kind\":\"synchronized\",\"throughSequence\":20}")?
+    let whole = App.new()
+    whole.tick(s.now, 0)
+    whole.start("one")
+    reach_says(mut whole, reach_list("$p,$r", "$a,$c,$d,$f", 20, "log-1"))?
+    if s.open != whole.open { whole.event("open", s.open, "") }
+    assert reach_seen(s) == reach_seen(whole)
+    assert reach_again(mut s).contains("\"afterSequence\":20")
+}
+
+test "the whole list is asked for when nothing says that the number still holds" {
+    // The first connection, and one that dropped before the list.
+    let none = App.new()
+    none.start("one")
+    assert !reach_again(mut none).contains("afterSequence")
+    // A server that names no log, as an older one.
+    let old = reach_client()?
+    reach_says(mut old, "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[$REACH_PROJECTS],\"threads\":[],\"snapshotSequence\":9}}")?
+    assert !reach_again(mut old).contains("afterSequence")
+    // Half a day later the list is old.
+    let late = reach_client()?
+    late.tick(late.now + 43200000, 0)
+    assert !reach_again(mut late).contains("afterSequence")
+    // Another machine than the one the list is of.
+    let other = reach_client()?
+    other.event("machines", "", "[{\"id\":\"m9\",\"label\":\"Nine\",\"about\":\"a\",\"on\":true,\"ours\":true}]")
+    assert !reach_again(mut other).contains("afterSequence")
+}
+
+test "a machine that is moved to brings its whole list" {
+    let s = two_seats()?
+    s.connect.list.seq = 7
+    s.connect.list.log = "log-1"
+    let _ = drain(mut s)
+    s.event("open", "c", "")
+    assert s.machine_id() == "m2" && s.connect.list.seq == 0
+    let out = drain(mut s)
+    assert out.contains("orchestration.subscribeShell") && !out.contains("afterSequence")
+}
+
+test "the number stays behind what could not be taken in" {
+    // A thread that is not in the list: its change went nowhere.
+    let s = reach_client()?
+    reach_says(mut s, "{\"kind\":\"thread.patched\",\"sequence\":8,\"threadId\":\"zz\",\"patch\":{\"title\":\"Lost\"}}")?
+    reach_says(mut s, "{\"kind\":\"cursor\",\"sequence\":9}")?
+    assert !reach_again(mut s).contains("afterSequence")
+    // One that cannot be read stops its frame, and with it whatever came behind it.
+    let torn = reach_client()?
+    let frame = "[${chunk("${torn.shell}", "{\"kind\":\"thread.updated\",\"sequence\":8,\"thread\":7}")},${chunk("${torn.shell}", "{\"kind\":\"cursor\",\"sequence\":9}")}]"
+    assert try { torn.frame(std.bytes.of_str(frame))?; false } catch { std.json.Bad { .. } => true }
+    assert torn.connect.list.seq == 7
+    reach_says(mut torn, "{\"kind\":\"cursor\",\"sequence\":10}")?
+    assert !reach_again(mut torn).contains("afterSequence")
+    // The same as the last thing before the drop.
+    let last = reach_client()?
+    assert try { reach_says(mut last, "{\"kind\":\"thread.updated\",\"sequence\":8,\"thread\":7}")?; false } catch { std.json.Bad { .. } => true }
+    assert !reach_again(mut last).contains("afterSequence")
+    // Only the snapshot can begin it again, and what says which repositories there are is none.
+    reach_says(mut last, "{\"kind\":\"cursor\",\"sequence\":11}")?
+    assert last.connect.list.seq == 0
+    let homes = reach_client()?
+    reach_says(mut homes, "{\"kind\":\"snapshot\",\"resolvedRepositoryIdentityRoots\":[],\"snapshot\":{\"projects\":[],\"threads\":[],\"snapshotSequence\":30,\"eventLogId\":\"log-1\"}}")?
+    assert reach_again(mut homes).contains("\"afterSequence\":7,")
+    // The other way round: an older number moves nothing.
+    reach_says(mut homes, "{\"kind\":\"cursor\",\"sequence\":3}")?
+    assert homes.connect.list.seq == 7
+}
+
+test "a replay that breaks off goes on where it broke off, however often" {
+    let s = reach_client()?
+    assert reach_again(mut s).contains("\"afterSequence\":7,")
+    reach_says(mut s, "{\"kind\":\"thread.removed\",\"sequence\":9,\"threadId\":\"b\"}")?
+    assert reach_again(mut s).contains("\"afterSequence\":9,")
+    assert reach_again(mut s).contains("\"afterSequence\":9,")
+    reach_says(mut s, "{\"kind\":\"thread.removed\",\"sequence\":12,\"threadId\":\"c\"},{\"kind\":\"synchronized\",\"throughSequence\":14}")?
+    assert reach_again(mut s).contains("\"afterSequence\":14,")
+    assert [t.id.clone() for t in s.threads] == ["a", "d", "e"]
+    // Word of the connection before does not count.
+    let old = s.shell
+    let _ = reach_again(mut s)
+    s.frame(std.bytes.of_str(chunk("$old", "{\"kind\":\"cursor\",\"sequence\":40}")))?
+    assert s.connect.list.seq == 14
+}
+
+test "a server that does not go on from the number is asked once for the whole list" {
+    let s = reach_client()?
+    let _ = reach_again(mut s)
+    let first = s.shell
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$first\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"Unknown field\"}}]}}"))?
+    assert s.shell != first
+    let out = drain(mut s)
+    assert out.contains("orchestration.subscribeShell") && !out.contains("afterSequence")
+    let second = s.shell
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$second\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"Unknown field\"}}]}}"))?
+    assert s.shell == second && !drain(mut s).contains("orchestration.subscribeShell")
+    // One that began anew says so with another log: what it knows may be more than what changed.
+    let new = reach_client()?
+    let _ = reach_again(mut new)
+    let was = new.shell
+    reach_says(mut new, "{\"kind\":\"synchronized\",\"throughSequence\":7,\"eventLogId\":\"log-2\"}")?
+    let told = drain(mut new)
+    assert new.shell != was && told.contains("\"_tag\":\"Interrupt\"") && told.contains("orchestration.subscribeShell") && !told.contains("afterSequence")
+    // One that does not know the number sends the whole list by itself, with or without an end.
+    let all = reach_client()?
+    let _ = reach_again(mut all)
+    reach_says(mut all, reach_list(REACH_PROJECTS, reach_threads()[0].clone(), 3, "log-3"))?
+    assert all.threads.len() == 1 && !drain(mut all).contains("orchestration.subscribeShell")
+    assert reach_again(mut all).contains("\"afterSequence\":3,\"eventLogId\":\"log-3\"")
+}
+
+test "a change without a good answer brings the whole list, for the page may show it although the server refused it" {
+    let s = reach_client()?
+    let kept = s.request("orchestration.dispatchCommand", "{}")
+    s.frame(std.bytes.of_str(done_of("$kept", "{}")))?
+    assert reach_again(mut s).contains("afterSequence")
+    let _ = s.request("orchestration.dispatchCommand", "{}")
+    assert !reach_again(mut s).contains("afterSequence")
+    let more = reach_client()?
+    let bad = more.request("orchestration.dispatchCommand", "{}")
+    more.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$bad\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[]}}"))?
+    assert !reach_again(mut more).contains("afterSequence")
+}
+
+test "the settled threads that were left out are counted again after a replay" {
+    let s = win_with(",\"snapshotSequence\":7,\"eventLogId\":\"log-1\",\"olderSettled\":{\"before\":\"2026-12-01T00:00:00.000Z\",\"counts\":[{\"projectId\":\"p\",\"count\":2}]}")?
+    s.window.busy = true
+    s.window.bad = true
+    assert reach_again(mut s).contains("afterSequence")
+    // The page of older ones that was on its way went with the socket, and can be asked for again.
+    assert !s.window.busy && !s.window.bad
+    reach_says(mut s, "{\"kind\":\"synchronized\",\"throughSequence\":9}")?
+    let ask = ask_of(s, "window:count")
+    assert !ask.is_empty() && drain(mut s).contains("{\"before\":{\"settledAt\":\"2026-12-01T00:00:00.000Z\"},\"limit\":0}")
+    s.frame(std.bytes.of_str(done_of(ask, "{\"threads\":[],\"counts\":[{\"projectId\":\"p\",\"count\":5}],\"hasMore\":true}")))?
+    assert s.window_left() == 5
+    // The first list needs none of this: it brought the counts.
+    let _ = drain(mut s)
+    reach_says(mut s, "{\"kind\":\"synchronized\",\"throughSequence\":9}")?
+    assert ask_of(s, "window:count").is_empty()
+}
+
+priv fn far_of_list(s: App) -> str { "${s.fleet.links[0].shell}" }
+
+/// The other machine's connection drops and comes back. Gives what it is asked for its list with.
+priv fn reach_far_again(mut s: App) -> str {
+    let _ = drain(mut s)
+    s.event("fleet-gone", "m2", "")
+    s.event("fleet-up", "m2", "")
+    let out = drain(mut s)
+    some_of(out, out.find("orchestration.subscribeShell") ?? out.len(), out.len())
+}
+
+test "another machine's list goes on in the same way" {
+    let s = pair_of(far_thread("a", ""))?
+    let far = "{\"id\":\"q\",\"title\":\"copper\",\"workspaceRoot\":\"/tmp/copper\"}"
+    assert !reach_far_again(mut s).contains("afterSequence")
+    far_says(mut s, chunk(far_of_list(s), reach_list(far, "${far_thread("a", "")},${far_thread("b", "")}", 7, "log-1")))?
+    far_says(mut s, chunk(far_of_list(s), "{\"kind\":\"cursor\",\"sequence\":8}"))?
+    assert reach_far_again(mut s).contains("\"afterSequence\":8,\"eventLogId\":\"log-1\",\"requestCompletionMarker\":true")
+    far_says(mut s, chunk(far_of_list(s), "{\"kind\":\"thread.removed\",\"sequence\":9,\"threadId\":\"a\"},{\"kind\":\"thread.updated\",\"sequence\":10,\"thread\":${far_thread("c", "")}},{\"kind\":\"synchronized\",\"throughSequence\":12}"))?
+    assert [t.id.clone() for t in s.fleet.links[0].threads] == ["b", "c"]
+    assert s.fleet.links[0].tries == 0 && s.fleet.links[0].known
+    assert reach_far_again(mut s).contains("\"afterSequence\":12,")
+    // Refused: the whole list, once. A second refusal ends the connection as before.
+    far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"${far_of_list(s)}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[]}}")?
+    let out = drain(mut s)
+    assert s.fleet.links[0].tie == .Up && out.contains("orchestration.subscribeShell") && !out.contains("afterSequence")
+    far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"${far_of_list(s)}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[]}}")?
+    assert s.fleet.links[0].tie == .Off
+    // What went nowhere there is not passed over either.
+    s.event("fleet-up", "m2", "")
+    far_says(mut s, chunk(far_of_list(s), reach_list(far, far_thread("a", ""), 20, "log-1")))?
+    far_says(mut s, chunk(far_of_list(s), "{\"kind\":\"thread.patched\",\"sequence\":21,\"threadId\":\"zz\",\"patch\":{\"title\":\"Lost\"}}"))?
+    assert !reach_far_again(mut s).contains("afterSequence")
+}
