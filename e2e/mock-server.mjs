@@ -69,7 +69,7 @@ const THREADS = [
 ]
 
 // A list that is longer than its place, a turn that failed, and files on the first message, each asked for by the suite that needs it.
-let crowd = 0, low = false, fault = null, files = []
+let crowd = 0, low = false, busy = false, fault = null, files = []
 // One of the conversations of scenes.mjs in place of the short one.
 let scene = ''
 // Groups by thread, for the suite that asks for them. They stay through a reload, as on a real server.
@@ -99,7 +99,7 @@ function sayList(ws, id, ask) {
 }
 // Methods that get no answer, as when the connection goes while one is on its way.
 let mute = [], reads = false
-const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
+const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z', ...(busy ? { status: 'running', activeRunId: `run-crowd-${i}`, latestRunStartedAt: new Date(Date.now() - 90000 * (i + 1)).toISOString() } : {}) }))
 // Threads that a first message made: the turn runs until /e2e/finish.
 const launched = new Map()
 function launchedProjection({ thread, text }) {
@@ -212,7 +212,7 @@ const server = Bun.serve({
       activity = view
       return Response.json({ok:true})
     }
-    if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; busy = u.searchParams.get('run') === '1'; return Response.json({ ok: true }) }
     // A turn of a thread in the crowd starts, or ends, which moves its row.
     if (u.pathname === '/e2e/turn' && req.method === 'POST') {
       const at = new Date().toISOString(), on = u.searchParams.get('on') === '1', of = crowdThreads().find(t => t.id === u.searchParams.get('id')), thread = { ...of, status: on ? 'running' : 'completed', activeRunId: on ? 'run-' + of.id : null, updatedAt: at, latestRunStartedAt: at, latestRunRequestedAt: at }
@@ -300,7 +300,7 @@ const server = Bun.serve({
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
           if (ledger) return sayList(ws, id, payload)
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads(), ...(SCENES[scene]?.threads?.(THREADS[0]) ?? [])].map(grouped) } }]))
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1), ...crowdThreads().map(grouped)] : [...THREADS, ...crowdThreads(), ...(SCENES[scene]?.threads?.(THREADS[0]) ?? [])].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
@@ -395,6 +395,20 @@ const server = Bun.serve({
               { kind: 'worktree', path: '/tmp/e2e/two', outcome: 'kept', reason: 'Has changes', bytes: null, files: null },
             ],
           }]))
+          return
+        // The machine: a little more or less at every question, as on a real one.
+        case 'server.getHostResources': {
+          const n = rpcLog.filter(r => r.tag === tag).length
+          sendJson(ws, okExit(id, { sampledAt: new Date().toISOString(), cpuUtilization: .2 + .1 * (n % 4), cpuCount: 12, totalMemoryBytes: 32 * 2 ** 30, availableMemoryBytes: (14 - n % 3) * 2 ** 30, diskTotalBytes: 500 * 2 ** 30, diskFreeBytes: 120 * 2 ** 30, disks: [] }))
+          return
+        }
+        case 'subscribeResourceTelemetry': {
+          const run = (pid, name, gb) => ({ identity: { pid, startTimeMs: 1 }, name, command: name, category: 'agent', cpuPercent: 1, residentBytes: gb * 2 ** 30 })
+          sendJson(ws, chunk(id, [{ readAt: NOW, sampleIntervalMs: 1000, processes: [run(1, 'node', 1), run(2, 'claude', 2), run(3, 'claude', 1.5), run(4, 'codex', .5)], groups: { allT3: { processCount: 4, currentCpuPercent: 4, currentRssBytes: 5 * 2 ** 30 } } }]))
+          return
+        }
+        case 'subscribeDiscoveredLocalServers':
+          sendJson(ws, chunk(id, [{ servers: [{ host: 'localhost', port: 5733, url: 'http://localhost:5733', processName: 'node', pid: 1, terminal: null }], scannedAt: NOW }]))
           return
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))

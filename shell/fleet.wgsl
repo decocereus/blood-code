@@ -104,7 +104,7 @@ struct Disc { @builtin(position) at: vec4f, @location(0) q: vec2f, @location(1) 
   var n = normalize(p + u * h * e); let dent = smoothstep(0.78, 0.18, far); n = normalize(n - flat_ * dent * 1.5);
   let lamp_ = max(dot(n, KEY), 0.0); let rim = pow(1.0 - max(n.z, 0.0), 3.0); let shine = pow(max(dot(reflect(vec3f(0, 0, -1), n), KEY), 0.0), 26.0);
   var c = mix(vec3f(0.085, 0.004, 0.012), vec3f(0.86, 0.030, 0.022), d.tone.x);
-  c = mix(c, vec3f(0.70, 0.26, 0.02), d.tone.z * 0.75);
+  c = mix(c, vec3f(0.62, 0.50, 0.45), d.tone.z * 0.75);
   c = c * (0.26 + 1.05 * lamp_) * (1.0 - 0.34 * dent) + c * rim * 0.55 + vec3f(1.0, 0.62, 0.52) * shine * 0.42 * (0.3 + 0.7 * d.tone.x);
   return vec4f(c * a, a);
 }
@@ -147,7 +147,7 @@ fn fascia(uv: vec2f, radius: f32) -> vec2f {
   let big = smoothstep(3.0, 11.0, r0); let ripe = fresh * fresh * (3.0 - 2.0 * fresh);
   let hall = smoothstep(16.0, 44.0, r0);
   // Blood swallows light the deeper it gets, blue first.
-  let own = mix(mix(mix(vec3f(0.115, 0.006, 0.016), vec3f(0.72, 0.016, 0.022), hall), vec3f(0.94, 0.030, 0.028), ripe), mix(vec3f(1.0, 0.50, 0.035), vec3f(1.0, 0.24, 0.018), step(warm, hurt)), max(warm, hurt) * 0.92);
+  let own = mix(mix(mix(vec3f(0.115, 0.006, 0.016), vec3f(0.72, 0.016, 0.022), hall), vec3f(0.94, 0.030, 0.028), ripe), mix(vec3f(0.86, 0.74, 0.68), vec3f(1.0, 0.24, 0.018), step(warm, hurt)), max(warm, hurt) * 0.92);
   // A chamber is deeper than it is wide, and the blood in it is never still.
   let round_ = clamp((f.x - EDGE) / 1.5, 0.0, 1.0); var depth = h + hall * 44.0 * smoothstep(0.0, 0.9, round_);
   if (hall > 0.0) { let q = at.xy / page.scale * 0.017; let t = page.time * 0.16; let a = mist(q + vec2f(t, -t * 0.7)); let b = mist(q * 2.3 + vec2f(-t, t) + a * 2.2); depth += hall * (a * 0.55 + b * 0.65 - 0.6) * 54.0; }
@@ -164,7 +164,7 @@ fn fascia(uv: vec2f, radius: f32) -> vec2f {
     let mask = smoothstep(1.5, 5.8, r0) * (1.0 - max(warm, hurt));
     let lamp = 0.37 + 0.63 * max(dot(n, KEY), 0.0);
     let shade = (0.40 + 0.60 * ripe) * lamp;
-    // Lift the midtones under the membrane, preserving dark grooves and amber status tips.
+    // Lift the midtones under the membrane, preserving dark grooves and pale status tips.
     let exposure = mix(1.60, 1.12, page.light);
     let meat = vec3f(0.245, 0.007, 0.012) * shade * fibre.x * fibre.x * exposure;
     let dew = vec3f(0.59, 0.29, 0.26) * fibre.y * lamp * lamp;
