@@ -189,6 +189,12 @@ const server = Bun.serve({
       return Response.json({ok:true})
     }
     if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
+    // A turn of a thread in the crowd starts, or ends, which moves its row.
+    if (u.pathname === '/e2e/turn' && req.method === 'POST') {
+      const at = new Date().toISOString(), on = u.searchParams.get('on') === '1', of = crowdThreads().find(t => t.id === u.searchParams.get('id')), thread = { ...of, status: on ? 'running' : 'completed', activeRunId: on ? 'run-' + of.id : null, updatedAt: at, latestRunStartedAt: at, latestRunRequestedAt: at }
+      for (const ws of sockets) if (ws.data.shellId) sendJson(ws, chunk(ws.data.shellId, [{ kind: 'thread.updated', thread }]))
+      return Response.json({ ok: true })
+    }
     if (u.pathname === '/e2e/groups' && req.method === 'POST') return req.json().then(all => { groups = all; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
