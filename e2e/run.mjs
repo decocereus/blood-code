@@ -1405,6 +1405,40 @@ const SUITES = {
     } finally { await cdp.eval(`localStorage.removeItem('blood:sidebar')`).catch(() => {}); await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false}) }
   },
 
+  // When the list changes, a row slides from where it was if the reader can see any of its way, and rows far outside stand at their new place at once.
+  async listMotion(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], seen = []
+    // Motions stand still at their first moment until they are let go, so the place they begin at can be read.
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`window.held = []; const real = Element.prototype.animate; Element.prototype.animate = function (k, o) { const a = real.call(this, k, o); if (o?.duration === 150 && this.matches('ul[data-r=list] li')) { a.pause(); held.push(a) } return a }`})
+    const list = `document.querySelector('ul[data-r=list]')`, view = `${list}.closest('[data-slot=scroll-area-viewport]')`
+    // Each thread's row: where it is on the screen, and whether something moves it.
+    const look = () => cdp.eval(`(() => { const v = ${view}.getBoundingClientRect(); return {top:v.top, bottom:v.bottom, rows:Object.fromEntries([...${list}.querySelectorAll('[data-act=open]')].map(o => { const e = o.closest('li'), r = e.getBoundingClientRect(); return [o.dataset.id, {top:r.top, bottom:r.bottom, moves:e.getAnimations().some(a => held.includes(a))}] }))} })()`)
+    const rest = async () => { await cdp.eval(`held.splice(0).forEach(a => a.finish())`); await pause(80) }
+    const compare = (name, was, now, moved) => {
+      const half = (now.bottom - now.top) / 2; let slid = 0, far = 0
+      for (const [id, r] of Object.entries(now.rows)) {
+        const old = was.rows[id]; if (!old || id === moved) continue
+        if (r.bottom > now.top && r.top < now.bottom && Math.abs(r.top - old.top) > 1) bad.push(`${name}: ${id} jumps from ${old.top} to ${r.top}`)
+        if (r.moves) { slid++; if (r.top > now.bottom + half + 200 || r.bottom < now.top - half - 200) bad.push(`${name}: ${id} moves far outside`) } else if (Math.abs(r.top - old.top) > 1) far++
+      }
+      seen.push({name, slid, far}); if (!slid || !far) bad.push(`${name}: ${slid} slid, ${far} did not`)
+    }
+    await post(baseUrl + '/e2e/crowd?n=60')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor(`!!document.querySelector('[data-input=draft]')?.pen && ${view}.scrollHeight > ${view}.clientHeight * 3`)) return {ok:false, reason:'No long list'}
+      // The first thread that works brings a shelf with it, and then nothing slides.
+      await post(baseUrl + '/e2e/turn?id=e2e-crowd-1&on=1'); await waitFor(`!${list}.querySelector('[data-id=e2e-crowd-1]')`); await pause(700); await rest()
+      for (const [name, id, on, scroll] of [['starts in view', 'e2e-crowd-10', 1, 0], ['ends in view', 'e2e-crowd-10', 0, 0], ['starts in the middle', 'e2e-crowd-24', 1, 1200], ['ends in the middle', 'e2e-crowd-24', 0, 1200], ['starts above', 'e2e-crowd-10', 1, 1200]]) {
+        await cdp.eval(`${view}.scrollTop = ${scroll}`); await pause(100)
+        const was = await look(); await post(`${baseUrl}/e2e/turn?id=${id}&on=${on}`)
+        if (!await waitFor('held.length > 0')) { bad.push(name + ': nothing moves'); continue }
+        await pause(60); compare(name, was, await look(), id); await rest()
+      }
+      return {ok:!bad.length, bad:bad.slice(0, 8), seen}
+    } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await post(baseUrl + '/e2e/crowd?n=0'); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main') }
+  },
+
   // Every edge that can be dragged, with a real pointer: the main sidebar with its bounds, its handle and its double click, the right panel and the terminal drawer.
   async panelResize(cdp, baseUrl) {
     const {click:hit, waitFor, press, drag} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0]))
