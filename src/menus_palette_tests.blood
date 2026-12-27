@@ -57,3 +57,100 @@ test "found lines are options of one list too" {
     assert mp_tag(out, "id=\"palette-list\"").contains("role=\"listbox\"") && out.contains("role=\"group\" aria-label=\"b &lt;c&gt;.md\"")
     assert mp_tag(out, "id=\"palette-item-0\"").contains("aria-selected=\"false\"") && mp_tag(out, "id=\"palette-item-1\"").contains("aria-selected=\"true\"") && mp_tag(out, "id=\"palette-item-1\"").contains("role=\"option\"")
 }
+
+/// On m1 with thread a open and its reply coming in, m2 beside it, and the palette open on "thread".
+priv fn mp_reply() -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:58.000Z\"}],\"turnItems\":[{\"id\":\"m\",\"runId\":\"r\",\"type\":\"assistant_message\",\"ordinal\":1,\"text\":\"\",\"streaming\":true}]}}")))?
+    s.event("menu-palette", "", "")
+    s.event("menus-pal", "", "thread")
+    mp_words(mut s)?
+    let _ = drain(mut s)
+    s
+}
+
+priv fn mp_words(mut s: App) fails { std.json.Bad } {
+    let from = 0u64
+    for i in s.items { if i.id == "m" { from = i.text.len() } }
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"text-delta\",\"target\":\"turn-item\",\"id\":\"m\",\"offset\":$from,\"chunk\":\"more \"}")))?
+}
+
+/// True when the palette on the page is the one a search gives now. The sidebar shows threads too, so what was sent to the page does not tell.
+priv fn mp_right(mut s: App) -> bool { let html = s.v_palette(); !s.dom.paints("layer", html) }
+
+test "words of a reply do not search the palette again, and the next thing that comes does" {
+    // A name nobody told about shows when the palette is searched and drawn.
+    for how in ["tick", "event", "list", "words after a list"] {
+        let s = mp_reply()?
+        s.threads[1].title = "Thread quietly renamed"
+        for _ in 0..3 { mp_words(mut s)? }
+        assert !drain(mut s).contains("quietly renamed")
+        match how {
+            "tick" => s.tick(s.now + 1000, 0),
+            "event" => s.event("menus-hover", "", ""),
+            "list" => s.frame(std.bytes.of_str(chunk("${s.shell}", "{\"kind\":\"cursor\",\"sequence\":1}")))?,
+            _ => { s.hear(std.bytes.of_str(chunk("${s.shell}", "{\"kind\":\"cursor\",\"sequence\":1}")))?; mp_words(mut s)? },
+        }
+        assert mp_right(mut s) && drain(mut s).contains("quietly renamed")
+    }
+}
+
+test "what came without being drawn is in the palette with the next words" {
+    let s = mp_reply()?
+    let of = "${s.fleet.links[0].shell}"
+    // Another machine draws nothing itself.
+    s.far(std.bytes.of_str("m2\n${chunk(of, "{\"kind\":\"thread.updated\",\"thread\":{\"id\":\"c\",\"projectId\":\"p2\",\"title\":\"Thread from afar\",\"status\":\"idle\",\"createdAt\":\"2026-12-22T08:00:00.000Z\",\"updatedAt\":\"2026-12-23T07:00:00.000Z\"}}")}"))?
+    mp_words(mut s)?
+    assert mp_right(mut s) && s.v_palette().contains("Thread from afar")
+    s.far(std.bytes.of_str("m2\n${chunk(of, "{\"kind\":\"thread.removed\",\"threadId\":\"c\"}")}"))?
+    mp_words(mut s)?
+    assert mp_right(mut s) && !s.v_palette().contains("Thread from afar")
+    // Nor does an event that only keeps something.
+    s.threads[1].title = "Thread kept for later"
+    s.event("at", "", "1 2 3 4 5 6")
+    mp_words(mut s)?
+    assert mp_right(mut s) && s.v_palette().contains("Thread kept for later")
+}
+
+test "the pointer and the arrows light only rows that are there when they are drawn" {
+    let s = mp_reply()?
+    for t in mut s.threads { t.title = "Boat ${t.id}" }
+    s.event("menus-pal", "", "boat")
+    let ids = s.pal_ids()
+    assert ids.len() == 4
+    s.event("menus-hover", ids[1], "")
+    assert s.pal_hot() == ids[1]
+    s.event("menus-hover", "open:nobody", "")
+    assert s.pal_hot() == ids[1]
+    s.event("menus-pal-key", "ArrowDown", "")
+    assert s.pal_hot() == ids[2]
+    // The lit row left the list, and its machine drew nothing: the highlight is on the first row again, and goes on from there.
+    let gone = "open:c"
+    s.event("menus-hover", gone, "")
+    assert s.pal_hot() == gone
+    s.far(std.bytes.of_str("m2\n${chunk("${s.fleet.links[0].shell}", "{\"kind\":\"thread.removed\",\"threadId\":\"c\"}")}"))?
+    s.event("menus-pal-key", "ArrowDown", "")
+    let left = s.pal_ids()
+    assert !left.contains(gone) && s.pal_hot() == left[1]
+    for _ in 0..2 { s.event("menus-pal-key", "ArrowUp", "") }
+    assert s.pal_hot() == left[left.len() - 1]
+}
+
+test "words of a reply do not search for the sidebar again, and what came before them does" {
+    let s = mp_reply()?
+    for t in mut s.threads { if t.id == "c" { t.title = "Lighthouse" } }
+    s.event("layer-close", "", "")
+    s.event("search", "", "lighthouse")
+    assert s.menus.seek.box.starts_with("sidebar-thread-search-results")
+    mp_words(mut s)?
+    let _ = drain(mut s)
+    // Nobody told that the thread is gone, so the box still says that it names a row.
+    let had = std.mem.replace(mut s.threads, [t.clone() for t in s.threads if t.id != "c"])
+    for _ in 0..3 { mp_words(mut s)? }
+    assert !drain(mut s).contains("seek-box")
+    s.threads = move had
+    s.far(std.bytes.of_str("m2\n${chunk("${s.fleet.links[0].shell}", "{\"kind\":\"thread.removed\",\"threadId\":\"c\"}")}"))?
+    mp_words(mut s)?
+    assert s.menus.seek.box == " " && drain(mut s).contains("seek-box")
+}

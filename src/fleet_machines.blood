@@ -1,0 +1,241 @@
+/// The machines at the end of the page of all agents: how many agents each has at work and how hard it works and, once it is opened,
+/// what runs on it and which ports it serves. All of it is what T3 Code says about its own machine.
+namespace blood_code
+
+/// The keys of the group of machines and of the usage in `Fold`. A machine is `machine:` and its name.
+pub const MACHINES: str = "#machines"
+pub const USAGE: str = "usage"
+
+/// How often a machine is asked for its load. T3 Code measures no more often than that.
+priv const MACH_EVERY: i64 = 5000
+/// How many kinds of processes are named. The others are one line.
+priv const MACH_NAMED: u64 = 6
+
+/// What runs on a machine under T3 Code: all of its memory, and the processes by name, how many there are of each and what they hold.
+pub struct Running { bytes: i64, names: Vec<(str, u64, i64)> }
+
+pub struct Mach {
+    /// When each was last asked for its load.
+    asked: Map<str, i64>
+    running: Map<str, Running>
+    /// The servers that listen, by port, and what runs them.
+    ports: Map<str, Vec<(i64, str)>>
+    /// What a machine refused, as "host:", "runs:" or "ports:" and its name. It is asked again when the page is opened anew.
+    deaf: Vec<str>
+}
+
+pub fn Mach.new() -> Mach { Mach { asked: Map.new(), running: Map.new(), ports: Map.new(), deaf: [] } }
+
+/// A line of the group. `busy` is how many agents work there; `away` why there is nothing to see.
+pub struct Station { id: str, name: str, busy: u64, away: str }
+
+pub fn Station.key(m: Station) -> str { "machine:${m.id}" }
+
+/// The machine in use first, then the others in the order of their list.
+pub fn App.mach_list(s: App) -> Vec<Station> {
+    let out: Vec<Station> = []
+    let name = s.fleet_name("")
+    out.push(Station { id: s.machine_id(), name: if name.is_empty() { "This machine" } else { name }, busy: s.busy_on(std.u64.MAX), away: "" })
+    if s.lost { out[0].away = "It is tried again by itself." }
+    for k in 0..s.fleet.links.len() {
+        let l: view Tether = s.fleet.links[k]
+        let away = ""
+        if !(l.tie == .Up && l.known) && (l.known || l.tries > 0) {
+            let ran: u64 = 0
+            for t in l.threads { if stand(t, s.now) == 1 { ran += 1 } }
+            away = "${if l.known { "Last heard ${ago(l.heard, s.now)} ago".replace("now ago", "just now") } else { "" }}${if l.known && ran > 0 { ", with ${plural(ran, "agent")} working" } else { "" }}${if l.known { ". " } else { "" }}It is tried again by itself."
+        }
+        out.push(Station { id: l.id.clone(), name: s.fleet_name(l.id), busy: if away.is_empty() { s.busy_on(k) } else { 0 }, away })
+    }
+    out
+}
+
+priv fn App.busy_on(s: App, link: u64) -> u64 {
+    let n: u64 = 0
+    for o in s.fleet.souls { if o.link == link && o.set == 1 && o.host.is_empty() { n += 1 } }
+    n
+}
+
+// Asking
+
+priv fn App.mach_waits(s: App, id: str, what: str) -> bool {
+    if id == s.machine_id() { let own = "fleet:up:load:$what:$id"; for w in s.kit.asks.values() { if w == own { return true } }; return false }
+    let k = s.link_of(id)
+    k != std.u64.MAX && s.far_asked(k, "up:load:$what:$id")
+}
+
+priv fn App.mach_quit(mut s: App, id: str, what: str) {
+    if id != s.machine_id() { s.far_quit(s.link_of(id), ["up:load:$what:$id"]); return }
+    let own = "fleet:up:load:$what:$id"
+    let gone = [n.clone() for (n, w) in s.kit.asks.entries() if w == own]
+    for n in gone { s.hang_up(n.parse_u64() ?? 0) }
+}
+
+/// Once a second, and when something was opened: machines on the page are asked how hard they work. What runs on an open one comes by itself, for as long as it is shown.
+pub fn App.mach_tick(mut s: App) {
+    let seen = s.place() == FLEET_PAGE && !s.fleet.fold.away && !s.fleet.fold.shut(MACHINES)
+    let ids: Vec<str> = [s.machine_id()]
+    for l in s.fleet.links { ids.push(l.id.clone()) }
+    for id in ids {
+        if !s.up_on(id) { let _ = s.fleet.mach.running.remove(id); let _ = s.fleet.mach.ports.remove(id); continue }
+        let open = seen && !s.fleet.fold.shut("machine:$id")
+        if seen && s.now - (s.fleet.mach.asked.lookup(id) ?? 0) >= MACH_EVERY && !s.fleet.mach.deaf.contains("host:$id") && !s.mach_waits(id, "host") {
+            if s.up_ask(id, "load:host:$id", "server.getHostResources", "{}") { s.fleet.mach.asked.insert(id.clone(), s.now) }
+        }
+        for (what, tag) in [("runs", "subscribeResourceTelemetry"), ("ports", "subscribeDiscoveredLocalServers")] {
+            let waits = s.mach_waits(id, what)
+            if open && !waits && !s.fleet.mach.deaf.contains("$what:$id") { let _ = s.up_ask(id, "load:$what:$id", tag, "{}") }
+            if !open && waits { s.mach_quit(id, what) }
+        }
+    }
+}
+
+/// More memory than any machine has. Numbers from outside are kept below it, so none of them can run over.
+priv const MACH_MOST: i64 = 1125899906842624
+
+priv fn held_with(a: i64, b: i64) -> i64 { if b <= 0 { a } else if b >= MACH_MOST - a { MACH_MOST } else { a + b } }
+
+/// Processes with one name are one line, the one that holds most first.
+pub fn read_running(raw: str) -> Running fails { std.json.Bad } {
+    let r = Running { bytes: 0, names: [] }
+    let at: Map<str, u64> = Map.new()
+    let v = std.json.Cursor.new(raw)
+    let all = json_i64(raw, "groups.allT3.currentRssBytes")
+    if v.opt_field("processes")? is .Some(list) {
+        let list = list
+        while list.next_elem()? is .Some(p) {
+            let name = p.str_or("name", "")?
+            let size = held_with(0, json_i64(std.text.from_utf8_lossy(p.raw()?), "residentBytes"))
+            if name.is_empty() || size <= 0 { continue }
+            r.bytes = held_with(r.bytes, size)
+            let n = at.lookup(name) ?? r.names.len()
+            if n == r.names.len() { at.insert(name.clone(), n); r.names.push((name, 0, 0)) }
+            r.names[n].1 += 1
+            r.names[n].2 = held_with(r.names[n].2, size)
+        }
+    }
+    if all > 0 { r.bytes = held_with(0, all) }
+    r.names.sort_by { a, b => match b.2.cmp(a.2) { .Equal => a.0.cmp(b.0), x => x } }
+    r
+}
+
+pub fn read_ports(raw: str) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    for (_, p) in json_each(json_at(raw, "servers")) {
+        let port = json_i64(p, "port")
+        if port > 0 && !out.any({ o => o.0 == port }) { out.push((port, json_text(p, "processName"))) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// What a machine said about itself.
+pub fn App.mach_told(mut s: App, what: str, id: str, raw: str) {
+    s.fleet.hush = true
+    match what {
+        "runs" => { let r = try { read_running(raw)? } catch { std.json.Bad { .. } => return }; s.fleet.mach.running.insert(id.clone(), move r) },
+        "ports" => s.fleet.mach.ports.insert(id.clone(), read_ports(raw)),
+        _ => {},
+    }
+}
+
+pub fn App.mach_not(mut s: App, what: str, id: str) { let k = "$what:$id"; if !s.fleet.mach.deaf.contains(k) { s.fleet.mach.deaf.push(k) } }
+
+// Drawing
+
+/// "15.3 of 25.8 GB", with both units when they differ.
+pub fn part_said(used: i64, all: i64) -> str {
+    let (a, b) = (bytes_said(used), bytes_said(all))
+    let cut = a.find(" ") ?? a.len()
+    if b.ends_with(a[cut..a.len()]) { "${a[0..cut]} of $b" } else { "$a of $b" }
+}
+
+/// What stands at the end of a machine's line, and true when it is trouble.
+priv fn App.mach_state(s: App, m: Station) -> (str, bool) {
+    if !m.away.is_empty() { return ("Does not answer", true) }
+    let kinds = strain_kinds(s.load_of(m.id))
+    if !kinds.is_empty() { return (strain_title(kinds[0], ""), true) }
+    (if m.busy == 0 { "" } else { plural(m.busy, "agent") }, false)
+}
+
+/// The whole group. What changes by the second is in regions of each machine.
+pub fn App.v_stations(s: App) -> str {
+    let shut = s.fleet.fold.shut(MACHINES)
+    let list = s.mach_list()
+    let rows = ""
+    let bad: Vec<str> = []
+    for m in list {
+        let (state, wrong) = s.mach_state(m)
+        if wrong { bad.push("${m.name}: $state") }
+        if shut { continue }
+        let key = esc(m.key())
+        let open = !s.fleet.fold.shut(m.key())
+        rows.push("<article class=\"f-soul f-mach\" data-k=\"$key\" data-kind=\"mach\" data-fleet-key=\"$key\"><i data-fleet-end=\"\" aria-hidden=\"true\"></i><div class=\"f-top\"><h3><button type=\"button\" data-act=\"fleet-fold\" data-id=\"$key\" aria-expanded=\"${yes(open)}\"><span>${esc(m.name)}</span>${icon("chevron-right", "size-3.5")}</button></h3><div class=\"f-load\" data-r=\"fl:${esc(m.id)}\"></div><span class=\"f-time${if wrong { " f-need" } else { "" }}\">${esc(state)}</span></div>${if open { "<div class=\"f-inside\" data-r=\"fm:${esc(m.id)}\"></div>" } else { "" }}</article>")
+    }
+    let sum = if !shut || bad.is_empty() { "" } else if bad.len() == 1 { bad[0].clone() } else { "${bad.len()} machines need attention" }
+    "<section class=\"f-nest\" data-k=\"$MACHINES\" aria-label=\"Machines\" data-stand=\"rest\"><header class=\"f-over\"><h2><button type=\"button\" data-act=\"fleet-fold\" data-id=\"$MACHINES\" aria-expanded=\"${yes(!shut)}\"><i class=\"f-organ\" data-fleet-end=\"\" aria-hidden=\"true\">${icon("laptop", "size-full")}</i><span>Machines</span>${icon("chevron-right", "size-4")}</button></h2><span class=\"f-sum\"><span class=\"f-need\">${esc(sum)}</span></span></header>$rows</section>"
+}
+
+priv fn mach_bar(name: str, fill: i64, value: str) -> str {
+    "<div><dt>$name</dt><dd>${if value.is_empty() { "\u{A0}" } else { esc(value) }}<span class=\"f-bar\" aria-hidden=\"true\"><i style=\"width:$fill%\"></i></span></dd></div>"
+}
+
+priv fn mach_line(name: str, value: str) -> str { "<dt>${esc(name)}</dt><dd>${esc(value)}</dd>" }
+
+/// What each machine says now, for its regions.
+pub fn App.mach_parts(s: App, mut out: Vec<(str, str)>) {
+    if s.fleet.fold.shut(MACHINES) { return }
+    for m in s.mach_list() {
+        out.push(("fl:${m.id}", s.v_meters(m)))
+        if !s.fleet.fold.shut(m.key()) { out.push(("fm:${m.id}", s.v_mach(m))) }
+    }
+}
+
+/// How hard it works, beside its name.
+priv fn App.v_meters(s: App, m: Station) -> str {
+    if !m.away.is_empty() { return "" }
+    let host = s.load.hosts.lookup(m.id) ?? ""
+    if host.is_empty() && s.fleet.mach.deaf.contains("host:${m.id}") { return "<p class=\"f-said\">T3 Code on this machine does not say how hard it works.</p>" }
+    let cpu = (milli(host, "cpuUtilization") + 5) / 10
+    if cpu > 100 { cpu = 100 }
+    let (all, left) = (json_i64(host, "totalMemoryBytes"), json_i64(host, "availableMemoryBytes"))
+    let blind = json_at(host, "cpuUtilization").is_empty()
+    let (disk, _) = disks_of(host)
+    let room = if disk is .Some(d) { mach_bar("Disk", filled_of(d.all - d.free, d.all), "${bytes_said(d.free)} free") } else { mach_bar("Disk", 0, "") }
+    "<dl>${mach_bar("CPU", if cpu < 0 { 0 } else { cpu }, if blind { "" } else { "$cpu%" })}${mach_bar("Memory", filled_of(all - left, all), if all > 0 { part_said(all - left, all) } else { "" })}$room</dl>"
+}
+
+/// What an open machine shows below its line.
+priv fn App.v_mach(s: App, m: Station) -> str {
+    if !m.away.is_empty() { return "<p class=\"f-said\">${esc(m.away)}</p>" }
+    let h = ""
+    let strain = s.load_of(m.id)
+    for k in strain_kinds(strain) { h.push("<p class=\"f-said\">${esc(strain_why(k, strain))}</p>") }
+    h.push(s.v_inside(m.id))
+    h
+}
+
+priv fn App.v_inside(s: App, id: str) -> str {
+    let rows = ""
+    if s.fleet.mach.running.get_view(id) is .Some(r) {
+        rows.push(mach_line("T3 Code and its agents", bytes_said(r.bytes)))
+        let (more, held): (u64, i64) = (0, 0)
+        for i in 0..r.names.len() {
+            let (name, n, size) = (r.names[i].0.clone(), r.names[i].1, r.names[i].2)
+            if i >= MACH_NAMED { more += n; held = held_with(held, size); continue }
+            rows.push(mach_line(if n == 1 { name } else { "$name × $n" }, bytes_said(size)))
+        }
+        if more > 0 { rows.push(mach_line(if more == 1 { "1 other process" } else { "$more other processes" }, bytes_said(held))) }
+    } else if s.fleet.mach.deaf.contains("runs:$id") { rows.push(mach_line("T3 Code on this machine does not say what it runs.", "")) }
+    if s.fleet.mach.ports.get_view(id) is .Some(list) {
+        for i in 0..list.len() { rows.push(mach_line("Server on port ${list[i].0}", list[i].1)) }
+        if list.is_empty() { rows.push(mach_line("No servers on open ports", "")) }
+    } else if s.fleet.mach.deaf.contains("ports:$id") { rows.push(mach_line("T3 Code on this machine does not list its ports.", "")) }
+    if rows.is_empty() { return "<p class=\"f-said\">Reading what runs there</p>" }
+    "<dl class=\"f-runs\">$rows</dl>"
+}
+
+/// The line that opens the usage. Nothing is counted while it is closed.
+pub fn App.v_usage_fold(s: App) -> str {
+    "<h2><button type=\"button\" data-act=\"fleet-usage\" aria-expanded=\"${yes(!s.fleet.fold.shut(USAGE))}\">Usage${icon("chevron-right", "size-4")}</button></h2>"
+}

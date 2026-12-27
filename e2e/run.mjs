@@ -5,6 +5,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { CDP, startBrowser, startServer } from './browser.mjs'
+import { SCENES } from './scenes.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -131,6 +132,10 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 const modKey = async cdp => await cdp.eval('/mac/i.test(navigator.platform)') ? 4 : 2
 // Real T3 delegated-task ids carry literal `%3A` segments; keeping one here catches double-decoding regressions in frames and links.
 const THREAD_SUB = 'thread:delegated-task:command%3Amcp%3Ae2e-subagent'
+
+// Of a program that is cut in two (tools/split.mjs): whether it is not, and whether the page waits for the late part.
+const isWhole = async baseUrl => !WebAssembly.Module.customSections(new WebAssembly.Module(await (await fetch(baseUrl + '/blood-code.wasm')).arrayBuffer()), 'rest').length
+const HELD = "Promise.race([bloodCode.ready().then(() => false), new Promise(r => setTimeout(r, 60, true))])", isHeld = cdp => cdp.eval(HELD)
 
 const SUITES = {
   async cite(cdp, baseUrl) {
@@ -550,6 +555,8 @@ const SUITES = {
     const open = async () => {
       await cdp.goto(url)
       if (!await cdp.eval("!!document.querySelector('[data-fleet]')")) await click('[data-act=fleet-toggle]')
+      if (!await waitFor("!!document.querySelector('[data-act=fleet-usage]')")) return false
+      if (await cdp.eval("document.querySelector('[data-act=fleet-usage]').ariaExpanded === 'false'")) await click('[data-act=fleet-usage]')
       return waitFor("!!document.querySelector('.f-report [data-use-plot]')")
     }
     const check = async (metric, days) => {
@@ -619,6 +626,29 @@ const SUITES = {
     return failure ?? {ok:await cdp.eval('window.bloodCodeErrors.length === 0'), days:[1, 7, 30, 90], metrics:['tokens','cost'], reloaded:true}
   },
 
+  // All agents: only who works or waits is there. The machines stand below, each opens to what it does now, and nobody is asked once it is closed.
+  async allAgents(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }, pause = ms => new Promise(r => setTimeout(r, ms))
+    const asked = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag).length, box = '.f-mach h3 button', open = s => `document.querySelector('${s}')?.ariaExpanded === 'true'`
+    try {
+      await cdp.goto(baseUrl + '/agents'); await cdp.eval("localStorage.removeItem('blood:fleet')"); await post(baseUrl + '/e2e/crowd?n=2&old=1&run=1'); await cdp.goto(baseUrl + '/agents')
+      await want('who works is there', "document.querySelectorAll('.f-soul:not(.f-mach)').length === 2 && !document.querySelector('.f-col').innerText.includes('Highlight and cite')")
+      await want('machines are the last group', "[...document.querySelectorAll('.f-nest')].at(-1)?.ariaLabel === 'Machines' && document.querySelector('.f-mach .f-time').textContent === '2 agents'")
+      await want('usage is closed', "document.querySelector('[data-act=fleet-usage]')?.ariaExpanded === 'false' && !document.querySelector('.f-report .usage-tools')?.checkVisibility()")
+      await want('how hard it works is on its line', "/\\d+%/.test(document.querySelector('.f-load')?.innerText) && document.querySelector('.f-load').innerText.includes('of 32.0 GB') && document.querySelector('.f-load').innerText.includes('120 GB free')")
+      const first = await cdp.eval("document.querySelector('.f-load').innerText"); await want('its numbers move', `document.querySelector('.f-load').innerText !== ${JSON.stringify(first)}`)
+      if (await asked('subscribeResourceTelemetry') || !await cdp.eval("(([n, l]) => l.left > n.right && Math.abs(l.top - n.top) < 8)(['h3', '.f-load'].map(q => document.querySelector('.f-mach ' + q).getBoundingClientRect()))")) bad.push('closed it is one line, and nobody asks what runs there')
+      await cdp.screenshot('all-agents')
+      await click('.f-load'); await want('one click shows what runs there', "(t => t?.includes('claude × 2') && t.includes('Server on port 5733') && t.includes('5.00 GB'))(document.querySelector('.f-runs')?.innerText)")
+      await pause(700); await cdp.screenshot('all-agents-machine')
+      const n = await asked('server.getHostResources'); await pause(10500); const more = await asked('server.getHostResources') - n; if (more < 1 || more > 3) bad.push(`asked ${more} times in ten seconds`)
+      await cdp.eval(`document.querySelector('${box}').focus()`); await press('ArrowLeft'); await want('the left arrow closes it', `!(${open(box)})`); await press('ArrowRight'); await want('the right arrow opens it', open(box))
+      await click('.f-nest[aria-label=Machines] h2 button'); await pause(1200); const last = await asked('server.getHostResources'); await pause(6000); if (await asked('server.getHostResources') !== last) bad.push('asked after the group closed')
+      await want('no errors', 'bloodCodeErrors.length === 0')
+      return {ok:!bad.length, bad, more}
+    } finally { await cdp.eval("localStorage.removeItem('blood:fleet')").catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
   // Blood Mode: every icon has blood in it, more of it flows on the page of all agents, and what was counted is red there and in Usage.
   async bloodMode(cdp, baseUrl) {
     const {waitFor} = controls(cdp), red = c => { const m = /oklch\(([\d.]+) ([\d.]+) ([\d.]+)/.exec(c); return !!m && m[2] > .15 && m[3] > 15 && m[3] < 30 }
@@ -629,7 +659,7 @@ const SUITES = {
       f = new Float32Array(x.memory.buffer, p, n); const B = 24 + 88 * 28 * 8, out = {icons:all.length, dry:all.filter(e => e.classList.contains('blood-icon-dry') && !/fill-current|blood-icon-full|bc-dry/.test(e.getAttribute('class'))).length, cells:f[2], hard:f[6], heart:[0, 1, 2, 3, 4].map(i => +(f[B + i * 8 + 2] / f[B + 2]).toFixed(3))}
       x.blood_free(p, n * 4); return {...out, total:ink('.f-report .text-4xl'), metric:ink('.f-report dd'), label:ink('.f-report dt'), errors:bloodCodeErrors.length}
     })()`)
-    const wear = async on => { await cdp.eval(`localStorage.setItem('blood:palette', '${on ? 'mode' : ''}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
+    const wear = async on => { await cdp.eval(`localStorage.setItem('blood:palette', '${on ? 'mode' : ''}'); localStorage.setItem('blood:fleet', '{"turned":["usage"]}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
     await cdp.goto(baseUrl + '/agents')
     try {
       if (!await wear(false)) return {ok:false, reason:'All agents'}
@@ -645,8 +675,8 @@ const SUITES = {
   // The late part of the program: what needs it while it is still on its way comes when it is there, and nothing is lost. When the server has no such file the page starts again, once.
   async latePart(cdp, baseUrl) {
     const {waitFor} = controls(cdp), url = baseUrl + '/env-e2e-local/e2e-thread-main', pen = "!!document.querySelector('[data-input=draft]')?.pen", rest = is => post(baseUrl + '/e2e/rest?is=' + is)
-    const whole = !WebAssembly.Module.customSections(new WebAssembly.Module(await (await fetch(baseUrl + '/blood-code.wasm')).arrayBuffer()), 'rest').length; if (whole) return {ok:true, whole}
-    const held = () => cdp.eval("Promise.race([bloodCode.ready().then(() => false), new Promise(r => setTimeout(r, 60, true))])")
+    if (await isWhole(baseUrl)) return {ok:true, whole:true}
+    const held = () => isHeld(cdp)
     try {
       await rest('hold'); await cdp.goto(url); if (!await waitFor(pen)) return {ok:false, reason:'The first page waits for the late part'}
       const early = await held(); await cdp.eval("(() => { const p = document.querySelector('[data-input=draft]').pen; p.edit(0, p.said().length, 'kept through it') })()")
@@ -668,6 +698,36 @@ const SUITES = {
       for (let i = 0; i < 60 && !again; i++) { await new Promise(r => setTimeout(r, 100)); again = await cdp.eval(`performance.timeOrigin !== ${born}`).catch(() => false) }
       return {ok:!early && waits && !before && came && free && kept && over && errors === 0 && again, early, over, waits, before, came, free, kept, errors, again}
     } finally { await rest(''); await cdp.goto(url); await cdp.eval("sessionStorage.removeItem('blood:again')").catch(() => {}); cdp.pageErrors.length = 0 }
+  },
+
+  // Whatever the open conversation holds, it is read and drawn by the first part of the program: with the late one held back all of it is there, and the page answers.
+  // One that waits calls something tools/split.mjs left out: see TALK there, and how tools/start.txt is written.
+  async scenes(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body)
+    const failed = (kind, message) => ({ run: 'run-failed', class: kind, code: 'x', message }), wide = [1440, 900], phone = [390, 844]
+    const T3 = {'blood:look':'t3'}, light = {'t3code:theme-appearance-mode':'light'}, own = {'t3code:theme':'meadow', 't3code:themes:v1':JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} },
+      ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
+    const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!whole) await ask('rest?is=hold')
+      for (const { name, size = wide, keep = {}, activity = '', fault = null } of visits) {
+        await ask('scene?is=' + name); await ask('activity?view=' + activity); await ask('fault', fault)
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: size[0], height: size[1], deviceScaleFactor: 1, mobile: size === phone })
+        await cdp.eval(`${clear}; for (const [k, v] of Object.entries(${JSON.stringify(keep)})) localStorage.setItem(k, v)`)
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen)`
+        await waitFor(`(async () => ${shown} || await ${HELD})()`)
+        // The answers to what the page asks for on its way come after the conversation.
+        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, ...cdp.pageErrors].filter(Boolean).join(' '))
+      }
+      return {ok: waits.length === 0, visits: visits.length, whole, waits}
+    } finally {
+      for (const path of ['rest', 'scene', 'activity?view=']) await ask(path); await ask('fault', null)
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+      await cdp.eval(clear).catch(() => {})
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    }
   },
 
   async groups(cdp, baseUrl) {
@@ -774,7 +834,7 @@ const SUITES = {
     const playing = s => `(${art(s)}?.getAnimations({subtree:true}) ?? []).filter(a => a.animationName && a.playState === 'running').length`
     const kept = () => cdp.eval(`JSON.parse(localStorage.getItem('${KEY}') ?? '{}')`)
     const away = () => cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:1430, y:890})
-    const load = async (path = '/env-e2e-local/e2e-thread-main') => { await away(); await cdp.goto(baseUrl + path); return waitFor(path === '/agents' ? `!!${q('.f-nest,.f-cold')}` : `!!${q('[data-input=draft]')}?.pen`) }
+    const load = async (path = '/env-e2e-local/e2e-thread-main') => { await away(); await cdp.goto(baseUrl + path); return waitFor(path === '/agents' ? `!!${q('.f-nest')}` : `!!${q('[data-input=draft]')}?.pen`) }
     const row = g => `[data-group="active:${g}"]`, head = g => row(g) + ' [data-act=fold-group]'
     // The heading's own button shows when the heading is pointed at, then Edit group.
     const edit = async g => { await move(row(g)); await click(row(g) + ' [data-act=menu-group]'); if (!await waitFor(`!!${q('[data-r=layer] [data-id=edit]')}`)) return false; await click('[data-r=layer] [data-id=edit]'); await away(); return waitFor(`!!${q('[data-act=menus-grp-kind]')}`) }
@@ -877,10 +937,9 @@ const SUITES = {
       const name = g => `.f-over h2 button[data-id$="/g:${g}"]`, nest = g => name(g) + ' .f-organ'
       await differ('sidebar', head, head); if (!await load()) return {ok:false, reason:'Reload', bad}; await want('groups again', `!!${q(head('ga'))}`)
       await differ('sidebar after a reload', head, head); await cdp.screenshot('group-icon-sidebar')
-      if (!await load('/agents')) return {ok:false, reason:'No agents page', bad}
-      if (!await cdp.eval(`!!${q(nest('ga'))}`)) await click('[data-act=fleet-rest]')
+      await post(baseUrl + '/e2e/crowd?n=4&old=1&run=1'); if (!await load('/agents')) return {ok:false, reason:'No agents page', bad}
       await want('groups among agents', `!!${q(nest('ga'))} && !!${q(nest('gb'))}`)
-      await differ('all agents', nest, name); await cdp.eval(`${q(name('ga'))}.focus({focusVisible:true})`); await want('all agents: focus moves', `${playing(nest('ga'))} > 0`); await cdp.screenshot('group-icon-agents')
+      await differ('all agents', nest, name); await cdp.eval(`${q(name('ga'))}.focus({focusVisible:true})`); await want('all agents: focus moves', `${playing(nest('ga'))} > 0`); await cdp.screenshot('group-icon-agents'); await post(baseUrl + '/e2e/crowd?n=4&old=1')
 
       // A new group has its choice from the draft on: through a reload and the first message.
       if (!await load()) return {ok:false, reason:'Reload for the draft', bad}
@@ -964,6 +1023,62 @@ const SUITES = {
       const still = seen.every(s => s.tops.length === 1 && s.tops[0] === s.from && s.hidden)
       return {ok:still && byPalette && byAddress, still, byPalette, byAddress, ...(page && {page}), seen}
     } finally { await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
+  // After a drop the list is asked for from where it was heard, and is then the one that a reload gives, whatever the server answers.
+  async missedList(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}
+    const list = body => post(baseUrl + '/e2e/list', body), at = '2026-12-24T04:00:00.000Z'
+    const asks = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.subscribeShell').map(r => r.payload)
+    const drop = async (ups = 1) => { await cdp.eval("window.ups = 0, window.tapped ??= (bloodCode.event = (e => (...a) => { if (a[0] === 'conn-up') ups++; return e.apply(bloodCode, a) })(bloodCode.event), 1)"); await post(baseUrl + '/e2e/drop'); return waitFor(`ups >= ${ups}`) }
+    // What a reader sees of it: the rows in their order, with their state and their project.
+    const seen = `[...document.querySelectorAll('[data-slot=sidebar] [data-act=open]')].map(e => e.dataset.id + '|' + e.innerText.replace(/\\s+/g, ' ')).join('\\n')`, has = words => waitFor(`(${seen}).includes(${JSON.stringify(words)})`)
+    const thread = (id, title, more = {}) => ({kind:'thread.updated', thread:{id, projectId:'proj-alpha', title, providerInstanceId:'claudeAgent', runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:at, updatedAt:at, lastVisitedAt:at, archivedAt:null, settledAt:null, ...more}})
+    // A page of its own for each case: the wait before dialling again doubles with every drop.
+    const load = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await has('Highlight and cite') }
+    const same = async () => { await pause(300); const now = await cdp.eval(seen); await load(); await pause(300); const fresh = await cdp.eval(seen); return now === fresh || {now, fresh} }
+    try {
+      await post(baseUrl + '/e2e/crowd?n=6'); await list({})
+      // Neither the first list nor what was missed may wait for the late part of the program (tools/start.txt), which is held back until both are there.
+      await post(baseUrl + '/e2e/rest?is=hold'); await load()
+      if (!await has('Crowd thread 5')) return {ok:false, reason:'No list without the late part'}
+      await list({changes:[thread('e2e-crowd-0', 'Renamed while away'), {kind:'thread.removed', threadId:'e2e-crowd-1'}, thread('e2e-crowd-2', 'Crowd thread 2', {settledAt:at, settledOverride:'settled'}), {kind:'project.updated', project:{id:'proj-gamma', title:'gamma', workspaceRoot:'/tmp/e2e/gamma', createdAt:at, updatedAt:at, isScratch:false}},
+        thread('e2e-crowd-3', 'Crowd thread 3', {projectId:'proj-gamma'}), thread('e2e-new', 'Made while away'), {kind:'project.updated', project:{id:'proj-alpha', title:'alpha two', workspaceRoot:'/tmp/e2e/one', createdAt:at, updatedAt:at, isScratch:false}}, {kind:'project.removed', projectId:'proj-beta'}]})
+      await drop(); got.told = await has('Made while away'); await post(baseUrl + '/e2e/rest')
+      const ask = (await asks()).at(-1); got.from = ask.afterSequence === 7 && ask.eventLogId === 'log-1' && ask.requestCompletionMarker === true
+      await cdp.screenshot('missed-list'); got.same = await same()
+      // The connection goes again in the middle of what was missed: the rest comes on the next one.
+      await list({as:'torn', changes:[thread('e2e-crowd-4', 'First of two'), thread('e2e-crowd-5', 'Second of two')]})
+      await drop(2); got.torn = await has('First of two') && await has('Second of two'); got.rest = (await asks()).at(-1).afterSequence === 16
+      // A server that does not know the number is asked once more, for everything. One that ignores it sends everything by itself.
+      for (const as of ['refuse', 'old']) {
+        await load(); await list({as, changes:[thread('e2e-new', 'Told by ' + as)]}); const before = (await asks()).length
+        await drop(); const told = await has('Told by ' + as); await pause(500); const all = (await asks()).slice(before)
+        got[as] = told && all.length === (as === 'old' ? 1 : 2) && all.filter(a => a.afterSequence === undefined).length === (as === 'old' ? 0 : 1)
+      }
+      // Another run of the server has another log.
+      await load(); await list({as:'', run:'log-2', changes:[thread('e2e-new', 'Told by the next one')]}); await drop(); got.anew = await has('Told by the next one')
+      await drop(); got.on = (await asks()).at(-1).eventLogId === 'log-2'
+      got.last = await same(); got.errors = await cdp.eval('window.bloodCodeErrors.length') === 0
+      return {ok:Object.values(got).every(v => v === true), ...got}
+    } finally { await post(baseUrl + '/e2e/rest'); await list(null); await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
+  // A clock that stood still for a minute, as in a tab nobody looks at, is no reason to connect again: the line is asked first, and one that died meanwhile
+  // is given up in seconds. After a sleep there is a new connection at once.
+  async quietLine(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}
+    const asks = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.subscribeShell').length
+    const sleep = ms => cdp.eval(`window.slept ??= (now => { Date.now = () => now() + slept; return 0 })(Date.now), slept += ${ms}, 0`)
+    const back = async (ms, most) => { await cdp.eval('window.back = 0'); await post(baseUrl + '/e2e/deaf'); await sleep(ms); const from = await cdp.eval('performance.now()'); return await waitFor('back > 0') && Math.round(await cdp.eval('back') - from) < most }
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor("!!document.querySelector('[data-slot=sidebar] [data-act=open]')")) return {ok:false, reason:'No list'}
+    await pause(1500); const before = await asks()
+    for (let i = 0; i < 3; i++) { await sleep(60000); await pause(1500) }
+    await pause(3500); got.kept = await asks() === before
+    await cdp.eval("bloodCode.event = (e => (...a) => { if (a[0] === 'conn-up') back = performance.now(); return e.apply(bloodCode, a) })(bloodCode.event), 0")
+    got.minute = await back(60000, 8000); await pause(1500); got.sleep = await back(3600000, 3000)
+    return {ok:Object.values(got).every(v => v === true), ...got}
   },
 
   // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
@@ -1405,6 +1520,40 @@ const SUITES = {
     } finally { await cdp.eval(`localStorage.removeItem('blood:sidebar')`).catch(() => {}); await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false}) }
   },
 
+  // When the list changes, a row slides from where it was if the reader can see any of its way, and rows far outside stand at their new place at once.
+  async listMotion(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], seen = []
+    // Motions stand still at their first moment until they are let go, so the place they begin at can be read.
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`window.held = []; const real = Element.prototype.animate; Element.prototype.animate = function (k, o) { const a = real.call(this, k, o); if (o?.duration === 150 && this.matches('ul[data-r=list] li')) { a.pause(); held.push(a) } return a }`})
+    const list = `document.querySelector('ul[data-r=list]')`, view = `${list}.closest('[data-slot=scroll-area-viewport]')`
+    // Each thread's row: where it is on the screen, and whether something moves it.
+    const look = () => cdp.eval(`(() => { const v = ${view}.getBoundingClientRect(); return {top:v.top, bottom:v.bottom, rows:Object.fromEntries([...${list}.querySelectorAll('[data-act=open]')].map(o => { const e = o.closest('li'), r = e.getBoundingClientRect(); return [o.dataset.id, {top:r.top, bottom:r.bottom, moves:e.getAnimations().some(a => held.includes(a))}] }))} })()`)
+    const rest = async () => { await cdp.eval(`held.splice(0).forEach(a => a.finish())`); await pause(80) }
+    const compare = (name, was, now, moved) => {
+      const half = (now.bottom - now.top) / 2; let slid = 0, far = 0
+      for (const [id, r] of Object.entries(now.rows)) {
+        const old = was.rows[id]; if (!old || id === moved) continue
+        if (r.bottom > now.top && r.top < now.bottom && Math.abs(r.top - old.top) > 1) bad.push(`${name}: ${id} jumps from ${old.top} to ${r.top}`)
+        if (r.moves) { slid++; if (r.top > now.bottom + half + 200 || r.bottom < now.top - half - 200) bad.push(`${name}: ${id} moves far outside`) } else if (Math.abs(r.top - old.top) > 1) far++
+      }
+      seen.push({name, slid, far}); if (!slid || !far) bad.push(`${name}: ${slid} slid, ${far} did not`)
+    }
+    await post(baseUrl + '/e2e/crowd?n=60')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor(`!!document.querySelector('[data-input=draft]')?.pen && ${view}.scrollHeight > ${view}.clientHeight * 3`)) return {ok:false, reason:'No long list'}
+      // The first thread that works brings a shelf with it, and then nothing slides.
+      await post(baseUrl + '/e2e/turn?id=e2e-crowd-1&on=1'); await waitFor(`!${list}.querySelector('[data-id=e2e-crowd-1]')`); await pause(700); await rest()
+      for (const [name, id, on, scroll] of [['starts in view', 'e2e-crowd-10', 1, 0], ['ends in view', 'e2e-crowd-10', 0, 0], ['starts in the middle', 'e2e-crowd-24', 1, 1200], ['ends in the middle', 'e2e-crowd-24', 0, 1200], ['starts above', 'e2e-crowd-10', 1, 1200]]) {
+        await cdp.eval(`${view}.scrollTop = ${scroll}`); await pause(100)
+        const was = await look(); await post(`${baseUrl}/e2e/turn?id=${id}&on=${on}`)
+        if (!await waitFor('held.length > 0')) { bad.push(name + ': nothing moves'); continue }
+        await pause(60); compare(name, was, await look(), id); await rest()
+      }
+      return {ok:!bad.length, bad:bad.slice(0, 8), seen}
+    } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await post(baseUrl + '/e2e/crowd?n=0'); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main') }
+  },
+
   // Every edge that can be dragged, with a real pointer: the main sidebar with its bounds, its handle and its double click, the right panel and the terminal drawer.
   async panelResize(cdp, baseUrl) {
     const {click:hit, waitFor, press, drag} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0]))
@@ -1544,7 +1693,7 @@ const SUITES = {
 const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
 for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
+const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
 const ALONE = new Set(['bootDrop'])

@@ -1,0 +1,102 @@
+/// How far the list of a machine was heard. A new connection asks only for what came after, as T3 Code's client does, and the server sends the
+/// whole list by itself when too much was missed or when it does not know the number.
+/// `seq` says that everything up to it is in the list. Whatever puts that in doubt makes it 0, and the next connection brings the whole list.
+namespace blood_code
+
+pub struct Reach {
+    /// The number, the machine and the log of events it is from, and when the whole list came.
+    seq: i64, of: str, log: str, at: i64
+    /// Only what was missed was asked for, and the server has not said yet that this was all of it.
+    missed: bool
+    /// Something that came is being taken in. It stays so when that breaks off.
+    open: bool
+    /// Changes that were sent and have no good answer. The list may show them although the server never heard of them.
+    sent: Vec<u64>
+}
+
+/// `Up` when all that was missed is here, and `Whole` when the whole list has to be asked for after all.
+@derive(Copy, Eq)
+pub enum Caught { On, Up, Whole }
+
+/// T3 Code goes on from a list for twelve hours.
+priv const REACH_LAST: i64 = 43200000
+
+pub fn Reach.new() -> Reach { Reach { seq: 0, of: "", log: "", at: 0, missed: false, open: false, sent: [] } }
+
+/// Called before anything that came is read, and `taken` when all of it was.
+pub fn Reach.takes(mut r: Reach) { if r.open { r.seq = 0 }; r.open = true }
+pub fn Reach.taken(mut r: Reach) { r.open = false }
+
+/// What asks machine `of` for its list on a new connection.
+pub fn Reach.ask(mut r: Reach, of: str, now: i64) -> str {
+    if r.open || !r.sent.is_empty() || r.of != of || now < r.at || now - r.at >= REACH_LAST { r.seq = 0 }
+    r.open = false
+    r.sent = []
+    r.missed = r.seq > 0
+    if !r.missed { return LIST_ASK }
+    "{\"afterSequence\":${r.seq},\"eventLogId\":${quote(r.log)},\"requestCompletionMarker\":true,${after_prefix(LIST_ASK, "{")}"
+}
+
+/// The same when the server did not go on from there. It is not asked to a second time.
+pub fn Reach.again(mut r: Reach) -> str { r.seq = 0; r.missed = false; LIST_ASK }
+
+/// The whole list came. A server that does not name its log cannot tell whether a number is its own.
+pub fn Reach.whole(mut r: Reach, snap: std.json.Cursor, of: str, now: i64) fails { std.json.Bad } {
+    let seq: i64 = 0
+    let log = ""
+    let all = snap
+    while all.next_field()? is .Some(e) {
+        match std.text.from_utf8_lossy(e.key_raw) { "snapshotSequence" => { seq = e.value.as_i64()? }, "eventLogId" => { log = e.value.as_str()? }, _ => {} }
+    }
+    r.seq = if log.is_empty() { 0 } else { seq }
+    r.log = log
+    r.of = of.clone()
+    r.at = now
+    r.missed = false
+}
+
+/// `v` was taken into the list.
+pub fn Reach.heard(mut r: Reach, v: std.json.Cursor) -> Caught fails { std.json.Bad } {
+    let kind = v.str_or("kind", "")?
+    if kind == "snapshot" { return .On }
+    let end = kind == "synchronized"
+    let was = r.missed
+    if end {
+        // Another log is a server that began anew, perhaps a newer one that says more about a thread.
+        let log = v.str_or("eventLogId", "")?
+        if was && !log.is_empty() && log != r.log { return .Whole }
+        r.missed = false
+    }
+    let n = v.i64_or(if end { "throughSequence" } else { "sequence" }, 0)?
+    if r.seq > 0 && n > r.seq { r.seq = n }
+    if end && was { .Up } else { .On }
+}
+
+/// Request `id` changes something on the server.
+pub fn Reach.sends(mut r: Reach, id: u64, tag: str) { if tag == "orchestration.dispatchCommand" || tag == "projects.mutate" { r.sent.push(id) } }
+
+/// A request ended. One that was refused may still be shown as done.
+pub fn Reach.answered(mut r: Reach, of: str, exit: std.json.Cursor) fails { std.json.Bad } {
+    if r.sent.is_empty() || exit.str_or("_tag", "")? != "Success" { return }
+    let id = of.parse_u64() ?? 0
+    r.sent.retain { n => n != id }
+}
+
+/// The whole list, on the connection that is there.
+pub fn App.list_again(mut s: App) {
+    let ask = s.connect.list.again()
+    s.shell = s.request("orchestration.subscribeShell", ask)
+}
+
+/// What was missed says nothing of the threads that were left out, so they are counted again.
+pub fn App.list_caught(mut s: App) {
+    if s.window.cut > 0 { let ask = s.window.count_ask(); let _ = s.ask("window:count:${s.window.cut_text}", "orchestration.getOlderSettledThreads", ask) }
+}
+
+/// The same for a machine that is not in use.
+pub fn App.far_caught(mut s: App, k: u64) {
+    let id = s.fleet.links[k].id.clone()
+    s.fleet.links[k].tries = 0
+    if s.fleet.links[k].window.cut > 0 { let ask = s.fleet.links[k].window.count_ask(); s.fleet_ask(k, "count:$id\t${s.fleet.links[k].window.cut_text}", "orchestration.getOlderSettledThreads", ask) }
+    s.seek_joins(id)
+}

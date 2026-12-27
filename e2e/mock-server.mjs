@@ -4,6 +4,7 @@
 // Never touches :3773 or ~/.t3/userdata.
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { inScene, SCENES } from './scenes.mjs'
 import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
 
 const args = process.argv.slice(2)
@@ -68,14 +69,37 @@ const THREADS = [
 ]
 
 // A list that is longer than its place, a turn that failed, and files on the first message, each asked for by the suite that needs it.
-let crowd = 0, low = false, fault = null, files = []
+let crowd = 0, low = false, busy = false, fault = null, files = []
+// One of the conversations of scenes.mjs in place of the short one.
+let scene = ''
 // Groups by thread, for the suite that asks for them. They stay through a reload, as on a real server.
 let groups = null
 const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
 const sockets = new Set()
+// The list as a real server keeps it, for the suite that asks for it: each change has a number, and a client that says how far it heard gets only the rest.
+// `as` is how the next lists are asked for: '' as a real server, 'refuse' does not know the number, 'old' ignores it, 'torn' goes away in the middle.
+let ledger = null
+function change(e) {
+  const l = ledger, into = (all, one) => { const i = all.findIndex(x => x.id === one.id); if (i < 0) all.push(one); else all[i] = one }
+  if (e.kind === 'project.updated') into(l.projects, e.project); else if (e.kind === 'project.removed') l.projects = l.projects.filter(p => p.id !== e.projectId)
+  else if (e.kind === 'thread.updated') into(l.threads, e.thread); else if (e.kind === 'thread.removed') l.threads = l.threads.filter(t => t.id !== e.threadId)
+  l.log.push({ ...e, sequence: ++l.seq })
+}
+function sayList(ws, id, ask) {
+  const l = ledger, from = ask.afterSequence, whole = [{ kind: 'snapshot', snapshot: { projects: l.projects, threads: l.threads, snapshotSequence: l.seq, eventLogId: l.run } }]
+  if (from === undefined || l.as === 'old') return sendJson(ws, chunk(id, whole))
+  if (l.as === 'refuse') return sendJson(ws, failExit(id, 'Expected no afterSequence'))
+  const end = { kind: 'synchronized', throughSequence: l.seq }
+  if (ask.eventLogId !== l.run || from > l.seq) return sendJson(ws, chunk(id, [...whole, end]))
+  const rest = l.log.filter(e => e.sequence > from)
+  if (l.as === 'torn') { l.as = ''; sendJson(ws, chunk(id, rest.slice(0, 1))); setTimeout(() => ws.close(), 60); return }
+  sendJson(ws, chunk(id, [...rest, end]))
+  // Which repository each project is comes behind every list.
+  sendJson(ws, chunk(id, [{ kind: 'snapshot', resolvedRepositoryIdentityRoots: [], snapshot: { projects: l.projects, threads: [], snapshotSequence: l.seq, eventLogId: l.run } }]))
+}
 // Methods that get no answer, as when the connection goes while one is on its way.
 let mute = [], reads = false
-const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
+const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z', ...(busy ? { status: 'running', activeRunId: `run-crowd-${i}`, latestRunStartedAt: new Date(Date.now() - 90000 * (i + 1)).toISOString() } : {}) }))
 // Threads that a first message made: the turn runs until /e2e/finish.
 const launched = new Map()
 function launchedProjection({ thread, text }) {
@@ -98,13 +122,13 @@ let said = 1
 // Scoped to the isolated mock. Always restore the ordinary thread after this suite.
 let activity = ''
 function activitySnapshot() {
-  const projection = makeMainProjection()
+  const projection = scene ? inScene(scene, makeMainProjection()) : makeMainProjection()
   if (files.length) projection.turnItems[0].attachments = files.map((name, i) => ({ type: 'file', id: `file-${i}`, name, mimeType: 'application/octet-stream', sizeBytes: 2048 }))
   if (fault) {
     Object.assign(projection.runs[0], { id: fault.run, status: 'failed' })
     projection.thread = { ...THREADS[0], status: 'failed', latestRunId: fault.run }
     for (const item of projection.turnItems) item.runId = fault.run
-    projection.turnItems.push({ id: 'item-error-' + fault.run, threadId: THREAD_MAIN, runId: fault.run, ordinal: 30, type: 'error', status: 'failed', completedAt: NOW, createdAt: NOW, updatedAt: NOW, failure: { class: fault.class, code: fault.code, message: fault.message } })
+    projection.turnItems.push({ id: 'item-error-' + fault.run, threadId: THREAD_MAIN, runId: fault.run, ordinal: 1000, type: 'error', status: 'failed', completedAt: NOW, createdAt: NOW, updatedAt: NOW, failure: { class: fault.class, code: fault.code, message: fault.message } })
   }
   if (!activity) return projection
   const startedAt = new Date(Date.now() - 76000).toISOString()
@@ -112,7 +136,7 @@ function activitySnapshot() {
   projection.thread = thread
   projection.subagents = []
   Object.assign(projection.runs[0], {startedAt, completedAt:null, status:'running'})
-  const next = {id:'request-1', ordinal:12, threadId:thread.id, runId:thread.activeRunId, startedAt}
+  const next = {id:'request-1', ordinal:1000, threadId:thread.id, runId:thread.activeRunId, startedAt}
   if (activity === 'working') {
     projection.turnItems.push({...next, type:'command_execution', input:'bun test --filter login', status:'running'})
     return projection
@@ -188,12 +212,27 @@ const server = Bun.serve({
       activity = view
       return Response.json({ok:true})
     }
-    if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; busy = u.searchParams.get('run') === '1'; return Response.json({ ok: true }) }
+    // A turn of a thread in the crowd starts, or ends, which moves its row.
+    if (u.pathname === '/e2e/turn' && req.method === 'POST') {
+      const at = new Date().toISOString(), on = u.searchParams.get('on') === '1', of = crowdThreads().find(t => t.id === u.searchParams.get('id')), thread = { ...of, status: on ? 'running' : 'completed', activeRunId: on ? 'run-' + of.id : null, updatedAt: at, latestRunStartedAt: at, latestRunRequestedAt: at }
+      for (const ws of sockets) if (ws.data.shellId) sendJson(ws, chunk(ws.data.shellId, [{ kind: 'thread.updated', thread }]))
+      return Response.json({ ok: true })
+    }
     if (u.pathname === '/e2e/groups' && req.method === 'POST') return req.json().then(all => { groups = all; return Response.json({ ok: true }) })
+    // Turns that list on, says how the next one is answered, and changes it without a word to anyone; null turns it off.
+    if (u.pathname === '/e2e/list' && req.method === 'POST') return req.json().then(o => {
+      if (!o) ledger = null
+      else { ledger ??= { projects: [...PROJECTS], threads: [...THREADS, ...crowdThreads()], seq: 7, run: 'log-1', log: [], as: '' }; for (const e of o.changes ?? []) change(e); if (o.as !== undefined) ledger.as = o.as; if (o.run) { ledger.run = o.run; ledger.log = [] } }
+      return Response.json({ ok: true, seq: ledger?.seq })
+    })
     if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
+    // The sockets that are open now stay open and nothing answers on them any more, as when the line died.
+    if (u.pathname === '/e2e/deaf' && req.method === 'POST') { for (const ws of sockets) ws.data.deaf = true; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
+    if (u.pathname === '/e2e/scene' && req.method === 'POST') { const is = u.searchParams.get('is') ?? ''; if (is && !SCENES[is]) return new Response(null, { status: 400 }); scene = is; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/finish' && req.method === 'POST') {
       for (const [id, one] of launched) { one.thread = { ...one.thread, status: 'completed', activeRunId: null, updatedAt: low ? one.thread.updatedAt : new Date().toISOString() }; tellThread(id) }
@@ -235,6 +274,7 @@ const server = Bun.serve({
     open(ws) { sockets.add(ws) },
     close(ws) { sockets.delete(ws) },
     message(ws, raw) {
+      if (ws.data.deaf) return
       let msg
       try { msg = JSON.parse(String(raw)) } catch { return }
       if (msg._tag === 'Ping') { sendJson(ws, { _tag: 'Pong' }); return }
@@ -259,7 +299,8 @@ const server = Bun.serve({
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
+          if (ledger) return sayList(ws, id, payload)
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1), ...crowdThreads().map(grouped)] : [...THREADS, ...crowdThreads(), ...(SCENES[scene]?.threads?.(THREADS[0]) ?? [])].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
@@ -354,6 +395,20 @@ const server = Bun.serve({
               { kind: 'worktree', path: '/tmp/e2e/two', outcome: 'kept', reason: 'Has changes', bytes: null, files: null },
             ],
           }]))
+          return
+        // The machine: a little more or less at every question, as on a real one.
+        case 'server.getHostResources': {
+          const n = rpcLog.filter(r => r.tag === tag).length
+          sendJson(ws, okExit(id, { sampledAt: new Date().toISOString(), cpuUtilization: .2 + .1 * (n % 4), cpuCount: 12, totalMemoryBytes: 32 * 2 ** 30, availableMemoryBytes: (14 - n % 3) * 2 ** 30, diskTotalBytes: 500 * 2 ** 30, diskFreeBytes: 120 * 2 ** 30, disks: [] }))
+          return
+        }
+        case 'subscribeResourceTelemetry': {
+          const run = (pid, name, gb) => ({ identity: { pid, startTimeMs: 1 }, name, command: name, category: 'agent', cpuPercent: 1, residentBytes: gb * 2 ** 30 })
+          sendJson(ws, chunk(id, [{ readAt: NOW, sampleIntervalMs: 1000, processes: [run(1, 'node', 1), run(2, 'claude', 2), run(3, 'claude', 1.5), run(4, 'codex', .5)], groups: { allT3: { processCount: 4, currentCpuPercent: 4, currentRssBytes: 5 * 2 ** 30 } } }]))
+          return
+        }
+        case 'subscribeDiscoveredLocalServers':
+          sendJson(ws, chunk(id, [{ servers: [{ host: 'localhost', port: 5733, url: 'http://localhost:5733', processName: 'node', pid: 1, terminal: null }], scannedAt: NOW }]))
           return
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))

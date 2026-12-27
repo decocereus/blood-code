@@ -1,0 +1,110 @@
+namespace blood_code
+
+const HOST_SAMPLE: str = "{\"cpuUtilization\":0.07,\"cpuCount\":12,\"availableMemoryBytes\":11274289152,\"totalMemoryBytes\":27702525952,\"diskFreeBytes\":108447924224,\"diskTotalBytes\":536870912000}"
+const RUNS_SAMPLE: str = "{\"processes\":[{\"identity\":{\"pid\":1,\"startTimeMs\":1},\"name\":\"node\",\"residentBytes\":1073741824},{\"identity\":{\"pid\":2,\"startTimeMs\":1},\"name\":\"claude\",\"residentBytes\":2147483648},{\"identity\":{\"pid\":3,\"startTimeMs\":1},\"name\":\"node\",\"residentBytes\":2147483648}],\"groups\":{\"allT3\":{\"processCount\":3,\"currentCpuPercent\":4.5,\"currentRssBytes\":6442450944}}}"
+
+priv fn mach_id(s: App, what: str) -> str { for (n, w) in s.fleet.links[0].asks.entries() { if w == what { return n.clone() } }; "" }
+priv fn far_told_ok(mut s: App, what: str, value: str) fails { std.json.Bad } { let id = mach_id(s, what); far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}")? }
+priv fn far_told_no(mut s: App, what: str) fails { std.json.Bad } { let id = mach_id(s, what); far_says(mut s, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[]}}")? }
+priv fn mach_part(s: App, name: str) -> str { let parts: Vec<(str, str)> = []; s.mach_parts(mut parts); for (n, h) in parts { if n == name { return h.clone() } }; "" }
+priv fn second(mut s: App) { s.tick(s.now + 1000, 0); s.render() }
+
+test "machines stand at the end with their agents, and nobody is asked while the group is closed" {
+    let s = pair_of("${far_thread("a", FAR_RUN)},${far_thread("b", FAR_RUN)}")?
+    let page = s.v_fleet()
+    s.event("fleet-fold", MACHINES, "")
+    second(mut s)
+    let _ = drain(mut s)
+    for _i in 0..12 { second(mut s) }
+    assert (page.rfind(">Machines<") ?? 0) > (page.find("Far b") ?? page.len())
+    assert page.contains(">One (a)<") || page.contains(">One<")
+    assert page.contains("2 agents")
+    let said = drain(mut s)
+    assert !said.contains("getHostResources") && !said.contains("subscribeResourceTelemetry")
+}
+
+test "how hard a machine works is on its line, asked every five seconds, one question at a time, and no longer once the group is closed" {
+    let s = pair_of(far_thread("a", FAR_RUN))?
+    second(mut s)
+    let first = mach_id(s, "up:load:host:m2")
+    assert !first.is_empty()
+    for _i in 0..5 { second(mut s) }
+    assert mach_id(s, "up:load:host:m2") == first
+    far_told_ok(mut s, "up:load:host:m2", HOST_SAMPLE)?
+    let now = mach_part(s, "fl:m2")
+    assert mach_part(s, "fm:m2").is_empty() && now.contains("7%") && now.contains("15.3 of 25.8 GB") && now.contains("101 GB free")
+    let at = s.now
+    while mach_id(s, "up:load:host:m2").is_empty() && s.now - at < 9000 { second(mut s) }
+    assert !mach_id(s, "up:load:host:m2").is_empty()
+    far_told_ok(mut s, "up:load:host:m2", HOST_SAMPLE)?
+    s.event("fleet-fold", MACHINES, "")
+    for _i in 0..8 { second(mut s) }
+    assert mach_id(s, "up:load:host:m2").is_empty()
+}
+
+test "what runs on a machine is told while it is open, and ends with the page" {
+    let s = pair_of(far_thread("a", FAR_RUN))?
+    s.event("fleet-fold", "machine:m2", "")
+    let id = mach_id(s, "up:load:runs:m2")
+    far_says(mut s, chunk(id, RUNS_SAMPLE))?
+    let ports = mach_id(s, "up:load:ports:m2")
+    far_says(mut s, chunk(ports, "{\"servers\":[{\"host\":\"h\",\"port\":5733,\"url\":\"u\",\"processName\":\"node\",\"pid\":1,\"terminal\":null}]}"))?
+    let now = mach_part(s, "fm:m2")
+    assert now.contains("T3 Code and its agents") && now.contains("6.00 GB") && now.contains("node × 2") && now.contains("Server on port 5733")
+    let _ = drain(mut s)
+    s.event("fleet-toggle", "", "")
+    second(mut s)
+    let said = drain(mut s)
+    assert said.contains("\"_tag\":\"Interrupt\",\"requestId\":\"$id\"") && said.contains("\"_tag\":\"Interrupt\",\"requestId\":\"$ports\"")
+    assert mach_id(s, "up:load:runs:m2").is_empty() && mach_id(s, "up:load:ports:m2").is_empty()
+}
+
+test "the machine in use tells what runs on it over its own connection, and that ends too" {
+    let s = pair_of(far_thread("a", FAR_RUN))?
+    s.event("fleet-fold", "machine:m1", "")
+    assert [w.clone() for w in s.kit.asks.values()].contains("fleet:up:load:runs:m1")
+    s.event("fleet-fold", "machine:m1", "")
+    assert ![w.clone() for w in s.kit.asks.values()].contains("fleet:up:load:runs:m1")
+}
+
+test "a machine that refuses says so and is not asked again until the page is opened anew" {
+    let s = pair_of(far_thread("a", FAR_RUN))?
+    second(mut s)
+    far_told_no(mut s, "up:load:host:m2")?
+    for _i in 0..12 { second(mut s) }
+    assert mach_id(s, "up:load:host:m2").is_empty()
+    assert mach_part(s, "fl:m2").contains("does not say how hard it works")
+    s.event("fleet-toggle", "", "")
+    s.event("fleet-toggle", "", "")
+    second(mut s)
+    assert !mach_id(s, "up:load:host:m2").is_empty()
+}
+
+test "trouble stands on the line, and on the group when that is folded" {
+    let s = pair_of(far_thread("a", FAR_RUN))?
+    s.load.strains.insert("m2", "{\"memory\":\"severe\",\"disk\":\"ok\",\"cpu\":\"ok\",\"io\":\"ok\"}")
+    assert s.v_stations().contains("f-need\">Low on memory")
+    s.event("fleet-fold", MACHINES, "")
+    assert s.v_stations().contains(": Low on memory")
+    s.event("fleet-gone", "m2", "")
+    assert s.v_stations().contains(": Does not answer")
+    s.event("fleet-fold", MACHINES, "")
+    s.event("fleet-fold", "machine:m2", "")
+    assert mach_part(s, "fl:m2").is_empty() && mach_part(s, "fm:m2").contains("with 1 agent working. It is tried again by itself.")
+}
+
+test "numbers no machine has do not stop the page" {
+    let huge = "9223372036854775807"
+    let r = read_running("{\"processes\":[{\"name\":\"a\",\"residentBytes\":$huge},{\"name\":\"a\",\"residentBytes\":$huge},{\"name\":\"b\",\"residentBytes\":-5}],\"groups\":{\"allT3\":{\"currentRssBytes\":$huge}}}")?
+    assert r.names.len() == 1 && r.names[0].1 == 2 && !bytes_said(r.bytes).is_empty()
+    assert read_ports("{\"servers\":[{\"port\":90},{\"port\":80,\"processName\":null},{\"port\":80},{}]}") == [(80, ""), (90, "")]
+}
+
+test "usage is counted only while it is open" {
+    let s = pair_of("")?
+    second(mut s)
+    assert s.v_usage_fold().contains("aria-expanded=\"false\"") && s.pages.settings.stream == 0
+    s.event("fleet-usage", "", "")
+    second(mut s)
+    assert s.v_usage_fold().contains("aria-expanded=\"true\"") && s.pages.settings.stream > 0
+}

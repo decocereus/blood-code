@@ -559,3 +559,242 @@ test "popout cross-machine save, stale peer queue isolation, and question during
     let pop_only = drain(mut s8)
     assert pop_only.contains("pop-box") && pop_only.contains("NOTES ONLY")
 }
+
+// Links are read once and ranges walked once. What follows is how both were found before: every range asked for every letter, every message read each time.
+
+priv fn tlink_slow_end(ranges: Vec<(u64, u64)>, pos: u64) -> u64 {
+    for (s, e) in ranges { if pos >= s && pos < e { return e } }
+    pos
+}
+
+priv fn tlink_slow_ranges(text: str) -> Vec<(u64, u64)> {
+    let out = markdown_block_ranges(text)
+    let n = text.len()
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < n {
+        let skip = tlink_slow_end(out, i)
+        if skip > i { i = skip; continue }
+        let c = b[i]
+        if c == '\\' && i + 1 < n && b[i + 1] >= 33u8 && b[i + 1] <= 126u8 { i += 2; continue }
+        if c == '`' {
+            let ticks: u64 = 0
+            while i + ticks < n && b[i + ticks] == '`' { ticks += 1 }
+            let j = i + ticks
+            let found_end: u64 = 0
+            while j < n {
+                if tlink_slow_end(out, j) > j { break }
+                if b[j] == '\n' {
+                    let k = j + 1
+                    while k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
+                    if k < n && b[k] == '\n' { break }
+                    j += 1
+                } else if b[j] == '`' {
+                    let run: u64 = 0
+                    while j + run < n && b[j + run] == '`' { run += 1 }
+                    j += run
+                    if run == ticks { found_end = j; break }
+                } else { j += 1 }
+            }
+            if found_end > 0 { out.push((i, found_end)); i = found_end } else { i += ticks }
+            continue
+        }
+        if c == '<' && i + 2 < n && ((b[i + 1] >= 'a' && b[i + 1] <= 'z') || (b[i + 1] >= 'A' && b[i + 1] <= 'Z')) {
+            let k = i + 1
+            while k < n && ((b[k] >= 'a' && b[k] <= 'z') || (b[k] >= 'A' && b[k] <= 'Z') || (b[k] >= '0' && b[k] <= '9') || b[k] == '-') { k += 1 }
+            if k < n && (b[k] == ' ' || b[k] == '\t' || b[k] == '\n' || b[k] == '\r') {
+                let q: u8 = 0u8
+                let j = k
+                let closed = false
+                while j < n {
+                    let ch = b[j]
+                    if q != 0u8 { if ch == q { q = 0u8 } }
+                    else if ch == '"' || ch == '\'' { q = ch }
+                    else if ch == '>' { closed = true; j += 1; break }
+                    else if ch == '<' { break }
+                    j += 1
+                }
+                if closed { out.push((i, j)); i = j; continue }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn tlink_slow_links(text: str, origin: str) -> Vec<ParsedThreadLink> {
+    let links: Vec<ParsedThreadLink> = []
+    let excluded = tlink_slow_ranges(text)
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let skip = tlink_slow_end(excluded, at)
+        if skip > at { at = skip; continue }
+        let hit = next_thread_url(text, origin, at)
+        if hit >= n { break }
+        if tlink_slow_end(excluded, hit) > hit { at = tlink_slow_end(excluded, hit); continue }
+        let end = hit
+        while end < n && !is_url_stop(text.byte(end)) && text.byte(end) != ')' && tlink_slow_end(excluded, end) == end { end += 1 }
+        while end > hit && is_trailing_punct(text.byte(end - 1)) { end -= 1 }
+        if parse_thread_href(text[hit..end].clone(), origin) is .Some(link) { links.push(move link) }
+        at = if end > hit { end } else { hit + 1 }
+    }
+    links
+}
+
+priv fn tlink_shown(links: Vec<ParsedThreadLink>) -> str { joined(["${l.env} ${l.thread} ${l.hosted}" for l in links], "|") }
+
+/// A reply of code, quotes, lists, tags and links in any order, each of them possibly left open.
+priv fn tlink_reply(mut d: Dice, most: u64) -> str {
+    let bits = [b.clone() for b in "\n\u{1}\n\n\u{1}```\n\u{1}```ts\n\u{1}~~~\n\u{1}````\n\u{1}`\u{1}`\u{1}``\u{1}> \u{1}\n> \u{1}\n- \u{1}\n1. \u{1}\n    \u{1}\t\u{1}<a href=\"\u{1}\">\u{1}<b>\u{1}<div \u{1}>\u{1}'\u{1}\\\u{1}[\u{1}](\u{1})\u{1}\n[ref]: \u{1}\r\u{1}\r\n\u{1} \u{1}é\u{1}日\u{1}🩸\u{1}word \u{1}t3-thread://v1/t-1\u{1}t3-thread://v2/env-far/t%3A2\u{1}https://app.t3.codes/threads/env-local/t-3\u{1}http://127.0.0.1:3909/env-local/t-4\u{1}[Thread](t3-thread://v1/t-5)\u{1}[a [b](t3-thread://v1/t-6)](t3-thread://v1/t-7)\u{1}<t3-thread://v1/t-8>".split("\u{1}")]
+    let t = ""
+    for _ in 0..d.roll(most) + 1 { t.push(bits[d.roll(bits.len())]) }
+    t
+}
+
+test "any: the ranges and links of a message are those found by asking every range for every letter" (seed: u64) {
+    let d = Dice { n: seed * 6700417 + 90001 }
+    let origin = "http://127.0.0.1:3909"
+    for _ in 0..6 {
+        let whole = tlink_reply(mut d, 50)
+        // The whole of it, and what had arrived of it at five moments.
+        for part in 0..6 {
+            let text: str = if part == 0 { whole.clone() } else { whole[0..whole.floor_char_boundary(d.roll(whole.len() + 1))].clone() }
+            let (slow, fast) = (tlink_slow_ranges(text), markdown_excluded_ranges(text))
+            for k in 0..fast.len() { assert fast[k].0 < fast[k].1 && (k == 0 || fast[k - 1].1 <= fast[k].0) }
+            for i in 0..text.len() + 1 { assert (tlink_slow_end(slow, i) > i) == in_ranges(fast, i) }
+            assert tlink_shown(thread_links_read(text, origin)) == tlink_shown(tlink_slow_links(text, origin))
+        }
+    }
+}
+
+priv fn tlink_read(t: str) -> str { tlink_shown(thread_links_read(t, "")) }
+
+test "thread links are read at both ends of a message, beside letters of many bytes, and never in code" {
+    assert tlink_read("t3-thread://v1/a and é日 t3-thread://v1/b") == " a false| b false"
+    assert tlink_read("日t3-thread://v1/a") == " a false"
+    assert tlink_read("`t3-thread://v1/a` t3-thread://v1/b\n```\nt3-thread://v1/c\n```\n[D](t3-thread://v1/d)") == " b false| d false"
+    // The fence is open while the reply still arrives, and its end shows what follows.
+    assert tlink_read("```\nx\nt3-thread://v1/a") == ""
+    assert tlink_read("```\nx\n```\nt3-thread://v1/a") == " a false"
+    // A tag that begins before a block and ends in it.
+    assert tlink_read("<a title=\"\n```\n\">t3-thread://v1/a\n```\nt3-thread://v1/b") == " b false"
+}
+
+priv fn tlink_item(id: str, order: i64, text: str) -> Item { Item { id: id.clone(), run: "r1", kind: "assistant_message", title: "", text: text.clone(), input: "", output: "", status: "completed", request: "", live: false, order, at: 0, end: 0, drawn: 0 } }
+
+/// What was asked for with this look at the messages.
+priv fn tlink_asked(mut s: App) -> str {
+    let had = s.talk.names.tasked.len()
+    s.thread_links_want()
+    joined([s.talk.names.tasked[i].clone() for i in had..s.talk.names.tasked.len()], " ")
+}
+
+/// What a look that reads every message anew would ask for.
+priv fn tlink_slow_asks(s: App) -> str {
+    if s.lost || s.shell == 0 { return "" }
+    let out: Vec<str> = []
+    for it in s.items {
+        for link in tlink_slow_links(it.text, s.thread_link_origin()) {
+            let (loaded, env, tid, title, _, missing) = s.resolve_thread_link(link)
+            if loaded || !title.is_empty() || missing || !s.env_saved(env) { continue }
+            let key = "$env/$tid"
+            if out.contains(key) || s.talk.names.tasked.contains(key) || s.talk.names.tmeta.contains(key) { continue }
+            if s.talk.names.tmeta_fail.get_view(key) is .Some(f) { if f.0 >= 3 || s.now < f.1 { continue } }
+            let k = if s.is_here(env) { 0u64 } else { s.link_of(s.host_for_env(env)) }
+            if s.is_here(env) || (k != std.u64.MAX && s.fleet.links[k].tie == .Up) { out.push(key) }
+        }
+    }
+    joined(out, " ")
+}
+
+test "any: whatever happens to a thread, the titles asked for are those a new look at every message would ask for" (seed: u64) {
+    let d = Dice { n: seed * 6700417 + 90002 }
+    let s = tlink_app()
+    s.now = 100000
+    tlink_far(mut s, "RemoteBox", "Remote Shared Thread")
+    for step in 0..40 {
+        let i = d.roll(s.items.len() + 1)
+        let what = d.roll(13)
+        if what < 3 || s.items.is_empty() { s.items.push(tlink_item("m-$step", 1000 + step.to_i64(), tlink_reply(mut d, 12))) }
+        else if what == 3 { s.items_join([tlink_item("o-$step", 1000 - step.to_i64(), tlink_reply(mut d, 12))]) }
+        else if what == 4 && i < s.items.len() { s.items[i].text.push(tlink_reply(mut d, 4)) }
+        else if what == 5 && i < s.items.len() { s.items[i].text = s.items[i].text.replace("t-1", "t-9").replace("t%3A2", "t-far") }
+        else if what == 6 && i < s.items.len() { let _ = s.items.remove(i) ?? tlink_item("", 0, "") }
+        else if what == 7 { s.items = [] }
+        else if what == 8 { s.now += 2500 }
+        else if what == 9 && !s.talk.names.tasked.is_empty() {
+            let key = s.talk.names.tasked[d.roll(s.talk.names.tasked.len())].clone()
+            let cut = key.find("/") ?? 0
+            let id: str = key[cut + 1..key.len()].clone()
+            let ok = d.roll(2) == 0
+            s.thread_links_heard("${key[0..cut]}\t$id", if ok && d.roll(2) == 0 { "{\"$id\":{\"title\":\"Told\",\"projectId\":\"p1\"}}" } else { "{}" }, ok)
+        }
+        else if what == 10 { s.fleet.links[0].tie = if s.fleet.links[0].tie == .Up { .Off } else { .Up }; s.thread_links_drop_env("env-far") }
+        else if what == 11 { s.lost = !s.lost; if !s.lost { s.talk.names.tasked = []; s.talk.names.tmeta_fail = Map.new() } }
+        else if what == 12 { s.talk.base = if s.talk.base.contains("3909") { "http://127.0.0.1:4000" } else { "http://127.0.0.1:3909" } }
+        let want = tlink_slow_asks(s)
+        assert tlink_asked(mut s) == want
+    }
+}
+
+priv fn tlink_see(id: str) -> str { "See t3-thread://v2/env-local/$id" }
+
+test "a title is asked for again after a lost connection, a refusal, an edit, older turns, a return to the thread and on another machine" {
+    let s = tlink_app()
+    s.now = 100000
+    s.items = [tlink_item("m1", 10, tlink_see("t-a"))]
+    assert tlink_asked(mut s) == "env-local/t-a"
+    assert tlink_asked(mut s) == ""
+    // Refused: not at once, but after its time.
+    s.thread_links_heard("env-local\tt-a", "", false)
+    assert tlink_asked(mut s) == ""
+    s.now += 2000
+    assert tlink_asked(mut s) == "env-local/t-a"
+    // A new connection asks for everything again, by itself.
+    s.start("n")
+    assert s.talk.names.tasked == ["env-local/t-a"]
+    // An edit of the same length.
+    s.items[0].text = tlink_see("t-b")
+    assert tlink_asked(mut s) == "env-local/t-b"
+    // Older turns come before what is here.
+    s.items_join([tlink_item("m0", 1, tlink_see("t-old"))])
+    assert tlink_asked(mut s) == "env-local/t-old"
+    // Another thread, and back: what is not answered is known to be asked for, and what was refused is asked for again.
+    let kept = s.items.clone()
+    s.items = [tlink_item("x1", 1, tlink_see("t-else"))]
+    assert tlink_asked(mut s) == "env-local/t-else"
+    s.thread_links_heard("env-local\tt-old", "", false)
+    s.now += 2000
+    s.items = move kept
+    assert tlink_asked(mut s) == "env-local/t-old"
+    // A thread of the list needs no question, until it leaves the list.
+    s.items = [tlink_item("m2", 11, tlink_see("t-main"))]
+    assert tlink_asked(mut s) == ""
+    s.threads.retain { t => t.id != "t-main" }
+    assert tlink_asked(mut s) == "env-local/t-main"
+    // On another machine: once it is reached, and again after it was away.
+    s.items = [tlink_item("m3", 12, "See https://app.t3.codes/threads/env-far/t-there")]
+    assert tlink_asked(mut s) == ""
+    tlink_far(mut s, "RemoteBox", "Remote Shared Thread")
+    assert tlink_asked(mut s) == "env-far/t-there"
+    s.thread_links_drop_env("env-far")
+    assert tlink_asked(mut s) == "env-far/t-there"
+}
+
+test "a message whose text did not change is not read again" {
+    let s = tlink_app()
+    s.items = [tlink_item("m1", 1, "See t3-thread://v1/t-a"), tlink_item("m2", 2, "No link"), tlink_item("m3", 3, "See t3-thread://v1/t-b")]
+    s.thread_links_want()
+    assert s.talk.names.read.len() == 2
+    // What was read is used as it is: without its link nothing of this message is asked for.
+    s.talk.names.tasked = []
+    s.talk.names.read[0].links = []
+    assert tlink_asked(mut s) == "env-local/t-b"
+    s.talk.names.tasked = []
+    s.items[0].text.push(" and more")
+    assert tlink_asked(mut s) == "env-local/t-a env-local/t-b"
+    s.items = []
+    s.thread_links_want()
+    assert s.talk.names.read.is_empty()
+}
