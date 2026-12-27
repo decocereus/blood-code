@@ -1,0 +1,170 @@
+/// Long code blocks. Their lines stand in pieces, so that a line that comes lays out one piece in the browser and not the whole code,
+/// and while a reply writes such a block only its last piece is read, coloured and compared again.
+namespace blood_code
+
+/// How many lines a piece has.
+pub const PIECE: u64 = 64
+
+/// Coloured lines of code in pieces. The first piece is nothing but its lines, so a short block has no other element than before and a
+/// block that gets long keeps those it has. With `first` the lines are the first of the code. The line end stays in the piece it ends:
+/// at the end of a block it adds no line, and the text of the code is what was written.
+pub fn in_pieces(lines: str, first: bool) -> str {
+    let h = std.bytes.Bytes.with_capacity(lines.len() + lines.len() / 64 + 64)
+    let (from, at, count): (u64, u64, u64) = (0, 0, 0)
+    let open = !first
+    if open { h.push_str("<span class=\"block\">") }
+    loop {
+        let end = lines.find_from("\n", at) ?? break
+        at = end + 1
+        count += 1
+        if count % PIECE != 0 { continue }
+        h.push_str(lines[from..at])
+        if open { h.push_str("</span>") }
+        h.push_str("<span class=\"block\">")
+        open = true
+        from = at
+    }
+    if !open { return lines.clone() }
+    h.push_str(lines[from..lines.len()])
+    h.push_str("</span>")
+    h.to_str() ?? ""
+}
+
+/// The code around pieces is a block as wide as its longest line. Only then does a line that is scrolled to its end keep the space behind it.
+pub fn code_wide(html: str) -> str { if html.contains("<span class=\"block\">") { swap_once(html, "<code>", "<code class=\"block w-fit min-w-full\">") } else { html.clone() } }
+
+/// A code block at the end of a region that is still being written. Its last piece starts at `cut` in the text, where the highlighter stands
+/// as `lexer`; `keep` elements of the code are before that. `before` is the print of the text from `from`, where the open part of the
+/// message starts, up to `cut`: with another one there, all of it is drawn again. `mark` and `fence` are the sign that closes the block
+/// and how many of them.
+pub struct Grown { from: u64, cut: u64, keep: u64, before: Print, lexer: syntax.Lexer, mark: u8, fence: u64 }
+
+/// Whether a line ends the block, as Markdown reads it: up to three spaces, the signs, nothing else.
+priv fn Grown.shut_by(g: Grown, line: view str) -> bool {
+    let deep: u64 = 0
+    while deep < line.len() && line.byte(deep) == ' ' { deep += 1 }
+    if deep > 3 { return false }
+    let (mark, fence) = (g.mark, g.fence)
+    fence_past(line[deep..line.len()], mut mark, mut fence)
+}
+
+/// Takes the highlighter over `count` lines from `at` on. Where the line after them starts.
+priv fn lines_past(t: str, at: u64, count: u64, mut lexer: syntax.Lexer) -> u64 {
+    let from = at
+    let spans: Vec<syntax.Span> = []
+    for _ in 0..count {
+        let end = t.find_from("\n", from) ?? return from
+        syntax.lex_line(mut lexer, t[from..end], mut spans)
+        from = end + 1
+    }
+    from
+}
+
+/// Remembers the code block that `t` ends in, once it was drawn in `place`, when it is long enough to have pieces. What is not the last
+/// thing on the page with exactly this text, as in a list or a quote, is left alone and drawn as a whole each time. So is a script of a
+/// shell, where a quote may go on for many lines.
+pub fn Dom.code_opens(mut s: Dom, place: str, t: str, from: u64) {
+    let mark: u8 = ' '
+    let (fence, start, lines, at): (u64, u64, u64, u64) = (0, 0, 0, from)
+    loop {
+        let end = t.find_from("\n", at) ?? break
+        lines += 1
+        if fence_past(t[at..end], mut mark, mut fence) { start = end + 1; lines = 0 }
+        at = end + 1
+    }
+    if at < t.len() { lines += 1 }
+    if fence == 0 || lines <= PIECE { return }
+    let end = if t.ends_with("\n") { t.len() - 1 } else { t.len() }
+    let code: view str = t[start..end]
+    let lang = ""
+    if s.regions.all.get_view(place) is .Some(r) { if !code_ends(r.kids, code, mut lang) { return } } else { return }
+    if is_shell(lang) { return }
+    let lexer = syntax.start(lexer_for(lang))
+    let full = (lines - 1) / PIECE
+    let cut = lines_past(t, start, full * PIECE, mut lexer)
+    // Each line of the first piece is an element and a line end, each piece after it one element.
+    let grown = Grown { from, cut, keep: 2 * PIECE + full - 1, before: Print.of(t[from..cut]), lexer, mark, fence }
+    if s.regions.all.remove(place) is .Some(r) { r.grown = [grown]; s.regions.all.insert(place.clone(), move r) }
+}
+
+/// Draws what came to the code block remembered in `place`. False when nothing is remembered there, the block has ended, or the text before
+/// its last piece is another one: then all that is open has to be drawn.
+pub fn Dom.code_grows(mut s: Dom, place: str, t: str, from: u64) -> bool {
+    let .Some(r) = s.regions.all.remove(place) else { return false }
+    let g = r.grown.pop() ?? { s.regions.all.insert(place.clone(), move r); return false }
+    s.regions.all.insert(place.clone(), move r)
+    if g.from != from || g.cut >= t.len() || !t.is_char_boundary(from) || !t.is_char_boundary(g.cut) || Print.of(t[from..g.cut]) != g.before { return false }
+    let rest: view str = t[g.cut..t.len()]
+    // Markdown reads these two as something else.
+    if rest.contains("\r") || rest.contains("\u{0}") { return false }
+    let lines: u64 = 0
+    let at = g.cut
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? t.len()
+        if g.shut_by(t[at..end]) { return false }
+        lines += 1
+        at = end + 1
+    }
+    let h = std.bytes.Bytes.with_capacity(rest.len() * 4)
+    let lexer = g.lexer
+    lines_into(mut h, rest, mut lexer)
+    let html = in_pieces(h.to_str() ?? return false, false)
+    let keep = g.keep
+    let full = (lines - 1) / PIECE
+    if full > 0 {
+        g.cut = lines_past(t, g.cut, full * PIECE, mut g.lexer)
+        g.keep += full
+        g.before = Print.of(t[from..g.cut])
+    }
+    let .Some(r) = s.regions.all.remove(place) else { return false }
+    let fresh = parse(html)
+    let done = code_patch(mut s.pen, mut r.kids, keep, move fresh)
+    // It shows no HTML that was painted as a whole any more.
+    r.print = Print.of("")
+    if done { r.grown = [g] }
+    s.regions.all.insert(place.clone(), move r)
+    done
+}
+
+/// The last element, or none when there is no element or words come after it.
+priv fn last_element(kids: Vec<Node>) -> Option<u64> {
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        if !kids[i].tag.is_empty() { return .Some(i) }
+        if !kids[i].text.trim().is_empty() { return .None }
+    }
+    .None
+}
+
+/// Whether the last thing in there is a code block that reads `code`, and its language.
+priv fn code_ends(kids: Vec<Node>, code: view str, mut lang: str) -> bool {
+    let i = last_element(kids) ?? return false
+    for a in kids[i].attrs { if a.name == "data-language" { lang = a.value.clone() } }
+    if kids[i].tag != "code" { return code_ends(kids[i].kids, code, mut lang) }
+    let at: u64 = 0
+    kids[i].reads(code, mut at) && at == code.len()
+}
+
+/// Whether the words in `n` are those of `t` from `at` on, which goes on behind them.
+priv fn Node.reads(n: Node, t: view str, mut at: u64) -> bool {
+    let all: [u8] = t
+    let own: [u8] = n.text
+    if n.tag.is_empty() {
+        if at + own.len() > all.len() { return false }
+        for i in 0..own.len() { if all[at + i] != own[i] { return false } }
+        at += own.len()
+    }
+    for k in n.kids { if !k.reads(t, mut at) { return false } }
+    true
+}
+
+/// Puts `fresh` in the code block at the end, behind the first `keep` elements of its code.
+priv fn code_patch(mut p: Pen, mut kids: Vec<Node>, keep: u64, move fresh: Vec<Node>) -> bool {
+    let i = last_element(kids) ?? return false
+    if kids[i].tag != "code" { return code_patch(mut p, mut kids[i].kids, keep, move fresh) }
+    if keep > kids[i].kids.len() { return false }
+    let id = kids[i].id
+    patch_kids(mut p, id, mut kids[i].kids, keep, move fresh)
+    true
+}
