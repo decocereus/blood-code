@@ -90,6 +90,7 @@ pub fn quote(t: str) -> str { std.json.encode<str>(t) }
 pub fn App.request(mut s: App, tag: str, payload: str) -> u64 {
     let held = s.route_takes(tag, payload); if held > 0 { return held }
     s.next += 1
+    s.connect.list.sends(s.next, tag)
     s.dom.tell('S', "{\"_tag\":\"Request\",\"id\":\"${s.next}\",\"tag\":\"$tag\",\"payload\":$payload,\"headers\":[]}", "")
     s.next
 }
@@ -122,7 +123,11 @@ pub fn App.start(mut s: App, nonce: str) {
     s.talk.names.tasked = []
     s.talk.names.tmeta_fail = Map.new()
     s.comp_again()
-    s.shell = s.request("orchestration.subscribeShell", LIST_ASK)
+    // A page of settled threads that was on its way, or did not come, is asked for anew.
+    s.window.busy = false
+    s.window.bad = false
+    let ask = s.connect.list.ask(s.machine_id(), s.now)
+    s.shell = s.request("orchestration.subscribeShell", ask)
     // The old stream went with its socket. What it brought is still on the page.
     if s.warm.sub == s.sub { s.warm.sub = 0 }
     s.sub = 0
@@ -503,8 +508,10 @@ pub fn App.frame(mut s: App, data: [u8]) fails { std.json.Bad } {
 /// Takes in what the server said and draws nothing yet: what comes together is drawn together, by `show`.
 pub fn App.hear(mut s: App, data: [u8]) fails { std.json.Bad } {
     s.heard = s.now
+    s.connect.list.takes()
     let c = std.json.Cursor.new(data)
     if c.kind()? is .Array { while c.next_elem()? is .Some(m) { s.message(m)? } } else { s.message(c)? }
+    s.connect.list.taken()
     s.route_flush()?
 }
 
@@ -551,7 +558,7 @@ priv fn App.far_news(s: App, m: std.json.Cursor) -> bool fails { std.json.Bad } 
         let id = match v.str_or("kind", "")? {
             "thread.patched" => v.str_or("threadId", "")?,
             "thread.updated" => v.field("thread")?.str_or("id", "")?,
-            "cursor" => { continue },
+            "cursor" | "synchronized" => { continue },
             _ => { return false },
         }
         if s.thread_at(id) == std.u64.MAX || s.eldest(id) == home { return false }
@@ -597,6 +604,8 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
         if tag == "Exit" || (tag == "Chunk" && of != "${s.sub}") { s.rows_changed() }
     }
     if tag == "Exit" {
+        if of == "${s.shell}" && s.connect.list.missed { s.list_again(); return }
+        s.connect.list.answered(of, m.field("exit")?)?
         let told = refusal_told(std.text.from_utf8_lossy(m.field("exit")?.raw()?))
         let exit = if told.is_empty() { m.field("exit")? } else { std.json.Cursor.new(told) }
         if of == "${s.sub}" && s.lk_stopped(std.text.from_utf8_lossy(exit.raw()?)) { return }
@@ -657,14 +666,16 @@ priv fn App.message(mut s: App, m: std.json.Cursor) fails { std.json.Bad } {
         return
     }
     let calm = true
+    let whole = false
     while values.next_elem()? is .Some(v) {
-        if of == "${s.shell}" { if !s.on_shell(v)? { calm = false } } else if of == "${s.sub}" {
+        if of == "${s.shell}" { if !s.on_shell(v)? { calm = false }; match s.connect.list.heard(v)? { .On => {}, .Up => s.list_caught(), .Whole => { whole = true } } } else if of == "${s.sub}" {
             if v.str_or("kind", "")? != "text-delta" { calm = false }
             // The present goes on behind the past: news lands in it, and the page stays where the reader is.
             s.sync_heard()
             s.on_thread(v)?
         } else { calm = false; if of == "${s.vcs}" { s.on_branch(v)? } }
     }
+    if whole { s.quit(s.shell); s.list_again() }
     if calm { s.loud = was }
 }
 
@@ -737,7 +748,7 @@ priv fn App.put_project(mut s: App, p: Project) {
 priv fn App.on_shell(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
     let kind = v.str_or("kind", "")?
     // Says only how far the list is.
-    if kind == "cursor" { return true }
+    if one_of("cursor synchronized", kind) { return true }
     if kind == "thread.patched" {
         let id = v.str_or("threadId", "")?
         let i = s.thread_at(id)
@@ -777,7 +788,7 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Ba
                 return true
             }
         }
-        if i != std.u64.MAX { s.list_near(id) } else { s.list_old = true }
+        if i != std.u64.MAX { s.list_near(id) } else { s.connect.list.seq = 0; s.list_old = true }
         return false
     }
     if kind != "thread.updated" { s.list_old = true }
@@ -794,6 +805,7 @@ priv fn App.on_shell(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Ba
             while projects.next_elem()? is .Some(p) { s.put_project(read_project(p)?) }
             let threads = snap.field("threads")?
             while threads.next_elem()? is .Some(t) { s.put_thread(t.str_or("id", "")?, t)? }
+            s.connect.list.whole(snap, s.machine_id(), s.now)?
             s.desk.listed = true
             s.unsent_listed()
             if s.open.is_empty() && s.like.is_empty() { s.begin() }

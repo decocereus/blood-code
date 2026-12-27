@@ -966,6 +966,45 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/crowd?n=0') }
   },
 
+  // After a drop the list is asked for from where it was heard, and is then the one that a reload gives, whatever the server answers.
+  async missedList(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}
+    const list = body => post(baseUrl + '/e2e/list', body), at = '2026-12-24T04:00:00.000Z'
+    const asks = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.subscribeShell').map(r => r.payload)
+    const drop = async (ups = 1) => { await cdp.eval("window.ups = 0, window.tapped ??= (bloodCode.event = (e => (...a) => { if (a[0] === 'conn-up') ups++; return e.apply(bloodCode, a) })(bloodCode.event), 1)"); await post(baseUrl + '/e2e/drop'); return waitFor(`ups >= ${ups}`) }
+    // What a reader sees of it: the rows in their order, with their state and their project.
+    const seen = `[...document.querySelectorAll('[data-slot=sidebar] [data-act=open]')].map(e => e.dataset.id + '|' + e.innerText.replace(/\\s+/g, ' ')).join('\\n')`, has = words => waitFor(`(${seen}).includes(${JSON.stringify(words)})`)
+    const thread = (id, title, more = {}) => ({kind:'thread.updated', thread:{id, projectId:'proj-alpha', title, providerInstanceId:'claudeAgent', runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:at, updatedAt:at, lastVisitedAt:at, archivedAt:null, settledAt:null, ...more}})
+    // A page of its own for each case: the wait before dialling again doubles with every drop.
+    const load = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await has('Highlight and cite') }
+    const same = async () => { await pause(300); const now = await cdp.eval(seen); await load(); await pause(300); const fresh = await cdp.eval(seen); return now === fresh || {now, fresh} }
+    try {
+      await post(baseUrl + '/e2e/crowd?n=6'); await list({})
+      // Neither the first list nor what was missed may wait for the late part of the program (tools/start.txt), which is held back until both are there.
+      await post(baseUrl + '/e2e/rest?is=hold'); await load()
+      if (!await has('Crowd thread 5')) return {ok:false, reason:'No list without the late part'}
+      await list({changes:[thread('e2e-crowd-0', 'Renamed while away'), {kind:'thread.removed', threadId:'e2e-crowd-1'}, thread('e2e-crowd-2', 'Crowd thread 2', {settledAt:at, settledOverride:'settled'}), {kind:'project.updated', project:{id:'proj-gamma', title:'gamma', workspaceRoot:'/tmp/e2e/gamma', createdAt:at, updatedAt:at, isScratch:false}},
+        thread('e2e-crowd-3', 'Crowd thread 3', {projectId:'proj-gamma'}), thread('e2e-new', 'Made while away'), {kind:'project.updated', project:{id:'proj-alpha', title:'alpha two', workspaceRoot:'/tmp/e2e/one', createdAt:at, updatedAt:at, isScratch:false}}, {kind:'project.removed', projectId:'proj-beta'}]})
+      await drop(); got.told = await has('Made while away'); await post(baseUrl + '/e2e/rest')
+      const ask = (await asks()).at(-1); got.from = ask.afterSequence === 7 && ask.eventLogId === 'log-1' && ask.requestCompletionMarker === true
+      await cdp.screenshot('missed-list'); got.same = await same()
+      // The connection goes again in the middle of what was missed: the rest comes on the next one.
+      await list({as:'torn', changes:[thread('e2e-crowd-4', 'First of two'), thread('e2e-crowd-5', 'Second of two')]})
+      await drop(2); got.torn = await has('First of two') && await has('Second of two'); got.rest = (await asks()).at(-1).afterSequence === 16
+      // A server that does not know the number is asked once more, for everything. One that ignores it sends everything by itself.
+      for (const as of ['refuse', 'old']) {
+        await load(); await list({as, changes:[thread('e2e-new', 'Told by ' + as)]}); const before = (await asks()).length
+        await drop(); const told = await has('Told by ' + as); await pause(500); const all = (await asks()).slice(before)
+        got[as] = told && all.length === (as === 'old' ? 1 : 2) && all.filter(a => a.afterSequence === undefined).length === (as === 'old' ? 0 : 1)
+      }
+      // Another run of the server has another log.
+      await load(); await list({as:'', run:'log-2', changes:[thread('e2e-new', 'Told by the next one')]}); await drop(); got.anew = await has('Told by the next one')
+      await drop(); got.on = (await asks()).at(-1).eventLogId === 'log-2'
+      got.last = await same(); got.errors = await cdp.eval('window.bloodCodeErrors.length') === 0
+      return {ok:Object.values(got).every(v => v === true), ...got}
+    } finally { await post(baseUrl + '/e2e/rest'); await list(null); await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
   // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
   async lostWork(cdp, baseUrl) {
     const {click, waitFor, press} = controls(cdp)

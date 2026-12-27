@@ -73,6 +73,27 @@ let crowd = 0, low = false, fault = null, files = []
 let groups = null
 const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
 const sockets = new Set()
+// The list as a real server keeps it, for the suite that asks for it: each change has a number, and a client that says how far it heard gets only the rest.
+// `as` is how the next lists are asked for: '' as a real server, 'refuse' does not know the number, 'old' ignores it, 'torn' goes away in the middle.
+let ledger = null
+function change(e) {
+  const l = ledger, into = (all, one) => { const i = all.findIndex(x => x.id === one.id); if (i < 0) all.push(one); else all[i] = one }
+  if (e.kind === 'project.updated') into(l.projects, e.project); else if (e.kind === 'project.removed') l.projects = l.projects.filter(p => p.id !== e.projectId)
+  else if (e.kind === 'thread.updated') into(l.threads, e.thread); else if (e.kind === 'thread.removed') l.threads = l.threads.filter(t => t.id !== e.threadId)
+  l.log.push({ ...e, sequence: ++l.seq })
+}
+function sayList(ws, id, ask) {
+  const l = ledger, from = ask.afterSequence, whole = [{ kind: 'snapshot', snapshot: { projects: l.projects, threads: l.threads, snapshotSequence: l.seq, eventLogId: l.run } }]
+  if (from === undefined || l.as === 'old') return sendJson(ws, chunk(id, whole))
+  if (l.as === 'refuse') return sendJson(ws, failExit(id, 'Expected no afterSequence'))
+  const end = { kind: 'synchronized', throughSequence: l.seq }
+  if (ask.eventLogId !== l.run || from > l.seq) return sendJson(ws, chunk(id, [...whole, end]))
+  const rest = l.log.filter(e => e.sequence > from)
+  if (l.as === 'torn') { l.as = ''; sendJson(ws, chunk(id, rest.slice(0, 1))); setTimeout(() => ws.close(), 60); return }
+  sendJson(ws, chunk(id, [...rest, end]))
+  // Which repository each project is comes behind every list.
+  sendJson(ws, chunk(id, [{ kind: 'snapshot', resolvedRepositoryIdentityRoots: [], snapshot: { projects: l.projects, threads: [], snapshotSequence: l.seq, eventLogId: l.run } }]))
+}
 // Methods that get no answer, as when the connection goes while one is on its way.
 let mute = [], reads = false
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z' }))
@@ -190,6 +211,12 @@ const server = Bun.serve({
     }
     if (u.pathname === '/e2e/crowd' && req.method === 'POST') { crowd = Number(u.searchParams.get('n') ?? 0); low = u.searchParams.get('old') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/groups' && req.method === 'POST') return req.json().then(all => { groups = all; return Response.json({ ok: true }) })
+    // Turns that list on, says how the next one is answered, and changes it without a word to anyone; null turns it off.
+    if (u.pathname === '/e2e/list' && req.method === 'POST') return req.json().then(o => {
+      if (!o) ledger = null
+      else { ledger ??= { projects: [...PROJECTS], threads: [...THREADS, ...crowdThreads()], seq: 7, run: 'log-1', log: [], as: '' }; for (const e of o.changes ?? []) change(e); if (o.as !== undefined) ledger.as = o.as; if (o.run) { ledger.run = o.run; ledger.log = [] } }
+      return Response.json({ ok: true, seq: ledger?.seq })
+    })
     if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
@@ -259,6 +286,7 @@ const server = Bun.serve({
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
+          if (ledger) return sayList(ws, id, payload)
           sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
