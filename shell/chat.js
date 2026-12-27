@@ -69,6 +69,16 @@ function moves() {
   for (const e of those) if (!known.has(e)) { known.add(e); sight.observe(e) } else if (!e.style.getPropertyValue('--visible-animation-state')) move(e)
 }
 const again = () => known.forEach(move); document.addEventListener('visibilitychange', again); calm.addEventListener('change', again)
+// The light around the stop button and on the workspace runs for as long as an agent works. A drawn frame costs the same whatever moves in it,
+// so these two move 20 times a second instead of 60 or 120, and on one clock, so that both move in the same frames.
+const TICK = 50
+document.addEventListener('animationstart', e => {
+  if (!/^(blood-orbit|bc-workspace)$/.test(e.animationName)) return
+  for (const a of e.target.getAnimations({ subtree: true })) {
+    const { duration, iterations } = a.effect.getTiming(); if (a.animationName !== e.animationName || iterations !== Infinity) continue
+    a.effect.updateTiming({ easing: `steps(${Math.round(duration / TICK)})` }); a.startTime = Math.round((a.startTime ?? document.timeline.currentTime) / TICK) * TICK
+  }
+})
 // A card beside a row while the pointer rests on it, as T3's tooltip: the row carries it in a hidden box.
 let onRow = null, card = null, wait = 0
 const uncard = () => { clearTimeout(wait); card?.remove(); card = onRow = null }

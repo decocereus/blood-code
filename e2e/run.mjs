@@ -1577,6 +1577,32 @@ const SUITES = {
     } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await post(baseUrl + '/e2e/crowd?n=0'); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main') }
   },
 
+  // While the open thread's agent works, the light on the stop button and on the workspace moves 20 times a second at most, both in the same frames.
+  async calmLight(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], seen = {}
+    // The angle of the one and the place of the other in every frame of two of the line's rounds.
+    const watch = async () => JSON.parse(await cdp.eval(`(async () => { const at = (s, k) => { const e = document.querySelector(s); return e ? getComputedStyle(e, '::after')[k] : '' }, got = []
+      for (const end = performance.now() + 5300; performance.now() < end;) { await new Promise(requestAnimationFrame); got.push([at('[data-act=stop]', 'transform'), at('section[aria-label=Workspace]', 'transform') + at('section[aria-label=Workspace]', 'opacity')]) }
+      const turns = i => got.flatMap((g, n) => n && g[i] !== got[n - 1][i] ? [n] : []), ring = turns(0), line = turns(1); return JSON.stringify({frames:got.length, ring:ring.length, line:line.length, apart:line.filter(n => !ring.includes(n)).length}) })()`))
+    // A draft that an earlier suite left behind makes the button Send again, so the box is emptied first.
+    const open = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return false
+      await cdp.eval("(pen => pen.edit(0, pen.said().length, ''))(document.querySelector('[data-input=draft]').pen)"); return waitFor("!!document.querySelector('[data-act=stop]')?.offsetWidth") }
+    await post(baseUrl + '/e2e/activity?view=working'); await cdp.goto(baseUrl)
+    try {
+      for (const [name, media, mode] of [['own look', 'no-preference', ''], ['Blood Mode', 'no-preference', '"mode"'], ['less motion', 'reduce', '']]) {
+        await cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion', value:media}]})
+        await cdp.eval(`localStorage.setItem('blood:palette', ${JSON.stringify(mode)})`)
+        if (!await open()) { bad.push(name + ': no agent at work'); continue }
+        const s = seen[name] = await watch(), still = media === 'reduce'
+        // Fewer than 50 changes would mean that it hardly moves on a machine that draws all its frames.
+        if (still ? s.ring : s.ring > 110 || s.ring < Math.min(50, s.frames / 4)) bad.push(`${name}: the ring moved ${s.ring} times in 5.3 s`)
+        if (still || mode ? s.line : s.line > 50 || s.line < 10) bad.push(`${name}: the line moved ${s.line} times in 5.3 s`)
+        if (s.apart) bad.push(`${name}: the line moved ${s.apart} times without the ring`)
+      }
+      return {ok:!bad.length, bad, seen}
+    } finally { await cdp.eval("localStorage.removeItem('blood:palette')").catch(() => {}); await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await post(baseUrl + '/e2e/activity?view=') }
+  },
+
   // Every edge that can be dragged, with a real pointer: the main sidebar with its bounds, its handle and its double click, the right panel and the terminal drawer.
   async panelResize(cdp, baseUrl) {
     const {click:hit, waitFor, press, drag} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0]))
