@@ -1,5 +1,8 @@
-/// Long code blocks. Their lines stand in pieces, so that a line that comes lays out one piece in the browser and not the whole code,
-/// and while a reply writes such a block only its last piece is read, coloured and compared again.
+/// What a reply is still writing: long code blocks, lists and tables. Only the end of one is read, coloured and compared again for each part
+/// that comes, as long as that part cannot change what stands before.
+///
+/// The lines of code stand in pieces, so that a line that comes lays out one piece in the browser and not the whole code. Finished items of a
+/// list and rows of a table stay as they are. What comes is looked at each time, and when it may change them all of it is drawn again.
 namespace blood_code
 
 /// How many lines a piece has.
@@ -167,4 +170,365 @@ priv fn code_patch(mut p: Pen, mut kids: Vec<Node>, keep: u64, move fresh: Vec<N
     let id = kids[i].id
     patch_kids(mut p, id, mut kids[i].kids, keep, move fresh)
     true
+}
+
+// Lists and tables
+
+/// A list or a table at the end of a region that is still being written. Its last items start at `cut` in the text, and `keep` nodes of what
+/// holds the items are before those. `before` is the print of the text from `from`, where the open part of the message starts, up to `cut`:
+/// with another one there, all of it is drawn again. `lead` stands before the last items when they are read by themselves: the head of the
+/// table, or an item that shows whether the list still has the room between its items it had (`loose`). `count` items are before `cut`.
+/// `room` is how many digits the numbers of the list have. `names` has the files that the open part names up to there, by their last
+/// name, because two of one name show their folders.
+pub struct Rows { from: u64, cut: u64, keep: u64, before: Print, lead: str, table: bool, loose: bool, count: u64, room: u64, names: Map<str, str> }
+
+/// A list or table that is shorter than this is drawn as a whole each time.
+priv const ROWS_FROM: u64 = 512
+
+/// How long the sign of an item is that a line starts with: `- `, `* `, `+ `, `1. ` or `1) `. 0 when it starts none, or one that is empty.
+priv fn item_sign(line: view str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && n < 9 && digit(line.byte(n)) { n += 1 }
+    if n >= line.len() { return 0 }
+    let c = line.byte(n)
+    if !(if n > 0 { c == '.' || c == ')' } else { c == '-' || c == '*' || c == '+' }) { return 0 }
+    if n + 1 >= line.len() || (line.byte(n + 1) != ' ' && line.byte(n + 1) != '\t') { return 0 }
+    let rest = line[n + 1..line.len()].trim_view()
+    if rest.is_empty() { return 0 }
+    // `- - -` is a line across the page.
+    if n == 0 && c != '+' {
+        let rule = true
+        for i in 0..rest.len() { let r = rest.byte(i); if r != c && r != ' ' && r != '\t' { rule = false; break } }
+        if rule { return 0 }
+    }
+    n + 1
+}
+
+/// Whether a line begins with a tag, behind the signs of items and quotes. Such HTML may reach over many lines.
+priv fn starts_tag(line: view str) -> bool {
+    let i: u64 = 0
+    while i < line.len() { let c = line.byte(i); if c == ' ' || c == '\t' || c == '-' || c == '*' || c == '+' || c == '>' || c == '.' || c == ')' || digit(c) { i += 1 } else { break } }
+    i < line.len() && line.byte(i) == '<'
+}
+
+/// Text that is never read in parts: notes and the addresses of links stand on lines of their own and count for all of it.
+priv fn reads_whole(t: view str) -> bool {
+    if t.contains("]:") || t.contains("\r") || t.contains("\u{0}") { return true }
+    if !t.contains("<") { return false }
+    let at: u64 = 0
+    while at < t.len() { let end = t.find_from("\n", at) ?? t.len(); if starts_tag(t[at..end]) { return true }; at = end + 1 }
+    false
+}
+
+/// Whether each block of code that starts in `t` ends in it, for all who look for one: `keep_titles` goes by the signs and their number,
+/// `shell_runs` and insights by every line that starts with three.
+priv fn fences_shut(t: view str) -> bool {
+    if !t.contains("```") && !t.contains("~~~") { return true }
+    let mark: u8 = ' '
+    let (fence, at): (u64, u64) = (0, 0)
+    let even = true
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? t.len()
+        let line = t[at..end].trim_view()
+        if line.starts_with("```") { even = !even }
+        let _ = fence_past(line, mut mark, mut fence)
+        at = end + 1
+    }
+    fence == 0 && even
+}
+
+/// Where the lines start that begin an item like the first of `t`, or with `table` a row. The first is at 0.
+priv fn starts_in(t: view str, table: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let kind = if table { ' ' } else { sign_of(t) }
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? t.len()
+        let line = t[at..end]
+        if if table { !line.trim_view().is_empty() } else { item_sign(line) > 0 && sign_of(line) == kind } { out.push(at) }
+        at = end + 1
+    }
+    out
+}
+
+/// What tells the items of one list from those of another: the sign, or what stands behind the number.
+priv fn sign_of(line: view str) -> u8 { let n: u64 = 0; while n < line.len() && digit(line.byte(n)) { n += 1 }; if n < line.len() { line.byte(n) } else { ' ' } }
+
+/// The head of the table that the last lines of `t` belong to, with the line under it, and where its first row starts.
+priv fn table_head(t: view str) -> Option<(str, u64)> {
+    let (was, at): (u64, u64) = (std.u64.MAX, 0)
+    let found: Option<(u64, u64)> = .None
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? break
+        let line = t[at..end].trim_view()
+        if line.is_empty() { was = std.u64.MAX; found = .None; at = end + 1; continue }
+        if found.is_none() && was != std.u64.MAX && line.contains("-") {
+            let rule = true
+            for i in 0..line.len() { let c = line.byte(i); if c != '|' && c != '-' && c != ':' && c != ' ' && c != '\t' { rule = false; break } }
+            if rule { found = .Some((was, end + 1)) }
+        }
+        was = at
+        at = end + 1
+    }
+    let (from, to) = found ?? return .None
+    .Some((t[from..to].clone(), to))
+}
+
+priv fn Node.is_list(n: Node) -> bool { n.tag == "ul" || n.tag == "ol" }
+
+/// The way to what holds the rows of a table, by the number of the child on each level.
+priv fn way_to_rows(kids: Vec<Node>, mut way: Vec<u64>) -> bool {
+    for i in 0..kids.len() {
+        way.push(i)
+        if kids[i].tag == "tbody" || way_to_rows(kids[i].kids, mut way) { return true }
+        let _ = way.pop() ?? 0
+    }
+    false
+}
+
+/// The way to what holds the items: the list itself, or the body of the table in its frame.
+priv fn way_to_items(kids: Vec<Node>, mut way: Vec<u64>) -> bool {
+    let last = last_element(kids) ?? return false
+    way.push(last)
+    kids[last].is_list() || way_to_rows(kids[last].kids, mut way)
+}
+
+/// Where the children `li` or `tr` are. Nothing when anything but space stands between them.
+priv fn items_of(n: Node) -> Option<Vec<u64>> {
+    let what = if n.is_list() { "li" } else { "tr" }
+    let out: Vec<u64> = []
+    for i in 0..n.kids.len() { if n.kids[i].tag == what { out.push(i) } else if !n.kids[i].tag.is_empty() || !n.kids[i].text.trim_view().is_empty() { return .None } }
+    .Some(out)
+}
+
+/// Whether two nodes show the same. Which element of the page they are does not count.
+priv fn shows_same(a: Node, b: Node) -> bool {
+    if a.tag != b.tag || a.key != b.key || a.text != b.text || a.kids.len() != b.kids.len() || !same_traits(a, b) { return false }
+    for i in 0..a.kids.len() { if !shows_same(a.kids[i], b.kids[i]) { return false } }
+    true
+}
+
+priv fn same_traits(a: Node, b: Node) -> bool {
+    if a.attrs.len() != b.attrs.len() { return false }
+    for i in 0..a.attrs.len() { if a.attrs[i].name != b.attrs[i].name || a.attrs[i].value != b.attrs[i].value { return false } }
+    true
+}
+
+/// Whether the items of a list have paragraphs of their own, as they do when there is room between them. Nothing when it does not show.
+priv fn is_loose(list: Node) -> Option<bool> {
+    let (wide, slim) = (false, false)
+    for li in list.kids {
+        if li.tag != "li" { continue }
+        for i in 0..li.kids.len() {
+            let k: view Node = li.kids[i]
+            if k.tag == "p" { wide = true } else if one_of("strong em code a span del", k.tag) || (k.tag.is_empty() && !k.text.trim_view().is_empty()) { slim = true }
+        }
+    }
+    if wide == slim { .None } else { .Some(wide) }
+}
+
+/// The file a chip names, or nothing for any other element.
+priv fn Node.names_file(n: Node) -> str {
+    for a in n.attrs {
+        if a.name != "data-work-peek" || !a.value.starts_with("file ") { continue }
+        let path = after_prefix(a.value, "file ")
+        let to = path.rfind(":") ?? path.len()
+        let line = to + 1 < path.len()
+        for i in to + 1..path.len() { if !digit(path.byte(i)) { line = false } }
+        return plain_path(if line { path[0..to].clone() } else { path })
+    }
+    ""
+}
+
+/// Adds the files `n` names. A last name that stands for two files is kept with none, so no file is the same as it.
+priv fn names_add(n: Node, mut names: Map<str, str>) {
+    let path = n.names_file()
+    if !path.is_empty() {
+        let base = base_of(path)
+        let other = if names.get_view(base) is .Some(p) { p != path } else { false }
+        names.insert(base, if other { "" } else { path })
+    }
+    for k in n.kids { names_add(k, mut names) }
+}
+
+/// The files named from the child `at` on in all that is before the child `keep` at the end of the way.
+priv fn names_before(kids: Vec<Node>, at: u64, way: Vec<u64>, step: u64, keep: u64, mut names: Map<str, str>) {
+    for i in at..kids.len() {
+        if step == way.len() { if i >= keep { return } } else if i == way[step] { names_before(kids[i].kids, 0, way, step + 1, keep, mut names); return }
+        names_add(kids[i], mut names)
+    }
+}
+
+/// Whether `n` names a file that has its last name in common with another one before.
+priv fn names_twin(n: Node, names: Map<str, str>) -> bool {
+    let path = n.names_file()
+    if !path.is_empty() { if names.get_view(base_of(path)) is .Some(p) { if p != path { return true } } }
+    for k in n.kids { if names_twin(k, names) { return true } }
+    false
+}
+
+/// The number the list starts with.
+priv fn first_number(list: Node) -> i64 { for a in list.attrs { if a.name == "start" { return std.num.parse_i64(a.value) ?? 1 } }; 1 }
+
+/// How many digits the longest number has: a list makes room for them.
+priv fn number_room(list: Node, count: u64) -> u64 {
+    if list.tag != "ol" { return 0 }
+    let from = first_number(list)
+    let (a, b) = ("$from".len(), "${from + count.to_i64() - 1}".len())
+    if a > b { a } else { b }
+}
+
+priv fn bare_node() -> Node { Node { id: 0u32, tag: "", key: "", text: "", attrs: [], kids: [] } }
+
+/// The last items by themselves, without what was put before them. Nothing when they are not all that `html` shows, or no longer fit the list.
+priv fn Rows.read(g: Rows, move fresh: Vec<Node>) -> Option<Node> {
+    let way: Vec<u64> = []
+    if !way_to_items(fresh, mut way) { return .None }
+    for i in 0..fresh.len() { if i != way[0] && !(fresh[i].tag.is_empty() && fresh[i].text.trim_view().is_empty()) { return .None } }
+    let held = bare_node()
+    held.kids = move fresh
+    for i in way { let next = std.mem.replace(mut held.kids[i], bare_node()); held = move next }
+    if !held.is_list() { return .Some(held) }
+    let first = (items_of(held) ?? return .None).get(0) ?? return .None
+    let sign: view Node = held.kids[first]
+    if (sign.kids.any { k => k.tag == "p" }) != g.loose { return .None }
+    let rest: Vec<Node> = []
+    let i: u64 = 0
+    for k in move std.mem.replace(mut held.kids, []) { if i > first { rest.push(move k) }; i += 1 }
+    held.kids = move rest
+    .Some(held)
+}
+
+/// What holds the items, at the end of a way that is there.
+priv fn at_way(kids: Vec<Node>, way: Vec<u64>, step: u64) -> view Node { if step + 1 >= way.len() { kids[way[step]] } else { at_way(kids[way[step]].kids, way, step + 1) } }
+
+priv fn patch_way(mut p: Pen, mut kids: Vec<Node>, way: Vec<u64>, step: u64, keep: u64, move fresh: Vec<Node>) {
+    let i = way[step]
+    if step + 1 < way.len() { patch_way(mut p, mut kids[i].kids, way, step + 1, keep, move fresh); return }
+    let id = kids[i].id
+    patch_kids(mut p, id, mut kids[i].kids, keep, move fresh)
+}
+
+/// Where the last item (or row) of the text starts, and what has to stand before it to read it by itself. `loose` is nothing when the list
+/// does not show it.
+priv fn last_start(t: view str, list: Node, loose: Option<bool>) -> Option<(u64, str, bool)> {
+    if !list.is_list() {
+        let (lead, to) = table_head(t) ?? return .None
+        let all = starts_in(t[to..t.len()], true)
+        if all.is_empty() { return .None }
+        return .Some((to + all[all.len() - 1], lead, false))
+    }
+    let (cut, at): (u64, u64) = (std.u64.MAX, 0)
+    let room = false
+    while at < t.len() {
+        let end = t.find_from("\n", at) ?? t.len()
+        if item_sign(t[at..end]) > 0 { cut = at }
+        if t[at..end].trim_view().is_empty() { room = true }
+        at = end + 1
+    }
+    if cut == std.u64.MAX || digit(t.byte(cut)) != (list.tag == "ol") { return .None }
+    let wide = loose ?? { if room { return .None }; false }
+    let c = sign_of(t[cut..t.len()])
+    .Some((cut, "${if list.tag == "ol" { "1" } else { "" }}${if c == '.' { "." } else if c == ')' { ")" } else if c == '-' { "-" } else if c == '*' { "*" } else { "+" }} x\n${if wide { "\n" } else { "" }}", wide))
+}
+
+/// The part of a reply `t` as it stands on the page.
+pub fn App.reply_html(s: App, t: str, whole: str) -> str { s.named(chip_points(s.thread_links_in(s.code_wrap(render_reply(t, whole))))) }
+
+/// Remembers the list or the table that message `i` ends in, once all from `from` on was drawn in `place`. The last item is read by itself
+/// for that: only when it looks as it does on the page can it be drawn that way from now on.
+pub fn App.rows_open(mut s: App, i: u64, place: str, from: u64) {
+    let t = s.items[i].text[from..s.items[i].text.len()].clone()
+    if t.len() < ROWS_FROM { return }
+    let way: Vec<u64> = []
+    let (cut, lead, loose, table): (u64, str, bool, bool) = (0, "", false, false)
+    if s.dom.regions.all.get_view(place) is .Some(r) {
+        if !way_to_items(r.kids, mut way) || way[0] < r.fixed { return }
+        let list = at_way(r.kids, way, 0)
+        table = !list.is_list()
+        if last_start(t, list, is_loose(list)) is .Some(found) { cut = found.0; lead = found.1.clone(); loose = found.2 } else { return }
+    } else { return }
+    if reads_whole(t) || !fences_shut(t[0..cut]) { return }
+    let html = s.reply_html("$lead${t[cut..t.len()]}", s.items[i].text)
+    let g = Rows { from, cut: from + cut, keep: 0, before: Print.of(t[0..cut]), lead, table, loose, count: 0, room: 0, names: Map.new() }
+    s.dom.rows_kept(place, move g, way, html)
+}
+
+/// Keeps `g` when its last items, as `html` shows them, are those at the end of the way.
+priv fn Dom.rows_kept(mut s: Dom, place: str, move g: Rows, way: Vec<u64>, html: str) {
+    let held = g.read(parse_as(html, mut s.pen.wear)) ?? return
+    let .Some(r) = s.regions.all.remove(place) else { return }
+    let list = at_way(r.kids, way, 0)
+    let (all, some) = (items_of(list) ?? [], items_of(held) ?? [])
+    let fits = list.tag == held.tag && !some.is_empty() && all.len() > some.len()
+    if fits {
+        g.count = all.len() - some.len()
+        g.keep = all[g.count - 1] + 1
+        g.room = number_room(list, all.len())
+        fits = list.kids.len() - g.keep == held.kids.len()
+        for k in 0..held.kids.len() { if fits && !shows_same(list.kids[g.keep + k], held.kids[k]) { fits = false } }
+        names_before(r.kids, r.fixed, way, 0, g.keep, mut g.names)
+    }
+    if fits { r.rows = [move g] }
+    s.regions.all.insert(place.clone(), move r)
+}
+
+/// Draws what came to the list or table remembered in `place`. False when nothing is remembered there, when it has ended, or when what came
+/// may change what stands before the last items: then all that is open has to be drawn.
+pub fn App.rows_grow(mut s: App, i: u64, place: str, from: u64) -> bool {
+    let g = s.dom.rows_take(place) ?? return false
+    let t: view str = s.items[i].text
+    if g.from != from || g.cut >= t.len() || !t.is_char_boundary(from) || !t.is_char_boundary(g.cut) || Print.of(t[from..g.cut]) != g.before { return false }
+    let tail = t[g.cut..t.len()].clone()
+    if reads_whole(tail) { return false }
+    let html = s.reply_html("${g.lead}$tail", s.items[i].text)
+    // The next time starts at the last item that is here now.
+    let starts = starts_in(tail, g.table)
+    let last = starts.len()
+    while last > 1 && !fences_shut(tail[0..starts[last - 1]]) { last -= 1 }
+    let next = if last > 1 { g.cut + starts[last - 1] } else { g.cut }
+    let before = if next > g.cut { Print.of(s.items[i].text[from..next]) } else { g.before }
+    s.dom.rows_draw(place, move g, html, (starts.len(), last), next, before)
+}
+
+priv fn Dom.rows_take(mut s: Dom, place: str) -> Option<Rows> {
+    let .Some(r) = s.regions.all.remove(place) else { return .None }
+    let g = r.rows.pop() ?? { s.regions.all.insert(place.clone(), move r); return .None }
+    s.regions.all.insert(place.clone(), move r)
+    .Some(g)
+}
+
+/// Puts the last items, as `html` shows them, in the place of those that were there. `starts` says how many of them the text has and which one
+/// the next time starts with: at `next`, with `before` as the print of what is before that.
+priv fn Dom.rows_draw(mut s: Dom, place: str, move g: Rows, html: str, starts: (u64, u64), next: u64, before: Print) -> bool {
+    let held = g.read(parse_as(html, mut s.pen.wear)) ?? return false
+    let some = items_of(held) ?? return false
+    if some.is_empty() || (held.kids.any { k => names_twin(k, g.names) }) { return false }
+    let .Some(r) = s.regions.all.remove(place) else { return false }
+    let way: Vec<u64> = []
+    let fits = way_to_items(r.kids, mut way)
+    if fits {
+        let list = at_way(r.kids, way, 0)
+        fits = list.tag == held.tag && g.keep <= list.kids.len() && number_room(list, g.count + some.len()) == g.room
+    }
+    if fits {
+        let keep = g.keep
+        // Each line that starts an item has to be one on the page, or it is not known which of them the text goes on with.
+        if next > g.cut && starts.0 == some.len() {
+            let gone = starts.1 - 1
+            let end = some[gone - 1] + 1
+            for k in 0..end { names_add(held.kids[k], mut g.names) }
+            g.keep += end
+            g.count += gone
+            g.cut = next
+            g.before = before
+        }
+        patch_way(mut s.pen, mut r.kids, way, 0, keep, std.mem.replace(mut held.kids, []))
+        // It shows no HTML that was painted as a whole any more.
+        r.print = Print.of("")
+        r.rows = [move g]
+    }
+    s.regions.all.insert(place.clone(), move r)
+    if fits { s.landed() }
+    fits
 }
