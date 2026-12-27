@@ -555,6 +555,8 @@ const SUITES = {
     const open = async () => {
       await cdp.goto(url)
       if (!await cdp.eval("!!document.querySelector('[data-fleet]')")) await click('[data-act=fleet-toggle]')
+      if (!await waitFor("!!document.querySelector('[data-act=fleet-usage]')")) return false
+      if (await cdp.eval("document.querySelector('[data-act=fleet-usage]').ariaExpanded === 'false'")) await click('[data-act=fleet-usage]')
       return waitFor("!!document.querySelector('.f-report [data-use-plot]')")
     }
     const check = async (metric, days) => {
@@ -624,6 +626,29 @@ const SUITES = {
     return failure ?? {ok:await cdp.eval('window.bloodCodeErrors.length === 0'), days:[1, 7, 30, 90], metrics:['tokens','cost'], reloaded:true}
   },
 
+  // All agents: only who works or waits is there. The machines stand below, each opens to what it does now, and nobody is asked once it is closed.
+  async allAgents(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }, pause = ms => new Promise(r => setTimeout(r, ms))
+    const asked = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag).length, box = '.f-mach h3 button', open = s => `document.querySelector('${s}')?.ariaExpanded === 'true'`
+    try {
+      await cdp.goto(baseUrl + '/agents'); await cdp.eval("localStorage.removeItem('blood:fleet')"); await post(baseUrl + '/e2e/crowd?n=2&old=1&run=1'); await cdp.goto(baseUrl + '/agents')
+      await want('who works is there', "document.querySelectorAll('.f-soul:not(.f-mach)').length === 2 && !document.querySelector('.f-col').innerText.includes('Highlight and cite')")
+      await want('machines are the last group', "[...document.querySelectorAll('.f-nest')].at(-1)?.ariaLabel === 'Machines' && document.querySelector('.f-mach .f-time').textContent === '2 agents'")
+      await want('usage is closed', "document.querySelector('[data-act=fleet-usage]')?.ariaExpanded === 'false' && !document.querySelector('.f-report .usage-tools')?.checkVisibility()")
+      await want('how hard it works is on its line', "/\\d+%/.test(document.querySelector('.f-load')?.innerText) && document.querySelector('.f-load').innerText.includes('of 32.0 GB') && document.querySelector('.f-load').innerText.includes('120 GB free')")
+      const first = await cdp.eval("document.querySelector('.f-load').innerText"); await want('its numbers move', `document.querySelector('.f-load').innerText !== ${JSON.stringify(first)}`)
+      if (await asked('subscribeResourceTelemetry') || !await cdp.eval("(([n, l]) => l.left > n.right && Math.abs(l.top - n.top) < 8)(['h3', '.f-load'].map(q => document.querySelector('.f-mach ' + q).getBoundingClientRect()))")) bad.push('closed it is one line, and nobody asks what runs there')
+      await cdp.screenshot('all-agents')
+      await click('.f-load'); await want('one click shows what runs there', "(t => t?.includes('claude × 2') && t.includes('Server on port 5733') && t.includes('5.00 GB'))(document.querySelector('.f-runs')?.innerText)")
+      await pause(700); await cdp.screenshot('all-agents-machine')
+      const n = await asked('server.getHostResources'); await pause(10500); const more = await asked('server.getHostResources') - n; if (more < 1 || more > 3) bad.push(`asked ${more} times in ten seconds`)
+      await cdp.eval(`document.querySelector('${box}').focus()`); await press('ArrowLeft'); await want('the left arrow closes it', `!(${open(box)})`); await press('ArrowRight'); await want('the right arrow opens it', open(box))
+      await click('.f-nest[aria-label=Machines] h2 button'); await pause(1200); const last = await asked('server.getHostResources'); await pause(6000); if (await asked('server.getHostResources') !== last) bad.push('asked after the group closed')
+      await want('no errors', 'bloodCodeErrors.length === 0')
+      return {ok:!bad.length, bad, more}
+    } finally { await cdp.eval("localStorage.removeItem('blood:fleet')").catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
   // Blood Mode: every icon has blood in it, more of it flows on the page of all agents, and what was counted is red there and in Usage.
   async bloodMode(cdp, baseUrl) {
     const {waitFor} = controls(cdp), red = c => { const m = /oklch\(([\d.]+) ([\d.]+) ([\d.]+)/.exec(c); return !!m && m[2] > .15 && m[3] > 15 && m[3] < 30 }
@@ -634,7 +659,7 @@ const SUITES = {
       f = new Float32Array(x.memory.buffer, p, n); const B = 24 + 88 * 28 * 8, out = {icons:all.length, dry:all.filter(e => e.classList.contains('blood-icon-dry') && !/fill-current|blood-icon-full|bc-dry/.test(e.getAttribute('class'))).length, cells:f[2], hard:f[6], heart:[0, 1, 2, 3, 4].map(i => +(f[B + i * 8 + 2] / f[B + 2]).toFixed(3))}
       x.blood_free(p, n * 4); return {...out, total:ink('.f-report .text-4xl'), metric:ink('.f-report dd'), label:ink('.f-report dt'), errors:bloodCodeErrors.length}
     })()`)
-    const wear = async on => { await cdp.eval(`localStorage.setItem('blood:palette', '${on ? 'mode' : ''}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
+    const wear = async on => { await cdp.eval(`localStorage.setItem('blood:palette', '${on ? 'mode' : ''}'); localStorage.setItem('blood:fleet', '{"turned":["usage"]}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
     await cdp.goto(baseUrl + '/agents')
     try {
       if (!await wear(false)) return {ok:false, reason:'All agents'}
@@ -809,7 +834,7 @@ const SUITES = {
     const playing = s => `(${art(s)}?.getAnimations({subtree:true}) ?? []).filter(a => a.animationName && a.playState === 'running').length`
     const kept = () => cdp.eval(`JSON.parse(localStorage.getItem('${KEY}') ?? '{}')`)
     const away = () => cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:1430, y:890})
-    const load = async (path = '/env-e2e-local/e2e-thread-main') => { await away(); await cdp.goto(baseUrl + path); return waitFor(path === '/agents' ? `!!${q('.f-nest,.f-cold')}` : `!!${q('[data-input=draft]')}?.pen`) }
+    const load = async (path = '/env-e2e-local/e2e-thread-main') => { await away(); await cdp.goto(baseUrl + path); return waitFor(path === '/agents' ? `!!${q('.f-nest')}` : `!!${q('[data-input=draft]')}?.pen`) }
     const row = g => `[data-group="active:${g}"]`, head = g => row(g) + ' [data-act=fold-group]'
     // The heading's own button shows when the heading is pointed at, then Edit group.
     const edit = async g => { await move(row(g)); await click(row(g) + ' [data-act=menu-group]'); if (!await waitFor(`!!${q('[data-r=layer] [data-id=edit]')}`)) return false; await click('[data-r=layer] [data-id=edit]'); await away(); return waitFor(`!!${q('[data-act=menus-grp-kind]')}`) }
@@ -912,10 +937,9 @@ const SUITES = {
       const name = g => `.f-over h2 button[data-id$="/g:${g}"]`, nest = g => name(g) + ' .f-organ'
       await differ('sidebar', head, head); if (!await load()) return {ok:false, reason:'Reload', bad}; await want('groups again', `!!${q(head('ga'))}`)
       await differ('sidebar after a reload', head, head); await cdp.screenshot('group-icon-sidebar')
-      if (!await load('/agents')) return {ok:false, reason:'No agents page', bad}
-      if (!await cdp.eval(`!!${q(nest('ga'))}`)) await click('[data-act=fleet-rest]')
+      await post(baseUrl + '/e2e/crowd?n=4&old=1&run=1'); if (!await load('/agents')) return {ok:false, reason:'No agents page', bad}
       await want('groups among agents', `!!${q(nest('ga'))} && !!${q(nest('gb'))}`)
-      await differ('all agents', nest, name); await cdp.eval(`${q(name('ga'))}.focus({focusVisible:true})`); await want('all agents: focus moves', `${playing(nest('ga'))} > 0`); await cdp.screenshot('group-icon-agents')
+      await differ('all agents', nest, name); await cdp.eval(`${q(name('ga'))}.focus({focusVisible:true})`); await want('all agents: focus moves', `${playing(nest('ga'))} > 0`); await cdp.screenshot('group-icon-agents'); await post(baseUrl + '/e2e/crowd?n=4&old=1')
 
       // A new group has its choice from the draft on: through a reload and the first message.
       if (!await load()) return {ok:false, reason:'Reload for the draft', bad}

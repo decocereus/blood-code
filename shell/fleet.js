@@ -81,7 +81,7 @@ function draw(t) {
 function sketch(c, f, k, w, h, nv, nb, B) {
   // A canvas the graphics card drew on takes no lines: a new one stands in for it.
   const g = ink?.canvas === c ? ink : ink = c.getContext('2d'); if (!g) { c.replaceWith(c.cloneNode()); return false } if (c.width !== w || c.height !== h) { c.width = w; c.height = h }
-  const tone = o => f[o] > .5 ? 'rgb(214 158 32)' : f[o + 1] > .5 ? 'rgb(226 104 28)' : `rgb(${62 + 160 * f[o - 1] | 0} ${10 + 12 * f[o - 1] | 0} ${16 + 14 * f[o - 1] | 0})`
+  const tone = o => f[o] > .5 ? 'rgb(226 212 204)' : f[o + 1] > .5 ? 'rgb(226 104 28)' : `rgb(${62 + 160 * f[o - 1] | 0} ${10 + 12 * f[o - 1] | 0} ${16 + 14 * f[o - 1] | 0})`
   g.setTransform(k, 0, 0, k, 0, 0); g.clearRect(0, 0, w, h); g.lineCap = 'round'
   for (let v = 0; v < nv; v++) for (let i = 0; i < 27; i++) { const o = V + (v * 28 + i) * 8; if (f[o + 2] < .3) continue; g.strokeStyle = tone(o + 4); g.lineWidth = f[o + 2] * 2; g.beginPath(); g.moveTo(f[o], f[o + 1]); g.lineTo(f[o + 8], f[o + 9]); g.stroke() }
   for (let b = 0; b < nb; b++) { const o = B + b * 8; g.fillStyle = tone(o + 4); g.beginPath(); g.arc(f[o], f[o + 1], Math.max(0, f[o + 2]), 0, 7); g.fill() }
@@ -91,12 +91,12 @@ function sketch(c, f, k, w, h, nv, nb, B) {
 // A line that has a new place glides there by the rule the vessels follow (FLOW_GLIDE), and the line being read stays where it is.
 let dirty = true, laid = new Map(), was = { view: 0, wide: 0 }, tap = '', tapped = 0
 const GLIDE = 95.6, LONG = GLIDE * 5, EASE = `linear(${Array.from({ length: 33 }, (_, i) => ((1 - Math.exp(-5 * i / 32)) / (1 - Math.exp(-5))).toFixed(4)).join()})`
-const LINES = '.f-over,.f-soul,.f-more,.f-away,.f-cold', name = e => e.dataset.fleetKey ?? e.className + '|' + (e.querySelector('[data-id^="#"]')?.dataset.id ?? e.querySelector('b')?.textContent ?? '')
+const LINES = '.f-over,.f-soul,.f-away', name = e => e.dataset.fleetKey ?? e.className + '|' + (e.querySelector('[data-id^="#"]')?.dataset.id ?? e.querySelector('b')?.textContent ?? '')
 const high = (e, col) => { let y = 0; for (; e && e !== col; e = e.offsetParent) y += e.offsetTop; return y }
 function lay() {
   const c = canvas(), list = scroller(), col = find('.f-col'); if (!c || !list || !col) return; dirty = false
   const now = document.timeline.currentTime ?? performance.now(), wide = list.clientWidth, tall = list.clientHeight, still = calm.matches || was.wide !== wide || !laid.size, next = new Map()
-  for (const e of col.querySelectorAll(LINES)) { next.set(e.matches('.f-cold') ? e.className : name(e), { e, y: high(e, col), off: 0, t: now }) }
+  for (const e of col.querySelectorAll(LINES)) { next.set(name(e), { e, y: high(e, col), off: 0, t: now }) }
   // What the reader pressed keeps its place, or else the first line in sight.
   let view = list.scrollTop, jump = 0; if (view > 0 && laid.size) {
     const seen = k => { const o = laid.get(k); return o && next.has(k) && o.y >= was.view - 20 && o.y < was.view + tall }, at = now - tapped < 1500 && seen(tap) ? tap : [...laid.keys()].find(seen); if (at !== undefined) { const by = next.get(at).y - laid.get(at).y; if (by) { list.scrollTop = view + by; jump = list.scrollTop - view; view += jump } }
@@ -169,7 +169,7 @@ export const fleet = window.fleet = { get frames() { return frames }, get spent(
 document.addEventListener('visibilitychange', () => { app.event('fleet-away', '', document.hidden ? '1' : ''); wake() }); calm.addEventListener('change', wake); new MutationObserver(wake).observe(doc, { attributes: true, attributeFilter: ['class', 'data-theme-id'] })
 let over; document.addEventListener('pointerover', e => { const k = e.target.closest?.('[data-fleet-key]')?.dataset.fleetKey ?? ''; if (canvas() && k !== over) { over = k; app.event('fleet-over', k) } })
 document.addEventListener('pointerdown', () => { held = '' }, true)
-document.addEventListener('click', e => { const at = canvas() && e.target.closest?.(LINES); if (at) { tap = at.matches('.f-cold') ? at.className : name(at); tapped = document.timeline.currentTime ?? performance.now() } }, true)
+document.addEventListener('click', e => { const at = canvas() && e.target.closest?.(LINES); if (at) { tap = name(at); tapped = document.timeline.currentTime ?? performance.now() } }, true)
 document.addEventListener('focusin', e => { const k = e.target.closest?.('[data-fleet-key]')?.dataset.fleetKey; held = k ?? ''; if (k && k !== over) { over = k; app.event('fleet-over', k) } })
 document.addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'e' && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey) && !e.shiftKey && !e.altKey && !e.target.closest?.('[data-panel-term],.xterm')) { e.preventDefault(); return app.event('fleet-toggle') }
@@ -180,9 +180,9 @@ document.addEventListener('keydown', e => {
   // Up and down go from line to line, left folds and right unfolds; from what is folded already, left goes to what it is in.
   else if (/^Arrow/.test(e.key) && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.target.value && !e.target.matches('textarea,input,pre')) {
     if (!e.target.closest('[data-fleet],body')) return
-    const all = [...document.querySelectorAll('.f-over h2 button,.f-soul h3 button,.f-more button,.f-cold button')], here = e.target.closest('.f-soul')?.querySelector('h3 button') ?? e.target.closest('.f-over')?.querySelector('h2 button') ?? e.target, i = all.indexOf(here); if (!all.length) return
+    const all = [...document.querySelectorAll('.f-over h2 button,.f-soul h3 button,.f-report>div>h2 button')], here = e.target.closest('.f-soul')?.querySelector('h3 button') ?? e.target.closest('.f-over')?.querySelector('h2 button') ?? e.target, i = all.indexOf(here); if (!all.length) return
     if (/Up|Down/.test(e.key)) { e.preventDefault(); return all[Math.max(0, Math.min(all.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1)))].focus() }
-    const soul = here.closest('.f-soul'), own = soul ? soul.querySelector('.f-kids') : here.closest('.f-over,.f-cold') ? here : null; if (i < 0) return; e.preventDefault()
+    const soul = here.closest('.f-soul'), own = here.matches('.f-mach h3 button') ? here : soul ? soul.querySelector('.f-kids') : here.matches('[aria-expanded]') ? here : null; if (i < 0) return; e.preventDefault()
     if (own && (own.getAttribute('aria-expanded') === 'true') === (e.key === 'ArrowLeft')) own.click()
     else if (e.key === 'ArrowLeft' && soul) (row(soul.dataset.helps)?.querySelector('h3 button') ?? soul.closest('.f-nest').querySelector('h2 button')).focus()
   }
