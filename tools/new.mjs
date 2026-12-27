@@ -23,9 +23,9 @@ function gitWith(env, ...args) {
 const running = new Set()
 let tmp, stopping = 0
 /** Runs a command and gives what it printed. Once the run is being stopped nothing starts, and nothing comes back. */
-const start = (name, cmd, args) => new Promise((done, fail) => {
+const start = (name, cmd, args, opts = {}) => new Promise((done, fail) => {
   if (stopping) return
-  const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+  const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true, ...opts })
   let out = '', err = ''
   running.add(p); p.on('error', e => { running.delete(p); fail(e) })
   p.stdout.on('data', d => { out += d }); p.stderr.on('data', d => { err += d; if (/waiting for a turn|^Installing/.test(d)) process.stderr.write(d) })
@@ -114,10 +114,17 @@ async function program(base, was, db) {
   const file = join(root, `.out/new/${key}.json`), known = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
   // Its own copy of the store, so that the two do not refuse each other. The compiler takes over what both have in common.
   if (!known) {
-    for (const part of ['k2', 'k2-cache', 'k2-objects']) if (existsSync(join(db, part))) cpSync(join(db, part), join(was, '.db', part), { recursive: true, mode: 2 /* COPYFILE_FICLONE */, filter: p => !/checkout-.*\.main$/.test(p) })
-    if (existsSync(join(root, '.blood'))) cpSync(join(root, '.blood'), join(was, '.blood'), { recursive: true })
+    const oldPin = readFileSync(join(was, 'workspace.blood'), 'utf8')
     // The merge base may be older than the pin.
-    if (!/toolchain:/.test(readFileSync(join(was, 'workspace.blood'), 'utf8'))) writeFileSync(join(was, 'workspace.blood'), pin)
+    if (!/toolchain:/.test(oldPin)) writeFileSync(join(was, 'workspace.blood'), pin)
+    // Only reuse the store when the merge base uses the same Blood toolchain; a newer store vintage cannot be read by an older compiler.
+    if (!/toolchain:/.test(oldPin) || oldPin === pin) {
+      for (const part of ['k2', 'k2-cache', 'k2-objects']) if (existsSync(join(db, part))) cpSync(join(db, part), join(was, '.db', part), { recursive: true, mode: 2 /* COPYFILE_FICLONE */, filter: p => !/checkout-.*\.main$/.test(p) })
+    }
+    if (existsSync(join(root, '.blood'))) cpSync(join(root, '.blood'), join(was, '.blood'), { recursive: true })
+    if (existsSync(join(was, 'package.lock')) && existsSync(join(root, 'package.lock')) && readFileSync(join(was, 'package.lock'), 'utf8') !== readFileSync(join(root, 'package.lock'), 'utf8')) {
+      await start('base pkg fetch', join(import.meta.dirname, 'blood.pl'), ['pkg', 'fetch'], { cwd: was })
+    }
   }
   const [before, now] = await Promise.all([known ?? look(was, 'program', base, join(was, '.db')), look(root, 'program', base, db)])
   if (!known) { writeFileSync(`${file}.${process.pid}`, JSON.stringify(before)); renameSync(`${file}.${process.pid}`, file) }
