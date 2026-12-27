@@ -43,6 +43,11 @@ pub struct App {
     only_news: bool
     /// The rows drawn last, and what else decided on them.
     rows_were: Vec<Row>, rows_end: str
+    /// Replies that got more words, which changes nothing but their text.
+    grown: Vec<str>
+    /// Those that were gone over once more, with all that stands around them, since the rows were drawn anew for anything but words:
+    /// a few things learn of a change only after that, and nothing says that their row reads differently now.
+    settled: Vec<str>
 }
 
 pub fn App.new() -> App {
@@ -51,7 +56,7 @@ pub fn App.new() -> App {
         projects: [], threads: [], models: Map.new(), machine: "", editor: "", editors: [], access: "", scratch: 0, open: "", like: "", home: "", items: [], runs: [],
         branch: "", added: 0, removed: 0, draft: "", search: "", details: true, folded: [], unfolded: [],
         update: Update.new(), load: Load.new(), places: Places.new(), peers: Peers.new(), map: MapUi.new(), routing: Routing.new(), frame_key: "", aside_dirty: true, aside_shown: false, list_some: false, side_near: false, side_stale: [], side_slots: Map.new(), calm: false, folds: false, loud: false, besides: true, words: false, more: false,
-        warm: Warm.default(), rows_dirty: true, rows_again: false, aside_again: false, far_came: false, near_came: false, only_news: false, rows_were: [], rows_end: "",
+        warm: Warm.default(), rows_dirty: true, rows_again: false, aside_again: false, far_came: false, near_came: false, only_news: false, rows_were: [], rows_end: "", grown: [], settled: [],
         notice: "", notice_until: 0, kit: Kit.new(), recents: Recents.new(), cal: Cal.new(), clones: CloneSays.new(), menus: Menus.new(), talk: Talk.new(), panel: Panel.new(), pages: Pages.new(), desk: Desk.new(), now: 0, zone: 0, list_old: true, stale: [], blood: true, red_blood: false, living: Living.new(), machines: Machines.new(), fleet: Fleet.new(), media: Media.new(), room: 0, lane: 0, window: Window.new(), connect: Connect.new(), comp: Comp.new(),
     }
 }
@@ -521,7 +526,13 @@ pub fn App.show(mut s: App) {
     s.only_news = s.far_came && !s.near_came
     s.far_came = false
     s.near_came = false
-    s.render()
+    if !s.rows_dirty && (s.grown.any { id => !s.settled.contains(id) }) {
+        let settled = std.mem.replace(mut s.settled, [])
+        for id in s.grown { settled.push(id.clone()) }
+        s.rows_dirty = true
+        s.render()
+        s.settled = move settled
+    } else if !s.words || !s.words_draw() { s.render() }
     s.calm = false
     s.only_news = false
     s.words = false
@@ -857,7 +868,8 @@ priv fn App.on_branch(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
 
 pub fn App.on_thread(mut s: App, said: std.json.Cursor) fails { std.json.Bad } {
     if s.warm_told(said)? { return }
-    s.rows_changed()
+    // Words say themselves whether they change more than their text. The next second looks at all rows in any case.
+    if said.str_or("kind", "")? == "text-delta" { s.rows_again = true } else { s.rows_changed() }
     let whole = thread_whole(said)?
     let v = if whole.is_empty() { said } else { std.json.Cursor.new(whole) }
     s.talk_heard(v)?
@@ -888,14 +900,14 @@ pub fn App.on_thread(mut s: App, said: std.json.Cursor) fails { std.json.Bad } {
         let id = if v.str_or("target", "")? == "turn-item" { v.str_or("id", "")? } else { v.str_or("mirrorItemId", "")? }
         let chunk = v.str_or("chunk", "")?
         let from = v.u64_or("offset", 0)?
-        for i in 0..s.items.len() {
-            if s.items[i].id != id { continue }
-            if from == 0 && !s.items[i].text.is_empty() { return }
-            s.items[i].text.push(chunk)
-            if v.bool_or("done", false)? { s.items[i].live = false }
-            s.stale.push(id)
-            return
-        }
+        let i = s.item_late(id)
+        if i == std.u64.MAX || (from == 0 && !s.items[i].text.is_empty()) { return }
+        // The first words bring a row, the last ones its buttons, and a long answer before a question stays in sight.
+        let (first, leads) = (s.items[i].text.is_empty(), s.leads_answer(i))
+        s.items[i].text.push(chunk)
+        if v.bool_or("done", false)? { s.items[i].live = false }
+        if first || !s.items[i].live || s.items[i].kind != "assistant_message" || s.leads_answer(i) != leads { s.rows_changed(); s.stale.push(id) }
+        else if !s.grown.contains(id) { s.grown.push(id) }
     } else if kind == "event" {
         let e = v.field("event")?
         let what = e.str_or("type", "")?
@@ -907,6 +919,13 @@ pub fn App.on_thread(mut s: App, said: std.json.Cursor) fails { std.json.Bad } {
             if at == std.u64.MAX { s.runs.push(move r) } else { s.runs[at] = move r }
         }
     }
+}
+
+/// Where an item is. What the server speaks of is nearly always one of the last.
+priv fn App.item_late(s: App, id: str) -> u64 {
+    let i = s.items.len()
+    while i > 0 { i -= 1; if s.items[i].id == id { return i } }
+    std.u64.MAX
 }
 
 pub fn App.put_item(mut s: App, new: Item) {
@@ -955,7 +974,30 @@ pub fn App.items_join(mut s: App, move news: Vec<Item>) {
 
 // Drawing
 
+/// Draws the words that came when nothing else on the page can have changed since the last drawing. False, with nothing drawn, when something can.
+/// What reads the text of a reply besides its row belongs here, or in what `on_thread` asks when words come.
+priv fn App.words_draw(mut s: App) -> bool {
+    if s.rows_dirty || s.aside_dirty || s.list_old || s.list_some || s.lost || !s.stale.is_empty() || !s.side_stale.is_empty() || s.frame_key.is_empty() { return false }
+    // The map shows how the answer the pointer is on begins.
+    if s.talk.over >= 0 { return false }
+    let (places, newest) = s.dom.places_end()
+    let links = false
+    let at = [s.item_late(id) for id in s.grown]
+    at.sort()
+    s.grown = []
+    for i in at {
+        if i == std.u64.MAX { continue }
+        if s.dom.has("text:${s.items[i].id}") { s.write(i) }
+        if s.links_thread(s.items[i].text) { links = true }
+    }
+    if links { s.thread_links_want() }
+    if s.dom.places_end() != (places, newest) { s.media_paint() }
+    true
+}
+
 pub fn App.render(mut s: App) {
+    // With other rows a reply that grew is looked at with all that stands around it.
+    if s.rows_dirty { for id in move std.mem.replace(mut s.grown, []) { s.stale.push(move id) } }
     if s.front_paint() { s.frame_key = ""; return }
     s.cut_open()
     s.comp_step()
@@ -1019,6 +1061,7 @@ pub fn App.paint_rows(mut s: App) {
     s.rows_were = move rows
     s.rows_end = s.rows_told()
     s.rows_dirty = false
+    s.settled = []
 }
 
 priv fn App.paint_each(mut s: App, rows: Vec<Row>) {
@@ -1027,9 +1070,10 @@ priv fn App.paint_each(mut s: App, rows: Vec<Row>) {
     for r in rows {
         let place = "row:${r.id}"
         if s.dom.is_blank(place) || stale.contains(r.id) { let html = s.code_wrap(s.v_row(r)); s.dom.paint(place, if s.calm() { calm_row(html) } else { html }) }
-        if r.kind is .Reply { let id = s.items[r.at].id.clone(); if s.dom.is_blank("text:$id") { s.items[r.at].drawn = 0; s.write(r.at) } else if stale.contains(id) { s.write(r.at) } }
+        if r.kind is .Reply { let id = s.items[r.at].id.clone(); if s.dom.is_blank("text:$id") { s.items[r.at].drawn = 0; s.write(r.at) } else if stale.contains(id) || s.grown.contains(id) { s.write(r.at) } }
     }
     s.stale = []
+    s.grown = []
 }
 
 /// Draws a message. Blocks nothing can change any more are settled, so only its last block is drawn again,
