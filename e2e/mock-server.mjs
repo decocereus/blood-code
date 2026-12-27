@@ -227,6 +227,8 @@ const server = Bun.serve({
       return Response.json({ ok: true, seq: ledger?.seq })
     })
     if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
+    // The sockets that are open now stay open and nothing answers on them any more, as when the line died.
+    if (u.pathname === '/e2e/deaf' && req.method === 'POST') { for (const ws of sockets) ws.data.deaf = true; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
@@ -272,6 +274,7 @@ const server = Bun.serve({
     open(ws) { sockets.add(ws) },
     close(ws) { sockets.delete(ws) },
     message(ws, raw) {
+      if (ws.data.deaf) return
       let msg
       try { msg = JSON.parse(String(raw)) } catch { return }
       if (msg._tag === 'Ping') { sendJson(ws, { _tag: 'Pong' }); return }

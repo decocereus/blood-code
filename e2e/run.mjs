@@ -1040,6 +1040,23 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/rest'); await list(null); await post(baseUrl + '/e2e/crowd?n=0') }
   },
 
+  // A clock that stood still for a minute, as in a tab nobody looks at, is no reason to connect again: the line is asked first, and one that died meanwhile
+  // is given up in seconds. After a sleep there is a new connection at once.
+  async quietLine(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}
+    const asks = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.subscribeShell').length
+    const sleep = ms => cdp.eval(`window.slept ??= (now => { Date.now = () => now() + slept; return 0 })(Date.now), slept += ${ms}, 0`)
+    const back = async (ms, most) => { await cdp.eval('window.back = 0'); await post(baseUrl + '/e2e/deaf'); await sleep(ms); const from = await cdp.eval('performance.now()'); return await waitFor('back > 0') && Math.round(await cdp.eval('back') - from) < most }
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor("!!document.querySelector('[data-slot=sidebar] [data-act=open]')")) return {ok:false, reason:'No list'}
+    await pause(1500); const before = await asks()
+    for (let i = 0; i < 3; i++) { await sleep(60000); await pause(1500) }
+    await pause(3500); got.kept = await asks() === before
+    await cdp.eval("bloodCode.event = (e => (...a) => { if (a[0] === 'conn-up') back = performance.now(); return e.apply(bloodCode, a) })(bloodCode.event), 0")
+    got.minute = await back(60000, 8000); await pause(1500); got.sleep = await back(3600000, 3000)
+    return {ok:Object.values(got).every(v => v === true), ...got}
+  },
+
   // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
   async lostWork(cdp, baseUrl) {
     const {click, waitFor, press} = controls(cdp)
