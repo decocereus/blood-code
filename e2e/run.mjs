@@ -5,6 +5,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { CDP, startBrowser, startServer } from './browser.mjs'
+import { SCENES } from './scenes.mjs'
 
 const args = process.argv.slice(2)
 const arg = (k, d) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d }
@@ -131,6 +132,10 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 const modKey = async cdp => await cdp.eval('/mac/i.test(navigator.platform)') ? 4 : 2
 // Real T3 delegated-task ids carry literal `%3A` segments; keeping one here catches double-decoding regressions in frames and links.
 const THREAD_SUB = 'thread:delegated-task:command%3Amcp%3Ae2e-subagent'
+
+// Of a program that is cut in two (tools/split.mjs): whether it is not, and whether the page waits for the late part.
+const isWhole = async baseUrl => !WebAssembly.Module.customSections(new WebAssembly.Module(await (await fetch(baseUrl + '/blood-code.wasm')).arrayBuffer()), 'rest').length
+const HELD = "Promise.race([bloodCode.ready().then(() => false), new Promise(r => setTimeout(r, 60, true))])", isHeld = cdp => cdp.eval(HELD)
 
 const SUITES = {
   async cite(cdp, baseUrl) {
@@ -645,8 +650,8 @@ const SUITES = {
   // The late part of the program: what needs it while it is still on its way comes when it is there, and nothing is lost. When the server has no such file the page starts again, once.
   async latePart(cdp, baseUrl) {
     const {waitFor} = controls(cdp), url = baseUrl + '/env-e2e-local/e2e-thread-main', pen = "!!document.querySelector('[data-input=draft]')?.pen", rest = is => post(baseUrl + '/e2e/rest?is=' + is)
-    const whole = !WebAssembly.Module.customSections(new WebAssembly.Module(await (await fetch(baseUrl + '/blood-code.wasm')).arrayBuffer()), 'rest').length; if (whole) return {ok:true, whole}
-    const held = () => cdp.eval("Promise.race([bloodCode.ready().then(() => false), new Promise(r => setTimeout(r, 60, true))])")
+    if (await isWhole(baseUrl)) return {ok:true, whole:true}
+    const held = () => isHeld(cdp)
     try {
       await rest('hold'); await cdp.goto(url); if (!await waitFor(pen)) return {ok:false, reason:'The first page waits for the late part'}
       const early = await held(); await cdp.eval("(() => { const p = document.querySelector('[data-input=draft]').pen; p.edit(0, p.said().length, 'kept through it') })()")
@@ -668,6 +673,36 @@ const SUITES = {
       for (let i = 0; i < 60 && !again; i++) { await new Promise(r => setTimeout(r, 100)); again = await cdp.eval(`performance.timeOrigin !== ${born}`).catch(() => false) }
       return {ok:!early && waits && !before && came && free && kept && over && errors === 0 && again, early, over, waits, before, came, free, kept, errors, again}
     } finally { await rest(''); await cdp.goto(url); await cdp.eval("sessionStorage.removeItem('blood:again')").catch(() => {}); cdp.pageErrors.length = 0 }
+  },
+
+  // Whatever the open conversation holds, it is read and drawn by the first part of the program: with the late one held back all of it is there, and the page answers.
+  // One that waits calls something tools/split.mjs left out: see TALK there, and how tools/start.txt is written.
+  async scenes(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body)
+    const failed = (kind, message) => ({ run: 'run-failed', class: kind, code: 'x', message }), wide = [1440, 900], phone = [390, 844]
+    const T3 = {'blood:look':'t3'}, light = {'t3code:theme-appearance-mode':'light'}, own = {'t3code:theme':'meadow', 't3code:themes:v1':JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} },
+      ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
+    const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!whole) await ask('rest?is=hold')
+      for (const { name, size = wide, keep = {}, activity = '', fault = null } of visits) {
+        await ask('scene?is=' + name); await ask('activity?view=' + activity); await ask('fault', fault)
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: size[0], height: size[1], deviceScaleFactor: 1, mobile: size === phone })
+        await cdp.eval(`${clear}; for (const [k, v] of Object.entries(${JSON.stringify(keep)})) localStorage.setItem(k, v)`)
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen)`
+        await waitFor(`(async () => ${shown} || await ${HELD})()`)
+        // The answers to what the page asks for on its way come after the conversation.
+        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, ...cdp.pageErrors].filter(Boolean).join(' '))
+      }
+      return {ok: waits.length === 0, visits: visits.length, whole, waits}
+    } finally {
+      for (const path of ['rest', 'scene', 'activity?view=']) await ask(path); await ask('fault', null)
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+      await cdp.eval(clear).catch(() => {})
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    }
   },
 
   async groups(cdp, baseUrl) {
@@ -1578,7 +1613,7 @@ const SUITES = {
 const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
 for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
+const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
 const ALONE = new Set(['bootDrop'])

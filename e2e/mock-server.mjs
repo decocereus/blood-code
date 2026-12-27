@@ -4,6 +4,7 @@
 // Never touches :3773 or ~/.t3/userdata.
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { inScene, SCENES } from './scenes.mjs'
 import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
 
 const args = process.argv.slice(2)
@@ -69,6 +70,8 @@ const THREADS = [
 
 // A list that is longer than its place, a turn that failed, and files on the first message, each asked for by the suite that needs it.
 let crowd = 0, low = false, fault = null, files = []
+// One of the conversations of scenes.mjs in place of the short one.
+let scene = ''
 // Groups by thread, for the suite that asks for them. They stay through a reload, as on a real server.
 let groups = null
 const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
@@ -98,13 +101,13 @@ let said = 1
 // Scoped to the isolated mock. Always restore the ordinary thread after this suite.
 let activity = ''
 function activitySnapshot() {
-  const projection = makeMainProjection()
+  const projection = scene ? inScene(scene, makeMainProjection()) : makeMainProjection()
   if (files.length) projection.turnItems[0].attachments = files.map((name, i) => ({ type: 'file', id: `file-${i}`, name, mimeType: 'application/octet-stream', sizeBytes: 2048 }))
   if (fault) {
     Object.assign(projection.runs[0], { id: fault.run, status: 'failed' })
     projection.thread = { ...THREADS[0], status: 'failed', latestRunId: fault.run }
     for (const item of projection.turnItems) item.runId = fault.run
-    projection.turnItems.push({ id: 'item-error-' + fault.run, threadId: THREAD_MAIN, runId: fault.run, ordinal: 30, type: 'error', status: 'failed', completedAt: NOW, createdAt: NOW, updatedAt: NOW, failure: { class: fault.class, code: fault.code, message: fault.message } })
+    projection.turnItems.push({ id: 'item-error-' + fault.run, threadId: THREAD_MAIN, runId: fault.run, ordinal: 1000, type: 'error', status: 'failed', completedAt: NOW, createdAt: NOW, updatedAt: NOW, failure: { class: fault.class, code: fault.code, message: fault.message } })
   }
   if (!activity) return projection
   const startedAt = new Date(Date.now() - 76000).toISOString()
@@ -112,7 +115,7 @@ function activitySnapshot() {
   projection.thread = thread
   projection.subagents = []
   Object.assign(projection.runs[0], {startedAt, completedAt:null, status:'running'})
-  const next = {id:'request-1', ordinal:12, threadId:thread.id, runId:thread.activeRunId, startedAt}
+  const next = {id:'request-1', ordinal:1000, threadId:thread.id, runId:thread.activeRunId, startedAt}
   if (activity === 'working') {
     projection.turnItems.push({...next, type:'command_execution', input:'bun test --filter login', status:'running'})
     return projection
@@ -200,6 +203,7 @@ const server = Bun.serve({
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
+    if (u.pathname === '/e2e/scene' && req.method === 'POST') { const is = u.searchParams.get('is') ?? ''; if (is && !SCENES[is]) return new Response(null, { status: 400 }); scene = is; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/finish' && req.method === 'POST') {
       for (const [id, one] of launched) { one.thread = { ...one.thread, status: 'completed', activeRunId: null, updatedAt: low ? one.thread.updatedAt : new Date().toISOString() }; tellThread(id) }
@@ -265,7 +269,7 @@ const server = Bun.serve({
         }
         case 'orchestration.subscribeShell':
           ws.data.shellId = id
-          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads()].map(grouped) } }]))
+          sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshot: second ? { projects: [{ ...PROJECTS[0], id: 'proj-second' }], threads: [] } : { projects: PROJECTS, threads: activity ? [activitySnapshot().thread, ...THREADS.slice(1)] : [...THREADS, ...crowdThreads(), ...(SCENES[scene]?.threads?.(THREADS[0]) ?? [])].map(grouped) } }]))
           return
         case 'orchestration.subscribeThread': {
           const tid = payload?.threadId
