@@ -487,6 +487,29 @@ const SUITES = {
         results[state] = initially === (state !== 'working') && toggled && command && restored && value && one
         await cdp.screenshot('activity-'+state)
       }
+      // A long branch shrinks before either action moves. Restore still uses the full name.
+      await set('branch')
+      await cdp.goto(baseUrl+'/env-e2e-local/e2e-thread-main')
+      await click('[data-input=draft]')
+      await cdp.send('Input.insertText', {text:'Check the branch'})
+      const branch = '[data-pill-notice=branch]'
+      await cdp.waitFor(`document.querySelector('${branch} code')?.offsetWidth`, 12000, 'branch notice')
+      const {name, aligned, truncated} = await cdp.eval(`(() => {
+        const row = document.querySelector('${branch}'), code = row.querySelector('code')
+        const middle = e => { const r = e.getBoundingClientRect(); return r.y + r.height / 2 }
+        const aligned = [...row.querySelectorAll('[data-slot=composer-banner-icon], button')].every(e => Math.abs(middle(e) - middle(code)) < 1)
+        const truncated = code.scrollWidth > code.clientWidth && getComputedStyle(code).textOverflow === 'ellipsis'
+        return {name:code.textContent, aligned, truncated:truncated && code.title.includes(code.textContent)}
+      })()`)
+      await cdp.screenshot('activity-branch')
+      await post(baseUrl+'/e2e/mute?tags=vcs.switchRef')
+      await click(branch+' [data-act=talk-note-branch]')
+      const restoring = await waitFor("document.querySelector('[data-act=talk-note-branch]:disabled')?.textContent === 'Restoring...'")
+      await post(baseUrl+'/e2e/mute')
+      const {rpcLog} = await (await fetch(baseUrl+'/e2e/log')).json()
+      await click(branch+' [data-act=talk-note-close]')
+      const dismissed = await waitFor(`!document.querySelector('${branch}')`)
+      results.branch = aligned && truncated && restoring && dismissed && rpcLog.some(r => r.tag === 'vcs.switchRef' && r.payload.refName === name)
       // A lost connection is the pill itself: its icon stands level with its words.
       await set('working'); await cdp.goto(baseUrl+'/env-e2e-local/e2e-thread-main'); await waitFor("!!document.querySelector('[data-pill-toggle]')?.offsetWidth")
       await cdp.eval("window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0 } send() {} close() {} }, 0"); await fetch(baseUrl+'/e2e/drop',{method:'POST'})

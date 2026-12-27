@@ -130,6 +130,10 @@ function activitySnapshot() {
     for (const item of projection.turnItems) item.runId = fault.run
     projection.turnItems.push({ id: 'item-error-' + fault.run, threadId: THREAD_MAIN, runId: fault.run, ordinal: 1000, type: 'error', status: 'failed', completedAt: NOW, createdAt: NOW, updatedAt: NOW, failure: { class: fault.class, code: fault.code, message: fault.message } })
   }
+  if (activity === 'branch') {
+    projection.thread = {...THREADS[0], branch:'feature/a-long-branch-name-that-will-not-fit-in-the-pill'}
+    return projection
+  }
   if (!activity) return projection
   const startedAt = new Date(Date.now() - 76000).toISOString()
   const thread = {...THREADS[0], status:'running', activeRunId:'run-1', latestRunStartedAt:startedAt}
@@ -208,7 +212,7 @@ const server = Bun.serve({
     }
     if (u.pathname === '/e2e/activity' && req.method === 'POST') {
       const view = u.searchParams.get('view')
-      if (!['','working','approval','secret','question'].includes(view)) return new Response(null,{status:400})
+      if (!['','working','approval','secret','question','branch'].includes(view)) return new Response(null,{status:400})
       activity = view
       return Response.json({ok:true})
     }
@@ -258,7 +262,7 @@ const server = Bun.serve({
       }, { headers: CORS })
     }
     if (u.pathname === '/api/auth/session') {
-      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(reads ? ['filesystem:read'] : [])], auth: { policy: 'local', bootstrapMethods: [] } })
+      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(activity === 'branch' ? ['source-control:write'] : []), ...(reads ? ['filesystem:read'] : [])], auth: { policy: 'local', bootstrapMethods: [] } })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
       return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
