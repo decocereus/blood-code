@@ -35,6 +35,9 @@ const settle = (l, move) => {
   if (was) { for (const [n, p] of was) { const q = next.get(n); if (q && crossed(p, q)) jump.add(n); if ((!q || jump.has(n)) && p.height) count++ } for (const [n, p] of next) if ((!was.has(n) || jump.has(n)) && p.height) count++ }
   const go = move && was && !still.matches && count <= 40, kept = n => next.has(n) && !jump.has(n), by = new Map
   let shift = 0; if (v) { const max = v.scrollHeight - v.clientHeight; if (scrolled > max && v.scrollTop >= max - 1) shift = v.scrollTop - scrolled }
+  // Only a row whose way passes the visible part of the list, or half its height beyond it, has to move: a motion costs its row a layer and a style in each frame, seen or not.
+  const box = v?.getBoundingClientRect(), above = v ? box.top - l.getBoundingClientRect().top - box.height / 2 : -Infinity, below = v ? above + box.height * 2 : Infinity
+  const seen = (p, d) => p.top + Math.max(d, 0) + p.height >= above && p.top + Math.min(d, 0) <= below
   const ride = (list, i, stays) => { while (--i >= 0) { const d = by.get(list[i]); if (d !== undefined) return d; if (stays(list[i])) return left(list[i]) } }
   if (!go) unfade()
   else {
@@ -46,11 +49,11 @@ const settle = (l, move) => {
   for (const n of [...running.keys()]) if (!go || !next.has(n)) stop(n)
   if (go) { const list = [...next.keys()]; for (const [i, n] of list.entries()) {
     const p = next.get(n), d = by.get(n)
-    if (was.has(n) && !jump.has(n)) { if (d !== undefined) slide(n, d); continue }
+    if (was.has(n) && !jump.has(n)) { if (d !== undefined) seen(p, d) ? slide(n, d) : stop(n); continue }
     if (!p.height) continue
     const r = ride(list, i, x => was.has(x) && !jump.has(x)), travel = r === undefined ? -Math.min(p.height, 40) : r, animation = n.animate([{ opacity: 0, transform: `translateY(${travel}px)` }, { opacity: 1, transform: 'translateY(0px)' }], time); coming.set(n, { animation, travel }); after(coming, n, animation)
   } }
-  if (released) { if (!still.matches) for (const [n, p] of next) { const top = released.tops.get(n); if (top !== undefined) slide(n, top - p.top) } released = null }
+  if (released) { if (!still.matches) for (const [n, p] of next) { const top = released.tops.get(n); if (top !== undefined && seen(p, top - p.top)) slide(n, top - p.top) } released = null }
   was = next; if (v) scrolled = v.scrollTop
 }
 /** Remembers where the rows are at a release: from there they slide to where the drop puts them. */

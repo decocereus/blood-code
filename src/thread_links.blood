@@ -5,6 +5,9 @@ namespace blood_code
 
 pub struct ParsedThreadLink { env: str, thread: str, hosted: bool }
 
+/// A message with a thread link in it as it was when it was last read: its text, the server's address then, and the links.
+pub struct LinksRead { text: str, origin: str, links: Vec<ParsedThreadLink> }
+
 priv const HOSTED_THREAD_PREFIX: str = "https://app.t3.codes/threads/"
 priv const V2_THREAD_PREFIX: str = "t3-thread://v2/"
 priv const V1_THREAD_PREFIX: str = "t3-thread://v1/"
@@ -153,7 +156,7 @@ priv fn clean_thread_label(label: str) -> str {
     if trimmed.is_empty() { "Thread" } else { trimmed }
 }
 
-priv fn App.env_saved(s: App, env: str) -> bool {
+pub fn App.env_saved(s: App, env: str) -> bool {
     env.is_empty() || s.is_here(env) || !s.host_for_env(env).is_empty()
 }
 
@@ -191,7 +194,7 @@ priv fn thread_id_candidates(link: ParsedThreadLink) -> (str, str) {
 /// For v1 links (`env` empty), defers cross-environment fallback until local metadata establishes absence
 /// (matching upstream `MarkdownThreadLink.tsx`).
 /// Returns `(loaded, resolved_env, resolved_thread_id, title, project_id, settled_missing)`.
-priv fn App.resolve_thread_link(s: App, link: ParsedThreadLink) -> (bool, str, str, str, str, bool) {
+pub fn App.resolve_thread_link(s: App, link: ParsedThreadLink) -> (bool, str, str, str, str, bool) {
     let eff_env = if link.env.is_empty() { s.menus.place.clone() } else { link.env.clone() }
     let (raw_cand, dec_cand) = thread_id_candidates(link)
     let cands: Vec<str> = [raw_cand.clone()]
@@ -362,11 +365,14 @@ priv fn fence_close_at(rest: view str, ch: u8, min_len: u64) -> bool {
 
 priv fn in_ranges(ranges: Vec<(u64, u64)>, pos: u64) -> bool { range_end_at(ranges, pos) > pos }
 
+/// `ranges` are in order and do not overlap.
 priv fn range_end_at(ranges: Vec<(u64, u64)>, pos: u64) -> u64 {
-    for (s, e) in ranges {
-        if pos >= s && pos < e { return e }
+    let (lo, hi) = (0u64, ranges.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranges[mid].1 <= pos { lo = mid + 1 } else { hi = mid }
     }
-    pos
+    if lo < ranges.len() && ranges[lo].0 <= pos { ranges[lo].1 } else { pos }
 }
 
 /// Skips horizontal whitespace and at most one line ending (+ optional matching blockquote markers and spaces/tabs)
@@ -490,13 +496,11 @@ priv fn match_ref_def_end(b: [u8], start: u64, depth: u64) -> Option<u64> {
     ref_parse_title_eol(b, ws, depth)
 }
 
-/// Computes byte ranges in `text` that are literal Markdown code, reference definitions, or HTML tags
-/// (excluded from thread-link rewriting & metadata fetching).
-pub fn markdown_excluded_ranges(text: str) -> Vec<(u64, u64)> {
+/// Fenced code blocks (top-level, blockquoted, or inside lists), indented code blocks, and link reference definitions, in order.
+priv fn markdown_block_ranges(text: str) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let n = text.len()
     let b: [u8] = text
-    // Pass 1: Fenced code blocks (top-level, blockquoted, or inside lists), indented code blocks, and link reference definitions.
     let at: u64 = 0
     let fence_ch: u8 = 0u8
     let fence_len: u64 = 0
@@ -560,12 +564,23 @@ pub fn markdown_excluded_ranges(text: str) -> Vec<(u64, u64)> {
         at = next_at
     }
     if fence_ch != 0u8 { out.push((fence_start, n)) }
+    out
+}
 
-    // Pass 2: Multiline inline backtick spans & raw HTML tags outside block code.
+/// Computes byte ranges in `text` that are literal Markdown code, reference definitions, or HTML tags
+/// (excluded from thread-link rewriting & metadata fetching). They are in order and do not overlap.
+pub fn markdown_excluded_ranges(text: str) -> Vec<(u64, u64)> {
+    let blocks = markdown_block_ranges(text)
+    let out: Vec<(u64, u64)> = []
+    let n = text.len()
+    let b: [u8] = text
+    // Multiline inline backtick spans & raw HTML tags outside block code. `block` is the first block that ends after `i`.
+    let block: u64 = 0
     let i: u64 = 0
     while i < n {
-        let skip = range_end_at(out, i)
-        if skip > i { i = skip; continue }
+        while block < blocks.len() && blocks[block].1 <= i { block += 1 }
+        let wall = if block < blocks.len() { blocks[block].0 } else { n }
+        if wall <= i { out.push((i, blocks[block].1)); i = blocks[block].1; continue }
         let c = b[i]
         // Backslash escape of ASCII punctuation
         if c == '\\' && i + 1 < n && b[i + 1] >= 33u8 && b[i + 1] <= 126u8 { i += 2; continue }
@@ -576,8 +591,7 @@ pub fn markdown_excluded_ranges(text: str) -> Vec<(u64, u64)> {
             let j = i + ticks
             let found = false
             let found_end: u64 = 0
-            while j < n {
-                if in_ranges(out, j) { break }
+            while j < wall {
                 if b[j] == '\n' {
                     // Blank line ends paragraph -> code span cannot cross it
                     let k = j + 1
@@ -1014,36 +1028,54 @@ pub fn App.thread_link_fetch_pair(mut s: App, env: str, thread: str, alt_thread:
     }
 }
 
-/// Scans current thread items (skipping Markdown code/HTML excluded ranges) for unresolved thread links and fetches their metadata once.
+/// The thread links written in a message, skipping Markdown code/HTML excluded ranges.
+priv fn thread_links_read(text: str, origin: str) -> Vec<ParsedThreadLink> {
+    let links: Vec<ParsedThreadLink> = []
+    let excluded = markdown_excluded_ranges(text)
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let skip = range_end_at(excluded, at)
+        if skip > at { at = skip; continue }
+        let hit = next_thread_url(text, origin, at)
+        if hit >= n { break }
+        if in_ranges(excluded, hit) { at = range_end_at(excluded, hit); continue }
+        let end = hit
+        while end < n && !is_url_stop(text.byte(end)) && text.byte(end) != ')' && !in_ranges(excluded, end) { end += 1 }
+        while end > hit && is_trailing_punct(text.byte(end - 1)) { end -= 1 }
+        if parse_thread_href(text[hit..end].clone(), origin) is .Some(link) { links.push(move link) }
+        at = if end > hit { end } else { hit + 1 }
+    }
+    links
+}
+
+priv fn LinksRead.new(text: str, origin: str) -> LinksRead { LinksRead { text: text.clone(), origin: origin.clone(), links: thread_links_read(text, origin) } }
+
+/// Fetches the metadata of unresolved thread links in the current thread's messages, once each. A message is read again only when its text is another.
 pub fn App.thread_links_want(mut s: App) {
     if s.lost || s.shell == 0 { return }
     let origin = s.thread_link_origin()
-    let pending: Vec<(str, str, str)> = []
+    let read = std.mem.replace(mut s.talk.names.read, [])
+    let count: u64 = 0
     for it in s.items {
         if it.kind != "user_message" && it.kind != "assistant_message" { continue }
         let t: view str = it.text
         if !t.contains(HOSTED_THREAD_PREFIX) && !t.contains("t3-thread://v") && (origin.is_empty() || !t.contains(origin)) { continue }
-        let owned = t.clone()
-        let excluded = markdown_excluded_ranges(owned)
-        let at: u64 = 0
-        let n = owned.len()
-        while at < n {
-            let skip = range_end_at(excluded, at)
-            if skip > at { at = skip; continue }
-            let hit = next_thread_url(owned, origin, at)
-            if hit >= n { break }
-            if in_ranges(excluded, hit) { at = range_end_at(excluded, hit); continue }
-            let end = hit
-            while end < n && !is_url_stop(owned.byte(end)) && owned.byte(end) != ')' && !in_ranges(excluded, end) { end += 1 }
-            while end > hit && is_trailing_punct(owned.byte(end - 1)) { end -= 1 }
-            if parse_thread_href(owned[hit..end].clone(), origin) is .Some(link) {
-                let (loaded, eff, tid, rtitle, _, missing) = s.resolve_thread_link(link)
-                let (_, alt_tid) = thread_id_candidates(link)
-                if !loaded && rtitle.is_empty() && !missing && s.env_saved(eff) { pending.push((eff, tid, alt_tid)) }
-            }
-            at = if end > hit { end } else { hit + 1 }
+        if count == read.len() { read.push(LinksRead.new(it.text, origin)) }
+        else if read[count].text != t || read[count].origin != origin { read[count] = LinksRead.new(it.text, origin) }
+        count += 1
+    }
+    read.truncate(count)
+    // Which of them have a title changes with the list, the connections and the answers, so that is asked each time.
+    let pending: Vec<(str, str, str)> = []
+    for m in read {
+        for link in m.links {
+            let (loaded, eff, tid, rtitle, _, missing) = s.resolve_thread_link(link)
+            let (_, alt_tid) = thread_id_candidates(link)
+            if !loaded && rtitle.is_empty() && !missing && s.env_saved(eff) { pending.push((eff, tid, alt_tid)) }
         }
     }
+    s.talk.names.read = move read
     for (env, tid, alt) in pending { s.thread_link_fetch_pair(env, tid, alt) }
 }
 
