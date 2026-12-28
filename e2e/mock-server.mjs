@@ -265,7 +265,7 @@ const server = Bun.serve({
       }, { headers: CORS })
     }
     if (u.pathname === '/api/auth/session') {
-      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(activity === 'branch' ? ['source-control:write'] : []), ...(reads ? ['filesystem:read'] : [])], auth: { policy: 'local', bootstrapMethods: [] } })
+      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(activity === 'branch' ? ['source-control:write'] : []), ...(reads ? ['filesystem:read'] : [])], auth: { policy: 'local', bootstrapMethods: [] } }, { headers: CORS })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
       return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
@@ -373,6 +373,7 @@ const server = Bun.serve({
           const cfg = {
             version: '0.0.0-e2e',
             environmentId: envId,
+            ...(second ? { cwd: '/home/e2e' } : {}),
             label,
             environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, attachmentUploads: true } },
             providers: [
