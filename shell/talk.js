@@ -55,7 +55,7 @@ document.addEventListener('load', e => { if (e.target.localName === 'img' && scr
 const boxes = new ResizeObserver(all => { const n = all.at(-1).contentRect.height; if (!n || n === high) return; high = n; under('--chat-tail', n + 44); end() })
 // So does opening the terminal or the panel: it makes the conversation lower or narrower.
 // The conversation's own margin gives back what the scrollbar takes.
-const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) document.documentElement.style.setProperty('--chat-timeline-gutter', `${(s.offsetWidth - s.clientWidth) / 2}px`); end(); soon() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }
+const sizes = new ResizeObserver(() => { const s = scroller(); if (s?.offsetWidth) under('--chat-timeline-gutter', (s.offsetWidth - s.clientWidth) / 2, '[data-chat-canvas]'); end(); soon() }); let seen = [], sized = () => { const s = scroller(), now = s ? [s, s.firstElementChild].filter(Boolean) : []; if (now.length === seen.length && now.every((e, i) => e === seen[i])) return; for (const e of seen) sizes.unobserve(e); for (const e of now) sizes.observe(e); seen = now }
 let watched, watchDue = 0
 const syncWatch = () => {
   watchDue = 0; sized()
