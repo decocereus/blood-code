@@ -42,7 +42,7 @@ When a new version is out, an update button appears at the bottom of the sidebar
 
 You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
-We tested v1.3.1 in Chrome with T3 Code `0.1.17` and `0.1.18`, and with T3 Code Nightly `0.1.18-nightly.20261225.6774`, `0.1.19-nightly.20261226.6820`, and `0.1.19-nightly.20261227.6872`. Other versions may show a compatibility warning.
+We tested v1.3.2 with T3 Code Nightly `0.1.19-nightly.20261228.6911`, and v1.3.1 in Chrome with T3 Code `0.1.17` and `0.1.18`, and with T3 Code Nightly `0.1.18-nightly.20261225.6774`, `0.1.19-nightly.20261226.6820`, and `0.1.19-nightly.20261227.6872`. Other versions may show a compatibility warning.
 
 ## Themes and Blood Mode
 
@@ -116,7 +116,7 @@ At startup, `shell/main.js` loads WebAssembly, finds connected machines and open
 
 ## Known limits
 
-- The WebAssembly module is 21.3 MB, 8.6 MB of it needed to start. The first visit over a slow connection takes a while.
+- The WebAssembly module is 21.4 MB, 9.6 MB of it needed to start. The first visit over a slow connection takes a while.
 - New T3 Code server features may take time to reach Blood Code.
 - Release builds take about a minute because Blood 0.0.25 links the entire program on each build.
 
