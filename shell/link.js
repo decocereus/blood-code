@@ -212,6 +212,8 @@ export const served = () => serving ??= (async () => {
     return { id: d.environmentId, label: d.label, local: true, socket: async () => { if (!freshAt || Date.now() - freshAt >= 3000) await known(d.environmentId, location.origin); freshAt = 0; return seat(to.href, { http: location.origin, cookie: true }) } }
   } catch { }
 })()
+// The desktop app opens its window while this computer's server still starts, and gives a token for that server only once it is ready.
+export const coming = () => { try { const b = bridge(); return !!b?.getLocalEnvironmentBootstraps && b.getLocalEnvironmentEnabled?.() !== false && !(b.getLocalEnvironmentBootstraps() ?? []).some(e => e.id === 'primary' && e.bootstrapToken) } catch { return false } }
 async function theirs() {
   const out = [], b = bridge(), own = await served(); if (own) return [own]; if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
   const bootEntries = (b.getLocalEnvironmentBootstraps?.() ?? []).filter(e => e.httpBaseUrl && e.bootstrapToken)

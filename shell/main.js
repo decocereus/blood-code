@@ -1,4 +1,4 @@
-import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
+import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 // How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
 // are told: on the root element every line typed would restyle the whole page. So would a rule here that ends in `*`.
@@ -80,6 +80,9 @@ const guestPromise = front === 'guest' ? import('./guest.js') : Promise.resolve(
 // Eagerly discover machines & pre-open the WebSocket while blood-code.wasm downloads and compiles!
 const hintSeat = place()
 let preConnect = null
+// How long this computer's server may take to start before the page goes on without it. A server that updates its database says so, and may take longer.
+const PATIENCE = 15000; let until = 0, again = 0, gaveUp = 0
+const waits = () => { if (!coming()) { until = 0; return false } until ||= performance.now() + PATIENCE; return performance.now() < until }
 if (!front) {
   preConnect = (async () => {
     const discovered = await machines()
@@ -219,9 +222,25 @@ document.addEventListener('keydown', e => {
 })
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
 let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
-function starts(all, seat, now) { const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]; return want.map(w => live.find(m => m.id === w)).find(Boolean) ?? live[0] }
+function starts(all, seat, now) {
+  const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]
+  // The one that is wanted may be the one that still starts.
+  const hit = w => live.find(m => m.id === w); if (waits() && !hit(want.find(Boolean))) return
+  return want.map(hit).find(Boolean) ?? live[0]
+}
+// Looks until this computer's server is there, and takes it in.
+async function lookAgain() {
+  if (await window.desktopBridge?.getDatabaseMigrationProgress?.().catch(() => null)) until = performance.now() + PATIENCE
+  if (over) return
+  const late = performance.now() >= until; again = coming() ? setTimeout(lookAgain, late ? 2000 : 250) : 0
+  if (!again) return at ? pick() : connect()
+  // Once: what else is there takes over, or the page asks for a machine.
+  if (late && !at && gaveUp !== until) { gaveUp = until; connect() }
+}
 function applyPicked(discovered) {
-  list = discovered; at = starts(list, seat, at?.id); window.__bloodGhostAt?.(at?.id)
+  if (coming()) again ||= setTimeout(lookAgain, 250)
+  const next = starts(discovered, seat, at?.id); if (!next && waits()) return
+  list = discovered; at = next; window.__bloodGhostAt?.(at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
