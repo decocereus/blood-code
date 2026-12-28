@@ -1515,7 +1515,7 @@ const SUITES = {
       // One that is gone: at once.
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
       const dead = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0; setTimeout(() => this.onclose?.({}), 50) } send() {} close() {} }`})
-      await reload(); await waitFor(`!!document.getElementById('root').firstElementChild && !${there}`); out.dead = await cdp.eval(`({was:${began}, left:Math.round((__seen.frames.find(f => !f[1].startsWith('picture') && f[0] > (__seen.frames.find(x => x[1].startsWith('picture'))?.[0] ?? 1e9))?.[0] ?? 1e9) - __seen.from)})`)
+      await reload(); await waitFor(`!!document.getElementById('root').firstElementChild && !${there} && !__seen.frames.at(-1)?.[1].startsWith('picture')`); out.dead = await cdp.eval(`({was:${began}, left:Math.round((__seen.frames.find(f => !f[1].startsWith('picture') && f[0] > (__seen.frames.find(x => x[1].startsWith('picture'))?.[0] ?? 1e9))?.[0] ?? 1e9) - __seen.from)})`)
       await cdp.send('Page.removeScriptToEvaluateOnNewDocument', dead)
       // Another look, another machine, or the machine taken away: no picture.
       out.none = {}
@@ -1726,14 +1726,15 @@ const SUITES = {
         // Fewer than 50 changes would mean that it hardly moves on a machine that draws all its frames.
         if (still ? s.ring : s.ring > 110 || s.ring < Math.min(50, s.frames / 4)) bad.push(`${name}: the ring moved ${s.ring} times in 5.3 s`)
         if (still || mode ? s.line : s.line > 50 || s.line < 10) bad.push(`${name}: the line moved ${s.line} times in 5.3 s`)
-        if (s.apart) bad.push(`${name}: the line moved ${s.apart} times without the ring`)
+        // A frame drawn right at a step can hold the new place of one and the old one of the other. On clocks of their own it is most of the 44.
+        if (s.apart > 2) bad.push(`${name}: the line moved ${s.apart} times without the ring`)
       }
       // The script that slows them comes long after they began, as on a slow line. Until then they run as fast as the screen.
       await cdp.send('Emulation.setEmulatedMedia', {features:[]}); cdp.late = 3000; await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/chat.js*'}]})
       if (!await open()) bad.push('late script: no agent at work'); else {
         if (!await waitFor(`!(${here}) && ${lights}.length === 2 && ${lights}.every(a => a.effect.getTiming().easing === 'linear')`)) bad.push('late script: it was not late')
         await waitFor(here); await pause(300); const s = seen['late script'] = await watch()
-        if (s.ring > 110 || s.ring < Math.min(50, s.frames / 4) || s.line > 50 || s.line < 10 || s.apart) bad.push(`late script: ${JSON.stringify(s)}`)
+        if (s.ring > 110 || s.ring < Math.min(50, s.frames / 4) || s.line > 50 || s.line < 10 || s.apart > 2) bad.push(`late script: ${JSON.stringify(s)}`)
         // Whatever makes a light anew: each time all that run are in steps, on one clock.
         const calm = n => `(l => l.length === ${n} && l.every(a => a.effect.getTiming().easing.startsWith('steps(') && Math.abs(a.startTime / 50 - Math.round(a.startTime / 50)) < .001))(${lights})`, want = async (name, n) => { if (!await waitFor(calm(n))) bad.push(name + ': ' + await cdp.eval(`JSON.stringify(${lights}.map(a => [a.animationName, a.effect.getTiming().easing, a.startTime]))`)) }
         const wear = more => cdp.eval(`bloodCode.event('look', '', ${JSON.stringify(JSON.stringify({theme:'system', mode:'dark', ...more}))})`), write = text => cdp.eval(`(pen => pen.edit(0, pen.said().length, ${JSON.stringify(text)}))(document.querySelector('[data-input=draft]').pen)`)
