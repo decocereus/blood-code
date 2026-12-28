@@ -729,24 +729,26 @@ const SUITES = {
     const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body)
     const failed = (kind, message) => ({ run: 'run-failed', class: kind, code: 'x', message }), wide = [1440, 900], phone = [390, 844]
     const T3 = {'blood:look':'t3'}, light = {'t3code:theme-appearance-mode':'light'}, own = {'t3code:theme':'meadow', 't3code:themes:v1':JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])}
-    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} },
+    // The library sorts more than 256 threads another way than a few, and reads a number with an exponent by a function that no other needs.
+    const fine = {'t3code:theme':'fine', 't3code:themes:v1':JSON.stringify([{id:'fine', label:'Fine', appearance:'light', colors:{chrome:'oklch(0.94 2.1e-7 145)', canvas:'#f4faf3'}}])}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 },
       ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
     const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
     try {
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!whole) await ask('rest?is=hold')
-      for (const { name, size = wide, keep = {}, activity = '', fault = null } of visits) {
-        await ask('scene?is=' + name); await ask('activity?view=' + activity); await ask('fault', fault)
+      for (const { name, size = wide, keep = {}, activity = '', fault = null, crowd = 0 } of visits) {
+        await ask('scene?is=' + name); await ask('crowd?n=' + crowd); await ask('activity?view=' + activity); await ask('fault', fault)
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: size[0], height: size[1], deviceScaleFactor: 1, mobile: size === phone })
         await cdp.eval(`${clear}; for (const [k, v] of Object.entries(${JSON.stringify(keep)})) localStorage.setItem(k, v)`)
         await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
-        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen)`
+        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen && document.querySelectorAll('[data-r="side:e2e-crowd-${crowd - 1}"]').length === ${crowd ? 1 : 0})`
         await waitFor(`(async () => ${shown} || await ${HELD})()`)
         // The answers to what the page asks for on its way come after the conversation.
-        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, ...cdp.pageErrors].filter(Boolean).join(' '))
+        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, crowd && crowd + ' threads', ...cdp.pageErrors].filter(Boolean).join(' '))
       }
       return {ok: waits.length === 0, visits: visits.length, whole, waits}
     } finally {
-      for (const path of ['rest', 'scene', 'activity?view=']) await ask(path); await ask('fault', null)
+      for (const path of ['rest', 'scene', 'crowd', 'activity?view=']) await ask(path); await ask('fault', null)
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await cdp.eval(clear).catch(() => {})
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
@@ -1575,6 +1577,47 @@ const SUITES = {
       }
       return {ok:!bad.length, bad:bad.slice(0, 8), seen}
     } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await post(baseUrl + '/e2e/crowd?n=0'); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main') }
+  },
+
+  // While the open thread's agent works, the light on the stop button and on the workspace moves 20 times a second at most, both in the same frames.
+  async calmLight(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], seen = {}
+    // The angle of the one and the place of the other in every frame of two of the line's rounds.
+    const watch = async () => JSON.parse(await cdp.eval(`(async () => { const at = (s, k) => { const e = document.querySelector(s); return e ? getComputedStyle(e, '::after')[k] : '' }, got = []
+      for (const end = performance.now() + 5300; performance.now() < end;) { await new Promise(requestAnimationFrame); got.push([at('[data-act=stop]', 'transform'), at('section[aria-label=Workspace]', 'transform') + at('section[aria-label=Workspace]', 'opacity')]) }
+      const turns = i => got.flatMap((g, n) => n && g[i] !== got[n - 1][i] ? [n] : []), ring = turns(0), line = turns(1); return JSON.stringify({frames:got.length, ring:ring.length, line:line.length, apart:line.filter(n => !ring.includes(n)).length}) })()`))
+    // A draft that an earlier suite left behind makes the button Send again, so the box is emptied first.
+    const open = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return false
+      await cdp.eval("(pen => pen.edit(0, pen.said().length, ''))(document.querySelector('[data-input=draft]').pen)"); return waitFor("!!document.querySelector('[data-act=stop]')?.offsetWidth") }
+    const here = "performance.getEntriesByType('resource').some(e => e.name.includes('/chat.js') && e.responseEnd > 0)", lights = "document.getAnimations().filter(a => /^(blood-orbit|bc-workspace)$/.test(a.animationName) && a.effect.getTiming().iterations === Infinity)"
+    await post(baseUrl + '/e2e/activity?view=working'); await cdp.goto(baseUrl)
+    try {
+      for (const [name, media, mode] of [['own look', 'no-preference', ''], ['Blood Mode', 'no-preference', '"mode"'], ['less motion', 'reduce', '']]) {
+        await cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion', value:media}]})
+        await cdp.eval(`localStorage.setItem('blood:palette', ${JSON.stringify(mode)})`)
+        if (!await open()) { bad.push(name + ': no agent at work'); continue }
+        await waitFor(here); const s = seen[name] = await watch(), still = media === 'reduce'
+        // Fewer than 50 changes would mean that it hardly moves on a machine that draws all its frames.
+        if (still ? s.ring : s.ring > 110 || s.ring < Math.min(50, s.frames / 4)) bad.push(`${name}: the ring moved ${s.ring} times in 5.3 s`)
+        if (still || mode ? s.line : s.line > 50 || s.line < 10) bad.push(`${name}: the line moved ${s.line} times in 5.3 s`)
+        if (s.apart) bad.push(`${name}: the line moved ${s.apart} times without the ring`)
+      }
+      // The script that slows them comes long after they began, as on a slow line. Until then they run as fast as the screen.
+      await cdp.send('Emulation.setEmulatedMedia', {features:[]}); cdp.late = 3000; await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/chat.js*'}]})
+      if (!await open()) bad.push('late script: no agent at work'); else {
+        if (!await waitFor(`!(${here}) && ${lights}.length === 2 && ${lights}.every(a => a.effect.getTiming().easing === 'linear')`)) bad.push('late script: it was not late')
+        await waitFor(here); await pause(300); const s = seen['late script'] = await watch()
+        if (s.ring > 110 || s.ring < Math.min(50, s.frames / 4) || s.line > 50 || s.line < 10 || s.apart) bad.push(`late script: ${JSON.stringify(s)}`)
+        // Whatever makes a light anew: each time all that run are in steps, on one clock.
+        const calm = n => `(l => l.length === ${n} && l.every(a => a.effect.getTiming().easing.startsWith('steps(') && Math.abs(a.startTime / 50 - Math.round(a.startTime / 50)) < .001))(${lights})`, want = async (name, n) => { if (!await waitFor(calm(n))) bad.push(name + ': ' + await cdp.eval(`JSON.stringify(${lights}.map(a => [a.animationName, a.effect.getTiming().easing, a.startTime]))`)) }
+        const wear = more => cdp.eval(`bloodCode.event('look', '', ${JSON.stringify(JSON.stringify({theme:'system', mode:'dark', ...more}))})`), write = text => cdp.eval(`(pen => pen.edit(0, pen.said().length, ${JSON.stringify(text)}))(document.querySelector('[data-input=draft]').pen)`)
+        await wear({bloodPalette:'mode'}); await want('into Blood Mode', 1); await wear({look:'t3'}); await want("into T3 Code's look", 0); await wear({}); await want('back in the own look', 2)
+        await write('a word'); await want('Send in place of Stop', 1); await write(''); await want('Stop again', 2)
+        const line = `${lights}.find(a => a.animationName === 'bc-workspace')`; await cdp.eval(`void (window.lineWas = ${line})`)
+        await post(baseUrl + '/e2e/drop'); if (!await waitFor(`${line} && ${line} !== window.lineWas`)) bad.push('the connection is not back'); await want('after a lost connection', 2)
+      }
+      return {ok:!bad.length, bad, seen}
+    } finally { await cdp.send('Fetch.disable').catch(() => {}); delete cdp.late; await cdp.eval("localStorage.removeItem('blood:palette')").catch(() => {}); await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await post(baseUrl + '/e2e/activity?view=') }
   },
 
   // Every edge that can be dragged, with a real pointer: the main sidebar with its bounds, its handle and its double click, the right panel and the terminal drawer.
