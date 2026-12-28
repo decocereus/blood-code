@@ -41,12 +41,13 @@ document.addEventListener('focusin', e => { const b = over(e); if (b?.matches(':
 
 // Blood Code's own update. Its version is in the page, the newest one for this T3 Code in the listing it is installed from, and the installer leaves a file beside the page.
 const OWN = 'blood:own-update', LIST = 'https://t3extensions.com/registry.json', SLUG = 'decocereus/blood-code', mine = document.querySelector('meta[name=version]')?.content ?? ''
+let asked = Date.now()
 const news = async loud => {
   const said = { now: mine, loud, cli: false, to: '', tested: [], builds: {}, why: '' }
   try { said.cli = (await (await fetch('./t3ext-manifest.json', { cache: 'no-store' })).json()).slug === SLUG } catch { }
   try {
     const r = await fetch(LIST, { cache: 'no-cache', credentials: 'omit', referrerPolicy: 'no-referrer' }); if (!r.ok) throw Error(`The list of versions answered with ${r.status}.`)
-    const it = (await r.json()).listings?.find(l => l.slug === SLUG); const ver = url => url?.match(/\/v(\d+\.\d+\.\d+)\//)?.[1] ?? ''; said.to = ver(it?.install?.url); said.builds = Object.fromEntries(Object.entries(it?.install?.builds ?? {}).map(([k, b]) => [k, ver(b?.url)]).filter(b => b[1])); said.tested = it?.t3Versions ?? []
+    const it = (await r.json()).listings?.find(l => l.slug === SLUG); asked = Date.now(); const ver = url => url?.match(/\/v(\d+\.\d+\.\d+)\//)?.[1] ?? ''; said.to = ver(it?.install?.url); said.builds = Object.fromEntries(Object.entries(it?.install?.builds ?? {}).map(([k, b]) => [k, ver(b?.url)]).filter(b => b[1])); said.tested = it?.t3Versions ?? []
   } catch (e) { said.why = words(e) }
   app.event('up-own', '', JSON.stringify(said))
 }
@@ -60,5 +61,7 @@ if (bridge?.isCustomFrontend?.() && parent === window) {
     // The window can be loaded anew before the page got to T3 Code's own update, which was to follow.
     if (kept.then) setTimeout(async () => { const s = await bridge.getUpdateState?.().catch(() => null); if (s?.status === 'downloaded' && s.downloadedVersion === kept.then) install(kept.then, '') }, 3000)
   }
-  setTimeout(news, 8000); setInterval(news, 4 * 3600e3)
+  // Every hour, and when the reader comes back after ten minutes or more. A list that did not come is asked for again the next time.
+  const back = () => { if (!document.hidden && Date.now() - asked > 600e3) news() }
+  setTimeout(news, 8000); setInterval(news, 3600e3); addEventListener('focus', back); document.addEventListener('visibilitychange', back)
 }

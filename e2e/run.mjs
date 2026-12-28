@@ -1876,6 +1876,24 @@ const SUITES = {
     } finally { two.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
 
+  // A new Blood Code is found while the app stays open: when the reader comes back after a while, not each time. A list that does not come leaves the button.
+  async ownUpdate(cdp, baseUrl) {
+    const waitFor = (c, ms = 10000) => cdp.waitFor(c, ms).then(() => true, () => false), two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), got = {}, button = "!!document.querySelector('[data-sidebar-update] [aria-label=\"Update Blood Code to 99.0.0\"]')"
+    const deaf = await listen(cdp, `{ const real = window.fetch, clock = Date.now; window.later = 0; window.asked = 0; window.newest = '1.0.0'; Date.now = () => clock() + window.later
+      window.fetch = (url, how) => { if (String(url).includes('t3ext-manifest.json')) return Promise.resolve(Response.json({slug:'decocereus/blood-code'})); if (!String(url).includes('t3extensions.com')) return real(url, how)
+        window.asked++; return newest ? Promise.resolve(Response.json({listings:[{slug:'decocereus/blood-code', t3Versions:['0.1.17'], install:{url:'https://x.test/v' + newest + '/blood-code.tar.gz'}}]})) : Promise.reject(Error('No line')) }
+      window.desktopBridge = { isCustomFrontend: () => true, getUpdateState: async () => ({enabled:true, status:'up-to-date', currentVersion:'0.1.18'}), getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', bootstrapToken: 'e2e' }] } }`)
+    const back = async (minutes, newest) => { await cdp.eval(`window.later += ${minutes} * 60e3; window.newest = '${newest}'; dispatchEvent(new Event('focus'))`); await pause(300); return cdp.eval('asked') }
+    try {
+      await cdp.goto(baseUrl + '/'); got.first = await waitFor('asked === 1', 15000) && !await cdp.eval(button)
+      got.soon = await back(5, '99.0.0') === 1
+      got.later = await back(6, '99.0.0') === 2 && await waitFor(button)
+      if (got.later) await cdp.screenshot('own-update')
+      got.failed = await back(11, '') === 3; got.again = await back(0, '') === 4; got.stays = await waitFor(button)
+      return {ok:Object.values(got).every(Boolean), ...got}
+    } finally { two.proc.kill(); await deaf(); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+  },
+
   // What the desktop app saved about other machines reaches Blood with its addresses as the browser writes them, and one that is no address as it is.
   async savedWays(cdp, baseUrl) {
     const {waitFor} = controls(cdp), way = (id, tag, connectionId) => ({ _tag: tag + 'ConnectionTarget', environmentId: id, label: id, ...(connectionId ? { connectionId } : {}) }), bearer = (connectionId, httpBaseUrl, wsBaseUrl) => ({ _tag: 'BearerConnectionProfile', ...(connectionId ? { connectionId } : {}), httpBaseUrl, wsBaseUrl })
