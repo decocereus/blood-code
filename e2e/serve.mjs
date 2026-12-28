@@ -14,7 +14,7 @@ const MIME = {
   '.woff2': 'font/woff2',
 }
 
-export function sendJson(ws, obj) { ws.send(JSON.stringify(obj)) }
+export function sendJson(ws, obj) { if (ws.data?.held) ws.data.held.push(obj); else ws.send(JSON.stringify(obj)) }
 export function okExit(id, value) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Success', value } } }
 export function failExit(id, message) { return { _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'Error', message } }] } } }
 export function chunk(id, values) { return { _tag: 'Chunk', requestId: id, values } }

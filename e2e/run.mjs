@@ -1144,6 +1144,24 @@ const SUITES = {
     return {ok:Object.values(got).every(v => v === true), ...got}
   },
 
+  // A list that takes most of a minute to arrive comes on the line it was asked on. On a slow line nothing else is heard until all of it is there, not even the answer to a Ping.
+  async slowLine(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}
+    const asks = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.subscribeShell').length
+    const later = ms => cdp.eval(`window.slept ??= (now => { Date.now = () => now() + slept; return 0 })(Date.now), slept += ${ms}, 0`)
+    try {
+      await post(baseUrl + '/e2e/hold?is=1'); const before = await asks()
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      for (let i = 0; i < 50 && await asks() === before; i++) await pause(100)
+      // In steps of less than a clock that stood still.
+      for (let i = 0; i < 5; i++) { await pause(1100); await later(9000) }
+      got.waits = await cdp.eval("!document.querySelector('[data-slot=sidebar] [data-act=open]') && !document.body.innerText.includes('reconnecting')")
+      await post(baseUrl + '/e2e/hold'); got.list = await waitFor("!!document.querySelector('[data-slot=sidebar] [data-act=open]')")
+      got.once = await asks() === before + 1; got.errors = await cdp.eval('window.bloodCodeErrors.length') === 0
+      return {ok:Object.values(got).every(v => v === true), ...got}
+    } finally { await post(baseUrl + '/e2e/hold') }
+  },
+
   // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
   async lostWork(cdp, baseUrl) {
     const {click, waitFor, press} = controls(cdp)

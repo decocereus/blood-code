@@ -1,0 +1,183 @@
+namespace blood_code
+
+const PONG: str = "{\"_tag\":\"Pong\"}"
+const HAUL_LIST: str = "{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\",\"workspaceRoot\":\"/w/boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"One\"}]}}"
+
+/// A client whose new line was just asked for its list. Without `pong` nothing at all comes back.
+priv fn hauling(pong: bool) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 330)
+    s.event("conn-up", "", "")
+    s.start("test")
+    if pong { s.frame(std.bytes.of_str(PONG))? }
+    s
+}
+
+/// Seconds until the line is given up when nothing comes any more, or `most`.
+priv fn silent_for(mut s: App, most: i64) -> i64 {
+    for i in 0..most { s.tick(s.now + 1000, 330); if s.lost { return i + 1 } }
+    most
+}
+
+/// The next line, right after the last one was given up.
+priv fn haul_next(mut s: App) fails { std.json.Bad } {
+    s.event("conn-lost", "", "")
+    s.event("conn-up", "", "")
+    s.start("test")
+    s.frame(std.bytes.of_str(PONG))?
+}
+
+test "a Ping goes out before the list and not before what follows it" {
+    let s = hauling(false)?
+    let said = drain(mut s)
+    let (ping, list) = (said.find("\"Ping\"") ?? said.len(), said.find("orchestration.subscribeShell") ?? 0)
+    assert ping < list && !said[list..said.len()].contains("\"Ping\"")
+}
+
+test "a list that takes most of a minute arrives on the line it was asked on" {
+    let s = hauling(true)?
+    let _ = drain(mut s)
+    assert silent_for(mut s, 60) == 60 && !s.lost
+    s.frame(std.bytes.of_str(chunk("${s.shell}", HAUL_LIST)))?
+    assert s.threads.len() == 1 && !drain(mut s).contains("subscribeShell")
+}
+
+test "a line that never answered since it was asked is given up as soon as before" {
+    let s = hauling(false)?
+    assert silent_for(mut s, 100) == 16
+    // Nor does the next one wait longer for that.
+    s.event("conn-lost", "", "")
+    s.event("conn-up", "", "")
+    s.start("test")
+    assert silent_for(mut s, 100) == 16
+}
+
+test "a line that dies while idle or before a small answer is given up as soon as before" {
+    for small in [false, true] {
+        let s = hauling(true)?
+        s.frame(std.bytes.of_str(chunk("${s.shell}", HAUL_LIST)))?
+        for n in s.connect.haul.ids.clone() { s.frame(std.bytes.of_str(chunk("$n", "{\"kind\":\"none\"}")))? }
+        let _ = drain(mut s)
+        if small { let _ = s.ask("test:small", "server.getHostResources", "{}"); assert !drain(mut s).contains("\"Ping\""); s.frame(std.bytes.of_str(PONG))? }
+        assert silent_for(mut s, 100) == 16
+    }
+}
+
+test "a line that was too slow gives the next one three times as long, and forgets it later" {
+    let s = hauling(true)?
+    assert silent_for(mut s, 1000) == 66
+    haul_next(mut s)?
+    assert silent_for(mut s, 1000) == 186
+    haul_next(mut s)?
+    assert silent_for(mut s, 1000) == 546
+    haul_next(mut s)?
+    s.frame(std.bytes.of_str(chunk("${s.shell}", HAUL_LIST)))?
+    // It lives and says so for twenty minutes.
+    for _ in 0..1300 { s.tick(s.now + 1000, 330); s.frame(std.bytes.of_str(PONG))? }
+    haul_next(mut s)?
+    assert silent_for(mut s, 1000) == 66
+}
+
+test "a conversation, a file and a second machine's list have the same time as the list" {
+    for what in ["thread", "file"] {
+        let s = hauling(true)?
+        s.frame(std.bytes.of_str(chunk("${s.shell}", HAUL_LIST)))?
+        for n in s.connect.haul.ids.clone() { s.frame(std.bytes.of_str(chunk("$n", "{\"kind\":\"none\"}")))? }
+        let _ = drain(mut s)
+        if what == "thread" { s.event("open", "t", "") } else { let _ = s.ask("test:file", "projects.readFile", "{}") }
+        assert drain(mut s).contains("\"Ping\"")
+        s.frame(std.bytes.of_str(PONG))?
+        assert silent_for(mut s, 1000) == 66
+    }
+    for pong in [false, true] {
+        let l = Tether.new("m", "M")
+        let _ = l.turn(1000)
+        let _ = l.up(2000)
+        assert l.haul.asks()
+        if pong { l.haul.heard() }
+        let now: i64 = 2000
+        while l.tie == .Up { now += 1000; let _ = l.turn(now) }
+        assert now == (if pong { 73000 } else { 28000 })
+    }
+}
+
+test "a line whose network went away while something came is given up as soon as before" {
+    let s = hauling(true)?
+    s.event("conn-net", "", "off")
+    assert silent_for(mut s, 100) == 16
+    // The same when it already waits for the answer to a Ping.
+    haul_next(mut s)?
+    assert silent_for(mut s, 30) == 30 && !s.lost
+    s.event("conn-net", "", "off")
+    assert silent_for(mut s, 100) == 1 && s.connect.haul.drops == 0
+}
+
+test "a clock that stood still while something came is asked at once and has three seconds, as before" {
+    let s = hauling(true)?
+    s.tick(s.now + 90000, 330)
+    assert !s.lost
+    assert silent_for(mut s, 100) == 4
+    haul_next(mut s)?
+    // It says nothing about how slow the line was.
+    assert silent_for(mut s, 1000) == 66
+    let sleeps = hauling(true)?
+    sleeps.tick(sleeps.now + 120001, 330)
+    assert sleeps.lost && sleeps.connect.haul.drops == 0
+}
+
+test "a conversation is not asked for anew because a slow line is still bringing something else" {
+    for slow in [true, false] {
+        let s = hauling(true)?
+        s.event("open", "t", "")
+        s.warm.missed = true
+        s.warm.live = false
+        s.warm.sub = s.sub
+        s.warm.since = s.now
+        let _ = drain(mut s)
+        for _ in 0..30 { s.tick(s.now + 1000, 330); if !slow { s.frame(std.bytes.of_str(PONG))? } }
+        // A server that answers everything but this does not know what was missed.
+        assert !s.lost && drain(mut s).contains("subscribeThread") == !slow
+    }
+}
+
+test "moving to a machine takes along what its line is bringing" {
+    let s = pair_of("")?
+    s.fleet.links[0].haul = Haul.new()
+    s.fleet_ask(0, "set:conf", "server.getConfig", "{}")
+    far_says(mut s, PONG)?
+    s.connect.haul.drops = 2
+    let of = s.fleet.links[0].next
+    s.sit("m2")
+    assert s.connect.haul.ids.contains(of) && s.connect.haul.spoke && s.connect.haul.drops == 0
+    assert s.fleet.links[0].id == "m1" && s.fleet.links[0].haul.drops == 2
+    assert silent_for(mut s, 1000) >= 65
+}
+
+/// A line that says and is asked things at random, against the rule there was before. It is given up at the same second unless something large is under way.
+test "without anything large under way the line is given up at the same second as before" {
+    let seed: u64 = 77
+    for run in 0..400 {
+        let h = Haul.new()
+        let (heard, now, id): (i64, i64, u64) = (1000000, 1000000, 0)
+        let (p1, w1, p2, w2): (i64, i64, i64, i64) = (0, 0, 0, 0)
+        let large = false
+        for _ in 0..200 {
+            seed = (seed * 48271 + 11) % 2147483647
+            let before = now
+            now += if seed % 41 == 0 { 60000 } else { 1000 }
+            // One line in two falls silent for good.
+            if seed % 7 < 2 && (run % 2 == 0 || now < 1040000) {
+                heard = now
+                h.heard()
+                if seed % 3 == 0 { for n in h.ids.clone() { h.got("$n", now) } }
+            }
+            if seed % 11 == 0 { id += 1; h.sends(id, if seed % 5 < 2 { "projects.readFile" } else { "git.cafe" }, now); let _ = h.asks() }
+            let was = pulse(heard, mut p1, mut w1, now, before, 5000, 10000)
+            large = large || h.brings(now)
+            let is = pulse(heard, mut p2, mut w2, now, before, 5000, h.wait(10000, now))
+            if large { if was == .Drop || is == .Drop { break }; if h.ids.is_empty() && p1 <= heard && p2 <= heard { large = false }; continue }
+            assert was == is
+            if was == .Drop { break }
+        }
+    }
+}
