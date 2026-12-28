@@ -1382,7 +1382,7 @@ const SUITES = {
     // The first frame that counts is the first with the drop, or with the app in its place: on a busy machine one comes before the page is read that far.
     // Chrome lets go of the system it plays a moment before a page is left. The page would follow, and keep its colour for a system nobody has.
     const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ MediaQueryList.prototype.addEventListener = () => {}; const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
-      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body, app = document.getElementById('root')?.firstElementChild; n++; if (!('there' in __boot) && (d || app)) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!app, dark:document.documentElement.classList.contains('dark')})
+      const look = () => { const d = drop(), top = d ?? document.body, app = document.getElementById('root')?.firstElementChild; n++; if (!('there' in __boot) && (d || app)) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!app, dark:document.documentElement.classList.contains('dark')})
         if (top) { const c = getComputedStyle(top).backgroundColor; if (__boot.colours.at(-1) !== c) __boot.colours.push(c) } if (n < 600) requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
     try {
       await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
@@ -1405,6 +1405,61 @@ const SUITES = {
     } finally {
       await cdp.send('Fetch.disable'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier})
       await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await cdp.eval(clear).catch(() => {})
+    }
+  },
+
+  // The picture of the sidebar that stands after a reload until the real list is there (shell/boot_ghost.js).
+  async bootPicture(cdp, baseUrl) {
+    const {waitFor, click} = controls(cdp), KEY = 'blood:boot-ghost:v1', said = 'a draft nobody else reads', apart = 'a thread not begun yet', rows = `!!document.querySelector('#root [data-r=list] [data-r^="side:"] li')`, out = {}, was = cdp.late, pause = ms => new Promise(r => setTimeout(r, ms))
+    // What each frame shows.
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const seen = window.__seen = {frames:[], from:performance.now()}
+      const look = () => { const g = document.getElementById('blood-boot-ghost'), bare = g && getComputedStyle(g).visibility === 'visible' && [...g.contentDocument.querySelectorAll('link')].some(l => !l.sheet); if (bare) seen.bare = (seen.bare ?? 0) + 1; if (g) seen.stood = getComputedStyle(g).visibility === 'visible'
+        const now = (g ? 'picture' : '') + (${rows} ? ' rows' : '') + (document.getElementById('boot-shell') ? ' drop' : ''); if (seen.frames.at(-1)?.[1] !== now) seen.frames.push([Math.round(performance.now()), now]); requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
+    const reload = async (late = 0) => { cdp.late = late; if (late) await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/main.js*'}]}); await cdp.send('Page.reload'); await pause(late ? Math.min(late, 700) : 300) }
+    const there = `!!document.getElementById('blood-boot-ghost')`, began = `(window.__seen?.frames ?? []).some(f => f[1].startsWith('picture'))`
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows); await waitFor(`!!document.querySelector('[data-input=draft]')?.pen`)
+      // One draft has a row of its own in the list, the other is of the open thread.
+      await click('[data-act=new][aria-label^="New thread in"]'); await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`); await click('[data-input=draft]'); await cdp.send('Input.insertText', {text:apart})
+      await click('[data-slot=sidebar] [data-act=open][data-id=e2e-thread-main]'); out.drafts = await waitFor(`location.pathname.includes('e2e-thread-main') && document.querySelector('#root [data-r=list] [data-act=menu-unsent-open]')?.textContent.includes('${apart}')`)
+      await cdp.eval(`document.querySelector('[data-input=draft]').pen.set(${JSON.stringify(said)})`); await waitFor(`!!sessionStorage.getItem('${KEY}')`)
+      const words = await cdp.eval(`[...document.querySelectorAll('[data-r=rows] p')].map(e => e.textContent).filter(t => t.length > 12)`)
+      // Before the program runs there is only the picture and the drop.
+      await reload(2500); await waitFor(there)
+      out.alone = await cdp.eval(`(() => { const g = document.getElementById('blood-boot-ghost'); if (!g) return null; const d = g.contentDocument.body, li = d.querySelector('li[class]'), r = li.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+        return {rows:d.querySelectorAll('li').length, tall:r.height > 20, drop:!!document.getElementById('boot-shell'), quiet:g.inert && g.getAttribute('aria-hidden') === 'true' && hit !== g, program:!!document.getElementById('root').firstElementChild,
+          names:d.querySelectorAll('[data-r],[data-k],[data-input],[data-act]:not([data-act=look]),[data-id],[data-menu],[aria-label],[title],a[href],input,textarea,script,iframe').length + [...d.querySelectorAll('*')].filter(e => e.id && !e.id.startsWith('boot-') || [...e.attributes].some(a => /^on/i.test(a.name))).length,
+          kept:sessionStorage.getItem('${KEY}').length} })()`)
+      const kept = String(await cdp.eval(`(document.getElementById('blood-boot-ghost')?.contentDocument?.body.textContent ?? '') + sessionStorage.getItem('${KEY}')`))
+      out.told = [said, apart, ...words].filter(w => kept.includes(w))
+      await waitFor(`${rows} && !${there} && !__seen.frames.at(-1)[1].includes('picture')`); const seen = await cdp.eval('__seen'); out.frames = seen.frames.map(f => f[1])
+      // From the first frame with the picture there is always the picture or the real list.
+      const from = out.frames.findIndex(f => f.startsWith('picture')); out.whole = from >= 0 && out.frames.slice(from).every(f => /picture|rows/.test(f)) && !out.frames.at(-1).includes('picture')
+      await cdp.send('Fetch.disable'); await pause(300)
+      // The desktop app keeps no file of a frontend, so the styles come late here, for the page and once more for the picture. Without them nobody sees it.
+      cdp.late = 400; await cdp.send('Network.setCacheDisabled', {cacheDisabled:true}); await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*.css*'}, {urlPattern:'*/blood-code*.wasm*'}]}); await post(baseUrl + '/e2e/mute?tags=orchestration.subscribeShell'); await cdp.send('Page.reload'); await pause(300)
+      out.styled = await waitFor('!!window.__seen?.stood') && !await cdp.eval('__seen.bare ?? 0'); await post(baseUrl + '/e2e/mute'); await cdp.send('Fetch.disable'); await cdp.send('Network.setCacheDisabled', {cacheDisabled:false}); cdp.late = 0
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
+      // A server that takes the connection and says nothing: the picture fades and goes, and what it was made from stays for a better moment.
+      await post(baseUrl + '/e2e/mute?tags=orchestration.subscribeShell'); await reload()
+      out.fades = await waitFor(`${there} && +getComputedStyle(document.getElementById('blood-boot-ghost')).opacity < .6`); out.goes = await waitFor(`!${there}`); out.empty = !await cdp.eval(rows); await post(baseUrl + '/e2e/mute')
+      // One that is gone: at once.
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
+      const dead = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0; setTimeout(() => this.onclose?.({}), 50) } send() {} close() {} }`})
+      await reload(); await waitFor(`!!document.getElementById('root').firstElementChild && !${there}`); out.dead = await cdp.eval(`({was:${began}, left:Math.round((__seen.frames.find(f => !f[1].startsWith('picture') && f[0] > (__seen.frames.find(x => x[1].startsWith('picture'))?.[0] ?? 1e9))?.[0] ?? 1e9) - __seen.from)})`)
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument', dead)
+      // Another look, another machine, or the machine taken away: no picture.
+      out.none = {}
+      for (const [name, change, back] of [['look', `localStorage['t3code:theme-appearance-mode'] = 'dark'`, `delete localStorage['t3code:theme-appearance-mode']`], ['machine', `localStorage['blood:machine'] = 'env-other'`, `delete localStorage['blood:machine']`]]) {
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
+        const {identifier:id} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:change}); await reload(); await waitFor(rows); out.none[name] = await cdp.eval(began); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier:id}); await cdp.eval(back)
+      }
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows); await cdp.eval(`(async () => { const m = await import(performance.getEntriesByType('resource').find(e => new URL(e.name).pathname.endsWith('/main.js')).name); setTimeout(() => m.extra.unpair(m.extra.hereNow())) })()`)
+      await pause(400); await waitFor('!!window.__seen && !!window.bloodCode'); out.none.unpaired = await cdp.eval(began)
+      const a = out.alone
+      return {ok:!!a && a.rows > 0 && a.tall && a.drop && a.quiet && !a.program && a.names === 0 && a.kept < 150000 && words.length > 0 && out.drafts && !out.told.length && out.whole && out.styled && out.fades && out.goes && out.empty && out.dead.was && out.dead.left < 2000 && Object.values(out.none).every(x => x === false), words:words.length, ...out}
+    } finally {
+      cdp.late = was; await cdp.send('Fetch.disable').catch(() => {}); await cdp.send('Network.setCacheDisabled', {cacheDisabled:false}).catch(() => {}); await post(baseUrl + '/e2e/mute'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await cdp.eval(`sessionStorage.removeItem('${KEY}'); document.querySelector('[data-input=draft]')?.pen?.set('')`).catch(() => {})
     }
   },
 
@@ -1782,7 +1837,7 @@ for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${
 const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
-const ALONE = new Set(['bootDrop'])
+const ALONE = new Set(['bootDrop', 'bootPicture'])
 // --share 2/3 is the second of three shares, for a machine of its own. The long ones are dealt out first, and what runs alone goes to the last share.
 const [share, shares] = arg('--share', '1/1').split('/').map(Number)
 if (!(Number.isInteger(share) && Number.isInteger(shares) && share >= 1 && share <= shares)) throw new Error('Which share? Like 2/3.')

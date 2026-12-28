@@ -1,9 +1,9 @@
 import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 // How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
-// are told: on the root element every line typed would restyle the whole page.
+// are told: on the root element every line typed would restyle the whole page. So would a rule here that ends in `*`.
 const below = new CSSStyleSheet(), high = {}; document.adoptedStyleSheets.push(below)
-export const under = (name, px) => { if (high[name] === px) return; high[name] = px; below.replaceSync(`[data-r=rows] [style*="--chat-tail"],[data-r=end]>*{${Object.entries(high).map(([k, n]) => `${k}:${n}px;`).join('')}}`) }
+export const under = (name, px, at = '[data-r=rows] [style*="--chat-tail"],[data-r=end]') => { const own = high[at] ??= {}; if (own[name] === px) return; own[name] = px; below.replaceSync(Object.entries(high).map(([at, own]) => `${at}{${Object.entries(own).map(([k, n]) => `${k}:${n}px;`).join('')}}`).join('')) }
 // Splits at the first line break. Saves a blob, or what is at an address, as a file.
 export const cut = v => { const i = v.indexOf('\n'); return [v.slice(0, i), v.slice(i + 1)] }
 export const save = (name, blob) => { const a = document.createElement('a'); a.href = typeof blob === 'string' ? blob : URL.createObjectURL(blob); a.download = name; a.click(); if (typeof blob !== 'string') setTimeout(() => URL.revokeObjectURL(a.href), 30000) }
@@ -44,7 +44,7 @@ Object.assign(extra, {
   // Machines: Blood draws the list, the sign-in happens in link.js.
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
   repick: () => at ? pick().catch(() => { }) : connect(), hereNow: () => at?.id,
-  unpair: id => { unpair(id); if (at?.id === id) location.reload(); else pick().catch(() => { }) },
+  unpair: id => { unpair(id); if (at?.id === id) leave(); else pick().catch(() => { }) },
   // When the next attempt is due, in milliseconds. src/connect.blood decides it.
   redial: ms => { clearTimeout(timer); timer = setTimeout(connect, +ms) },
   machineOff: id => switchTo(id, false), machineOn: id => switchTo(id, true),
@@ -103,7 +103,9 @@ if (!front) {
   })().catch(() => null)
 }
 
-const [wasm, ownServed, guest] = await Promise.all([wasmPromise, servedPromise, guestPromise])
+// The picture of the last page (boot_ghost.js), once the program and the connection are on their way, at the latest right before the program runs.
+const showPicture = () => window.__bloodGhostShow?.(); preConnect?.then(showPicture); setTimeout(showPicture, 40)
+const [wasm, ownServed, guest] = await Promise.all([wasmPromise, servedPromise, guestPromise]); showPicture()
 const isServed = !!ownServed
 if (isServed) usePaths()
 const root = document.getElementById('root')
@@ -238,11 +240,15 @@ async function lookAgain() {
 function applyPicked(discovered) {
   if (coming()) again ||= setTimeout(lookAgain, 250)
   const next = starts(discovered, seat, at?.id); if (!next && waits()) return
-  list = discovered; at = next
+  list = discovered; at = next; window.__bloodGhostAt?.(at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
   app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
 }
+// The picture of the sidebar for the next start (boot_ghost.js), only of a machine that is still in use.
+function picture() { window.__bloodGhostSave?.(ws?.up ? at?.id : '') }
+// The page starts over without the machine it had, and without a picture of it.
+function leave() { at = undefined; location.reload() }
 async function pick() {
   if (over) return
   applyPicked(await machines())
@@ -253,7 +259,7 @@ function onSocketReady(s, mine) {
   if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } }
   if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } }
   if (first) app.event('page', first); first = ''
-  setTimeout(() => window.__bloodGhostSave?.(), 1500)
+  setTimeout(picture, 1500)
 }
 async function connect() {
   if (over) return
@@ -282,7 +288,7 @@ async function connect() {
     if (!mine) { await pick(); if (!at) return; mine = at }
     app.event('conn-try', mine.id); const to = await mine.socket(); if (at !== mine) return; const s = new WebSocket(to), slow = setTimeout(() => { s.silent = true; s.close() }, 15000); adopt(s); app.event('panel-server', '', window.bloodCodeServer)
     s.onopen = () => { clearTimeout(slow); onSocketReady(s, mine) }
-  } catch (e) { if (at !== mine) return; on.E(String(e)); if (e.why?.url) app.event('place-failed-url', at?.id ?? '', e.why.url); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
+  } catch (e) { if (at !== mine) return; window.__bloodGhostAt?.(); on.E(String(e)); if (e.why?.url) app.event('place-failed-url', at?.id ?? '', e.why.url); app.event('conn-miss', at?.id, JSON.stringify(e.why ?? { step: 'other-end', detail: e.message ?? String(e) })) }
 }
 // Takes a socket as the one in use. Coalesces bursts into one animation frame (or timer when hidden) so streaming triggers at most one layout per frame.
 // Reschedules pending work on visibility changes and drains received frames for the active socket before processing close.
@@ -324,12 +330,12 @@ function adopt(s) {
     if (ws !== s) { q = []; return }
     if (q.length) flush()
     if (ws !== s) return
-    after.port1.close(); wsCleanup = null; ws = undefined; q = []
+    after.port1.close(); wsCleanup = null; ws = undefined; q = []; window.__bloodGhostAt?.()
     s.up ? app.event('conn-lost', at?.id) : app.event('conn-miss', at?.id, JSON.stringify({ step: 'socket', kind: s.silent ? 'timeout' : '' }))
   }
 }
 // A machine that is switched off leaves the page. When it was the one in use, the next one takes over.
-async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); location.reload() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
+async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); leave() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
 addEventListener('online', () => app.event('conn-net', '', 'on')); addEventListener('offline', () => app.event('conn-net', '', 'off')); if (!navigator.onLine) app.event('conn-net', '', 'off')
 document.addEventListener('visibilitychange', () => { if (!document.hidden) app.event('conn-wake') }); window.desktopBridge?.onSystemResume?.(() => app.event('conn-wake'))
 hello.push(look, () => app.event('panel-server', '', window.bloodCodeServer ?? ''))
@@ -348,11 +354,11 @@ moment.then(() => Promise.allSettled([import('./update.js'), import('./welcome.j
 // Blood Code's own Mac app: the bar at the top moves the window.
 if (window.webkit?.messageHandlers?.blood) document.addEventListener('mousedown', e => { if (e.button === 0 && e.clientY < 52 && !e.target.closest('button,a,input,nav,[data-act],[role=button],[role=separator],[data-drag],[data-work-grip],[data-machines] form')) window.webkit.messageHandlers.blood.postMessage(e.detail > 1 ? 'zoom' : 'drag') })
 
-addEventListener('pagehide', () => window.__bloodGhostSave?.())
+addEventListener('pagehide', picture)
 
 // Marks that are pictures, once for the whole page.
 marksPromise.then(t => { if (t) document.body.insertAdjacentHTML('beforeend', t) }).catch(() => {})
 // edit_far.js puts its own part around what this one does, so it is here first.
 import('./places.js')
 // The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.
-Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) location.reload() }; l.listen(again); a.start(again) })
+Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) leave() }; l.listen(again); a.start(again) })
