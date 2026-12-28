@@ -96,14 +96,20 @@
       // style of the page can take anything in it for the real one. Nothing in there runs.
       picture = document.createElement('iframe'); picture.id = HOST; picture.inert = true; picture.tabIndex = -1; picture.setAttribute('aria-hidden', 'true'); picture.setAttribute('sandbox', 'allow-same-origin')
       // Over the drop, which stays in the middle and says that the page is on its way.
-      picture.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;z-index:45;pointer-events:none;background:none;color-scheme:inherit'
+      picture.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;z-index:45;pointer-events:none;background:none;color-scheme:inherit;visibility:hidden'
       who = saved.who; document.body.append(picture)
       const page = picture.contentDocument; page.open(); page.write(`<!DOCTYPE html><html><head>${[...document.querySelectorAll('link[rel=stylesheet]')].map(l => `<link rel="stylesheet" href="${l.href}">`).join('')}</head><body></body></html>`); page.close()
       for (const [k, v] of saved.root) page.documentElement.setAttribute(k, v)
       const look = page.createElement('style'); look.textContent = saved.css; page.head.append(look); for (const e of [page.documentElement, page.body]) e.style.setProperty('background', 'none', 'important'); page.body.innerHTML = saved.html
       window.__bloodGhostSeen = list => { if (list && [...list.children].some(row)) gone() }
-      // A start that takes long is not to look like a page that hears nothing: the picture fades, and does not stay for ever.
-      setTimeout(() => picture?.animate([{ opacity: 1 }, { opacity: .5 }], { duration: 300, fill: 'forwards' }), 1500); setTimeout(gone, 8000)
+      // Its styles are asked for again, and the desktop app keeps no file of a frontend. Until all are there the picture is bare HTML, so nobody sees it.
+      const mine = picture, worn = l => l.sheet || new Promise((yes, no) => { l.onload = yes; l.onerror = no })
+      Promise.all([...page.querySelectorAll('link')].map(worn)).then(() => {
+        if (picture !== mine) return
+        mine.style.visibility = ''
+        // A start that takes long is not to look like a page that hears nothing: the picture fades, and does not stay for ever.
+        setTimeout(() => mine.animate([{ opacity: 1 }, { opacity: .5 }], { duration: 300, fill: 'forwards' }), 1500); setTimeout(() => { if (picture === mine) gone() }, 8000)
+      }, () => { if (picture === mine) gone() })
     } catch { gone() }
   }
   setTimeout(() => window.__bloodGhostShow?.(), 400)
