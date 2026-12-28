@@ -2,8 +2,6 @@
 namespace blood_code
 
 pub struct Leaf { path: str, dir: bool }
-/// What a folder holds. The top folder's path is empty.
-pub struct Folder { path: str, nodes: Vec<Leaf> }
 /// One line of the tree as it is drawn. `name` holds several folders when each holds only the next.
 pub struct Branch { path: str, name: str, over: str, level: i64, dir: bool, open: bool, at: u64, of: u64 }
 
@@ -21,16 +19,17 @@ pub struct Sheet {
 
 pub struct Files {
     loose: str, letter: i64, server: str
-    cwd: str, folders: Vec<Folder>, asked: Vec<str>, open: Vec<str>, all: bool, tick: i64
-    find: str, found: Vec<Folder>, hunt: u64, seek: str,
+    /// What each folder holds, by its path. The top folder's path is empty.
+    cwd: str, folders: Map<str, Vec<Leaf>>, asked: Set<str>, open: Set<str>, all: bool, tick: i64
+    find: str, found: Map<str, Vec<Leaf>>, hunt: u64, seek: str,
     /// The open file the tree has already gone to.
     went: str
     top: i64, high: i64, version: i64, drawn: i64
     sheets: Vec<Sheet>, room: i64, room_tall: i64, nowrap: bool, bare: bool, pane: i64, showed: str
     /// Folders that could not be listed and why, questions still open, whether the list was cut short, whether a search has more, why it failed, and what git ignores.
     broke: Map<str, str>, waits: i64, short: bool, more: bool, lost: str, dim: Map<str, u64>
-    /// Folders whose turn to be asked for has not come, and the last change to the files that the tree has followed.
-    queue: Vec<str>, moved: str
+    /// Folders whose turn to be asked for has not come, in the order of the tree. The turns begin at `near`, the folder at the top of the screen. `moved` is the last change to the files that the tree has followed.
+    queue: Vec<str>, near: str, moved: str
     /// The kinds of files that are shown as text though they can be drawn.
     source: Vec<str>
     /// True while filesystem read permissions for the current connection are still being checked.
@@ -39,9 +38,9 @@ pub struct Files {
 
 pub fn Files.new() -> Files {
     Files {
-        loose: "", letter: 780, server: "", cwd: "", folders: [], asked: [], open: [], all: false, tick: 0, find: "", found: [], hunt: 0, seek: "", went: ""
+        loose: "", letter: 780, server: "", cwd: "", folders: Map.new(), asked: Set.new(), open: Set.new(), all: false, tick: 0, find: "", found: Map.new(), hunt: 0, seek: "", went: ""
         top: 0, high: 900, version: 1, drawn: 0, sheets: [], room: 540, room_tall: 900, nowrap: false, bare: false, pane: 256, showed: "", source: ["markdown"]
-        broke: Map.new(), waits: 0, short: false, more: false, lost: "", dim: Map.new(), queue: [], moved: "", checking_access: false
+        broke: Map.new(), waits: 0, short: false, more: false, lost: "", dim: Map.new(), queue: [], near: "", moved: "", checking_access: false
     }
 }
 
@@ -69,60 +68,59 @@ pub fn file_icon(path: str, class: str) -> str {
 
 // The tree
 
-priv fn folder_at(folders: Vec<Folder>, path: str) -> u64 {
-    for i in 0..folders.len() { if folders[i].path == path { return i } }
-    std.u64.MAX
-}
-
 pub fn by_name(mut nodes: Vec<Leaf>) { nodes.sort_by { a, b => if a.dir != b.dir { if a.dir { .Less } else { .Greater } } else { natural(base_of(a.path), base_of(b.path)) } } }
 
 /// Sorts a flat list of paths into folders.
-priv fn plant(move list: Vec<Leaf>) -> Vec<Folder> {
-    let out: Vec<Folder> = [Folder { path: "", nodes: [] }]
+priv fn plant(move list: Vec<Leaf>) -> Map<str, Vec<Leaf>> {
+    let paths: Vec<str> = [""]
+    let held: Vec<Vec<Leaf>> = [[]]
     let where_: Map<str, u64> = Map.new()
     where_.insert("", 0)
-    for n in list { if n.dir { where_.insert(n.path.clone(), out.len()); out.push(Folder { path: n.path.clone(), nodes: [] }) } }
-    for n in list {
-        let up = parent_of(n.path)
-        let i = where_.get(up) ?? std.u64.MAX
-        if i != std.u64.MAX { out[i].nodes.push(Leaf { path: n.path.clone(), dir: n.dir }) }
-    }
-    for f in mut out { by_name(mut f.nodes) }
+    for n in list { if n.dir { where_.insert(n.path.clone(), paths.len()); paths.push(n.path.clone()); held.push([]) } }
+    for n in list { if where_.lookup(parent_of(n.path)) is .Some(i) { held[i].push(Leaf { path: n.path.clone(), dir: n.dir }) } }
+    let out: Map<str, Vec<Leaf>> = Map.new()
+    for i in 0..paths.len() { let nodes = std.mem.replace(mut held[i], []); by_name(mut nodes); out.insert(paths[i].clone(), move nodes) }
     out
 }
 
 pub fn parent_of(path: str) -> str { let cut = path.rfind("/") ?? return ""; path[0..cut].clone() }
 
-priv fn walk(folders: Vec<Folder>, places: Map<str, u64>, open: Vec<str>, all: bool, join: bool, dir: str, level: i64, dim: Map<str, u64>, mut out: Vec<Branch>) {
-    let i = places.get(dir) ?? return
-    let count = folders[i].nodes.len()
+/// The rows of a tree from `from` up to `to`, and how many it has in all. The rows outside are only counted.
+pub struct Rows { list: Vec<Branch>, from: i64, to: i64, count: i64 }
+
+priv fn walk(folders: Map<str, Vec<Leaf>>, open: Set<str>, all: bool, join: bool, dir: str, level: i64, dim: Map<str, u64>, mut out: Rows) {
+    let .Some(nodes) = folders.get_view(dir) else { return }
+    let count = nodes.len()
     for k in 0..count {
-        let path = folders[i].nodes[k].path.clone()
-        let name = base_of(path)
-        if !folders[i].nodes[k].dir { out.push(Branch { path: path, name: name, over: dir.clone(), level: level, dir: false, open: false, at: k + 1, of: count }); continue }
-        let on = (all && !dim.contains(path)) || open.contains(path)
+        let seen = out.count >= out.from && out.count < out.to
+        out.count += 1
+        if !nodes[k].dir {
+            if seen { out.list.push(Branch { path: nodes[k].path.clone(), name: base_of(nodes[k].path), over: dir.clone(), level: level, dir: false, open: false, at: k + 1, of: count }) }
+            continue
+        }
+        let path = nodes[k].path.clone()
+        let name = if seen { base_of(path) } else { "" }
         // A folder that holds only another folder is drawn on one line with it.
         while join {
-            let j = places.get(path) ?? break
-            if folders[j].nodes.len() != 1 || !folders[j].nodes[0].dir { break }
-            path = folders[j].nodes[0].path.clone()
-            name = "$name / ${base_of(path)}"
-            on = (all && !dim.contains(path)) || open.contains(path)
+            let .Some(inner) = folders.get_view(path) else { break }
+            if inner.len() != 1 || !inner[0].dir { break }
+            path = inner[0].path.clone()
+            if seen { name = "$name / ${base_of(path)}" }
         }
-        out.push(Branch { path: path.clone(), name: name, over: dir.clone(), level: level, dir: true, open: on, at: k + 1, of: count })
-        if on { walk(folders, places, open, all, join, path, level + 1, dim, mut out) }
+        let on = (all && !dim.contains(path)) || open.contains(path)
+        if seen { out.list.push(Branch { path: path.clone(), name: name, over: dir.clone(), level: level, dir: true, open: on, at: k + 1, of: count }) }
+        if on { walk(folders, open, all, join, path, level + 1, dim, mut out) }
     }
 }
 
-pub fn App.branches(s: App) -> Vec<Branch> {
-    let out: Vec<Branch> = []
+pub fn App.branches_at(s: App, from: i64, to: i64) -> Rows {
+    let out = Rows { list: [], from: from, to: to, count: 0 }
     let f: view Files = s.panel.files
-    let hunting = !f.find.is_empty()
-    let places: Map<str, u64> = Map.new()
-    if hunting { for i in 0..f.found.len() { places.insert(f.found[i].path.clone(), i) } } else { for i in 0..f.folders.len() { places.insert(f.folders[i].path.clone(), i) } }
-    if hunting { walk(f.found, places, f.open, true, false, "", 1, Map.new(), mut out) } else { walk(f.folders, places, f.open, f.all, true, "", 1, f.dim, mut out) }
+    if f.find.is_empty() { walk(f.folders, f.open, f.all, true, "", 1, f.dim, mut out) } else { walk(f.found, f.open, true, false, "", 1, Map.new(), mut out) }
     out
 }
+
+pub fn App.branches(s: App) -> Vec<Branch> { let all = s.branches_at(0, std.i64.MAX); move all.list }
 
 priv fn piece(mut h: std.bytes.Bytes, front: bool, t: str) {
     let w = if front { "truncate" } else { "fruncate" }
@@ -162,13 +160,13 @@ priv fn put_name(mut h: std.bytes.Bytes, b: Branch) {
 
 priv const LIMB: i64 = 24
 
-/// The rows of a tree near the screen, inside T3 Code's own tree element. `marks` holds what git says about each path, when that is shown.
-pub fn tree_html(rows: Vec<Branch>, label: str, watch: str, act: str, top: i64, high: i64, picked: str, marks: Map<str, str>, lane: bool) -> str {
-    let n = rows.len().to_i64()
+/// The rows that are drawn: those on screen and a few around them.
+priv fn rows_near(top: i64, high: i64) -> (i64, i64) { let a = (top - 480) / LIMB; (if a < 0 { 0 } else { a }, (top + high + 480) / LIMB + 1) }
+
+/// The rows of a tree near the screen, inside T3 Code's own tree element. `rows` begins with row `first` of `n`. `marks` holds what git says about each path, when that is shown.
+pub fn tree_html(rows: Vec<Branch>, first: i64, n: i64, label: str, watch: str, act: str, top: i64, high: i64, picked: str, marks: Map<str, str>, lane: bool) -> str {
     let total = n * LIMB
-    let a = (top - 480) / LIMB
-    if a < 0 { a = 0 }
-    let b = (top + high + 480) / LIMB + 1
+    let (a, b) = rows_near(top, high)
     if b > n { b = n }
     if a > b { a = b }
     let from = if a == 0 { -100000 } else { a * LIMB }
@@ -176,7 +174,7 @@ pub fn tree_html(rows: Vec<Branch>, label: str, watch: str, act: str, top: i64, 
     let h = std.bytes.Bytes.with_capacity(16384)
     h.push_str("<file-tree-container aria-label=\"${esc(label)}\" class=\"min-h-0 flex-1 overflow-hidden\" style=\"--trees-item-height: 24px; --trees-density-override: 0.8; color-scheme: inherit; --trees-fg-override: var(--contrast-foreground); --trees-fg-muted-override: var(--contrast-muted-foreground); --trees-status-ignored-override: var(--contrast-muted-foreground); display: flex;\" data-file-tree-virtualized=\"true\"><x-shade>")
     h.push_str("<div data-file-tree-virtualized-wrapper=\"true\" data-file-tree-colored-icons=\"true\"><div data-file-tree-virtualized-root=\"true\" role=\"tree\" tabindex=\"-1\"${if top <= 0 { " data-scroll-at-top=\"true\"" } else { "" }} style=\"outline: none; position: relative;\"><div data-file-tree-virtualized-scroll=\"true\" data-watch=\"$watch\"><div data-file-tree-virtualized-list=\"true\" data-span=\"$from $to\" style=\"height: ${total}px;\"><div aria-hidden=\"true\" style=\"height: ${a * LIMB}px;\"></div><div data-file-tree-virtualized-sticky=\"true\" style=\"height: ${(b - a) * LIMB}px; top: 0px; bottom: 0px;\">")
-    for i in a.to_u64()..b.to_u64() {
+    for i in (a - first).to_u64()..(b - first).to_u64() {
         let r: view Branch = rows[i]
         let end = if r.dir { "/" } else { "" }
         let on = !r.dir && r.path == picked
@@ -212,28 +210,26 @@ pub fn tree_html(rows: Vec<Branch>, label: str, watch: str, act: str, top: i64, 
 pub fn changed_tree(paths: Vec<str>, shut: Vec<str>) -> Vec<Branch> {
     let list: Vec<Leaf> = []
     let seen: Map<str, u64> = Map.new()
-    let open: Vec<str> = []
+    let open: Set<str> = Set.new()
     for p in paths {
         let up = parent_of(p)
-        while !up.is_empty() && !seen.contains(up) { seen.insert(up.clone(), 1); list.push(Leaf { path: up.clone(), dir: true }); if !shut.contains(up) { open.push(up.clone()) }; up = parent_of(up) }
+        while !up.is_empty() && !seen.contains(up) { seen.insert(up.clone(), 1); list.push(Leaf { path: up.clone(), dir: true }); if !shut.contains(up) { open.insert(up.clone()) }; up = parent_of(up) }
         list.push(Leaf { path: p.clone(), dir: false })
     }
-    let folders = plant(move list)
-    let places: Map<str, u64> = Map.new()
-    for i in 0..folders.len() { places.insert(folders[i].path.clone(), i) }
-    let out: Vec<Branch> = []
-    walk(folders, places, open, false, false, "", 1, Map.new(), mut out)
-    out
+    let out = Rows { list: [], from: 0, to: std.i64.MAX, count: 0 }
+    walk(plant(move list), open, false, false, "", 1, Map.new(), mut out)
+    move out.list
 }
 
 priv fn App.v_tree(s: App) -> str {
-    let rows = s.branches()
-    let notes = s.v_tree_notes(rows.is_empty())
-    if !s.panel.files.find.is_empty() && rows.is_empty() { return notes }
+    let (a, b) = rows_near(s.panel.files.top, s.panel.files.high)
+    let rows = s.branches_at(a, b)
+    let notes = s.v_tree_notes(rows.count == 0)
+    if !s.panel.files.find.is_empty() && rows.count == 0 { return notes }
     let shown = s.panel_tab()
     let picked = if shown.starts_with("file:") { shown[5..shown.len()].clone() } else { "" }
-    let tree = tree_html(rows, "${s.project_name()} files", "panel-tree", "panel-node", s.panel.files.top, s.panel.files.high, picked, Map.new(), false)
-    "$notes${dimmed(tree, rows, s.panel.files.dim)}"
+    let tree = tree_html(rows.list, a, rows.count, "${s.project_name()} files", "panel-tree", "panel-node", s.panel.files.top, s.panel.files.high, picked, Map.new(), false)
+    "$notes${dimmed(tree, rows.list, s.panel.files.dim)}"
 }
 
 pub fn App.project_name(s: App) -> str { let p = s.project(s.project_open()); if p != std.u64.MAX { s.projects[p].title.clone() } else { base_of(s.root()) } }
@@ -241,9 +237,25 @@ pub fn App.project_name(s: App) -> str { let p = s.project(s.project_open()); if
 // Asking
 
 priv fn App.list_folder(mut s: App, path: str) {
-    if !s.can_read_files() || s.panel.files.asked.contains(path) { return }
-    s.panel.files.asked.push(path.clone())
-    if s.panel.files.waits >= FOLDERS_AT_ONCE { s.panel.files.queue.push(path.clone()) } else { s.folder_ask(path) }
+    if !s.can_read_files() || !s.panel.files.asked.insert(path.clone()) { return }
+    if s.panel.files.waits >= FOLDERS_AT_ONCE { let at = queue_place(s.panel.files.queue, path); s.panel.files.queue.insert(at, path.clone()) ?? {} } else { s.folder_ask(path) }
+}
+
+/// Whether folder `a` stands above folder `b` in the tree.
+pub fn stands_above(a: str, b: str) -> bool {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1; if a.byte(i - 1) == '/' { from = i } }
+    if i == a.len() || i == b.len() { if (i < a.len() && a.byte(i) == '/') || (i < b.len() && b.byte(i) == '/') || a.len() == b.len() { return a.len() < b.len() } }
+    // cut: behind a slash, up to a slash or the end
+    natural(a[from..a.find_from("/", from) ?? a.len()], b[from..b.find_from("/", from) ?? b.len()]) == .Less
+}
+
+/// Where `path` stands among the folders that wait: behind all that stand above it.
+priv fn queue_place(queue: Vec<str>, path: str) -> u64 {
+    let (low, high) = (0u64, queue.len())
+    while low < high { let mid = (low + high) / 2; if stands_above(queue[mid], path) { low = mid + 1 } else { high = mid } }
+    low
 }
 
 priv fn App.folder_ask(mut s: App, path: str) {
@@ -254,14 +266,16 @@ priv fn App.folder_ask(mut s: App, path: str) {
     let _ = s.ask("panel:file-list:${s.panel.files.tick}:$path", "projects.listEntries", "{\"cwd\":${quote(s.panel.files.cwd)}$more}")
 }
 
-/// Every folder is listed by itself, so that what git ignores is in the tree too. This many are asked for at once.
-priv const FOLDERS_AT_ONCE: i64 = 4
+/// Every folder is listed by itself, so that what git ignores is in the tree too. This many are asked for at once: a server on the same machine is not faster with more.
+pub const FOLDERS_AT_ONCE: i64 = 16
 
 /// A folder has answered, so the next one is asked for.
 pub fn App.folder_next(mut s: App) {
     if s.panel.files.waits > 0 { s.panel.files.waits -= 1 }
     if s.panel.files.queue.is_empty() || s.panel.files.waits >= FOLDERS_AT_ONCE { return }
-    let path = s.panel.files.queue.remove(0) ?? return
+    // What is on screen comes first, then what is below it, then the rest.
+    let at = queue_place(s.panel.files.queue, s.panel.files.near)
+    let path = s.panel.files.queue.remove(if at < s.panel.files.queue.len() { at } else { 0 }) ?? return
     s.folder_ask(path)
 }
 
@@ -271,9 +285,10 @@ pub fn App.files_load(mut s: App) {
     if cwd.is_empty() || s.lost || !s.can_read_files() { return }
     if s.panel.files.cwd != cwd {
         s.panel.files.cwd = cwd.clone()
-        s.panel.files.folders = []
+        s.panel.files.folders = Map.new()
         s.panel.files.dim = Map.new()
-        s.panel.files.open = []
+        s.panel.files.open = Set.new()
+        s.panel.files.near = ""
         s.panel.files.all = false
         s.panel.files.find = ""
         s.pen_keep()
@@ -295,7 +310,7 @@ pub fn App.files_again(mut s: App) {
     if !s.can_read_files() { return }
     let failed: Vec<str> = []
     for p in s.panel.files.broke.keys() { failed.push(p.clone()) }
-    s.panel.files.asked = []
+    s.panel.files.asked = Set.new()
     s.panel.files.queue = []
     s.panel.files.broke = Map.new()
     s.panel.files.waits = 0
@@ -303,8 +318,8 @@ pub fn App.files_again(mut s: App) {
     if !s.panel.files.find.is_empty() { s.find_files() }
     s.list_folder("")
     for p in failed { s.list_folder(p) }
-    let open = s.panel.files.open.clone()
-    for p in open { if folder_at(s.panel.files.folders, p) == std.u64.MAX { s.list_folder(p) } }
+    let unread = [p.clone() for p in s.panel.files.open.items_view() if !s.panel.files.folders.contains(p)]
+    for p in unread { s.list_folder(p) }
     if s.panel.files.all { s.list_rest() }
     s.tree_fresh()
     s.panel.files.version += 1
@@ -313,24 +328,26 @@ pub fn App.files_again(mut s: App) {
 /// Reads the folders again that put a row on screen.
 priv fn App.tree_fresh(mut s: App) {
     if !s.panel.files.find.is_empty() { return }
-    let rows = s.branches()
     let a = s.panel.files.top / LIMB
-    for i in 0..rows.len() {
-        let y = i.to_i64()
-        if y < a || y > a + s.panel.files.high / LIMB { continue }
-        for p in [rows[i].over.clone(), if rows[i].open { rows[i].path.clone() } else { "" }] { if !s.panel.files.broke.contains(p) { s.list_folder(p) } }
+    let rows = s.branches_at(a, a + s.panel.files.high / LIMB + 1)
+    if !rows.list.is_empty() { s.panel.files.near = if rows.list[0].dir { rows.list[0].path.clone() } else { rows.list[0].over.clone() } }
+    // A row that names several folders stands for all of them, and what is new in one in the middle takes the row apart.
+    for r in rows.list {
+        let at = if r.open { r.path.clone() } else { parent_of(r.path) }
+        while at.len() > r.over.len() { if !s.panel.files.broke.contains(at) { s.list_folder(at) }; at = parent_of(at) }
+        if !s.panel.files.broke.contains(r.over) { s.list_folder(r.over) }
     }
 }
 
 /// Lists every folder the tree names and has not read, but for those git ignores.
-priv fn App.list_rest(mut s: App) { for p in s.panel.files.named() { if folder_at(s.panel.files.folders, p) == std.u64.MAX { s.list_folder(p) } } }
+priv fn App.list_rest(mut s: App) { for p in s.panel.files.named() { if !s.panel.files.folders.contains(p) { s.list_folder(p) } } }
 
 /// Lists a folder nobody has opened yet.
 pub fn App.folder_wanted(mut s: App, path: str) { s.files_load(); s.list_folder(path); s.panel.files.version += 1 }
 
 pub fn App.folder_retry(mut s: App, path: str) {
     let _ = s.panel.files.broke.remove(path)
-    s.panel.files.asked.retain { a => a != path }
+    let _ = s.panel.files.asked.remove(path)
     s.list_folder(path)
 }
 
@@ -367,15 +384,14 @@ pub fn App.files_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.j
         for n in s.nodes_of(v)? { if parent_of(n.path) == path { nodes.push(Leaf { path: n.path.clone(), dir: n.dir }) } }
         by_name(mut nodes)
         s.panel.files.keep(path, nodes)
-        let i = folder_at(s.panel.files.folders, path)
-        let first = i == std.u64.MAX
+        let first = !s.panel.files.folders.contains(path)
         // A folder just opened that holds only another one opens that as well, unless git ignores it.
         let only = if first && !s.panel.files.all && s.panel.files.open.contains(path) && nodes.len() == 1 && nodes[0].dir && (!s.panel.files.dim.contains(nodes[0].path) || s.panel.files.dim.contains(path)) { nodes[0].path.clone() } else { "" }
         let news: Vec<str> = []
-        if s.panel.files.all { for n in nodes { if n.dir && !s.panel.files.dim.contains(n.path) && folder_at(s.panel.files.folders, n.path) == std.u64.MAX { news.push(n.path.clone()) } } }
-        if first { s.panel.files.folders.push(Folder { path: path, nodes: move nodes }) } else { s.panel.files.folders[i].nodes = move nodes }
+        if s.panel.files.all { for n in nodes { if n.dir && !s.panel.files.dim.contains(n.path) && !s.panel.files.folders.contains(n.path) { news.push(n.path.clone()) } } }
+        s.panel.files.folders.insert(path, move nodes)
         for n in news { s.list_folder(n) }
-        if !only.is_empty() { if !s.panel.files.open.contains(only) { s.panel.files.open.push(only.clone()) }; s.list_folder(only) }
+        if !only.is_empty() { s.panel.files.open.insert(only.clone()); s.list_folder(only) }
         s.folder_next()
     }
     else if kind.starts_with("file-find:") {
@@ -458,15 +474,15 @@ priv fn Sheet.lexer(mut f: Sheet, row: u64) -> syntax.Lexer {
     while f.marks.len() <= row / 64 {
         let from = (f.marks.len() - 1) * 64
         let x = f.marks[f.marks.len() - 1]
-        for k in from..from + 64 { if k < f.lines.len() { spans.clear(); syntax.lex_line(mut x, f.lines[k], mut spans) } }
+        for k in from..from + 64 { if k < f.lines.len() { spans.clear(); lex_code(mut x, f.lines[k], mut spans) } }
         f.marks.push(x)
     }
     let x = f.marks[row / 64]
-    for k in row / 64 * 64..row { if k < f.lines.len() { spans.clear(); syntax.lex_line(mut x, f.lines[k], mut spans) } }
+    for k in row / 64 * 64..row { if k < f.lines.len() { spans.clear(); lex_code(mut x, f.lines[k], mut spans) } }
     x
 }
 
-priv fn App.v_sheet(mut s: App, i: u64) -> str {
+pub fn App.v_sheet(mut s: App, i: u64) -> str {
     let high = s.panel.files.room_tall
     let wrap = !s.panel.files.nowrap
     let n = s.panel.files.sheets[i].lines.len()
@@ -495,7 +511,7 @@ priv fn App.v_sheet(mut s: App, i: u64) -> str {
         if !picked.is_empty() { here = "" }
         put_number(mut gl, "context", (k + 1).to_u32(), " data-k=\"$k\"$here$picked${if tall == 20u32 { "" } else { " style=\"min-height: ${tall}px;\"" }}")
         spans.clear()
-        syntax.lex_line(mut x, s.panel.files.sheets[i].lines[k], mut spans)
+        lex_code(mut x, s.panel.files.sheets[i].lines[k], mut spans)
         cl.push_str("<div data-k=\"$k\" data-line=\"${k + 1}\" data-line-type=\"context\" data-row=\"$k\"$here${picked_mark(k.to_i64(), pa, pb, true, hangs > 0u32)}${if tall == 20u32 { "" } else { " data-tall=\"$tall\"" }}>")
         put_code(mut cl, s.panel.files.sheets[i].lines[k], spans, [])
         cl.push_str("</div>")
@@ -695,7 +711,7 @@ pub fn App.reveal(mut s: App, path: str) {
     s.panel.files.find = ""
     let up = parent_of(path)
     while !up.is_empty() {
-        if !s.panel.files.open.contains(up) { s.panel.files.open.push(up.clone()) }
+        s.panel.files.open.insert(up.clone())
         s.list_folder(up)
         up = parent_of(up)
     }
@@ -753,7 +769,8 @@ pub fn App.files_event(mut s: App, name: str, id: str, value: str) -> bool {
         "panel-files-again" => s.files_again(),
         "panel-files-all" => {
             s.panel.files.all = !s.panel.files.all_open()
-            s.panel.files.open = []
+            s.panel.files.open = Set.new()
+            s.panel.files.near = ""
             if s.panel.files.all { s.list_rest() }
             s.panel.files.version += 1
         },
@@ -762,7 +779,7 @@ pub fn App.files_event(mut s: App, name: str, id: str, value: str) -> bool {
             s.panel.files.top = 0
             s.hang_up(s.panel.files.hunt)
             s.panel.files.hunt = 0
-            if s.panel.files.find.is_empty() { s.panel.files.found = [] } else {
+            if s.panel.files.find.is_empty() { s.panel.files.found = Map.new() } else {
                 s.find_files()
             }
             s.panel.files.version += 1
@@ -773,19 +790,15 @@ pub fn App.files_event(mut s: App, name: str, id: str, value: str) -> bool {
             if s.panel.files.all && !s.panel.files.dim.contains(path) {
                 // From everything open to everything open but this one.
                 s.panel.files.all = false
-                let was = s.panel.files.open.clone()
-                s.panel.files.open = []
-                for p in s.panel.files.named() { if p != path { s.panel.files.open.push(p.clone()) } }
-                for p in was { if p != path && !s.panel.files.open.contains(p) { s.panel.files.open.push(p.clone()) } }
-            } else if s.panel.files.open.contains(path) {
-                s.panel.files.open.retain { p => p != path }
-            } else { s.panel.files.open.push(path.clone()); s.list_folder(path) }
+                for p in s.panel.files.named() { s.panel.files.open.insert(p.clone()) }
+                let _ = s.panel.files.open.remove(path)
+            } else if !s.panel.files.open.remove(path) { s.panel.files.open.insert(path.clone()); s.list_folder(path) }
             s.panel.files.version += 1
         },
         "panel-crumb" => {
             s.panel.files.bare = false
             let at = ""
-            if id != "/" { let whole: str = id[0..id.len() - 1].clone(); for part in whole.split("/") { at = if at.is_empty() { part.clone() } else { "$at/$part" }; if !s.panel.files.open.contains(at) { s.panel.files.open.push(at.clone()) }; s.list_folder(at) } }
+            if id != "/" { let whole: str = id[0..id.len() - 1].clone(); for part in whole.split("/") { at = if at.is_empty() { part.clone() } else { "$at/$part" }; s.panel.files.open.insert(at.clone()); s.list_folder(at) } }
             s.panel.files.version += 1
         },
         "panel-path" => { return s.open_path(value) },
