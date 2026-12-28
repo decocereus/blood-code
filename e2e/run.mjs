@@ -1048,6 +1048,42 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/crowd?n=0') }
   },
 
+  // In a long list the rows far from the view are drawn light. However the view moves, no frame shows one, and all of them are there for find in page.
+  async farRows(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = []
+    const list = `document.querySelector('ul[data-r=list]').closest('[data-slot=scroll-area-viewport]')`, rows = `[...document.querySelectorAll('[data-r=list] li[data-sidebar-section]')]`, isLight = `e.dataset.light !== undefined`
+    const load = async n => { await post(baseUrl + '/e2e/crowd?n=' + n); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); return waitFor(`${rows}.length >= ${n}`) }
+    // Looks after each frame was painted until it is told to stop: how many frames had a light row in the view, or one without its icons. Where the list was moved
+    // since then no frame shows it yet, so that is not looked at.
+    const watch = () => cdp.eval(`(() => { const v = ${list}, w = window.farRows = {on: true, frames: 0, light: 0}, c = new MessageChannel, next = () => requestAnimationFrame(() => { w.top = v.scrollTop; c.port2.postMessage(0) })
+      c.port1.onmessage = () => { const b = v.getBoundingClientRect(); if (v.scrollTop === w.top) { w.frames++; if (${rows}.some(e => { const r = e.getBoundingClientRect(); return r.bottom > b.top && r.top < b.bottom && (${isLight} || !e.querySelector('svg')) })) w.light++ } if (w.on) next() }; next() })()`)
+    const seen = async name => { const w = await cdp.eval('(farRows.on = false, farRows)'); if (w.frames < 5 || w.light) bad.push([name, w.frames, w.light]) }
+    try {
+      if (!await load(60)) return {ok:false, reason:'No short list'}
+      await pause(200)
+      const few = await cdp.eval(`${rows}.filter(e => ${isLight}).length`)
+      if (!await load(300)) return {ok:false, reason:'No long list'}
+      await pause(200)
+      const at = await cdp.eval(`(() => { const all = ${rows}, v = ${list}, b = v.getBoundingClientRect(); return {light: all.filter(e => ${isLight}).length, near: all.filter(e => { const r = e.getBoundingClientRect(); return ${isLight} && r.top < b.bottom + innerHeight }).length, high: v.scrollHeight, x: b.x + b.width / 2, y: b.y + b.height / 2} })()`)
+      await watch()
+      await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:at.x, y:at.y})
+      for (let i = 0; i < 15; i++) { await cdp.send('Input.dispatchMouseEvent', {type:'mouseWheel', x:at.x, y:at.y, deltaX:0, deltaY:400}); await pause(16) }
+      await pause(200); await seen('wheel')
+      await watch()
+      for (const part of [1, .5, .8, 0]) { await cdp.eval(`${list}.scrollTop = ${list}.scrollHeight * ${part}`); await pause(80) }
+      await seen('jumps')
+      const left = await cdp.eval(`${rows}.filter(e => ${isLight}).length`)
+      if (!left) return {ok:false, reason:'No row is light', few, ...at, left, bad}
+      // A light row is found by its words and is whole when the page stands there.
+      const far = await cdp.eval(`${rows}.findLast(e => ${isLight}).querySelector('[data-act=open]').dataset.id`), title = 'Crowd thread ' + far.split('-').pop()
+      await watch()
+      const found = await cdp.eval(`(getSelection().removeAllRanges(), window.find(${JSON.stringify(title)}, true, false, true))`); await pause(200); await seen('find')
+      const there = await cdp.eval(`(() => { const e = document.querySelector('[data-r=list] [data-act=open][data-id="${far}"]').closest('li'), r = e.getBoundingClientRect(), b = ${list}.getBoundingClientRect(); return !(${isLight}) && r.top >= b.top - 1 && r.bottom <= b.bottom + 1 })()`)
+      const high = await cdp.eval(`${list}.scrollHeight`)
+      return {ok: few === 0 && at.light > 200 && at.near === 0 && left > 0 && left < at.light && found && there && high === at.high && !bad.length, few, ...at, left, title, found, there, end: high, bad}
+    } finally { await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
   // After a drop the list is asked for from where it was heard, and is then the one that a reload gives, whatever the server answers.
   async missedList(cdp, baseUrl) {
     const {waitFor} = controls(cdp), got = {}
@@ -1716,7 +1752,7 @@ const SUITES = {
 const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
 for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
+const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'farRows', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
 const ALONE = new Set(['bootDrop'])
