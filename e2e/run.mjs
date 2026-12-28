@@ -726,12 +726,13 @@ const SUITES = {
   // Whatever the open conversation holds, it is read and drawn by the first part of the program: with the late one held back all of it is there, and the page answers.
   // One that waits calls something tools/split.mjs left out: see TALK there, and how tools/start.txt is written.
   async scenes(cdp, baseUrl) {
-    const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body)
+    const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body), second = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
     const failed = (kind, message) => ({ run: 'run-failed', class: kind, code: 'x', message }), wide = [1440, 900], phone = [390, 844]
     const T3 = {'blood:look':'t3'}, light = {'t3code:theme-appearance-mode':'light'}, own = {'t3code:theme':'meadow', 't3code:themes:v1':JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])}
     // The library sorts more than 256 threads another way than a few, and reads a number with an exponent by a function that no other needs.
     const fine = {'t3code:theme':'fine', 't3code:themes:v1':JSON.stringify([{id:'fine', label:'Fine', appearance:'light', colors:{chrome:'oklch(0.94 2.1e-7 145)', canvas:'#f4faf3'}}])}
-    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 },
+    const two = {'blood:pairs':JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}])}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 }, { name: 'talk', keep: two }, { name: 'talk', keep: two, crowd: 300 },
       ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
     const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
     try {
@@ -748,6 +749,7 @@ const SUITES = {
       }
       return {ok: waits.length === 0, visits: visits.length, whole, waits}
     } finally {
+      second.proc.kill()
       for (const path of ['rest', 'scene', 'crowd', 'activity?view=']) await ask(path); await ask('fault', null)
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await cdp.eval(clear).catch(() => {})
