@@ -5,7 +5,7 @@ pub struct Dice { n: u64 }
 pub fn Dice.roll(mut d: Dice, most: u64) -> u64 { d.n = (d.n % 2147483648 * 1103515245 + 12345) % 2147483648; (d.n / 1024) % most }
 
 priv struct AnyShown { id: u32, tag: str, text: str, attrs: Map<str, str>, order: Vec<u32> }
-priv struct AnyPage { at: Map<u32, AnyShown> }
+priv struct AnyPage { at: Map<u32, AnyShown>, said: Map<u32, str> }
 pub fn any_num(b: [u8], mut at: u64) -> u32 { let n = b[at].to_u32() + b[at + 1].to_u32() * 256u32 + b[at + 2].to_u32() * 65536u32; at += 4; n }
 pub fn any_word(b: [u8], mut at: u64) -> str { let n = any_num(b, mut at).to_u64(); let s = std.text.from_utf8_lossy(b[at..at + n]); at += n; s }
 
@@ -20,12 +20,24 @@ priv fn any_put(mut p: AnyPage, id: u32, parent: u32, prev: u32) needs { std.tes
     p.at.insert(parent, move n)
 }
 
-priv fn any_page() -> AnyPage { let p = AnyPage { at: Map.new() }; p.at.insert(1u32, AnyShown { id: 1u32, tag: "root", text: "", attrs: Map.new(), order: [] }); p }
+priv fn any_page() -> AnyPage { let p = AnyPage { at: Map.new(), said: Map.new() }; p.at.insert(1u32, AnyShown { id: 1u32, tag: "root", text: "", attrs: Map.new(), order: [] }); p }
+
+/// All that is to be read, piece by piece.
+pub fn any_drain(mut d: Dom) -> Vec<u8> {
+    let all: Vec<u8> = []
+    while d.pending() > 0 { let piece = Vec.filled(d.pending(), 0u8); d.drain(mut piece); all.append_move(move piece) }
+    all
+}
 
 /// What shell.js does with the patches, and how many there were.
 priv fn any_apply(mut p: AnyPage, mut d: Dom) -> u64 needs { std.test.Asserts } {
-    let buf: Vec<u8> = []
-    for _ in 0..d.pending() { buf.push(0) }
+    let count: u64 = 0
+    loop { let n = any_piece(mut p, mut d); if n == 0 { return count }; count += n }
+}
+
+/// One piece of them, as shell.js reads it.
+priv fn any_piece(mut p: AnyPage, mut d: Dom) -> u64 needs { std.test.Asserts } {
+    let buf = Vec.filled(d.pending(), 0u8)
     d.drain(mut buf)
     let (at, count) = (0u64, 0u64)
     while at < buf.len() {
@@ -33,13 +45,18 @@ priv fn any_apply(mut p: AnyPage, mut d: Dom) -> u64 needs { std.test.Asserts } 
         at += 1
         count += 1
         let id = any_num(buf, mut at)
+        if tag == 'w' { p.said.insert(id, any_word(buf, mut at)); continue }
         if tag == 'n' || tag == 't' {
             let parent = any_num(buf, mut at); let prev = any_num(buf, mut at); let w = any_word(buf, mut at)
             p.at.insert(id, AnyShown { id, tag: if tag == 'n' { w.clone() } else { "" }, text: if tag == 't' { w.clone() } else { "" }, attrs: Map.new(), order: [] })
             any_put(mut p, id, parent, prev)
         } else if tag == 'm' { let parent = any_num(buf, mut at); let prev = any_num(buf, mut at); any_put(mut p, id, parent, prev) }
         else if tag == 'x' || tag == 'h' { let w = any_word(buf, mut at); if p.at.remove(id) is .Some(n) { n.text = move w; p.at.insert(id, move n) } else { std.test.fail_msg("text or a drawing for a node that is not there") } }
-        else if tag == 'a' { let name = any_word(buf, mut at); let value = any_word(buf, mut at); if p.at.remove(id) is .Some(n) { n.attrs.insert(name, value); p.at.insert(id, move n) } else { std.test.fail_msg("an attribute for a node that is not there") } }
+        else if tag == 'a' || tag == 'c' || tag == 'p' {
+            let name = if tag == 'a' { any_word(buf, mut at) } else if tag == 'c' { "class" } else { "d" }
+            let value = if tag == 'a' { any_word(buf, mut at) } else { p.said.lookup(any_num(buf, mut at)) ?? "a text that was never said" }
+            if p.at.remove(id) is .Some(n) { n.attrs.insert(name, value); p.at.insert(id, move n) } else { std.test.fail_msg("an attribute for a node that is not there") }
+        }
         else if tag == 'd' { let name = any_word(buf, mut at); if p.at.remove(id) is .Some(n) { let _ = n.attrs.remove(name); p.at.insert(id, move n) } else { std.test.fail_msg("an attribute taken from a node that is not there") } }
         else if tag == 'r' { any_leave(mut p, id) }
         else { std.test.fail_msg("an unknown patch") }
@@ -67,7 +84,7 @@ priv fn any_want(n: Node) -> str {
 priv fn any_view(mut d: Dice, deep: u64) -> str {
     let s = ""
     let keys: Vec<str> = ["a", "b", "c", "d", "e", "f"]
-    let words: Vec<str> = ["one", "two & three", "<b>", "\"quoted\"", "naïve 🩸", "x"]
+    let words: Vec<str> = ["one", "two & three", "<b>", "\"quoted\"", "naïve 🩸", "x", "inline-flex cursor-pointer items-center", "inline-flex cursor-pointer items-end"]
     let last = false
     for _ in 0..d.roll(5) {
         if d.roll(4) == 0 && !last { s.push(esc(words[d.roll(words.len())])); last = true; continue }
@@ -92,6 +109,44 @@ test "any: the page is always what the view says, whatever was there before" (se
         let view = any_view(mut d, 3)
         dom.paint("root", view)
         let _ = any_apply(mut p, mut dom)
+        let want = "<root >"
+        for n in parse(view) { want.push(any_want(n)) }
+        want.push("</>")
+        assert any_seen(p, 1u32) == want
+    }
+}
+
+test "any: a list that was drawn at once has no room to spare" (seed: u64) {
+    let d = Dice { n: seed * 6151 + 29 }
+    for _ in 0..12 {
+        let dom = Dom.new()
+        dom.paint("root", any_view(mut d, 4))
+        let .Some(r) = dom.regions.all.get_view("root") else { assert false; return }
+        any_tight(r.kids)
+    }
+}
+priv fn any_tight(l: Vec<Node>) needs { std.test.Asserts } { assert l.cap() == l.len(); for n in l { any_tight(n.kids) } }
+
+test "any: a drawing of many pieces is the page the view says, and every piece ends where a patch ends" (seed: u64) {
+    let d = Dice { n: seed * 3571 + 41 }
+    let dom = Dom.new()
+    let p = any_page()
+    for _ in 0..2 {
+        let view = ""
+        for i in 0..60 + d.roll(40) {
+            // Now and then a text that is longer than a piece.
+            let long = if d.roll(60) == 0 { SHELL_PIECE + d.roll(5000) } else { d.roll(4000) }
+            view.push("<li data-k=\"${d.roll(9)}-$i\" class=\"inline-flex cursor-pointer gap-${d.roll(4)}\"><b>$i</b>${"é".repeat(long / 2)}</li>")
+        }
+        dom.paint("root", view)
+        let pieces: u64 = 0
+        while dom.pending() > 0 {
+            let most = dom.pending()
+            let n = any_piece(mut p, mut dom)
+            assert n > 0 && (most <= SHELL_PIECE || n < 3000)
+            pieces += 1
+        }
+        assert pieces > 1
         let want = "<root >"
         for n in parse(view) { want.push(any_want(n)) }
         want.push("</>")
