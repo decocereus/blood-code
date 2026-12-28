@@ -349,3 +349,116 @@ test "a flood of lines with a reset in it ends in the prompt" {
         assert c.row > 0 && c.line(c.row).starts_with("prompt$$") && c.line(c.row - 1) == "line 8999"
     }
 }
+
+/// `n` characters of code with a word of every colour in it, the last of them `end`.
+priv fn long_code(n: u64, end: str) -> str {
+    let t = "let a = \"<b>\", "
+    while t.len() + end.len() < n { t.push("f(1),") }
+    while t.len() + end.len() > n { t = t[0..t.len() - 1].clone() }
+    "$t$end"
+}
+
+test "a line of 1,000 characters has no colours, and those after it are as if it was not there" {
+    let spans: Vec<syntax.Span> = []
+    let x = syntax.start(lexer_for("ts"))
+    let was = x
+    // It opens a comment that is never closed. T3 Code does not read it either.
+    lex_code(mut x, long_code(1000, "/*"), mut spans)
+    assert spans.len() == 1 && spans[0].start == 0 && spans[0].end == 1000 && paint_of(spans[0].tone).is_empty()
+    assert x == was
+    lex_code(mut x, long_code(999, "/*"), mut spans)
+    assert spans.len() > 100 && x != was
+    // Inside of a comment it goes on, too.
+    let open = x
+    lex_code(mut x, long_code(5000, "*/"), mut spans)
+    assert spans.len() == 1 && x == open
+    // Characters are counted, not bytes: 999 of three bytes each, and 500 that count twice.
+    lex_code(mut x, "é".repeat(999), mut spans)
+    assert spans.len() > 0 && !too_long("é".repeat(999)) && !too_long("漢".repeat(999)) && too_long("漢".repeat(1000))
+    assert too_long("🙂".repeat(500)) && !too_long("🙂".repeat(499))
+}
+
+test "any lines: short ones have the colours they had, long ones are one piece, and no letter is lost" {
+    let bits = ["let ", "a<b ", "\"s\" ", "/* ", "*/ ", "`t$${","} ", "` ", "é", "漢字 ", "🙂", "// ", "12 ", "\t", "&amp; ", "x-y "]
+    let long: u64 = 0
+    for seed in 0u64..60 {
+        let d = Dice { n: seed * 6700417 + 11 }
+        let x = syntax.start(lexer_for(["ts", "json", "css", "py"][seed % 4]))
+        let y = x
+        let (got, want): (Vec<syntax.Span>, Vec<syntax.Span>) = ([], [])
+        for _ in 0..12 {
+            let line = ""
+            let size = [0u64, 40, 990, 1010, 1400, 3100][d.roll(6)]
+            while line.len() < size { line.push(bits[d.roll(bits.len())]) }
+            lex_code(mut x, line, mut got)
+            if utf16_len(line) >= 1000 {
+                long += 1
+                assert got.len() == 1 && got[0].start == 0 && got[0].end == line.len()
+            } else {
+                syntax.lex_line(mut y, line, mut want)
+                assert got.len() == want.len()
+                for k in 0..got.len() { assert got[k].start == want[k].start && got[k].end == want[k].end && paint_of(got[k].tone) == paint_of(want[k].tone) }
+            }
+            assert x == y
+            let h = std.bytes.Bytes.new()
+            put_code(mut h, line, got, [])
+            let html = h.to_str() ?? "cut inside a letter"
+            assert letters_of(html) == esc(line)
+        }
+    }
+    assert long > 100
+}
+
+/// The text of a drawn line, still escaped.
+priv fn letters_of(html: str) -> str {
+    if html == "<br>" { return "" }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let a = html.find_from("<", at) ?? break
+        out.push(html[at..a])
+        at = (html.find_from(">", a) ?? break) + 1
+    }
+    out.push(html[at..html.len()])
+    out
+}
+
+test "a changed line of a bundle is one piece on both sides, and its neighbours keep their colours" {
+    let (old, new) = (long_code(4000, "/*"), long_code(4100, "/*"))
+    let f = Changed {
+        path: "a.min.js", was: "", change: "modified", added: 1, removed: 1,
+        open: true, asked: false, here: true, cut: false, bad: false, batch: 0, asked_for: false, alone: false,
+        patch: "@@ -1,3 +1,3 @@\n let a = 1\n-$old\n+$new\n let b = 2\n", whole: "", more: [], lines: [], pairs: [], tops: [], marks: [],
+        picture: "", picture_tall: 0u32, picture_look: "", hung: [], picked: (-1, -1)
+    }
+    for (two, wrap) in [(false, false), (false, true), (true, false), (true, true)] {
+        f.lay(two, wrap, 800, 780)
+        let rows = if two { f.pairs.len() } else { f.lines.len() }
+        let html = f.v_rows(0, 0, rows, two, wrap)
+        assert html.contains("><span>${esc(old)}</span></div>") && html.contains("><span>${esc(new)}</span></div>")
+        assert !html.contains("data-diff-span")
+        // Drawn from the last line on, the lines before it are only read: the colours must be the same.
+        let last = f.v_rows(0, rows - 1, rows, two, wrap)
+        let keyword = "<span style=\"color:${paint_of(.Keyword)}\">let</span>"
+        assert last.contains(keyword) && html.split(keyword).len() == (if two { 5 } else { 3 })
+    }
+}
+
+test "a bundle in the file view is one piece, before and after an edit" {
+    let s = App.new()
+    let i = s.sheet_at("a.min.js")
+    let line = long_code(20000, "/*")
+    // Without wrapping all three lines are in view.
+    s.panel.files.nowrap = true
+    s.pen_read(i, "let a = 1\n$line\nlet b = 2")
+    s.panel.files.sheets[i].here = true
+    let keyword = "<span style=\"color:${paint_of(.Keyword)}\">let</span>"
+    let html = s.v_sheet(i)
+    assert html.contains("><span>${esc(line)}</span></div>") && html.split(keyword).len() == 3
+    s.pen_wrote(i, "1 1\n${line}x")
+    let html = s.v_sheet(i)
+    assert html.contains("><span>${esc(line)}x</span></div>") && html.split(keyword).len() == 3
+    // Short again, it is in colours again, and what it opens is open.
+    s.pen_wrote(i, "1 1\nlet c = 3 /*")
+    assert s.v_sheet(i).split(keyword).len() == 3
+}
