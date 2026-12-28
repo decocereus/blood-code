@@ -1,4 +1,4 @@
-import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { reveal } from './reveal.js'; import { wear } from './side_width.js'
+import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { lights, reveal } from './reveal.js'; import { wear } from './side_width.js'
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 // How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
 // are told: on the root element every line typed would restyle the whole page. So would a rule here that ends in `*`.
@@ -33,7 +33,7 @@ export const extra = new Proxy(extraBase, {
   },
 })
 Object.assign(extra, {
-  'side-reveal': reveal,
+  'side-reveal': reveal, 'side-light': lights,
   // The address keeps the open thread, so a reload comes back to it.
   here: id => { if (at) write('#/' + encodeURIComponent(at.id) + (id ? '/' + encodeURIComponent(id) : '')) },
   // And the page open in place of it or over it.
