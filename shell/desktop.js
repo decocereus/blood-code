@@ -1,6 +1,6 @@
 // What T3 Code's desktop app tells the page inside it, and what the page asks of it. What it means is decided in src/desktop.blood.
 // The app may be older than this page, so everything is looked for before it is used. In a plain browser nothing here runs but the folders on the sidebar.
-import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import { machines } from './link.js'
+import { extra, hello } from './main.js'; import { art, worn } from './icon_art.js'; import { coming, machines } from './link.js'
 const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge, on = (name, f) => { try { return bridge?.[name]?.(f) } catch (e) { console.warn('desktop', name, e) } }
 const say = t => app.event('desk-cannot', '', t), quiet = p => { p?.catch?.(e => console.warn('desktop', e)) }
 if (bridge) app.event('desk-on')
@@ -134,11 +134,10 @@ on('onWindowHiddenStateChange', hidden => app.event('desk-hidden', hidden ? '1' 
 // give a token for it. Nothing to report is no end by itself, as a server that starts anew goes on with its update.
 if (bridge?.getDatabaseMigrationProgress) {
   let was = ''
-  const ready = () => { try { return bridge.getLocalEnvironmentEnabled?.() === false || (bridge.getLocalEnvironmentBootstraps?.() ?? []).some(e => e.id === 'primary' && e.bootstrapToken) } catch { return false } }
   const step = async () => {
     let p = null; try { p = await bridge.getDatabaseMigrationProgress() } catch (e) { console.warn('desktop', e) }
     const now = p ? JSON.stringify(p) : ''; if (now !== was) app.event('desk-moving', '', was = now)
-    if (p || !ready()) setTimeout(step, p ? 1000 : 2000)
+    if (p || coming()) setTimeout(step, p ? 1000 : 2000)
   }
   quiet(step())
 }

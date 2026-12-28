@@ -1731,6 +1731,24 @@ const SUITES = {
     }
   },
 
+  // The desktop app opens its window before the server of this computer is up. The page waits for that one, asks for a machine only when it takes very long, and takes it in when it comes.
+  async lateServer(cdp, baseUrl) {
+    const waitFor = (c, ms) => cdp.waitFor(c, ms).then(() => true, () => false), two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), got = {}
+    const visit = async (ms, far) => {
+      const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(performance.now() < ${ms} ? {} : { bootstrapToken: 'e2e' }) }] }`)
+      try {
+        await cdp.goto(baseUrl + '/'); const said = n => `e2eSaid.some(s => s[0] === '${n}')`, box = "!!document.querySelector('[data-machines]')", asks = ms > 15000 && await waitFor(box, 20000)
+        const up = await waitFor(`e2eSaid.some(s => s[0] === 'conn-up' && s[1] === 'env-e2e-two')`, 10000); await pause(300)
+        return {asks, up, asked:await cdp.eval(said('machine')), box:await cdp.eval(box), elsewhere:await cdp.eval("e2eSaid.some(s => s[0] === 'conn-try' && s[1] !== 'env-e2e-two')")}
+      } finally { await deaf() }
+    }
+    try {
+      got.soon = await visit(2500); got.beside = await visit(2500, true); got.late = await visit(17000)
+      const calm = v => v.up && !v.asked && !v.box && !v.elsewhere
+      return {ok: calm(got.soon) && calm(got.beside) && got.late.asks && got.late.up && !got.late.box, ...got}
+    } finally { two.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+  },
+
   // What the desktop app saved about other machines reaches Blood with its addresses as the browser writes them, and one that is no address as it is.
   async savedWays(cdp, baseUrl) {
     const {waitFor} = controls(cdp), way = (id, tag, connectionId) => ({ _tag: tag + 'ConnectionTarget', environmentId: id, label: id, ...(connectionId ? { connectionId } : {}) }), bearer = (connectionId, httpBaseUrl, wsBaseUrl) => ({ _tag: 'BearerConnectionProfile', ...(connectionId ? { connectionId } : {}), httpBaseUrl, wsBaseUrl })
