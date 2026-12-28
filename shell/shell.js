@@ -32,7 +32,8 @@ export async function boot(program, { root, send, on = {} }) {
   }
   // The drawings of the icon library, parsed once each and copied for every place that shows one. They are Blood's for as long as `h` is:
   // a new `Dom` sends them again. A copy and not a <use>: that costs the browser more, and no rule reaches into it from around the icon.
-  const icons = new Map(), regions = new Map()
+  // `said` are the long classes and drawings Blood gave a number, for as long.
+  const icons = new Map(), said = [], regions = new Map()
   // How many elements carry each of these, which only Blood writes and which most of the time nothing has. Scripts look for them on every change, and this answers without a look through the page.
   const rare = new Map(['git-dialog', 'git-tall', 'git-since', 'echo', 'echo-command', 'approval-scroll', 'thread-now-line', 'work-focus', 'work-rest', 'work-mid', 'work-clip', 'work-tall', 'work-level', 'work-menu', 'work-first', 'work-of'].map(n => ['data-' + n, 0]))
   const wear = (e, name, on) => { const has = e._rare?.has(name) ?? false; if (on === has) return; if (on) (e._rare ??= new Set()).add(name); else e._rare.delete(name); rare.set(name, rare.get(name) + (on ? 1 : -1)) }
@@ -46,9 +47,10 @@ export async function boot(program, { root, send, on = {} }) {
   const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^(javascript|vbscript|data:text)/i.test(value.replace(/^[\0-\x20]+|[\t\n\r]/g, '')))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
-  const drain = () => { if (busy) return; busy = true; try { while (apply()); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } window.__bloodGhostSeen?.(region('list')) } finally { busy = false } }
+  const drain = () => { if (busy) return; busy = true; try { while (apply()); land(); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } window.__bloodGhostSeen?.(region('list')) } finally { busy = false } }
   // Nothing else writes in here while patches are read: `busy` sees to it.
   const page = new Uint8Array(SCRATCH * 4), pageView = new DataView(page.buffer)
+  // One piece of what Blood wrote. Each ends where a patch ends, but an element may still be filled by the next one: `drain` puts the last one on the page.
   function apply() {
     const n = x.blood_code_poll(h) >>> 0; if (!n) return false
     // Everything is copied out of Blood's memory first: what is called below may make it grow, and then no view of it is good any more.
@@ -61,6 +63,9 @@ export async function boot(program, { root, send, on = {} }) {
       else if (tag === 't') { const id = num(), parent = num(), prev = num(), e = document.createTextNode(str()); e._id = id; nodes.set(id, e); add(e, nodes.get(parent), parent, prev) }
       else if (tag === 'x') { const id = num(); nodes.get(id).data = str() }
       else if (tag === 'a') { const id = num(), name = str(); set(nodes.get(id), name, str()) }
+      else if (tag === 'w') { const at = num(); said[at] = str() }
+      else if (tag === 'c') { const e = nodes.get(num()); e.setAttribute('class', said[num()]) }
+      else if (tag === 'p') { const e = nodes.get(num()); e.setAttribute('d', said[num()]) }
       // A drawing of the icon library and its name in Blood, never words from outside. It comes before anything shows it.
       else if (tag === 'I') { const name = str(), g = document.createElementNS(SVG, 'g'); g.innerHTML = str(); icons.set(name, g.firstChild) }
       else if (tag === 'h') { const e = nodes.get(num()), art = icons.get(str()); if (art) e.replaceChildren(art.cloneNode(true)); else e.replaceChildren() }
@@ -69,7 +74,6 @@ export async function boot(program, { root, send, on = {} }) {
       else if (tag === 'm') { land(); const id = num(), parent = num(); put(nodes.get(id), parent, num()) }
       else { land(); stats.patches--; const a = str(), b = str(); if (tag === 'S') send(a); else on[tag]?.(a, b) }
     }
-    land()
     return true
   }
   // A place of the page by its `data-r`, and the message box by its `data-input`, without looking through the page for them: scripts ask on every key and every change.

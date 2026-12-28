@@ -14,7 +14,7 @@ pub struct Node { id: u32, tag: str, key: str, text: str, attrs: Vec<Attr>, kids
 priv fn Node.element(tag: str) -> Node { let own = ""; own.push(tag); Node { id: 0u32, tag: move own, key: "", text: "", attrs: [], kids: [] } }
 
 /// Which HTML it was, without keeping it: 128 bits and the length. All zero for no HTML.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Hash)
 priv struct Print { a: u64, b: u64, len: u64 }
 
 /// Two lanes that read eight bytes at a time and mix them differently. For two texts to have the same print, both lanes would have to
@@ -66,8 +66,16 @@ priv fn Node.write(n: Node, mut out: str) {
 /// A region element: its name, and the number that tells it from another place with the same name.
 priv struct RegionAt { name: str, id: u32 }
 
-/// `sent` are the keys of the drawings the shell has.
-priv struct Pen { out: std.bytes.Bytes, next: u32, born: Vec<RegionAt>, gone: Vec<RegionAt>, sent: Set<str>, wear: Wear }
+/// The patches for the shell are read in pieces of this size, the most `outPtr` in shell/shell.js holds. The memory of the program never shrinks, so
+/// one buffer for the first drawing of a long list would stay with the page for good, twice.
+pub const SHELL_PIECE: u64 = 65536
+
+/// More texts than this are not kept, on either side.
+pub const SAID_MOST: u64 = 4096
+
+/// `out` is what is written now, `full` are the pieces before it. Each ends where a patch ends. `sent` are the keys of the drawings the shell has,
+/// `said` the long texts it has and the number of each.
+priv struct Pen { out: std.bytes.Bytes, full: Vec<std.bytes.Bytes>, next: u32, born: Vec<RegionAt>, gone: Vec<RegionAt>, sent: Set<str>, said: Map<Print, u32>, wear: Wear }
 
 /// With `ours`, icons are drawn as Blood Icons, whatever Lucide drawing the HTML holds. `kept` are the marks of groups and
 /// projects chosen from Lucide's own drawings, with a space around each. With `soaked` every icon has blood in it: Blood Mode.
@@ -89,7 +97,7 @@ pub fn Wear.new(ours: bool) -> Wear { Wear { ours, soaked: false, kept: " ", pac
 pub fn Dom.new() -> Dom {
     let all: Map<str, Region> = Map.new()
     all.insert("root", Region.blank(1u32))
-    Dom { pen: Pen { out: std.bytes.Bytes.new(), next: 1u32, born: [], gone: [], sent: Set.new(), wear: Wear.new(true) }, regions: Regions { all }, places: [], asked: false }
+    Dom { pen: Pen { out: std.bytes.Bytes.new(), full: [], next: 1u32, born: [], gone: [], sent: Set.new(), said: Map.new(), wear: Wear.new(true) }, regions: Regions { all }, places: [], asked: false }
 }
 
 priv fn Region.blank(id: u32) -> Region { Region { id, print: Print.of(""), fixed: 0, kids: [], grown: [], rows: [] } }
@@ -163,43 +171,76 @@ priv fn Dom.sweep(mut s: Dom) {
 
 // Patches: a tag byte, then numbers (u32le) and strings (length, bytes). shell/shell.js reads them.
 
+/// Starts a patch. All before it are whole, so a piece that is nearly full ends here. Only one with a very long text in it gets longer than `SHELL_PIECE`.
+@inline
+priv fn Pen.begin(mut p: Pen, tag: u8) {
+    if p.out.len() > SHELL_PIECE - 2048 { p.full.push(std.mem.replace(mut p.out, std.bytes.Bytes.with_capacity(SHELL_PIECE))) }
+    p.out.push_byte(tag)
+}
+
 @inline
 priv fn Pen.word(mut p: Pen, t: str) { p.out.push_u32_le(t.len().to_u32()); p.out.push_str(t) }
 
 /// A message to the shell that is not about the page: send a frame, focus, copy, store.
 pub fn Dom.tell(mut s: Dom, tag: u8, a: str, b: str) {
-    s.pen.out.push_byte(tag); s.pen.word(a)
+    s.pen.begin(tag); s.pen.word(a)
     if tag == 'J' && s.pen.wear.ours && SHOWN.contains(" $a ") && b.contains("<svg") { let t = dress_text(b, mut s.pen.wear); s.pen.word(t) } else { s.pen.word(b) }
 }
 
-@inline
-pub fn Dom.pending(s: Dom) -> u64 { s.pen.out.len() }
+/// How long the next piece is. Zero once all were read.
+pub fn Dom.pending(s: Dom) -> u64 { if s.pen.full.is_empty() { s.pen.out.len() } else { s.pen.full[0].len() } }
 
+/// Reads the next piece and lets go of it.
 pub fn Dom.drain(mut s: Dom, mut into: [u8]) {
+    if !s.pen.full.is_empty() {
+        let .Ok(b) = try s.pen.full.remove(0) else { return }
+        let _ = std.slice.copy_from(mut into, b.view_of())
+        return
+    }
     let _ = std.slice.copy_from(mut into, s.pen.out.view_of())
-    s.pen.out.clear()
+    if s.pen.out.len() > SHELL_PIECE { s.pen.out = std.bytes.Bytes.new() } else { s.pen.out.clear() }
 }
 
-@inline
+/// The classes and drawings of a row are the same in every row, and nearly all that a long list has to say. Each goes to the shell once, and then only its number.
 priv fn Pen.set(mut p: Pen, id: u32, name: str, value: str) {
-    p.out.push_byte('a'); p.out.push_u32_le(id); p.word(name); p.word(value)
+    let tag: u8 = if value.len() < 24 { 'a' } else if name == "class" { 'c' } else if name == "d" { 'p' } else { 'a' }
+    if tag != 'a' {
+        let print = Print.of(value)
+        let at = p.said.lookup(print) ?? 0u32
+        if at == 0u32 && p.said.len() < SAID_MOST {
+            at = p.said.len().to_u32() + 1u32
+            p.begin('w'); p.out.push_u32_le(at); p.word(value)
+            p.said.insert(print, at)
+        }
+        if at != 0u32 { p.begin(tag); p.out.push_u32_le(id); p.out.push_u32_le(at); return }
+    }
+    p.begin('a'); p.out.push_u32_le(id); p.word(name); p.word(value)
 }
 
 /// Which Blood Icon an element shows, or none. The drawing goes ahead of its first use, and only then.
 /// Nothing but drawings of the package goes through here: the shell reads it as markup.
 priv fn Pen.art(mut p: Pen, n: Node) {
     if !n.text.is_empty() && !p.sent.contains(n.text) {
-        p.out.push_byte('I'); p.word(n.text); p.word(icon_drawing(n.text, p.wear.row(icon_of(n.text))))
+        p.begin('I'); p.word(n.text); p.word(icon_drawing(n.text, p.wear.row(icon_of(n.text))))
         p.sent.insert(n.text.clone())
     }
-    p.out.push_byte('h'); p.out.push_u32_le(n.id); p.word(n.text)
+    p.begin('h'); p.out.push_u32_le(n.id); p.word(n.text)
+}
+
+/// The list without room to spare. One that grows starts with room for four, and nearly all here hold one or two for as long as the page stands.
+priv fn no_room<T>(move l: Vec<T>) -> Vec<T> {
+    if l.len() == l.cap() { return l }
+    let out: Vec<T> = Vec.with_capacity(l.len())
+    for x in move l { out.push(move x) }
+    out
 }
 
 /// Creates `n` and everything in it after `prev` (0: first) and gives every node its id.
 priv fn create(mut p: Pen, mut n: Node, parent: u32, prev: u32) {
     p.next += 1u32
     n.id = p.next
-    p.out.push_byte(if n.tag.is_empty() { 't' } else { 'n' })
+    n.kids = no_room(std.mem.replace(mut n.kids, []))
+    p.begin(if n.tag.is_empty() { 't' } else { 'n' })
     p.out.push_u32_le(n.id); p.out.push_u32_le(parent); p.out.push_u32_le(prev)
     if n.tag.is_empty() { p.word(n.text); return }
     p.word(n.tag)
@@ -219,7 +260,7 @@ priv fn forget(mut p: Pen, n: Node) {
 
 priv fn patch(mut p: Pen, mut old: Node, move new: Node) {
     if old.tag.is_empty() {
-        if old.text != new.text { p.out.push_byte('x'); p.out.push_u32_le(old.id); p.word(new.text); old.text = std.mem.replace(mut new.text, "") }
+        if old.text != new.text { p.begin('x'); p.out.push_u32_le(old.id); p.word(new.text); old.text = std.mem.replace(mut new.text, "") }
         return
     }
     for a in new.attrs {
@@ -230,7 +271,7 @@ priv fn patch(mut p: Pen, mut old: Node, move new: Node) {
     for b in old.attrs {
         let kept = false
         for a in new.attrs { if b.name == a.name { kept = true; break } }
-        if !kept { p.out.push_byte('d'); p.out.push_u32_le(old.id); p.word(b.name) }
+        if !kept { p.begin('d'); p.out.push_u32_le(old.id); p.word(b.name) }
     }
     old.attrs = std.mem.replace(mut new.attrs, [])
     if !old.key.starts_with("r:") {
@@ -267,6 +308,12 @@ priv fn keys_at(old: [Node]) -> Map<str, u64> {
 }
 
 priv fn patch_kids(mut p: Pen, parent: u32, mut old: Vec<Node>, from: u64, move new: Vec<Node>) {
+    if old.is_empty() {
+        old = no_room(move new)
+        let last: u32 = 0u32
+        for i in 0..old.len() { create(mut p, mut old[i], parent, last); last = old[i].id }
+        return
+    }
     let none = std.u64.MAX
     let total = old.len() - from
     // Nearly always the elements are the same ones, and only something in them changed.
@@ -307,7 +354,7 @@ priv fn patch_kids(mut p: Pen, parent: u32, mut old: Vec<Node>, from: u64, move 
     pool.reverse()
     for j in 0..total {
         if !used[j] {
-            if std.mem.replace(mut pool[j], .None) is .Some(n) { p.out.push_byte('r'); p.out.push_u32_le(n.id); forget(mut p, n) }
+            if std.mem.replace(mut pool[j], .None) is .Some(n) { p.begin('r'); p.out.push_u32_le(n.id); forget(mut p, n) }
         }
     }
     let prev: u32 = if from > 0 { old[from - 1].id } else { 0u32 }
@@ -322,7 +369,7 @@ priv fn patch_kids(mut p: Pen, parent: u32, mut old: Vec<Node>, from: u64, move 
             prev = n.id
             old.push(move n)
         } else if std.mem.replace(mut pool[j], .None) is .Some(was) {
-            if j < reach { p.out.push_byte('m'); p.out.push_u32_le(was.id); p.out.push_u32_le(parent); p.out.push_u32_le(prev) } else { reach = j }
+            if j < reach { p.begin('m'); p.out.push_u32_le(was.id); p.out.push_u32_le(parent); p.out.push_u32_le(prev) } else { reach = j }
             patch(mut p, mut was, move n)
             prev = was.id
             old.push(move was)

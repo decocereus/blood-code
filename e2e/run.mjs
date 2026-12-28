@@ -654,7 +654,7 @@ const SUITES = {
     const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }, pause = ms => new Promise(r => setTimeout(r, ms))
     const asked = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag).length, box = '.f-mach h3 button', open = s => `document.querySelector('${s}')?.ariaExpanded === 'true'`
     try {
-      await cdp.goto(baseUrl + '/agents'); await cdp.eval("localStorage.removeItem('blood:fleet')"); await post(baseUrl + '/e2e/crowd?n=2&old=1&run=1'); await cdp.goto(baseUrl + '/agents')
+      await cdp.goto(baseUrl + '/agents'); await cdp.eval("localStorage.removeItem('blood:fleet')"); await post(baseUrl + '/e2e/reset'); await post(baseUrl + '/e2e/crowd?n=2&old=1&run=1'); await cdp.goto(baseUrl + '/agents')
       await want('who works is there', "document.querySelectorAll('.f-soul:not(.f-mach)').length === 2 && !document.querySelector('.f-col').innerText.includes('Highlight and cite')")
       await want('machines are the last group', "[...document.querySelectorAll('.f-nest')].at(-1)?.ariaLabel === 'Machines' && document.querySelector('.f-mach .f-time').textContent === '2 agents'")
       await want('usage is closed', "document.querySelector('[data-act=fleet-usage]')?.ariaExpanded === 'false' && !document.querySelector('.f-report .usage-tools')?.checkVisibility()")
@@ -721,6 +721,21 @@ const SUITES = {
       for (let i = 0; i < 60 && !again; i++) { await new Promise(r => setTimeout(r, 100)); again = await cdp.eval(`performance.timeOrigin !== ${born}`).catch(() => false) }
       return {ok:!early && waits && !before && came && free && kept && over && errors === 0 && again, early, over, waits, before, came, free, kept, errors, again}
     } finally { await rest(''); await cdp.goto(url); await cdp.eval("sessionStorage.removeItem('blood:again')").catch(() => {}); cdp.pageErrors.length = 0 }
+  },
+
+  // The memory of the program only ever grows, so what the first drawing of a long list takes stays with the page. What it writes for the shell is read in pieces, and nothing between two of them is lost.
+  async leanMemory(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), url = baseUrl + '/env-e2e-local/e2e-thread-main', whole = await isWhole(baseUrl), many = 1500, some = 200, rest = (is = '') => whole || post(baseUrl + '/e2e/rest?is=' + is)
+    const listed = n => waitFor(`document.querySelectorAll('[data-slot=sidebar] [data-act=open][data-id^=e2e-crowd-]').length === ${n}`), memory = () => cdp.eval('bloodCode.exports.memory.buffer.byteLength / 1048576'), errors = () => cdp.eval('bloodCodeErrors.length')
+    try {
+      // With the late part held back, a new copy of the program hears all of it again, piece by piece, and has to stand where the first one stood.
+      await rest('hold'); await post(baseUrl + '/e2e/crowd?n=' + some); await cdp.goto(url); const first = await listed(some), few = await memory()
+      await cdp.eval("void bloodCode.event('page', 'settings/diagnostics', '')"); await rest()
+      const again = await waitFor("location.pathname.endsWith('/settings/diagnostics') && !!document.querySelector('[data-set-pane]')"); await cdp.eval("void bloodCode.event('page-close', '', '')")
+      const kept = await listed(some) && await errors() === 0
+      await post(baseUrl + '/e2e/crowd?n=' + many); await cdp.goto(url); const all = await listed(many), full = await memory(), each = (full - few) * 1024 / (many - some)
+      return {ok:first && again && kept && all && await errors() === 0 && each < 34, first, again, kept, all, few, full, kilobytesEach:+each.toFixed(1)}
+    } finally { await rest(); await post(baseUrl + '/e2e/crowd?n=0'); await cdp.goto(url) }
   },
 
   // Whatever the open conversation holds, it is read and drawn by the first part of the program: with the late one held back all of it is there, and the page answers.
