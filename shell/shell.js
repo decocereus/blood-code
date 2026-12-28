@@ -47,7 +47,7 @@ export async function boot(program, { root, send, on = {} }) {
   const set = (e, name, value) => { if (/^on/i.test(name) || (/^(href|src|xlink:href|action|formaction)$/i.test(name) && /^(javascript|vbscript|data:text)/i.test(value.replace(/^[\0-\x20]+|[\t\n\r]/g, '')))) return; if (name === 'data-r' || (name === 'data-input' && value === 'draft')) { e._place = name + value; regions.set(e._place, e) } if (rare.has(name)) wear(e, name, true); e.setAttribute(name, value) }
   // An event fired while patches go in (a focus, words put into the message box) has its own patches: they wait for these.
   let busy = false, ghostCleared = false
-  const drain = () => { if (busy) return; busy = true; try { while (apply()); land(); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } } finally { busy = false } }
+  const drain = () => { if (busy) return; busy = true; try { while (apply()); land(); if (!ghostCleared && root.firstElementChild) { ghostCleared = true; window.__bloodGhostClear?.(); whole() } window.__bloodGhostSeen?.(region('list')) } finally { busy = false } }
   // Nothing else writes in here while patches are read: `busy` sees to it.
   const page = new Uint8Array(SCRATCH * 4), pageView = new DataView(page.buffer)
   // One piece of what Blood wrote. Each ends where a patch ends, but an element may still be filled by the next one: `drain` puts the last one on the page.

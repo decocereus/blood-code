@@ -741,27 +741,31 @@ const SUITES = {
   // Whatever the open conversation holds, it is read and drawn by the first part of the program: with the late one held back all of it is there, and the page answers.
   // One that waits calls something tools/split.mjs left out: see TALK there, and how tools/start.txt is written.
   async scenes(cdp, baseUrl) {
-    const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body)
+    const {waitFor} = controls(cdp), whole = await isWhole(baseUrl), waits = [], ask = (path, body) => post(baseUrl + '/e2e/' + path, body), second = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
     const failed = (kind, message) => ({ run: 'run-failed', class: kind, code: 'x', message }), wide = [1440, 900], phone = [390, 844]
     const T3 = {'blood:look':'t3'}, light = {'t3code:theme-appearance-mode':'light'}, own = {'t3code:theme':'meadow', 't3code:themes:v1':JSON.stringify([{id:'meadow', label:'Meadow', appearance:'light', colors:{chrome:'#e4f0e2', canvas:'#f4faf3'}}])}
-    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} },
+    // The library sorts more than 256 threads another way than a few, and reads a number with an exponent by a function that no other needs.
+    const fine = {'t3code:theme':'fine', 't3code:themes:v1':JSON.stringify([{id:'fine', label:'Fine', appearance:'light', colors:{chrome:'oklch(0.94 2.1e-7 145)', canvas:'#f4faf3'}}])}
+    const two = {'blood:pairs':JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}])}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 }, { name: 'talk', keep: two }, { name: 'talk', keep: two, crowd: 300 },
       ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
     const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
     try {
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!whole) await ask('rest?is=hold')
-      for (const { name, size = wide, keep = {}, activity = '', fault = null } of visits) {
-        await ask('scene?is=' + name); await ask('activity?view=' + activity); await ask('fault', fault)
+      for (const { name, size = wide, keep = {}, activity = '', fault = null, crowd = 0 } of visits) {
+        await ask('scene?is=' + name); await ask('crowd?n=' + crowd); await ask('activity?view=' + activity); await ask('fault', fault)
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: size[0], height: size[1], deviceScaleFactor: 1, mobile: size === phone })
         await cdp.eval(`${clear}; for (const [k, v] of Object.entries(${JSON.stringify(keep)})) localStorage.setItem(k, v)`)
         await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
-        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen)`
+        const shown = `(document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && !!document.querySelector('[data-input=draft]')?.pen && document.querySelectorAll('[data-r="side:e2e-crowd-${crowd - 1}"]').length === ${crowd ? 1 : 0})`
         await waitFor(`(async () => ${shown} || await ${HELD})()`)
         // The answers to what the page asks for on its way come after the conversation.
-        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, ...cdp.pageErrors].filter(Boolean).join(' '))
+        await pause(500); if (!await cdp.eval(shown) || await isHeld(cdp) || cdp.pageErrors.length) waits.push([name, size[0], ...Object.values(keep), activity, fault?.class, crowd && crowd + ' threads', ...cdp.pageErrors].filter(Boolean).join(' '))
       }
       return {ok: waits.length === 0, visits: visits.length, whole, waits}
     } finally {
-      for (const path of ['rest', 'scene', 'activity?view=']) await ask(path); await ask('fault', null)
+      second.proc.kill()
+      for (const path of ['rest', 'scene', 'crowd', 'activity?view=']) await ask(path); await ask('fault', null)
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
       await cdp.eval(clear).catch(() => {})
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
@@ -1063,6 +1067,42 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/crowd?n=0') }
   },
 
+  // In a long list the rows far from the view are drawn light. However the view moves, no frame shows one, and all of them are there for find in page.
+  async farRows(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = []
+    const list = `document.querySelector('ul[data-r=list]').closest('[data-slot=scroll-area-viewport]')`, rows = `[...document.querySelectorAll('[data-r=list] li[data-sidebar-section]')]`, isLight = `e.dataset.light !== undefined`
+    const load = async n => { await post(baseUrl + '/e2e/crowd?n=' + n); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); return waitFor(`${rows}.length >= ${n}`) }
+    // Looks after each frame was painted until it is told to stop: how many frames had a light row in the view, or one without its icons. Where the list was moved
+    // since then no frame shows it yet, so that is not looked at.
+    const watch = () => cdp.eval(`(() => { const v = ${list}, w = window.farRows = {on: true, frames: 0, light: 0}, c = new MessageChannel, next = () => requestAnimationFrame(() => { w.top = v.scrollTop; c.port2.postMessage(0) })
+      c.port1.onmessage = () => { const b = v.getBoundingClientRect(); if (v.scrollTop === w.top) { w.frames++; if (${rows}.some(e => { const r = e.getBoundingClientRect(); return r.bottom > b.top && r.top < b.bottom && (${isLight} || !e.querySelector('svg')) })) w.light++ } if (w.on) next() }; next() })()`)
+    const seen = async name => { const w = await cdp.eval('(farRows.on = false, farRows)'); if (w.frames < 5 || w.light) bad.push([name, w.frames, w.light]) }
+    try {
+      if (!await load(60)) return {ok:false, reason:'No short list'}
+      await pause(200)
+      const few = await cdp.eval(`${rows}.filter(e => ${isLight}).length`)
+      if (!await load(300)) return {ok:false, reason:'No long list'}
+      await pause(200)
+      const at = await cdp.eval(`(() => { const all = ${rows}, v = ${list}, b = v.getBoundingClientRect(); return {light: all.filter(e => ${isLight}).length, near: all.filter(e => { const r = e.getBoundingClientRect(); return ${isLight} && r.top < b.bottom + innerHeight }).length, high: v.scrollHeight, x: b.x + b.width / 2, y: b.y + b.height / 2} })()`)
+      await watch()
+      await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:at.x, y:at.y})
+      for (let i = 0; i < 15; i++) { await cdp.send('Input.dispatchMouseEvent', {type:'mouseWheel', x:at.x, y:at.y, deltaX:0, deltaY:400}); await pause(16) }
+      await pause(200); await seen('wheel')
+      await watch()
+      for (const part of [1, .5, .8, 0]) { await cdp.eval(`${list}.scrollTop = ${list}.scrollHeight * ${part}`); await pause(80) }
+      await seen('jumps')
+      const left = await cdp.eval(`${rows}.filter(e => ${isLight}).length`)
+      if (!left) return {ok:false, reason:'No row is light', few, ...at, left, bad}
+      // A light row is found by its words and is whole when the page stands there.
+      const far = await cdp.eval(`${rows}.findLast(e => ${isLight}).querySelector('[data-act=open]').dataset.id`), title = 'Crowd thread ' + far.split('-').pop()
+      await watch()
+      const found = await cdp.eval(`(getSelection().removeAllRanges(), window.find(${JSON.stringify(title)}, true, false, true))`); await pause(200); await seen('find')
+      const there = await cdp.eval(`(() => { const e = document.querySelector('[data-r=list] [data-act=open][data-id="${far}"]').closest('li'), r = e.getBoundingClientRect(), b = ${list}.getBoundingClientRect(); return !(${isLight}) && r.top >= b.top - 1 && r.bottom <= b.bottom + 1 })()`)
+      const high = await cdp.eval(`${list}.scrollHeight`)
+      return {ok: few === 0 && at.light > 200 && at.near === 0 && left > 0 && left < at.light && found && there && high === at.high && !bad.length, few, ...at, left, title, found, there, end: high, bad}
+    } finally { await post(baseUrl + '/e2e/crowd?n=0') }
+  },
+
   // After a drop the list is asked for from where it was heard, and is then the one that a reload gives, whatever the server answers.
   async missedList(cdp, baseUrl) {
     const {waitFor} = controls(cdp), got = {}
@@ -1117,6 +1157,24 @@ const SUITES = {
     await cdp.eval("bloodCode.event = (e => (...a) => { if (a[0] === 'conn-up') back = performance.now(); return e.apply(bloodCode, a) })(bloodCode.event), 0")
     got.minute = await back(60000, 8000); await pause(1500); got.sleep = await back(3600000, 3000)
     return {ok:Object.values(got).every(v => v === true), ...got}
+  },
+
+  // A list that takes most of a minute to arrive comes on the line it was asked on. On a slow line nothing else is heard until all of it is there, not even the answer to a Ping.
+  async slowLine(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}
+    const asks = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.subscribeShell').length
+    const later = ms => cdp.eval(`window.slept ??= (now => { Date.now = () => now() + slept; return 0 })(Date.now), slept += ${ms}, 0`)
+    try {
+      await post(baseUrl + '/e2e/hold?is=1'); const before = await asks()
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      for (let i = 0; i < 50 && await asks() === before; i++) await pause(100)
+      // In steps of less than a clock that stood still.
+      for (let i = 0; i < 5; i++) { await pause(1100); await later(9000) }
+      got.waits = await cdp.eval("!document.querySelector('[data-slot=sidebar] [data-act=open]') && !document.body.innerText.includes('reconnecting')")
+      await post(baseUrl + '/e2e/hold'); got.list = await waitFor("!!document.querySelector('[data-slot=sidebar] [data-act=open]')")
+      got.once = await asks() === before + 1; got.errors = await cdp.eval('window.bloodCodeErrors.length') === 0
+      return {ok:Object.values(got).every(v => v === true), ...got}
+    } finally { await post(baseUrl + '/e2e/hold') }
   },
 
   // What was typed is still there after the connection dropped, after a reply from the page of all agents, and after a reload.
@@ -1393,7 +1451,7 @@ const SUITES = {
     // The first frame that counts is the first with the drop, or with the app in its place: on a busy machine one comes before the page is read that far.
     // Chrome lets go of the system it plays a moment before a page is left. The page would follow, and keep its colour for a system nobody has.
     const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ MediaQueryList.prototype.addEventListener = () => {}; const drop = () => document.getElementById('boot-shell'); let n = 0; window.__boot = {colours:[]}
-      const look = () => { const d = drop(), top = document.getElementById('blood-boot-ghost') ?? d ?? document.body, app = document.getElementById('root')?.firstElementChild; n++; if (!('there' in __boot) && (d || app)) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!app, dark:document.documentElement.classList.contains('dark')})
+      const look = () => { const d = drop(), top = d ?? document.body, app = document.getElementById('root')?.firstElementChild; n++; if (!('there' in __boot) && (d || app)) Object.assign(__boot, {there:!!d?.querySelector('svg')?.getBoundingClientRect().width, early:!app, dark:document.documentElement.classList.contains('dark')})
         if (top) { const c = getComputedStyle(top).backgroundColor; if (__boot.colours.at(-1) !== c) __boot.colours.push(c) } if (n < 600) requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
     try {
       await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/boot_ghost.js*'}]})
@@ -1416,6 +1474,61 @@ const SUITES = {
     } finally {
       await cdp.send('Fetch.disable'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier})
       await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await cdp.eval(clear).catch(() => {})
+    }
+  },
+
+  // The picture of the sidebar that stands after a reload until the real list is there (shell/boot_ghost.js).
+  async bootPicture(cdp, baseUrl) {
+    const {waitFor, click} = controls(cdp), KEY = 'blood:boot-ghost:v1', said = 'a draft nobody else reads', apart = 'a thread not begun yet', rows = `!!document.querySelector('#root [data-r=list] [data-r^="side:"] li')`, out = {}, was = cdp.late, pause = ms => new Promise(r => setTimeout(r, ms))
+    // What each frame shows.
+    const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const seen = window.__seen = {frames:[], from:performance.now()}
+      const look = () => { const g = document.getElementById('blood-boot-ghost'), bare = g && getComputedStyle(g).visibility === 'visible' && [...g.contentDocument.querySelectorAll('link')].some(l => !l.sheet); if (bare) seen.bare = (seen.bare ?? 0) + 1; if (g) seen.stood = getComputedStyle(g).visibility === 'visible'
+        const now = (g ? 'picture' : '') + (${rows} ? ' rows' : '') + (document.getElementById('boot-shell') ? ' drop' : ''); if (seen.frames.at(-1)?.[1] !== now) seen.frames.push([Math.round(performance.now()), now]); requestAnimationFrame(look) }; requestAnimationFrame(look) }`})
+    const reload = async (late = 0) => { cdp.late = late; if (late) await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/main.js*'}]}); await cdp.send('Page.reload'); await pause(late ? Math.min(late, 700) : 300) }
+    const there = `!!document.getElementById('blood-boot-ghost')`, began = `(window.__seen?.frames ?? []).some(f => f[1].startsWith('picture'))`
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows); await waitFor(`!!document.querySelector('[data-input=draft]')?.pen`)
+      // One draft has a row of its own in the list, the other is of the open thread.
+      await click('[data-act=new][aria-label^="New thread in"]'); await waitFor(`!location.pathname.includes('e2e-thread-main') && !!document.querySelector('[data-input=draft]')?.pen`); await click('[data-input=draft]'); await cdp.send('Input.insertText', {text:apart})
+      await click('[data-slot=sidebar] [data-act=open][data-id=e2e-thread-main]'); out.drafts = await waitFor(`location.pathname.includes('e2e-thread-main') && document.querySelector('#root [data-r=list] [data-act=menu-unsent-open]')?.textContent.includes('${apart}')`)
+      await cdp.eval(`document.querySelector('[data-input=draft]').pen.set(${JSON.stringify(said)})`); await waitFor(`!!sessionStorage.getItem('${KEY}')`)
+      const words = await cdp.eval(`[...document.querySelectorAll('[data-r=rows] p')].map(e => e.textContent).filter(t => t.length > 12)`)
+      // Before the program runs there is only the picture and the drop.
+      await reload(2500); await waitFor(there)
+      out.alone = await cdp.eval(`(() => { const g = document.getElementById('blood-boot-ghost'); if (!g) return null; const d = g.contentDocument.body, li = d.querySelector('li[class]'), r = li.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+        return {rows:d.querySelectorAll('li').length, tall:r.height > 20, drop:!!document.getElementById('boot-shell'), quiet:g.inert && g.getAttribute('aria-hidden') === 'true' && hit !== g, program:!!document.getElementById('root').firstElementChild,
+          names:d.querySelectorAll('[data-r],[data-k],[data-input],[data-act]:not([data-act=look]),[data-id],[data-menu],[aria-label],[title],a[href],input,textarea,script,iframe').length + [...d.querySelectorAll('*')].filter(e => e.id && !e.id.startsWith('boot-') || [...e.attributes].some(a => /^on/i.test(a.name))).length,
+          kept:sessionStorage.getItem('${KEY}').length} })()`)
+      const kept = String(await cdp.eval(`(document.getElementById('blood-boot-ghost')?.contentDocument?.body.textContent ?? '') + sessionStorage.getItem('${KEY}')`))
+      out.told = [said, apart, ...words].filter(w => kept.includes(w))
+      await waitFor(`${rows} && !${there} && !__seen.frames.at(-1)[1].includes('picture')`); const seen = await cdp.eval('__seen'); out.frames = seen.frames.map(f => f[1])
+      // From the first frame with the picture there is always the picture or the real list.
+      const from = out.frames.findIndex(f => f.startsWith('picture')); out.whole = from >= 0 && out.frames.slice(from).every(f => /picture|rows/.test(f)) && !out.frames.at(-1).includes('picture')
+      await cdp.send('Fetch.disable'); await pause(300)
+      // The desktop app keeps no file of a frontend, so the styles come late here, for the page and once more for the picture. Without them nobody sees it.
+      cdp.late = 400; await cdp.send('Network.setCacheDisabled', {cacheDisabled:true}); await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*.css*'}, {urlPattern:'*/blood-code*.wasm*'}]}); await post(baseUrl + '/e2e/mute?tags=orchestration.subscribeShell'); await cdp.send('Page.reload'); await pause(300)
+      out.styled = await waitFor('!!window.__seen?.stood') && !await cdp.eval('__seen.bare ?? 0'); await post(baseUrl + '/e2e/mute'); await cdp.send('Fetch.disable'); await cdp.send('Network.setCacheDisabled', {cacheDisabled:false}); cdp.late = 0
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
+      // A server that takes the connection and says nothing: the picture fades and goes, and what it was made from stays for a better moment.
+      await post(baseUrl + '/e2e/mute?tags=orchestration.subscribeShell'); await reload()
+      out.fades = await waitFor(`${there} && +getComputedStyle(document.getElementById('blood-boot-ghost')).opacity < .6`); out.goes = await waitFor(`!${there}`); out.empty = !await cdp.eval(rows); await post(baseUrl + '/e2e/mute')
+      // One that is gone: at once.
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
+      const dead = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 0; setTimeout(() => this.onclose?.({}), 50) } send() {} close() {} }`})
+      await reload(); await waitFor(`!!document.getElementById('root').firstElementChild && !${there}`); out.dead = await cdp.eval(`({was:${began}, left:Math.round((__seen.frames.find(f => !f[1].startsWith('picture') && f[0] > (__seen.frames.find(x => x[1].startsWith('picture'))?.[0] ?? 1e9))?.[0] ?? 1e9) - __seen.from)})`)
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument', dead)
+      // Another look, another machine, or the machine taken away: no picture.
+      out.none = {}
+      for (const [name, change, back] of [['look', `localStorage['t3code:theme-appearance-mode'] = 'dark'`, `delete localStorage['t3code:theme-appearance-mode']`], ['machine', `localStorage['blood:machine'] = 'env-other'`, `delete localStorage['blood:machine']`]]) {
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows)
+        const {identifier:id} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:change}); await reload(); await waitFor(rows); out.none[name] = await cdp.eval(began); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier:id}); await cdp.eval(back)
+      }
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(rows); await cdp.eval(`(async () => { const m = await import(performance.getEntriesByType('resource').find(e => new URL(e.name).pathname.endsWith('/main.js')).name); setTimeout(() => m.extra.unpair(m.extra.hereNow())) })()`)
+      await pause(400); await waitFor('!!window.__seen && !!window.bloodCode'); out.none.unpaired = await cdp.eval(began)
+      const a = out.alone
+      return {ok:!!a && a.rows > 0 && a.tall && a.drop && a.quiet && !a.program && a.names === 0 && a.kept < 150000 && words.length > 0 && out.drafts && !out.told.length && out.whole && out.styled && out.fades && out.goes && out.empty && out.dead.was && out.dead.left < 2000 && Object.values(out.none).every(x => x === false), words:words.length, ...out}
+    } finally {
+      cdp.late = was; await cdp.send('Fetch.disable').catch(() => {}); await cdp.send('Network.setCacheDisabled', {cacheDisabled:false}).catch(() => {}); await post(baseUrl + '/e2e/mute'); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await cdp.eval(`sessionStorage.removeItem('${KEY}'); document.querySelector('[data-input=draft]')?.pen?.set('')`).catch(() => {})
     }
   },
 
@@ -1592,6 +1705,47 @@ const SUITES = {
     } finally { await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier}); await post(baseUrl + '/e2e/crowd?n=0'); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main') }
   },
 
+  // While the open thread's agent works, the light on the stop button and on the workspace moves 20 times a second at most, both in the same frames.
+  async calmLight(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], seen = {}
+    // The angle of the one and the place of the other in every frame of two of the line's rounds.
+    const watch = async () => JSON.parse(await cdp.eval(`(async () => { const at = (s, k) => { const e = document.querySelector(s); return e ? getComputedStyle(e, '::after')[k] : '' }, got = []
+      for (const end = performance.now() + 5300; performance.now() < end;) { await new Promise(requestAnimationFrame); got.push([at('[data-act=stop]', 'transform'), at('section[aria-label=Workspace]', 'transform') + at('section[aria-label=Workspace]', 'opacity')]) }
+      const turns = i => got.flatMap((g, n) => n && g[i] !== got[n - 1][i] ? [n] : []), ring = turns(0), line = turns(1); return JSON.stringify({frames:got.length, ring:ring.length, line:line.length, apart:line.filter(n => !ring.includes(n)).length}) })()`))
+    // A draft that an earlier suite left behind makes the button Send again, so the box is emptied first.
+    const open = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen")) return false
+      await cdp.eval("(pen => pen.edit(0, pen.said().length, ''))(document.querySelector('[data-input=draft]').pen)"); return waitFor("!!document.querySelector('[data-act=stop]')?.offsetWidth") }
+    const here = "performance.getEntriesByType('resource').some(e => e.name.includes('/chat.js') && e.responseEnd > 0)", lights = "document.getAnimations().filter(a => /^(blood-orbit|bc-workspace)$/.test(a.animationName) && a.effect.getTiming().iterations === Infinity)"
+    await post(baseUrl + '/e2e/activity?view=working'); await cdp.goto(baseUrl)
+    try {
+      for (const [name, media, mode] of [['own look', 'no-preference', ''], ['Blood Mode', 'no-preference', '"mode"'], ['less motion', 'reduce', '']]) {
+        await cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-reduced-motion', value:media}]})
+        await cdp.eval(`localStorage.setItem('blood:palette', ${JSON.stringify(mode)})`)
+        if (!await open()) { bad.push(name + ': no agent at work'); continue }
+        await waitFor(here); const s = seen[name] = await watch(), still = media === 'reduce'
+        // Fewer than 50 changes would mean that it hardly moves on a machine that draws all its frames.
+        if (still ? s.ring : s.ring > 110 || s.ring < Math.min(50, s.frames / 4)) bad.push(`${name}: the ring moved ${s.ring} times in 5.3 s`)
+        if (still || mode ? s.line : s.line > 50 || s.line < 10) bad.push(`${name}: the line moved ${s.line} times in 5.3 s`)
+        if (s.apart) bad.push(`${name}: the line moved ${s.apart} times without the ring`)
+      }
+      // The script that slows them comes long after they began, as on a slow line. Until then they run as fast as the screen.
+      await cdp.send('Emulation.setEmulatedMedia', {features:[]}); cdp.late = 3000; await cdp.send('Fetch.enable', {patterns:[{urlPattern:'*/chat.js*'}]})
+      if (!await open()) bad.push('late script: no agent at work'); else {
+        if (!await waitFor(`!(${here}) && ${lights}.length === 2 && ${lights}.every(a => a.effect.getTiming().easing === 'linear')`)) bad.push('late script: it was not late')
+        await waitFor(here); await pause(300); const s = seen['late script'] = await watch()
+        if (s.ring > 110 || s.ring < Math.min(50, s.frames / 4) || s.line > 50 || s.line < 10 || s.apart) bad.push(`late script: ${JSON.stringify(s)}`)
+        // Whatever makes a light anew: each time all that run are in steps, on one clock.
+        const calm = n => `(l => l.length === ${n} && l.every(a => a.effect.getTiming().easing.startsWith('steps(') && Math.abs(a.startTime / 50 - Math.round(a.startTime / 50)) < .001))(${lights})`, want = async (name, n) => { if (!await waitFor(calm(n))) bad.push(name + ': ' + await cdp.eval(`JSON.stringify(${lights}.map(a => [a.animationName, a.effect.getTiming().easing, a.startTime]))`)) }
+        const wear = more => cdp.eval(`bloodCode.event('look', '', ${JSON.stringify(JSON.stringify({theme:'system', mode:'dark', ...more}))})`), write = text => cdp.eval(`(pen => pen.edit(0, pen.said().length, ${JSON.stringify(text)}))(document.querySelector('[data-input=draft]').pen)`)
+        await wear({bloodPalette:'mode'}); await want('into Blood Mode', 1); await wear({look:'t3'}); await want("into T3 Code's look", 0); await wear({}); await want('back in the own look', 2)
+        await write('a word'); await want('Send in place of Stop', 1); await write(''); await want('Stop again', 2)
+        const line = `${lights}.find(a => a.animationName === 'bc-workspace')`; await cdp.eval(`void (window.lineWas = ${line})`)
+        await post(baseUrl + '/e2e/drop'); if (!await waitFor(`${line} && ${line} !== window.lineWas`)) bad.push('the connection is not back'); await want('after a lost connection', 2)
+      }
+      return {ok:!bad.length, bad, seen}
+    } finally { await cdp.send('Fetch.disable').catch(() => {}); delete cdp.late; await cdp.eval("localStorage.removeItem('blood:palette')").catch(() => {}); await cdp.send('Emulation.setEmulatedMedia', {features:[]}); await post(baseUrl + '/e2e/activity?view=') }
+  },
+
   // Every edge that can be dragged, with a real pointer: the main sidebar with its bounds, its handle and its double click, the right panel and the terminal drawer.
   async panelResize(cdp, baseUrl) {
     const {click:hit, waitFor, press, drag} = controls(cdp), bad = [], click = q => hit(q).catch(e => bad.push(String(e.message).split('\n')[0]))
@@ -1703,6 +1857,24 @@ const SUITES = {
     }
   },
 
+  // The desktop app opens its window before the server of this computer is up. The page waits for that one, asks for a machine only when it takes very long, and takes it in when it comes.
+  async lateServer(cdp, baseUrl) {
+    const waitFor = (c, ms) => cdp.waitFor(c, ms).then(() => true, () => false), two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), got = {}
+    const visit = async (ms, far) => {
+      const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(performance.now() < ${ms} ? {} : { bootstrapToken: 'e2e' }) }] }`)
+      try {
+        await cdp.goto(baseUrl + '/'); const said = n => `e2eSaid.some(s => s[0] === '${n}')`, box = "!!document.querySelector('[data-machines]')", asks = ms > 15000 && await waitFor(box, 20000)
+        const up = await waitFor(`e2eSaid.some(s => s[0] === 'conn-up' && s[1] === 'env-e2e-two')`, 10000); await pause(300)
+        return {asks, up, asked:await cdp.eval(said('machine')), box:await cdp.eval(box), elsewhere:await cdp.eval("e2eSaid.some(s => s[0] === 'conn-try' && s[1] !== 'env-e2e-two')")}
+      } finally { await deaf() }
+    }
+    try {
+      got.soon = await visit(2500); got.beside = await visit(2500, true); got.late = await visit(17000)
+      const calm = v => v.up && !v.asked && !v.box && !v.elsewhere
+      return {ok: calm(got.soon) && calm(got.beside) && got.late.asks && got.late.up && !got.late.box, ...got}
+    } finally { two.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+  },
+
   // What the desktop app saved about other machines reaches Blood with its addresses as the browser writes them, and one that is no address as it is.
   async savedWays(cdp, baseUrl) {
     const {waitFor} = controls(cdp), way = (id, tag, connectionId) => ({ _tag: tag + 'ConnectionTarget', environmentId: id, label: id, ...(connectionId ? { connectionId } : {}) }), bearer = (connectionId, httpBaseUrl, wsBaseUrl) => ({ _tag: 'BearerConnectionProfile', ...(connectionId ? { connectionId } : {}), httpBaseUrl, wsBaseUrl })
@@ -1731,10 +1903,10 @@ const SUITES = {
 const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
 for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
+const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'farRows', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
-const ALONE = new Set(['bootDrop'])
+const ALONE = new Set(['bootDrop', 'bootPicture'])
 // --share 2/3 is the second of three shares, for a machine of its own. The long ones are dealt out first, and what runs alone goes to the last share.
 const [share, shares] = arg('--share', '1/1').split('/').map(Number)
 if (!(Number.isInteger(share) && Number.isInteger(shares) && share >= 1 && share <= shares)) throw new Error('Which share? Like 2/3.')
