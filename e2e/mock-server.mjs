@@ -349,6 +349,14 @@ const server = Bun.serve({
           return
         }
         case 'orchestration.dispatchCommand': {
+          // A list that is kept takes these in as a real server does: what it says next is what the order asks for.
+          const mine = ledger?.threads.find(t => t.id === payload.threadId), KEPT = { 'thread.group.set': () => ({ group: payload.group }), 'thread.active.reorder': () => ({ activeOrderKey: payload.orderKey, activeOrderAt: new Date().toISOString() }), 'thread.pin': () => ({ pinnedAt: NOW, pinOrderKey: payload.orderKey ?? null }), 'thread.pin.reorder': () => ({ pinOrderKey: payload.orderKey }), 'thread.unpin': () => ({ pinnedAt: null, pinOrderKey: null }) }
+          if (mine && KEPT[payload.type]) {
+            if (payload.type === 'thread.group.set' && (mine.group?.id ?? null) !== (payload.expectedGroup?.id ?? null)) return sendJson(ws, failExit(id, 'The thread group changed.'))
+            const e = { kind: 'thread.updated', thread: { ...mine, ...KEPT[payload.type]() } }; change(e)
+            for (const w of sockets) if (w.data.shellId) sendJson(w, chunk(w.data.shellId, [{ ...e, sequence: ledger.seq }]))
+            return sendJson(ws, okExit(id, {}))
+          }
           if (payload.type === 'thread.group.set') {
             const at = [...THREADS, ...crowdThreads()].find(t => t.id === payload.threadId), src = at && grouped(at)
             if (!src || JSON.stringify(src.group ?? null) !== JSON.stringify(payload.expectedGroup)) {
