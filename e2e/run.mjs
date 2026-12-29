@@ -340,7 +340,7 @@ const SUITES = {
         // Every name of page_name in src/settings_kit.blood, then two that are no page.
         'general', 'appearance', 'chat', 'diffs', 'keybindings', 'voice', 'snap-shot', 'providers', 'tools', 'threads',
         'browser', 'devices', 'scheduled-tasks', 'projects', 'source-control', 'worktrees', 'connections', 'access', 'secrets',
-        'maintenance', 'labs', 'about', 'archived', 'diagnostics', 'open-source-licenses',
+        'maintenance', 'labs', 'blood-code', 'about', 'archived', 'diagnostics', 'open-source-licenses',
         'snapshot', 'nonexistent-slug-guard',
       ]
       const failed = []
@@ -1542,6 +1542,46 @@ const SUITES = {
       await cdp.screenshot('downloads')
       return {ok:JSON.stringify(said) === JSON.stringify(names.map(n => 'Download ' + n)), said}
     } finally { await post(baseUrl + '/e2e/files', []) }
+  },
+
+  // Settings > Blood Code: reached with the mouse, says the version and the one that is out, and its switches are the settings of the other pages.
+  async bloodSettings(cdp, baseUrl) {
+    const {waitFor, click} = controls(cdp), page = '[data-r=set-page] ', store = k => `localStorage.getItem('${k}')`, missed = []
+    const want = async (what, condition) => { if (!await waitFor(condition)) missed.push(what) }
+    const list = {listings:[{slug:'decocereus/blood-code', install:{url:'https://example.test/v99.0.0/blood-code.tar.gz', builds:{}}, t3Versions:[]}]}
+    const script = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source:`{ const real = window.fetch; window.fetch = (url, how) => String(url).includes('t3extensions.com') ? Promise.resolve(Response.json(${JSON.stringify(list)})) : real(url, how) }`})
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      await click('[data-slot=sidebar] [data-act=page][data-id=settings]')
+      await click('[data-act=page][data-id="settings/blood-code"]')
+      await want('version', `document.querySelector('#blood-code-version')?.textContent.includes(document.querySelector('meta[name=version]').content)`)
+      await want('the version that is out', `document.querySelector('#blood-code-version').textContent.includes('99.0.0 is available')`)
+      await want('its place in the list', `document.querySelector('[data-id="settings/blood-code"]')?.getAttribute('aria-current') === 'page'`)
+      await click(page + '#blood-code-theme [data-id^=dark]'); await want('Dark Blood', `${store('t3code:theme-appearance-mode')}?.includes('dark') && document.documentElement.classList.contains('dark')`)
+      await pause(400); await cdp.screenshot('blood-settings-dark')
+      await click('[data-pane-up]'); await want('note in the list', `document.querySelector('[data-id="settings/blood-code"] [data-pane-note]')?.textContent === '99.0.0 is available'`)
+      await cdp.screenshot('blood-settings-list'); await click('[data-act=page][data-id="settings/blood-code"]')
+      await click(page + '#agent-ambience [role=switch]'); await want('ambience off', `${store('blood:agent-ambience-muted')} === 'true'`)
+      await click(page + '#agent-ambience [role=switch]'); await want('ambience on', `${store('blood:agent-ambience-muted')} === 'false'`)
+      await click(page + '#icons [data-slot=select-trigger]'); await click('[data-set-list] [data-id$="lucide"]'); await want('icons', `${store('blood:icons')}?.includes('lucide')`)
+      await cdp.eval(`localStorage.setItem('blood:mode-seen', 'true')`)
+      await click(page + '#blood-mode [role=switch]'); await want('no transformation', `${store('blood:mode-scare')}?.includes('off')`)
+      await click(page + '#blood-mode-on [role=switch]'); await want('Blood Mode on', `${store('blood:palette')}?.includes('mode') && !!document.querySelector('#blood-mode-on [role=switch][data-checked]')`)
+      await pause(400); await cdp.screenshot('blood-settings-mode')
+      await click(page + '#blood-mode-on [role=switch]'); await want('Blood Mode off', `!${store('blood:palette')}?.includes('mode')`)
+      await click(page + '#blood-code-theme [data-id^=light]'); await want('Light Blood', `${store('t3code:theme-appearance-mode')}?.includes('light')`)
+      await pause(400); await cdp.screenshot('blood-settings-light')
+      await cdp.eval(`document.querySelector('#typography').scrollIntoView()`); await pause(200); await cdp.screenshot('blood-settings-fonts')
+      await click(page + '#blood-code-theme [data-id="settings/appearance"]'); await want('Appearance has the same icons', `document.querySelector('#theme') && document.querySelector('#icons')?.textContent.includes('Lucide')`)
+      // In T3 Code's own look the page is there too, and one press brings Blood Code's back. Narrow, nothing is wider than the page.
+      await cdp.eval(`localStorage.setItem('blood:look', 't3'); localStorage.setItem('t3code:theme', 'dark'); localStorage.setItem('t3code:theme-appearance-mode', 'dark'); localStorage.setItem('t3code:client-settings:v1', '{"appearanceContrast":170}')`)
+      await cdp.send('Emulation.setDeviceMetricsOverride', {width:480, height:900, deviceScaleFactor:1, mobile:false})
+      await cdp.goto(baseUrl + '/settings/blood-code'); await want('narrow', `(e => !!e && e.scrollWidth <= e.clientWidth)(document.querySelector('[data-settings-page-scroll]'))`); await pause(400); await cdp.screenshot('blood-settings-narrow')
+      await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false}); await pause(400); await cdp.screenshot('blood-settings-t3')
+      await click(page + '#blood-code-theme [data-id^=dark]'); await want('back from the look of T3 Code', `${store('blood:look')} !== 't3'`)
+      const errors = await cdp.eval('window.bloodCodeErrors')
+      return {ok:!missed.length && !errors.length, missed, errors}
+    } finally { await cdp.send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false}); await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier:script.identifier}); await cdp.eval('localStorage.clear()') }
   },
 
   // Settings as a dialog, wide and narrow: Tab stays inside, Escape gives the focus back.
