@@ -834,7 +834,7 @@ const SUITES = {
   },
 
   // A browser that is new to the machine: a wrong code is told, and a link with the right one leads into the app and stays signed in.
-  async pairHere(cdp) {
+  async pairHere(cdp, baseUrl) {
     const {click, waitFor} = controls(cdp), bad = [], own = await startServer('mock-server.mjs', ['--dist', distDir]), app = `!!document.querySelector('[data-input=draft]')?.pen`, asks = `location.pathname === '/pair' && !!document.querySelector('[data-input="pairing-token"]')`
     try {
       await post(own.url + '/e2e/lock?code=GOODCODE1')
@@ -843,8 +843,11 @@ const SUITES = {
       if (!await waitFor(`document.body.innerText.includes('Invalid pairing token. Check the token and try again.')`)) bad.push('a wrong code is not told')
       await cdp.goto(own.url + '/pair#token=GOODCODE1'); if (!await waitFor(app)) throw Error('The link does not lead into the app')
       await cdp.goto(own.url + '/'); if (!await waitFor(app)) bad.push('signed out after a reload')
-      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
-    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { own.proc.kill(); await cdp.send('Network.clearBrowserCookies').catch(() => {}) }
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: [...cdp.pageErrors]}
+    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally {
+      // The page still loads its last files, so it goes before its server does. What it said until then is in the answer.
+      await cdp.goto(baseUrl + '/'); own.proc.kill(); cdp.pageErrors.length = 0; await cdp.send('Network.clearBrowserCookies').catch(() => {})
+    }
   },
 
   // "New thread in group", by mouse: it never starts in a project that was archived, and on the machine that was clicked.
