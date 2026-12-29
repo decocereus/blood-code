@@ -906,6 +906,7 @@ const SUITES = {
       if (!await waitFor(`!!document.querySelector('[aria-label="Enable network access"][data-act=menu-mac-net]')`)) bad.push('no switch for the network')
       await click('[data-act=menu-set-link]'); await click('[data-act=set-link-make]')
       if (!await waitFor(`!!document.querySelector('[data-r=layer] [data-act=share-link]')`)) bad.push('no link')
+      if (!await waitFor(`!!document.querySelector('[data-r=layer] svg[aria-label^="Pairing link. Scan"]')`)) bad.push('no code to scan')
       const said = await cdp.eval(`document.querySelector('[data-r=layer]').innerText`); await cdp.screenshot('link-here')
       if (!said.includes('http://192.168.7.7:3773/pair#token=E2ECODE') || said.includes('reachable host')) bad.push(['link', said])
       return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
