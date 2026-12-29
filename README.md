@@ -40,6 +40,8 @@ In T3 Code Desktop, choose **View → Use Custom Frontend**, paste the folder pa
 
 When a new version is out, an update button appears at the bottom of the sidebar. It installs the update and reloads the window while your agents keep running. To find new versions, the app reads the public list on t3extensions.com. You can also run `npx t3extensions update` yourself.
 
+**Settings → Blood Code** shows the version, checks for updates and holds every setting that is Blood Code's own.
+
 You can also download `blood-code.tar.gz` from [Releases](https://github.com/decocereus/blood-code/releases), extract it and select the extracted folder. To switch back, choose **View → Restore Default Frontend**.
 
 We tested v1.3.2 with T3 Code Nightly `0.1.19-nightly.20261228.6911`, and v1.3.1 in Chrome with T3 Code `0.1.17` and `0.1.18`, and with T3 Code Nightly `0.1.18-nightly.20261225.6774`, `0.1.19-nightly.20261226.6820`, and `0.1.19-nightly.20261227.6872`. Other versions may show a compatibility warning.
