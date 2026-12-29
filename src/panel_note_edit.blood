@@ -1,0 +1,128 @@
+/// Where the notes of an open file go while its text is edited: they stay with their lines, as in T3 Code, and undo puts them back.
+namespace blood_code
+
+/// One replaced stretch of a file, in lines from 0 and letters, as they were before: from line `a`, letter `ac`, to line `b`, letter `bc`.
+/// `plus` is how many lines there are more, `none` that nothing came instead, `broke` that it ends with a line break, `out` that nothing is left on the line behind it.
+@derive(Copy)
+pub struct PenCut { a: i64, ac: i64, b: i64, bc: i64, plus: i64, none: bool, broke: bool, out: bool, undo: bool }
+
+/// The notes of a file as they were with one text of it, so that undo and redo find them again.
+pub struct NoteStep { path: str, sum: str, notes: Vec<LineNote> }
+
+/// What the page says about an edit, behind the two numbers of its lines. Without it, whole lines were replaced.
+pub fn cut_said(head: str, row: i64, gone: i64, now: i64) -> PenCut {
+    let n = [w.parse_i64() ?? 0 for w in head.split(" ")]
+    if n.len() < 10 { return PenCut { a: row, ac: 0, b: row + gone, bc: 0, plus: now - gone, none: false, broke: true, out: false, undo: false } }
+    PenCut { a: n[2], ac: n[3], b: n[4], bc: n[5], plus: now - gone, none: n[6] == 1, broke: n[7] == 1, out: n[8] == 1, undo: n[9] == 1 }
+}
+
+/// Lines `from` to `to`, counted from 1, after an edit, and whether they were all taken out.
+pub fn range_moved(from: i64, to: i64, c: PenCut) -> (i64, i64, bool) {
+    let (first, last) = (from - 1, to - 1)
+    if c.a > last || c.plus == 0 { return (from, to, false) }
+    // Whole lines end where the next one starts, which they do not touch.
+    let end = if c.bc == 0 && c.broke { c.b - 1 } else { c.b }
+    let at_end = c.b == last && c.out
+    let above = c.a < first
+    let covers = above || (c.a == first && c.ac == 0)
+    if (above || (covers && c.none)) && (c.b > last || at_end) {
+        if c.plus > 0 { return (from, to, false) }
+        let line = if from + c.a - first < 1 { 1 } else { from + c.a - first }
+        return (line, line, true)
+    }
+    let typed = c.a == c.b && c.ac == c.bc
+    let (x, y) = (from, to)
+    if above || (typed && covers) { x += c.plus + (if c.b > first { c.b - first } else { 0 }) + (if c.none && c.out && c.b >= first { 1 } else { 0 }) }
+    // Lines that come behind the last letter stay out.
+    if end > last { y += c.a - last - (if c.none && c.ac == 0 { 1 } else { 0 }) } else if !(typed && at_end) || covers { y += c.plus }
+    if y >= x { return (x, y, false) }
+    let line = if y < 1 { 1 } else { y }
+    (line, line, true)
+}
+
+/// Where lines `from` to `to` stand in what replaced them, when they are still there and only once: lines were moved, or changed around them.
+priv fn range_found(was: Vec<str>, now: Vec<str>, row: i64, gone: i64, from: i64, to: i64) -> Option<i64> {
+    let size = (to - from + 1).to_u64()
+    if from - 1 < row || to > row + gone || size > now.len() || to.to_u64() > was.len() { return .None }
+    let at = (from - 1).to_u64()
+    let seen: Option<i64> = .None
+    for k in 0..now.len() - size + 1 {
+        let same = true
+        for j in 0..size { if now[k + j] != was[at + j] { same = false; break } }
+        if !same { continue }
+        if seen is .Some(_) { return .None }
+        seen = .Some(row + k.to_i64() + 1)
+    }
+    seen
+}
+
+/// Whether a note is one of an open file, in the conversation in front.
+priv fn App.note_in(s: App, n: LineNote, section: str) -> bool { n.section == section && n.thread == s.open && (n.env.is_empty() || n.env == s.box_env_here()) }
+
+priv fn App.note_step(mut s: App, i: u64, section: str) {
+    let notes = [n.clone() for n in s.panel.notes.list if s.note_in(n, section)]
+    if s.panel.notes.steps.len() >= 120 { let _ = s.panel.notes.steps.remove(0) ?? return }
+    s.panel.notes.steps.push(NoteStep { path: s.panel.files.sheets[i].path.clone(), sum: revision_of(s.panel.files.sheets[i].said(false)), notes })
+}
+
+/// Before the lines of file `i` change. Only an edit that adds or takes lines can move a note.
+pub fn App.notes_before(mut s: App, i: u64, c: PenCut) {
+    let section = "file:${s.panel.files.sheets[i].path}"
+    if c.plus != 0 && !c.undo && s.panel.notes.list.any({ n => s.note_in(n, section) }) { s.note_step(i, section) }
+}
+
+/// After it: `was` are the lines that stood there, `now` those that replaced `gone` lines from `row`.
+pub fn App.notes_after(mut s: App, i: u64, c: PenCut, was: Vec<str>, now: Vec<str>, row: i64, gone: i64) {
+    let section = "file:${s.panel.files.sheets[i].path}"
+    if c.undo && s.notes_back(i, section) { return }
+    let any = false
+    let k: u64 = 0
+    while k < s.panel.notes.list.len() {
+        if !s.note_in(s.panel.notes.list[k], section) { k += 1; continue }
+        any = true
+        let (from, to) = (s.panel.notes.list[k].from, s.panel.notes.list[k].to)
+        let (x, y, lost) = if range_found(was, now, row, gone, from, to) is .Some(at) { (at, at + to - from, false) } else { range_moved(from, to, c) }
+        // What is still being written is nowhere else, so it stays where its lines were.
+        if lost && !s.panel.notes.list[k].open { let _ = s.panel.notes.list.remove(k) ?? return; continue }
+        s.note_renew(i, k, x, y)
+        k += 1
+    }
+    if any && c.plus != 0 && !c.undo { s.note_step(i, section) }
+}
+
+/// Undo and redo bring back a text that was there before: the notes go where they were with it.
+priv fn App.notes_back(mut s: App, i: u64, section: str) -> bool {
+    let path = s.panel.files.sheets[i].path.clone()
+    if !s.panel.notes.steps.any({ t => t.path == path }) { return false }
+    let sum = revision_of(s.panel.files.sheets[i].said(false))
+    let at = s.panel.notes.steps.len()
+    while at > 0 && !(s.panel.notes.steps[at - 1].path == path && s.panel.notes.steps[at - 1].sum == sum) { at -= 1 }
+    if at == 0 { return false }
+    let had = s.panel.notes.steps[at - 1].notes.clone()
+    for n in had {
+        if !s.note_in(n, section) { continue }
+        let k: u64 = 0
+        while k < s.panel.notes.list.len() && s.panel.notes.list[k].id != n.id { k += 1 }
+        if k == s.panel.notes.list.len() { if n.open { continue }; s.panel.notes.list.push(n.clone()) }
+        s.note_renew(i, k, n.from, n.to)
+    }
+    true
+}
+
+/// A note stands on lines `from` to `to` of file `i` now: its name, its chip and what the agent will read follow.
+priv fn App.note_renew(mut s: App, i: u64, k: u64, from: i64, to: i64) {
+    let n = s.panel.notes.list[k].clone()
+    let diff = if n.open { "" } else { s.panel.files.sheets[i].between(from, to) }
+    if n.from == from && n.to == to && n.diff == diff { return }
+    let old = "[${note_chip_label(n)}](t3-context://v1/review-comment/${n.id})"
+    n.from = from; n.to = to; n.range = file_range(from, to); n.diff = diff
+    s.panel.notes.list[k] = n.clone()
+    if n.open { return }
+    let record = n.record(from - 1, to - 1)
+    for r in mut s.menus.fill.refs { if field(r, "contextId") == n.id { r = record.clone() } }
+    let label = note_chip_label(n)
+    let raw = "[$label](t3-context://v1/review-comment/${n.id})"
+    if raw == old || !s.draft.contains(old) { return }
+    s.draft = s.draft.replace(old, raw)
+    s.dom.tell('J', "pen-relabel", "{\"old\":${quote(old)},\"next\":${quote(raw)},\"label\":${quote(label)},\"html\":${quote(note_chip(raw, label, n.id, false))}}")
+}

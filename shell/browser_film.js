@@ -33,7 +33,7 @@ let turn = Promise.resolve()
 
 async function film(id) {
   if (films.has(id)) return
-  const f = { chunks: [], off: false }; films.set(id, f); tell()
+  const f = { chunks: [], off: false }; f.stopped = new Promise(ok => { f.cancel = ok }); films.set(id, f); tell()
   f.ready = (async () => {
     const set = await window.desktopBridge?.getClientSettings?.().catch(() => null) ?? {}, rate = set.browserRecordingFrameRate ?? 30
     // The page has to be drawn in full before it is filmed.
@@ -42,10 +42,15 @@ async function film(id) {
       if (f.off) return
       let late; const s = listen(id, rate, f => { late = f }); s.catch(() => { })
       try { good(await bridge.recording.startScreencast(id)) } catch (e) { wants.delete(id); throw e }
-      late(); f.live = true; f.source = await s
-    }); turn = mine.catch(() => { }); await mine
+      late()
+      // Stopped meanwhile: what still comes belongs to nobody.
+      if (f.off) { s.then(halt, () => { }); return void await bridge.recording.stopScreencast(id).catch(() => { }) }
+      f.live = true; const come = s.then(x => { if (f.off) halt(x); return x }); come.catch(() => { }); f.source = await Promise.race([come, f.stopped])
+    }); turn = mine.catch(() => { }); await Promise.race([mine, f.stopped])
     if (f.off) return
-    f.over = await layered(f.source, { keys: set.browserRecordingShowKeyPresses ?? true, mouse: set.browserRecordingShowMousePresses ?? true, rate }, on => bridge.recording.onInput(e => { if (e.tabId === id) on(e.input) }))
+    f.over = layered(f.source, { keys: set.browserRecordingShowKeyPresses ?? true, mouse: set.browserRecordingShowMousePresses ?? true, rate }, on => bridge.recording.onInput(e => { if (e.tabId === id) on(e.input) }))
+    // A page that never shows its first picture must not keep the film from being ended.
+    await Promise.race([f.over.ready, f.stopped]); if (f.off) return
     const v = f.over.stream.getVideoTracks()[0]?.getSettings() ?? {}, mimeType = KINDS.find(k => MediaRecorder.isTypeSupported(k))
     f.rec = new MediaRecorder(f.over.stream, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: Math.round(Math.min(5e7, Math.max(25e5, (v.width ?? 1920) * (v.height ?? 1080) * (v.frameRate ?? 30) * .05))) })
     f.rec.addEventListener('dataavailable', e => { if (e.data.size) f.chunks.push(e.data) }); f.rec.start(1000)
@@ -59,7 +64,7 @@ async function clean(id, f) {
 }
 async function stop(id) {
   const f = films.get(id); if (!f || f.off) return
-  f.off = true
+  f.off = true; f.cancel()
   try {
     await f.ready.catch(() => { }); const rec = f.rec; await clean(id, f); if (!rec) return
     const type = rec.mimeType || f.chunks.find(c => c.type)?.type; if (!type) throw Error(`MediaRecorder did not report an output format for tab ${id}.`)
@@ -68,7 +73,7 @@ async function stop(id) {
 }
 
 // The film with the keys and presses drawn on it. It keeps the size of its first picture; a page that changes its size gets black edges.
-async function layered(source, set, hear) {
+function layered(source, set, hear) {
   const c = document.createElement('canvas'), x = c.getContext('2d', { alpha: false }), v = document.createElement('video'), at = source.getVideoTracks()[0]?.getSettings() ?? {}
   if (!x) throw Error('Recording canvas is unavailable.')
   v.muted = true; v.playsInline = true; v.srcObject = source; c.width = at.width ?? 1920; c.height = at.height ?? 1080
@@ -105,7 +110,7 @@ async function layered(source, set, hear) {
     draw()
   })
   const end = () => { if (done) return; done = true; off?.(); clearTimeout(timer); if (frame !== undefined) v.cancelVideoFrameCallback(frame); v.pause(); v.srcObject = null; halt(out) }
-  try { frame = v.requestVideoFrameCallback(step); await v.play(); draw(); return { stream: out, end } } catch (e) { end(); throw e }
+  try { frame = v.requestVideoFrameCallback(step); return { stream: out, end, ready: v.play().then(draw) } } catch (e) { end(); throw e }
 }
 
 // A capture goes into the message: its bytes when it fits, else the place where it lies.

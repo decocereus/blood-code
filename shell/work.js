@@ -207,7 +207,7 @@ document.addEventListener('copy', e => { const s = getSelection(), a = s.rangeCo
 // A menu stays at the button it hangs at when that moves or grows, and so does the one beside it at its row.
 const spots = {}, stays = () => { if (!find('[data-work-menu]')) { spots.main = spots.sub = null; return } for (const [k, q] of [['main', '[data-act^="menu-work-"][aria-expanded="true"]'], ['sub', '[data-work-over][aria-expanded="true"]']]) { const b = find(q); if (!b) { spots[k] = null; continue } const r = (b.closest('[data-work-anchor]') ?? b).getBoundingClientRect(), id = b.dataset.act + b.dataset.id, w = Math.round(r.width), at = [k === 'main' && /right:/.test(menus()[0]?.style.cssText) ? Math.round(r.right) - w : Math.round(r.x), Math.round(r.y), w, Math.round(r.height)].join(' '), was = spots[k]; spots[k] = [id, at]; if (was?.[0] === id && was[1] !== at) app.event('work-spot', k, at) } }
 // The panel leaves the list beside it some room: how wide both are together decides how wide it may be.
-let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const n = Math.floor(l.at(-1).contentRect.width); if (n && n !== rowWas) app.event('work-row', '', String(rowWas = n)) }), rowed = () => { const r = app.place('work-side')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
+let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const w = Math.floor(l.at(-1).contentRect.width), n = `${w} ${innerWidth}`; if (w && n !== rowWas) app.event('work-row', '', rowWas = n) }), rowed = () => { const r = app.place('work-side')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
 // In a list that is searched the first row is the one Enter takes.
 const first = () => { const m = find('[data-work-first]'); if (m && !m.querySelector('[data-highlighted]')) light(m, rows(m)[0]) }
 const WORK_ANY = '[data-work-focus],[data-work-rest],[data-work-mid],[data-work-clip],[data-work-tall],[data-work-level],[data-work-menu],[data-work-first]'
@@ -244,8 +244,9 @@ document.addEventListener('pointerdown', e => {
   e.preventDefault(); const tree = grip.dataset.workGrip === 'tree', box = grip.parentElement, from = e.clientX, wide = box.offsetWidth; let now = wide
   const most = () => tree ? +grip.ariaValueMax : Math.max(360, Math.min(Math.floor(innerWidth * .7), box.parentElement.closest(':has(>[data-r=work-side])').clientWidth - 360))
   const move = m => { now = Math.min(Math.max(wide + from - m.clientX, tree ? 192 : 360), most()); box.style.setProperty('--resizable-width', now + 'px') }
-  addEventListener('pointermove', move); addEventListener('pointerup', () => { removeEventListener('pointermove', move); if (tree) return treeWide(now); localStorage.setItem(find('[data-workspace-area=issues]') ? 't3code:issue-panel-width' : 't3code:pull-request-panel-width', now); app.event('work-drag', '', String(Math.round(now))) }, { once: true })
+  addEventListener('pointermove', move); addEventListener('pointerup', () => { removeEventListener('pointermove', move); if (tree) return treeWide(now); app.event('work-drag', '', String(Math.round(now))) }, { once: true })
 })
+extra['work-wide'] = v => { const at = v.indexOf(' '); localStorage.setItem(v.slice(0, at), v.slice(at + 1)) }
 const treeWide = n => { localStorage.setItem('t3code:diff-file-tree-width', n); app.event('work-tree-wide', '', String(Math.round(n))) }
 document.addEventListener('keydown', e => {
   const g = e.target.closest?.('[data-work-grip=tree]'); if (!g || e.altKey || e.ctrlKey || e.metaKey) return

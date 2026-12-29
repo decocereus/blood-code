@@ -1,5 +1,5 @@
 // The panel's tabs under the mouse: dragging, choosing several, closing with the middle button, and rolling when they do not all fit. What happens then is decided in src/panel_tabs.blood.
-import { extra } from './main.js'
+import { extra, hello } from './main.js'
 const app = window.bloodCode, find = s => document.querySelector(s), ID = '[data-panel-tab]', tabOf = e => e.target.closest?.(ID), all = () => [...document.querySelectorAll(ID)]
 const strip = () => find('[data-r="panel-tabs"]')?.closest('[data-slot="scroll-area-viewport"]')
 let held = null, dropped = false
@@ -39,4 +39,8 @@ extra['panel-tabs-roll'] = to => { const v = strip(); v?.scrollBy({ left: to * M
 let seen, told = ''
 const room = () => { const v = strip(); if (!v) return; const bar = v.parentElement.parentElement.clientWidth, more = v.scrollWidth - bar > 1, now = !more ? '' : `+${v.scrollLeft > 1 ? 'l' : ''}${v.scrollLeft + v.clientWidth < v.scrollWidth - 1 ? 'r' : ''}`; if (now === told) return; const grew = !told && now; told = now; app.event('panel-tabs-room', '', now); if (grew) extra['panel-near']('') }
 const watch = new ResizeObserver(() => queueMicrotask(room))
-extra['panel-tabs-seen'] = () => requestAnimationFrame(() => { const v = strip(); if (v && v !== seen) { watch.disconnect(); seen = v; watch.observe(v); watch.observe(v.firstElementChild); watch.observe(v.parentElement.parentElement); v.addEventListener('scroll', room, { passive: true }); v.addEventListener('wheel', rollWheel, { passive: false }) } told = v ? told : ''; room() })
+// The panel leaves the page beside it some room: how wide both are together, and the window, decide how wide it may be.
+let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const w = Math.floor(l.at(-1).contentRect.width), n = `${w} ${innerWidth}`; if (w && n !== rowWas) app.event('panel-row', '', rowWas = n) })
+const rowed = () => { const r = app.place('panel')?.parentElement; if (r && r !== rowOn) { rowSize.disconnect(); rowSize.observe(rowOn = r) } }
+hello.push(() => { rowOn = rowWas = null; rowed() }); rowed()
+extra['panel-tabs-seen'] = () => { rowed(); requestAnimationFrame(() => { const v = strip(); if (v && v !== seen) { watch.disconnect(); seen = v; watch.observe(v); watch.observe(v.firstElementChild); watch.observe(v.parentElement.parentElement); v.addEventListener('scroll', room, { passive: true }); v.addEventListener('wheel', rollWheel, { passive: false }) } told = v ? told : ''; room() }) }

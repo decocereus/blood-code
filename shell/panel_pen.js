@@ -18,8 +18,10 @@ function ask(f, what, texts = ['']) {
 }
 document.addEventListener('input', e => { const f = pen(e.target); if (!f) return; e.stopImmediatePropagation(); const a = f.was ?? '', b = f.value, m = Math.min(a.length, b.length); if (a === b) return; let i = 0, j = 0
   while (i < m && a[i] === b[i]) i++; while (j < m - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++
+  // Where it was typed: the caret stands behind it. Equal letters around it would say something else.
+  let z = f.selectionEnd, y = a.length - b.length + z; if (y < 0 || a.slice(y) !== b.slice(z)) { z = b.length - j; y = a.length - j } const x = Math.min(i, y, z), spot = n => `${lines(a, n)} ${n - (n ? a.lastIndexOf('\n', n - 1) + 1 : 0)}`, flag = v => v ? 1 : 0, how = `${spot(x)} ${spot(y)} ${flag(x === z)} ${flag(b[z - 1] === '\n' && z > x)} ${flag(z === b.length || b[z] === '\n')} ${flag(/^history/.test(e.inputType))}`
   i = i ? a.lastIndexOf('\n', i - 1) + 1 : 0; const k = a.indexOf('\n', a.length - j), tail = k < 0 ? 0 : a.length - k; f.was = b
-  app.event('panel-pen', f.dataset.pen, `${lines(a, i)} ${lines(a.slice(i, a.length - tail), Infinity) + 1}\n${b.slice(i, b.length - tail)}`); row(f); if (f.hunt) seek(f, false)
+  app.event('panel-pen', f.dataset.pen, `${lines(a, i)} ${lines(a.slice(i, a.length - tail), Infinity) + 1} ${how}\n${b.slice(i, b.length - tail)}`); row(f); if (f.hunt) seek(f, false)
   // Undo and redo bring back the carets that stood there.
   const back = e.inputType === 'historyUndo', p = (back || e.inputType === 'historyRedo') && f.past?.findLast(p => back ? p[0] === b && p[1] === a : p[0] === a && p[1] === b); if (p) queueMicrotask(() => hold(f, p[back ? 2 : 3])) }, true)
 document.addEventListener('selectionchange', () => { const f = pen(document.activeElement); if (!f) return; if (f.more?.length && !f.kept && f.mine !== `${f.selectionStart} ${f.selectionEnd}`) f.more = []; row(f) })

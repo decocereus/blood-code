@@ -78,7 +78,13 @@ customElements.define('x-html-page', class extends HTMLElement {
     bar.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); this.drop() } })
     bar.addEventListener('focusout', e => { this.held = undefined; if (e.relatedTarget !== f && !bar.contains(e.relatedTarget)) this.drop() })
     bar.addEventListener('keyup', e => this.free(e))
-    bar.addEventListener('click', e => { e.stopPropagation(); const what = e.target.closest('[data-cite]')?.dataset.cite; if (what) app.event(what === 'side' ? 'talk-cite-side' : 'talk-cite-put', this.dataset.item, JSON.stringify({ text: p.text, start: 0, end: p.text.length, prefix: '', suffix: '' })) })
+    bar.addEventListener('click', e => { e.stopPropagation(); const what = e.target.closest('[data-cite]')?.dataset.cite; if (!what) return; if (what !== 'side' && !this.big) extra.citeFrom = this.passage(p, e)
+      try { app.event(what === 'side' ? 'talk-cite-side' : 'talk-cite-put', this.dataset.item, JSON.stringify({ text: p.text, start: 0, end: p.text.length, prefix: '', suffix: '' })) } finally { extra.citeFrom = null } })
+  }
+  // Where the quoted words are, for the comment that stands beside them. An older server does not say where they end.
+  passage(p, e) {
+    const spot = () => { const b = this.getBoundingClientRect(), f = this.frame, box = f?.getBoundingClientRect() ?? b, zoom = f && box.width / f.offsetWidth || 1; return new DOMRect(box.left + p.left * zoom, box.top + p.top * zoom, ((Number.isFinite(p.right) ? p.right : box.width / zoom) - p.left) * zoom, (p.bottom - p.top) * zoom) }, b = this.getBoundingClientRect()
+    return { page: true, source: this, range: { getClientRects: () => [spot()], getBoundingClientRect: spot }, ...e.detail > 0 && e.pointerType !== 'touch' ? { click: { x: e.clientX - b.left, y: e.clientY - b.top } } : {} }
   }
   // The shortcut for quoting came from the page, which can make one up: only the reader letting go of those very keys does it.
   free(e) {
