@@ -10,6 +10,7 @@ Object.assign(extra, {
     const n = ++plays; Promise.allSettled(e.getAnimations({ subtree: true }).filter(a => a.animationName).map(a => a.finished)).then(() => { if (n === plays) e.classList.remove('blood-icon-go') })
   }),
   focus: k => { if (k === 'menus-pal') return requestAnimationFrame(() => find('[data-input=menus-pal]')?.focus({ preventScroll: true })); if (k === '@first') return find('[data-r=layer] [role=alertdialog] button, [data-r=layer] [role=dialog] button')?.focus(); const e = find(`[data-input="${k}"]`); if (!e) return; e.focus({ preventScroll: true }); if (k !== 'draft') e.select?.() },
+  'form-top': () => requestAnimationFrame(() => find('[data-form-grid]')?.scrollTo(0, 0)),
   reveal: () => requestAnimationFrame(() => { find('[data-r=layer] [data-highlighted]')?.scrollIntoView({ block: 'nearest' }); tip() }),
   press: q => find(q)?.click(),
   // Puts text or a chip where the caret is, in place of the word that asked for it.

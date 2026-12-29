@@ -63,6 +63,17 @@ class Page extends CDP {
   }
 }
 
+// Three groups and three threads by themselves, as a server keeps them, for the suites of groups.
+async function groupList(baseUrl) {
+  const at = n => new Date(Date.parse('2026-12-24T04:00:00.000Z') - 60000 * n).toISOString(), project = (id, title) => ({ kind:'project.updated', project:{ id, title, workspaceRoot:'/tmp/e2e/' + title, createdAt:at(0), updatedAt:at(0), isScratch:false, archivedAt:null } })
+  const G = { c:{ id:'gc', name:'Crew', icon:null }, f:{ id:'gf', name:'Field guide', icon:{ kind:'lucide', name:'shell', color:'orange' } }, o:{ id:'go', name:'Opening night', icon:{ kind:'lucide', name:'moon-star', color:'blue' } } }
+  // The later one in the list was made earlier; the threads of groups come before all others.
+  let n = 0; const thread = (id, projectId, title, g) => { n++; return { kind:'thread.updated', thread:{ id, projectId, title, providerInstanceId:'claudeAgent', modelSelection:{ instanceId:'claudeAgent', model:'claude-opus-5-6' }, runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:at(g ? 100 - n : n), updatedAt:at(n), lastVisitedAt:at(0), archivedAt:null, settledAt:null, ...(g ? { group:G[g] } : {}) } } }
+  await post(baseUrl + '/e2e/list', null)
+  await post(baseUrl + '/e2e/list', { changes:[project('proj-alpha', 'night-walk'), project('proj-beta', 'tidepool'), thread('t1', 'proj-beta', 'Send the door list to the crew', 'c'), thread('t2', 'proj-beta', 'Fix the tide chart labels', 'f'), thread('t3', 'proj-beta', 'Write the low tide guide', 'f'), thread('e2e-thread-main', 'proj-alpha', 'Show moonrise times on the site', 'o'), thread('t4', 'proj-alpha', 'Design the poster', 'o'), thread('t7', 'proj-alpha', 'Draw the trail map'), thread('t8', 'proj-alpha', 'Book the brass band'), thread('t9', 'proj-beta', 'Pick the lantern colors')] })
+}
+const groupsOff = async (cdp, baseUrl) => { await cdp.eval(`['blood:group-marks', 'blood:look', 't3code:client-settings:v1'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await post(baseUrl + '/e2e/list', null) }
+
 function controls(cdp) {
   const waitFor = async condition => {
     for (const end = Date.now() + 12000; Date.now() < end;) {
@@ -747,7 +758,9 @@ const SUITES = {
     // The library sorts more than 256 threads another way than a few, and reads a number with an exponent by a function that no other needs.
     const fine = {'t3code:theme':'fine', 't3code:themes:v1':JSON.stringify([{id:'fine', label:'Fine', appearance:'light', colors:{chrome:'oklch(0.94 2.1e-7 145)', canvas:'#f4faf3'}}])}
     const two = {'blood:pairs':JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}])}
-    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 }, { name: 'talk', keep: two }, { name: 'talk', keep: two, crowd: 300 },
+    // Colors behind groups, one of the reader's own.
+    const dyed = {'t3code:client-settings:v1':JSON.stringify({sidebarThreadGroupTint:true}), 'blood:group-marks':JSON.stringify({g2:{hue:'#2a7ff0'}})}
+    const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 }, { name: 'talk', keep: two }, { name: 'talk', keep: two, crowd: 300 }, { name: 'list', keep: dyed }, { name: 'list', keep: {...dyed, ...light} }, { name: 'list', keep: T3 },
       ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
     const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
     try {
@@ -910,7 +923,7 @@ const SUITES = {
       const said = await cdp.eval(`document.querySelector('[data-r=layer]').innerText`); await cdp.screenshot('link-here')
       if (!said.includes('http://192.168.7.7:3773/pair#token=E2ECODE') || said.includes('reachable host')) bad.push(['link', said])
       return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
-    } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+    } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("['blood:pairs', 'blood:machine'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
 
   async existingGroups(cdp, baseUrl) {
@@ -947,11 +960,123 @@ const SUITES = {
     return {ok, emptyDisabled, appeared, count:calls.length}
   },
 
+  // A color of the reader's own for a group: chosen by mouse and by hex, kept on this device, and told to the server by its nearest name.
+  async groupColor(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`
+    const HEAD = '[data-group="active:gf"]', BOX = '[data-r=layer] [role=dialog]', HUES = '[data-act=menus-grp-hues]', HEX = '[data-input=menus-grp-hex]', paint = `(e => e ? getComputedStyle(e).getPropertyValue('--bc-tone').trim() : '')(${q(HEAD + ' .bc-tone')})`
+    const edit = async () => { await move(HEAD); await click(HEAD + ' [data-act=menu-group]'); await click('[data-r=layer] [data-id=edit]'); return waitFor(`!!${q('[data-input=menus-grp-name]')}`) }, move = controls(cdp).move
+    try {
+      await groupList(baseUrl); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor(`!!${q(HEAD)}`) || !await edit()) return {ok:false, reason:'No window'}
+      await want('name has the focus', `document.activeElement === ${q('[data-input=menus-grp-name]')} && ${q('[data-input=menus-grp-name]')}.value === 'Field guide'`)
+      await want('it is small', `(r => r.height > 300 && r.height < 480 && r.width < 500)(${q(BOX)}.getBoundingClientRect())`)
+      await cdp.screenshot('group-window')
+      // A category shows its icons only, from the top.
+      await cdp.eval(`${q('[data-form-grid]')}.scrollTop = 200`); await click('[data-act=menus-grp-part-of][data-id=Animals]')
+      await want('one category', `${q('[data-form-grid]')}.scrollTop === 0 && ${q('[data-act=menus-grp-part-of][data-id=Animals]')}.ariaPressed === 'true' && !${q('[data-act=menus-grp-icon][data-id=rocket]')}`)
+      await click(HUES); await want('colors', `document.querySelectorAll('[data-act=menus-grp-color]').length === 18`)
+      // The square is taken by the mouse, and the color follows it.
+      const before = await cdp.eval(`${q(HEX)}.value`), plane = await cdp.eval(`(r => [r.x, r.y, r.width, r.height])(${q('[data-r=layer] [aria-label^="Group color"]')}.getBoundingClientRect())`)
+      await cdp.send('Input.dispatchMouseEvent', {type:'mousePressed', x:plane[0] + plane[2] * .8, y:plane[1] + plane[3] * .2, button:'left', buttons:1, clickCount:1})
+      await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:plane[0] + plane[2] * .5, y:plane[1] + plane[3] * .3, button:'left', buttons:1})
+      await cdp.send('Input.dispatchMouseEvent', {type:'mouseReleased', x:plane[0] + plane[2] * .5, y:plane[1] + plane[3] * .3, button:'left', clickCount:1})
+      await want('the square changes it', `/^#[0-9a-f]{6}$/.test(${q(HEX)}.value) && ${q(HEX)}.value !== '${before}'`)
+      await cdp.eval(`${q(HEX)}.focus(); ${q(HEX)}.select()`); await cdp.send('Input.insertText', {text:'#13c2a8'})
+      await want('the icon wears it', `getComputedStyle(${q('[data-icon-preview] .blood-icon')}).getPropertyValue('--bc-tone').trim() === '#13c2a8'`)
+      await cdp.screenshot('group-window-colors')
+      await press('Escape'); await want('Escape closes the colors', `!${q(HEX)} && !!${q('[data-act=menus-grp-save]')}`)
+      await click('[data-act=menus-grp-save]'); await want('closed', `!${q(BOX)}`); await want('the heading wears it', `${paint} === '#13c2a8'`)
+      const {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json(), sent = rpcLog.filter(r => r.payload?.type === 'thread.group.set' && r.payload.group?.id === 'gf').at(-1)?.payload.group.icon
+      if (sent?.color !== 'teal') bad.push('the server got ' + JSON.stringify(sent))
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('after a reload', `!!${q(HEAD)} && ${paint} === '#13c2a8'`)
+      await cdp.eval(`localStorage.setItem('blood:look', 't3')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want("T3's look has T3's color", `!!${q(HEAD)} && ${paint} === ''`)
+      if (!await edit()) bad.push("no window in T3's look"); else await want("T3's window", `!${q('.bc-form')} && !${q(HUES)}`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await groupsOff(cdp, baseUrl) }
+  },
+
+  // Add to group from the keyboard alone: find one, make one.
+  async groupJoin(cdp, baseUrl) {
+    const {click, waitFor, press, tap} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`
+    const row = id => `ul[data-r=list] [data-act=open][data-id="${id}"]`, lit = `${q('[role=option][aria-selected=true]')}?.innerText ?? ''`
+    const order = `[...document.querySelectorAll('ul[data-r=list] [data-act=open]')].map(e => e.dataset.id).join(' ')`
+    const open = async id => { await pause(700); const [x, y] = await cdp.eval(`(r => [r.x + 40, r.y + r.height / 2])(${q(row(id))}.getBoundingClientRect())`); await tap(x, y, 'right'); await click('[data-r=layer] [data-id=organize]'); await click('[data-r=layer] [data-id=group]'); return waitFor(`document.activeElement === ${q('[data-input=menus-name]')}`) }
+    try {
+      await groupList(baseUrl); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor(`!!${q(row('t7'))}`)) return {ok:false, reason:'No list'}
+      if (!await open('t7')) return {ok:false, reason:'No field'}
+      await want('three groups', `document.querySelectorAll('[role=option]').length === 3 && !${q('[data-act=menus-sure]')}`); await want('the first is lit', `(${lit}).startsWith('Crew')`)
+      await press('ArrowDown'); await want('down', `(${lit}).startsWith('Field guide')`); await press('ArrowUp'); await press('ArrowUp'); await want('round', `(${lit}).startsWith('Opening night')`)
+      await cdp.screenshot('group-join')
+      await cdp.send('Input.insertText', {text:'fie'}); await want('found', `document.querySelectorAll('[role=option]').length === 2 && (${lit}).startsWith('Field guide')`)
+      await press('Enter'); await want('it moved', `!${q('[data-r=layer] [role=dialog]')} && ${order} === 'e2e-thread-main t4 t2 t3 t7 t1 t8 t9'`)
+      if (!await open('t8')) return {ok:false, reason:'No field again', bad}
+      await cdp.send('Input.insertText', {text:'Night market'}); await want('one to make', `document.querySelectorAll('[role=option]').length === 1 && (${lit}).includes('Create “Night market”')`)
+      await pause(250); await click('[role=option]'); await want('it was made', `[...document.querySelectorAll('ul[data-r=list] [data-act=fold-group]')].some(e => e.innerText.includes('Night market')) && !!${q(row('t8'))}.closest('li').querySelector('.bc-link')`)
+      if (!await open('t9')) return {ok:false, reason:'No field at last', bad}
+      await press('Escape'); await want('Escape closes', `!${q('[data-r=layer] [role=dialog]')}`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await groupsOff(cdp, baseUrl) }
+  },
+
+  // Threads picked with Cmd and Shift, and dragged by one of them into a group, with the real mouse.
+  async groupPick(cdp, baseUrl) {
+    const {waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`
+    const row = id => `ul[data-r=list] [data-act=open][data-id="${id}"]`, picked = `[...document.querySelectorAll('ul[data-r=list] [data-picked]')].map(e => e.dataset.id).join(' ')`, order = `[...document.querySelectorAll('ul[data-r=list] [data-act=open]')].map(e => e.dataset.id).join(' ')`
+    const at = s => cdp.eval(`(r => [r.x + 60, r.y + r.height / 2])(${q(s)}.getBoundingClientRect())`), mouse = (type, x, y, o) => cdp.send('Input.dispatchMouseEvent', {type, x, y, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1, ...o})
+    const hit = async (id, modifiers) => { await pause(560); const [x, y] = await at(row(id)); await mouse('mousePressed', x, y, {modifiers}); await mouse('mouseReleased', x, y, {modifiers}) }
+    const drag = async (id, to, by = 0) => { await pause(560); const [x, y] = await at(row(id)), [, end] = await at(to); await mouse('mousePressed', x, y); for (let i = 1; i <= 12; i++) { await mouse('mouseMoved', x, y + (end + by - y) * i / 12); await pause(16) } return () => mouse('mouseReleased', x, end + by) }
+    try {
+      await groupList(baseUrl); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor(`!!${q(row('t9'))}`)) return {ok:false, reason:'No list'}
+      const first = await cdp.eval(order), open = `location.pathname + location.hash`, here = await cdp.eval(open)
+      await hit('t7', 4); await want('Cmd takes the open one along', `${picked} === 'e2e-thread-main t7'`)
+      await hit('e2e-thread-main', 4); await want('and gives it back', `${picked} === 't7'`); await hit('t9', 8); await want('Shift takes all between', `${picked}.split(' ').length > 1`)
+      if (await cdp.eval(open) !== here) bad.push('a click with a key opened a thread')
+      await press('Escape'); await want('Escape lets them go', `${picked} === ''`)
+      await hit('t7', 4); await hit('e2e-thread-main', 4); await hit('t8', 4); await hit('t9', 4); await want('three', `${picked} === 't7 t8 t9'`)
+      await cdp.screenshot('group-picked')
+      let drop = await drag('t8', row('t3'), 6); await want('one stands for three', `${q('[data-drag-on] .bc-count')}?.innerText === '3' && !!${q('[data-group="active:gf"].bc-over, [data-group="active:gf"] .bc-over')}`)
+      await want('the others are out of sight', `['t7', 't9'].every(id => getComputedStyle(document.querySelector('ul[data-r=list] [data-act=open][data-id=' + id + ']')).visibility === 'hidden')`)
+      await cdp.screenshot('group-dragged'); await press('Escape'); await drop(); await want('Escape puts them back', `${order} === '${first}' && !${q('[data-drag-on]')}`)
+      drop = await drag('t8', row('t3'), 6); await drop()
+      await want('all three are in', `(l => l.slice(l.indexOf('t7'), l.indexOf('t7') + 3).join() === 't7,t8,t9' && l.indexOf('t7') > l.indexOf('t2'))(${order}.split(' ')) && ${picked} === ''`)
+      await want('nothing is left hidden', `[...document.querySelectorAll('ul[data-r=list] li')].every(e => !e.style.visibility && !e.style.transform)`)
+      await pause(400); const moved = await cdp.eval(order), {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json(), sets = rpcLog.filter(r => r.payload?.type === 'thread.group.set').slice(-3).map(r => r.payload.threadId + ':' + r.payload.group?.id).sort().join(' ')
+      if (sets !== 't7:gf t8:gf t9:gf') bad.push('sent ' + sets)
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('after a reload', `${order} === '${moved}'`)
+      await hit('t2', 0); await want('a plain click opens', `(${open}).endsWith('t2')`)
+      // In T3's look a key changes nothing: the thread opens.
+      await cdp.eval(`localStorage.setItem('blood:look', 't3')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`!!${q(row('t2'))}`); await hit('t2', 4); await want("T3's look opens it", `(${open}).endsWith('t2') && ${picked} === ''`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await groupsOff(cdp, baseUrl) }
+  },
+
+  // Rows of groups: title first, the way to the open thread, the stack of a closed group and the color behind it. T3's look has none of it.
+  async groupRows(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`, row = id => `ul[data-r=list] [data-act=open][data-id="${id}"]`
+    const load = async (settings, look) => { await cdp.eval(`localStorage.setItem('t3code:client-settings:v1', ${JSON.stringify(JSON.stringify(settings))}); ${look ? `localStorage.setItem('blood:look', '${look}')` : `localStorage.removeItem('blood:look')`}`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); return waitFor(`!!${q(row('t9'))}`) }
+    try {
+      await groupList(baseUrl); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await load({})) return {ok:false, reason:'No list'}
+      // The card is T3's: a thread of its own names its project over the title, one under a heading has only the project's icon, and both say the machine.
+      await want('project over the title', `(t => t.indexOf('night-walk') >= 0 && t.indexOf('night-walk') < t.indexOf('Draw the trail map') && t.includes('E2E Local'))(${q(row('t7'))}.innerText)`)
+      await want('no project under a heading', `(t => t.includes('E2E Local') && !/night-walk|lantern|tidepool/.test(t))(${q(row('t2'))}.innerText)`)
+      await want('the way is lit', `!!${q(row('e2e-thread-main'))}.closest('li').querySelector('.bc-lit') && !${q(row('t2'))}.closest('li').querySelector('.bc-lit')`)
+      if (await cdp.eval(`!!${q('.bc-tint')}`)) bad.push('a color nobody asked for')
+      await click('[data-act=fold-group][data-id="group:go"]'); await want('a stack', `!!${q(row('e2e-thread-main'))}.closest('li').querySelector('.bc-pile') && !${q(row('t4'))}`)
+      await cdp.screenshot('group-rows'); await click('[data-act=fold-group][data-id="group:go"]'); await want('no stack', `!${q('.bc-pile')} && !!${q(row('t4'))}`)
+      if (!await load({sidebarThreadGroupTint:true, appearanceContrast:170})) return {ok:false, reason:'No list with colors', bad}
+      const back = id => `getComputedStyle(${q(row(id))}.closest('li'), '::before').backgroundColor`
+      await want('each group has its color', `${back('t2')} !== ${back('t4')} && !['rgba(0, 0, 0, 0)', ''].includes(${back('t2')})`); await cdp.screenshot('group-rows-tint')
+      if (!await load({sidebarThreadGroupTint:true}, 't3')) return {ok:false, reason:"No list in T3's look", bad}
+      await want("T3's look is T3's", `!document.querySelector('ul[data-r=list] :is(.bc-tint,.bc-way,.bc-lit,.bc-pile)') && ${q(row('t7'))}.innerText.includes('E2E Local')`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await groupsOff(cdp, baseUrl) }
+  },
+
   // Blood and Motion for the icon of one group: the picker, its list, and every place that shows the group, after a reload too.
   async groupIconControls(cdp, baseUrl) {
     const {click, waitFor, press, move} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
     const media = (motion, scheme = 'dark') => cdp.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:scheme}, {name:'prefers-reduced-motion', value:motion}]})
-    const KEY = 'blood:group-marks', BAR = '[data-icon-preview]', BLOOD = BAR + ' [role=switch][aria-label=Blood]', MOTION = BAR + ' [role=switch][aria-label=Motion]', PICK = n => `[data-act=menus-grp-icon][data-id="${n}"]`
+    const KEY = 'blood:group-marks', BAR = '[data-icon-preview]', SW = '[data-r=layer] [role=switch]', BLOOD = SW + '[aria-label=Blood]', MOTION = SW + '[aria-label=Motion]', PLAY = '[data-act=menus-grp-play]', PICK = n => `[data-act=menus-grp-icon][data-id="${n}"]`
     const q = s => `document.querySelector(${JSON.stringify(s)})`, art = s => q(s + ' .blood-icon:not(.lucide-chevron-down)')
     const playing = s => `(${art(s)}?.getAnimations({subtree:true}) ?? []).filter(a => a.animationName && a.playState === 'running').length`
     const kept = () => cdp.eval(`JSON.parse(localStorage.getItem('${KEY}') ?? '{}')`)
@@ -975,14 +1100,14 @@ const SUITES = {
 
       // The switches are on the Blood tab and on no other.
       if (!await edit('ga')) return {ok:false, reason:'No picker', bad}
-      await want('switches on Blood', `(() => { const l = [...document.querySelectorAll('${BAR} button[role=switch]')], r = ${art(BAR)}?.getBoundingClientRect(); return l.map(e => e.ariaLabel).join() === 'Blood,Motion' && l.every(e => !e.disabled && e.ariaChecked === 'false' && e.checkVisibility()) && r.width >= 32 && r.width <= 40 })()`)
-      for (const id of ['lucide', 'emoji', 'monogram']) { await tab(id); await want('none on ' + id, `${q(`[data-act=menus-grp-kind][data-id=${id}]`)}.ariaPressed === 'true' && !${q(BAR)} && !${q('[data-r=layer] [role=switch]')}`) }
+      await want('switches on Blood', `(() => { const l = [...document.querySelectorAll('${SW}')], r = ${art(BAR)}?.getBoundingClientRect(); return l.map(e => e.ariaLabel).join() === 'Blood,Motion' && l.every(e => !e.disabled && e.ariaChecked === 'false' && e.checkVisibility()) && r.width >= 32 && r.width <= 40 })()`)
+      for (const id of ['lucide', 'emoji', 'monogram']) { await tab(id); await want('none on ' + id, `${q(`[data-act=menus-grp-kind][data-id=${id}]`)}.ariaPressed === 'true' && !!${q(BAR)} && !${q(SW)}`) }
       await tab('blood'); await want('back on Blood', `!!${q(BLOOD)}`)
       await want('the pack is here', `!!${art(PICK('kanban'))} && !document.querySelector('[data-act=menus-grp-icon] svg:not(.blood-icon)')`)
       await cdp.screenshot('group-icon-dry')
 
-      // From the keyboard: Tab from the last tab, then Space and Enter. The window stays.
-      await cdp.eval(`${q('[data-act=menus-grp-kind][data-id=monogram]')}.focus()`); await press('Tab')
+      // From the keyboard: Tab from Remove icon, then Space and Enter. The window stays.
+      await cdp.eval(`${q('[data-act=menus-grp-bare]')}.focus()`); await press('Tab')
       await want('Tab reaches Blood', `document.activeElement === ${q(BLOOD)}`)
       const all = on => `[...document.querySelectorAll('[data-act=menus-grp-icon] .blood-icon')].every(e => e.classList.contains('blood-icon-dry') === ${!on} && !!e.querySelector('.bi-blood,.bi-wet') === ${on} && !e.classList.contains('blood-icon-still'))`
       await want('the list is dry', all(false))
@@ -1002,20 +1127,21 @@ const SUITES = {
       await cdp.eval(`${q(BLOOD)}.focus()`); await press('Tab'); await want('Tab reaches Motion', `document.activeElement === ${q(MOTION)}`)
       await press('Enter'); await want('Motion plays at once', `${checked(MOTION, true)} && ${playing(BAR)} > 0`)
       await want('and ends', `${playing(BAR)} === 0 && !${art(BAR)}.classList.contains('blood-icon-go')`)
-      await move(BAR + ' [data-act=menus-grp-play]'); await want('pointing plays the preview', `${playing(BAR)} > 0`); await want('that ends too', `${playing(BAR)} === 0`)
-      await click(BAR + ' [data-act=menus-grp-play]'); await want('a click plays it again', `${playing(BAR)} > 0`); await away()
+      await move(PLAY); await want('pointing plays the preview', `${playing(BAR)} > 0`); await want('that ends too', `${playing(BAR)} === 0`)
+      await click(PLAY); await want('a click plays it again', `${playing(BAR)} > 0`); await away()
 
       // With less motion nothing moves, whatever is on.
       await media('reduce'); await want('nothing runs', `${playing(BAR)} === 0`)
       const watch = async (name, s, act) => { await act(); for (let i = 0; i < 5; i++) { if (await cdp.eval(playing(s))) { bad.push('reduced: ' + name); return } await pause(30) } }
-      await watch('list', PICK('kanban'), () => move(PICK('kanban'))); await watch('preview', BAR, () => move(BAR + ' [data-act=menus-grp-play]')); await watch('click', BAR, () => click(BAR + ' [data-act=menus-grp-play]'))
+      await watch('list', PICK('kanban'), () => move(PICK('kanban'))); await watch('preview', BAR, () => move(PLAY)); await watch('click', BAR, () => click(PLAY))
       await click(MOTION); await watch('switch', BAR, () => click(MOTION)); await want('Motion is on', checked(MOTION, true))
       await media('no-preference'); await away()
 
       // Every color on every surface: the blood stands out from what is behind it, and is not the color of the line.
       const seen = {}
       const colors = async look => {
-        const list = []
+        const list = [], open = '[data-act=menus-grp-hues]'; if (await cdp.eval(`${q(open)}.ariaExpanded`) !== 'true') await click(open)
+        await want(look + ' colors', `document.querySelectorAll('[data-act=menus-grp-color]').length === 18`)
         for (const color of await cdp.eval(`[...document.querySelectorAll('[data-act=menus-grp-color]')].map(e => e.dataset.id)`)) {
           await click(`[data-act=menus-grp-color][data-id=${color}]`); await want(look + ' ' + color, `${q(`[data-act=menus-grp-color][data-id=${color}]`)}.ariaPressed === 'true'`)
           list.push([color, ...await cdp.eval(`(() => {
@@ -1033,12 +1159,12 @@ const SUITES = {
         for (const [color, ...n] of list) if (n[0] < 1.5 || n[3] < 1.3 || [n[1], n[2], n[4], n[5]].some(v => v < .1)) bad.push(`${look} ${color} ${n}`)
       }
       for (const scheme of ['dark', 'light']) { await media('no-preference', scheme); await want(scheme + ' look', `document.documentElement.classList.contains('dark') === ${scheme === 'dark'}`); await pause(250); await colors(scheme) }
-      await media('no-preference'); await click('[data-act=menus-grp-color][data-id=sky]')
+      await media('no-preference'); await click('[data-act=menus-grp-color][data-id=sky]'); await press('Escape'); await want('Escape closes only the colors', `!${q('[data-act=menus-grp-color]')} && !!${q('[data-act=menus-grp-save]')}`)
       if (!await save()) return {ok:false, reason:'Not saved', bad}
       // Dark Blood, where the chosen icon in the list lies on red.
       await cdp.eval(`localStorage.setItem('blood:palette', JSON.stringify('mode'))`); if (!await load() || !await edit('ga')) return {ok:false, reason:'No picker in Dark Blood', bad}
       await want('Dark Blood', `document.documentElement.dataset.themeId === 'blood' && ${checked(BLOOD, true)} && ${checked(MOTION, true)}`); await colors('dark-blood')
-      await press('Escape'); await cdp.eval(`localStorage.removeItem('blood:palette')`); if (!await load()) return {ok:false, reason:'Reload after Dark Blood', bad}
+      await press('Escape'); await press('Escape'); await cdp.eval(`localStorage.removeItem('blood:palette')`); if (!await load()) return {ok:false, reason:'Reload after Dark Blood', bad}
 
       // The other group has the same icon and says no to both.
       if (!await edit('gb')) return {ok:false, reason:'No picker for the second', bad}
@@ -1048,7 +1174,7 @@ const SUITES = {
       const marks = await kept(); if (JSON.stringify(marks) !== '{"ga":{"blood":true,"motion":true},"gb":{"blood":false,"motion":false}}') bad.push('kept ' + JSON.stringify(marks))
       // An icon nobody drew can do neither.
       if (!await edit('gc')) return {ok:false, reason:'No picker for the odd one', bad}
-      await want('both disabled', `[...document.querySelectorAll('${BAR} [role=switch]')].filter(e => e.disabled && e.ariaChecked === 'false').length === 2`); await press('Escape'); await want('closed', `!${q(BAR)}`)
+      await want('both disabled', `[...document.querySelectorAll('${SW}')].filter(e => e.disabled && e.ariaChecked === 'false').length === 2`); await press('Escape'); await want('closed', `!${q(BAR)}`)
 
       const differ = async (where, at, point) => {
         await want(where + ': first is filled', `${wet(at('ga'))} && !${still(at('ga'))}`); await want(where + ': second is dry', `${dry(at('gb'))} && ${still(at('gb'))}`)
@@ -1085,7 +1211,7 @@ const SUITES = {
       await want('a broken choice is left out', `${dry(head('gb'))}`)
       await cdp.eval(`localStorage.setItem('blood:icons', JSON.stringify('lucide'))`); await load(); await want('groups in Lucide', `!!${q(head('ga'))}`)
       if (!await edit('ga')) return {ok:false, reason:'No picker in Lucide', bad}
-      await want('no switches in Lucide', `!${q(BAR)} && !${q('[data-r=layer] [role=switch]')}`)
+      await want('no switches in Lucide', `!${q(SW)}`)
       return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad, contrast:seen}
     } finally {
       await cdp.eval(`['${KEY}', 'blood:icons', 'blood:unsent', 'blood:palette'].forEach(k => localStorage.removeItem(k))`).catch(() => {})
@@ -2018,8 +2144,9 @@ const SUITES = {
   // The desktop app opens its window before the server of this computer is up. The page waits for that one, asks for a machine only when it takes very long, and takes it in when it comes.
   async lateServer(cdp, baseUrl) {
     const waitFor = (c, ms) => cdp.waitFor(c, ms).then(() => true, () => false), two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), got = {}
+    // `ms` is when the server is there, or a condition: once the program is loaded, the list of machines read before it is out of date.
     const visit = async (ms, far) => {
-      const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(performance.now() < ${ms} ? {} : { bootstrapToken: 'e2e' }) }] }`)
+      const deaf = await listen(cdp, `localStorage.removeItem('blood:machine'); localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(${typeof ms === 'string' ? ms : `performance.now() >= ${ms}`} ? { bootstrapToken: 'e2e' } : {}) }] }`)
       try {
         await cdp.goto(baseUrl + '/'); const said = n => `e2eSaid.some(s => s[0] === '${n}')`, box = "!!document.querySelector('[data-machines]')", asks = ms > 15000 && await waitFor(box, 20000)
         const up = await waitFor(`e2eSaid.some(s => s[0] === 'conn-up' && s[1] === 'env-e2e-two')`, 10000); await pause(300)
@@ -2027,9 +2154,9 @@ const SUITES = {
       } finally { await deaf() }
     }
     try {
-      got.soon = await visit(2500); got.beside = await visit(2500, true); got.late = await visit(17000)
+      got.soon = await visit(2500); got.beside = await visit(2500, true); got.between = await visit('window.bloodCode', true); got.late = await visit(17000)
       const calm = v => v.up && !v.asked && !v.box && !v.elsewhere
-      return {ok: calm(got.soon) && calm(got.beside) && got.late.asks && got.late.up && !got.late.box, ...got}
+      return {ok: calm(got.soon) && calm(got.beside) && calm(got.between) && got.late.asks && got.late.up && !got.late.box, ...got}
     } finally { two.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
 

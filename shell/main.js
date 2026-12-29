@@ -83,9 +83,11 @@ let preConnect = null
 // How long this computer's server may take to start before the page goes on without it. A server that updates its database says so, and may take longer.
 const PATIENCE = 15000; let until = 0, again = 0, gaveUp = 0
 const waits = () => { if (!coming()) { until = 0; return false } until ||= performance.now() + PATIENCE; return performance.now() < until }
+// The machines there are. A list read while this computer's server was still coming is behind once it is there: it is read again before a machine is chosen.
+const found = async () => { const early = coming(); return Object.assign(await machines(), { early }) }, behind = l => l.early && !coming()
 if (!front) {
   preConnect = (async () => {
-    const discovered = await machines()
+    const discovered = await found()
     const chosen = starts(discovered, hintSeat)
     if (!chosen) return { list: discovered, at: undefined, ws: null, earlyFrames: [], err: null }
     try {
@@ -204,13 +206,15 @@ const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x
 const layer = () => app.place('layer')?.firstElementChild
 document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
 document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })
+// A key held on a row of the sidebar picks it (src/menus_picks.blood).
+const held = (e, b) => !b.closest('ul[data-r=list]') ? '' : e.shiftKey ? 'to' : e.metaKey || e.ctrlKey ? 'pick' : ''
 document.addEventListener('click', e => {
   const any = e.target.closest('button,[role=button],[data-act]'), b = e.target.closest('[data-act]'); if (!any || any.type === 'submit') return
   if (!b || (any !== b && b.contains(any))) return app.event('missing', (any.getAttribute('aria-label') ?? any.textContent).trim().slice(0, 40))
   const a = b.dataset.act, box = b.closest('[data-code-block], .chat-markdown-codeblock') ?? b.parentElement?.parentElement
   if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
   else if (a === 'look') { e.preventDefault(); app.event('toggle-look') }
-  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '', a === 'new' ? 'click' : '') }
+  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '', a === 'new' ? 'click' : a === 'open' ? held(e, b) : '') }
 })
 document.addEventListener('input', e => { const k = e.target.dataset?.input; if (k) app.event(k, '', e.target.pen?.said() ?? e.target.value ?? e.target.innerText.replace(/\n$/, '')) })
 document.addEventListener('submit', e => { e.preventDefault(); app.event(e.target.dataset.submit ?? 'send') })
@@ -225,7 +229,7 @@ let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').sli
 function starts(all, seat, now) {
   const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]
   // The one that is wanted may be the one that still starts.
-  const hit = w => live.find(m => m.id === w); if (waits() && !hit(want.find(Boolean))) return
+  const hit = w => live.find(m => m.id === w); if ((waits() || behind(all)) && !hit(want.find(Boolean))) return
   return want.map(hit).find(Boolean) ?? live[0]
 }
 // Looks until this computer's server is there, and takes it in.
@@ -238,8 +242,8 @@ async function lookAgain() {
   if (late && !at && gaveUp !== until) { gaveUp = until; connect() }
 }
 function applyPicked(discovered) {
-  if (coming()) again ||= setTimeout(lookAgain, 250)
-  const next = starts(discovered, seat, at?.id); if (!next && waits()) return
+  if (coming() || behind(discovered)) again ||= setTimeout(lookAgain, coming() ? 250 : 0)
+  const next = starts(discovered, seat, at?.id); if (!next && (waits() || behind(discovered))) return
   list = discovered; at = next; window.__bloodGhostAt?.(at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
@@ -251,7 +255,7 @@ function picture() { window.__bloodGhostSave?.(ws?.up ? at?.id : '') }
 function leave() { at = undefined; location.reload() }
 async function pick() {
   if (over) return
-  applyPicked(await machines())
+  applyPicked(await found())
 }
 function onSocketReady(s, mine) {
   s.up = true; if (ws !== s) return

@@ -85,7 +85,7 @@ const put = (n, y, calm) => { n.style.transition = calm ? '' : 'transform 200ms 
 extra['drag-top'] = v => { if (!on?.live) return; on.shift = +v / 100 - on.home; for (const n of on.mine) put(n, on.shift, true) }
 extra['drag-rows'] = v => {
   if (!on?.live) return; const by = new Map(v.split('\n').filter(Boolean).map(l => l.split('\t')))
-  for (const n of rows(ul())) { if (on.mine.includes(n)) continue; const y = by.get(key(n)); n.style.visibility = y === '-' ? 'hidden' : ''; put(n, y === '-' ? 0 : (y ?? 0) / 100, n.dataset.dragMark?.endsWith('-placeholder')) }
+  for (const n of rows(ul())) { if (on.mine.includes(n)) continue; const y = by.get(key(n)); if (y === '=') { on.along.add(n); n.style.visibility = 'hidden'; put(n, 0, true); continue } n.style.visibility = y === '-' ? 'hidden' : ''; put(n, y === '-' ? 0 : (y ?? 0) / 100, n.dataset.dragMark?.endsWith('-placeholder')) }
 }
 let ghost; extra['drag-ghost'] = v => { if (!v) { ghost?.remove(); ghost = null; return } if (ghost?.was === v) return; const t = document.createElement('template'); t.innerHTML = v; ghost?.remove(); ghost = t.content.firstElementChild; ghost.was = v; document.body.append(ghost); trail() }
 const trail = () => { if (ghost && on) ghost.style.transform = `translate(${on.x + 12}px, ${on.y + 12}px)` }
@@ -95,7 +95,7 @@ const folder = () => { const f = document.elementFromPoint(on.x, on.y)?.closest(
 const measure = () => {
   const l = ul(), top = l.getBoundingClientRect().top, v = view(l), scale = parseFloat(getComputedStyle(document.documentElement).fontSize) / 16
   const lines = rows(l).map(n => { const r = n.getBoundingClientRect(); return `${key(n)}\t${r.top - top}\t${r.height}` })
-  on.mine = rows(l).filter(n => key(n) === on.key || n.dataset.dragWith !== undefined); on.home = (on.mine.find(n => key(n) === on.key)?.getBoundingClientRect().top ?? top) - top
+  on.along = new Set; on.mine = rows(l).filter(n => key(n) === on.key || n.dataset.dragWith !== undefined); on.home = (on.mine.find(n => key(n) === on.key)?.getBoundingClientRect().top ?? top) - top
   app.event('menus-drag-seen', on.key, `${scale} ${v ? v.scrollHeight + v.getBoundingClientRect().top - v.scrollTop - top : 1e6} ${on.y - top}\n${lines.join('\n')}`)
 }
 const say = () => {
@@ -143,6 +143,8 @@ const end = drop => {
   for (const [k, f] of o.ears) HERE.includes(k) ? removeEventListener(k, f) : document.removeEventListener(k, f, true)
   if (!o.live) { on = null; return }
   mark('data-thread-context-over'); mark('data-thread-move-over')
+  // Those that came along set out from the row that carried them.
+  if (!o.out && o.along?.size && o.mine[0]) { const top = o.mine[0].getBoundingClientRect().top; for (const n of o.along) put(n, top - n.getBoundingClientRect().top, true) }
   release(l, o.back && !o.out ? o.back.label : 0); roomy(l); for (const n of rows(l)) { n.style.transform = n.style.transition = n.style.visibility = '' }
   on = null; app.event(drop?.[0] ?? 'menus-drag-off', drop?.[1] ?? '', ''); extra['drag-ghost'](''); changed(l)
   setTimeout(() => removeEventListener('click', once, true), 300)
