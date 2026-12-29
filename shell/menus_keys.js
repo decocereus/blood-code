@@ -33,7 +33,7 @@ const own = e => e.target.closest?.('[data-set-record],[data-keys]') || aside('[
 const editor = e => /^panel-(pen|find|file)/.test(e.composedPath()[0]?.dataset?.input ?? '') && !e.shiftKey && e.code === 'KeyF'
 window.addEventListener('keydown', e => { if (extra.recentKey?.(e, here, spelled)) return; if (e.key !== 'Escape' && !own(e) && !editor(e)) take(e) }, true)
 // Escape closes what is open first.
-window.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !own(e) && !app.place('layer')?.firstElementChild && !find('[role=dialog]:not([data-set-pane]),[role=alertdialog],[role=menu],[role=listbox]')) take(e) })
+window.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !own(e) && !app.place('layer')?.firstElementChild && !find('[role=dialog]:not([data-set-pane]),[role=alertdialog],[role=menu],[role=listbox]')) { if (find('[data-picked]')) { e.preventDefault(); app.event('menus-pick-off') } else take(e) } })
 
 // The parts of the window F6 goes round, each with the control that had the focus there last.
 const kept = new Map(), shown = e => e.isConnected && !e.closest('[hidden],[inert],[aria-hidden=true],[data-slot=sidebar][data-state=collapsed]') && e.checkVisibility({ visibilityProperty: true }) && [...e.getClientRects()].some(r => r.width > 0 && r.height > 0), around = e => { const a = e?.closest?.('[data-workspace-area]'); return a ?? (e?.getRootNode?.().host ? around(e.getRootNode().host) : null) }

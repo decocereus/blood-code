@@ -204,13 +204,15 @@ const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x
 const layer = () => app.place('layer')?.firstElementChild
 document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
 document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })
+// A key held on a row of the sidebar picks it (src/menus_picks.blood).
+const held = (e, b) => !b.closest('ul[data-r=list]') ? '' : e.shiftKey ? 'to' : e.metaKey || e.ctrlKey ? 'pick' : ''
 document.addEventListener('click', e => {
   const any = e.target.closest('button,[role=button],[data-act]'), b = e.target.closest('[data-act]'); if (!any || any.type === 'submit') return
   if (!b || (any !== b && b.contains(any))) return app.event('missing', (any.getAttribute('aria-label') ?? any.textContent).trim().slice(0, 40))
   const a = b.dataset.act, box = b.closest('[data-code-block], .chat-markdown-codeblock') ?? b.parentElement?.parentElement
   if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
   else if (a === 'look') { e.preventDefault(); app.event('toggle-look') }
-  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '', a === 'new' ? 'click' : '') }
+  else { e.preventDefault(); at_(b); app.event(a, b.dataset.id ?? '', a === 'new' ? 'click' : a === 'open' ? held(e, b) : '') }
 })
 document.addEventListener('input', e => { const k = e.target.dataset?.input; if (k) app.event(k, '', e.target.pen?.said() ?? e.target.value ?? e.target.innerText.replace(/\n$/, '')) })
 document.addEventListener('submit', e => { e.preventDefault(); app.event(e.target.dataset.submit ?? 'send') })
