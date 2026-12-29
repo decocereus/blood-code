@@ -205,12 +205,16 @@ function makeSubagentProjection(compactBodies) {
   }
 }
 
+// Who may connect to the second machine, with one link that is always there.
+const MAY = ['orchestration:read', 'orchestration:operate', 'settings:write', 'environment:maintain', 'access:read', 'access:write']
+const LINK = { id: 'link-e2e', label: 'Phone', scopes: MAY, subject: 'e2e', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3e6).toISOString() }
 const server = Bun.serve({
   hostname: '127.0.0.1',
   port: reqPort,
   fetch(req, srv) {
     const u = new URL(req.url)
     if (second && req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS })
+    if (second && u.pathname === '/api/auth/pairing-token') return Response.json({ id: 'link-e2e', credential: 'E2ECODE', expiresAt: LINK.expiresAt }, { headers: CORS })
     if (second && u.pathname === '/api/auth/websocket-ticket') return Response.json({ ticket: 'e2e' }, { headers: CORS })
     if (u.pathname === '/ws' || u.pathname === '/rpc') {
       if (srv.upgrade(req, { data: {} })) return undefined
@@ -387,7 +391,7 @@ const server = Bun.serve({
           const cfg = {
             version: '0.0.0-e2e',
             environmentId: envId,
-            ...(second ? { cwd: '/home/e2e' } : {}),
+            ...(second ? { cwd: '/home/e2e', directEndpoints: [{ kind: 'lan', httpBaseUrl: 'http://192.168.7.7:3773/' }] } : {}),
             label,
             environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, attachmentUploads: true } },
             providers: [
@@ -432,6 +436,9 @@ const server = Bun.serve({
         }
         case 'subscribeDiscoveredLocalServers':
           sendJson(ws, chunk(id, [{ servers: [{ host: 'localhost', port: 5733, url: 'http://localhost:5733', processName: 'node', pid: 1, terminal: null }], scannedAt: NOW }]))
+          return
+        case 'subscribeAuthAccess':
+          sendJson(ws, second ? chunk(id, [{ version: 1, revision: 1, type: 'snapshot', payload: { pairingLinks: [LINK], clientSessions: [{ sessionId: 'me', subject: 'e2e', scopes: MAY, method: 'bearer', client: { label: 'E2E', deviceType: 'desktop' }, issuedAt: NOW, expiresAt: LINK.expiresAt, connected: true, current: true }] } }]) : okExit(id, {}))
           return
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))
