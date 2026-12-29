@@ -83,9 +83,11 @@ let preConnect = null
 // How long this computer's server may take to start before the page goes on without it. A server that updates its database says so, and may take longer.
 const PATIENCE = 15000; let until = 0, again = 0, gaveUp = 0
 const waits = () => { if (!coming()) { until = 0; return false } until ||= performance.now() + PATIENCE; return performance.now() < until }
+// The machines there are. A list read while this computer's server was still coming is behind once it is there: it is read again before a machine is chosen.
+const found = async () => { const early = coming(); return Object.assign(await machines(), { early }) }, behind = l => l.early && !coming()
 if (!front) {
   preConnect = (async () => {
-    const discovered = await machines()
+    const discovered = await found()
     const chosen = starts(discovered, hintSeat)
     if (!chosen) return { list: discovered, at: undefined, ws: null, earlyFrames: [], err: null }
     try {
@@ -227,7 +229,7 @@ let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').sli
 function starts(all, seat, now) {
   const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]
   // The one that is wanted may be the one that still starts.
-  const hit = w => live.find(m => m.id === w); if (waits() && !hit(want.find(Boolean))) return
+  const hit = w => live.find(m => m.id === w); if ((waits() || behind(all)) && !hit(want.find(Boolean))) return
   return want.map(hit).find(Boolean) ?? live[0]
 }
 // Looks until this computer's server is there, and takes it in.
@@ -240,8 +242,8 @@ async function lookAgain() {
   if (late && !at && gaveUp !== until) { gaveUp = until; connect() }
 }
 function applyPicked(discovered) {
-  if (coming()) again ||= setTimeout(lookAgain, 250)
-  const next = starts(discovered, seat, at?.id); if (!next && waits()) return
+  if (coming() || behind(discovered)) again ||= setTimeout(lookAgain, coming() ? 250 : 0)
+  const next = starts(discovered, seat, at?.id); if (!next && (waits() || behind(discovered))) return
   list = discovered; at = next; window.__bloodGhostAt?.(at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
@@ -253,7 +255,7 @@ function picture() { window.__bloodGhostSave?.(ws?.up ? at?.id : '') }
 function leave() { at = undefined; location.reload() }
 async function pick() {
   if (over) return
-  applyPicked(await machines())
+  applyPicked(await found())
 }
 function onSocketReady(s, mine) {
   s.up = true; if (ws !== s) return
