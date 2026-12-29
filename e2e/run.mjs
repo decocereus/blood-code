@@ -583,6 +583,41 @@ const SUITES = {
       s.origin === before.origin && s.path === before.path && s.brand === 'Blood Code' && s.kept && !s.errors), states, reduced}
   },
 
+  async fleetLimits(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp)
+    const reset = () => cdp.eval("localStorage.removeItem('blood:fleet'); localStorage.removeItem('t3code:usage-page-preferences:v1')")
+    await cdp.goto(baseUrl + '/agents')
+    await reset()
+    await post(baseUrl + '/e2e/reset')
+    await cdp.goto(baseUrl + '/agents')
+    try {
+      const summary = "document.querySelector('.fu-summary')?.textContent"
+      if (!await waitFor(`${summary}?.includes('0%')`)) return {ok:false, reason:'No folded summary'}
+      const folded = await cdp.eval(summary)
+      const {rpcLog} = await (await fetch(baseUrl + '/e2e/log')).json()
+      if (rpcLog.some(r => r.tag === 'server.getUsageSummary' || (r.tag === 'server.refreshProviders' && r.payload?.limitsOnly))) return {ok:false, reason:'Usage scan while folded'}
+      await click('[data-act=fleet-usage]')
+      if (!await waitFor("document.querySelector('[data-act=fleet-limits-view][aria-pressed=true]')?.dataset.id === 'capillaries'")) return {ok:false, reason:'Default view'}
+      await click('[data-act=fleet-limits-fold]')
+      if (!await waitFor("document.querySelectorAll('.fu-track').length === 2")) return {ok:false, reason:'Missing secondary limit'}
+      if (!await waitFor("!!document.querySelector('[data-fed] .fu-actions .fu-key') && !!document.querySelector('.fu-fill[data-fleet-meter]')")) return {ok:false, reason:'Capillary flow'}
+      await cdp.screenshot('fleet-capillaries')
+      await click('[data-act=fleet-limits-all]')
+      if (!await waitFor("document.querySelectorAll('.fu-track').length === 1")) return {ok:false, reason:'Collapse all'}
+      await click('[data-act=fleet-limits-view][data-id=resets]')
+      if (!await waitFor("document.querySelectorAll('[data-act=fleet-limits-time]').length === 1")) return {ok:false, reason:'Spent week should hold both limits until the weekly reset'}
+      await click('[data-act=fleet-limits-time]')
+      if (!await waitFor("document.querySelectorAll('.fu-schedule [data-act=menu-set-use-limit]').length === 2")) return {ok:false, reason:'Limits with a shared reset'}
+      if (!await waitFor("!!document.querySelector('[data-fed] .fu-scale[data-fleet-meter]') && !!document.querySelector('.fu-select [data-fleet-meter]')")) return {ok:false, reason:'Reset flow'}
+      await cdp.screenshot('fleet-resets')
+      await click('[data-act=fleet-usage]')
+      if (!await waitFor(`${summary} === ${JSON.stringify(folded)} && !document.querySelector('[data-fed]')`)) return {ok:false, reason:'Fold changed with view'}
+      await click('[data-act=fleet-usage]')
+      await click('[data-act=fleet-limits-view][data-id=capillaries]')
+      return {ok:await waitFor("!!document.querySelector('.fu-stack .fu-fold') && !bloodCodeErrors.length")}
+    } finally { await reset() }
+  },
+
   async usage(cdp, baseUrl) {
     const url = baseUrl + '/env-e2e-local/e2e-thread-main'
     const {click, waitFor, tap, press} = controls(cdp)
@@ -591,7 +626,7 @@ const SUITES = {
       if (!await cdp.eval("!!document.querySelector('[data-fleet]')")) await click('[data-act=fleet-toggle]')
       if (!await waitFor("!!document.querySelector('[data-act=fleet-usage]')")) return false
       if (await cdp.eval("document.querySelector('[data-act=fleet-usage]').ariaExpanded === 'false'")) await click('[data-act=fleet-usage]')
-      return waitFor("!!document.querySelector('.f-report [data-use-plot]')")
+      return waitFor("!!document.querySelector('.f-report [data-use-plot], .f-report [data-act=fleet-limits-view]')")
     }
     const check = async (metric, days) => {
       const points = days === 1 ? 24 : days
@@ -693,7 +728,7 @@ const SUITES = {
       f = new Float32Array(x.memory.buffer, p, n); const B = 24 + 88 * 28 * 8, out = {icons:all.length, dry:all.filter(e => e.classList.contains('blood-icon-dry') && !/fill-current|blood-icon-full|bc-dry/.test(e.getAttribute('class'))).length, cells:f[2], hard:f[6], heart:[0, 1, 2, 3, 4].map(i => +(f[B + i * 8 + 2] / f[B + 2]).toFixed(3))}
       x.blood_free(p, n * 4); return {...out, total:ink('.f-report .text-4xl'), metric:ink('.f-report dd'), label:ink('.f-report dt'), errors:bloodCodeErrors.length}
     })()`)
-    const wear = async on => { await cdp.eval(`localStorage.setItem('blood:palette', '${on ? 'mode' : ''}'); localStorage.setItem('blood:fleet', '{"turned":["usage"]}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
+    const wear = async on => { await cdp.eval(`localStorage.setItem('t3code:usage-page-preferences:v1', '{"metric":"tokens"}'); localStorage.setItem('blood:palette', '${on ? 'mode' : ''}'); localStorage.setItem('blood:fleet', '{"turned":["usage"]}')`); await cdp.goto(baseUrl + '/agents'); return waitFor("!!document.querySelector('.f-report [data-use-plot]') && !!document.querySelector('.f-report .text-4xl')") }
     await cdp.goto(baseUrl + '/agents')
     try {
       if (!await wear(false)) return {ok:false, reason:'All agents'}
@@ -703,7 +738,7 @@ const SUITES = {
       const ok = plain.dry > 0 && blood.dry === 0 && after.dry === plain.dry && plain.hard === 0 && blood.hard === 1 && blood.cells >= plain.cells && String(blood.heart) === String(plain.heart) &&
         red(blood.total) && red(blood.metric) && !red(blood.label) && !red(plain.total) && !red(plain.metric) && blood.errors === 0
       return {ok, plain, blood}
-    } finally { await cdp.eval("localStorage.removeItem('blood:palette')").catch(() => {}) }
+    } finally { await cdp.eval("localStorage.removeItem('blood:palette'); localStorage.removeItem('t3code:usage-page-preferences:v1')").catch(() => {}) }
   },
 
   // The late part of the program: what needs it while it is still on its way comes when it is there, and nothing is lost. When the server has no such file the page starts again, once.
@@ -1767,6 +1802,16 @@ const SUITES = {
       await pause(400); await cdp.screenshot('blood-settings-dark')
       await click('[data-pane-up]'); await want('note in the list', `document.querySelector('[data-id="settings/blood-code"] [data-pane-note]')?.textContent === '99.0.0 is available'`)
       await cdp.screenshot('blood-settings-list'); await click('[data-act=page][data-id="settings/blood-code"]')
+      const harness = id => '[data-act=set-fleet-harness][data-id="' + id + '"]'
+      await click(page + '#usage-harnesses [data-act=menu-set-harnesses]')
+      await want('default harnesses', `JSON.stringify([...document.querySelectorAll('[data-act=set-fleet-harness][aria-checked=true]')].map(b => b.dataset.id)) === '["codex","claudeAgent","antigravity"]'`)
+      await click(harness('antigravity'))
+      await click(harness('opencode'))
+      await want('collapsed usage saved', `JSON.stringify(JSON.parse(${store('blood:usage-harnesses')})) === '["codex","claudeAgent","opencode"]'`)
+      await cdp.screenshot('blood-settings-harnesses')
+      await controls(cdp).press('Escape')
+      await click(page + '#usage-harnesses [data-act=set-reset]')
+      await want('collapsed usage reset', `document.querySelector('#usage-harnesses')?.textContent.includes('Codex, Claude, Antigravity')`)
       await click(page + '#agent-ambience [role=switch]'); await want('ambience off', `${store('blood:agent-ambience-muted')} === 'true'`)
       await click(page + '#agent-ambience [role=switch]'); await want('ambience on', `${store('blood:agent-ambience-muted')} === 'false'`)
       await click(page + '#icons [data-slot=select-trigger]'); await click('[data-set-list] [data-id$="lucide"]'); await want('icons', `${store('blood:icons')}?.includes('lucide')`)
