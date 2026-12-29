@@ -14,7 +14,7 @@ pub struct Account {
     /// The T3 page of the account window that is on screen.
     page: str
     /// The environment whose removal is asked about, and the one being removed.
-    asked: str, leaving: str
+    asked: str, asked_link: str, leaving: str
     /// Removed here, by id with the date of its link, until the list says so too.
     gone: Map<str, str>
     /// link or unlink, while T3 Chat is asked, and the address to confirm at.
@@ -25,7 +25,7 @@ pub struct Account {
     face: bool
 }
 
-pub fn Account.new() -> Account { Account { state: "none", id: "", skip: false, pulls: Map.new(), page: "", asked: "", leaving: "", gone: Map.new(), chat: "", chat_url: "", deciding: "", reviewed: "", reviewed_key: "", approved: "", approved_at: 0, muted: 0, face: false } }
+pub fn Account.new() -> Account { Account { state: "none", id: "", skip: false, pulls: Map.new(), page: "", asked: "", asked_link: "", leaving: "", gone: Map.new(), chat: "", chat_url: "", deciding: "", reviewed: "", reviewed_key: "", approved: "", approved_at: 0, muted: 0, face: false } }
 
 pub const TUNNELS: i64 = 3
 pub const TUNNELS_PRO: i64 = 10
@@ -65,6 +65,12 @@ pub fn Account.environments(a: Account) -> Vec<str> {
     out
 }
 
+/// When the environment was linked, which tells one link of it from the next.
+pub fn Account.link_at(a: Account, id: str) -> str { for e in a.environments() { if json_text(e, "environmentId") == id { return json_text(e, "linkedAt") } }; "" }
+
+/// Whether the reader is asked about this very link. One made meanwhile closes the question.
+pub fn Account.asks(a: Account, id: str) -> bool { a.asked == id && a.link_at(id) == a.asked_link }
+
 /// Why T3 Connect did not do it, in one line, from what the browser reports.
 pub fn relay_reason(why: str) -> str {
     let status = json_i64(why, "status")
@@ -79,6 +85,19 @@ pub fn relay_reason(why: str) -> str {
     if status == 504 && relay_text(body).is_empty() { return "T3 Connect timed out. Try again." }
     if json_text(body, "_tag") == "RelayInternalError" || (status >= 500 && relay_text(body).is_empty()) { return "T3 Connect is unavailable. Try again." }
     relay_said(status, body)
+}
+
+/// The same, where a request that took too long names what it was for.
+priv fn relay_late(what: str, why: str) -> str {
+    let detail = json_text(why, "detail")
+    let late = (json_i64(why, "status") == 0 && json_text(why, "kind") == "timeout" && !detail.starts_with("Timed out obtaining") && !detail.starts_with("Could not obtain")) || (json_i64(why, "status") == 504 && relay_text(json_at(why, "body")).is_empty())
+    if !late { return relay_reason(why) }
+    let said = match what {
+        "envs" => "Relay environment listing", "devices" => "Relay client device listing", "chat" => "Relay T3 Chat link lookup", "hosts" => "Loading machine requests",
+        "drop" => "Relay environment unlinking", "chat-link" => "Relay T3 Chat link request", "chat-unlink" => "Relay T3 Chat unlinking", "approve" => "Adding the machine", "reject" => "Rejecting the machine",
+        _ => "Relay environment status request",
+    }
+    "$said timed out. T3 Connect may be slow right now, or your network may be blocking it. Try again in a few minutes, or try another network."
 }
 
 // Machines that ask to join
@@ -136,9 +155,9 @@ priv fn App.acct_open(mut s: App, page: str) {
     }
 }
 
-priv fn App.acct_failed(mut s: App, title: str, why: str) {
+priv fn App.acct_failed(mut s: App, what: str, title: str, why: str) {
     let trace = json_text(why, "body.traceId")
-    s.say("$title. ${relay_reason(why)}${if trace.is_empty() { "" } else { " Trace ID: $trace" }}")
+    s.say("$title. ${relay_late(what, why)}${if trace.is_empty() { "" } else { " Trace ID: $trace" }}")
 }
 
 pub fn App.account_event(mut s: App, name: str, id: str, value: str) -> bool {
@@ -165,10 +184,10 @@ pub fn App.account_event(mut s: App, name: str, id: str, value: str) -> bool {
         "acct-again" => s.dom.tell('J', "acctAgain", ""),
         "acct-open" => s.dom.tell('J', "acctOpen", id),
         "acct-pull" => { for n in id.split(" ") { s.acct_pull(n) } },
-        "acct-drop-ask" => { s.connect.acct.asked = if s.connect.acct.asked == id { "" } else { id.clone() } },
+        "acct-drop-ask" => { s.connect.acct.asked = if s.connect.acct.asks(id) { "" } else { id.clone() }; s.connect.acct.asked_link = s.connect.acct.link_at(id) },
         "acct-drop" => {
             if !s.connect.acct.signed() { s.say(relay_session_error_message("deregister")); return true }
-            if s.connect.acct.leaving.is_empty() { s.connect.acct.leaving = id.clone(); s.acct_ask("drop:$id", "DELETE", "/v1/client/environment-links/${percent(id)}", "") }
+            if s.connect.acct.leaving.is_empty() { s.connect.acct.leaving = id.clone(); s.acct_ask("drop:$id", "DELETE", "/v1/client/environment-links/${percent(id)}?linkedAt=${percent(s.connect.acct.asked_link)}", "") }
         },
         "acct-chat" => {
             if !s.connect.acct.signed() { s.say(relay_session_error_message(if id == "link" { "link-t3chat" } else { "unlink-t3chat" })); return true }
@@ -213,11 +232,12 @@ priv fn App.acct_got(mut s: App, tag: str, raw: str) {
             if what == "envs" && s.cloud_shown() { for e in s.connect.acct.environments() { let id = json_text(e, "environmentId"); s.acct_ask("seen:$id", "POST", "/v1/environments/${percent(id)}/status", "") } }
         },
         "drop" => {
-            for e in s.connect.acct.environments() { if json_text(e, "environmentId") == id { s.connect.acct.gone.insert(id.clone(), json_text(e, "linkedAt")) } }
+            let gone = json_at(raw, "ok") != "false"
+            if gone { s.connect.acct.gone.insert(id.clone(), s.connect.acct.asked_link.clone()) }
             s.connect.acct.leaving = ""
             s.connect.acct.asked = ""
             s.acct_pull("envs")
-            s.say("Server deregistered. T3 Connect access was revoked and a host space is now available.")
+            s.say(if gone { "Server deregistered. T3 Connect access was revoked and a host space is now available." } else { "Could not deregister server. It was already removed or linked again. Check the updated list and try again." })
         },
         "chat-link" => { s.connect.acct.chat = ""; s.connect.acct.chat_url = json_text(raw, "url"); s.dom.tell('J', "set-open", s.connect.acct.chat_url) },
         "chat-unlink" => { s.connect.acct.chat = ""; s.connect.acct.chat_url = ""; s.acct_pull("chat") },
@@ -234,16 +254,16 @@ priv fn App.acct_no(mut s: App, tag: str, why: str) {
         "envs" | "devices" | "chat" | "hosts" => {
             let p = s.connect.acct.pull(what)
             p.busy = false
-            p.wrong = relay_reason(why)
+            p.wrong = relay_late(what, why)
             s.connect.acct.pulls.insert(what.clone(), p)
         },
-        "seen" => s.connect.link.seen.insert(id.clone(), "!${relay_reason(why)}"),
+        "seen" => s.connect.link.seen.insert(id.clone(), "!${relay_late(what, why)}"),
         // It may be gone although the answer was lost.
-        "drop" => { s.connect.acct.leaving = ""; s.connect.acct.asked = ""; s.acct_pull("envs"); s.acct_failed("Could not deregister server", why) },
-        "chat-link" => { s.connect.acct.chat = ""; s.acct_failed("Could not start linking", why) },
-        "chat-unlink" => { s.connect.acct.chat = ""; s.acct_failed("Could not unlink T3 Chat", why) },
-        "approve" => { s.connect.acct.deciding = ""; s.acct_failed("Could not add machine", why); s.acct_pull("hosts") },
-        "reject" => { s.connect.acct.deciding = ""; s.acct_failed("Could not reject machine", why); s.acct_pull("hosts") },
+        "drop" => { s.connect.acct.leaving = ""; s.connect.acct.asked = ""; s.acct_pull("envs"); s.acct_failed(what, "Could not deregister server", why) },
+        "chat-link" => { s.connect.acct.chat = ""; s.acct_failed(what, "Could not start linking", why) },
+        "chat-unlink" => { s.connect.acct.chat = ""; s.acct_failed(what, "Could not unlink T3 Chat", why) },
+        "approve" => { s.connect.acct.deciding = ""; s.acct_failed(what, "Could not add machine", why); s.acct_pull("hosts") },
+        "reject" => { s.connect.acct.deciding = ""; s.acct_failed(what, "Could not reject machine", why); s.acct_pull("hosts") },
         _ => {},
     }
 }

@@ -12,7 +12,7 @@ const made = await Bun.build({ entrypoints: ["start"], target: "browser", format
   b.onResolve({ filter: /^@t3tools\/shared\// }, a => ({ path: shared + a.path.slice(16) + ".ts" }))
   // The browser's own encoder stands in for T3's worker, and pairs of dollars on a line for its whole Markdown parser.
   const stand: Record<string, string> = {
-    limitsAndNames: "export const ASSISTANT_CITATION_CONTEXT_LENGTH = 32, ASSISTANT_CITATION_MAX_TEXT_LENGTH = 8000, ASSISTANT_CITATION_MAX_COMMENT_LENGTH = 8000, ASSISTANT_CITATION_MAX_ID_LENGTH = 4096, AssistantCitation = null, decodeUnknownOption = () => () => null, getOrNull = x => x",
+    limitsAndNames: "export const ASSISTANT_CITATION_CONTEXT_LENGTH = 32, ASSISTANT_CITATION_MAX_TEXT_LENGTH = 8000, ASSISTANT_CITATION_MAX_COMMENT_LENGTH = 8000, ASSISTANT_CITATION_MAX_ID_LENGTH = 4096, AssistantCitation = null, decodeUnknownOption = () => () => null, getOrNull = x => x, none = () => null; export { none as fromJsonString, none as Array, none as Struct, none as optional, none as String, none as match }",
     imageCompression: "export const encodeCanvas = (c, _s, quality, type) => c.convertToBlob({ type, quality })",
     imageCanvas: "export const createCanvas = (w, h, colorSpace) => { const canvas = new OffscreenCanvas(w, h), context = canvas.getContext('2d', { colorSpace }); return context ? { canvas, context } : null }",
     markdownMath: "export const markdownMathRanges = t => [...t.matchAll(/(?<![\\\\$])(\\$+)(?!\\$)[^\\n]*?[^$\\n]\\1(?!\\$)/g)].map(m => ({ start: m.index, end: m.index + m[0].length }))",
@@ -26,5 +26,7 @@ const made = await Bun.build({ entrypoints: ["start"], target: "browser", format
 } }] })
 if (!made.success) throw Error(made.logs.join("\n"))
 const code = await made.outputs[0].text()
+// A name the stand-ins lack becomes nothing, and calling it stops the whole file while it loads.
+if (code.includes("(void 0)(")) throw Error("The stand-ins lack something T3 Code's source now calls: " + /.{60}\(void 0\)\(.{60}/.exec(code))
 await Bun.write(import.meta.dir + "/../shell/clip.js", "// Made by tools/clip.ts from T3 Code's clipboard code (MIT, see T3-LICENSE). Do not edit.\n" + code)
 console.log(code.length)

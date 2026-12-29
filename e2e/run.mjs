@@ -833,6 +833,58 @@ const SUITES = {
     return {ok, appeared, count:calls.length}
   },
 
+  // A browser that is new to the machine: a wrong code is told, and a link with the right one leads into the app and stays signed in.
+  async pairHere(cdp) {
+    const {click, waitFor} = controls(cdp), bad = [], own = await startServer('mock-server.mjs', ['--dist', distDir]), app = `!!document.querySelector('[data-input=draft]')?.pen`, asks = `location.pathname === '/pair' && !!document.querySelector('[data-input="pairing-token"]')`
+    try {
+      await post(own.url + '/e2e/lock?code=GOODCODE1')
+      await cdp.goto(own.url + '/'); if (!await waitFor(asks)) throw Error('A new browser is not asked for a code')
+      await click('[data-input="pairing-token"]'); await cdp.send('Input.insertText', {text:'WRONGCODE'}); await click('form [type=submit]')
+      if (!await waitFor(`document.body.innerText.includes('Invalid pairing token. Check the token and try again.')`)) bad.push('a wrong code is not told')
+      await cdp.goto(own.url + '/pair#token=GOODCODE1'); if (!await waitFor(app)) throw Error('The link does not lead into the app')
+      await cdp.goto(own.url + '/'); if (!await waitFor(app)) bad.push('signed out after a reload')
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { own.proc.kill(); await cdp.send('Network.clearBrowserCookies').catch(() => {}) }
+  },
+
+  // "New thread in group", by mouse: it never starts in a project that was archived, and on the machine that was clicked.
+  async groupHomes(cdp, baseUrl) {
+    const {click, waitFor, move} = controls(cdp), bad = [], at = '2026-12-24T04:00:00.000Z', second = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
+    const list = (body, to = baseUrl) => post(to + '/e2e/list', body), HEAD = '[data-group="active:gh"]', NEW = '[data-r=layer] [data-id^="new"]', kid = (host, project) => `[data-r=layer] [data-id="new:${host}\t${project}"]`
+    const project = (id, gone) => ({kind:'project.updated', project:{id, title:id.slice(5), workspaceRoot:'/tmp/e2e/' + id, createdAt:at, updatedAt:at, isScratch:false, archivedAt:gone ? at : null}})
+    const thread = (id, projectId) => ({kind:'thread.updated', thread:{id, projectId, title:'Boat ' + id, providerInstanceId:'claudeAgent', modelSelection:{instanceId:'claudeAgent', model:'claude-opus-5-6'}, runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:at, updatedAt:at, lastVisitedAt:at, archivedAt:null, settledAt:null, group:{id:'gh', name:'Boats', icon:{kind:'lucide', name:'folder', color:'sky'}}}})
+    const launches = async (of = baseUrl) => (await (await fetch(of + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').map(r => r.payload)
+    const open = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor(`!!document.querySelector('${HEAD}') && !!document.querySelector('[data-input=draft]')?.pen`)) throw Error('No group in the list'); return menu() }
+    const menu = async () => { await move(HEAD); await click(HEAD + ' [data-act=menu-group]'); if (!await waitFor(`!!document.querySelector('${NEW}')`)) throw Error('No menu') }
+    const send = async words => { if (!await waitFor(`!document.querySelector('[data-r^="text:"]') && document.querySelector('[data-input=draft]')?.pen?.said() === ''`)) { bad.push(words + ': no page to write on'); return } await click('[data-input=draft]'); await cdp.send('Input.insertText', {text:words}); if (!await waitFor("!!document.querySelector('button[type=submit]:enabled')")) { bad.push(words + ': cannot send'); return } await click('button[type=submit]') }
+    const went = async (words, of, projectId) => { for (const end = Date.now() + 8000; Date.now() < end; await pause(50)) { const l = (await launches(of)).find(p => p.initialMessage?.text === words); if (l) { if (l.projectId !== projectId || l.group?.id !== 'gh') bad.push(`${words}: went to ${l.projectId}`); return } } bad.push(words + ': never sent') }
+    try {
+      // Most of the group is in the archived project, the rest in one that is there: a single place, without a list.
+      await list({changes:[project('proj-alpha', true), project('proj-beta'), thread('b1', 'proj-alpha'), thread('b2', 'proj-alpha'), thread('b3', 'proj-beta')]})
+      await open(); await cdp.screenshot('group-new-one'); await click(NEW); await send('One place'); await went('One place', baseUrl, 'proj-beta')
+      // Two that are there: the reader chooses.
+      await list({changes:[project('proj-alpha', false)]}); await open(); await click(NEW)
+      if (!await waitFor(`!!document.querySelector(${JSON.stringify(kid('', 'proj-alpha'))}) && !!document.querySelector(${JSON.stringify(kid('', 'proj-beta'))})`)) bad.push('two places: no list')
+      await cdp.screenshot('group-new-two'); await click(kid('', 'proj-alpha')); await send('Two places'); await went('Two places', baseUrl, 'proj-alpha')
+      // Neither is there: nothing can be chosen, and a click does nothing.
+      await list({changes:[project('proj-alpha', true), project('proj-beta', true)]}); await open(); const before = (await launches()).length
+      if (!await cdp.eval(`document.querySelector('${NEW}').closest('[data-disabled]') !== null`)) bad.push('no place: can be chosen')
+      await cdp.screenshot('group-new-none'); await click(NEW); await pause(200)
+      if (!await cdp.eval(`!!document.querySelector('[data-r^="text:"]')`) || (await launches()).length !== before) bad.push('no place: something started')
+      // The same ids on another machine, where the other one is archived.
+      await list({changes:[project('proj-alpha', false)]}); await list({changes:[project('proj-alpha', true), project('proj-beta'), thread('b4', 'proj-alpha'), thread('b5', 'proj-beta')]}, second.url)
+      await cdp.eval(`localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}]))})`)
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor(`!!document.querySelector('[data-r="side:b5"]')`)) throw Error('No second machine')
+      await menu(); await click(NEW)
+      if (!await waitFor(`document.querySelectorAll('[data-r=layer] [data-id^="new:"]').length >= 2`)) bad.push('two machines: no list')
+      const kids = await cdp.eval(`[...document.querySelectorAll('[data-r=layer] [data-id^="new:"]')].map(e => e.dataset.id + ' ' + e.innerText.replace(/\\s+/g, ' ').trim())`)
+      if (kids.length !== 2 || !kids[0].startsWith('new:\tproj-alpha') || !kids[1].startsWith('new:env-e2e-two\tproj-beta') || !kids[1].includes('Second')) bad.push(['two machines', kids])
+      await cdp.screenshot('group-new-machines'); await click(kid('env-e2e-two', 'proj-beta')); await send('Other machine'); await went('Other machine', second.url, 'proj-beta')
+      if ((await launches()).some(p => p.initialMessage?.text === 'Other machine')) bad.push('other machine: also here')
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, kids, errors: cdp.pageErrors}
+    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { second.proc.kill(); await cdp.eval(`['blood:pairs', 'blood:unsent'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await list(null) }
+  },
+
   async existingGroups(cdp, baseUrl) {
     const {click, waitFor} = controls(cdp)
     const moves = async () => {

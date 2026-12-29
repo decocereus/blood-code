@@ -95,3 +95,8 @@ hello.push(() => { base = told = ''; look() })
 extra['keep-parts'] = v => localStorage.setItem('blood:parts', v)
 const folds = () => { const v = localStorage.getItem('blood:parts'); if (v !== null) app.event('talk-folds', v) }
 folds(); hello.push(folds)
+
+// Until when the notice about the Codex CLI rests, for each connection, where T3 Code keeps it too.
+const CLI = 't3code:codex-cli-notice-dismissals', cliHad = () => app.event('talk-note-cli-had', '', localStorage.getItem(CLI) ?? '')
+extra['cli-off'] = v => { try { localStorage.setItem(CLI, v) } catch { } }
+addEventListener('storage', e => { if (e.key === CLI) cliHad() }); cliHad(); hello.push(cliHad)

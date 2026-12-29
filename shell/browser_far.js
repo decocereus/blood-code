@@ -160,7 +160,9 @@ customElements.define('x-far', class extends HTMLElement {
     if (id) action === 'down' ? this.keys.set(id, { key: e.key, code: e.code, keyCode: e.keyCode }) : this.keys.delete(id)
     this.send({ type: 'key', action, key: e.key, code: e.code, keyCode: e.keyCode, ...(action === 'down' && text !== undefined ? { text } : {}), modifiers: mods(e) })
     this.sent = action === 'down' && !short && (text !== undefined || e.key === 'Backspace' || e.key === 'Delete')
-    if (e.ctrlKey !== e.metaKey && !e.altKey && !e.shiftKey && 'cx'.includes(e.key.toLowerCase())) e.preventDefault()
+    // Copying and cutting happen in the page. A key that would edit this box puts its mark in the box's own undo, which would then type it.
+    const bare = e.ctrlKey !== e.metaKey && !e.altKey && !e.shiftKey
+    if (bare && 'cxz'.includes(e.key.toLowerCase()) || short && (e.key === 'Backspace' || e.key === 'Delete')) e.preventDefault()
     if (!short) { e.preventDefault(); e.stopPropagation() }
   }
 

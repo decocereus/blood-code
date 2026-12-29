@@ -106,8 +106,10 @@ const mark = m => {
 }
 const LETTER = String.raw`\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Hangul}\p{Script=Bengali}\p{Script=Devanagari}\p{Script=Arabic}`
 const L_END = RegExp(`(?:(?![\\p{M}\\p{Pd}])[${LETTER}0-9]\\p{M}*|[.!?,:;)\\]}'"।॥؟،؛۔])$`, 'u'), R_HEAD = RegExp(`^(?:[(\\[{'"]|(?!\\p{P})[${LETTER}0-9])`, 'u'), T_HEAD = RegExp(`^(?!\\p{P})[${LETTER}\\p{N}]`, 'u'), T_END = RegExp(`(?![\\p{M}\\p{Pd}])[${LETTER}\\p{N}]\\p{M}*$`, 'u')
+// A percent or currency sign closes a value after a digit (`$HOME`, `€50` and `%s` stay whole); a degree sign or an emoji always ends a word.
+const SIGN = /(?:\p{N}(?:\p{Zs}?(?:[%‰‱٪]|(?!\$)\p{Sc})|[\u00A0\u202F]?\$)|[°℃℉]|[\p{Emoji_Presentation}\p{Extended_Pictographic}]\uFE0F?)$/u
 // A space where two words would touch, for scripts that part words at all.
-export const spaced = (left, text, right) => (T_HEAD.test(text) && L_END.test(left) && (!right || /^\s/.test(right)) ? ' ' : '') + text + (T_END.test(text) && R_HEAD.test(right) && (!left || /\s$/.test(left)) ? ' ' : '')
+export const spaced = (left, text, right) => (T_HEAD.test(text) && (L_END.test(left) || SIGN.test(left)) && (!right || /^\s/.test(right)) ? ' ' : '') + text + (T_END.test(text) && R_HEAD.test(right) && (!left || /\s$/.test(left)) ? ' ' : '')
 
 // A download of the model: the machine answers when it is there, and is asked every second how far it got.
 let load = null
