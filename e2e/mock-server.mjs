@@ -123,6 +123,8 @@ let said = 1
 
 // Scoped to the isolated mock. Always restore the ordinary thread after this suite.
 let activity = ''
+// A code this machine waits for: until it was given, a browser is not signed in. It is good for one time.
+let lock = '', locked = false
 function activitySnapshot() {
   const projection = scene ? inScene(scene, makeMainProjection()) : makeMainProjection()
   if (files.length) projection.turnItems[0].attachments = files.map((name, i) => ({ type: 'file', id: `file-${i}`, name, mimeType: 'application/octet-stream', sizeBytes: 2048 }))
@@ -263,6 +265,14 @@ const server = Bun.serve({
         httpBaseUrl: u.origin, wsBaseUrl: u.origin.replace(/^http/, 'ws'),
         capabilities: { storageCleanupRun: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
       }, { headers: CORS })
+    }
+    if (u.pathname === '/e2e/lock' && req.method === 'POST') { lock = u.searchParams.get('code') ?? ''; locked = !!lock; return Response.json({ ok: true }) }
+    if (u.pathname === '/api/auth/browser-session' && req.method === 'POST') return req.json().then(o => {
+      if (!lock || o.credential !== lock) return Response.json({ _tag: 'EnvironmentAuthInvalidError', code: 'auth_invalid', reason: 'invalid_credential' }, { status: 401 })
+      lock = ''; return Response.json({ authenticated: true }, { headers: { 'set-cookie': 'e2e_session=1; Path=/; HttpOnly; SameSite=Lax' } })
+    })
+    if (u.pathname === '/api/auth/session' && locked && !req.headers.get('cookie')?.includes('e2e_session=1')) {
+      return Response.json({ authenticated: false, auth: { policy: 'loopback-browser', bootstrapMethods: ['one-time-token'] } }, { headers: CORS })
     }
     if (u.pathname === '/api/auth/session') {
       return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(activity === 'branch' ? ['source-control:write'] : []), ...(reads ? ['filesystem:read'] : [])], auth: { policy: 'local', bootstrapMethods: [] } }, { headers: CORS })

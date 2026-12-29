@@ -26,16 +26,16 @@ pub fn read_parts(raw: str) -> PaperParts {
 }
 
 pub fn read_paper(kind: str, p: PaperParts) -> Paper {
-    match kind { "docx" => read_word(p), "xlsx" => read_book(p), "pptx" => read_deck(p), "odt" | "odp" | "ods" => read_open(kind, p), "epub" => read_epub(p), _ => Paper.bad("preview-failed") }
+    match kind { "docx" | "docm" => read_word(p), "xlsx" | "xlsm" => read_book(p), "pptx" | "pptm" => read_deck(p), "odt" | "odp" | "ods" => read_open(kind, p), "epub" => read_epub(p), _ => Paper.bad("preview-failed") }
 }
 
 // Text that is put together paragraph by paragraph
 
-priv struct Quill { out: std.bytes.Bytes, line: std.bytes.Bytes, form: str, list: str, bold: bool, slant: bool, under: bool, gone: bool, up: bool, down: bool, link: str }
+priv struct Quill { out: std.bytes.Bytes, line: std.bytes.Bytes, form: str, list: str, bold: bool, slant: bool, under: bool, gone: bool, up: bool, down: bool, caps: bool, link: str }
 
-priv fn Quill.new() -> Quill { Quill { out: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), form: "p", list: "", bold: false, slant: false, under: false, gone: false, up: false, down: false, link: "" } }
+priv fn Quill.new() -> Quill { Quill { out: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), form: "p", list: "", bold: false, slant: false, under: false, gone: false, up: false, down: false, caps: false, link: "" } }
 
-priv fn Quill.plain(mut k: Quill) { k.bold = false; k.slant = false; k.under = false; k.gone = false; k.up = false; k.down = false }
+priv fn Quill.plain(mut k: Quill) { k.bold = false; k.slant = false; k.under = false; k.gone = false; k.up = false; k.down = false; k.caps = false }
 
 priv fn Quill.say(mut k: Quill, t: str) {
     if t.is_empty() { return }
@@ -47,9 +47,10 @@ priv fn Quill.say(mut k: Quill, t: str) {
     if k.gone { marks.push("s") }
     if k.up { marks.push("sup") }
     if k.down { marks.push("sub") }
-    for m in marks { k.line.push_str(if m == "a" { "<a href=\"${esc(k.link)}\" target=\"_blank\" rel=\"noopener noreferrer\">" } else if m == "u" { "<span class=\"underline\">" } else { "<$m>" }) }
+    if k.caps { marks.push("caps") }
+    for m in marks { k.line.push_str(if m == "a" { "<a href=\"${esc(k.link)}\" target=\"_blank\" rel=\"noopener noreferrer\">" } else if m == "u" { "<span class=\"underline\">" } else if m == "caps" { "<span class=\"uppercase\">" } else { "<$m>" }) }
     k.line.push_str(esc(t))
-    for i in 0..marks.len() { let m = marks[marks.len() - 1 - i].clone(); k.line.push_str(if m == "u" { "</span>" } else { "</$m>" }) }
+    for i in 0..marks.len() { let m = marks[marks.len() - 1 - i].clone(); k.line.push_str(if m == "u" || m == "caps" { "</span>" } else { "</$m>" }) }
 }
 
 /// Ends a paragraph. Items of one list stay together. `form` is `p`, `h1`…`h6`, or `ul 0`, `ol 1` for items by depth.
@@ -520,14 +521,14 @@ pub fn book_page(raw: str, folder: str, pics: Map<str, str>) -> (str, str) {
 
 // Rich text
 
-priv const RTF_ASIDE: str = " fonttbl colortbl stylesheet info pict header footer headerl headerr footerl footerr themedata datastore listtable listoverridetable generator xmlnstbl latentstyles object fldinst rsidtbl mmathPr filetbl revtbl expandedcolortbl listtext pntext shppict nonshppict "
+priv const RTF_ASIDE: str = " fonttbl colortbl stylesheet info pict header footer headerl headerr footerl footerr themedata datastore listtable listoverridetable generator xmlnstbl latentstyles object fldinst rsidtbl mmathPr filetbl revtbl expandedcolortbl listtext pntext shppict nonshppict shprslt sp "
 
 /// Letters of Windows' western code page that Unicode puts elsewhere.
 priv const WIN: str = "€?‚ƒ„…†‡ˆ‰Š‹Œ?Ž??‘’“”•–—˜™š›œ?žŸ"
 
 priv fn win_letter(v: u32) -> str { let k: u32 = 128u32; for c in WIN.chars() { if k == v { return std.text.from_scalar(c) }; k += 1u32 }; std.text.from_scalar(v) }
 
-priv struct Rich { bold: bool, slant: bool, under: bool, gone: bool, aside: bool, skip: u64 }
+priv struct Rich { bold: bool, slant: bool, under: bool, gone: bool, caps: bool, aside: bool, skip: u64 }
 
 /// Words that only dress a field's text.
 priv const RTF_DRESS: str = " b i f ab ai af fs afs cs fcs cb cf uc strike up dn super sub nosupersub plain kerning expnd expndtw charscalex highlight noproof rtlch ltrch loch hich dbch rsid insrsid charrsid delrsid "
@@ -615,10 +616,24 @@ priv fn Quill.ruby(mut k: Quill, base: str, over: str) {
 /// Where the letter after the one at `i` starts.
 priv fn next_letter(t: str, i: u64) -> u64 { let n = i + 1; while n < t.len() && !t.is_char_boundary(n) { n += 1 }; n }
 
+/// Whether a group that may be passed over holds text all the same: a shape's text box, one from before Word 97, and a run with a style of its own.
+priv fn rtf_kept(t: str, from: u64) -> bool {
+    let i = from
+    while i < t.len() && (t.byte(i) == '\r' || t.byte(i) == '\n') { i += 1 }
+    for word in ["\\shpinst", "\\do", "\\cs"] {
+        let e = i + word.len()
+        if e >= t.len() || some_of(t, i, e) != word { continue }
+        let c = t.byte(e)
+        if word == "\\cs" { return (c >= '0' && c <= '9') || c == '-' }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return true }
+    }
+    false
+}
+
 pub fn read_rtf(t: str) -> Paper {
     if !t.starts_with("{\\rtf") { return Paper.bad("rtf-invalid") }
     let k = Quill.new()
-    let now = Rich { bold: false, slant: false, under: false, gone: false, aside: false, skip: 1 }
+    let now = Rich { bold: false, slant: false, under: false, gone: false, caps: false, aside: false, skip: 1 }
     let held: Vec<Rich> = []
     let text = ""
     let (n, i): (u64, u64) = (t.len(), 0)
@@ -629,7 +644,7 @@ pub fn read_rtf(t: str) -> Paper {
         if c == '\r' || c == '\n' { i += 1; continue }
         if c == '{' || c == '}' {
             if !text.is_empty() { k.wear(now); k.say(text); text = "" }
-            if c == '{' { held.push(Rich { bold: now.bold, slant: now.slant, under: now.under, gone: now.gone, aside: now.aside, skip: now.skip }) } else { now = held.pop() ?? break }
+            if c == '{' { held.push(Rich { bold: now.bold, slant: now.slant, under: now.under, gone: now.gone, caps: now.caps, aside: now.aside, skip: now.skip }) } else { now = held.pop() ?? break }
             i += 1
             continue
         }
@@ -655,7 +670,7 @@ pub fn read_rtf(t: str) -> Paper {
         }
         if !((d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')) {
             i = next_letter(t, i + 1)
-            if d == '*' { now.aside = true; continue }
+            if d == '*' { if !rtf_kept(t, i) { now.aside = true }; continue }
             if now.aside { continue }
             if d == '~' { text.push("\u{A0}") } else if d == '_' || d == '-' { if d == '_' { text.push("-") } } else if d == '\n' || d == '\r' { k.wear(now); k.say(text); text = ""; k.end() } else { text.push(t[at..i]) }
             continue
@@ -676,7 +691,7 @@ pub fn read_rtf(t: str) -> Paper {
         if now.aside { continue }
         if word == "u" { let v = if arg < 0 { arg + 65536 } else { arg }; if v > 31 && (v < 55296 || v > 57343) { text.push(std.text.from_scalar(v.to_u32())) }; left = now.skip; continue }
         let flag = !given || arg != 0
-        let ends = match word { "b" | "i" | "ul" | "ulnone" | "strike" | "plain" | "par" | "pard" | "sect" | "page" | "cell" | "row" | "trowd" | "line" => true, _ => false }
+        let ends = match word { "b" | "i" | "ul" | "ulnone" | "strike" | "caps" | "plain" | "par" | "pard" | "sect" | "page" | "cell" | "row" | "trowd" | "line" => true, _ => false }
         if ends && !text.is_empty() { k.wear(now); k.say(text); text = "" }
         match word {
             "b" => { now.bold = flag },
@@ -684,7 +699,8 @@ pub fn read_rtf(t: str) -> Paper {
             "ul" => { now.under = flag },
             "ulnone" => { now.under = false },
             "strike" => { now.gone = flag },
-            "plain" => { now.bold = false; now.slant = false; now.under = false; now.gone = false },
+            "caps" => { now.caps = flag },
+            "plain" => { now.bold = false; now.slant = false; now.under = false; now.gone = false; now.caps = false },
             "trowd" => { if !rows { k.raw("<table><tbody>"); rows = true }; if !cells { k.raw("<tr><td>"); cells = true } },
             "cell" => k.raw("</td><td>"),
             "row" => { k.raw("</td></tr>"); cells = false },
@@ -707,7 +723,7 @@ pub fn read_rtf(t: str) -> Paper {
     out
 }
 
-priv fn Quill.wear(mut k: Quill, r: Rich) { k.bold = r.bold; k.slant = r.slant; k.under = r.under; k.gone = r.gone }
+priv fn Quill.wear(mut k: Quill, r: Rich) { k.bold = r.bold; k.slant = r.slant; k.under = r.under; k.gone = r.gone; k.caps = r.caps }
 
 // Notebooks
 
@@ -781,11 +797,17 @@ pub fn read_notebook(t: str) -> Paper {
             let done = false
             for mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] { let b = raw_field(data, mime).replace("\n", ""); if !done && !b.is_empty() && !b.contains("\"") { cell.outs.push(NoteBit { kind: "image", text: "data:$mime;base64,$b" }); done = true } }
             if done { continue }
+            let plain = raw_field(data, "text/plain")
+            let saved = plain.trim() == "<IPython.core.display.JSON object>"
             let html = raw_field(data, "text/html")
             if !html.is_empty() { cell.outs.push(NoteBit { kind: "html", text: html }); continue }
             let md = raw_field(data, "text/markdown")
             if !md.is_empty() { cell.outs.push(NoteBit { kind: "markdown", text: md }); continue }
-            let said = raw_field(data, "text/plain")
+            // What was only saved as data or as a formula, or stands behind the name of its object.
+            let said = if saved { json_at(data, "application/json") } else { plain.clone() }
+            if said.is_empty() { said = plain }
+            if said.trim().is_empty() { said = raw_field(data, "text/latex") }
+            if said.trim().is_empty() { said = json_at(data, "application/json") }
             if !said.is_empty() { cell.outs.push(NoteBit { kind: "text", text: said }) }
         }
         for i in 0..cell.outs.len() { if cell.outs[i].kind == "text" { let said = no_ansi(cell.outs[i].text); cell.outs[i].text = said } }

@@ -1,6 +1,6 @@
 // Which page the address asks for in place of the app: /pair, /guest, /approve-agent, /connect-agent.
 // src/front.blood draws it. T3 Code writes the page as a path in a browser and after "#/" in the desktop app; both are read.
-import { proof } from './link.js'
+import { ask, proof } from './link.js'
 import * as acct from './account.js'
 
 const PAGES = ['pair', 'guest', 'approve-agent', 'connect-agent']
@@ -80,6 +80,12 @@ async function pairing() {
 
 // The address keeps no code once it was sent.
 const bare = () => { url.hash = ''; url.searchParams.delete('token'); history.replaceState(null, '', inHash ? '#/pair' : url.pathname + url.search) }
+// The machine that serves this page keeps the sign-in in a cookie, which its home page and socket look for. A token of this device's own would leave them locked out with the code used up.
+async function signIn(credential) {
+  const until = Date.now() + 15000, o = { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential }) }
+  for (;;) try { await ask('own', new URL('/api/auth/browser-session', location.origin).href, o); break } catch (e) { if (![502, 503, 504].includes(e.status) || Date.now() > until) throw e; await new Promise(r => setTimeout(r, 500)) }
+  if (!(await session())?.authenticated) throw Error('Timed out waiting for authenticated session after bootstrap.')
+}
 async function session() { try { const r = await fetch(new URL('/api/auth/session', location.origin), { credentials: 'include' }); return r.ok ? await r.json() : null } catch { return null } }
 
 // ── Agent OAuth transport (/connect-agent & /approve-agent) ──
@@ -323,7 +329,7 @@ export async function open({ pair, extra }) {
     const hosted = url.searchParams.get('host')?.trim(), used = token
     if (hosted && !used && last) return say('pair-wrong', '', 'This one-time pairing token was already submitted. Request a new pairing link.')
     bare(); last = used
-    try { await pair(hosted ? { host: hosted, code: used } : { host: location.origin, code: text }); token = ''; say('pair-done') } catch (e) { say('pair-wrong', '', JSON.stringify(e.why ?? { detail: e.message ?? String(e) })) }
+    try { await (hosted ? pair({ host: hosted, code: used }) : signIn(text)); token = ''; say('pair-done') } catch (e) { say('pair-wrong', '', JSON.stringify(e.why ?? { detail: e.message ?? String(e) })) }
   }
   Object.assign(extra, { 'front-home': () => home(), 'front-reload': () => location.reload(), 'front-pair': go })
   if (url.searchParams.get('host') || url.searchParams.has('label')) return

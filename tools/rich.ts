@@ -14,7 +14,7 @@ const stand: Record<string, string> = {
 // The packages that end up in the file, for their licence texts.
 const packs = new Set<string>(), fs = require("fs")
 const made = await Bun.build({ entrypoints: [import.meta.dir + "/rich.src.ts"], target: "browser", format: "esm", minify: true, plugins: [{ name: "t3", setup(b) {
-  b.onResolve({ filter: /^@t3tools\/contracts$/ }, () => ({ path: "contracts", namespace: "stand" }))
+  b.onResolve({ filter: /^@t3tools\/contracts(\/.*)?$/ }, () => ({ path: "contracts", namespace: "stand" }))
   b.onResolve({ filter: /(assistantCitations|threadLinks|secret-request|modelSearch|shared\/markdownMath|\.\/markdownMath)(\.ts)?$/ }, a => a.importer.includes("composerEditor") && a.path.includes("markdownMath") ? undefined : { path: a.path.includes("secret-request") ? "secretRequest" : a.path.replace(/.*\/|\.ts$/g, ""), namespace: "stand" })
   b.onLoad({ filter: /node_modules/ }, a => { packs.add(/^.*\/node_modules\/(?:@[^/]+\/)?[^/]+/.exec(a.path)![0]); return undefined })
   b.onLoad({ filter: /.*/, namespace: "stand" }, a => ({ contents: stand[a.path], loader: "js" }))

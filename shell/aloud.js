@@ -85,22 +85,24 @@ const apple = /AppleWebKit\//.test(navigator.userAgent) && !/Chrome\/|Chromium\/
 const worded = new Set()
 // Where each sentence ends, after the space that follows it. The last end is the end of the text.
 const stops = t => { const out = []; for (const m of t.matchAll(START)) { const e = m.index + m[0].length; if (e < t.length && t.slice(out.at(-1) ?? 0, e).trim()) out.push(e) } return [...out, t.length] }
+// On Linux Chromium stays silent after a pause, or skips the rest. There a pause ends the speech, and playing starts again at the word it was at.
+const mute = /Linux(?!; Android)/.test(navigator.userAgent)
 const device = (text, set) => {
   if (!('speechSynthesis' in window)) throw Error('System voices are not available in this browser.')
   const heard = new Set(), who = JSON.stringify([set.voice, set.language]), voice = speechSynthesis.getVoices().find(v => v.voiceURI === set.voice) ?? null
   // Chrome drops the events of what nothing holds on to, so every piece is kept.
-  const kept = []; let ok, no, on = false, spot = 0, sent = 0, over = false; const done = new Promise((a, b) => { ok = a; no = b })
+  const kept = []; let ok, no, on = false, spot = 0, sent = 0, over = false, turn = 0; const done = new Promise((a, b) => { ok = a; no = b })
   // Not every voice says which word it is at. Until this one has, it gets a sentence at a time: the ones it finished tell where it is.
   const ends = worded.has(who) ? [text.length] : stops(text)
   const say = to => {
-    const from = sent, u = new SpeechSynthesisUtterance(text.slice(from, to)); sent = to
+    const from = sent, mine = turn, u = new SpeechSynthesisUtterance(text.slice(from, to)); sent = to
     u.rate = apple && set.speed > 1 ? 1 + (Math.min(set.speed, 4) - 1) / 3 : set.speed; if (set.language && set.language !== 'auto') u.lang = set.language; u.voice = voice
-    u.onend = () => { if (over) return; spot = to; if (to === text.length) ok(); else if (sent === to) for (const e of ends.slice(1)) say(e) }
-    u.onerror = () => { if (!over) no(Error('The system voice could not read this response.')) }
-    u.onboundary = e => { if (over || e.name !== 'word') return; worded.add(who); spot = from + e.charIndex; const w = wordAt(text, spot); for (const f of heard) f(w); if (sent < text.length) say(text.length) }
+    u.onend = () => { if (over || mine !== turn) return; spot = to; if (to === text.length) ok(); else if (sent === to) for (const e of ends) if (e > to) say(e) }
+    u.onerror = () => { if (!over && mine === turn) no(Error('The system voice could not read this response.')) }
+    u.onboundary = e => { if (over || mine !== turn || e.name !== 'word') return; worded.add(who); spot = from + e.charIndex; const w = wordAt(text, spot); for (const f of heard) f(w); if (sent < text.length) say(text.length) }
     kept.push(u); speechSynthesis.speak(u)
   }
-  return { play: async () => { speechSynthesis.resume(); if (!on) { on = true; say(ends[0]) } }, pause: () => speechSynthesis.pause(), stop: () => { over = true; speechSynthesis.cancel(); kept.length = 0; ok() }, done, spot: () => wordAt(text, spot).start, words: f => { heard.add(f) } }
+  return { play: async () => { speechSynthesis.resume(); if (!on) { on = true; say(ends.find(e => e > sent) ?? text.length) } }, pause: () => { if (!mute) return speechSynthesis.pause(); turn += 1; speechSynthesis.cancel(); kept.length = 0; sent = wordAt(text, spot).start; on = false }, stop: () => { over = true; speechSynthesis.cancel(); kept.length = 0; ok() }, done, spot: () => wordAt(text, spot).start, words: f => { heard.add(f) } }
 }
 const WHY = { 'missing-key': n => `Add your ${n} API key in Settings → Voice.`, 'unreadable-key': n => `Unlock the API key vault on the selected environment. No text was sent to ${n}.`, 'key-changed': n => `The ${n} API key changed. Start reading again.`, 'rejected-key': n => `${n} rejected the API key. Check its permissions and billing.`, 'rate-limit': n => `${n} reached a usage limit. Try again later.`, 'model-unavailable': n => `Choose an available ${n} speech model in Settings → Voice.`, 'missing-model': () => 'Download a local speech model in Settings → Voice.', unavailable: n => `${n} could not generate speech. Try again later.` }
 const NAMES = { local: 'Local model', xai: 'Grok TTS', openrouter: 'OpenRouter', elevenlabs: 'ElevenLabs' }, lost = 'Connect to the read-aloud environment selected in Settings → Voice.'
