@@ -79,9 +79,9 @@ const countOcc = (text, needle) => {
   return n
 }
 extra['cite-new'] = v => {
-  const { raw, chip, box: html } = JSON.parse(v), from = html && picked, d = draft(); if (!d?.pen) return
+  const { raw, chip, box: html } = JSON.parse(v), from = html && (extra.citeFrom ?? picked), d = draft(); if (!d?.pen) return
   // The large window of a page keeps the focus until it is gone.
-  if (!html && find('[data-page-big]')) return void requestAnimationFrame(() => extra['cite-new'](v))
+  if (find('[data-page-big]')) return void requestAnimationFrame(() => extra['cite-new'](v))
   getSelection().removeAllRanges(); done()
   d.focus({ preventScroll: true })
   const cur = d.pen.said(), { start, end } = d.pen.range(), replaced = cur.slice(start, end)
@@ -117,12 +117,14 @@ function parts(asks = false) {
   for (const e of box.el.querySelectorAll('[data-when]')) e.hidden = !on[e.dataset.when], e.style.display = on[e.dataset.when] ? '' : 'none'
   box.el.querySelector('[data-cite=save]').disabled = long; box.text.toggleAttribute('aria-invalid', long); if (long) box.text.setAttribute('aria-invalid', 'true')
 }
+const TIES = CSS.supports?.('top', 'anchor(top)') ?? false, untie = () => { box?.tied?.style.removeProperty('anchor-name'); if (box) box.tied = null }
 // The box stands with its Save button under the click that asked for it, else beside the passage or the chip.
 function put() {
   if (!box) return; const { el, from, chip } = box, w = el.offsetWidth, h = el.offsetHeight, source = from?.source.isConnected && !box.away ? from.source : null
   let x, y, up = true, dx = 0, dy = 4
+  untie(); let tie = ''
   if (source) {
-    const b = source.getBoundingClientRect(), p = pane()?.getBoundingClientRect()
+    const b = source.getBoundingClientRect(), p = pane()?.getBoundingClientRect(); tie = `anchor(top, ${b.top}px) - ${b.top}px`
     if (from.click) {
       x = b.left + from.click.x; y = b.top + from.click.y; const s = el.querySelector('[data-citation-save]').getBoundingClientRect(), o = el.getBoundingClientRect(); dx = o.right - s.left - s.width / 2; dy = -(o.bottom - s.top - s.height / 2)
       if (x + dx > innerWidth - 8 || x + dx - w < 8) dy = 4
@@ -130,12 +132,15 @@ function put() {
     if (p && (y <= p.top || y >= p.bottom)) { box.away = true; return put() }
   } else { const r = (chip.querySelector('[data-citation-comment-trigger]') ?? chip).getBoundingClientRect(); x = r.right; y = r.top; if (r.top - h - 4 < 5) { up = false; y = r.bottom } }
   let top = up ? y - dy - h : y + 4; if (up && top < 5) top = y + 4; if (!up && top + h > innerHeight - 5) top = y - h - 24
-  el.style.left = Math.min(Math.max(5, x + dx - w), innerWidth - 5 - w) + 'px'; el.style.top = Math.max(5, Math.min(top, innerHeight - 5 - h)) + 'px'
+  el.style.left = Math.min(Math.max(5, x + dx - w), innerWidth - 5 - w) + 'px'; top = Math.max(5, Math.min(top, innerHeight - 5 - h)) + 'px'
+  // A scroll is on the screen before a script hears of it: until then the box moves with the passage by itself.
+  if (tie && TIES) { box.tied = source; source.style.setProperty('anchor-name', '--cite-source'); el.style.setProperty('position-anchor', '--cite-source') }
+  el.style.top = tie && TIES ? `calc(${tie} + ${top})` : top
 }
 document.addEventListener('scroll', () => put(), true); addEventListener('resize', () => put())
 const NOTE = 't3-assistant-citation-comment'
-function ink(from) { if (typeof Highlight === 'undefined' || !CSS.highlights) return; if (!from.source.contains(from.range.startContainer) || from.range.collapsed) { const r = clip?.range(from.source, from.selector); if (!r) return; from.range = r } CSS.highlights.set(NOTE, new Highlight(from.range)); document.body.setAttribute('data-citation-comment-highlights', '') }
-function close() { if (!box) return; later(() => { if (!box) app.event('talk-cite-shut') }); box.el.remove(); box = null; CSS.highlights?.delete(NOTE); document.body.removeAttribute('data-citation-comment-highlights') }
+function ink(from) { if (from.page || typeof Highlight === 'undefined' || !CSS.highlights) return; if (!from.source.contains(from.range.startContainer) || from.range.collapsed) { const r = clip?.range(from.source, from.selector); if (!r) return; from.range = r } CSS.highlights.set(NOTE, new Highlight(from.range)); document.body.setAttribute('data-citation-comment-highlights', '') }
+function close() { if (!box) return; later(() => { if (!box) app.event('talk-cite-shut') }); untie(); box.el.remove(); box = null; CSS.highlights?.delete(NOTE); document.body.removeAttribute('data-citation-comment-highlights') }
 const rest = () => draft()?.focus({ preventScroll: true })
 const chipRangeOf = (d, chip, raw) => {
   const direct = chip && d.pen?.chipRange?.(chip)

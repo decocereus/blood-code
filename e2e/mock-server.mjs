@@ -44,6 +44,8 @@ let widgets = [
 
 const NOW = '2026-12-24T04:00:00.000Z'
 const THREAD_MAIN = 'e2e-thread-main'
+// Every file of the project.
+const EIGHT = [1, 2, 3, 4, 5, 6, 7, 8].map(n => 'line ' + n).join('\n') + '\n'
 const THREAD_SUB = 'thread:delegated-task:command%3Amcp%3Ae2e-subagent'
 const MSG_ASSIST_ID = 'item-assist-1'
 
@@ -98,7 +100,7 @@ function sayList(ws, id, ask) {
   sendJson(ws, chunk(id, [{ kind: 'snapshot', resolvedRepositoryIdentityRoots: [], snapshot: { projects: l.projects, threads: [], snapshotSequence: l.seq, eventLogId: l.run } }]))
 }
 // Methods that get no answer, as when the connection goes while one is on its way.
-let mute = [], reads = false
+let mute = [], reads = false, writes = false
 // While the list is held back, nothing behind it on that socket arrives either, as on a slow line.
 let hold = false
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z', ...(busy ? { status: 'running', activeRunId: `run-crowd-${i}`, latestRunStartedAt: new Date(Date.now() - 90000 * (i + 1)).toISOString() } : {}) }))
@@ -234,11 +236,13 @@ const server = Bun.serve({
       else { ledger ??= { projects: [...PROJECTS], threads: [...THREADS, ...crowdThreads()], seq: 7, run: 'log-1', log: [], as: '' }; for (const e of o.changes ?? []) change(e); if (o.as !== undefined) ledger.as = o.as; if (o.run) { ledger.run = o.run; ledger.log = [] } }
       return Response.json({ ok: true, seq: ledger?.seq })
     })
+    // Tells every list that is open what changed.
+    if (u.pathname === '/e2e/tell' && req.method === 'POST') return req.json().then(changes => { for (const ws of sockets) if (ws.data.shellId) sendJson(ws, chunk(ws.data.shellId, changes)); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
     // The sockets that are open now stay open and nothing answers on them any more, as when the line died.
     if (u.pathname === '/e2e/hold' && req.method === 'POST') { hold = u.searchParams.get('is') === '1'; if (!hold) for (const ws of sockets) { const had = ws.data.held ?? []; ws.data.held = null; for (const o of had) sendJson(ws, o) } return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/deaf' && req.method === 'POST') { for (const ws of sockets) ws.data.deaf = true; return Response.json({ ok: true }) }
-    if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; writes = reads && u.searchParams.get('write') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/scene' && req.method === 'POST') { const is = u.searchParams.get('is') ?? ''; if (is && !SCENES[is]) return new Response(null, { status: 400 }); scene = is; return Response.json({ ok: true }) }
@@ -275,7 +279,7 @@ const server = Bun.serve({
       return Response.json({ authenticated: false, auth: { policy: 'loopback-browser', bootstrapMethods: ['one-time-token'] } }, { headers: CORS })
     }
     if (u.pathname === '/api/auth/session') {
-      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(activity === 'branch' ? ['source-control:write'] : []), ...(reads ? ['filesystem:read'] : [])], auth: { policy: 'local', bootstrapMethods: [] } }, { headers: CORS })
+      return Response.json({ authenticated: true, role: 'owner', scopes: ['orchestration:read', 'orchestration:operate', 'terminal:operate', ...(activity === 'branch' ? ['source-control:write'] : []), ...(reads ? ['filesystem:read'] : []), ...(writes ? ['filesystem:write'] : [])], auth: { policy: 'local', bootstrapMethods: [] } }, { headers: CORS })
     }
     if (u.pathname === '/oauth/mcp/approval' && req.method === 'POST') {
       return Response.json({ status: 'ready', clientName: 'E2E MCP Client', redirectHost: '127.0.0.1:4444', scopes: ['orchestration:read'], csrfToken: 'csrf-e2e-1' })
@@ -446,6 +450,12 @@ const server = Bun.serve({
           return
         case 'issues.templates':
           sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
+          return
+        case 'projects.readFile':
+          sendJson(ws, okExit(id, { relativePath: payload.relativePath, contents: EIGHT, byteLength: EIGHT.length, truncated: false }))
+          return
+        case 'projects.writeFile':
+          sendJson(ws, okExit(id, { relativePath: payload.relativePath }))
           return
         // A picture of the project is one that the page itself carries.
         case 'assets.createUrl':

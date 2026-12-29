@@ -87,7 +87,10 @@ async function words(m) {
 }
 async function finish(m) {
   if (!m.pcm.length && !m.talk) return bad(m, wrong('finish-failed', 'retry', 'Could not finish voice recording.'))
-  if (m.raw) { ear = null; take([new File([wav(m.pcm)], `recording-${Date.now()}.wav`, { type: 'audio/wav' })]); return app.event('menus-mic-kept') }
+  if (m.raw) {
+    // It goes to the draft it was spoken in, which may not be in front any more.
+    const key = crypto.randomUUID(); ear = null; app.event('menus-mic-store', key); take([new File([wav(m.pcm)], `recording-${Date.now()}.wav`, { type: 'audio/wav' })], key); app.event('comp-prep-off', key); return app.event('menus-mic-kept')
+  }
   try { await m.ready } catch (e) { return bad(m, e) } if (ear !== m) return
   let text; try { text = m.talk ? await m.talk.finish() : await words(m) } catch (e) { if (ear === m) { if (m.talk) return bad(m, wrong('transcription-failed', 'retry', 'Could not transcribe this recording.')); kept = m; bad(m, wrong('transcription-failed', 'retry', e.detail || LOST)) } return }
   if (ear !== m) return

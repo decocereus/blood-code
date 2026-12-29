@@ -1883,6 +1883,9 @@ const SUITES = {
       await drag(RAIL, 0, 0, null, 2); await click('[data-right-panel-toggle]'); await want('panel opens', `!!document.querySelector('${EDGE}')?.checkVisibility()`)
       await want('its edge is 8px', `(() => { const e = document.querySelector('${EDGE}'), r = e.getBoundingClientRect(); return r.width === 8 && [1, 4, 7].every(x => e.contains(document.elementFromPoint(r.x + x, 450)) && e.contains(document.elementFromPoint(r.x + x, 20))) })()`)
       const was = await wideOf(PANEL); await drag(EDGE, -90); const now = await wideOf(PANEL); if (now !== was + 90) bad.push(`panel ${was} to ${now}`)
+      // A narrow window takes from it. With the room back it has its first width, not the wider one that was chosen.
+      const at = w => `Math.round(document.querySelector('${PANEL}').getBoundingClientRect().width) === ${w}`
+      await size(1000); await want('the panel leaves the page 360 at 1000', at(1000 - 256 - 360)); await size(1440); await want('the panel has its first width again', at(was)); await drag(EDGE, -90); await want('and can be widened', at(now))
       await load(); await want('panel after a reload', `Math.round(document.querySelector('${PANEL}')?.getBoundingClientRect().width) === ${now}`); await click('[data-right-panel-toggle]')
       // The terminal drawer.
       const DRAWER = '[data-drag=panel-drawer]', tall = () => cdp.eval(`Math.round(document.querySelector('${DRAWER}').parentElement.getBoundingClientRect().height)`)
@@ -1891,6 +1894,40 @@ const SUITES = {
       await load(); await want('drawer after a reload', `Math.round(document.querySelector('${DRAWER}')?.parentElement.getBoundingClientRect().height) === ${high}`)
       return {ok:!bad.length, bad, panel:[was, now], drawer:[low, high]}
     } finally { await cdp.eval(`['${KEY}', 'blood:sidebar', 'blood:panel'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await post(baseUrl + '/e2e/crowd?n=0'); await size(1440) }
+  },
+
+  // What the reader is at stays with what it is about: a name being typed, a comment on lines of a file, and the box beside a quote.
+  async staysPut(cdp, baseUrl) {
+    const {click, waitFor, press, tap, loaded} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }, tell = changes => post(baseUrl + '/e2e/tell', changes)
+    const url = baseUrl + '/env-e2e-local/e2e-thread-main', pen = `document.querySelector('[data-input=draft]')?.pen`, at = '2026-12-24T04:00:00.000Z', FIELD = '[data-slot=sidebar] input[data-input=menus-title]'
+    const thread = (n, more) => ({kind:'thread.updated', thread:{id:'put' + n, projectId:'proj-alpha', title:'Boat ' + n, providerInstanceId:'claudeAgent', modelSelection:{instanceId:'claudeAgent', model:'claude-opus-5-6'}, runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, createdAt:at, updatedAt:at, status:'completed', ...more}})
+    const middle = q => cdp.eval(`(() => { const r = (${q}).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2, r.y] })()`), rows = () => cdp.eval(`[...document.querySelectorAll('[data-slot=sidebar] [data-r^="side:put"]')].map(e => e.dataset.r.slice(5)).join(' ')`)
+    try {
+      await post(baseUrl + '/e2e/reads?is=1&write=1'); await cdp.goto(url); if (!await waitFor(`!!${pen}`)) throw Error('No page')
+      for (const f of ['menus.js', 'panel.js']) await loaded(f)
+      // The thread settles and starts to work while its name is typed.
+      await tell([1, 2, 3].map(n => thread(n))); if (!await waitFor(`document.querySelectorAll('[data-slot=sidebar] [data-r^="side:put"]').length === 3`)) throw Error('No rows')
+      await pause(650) // A row takes no press in the half second after it moved (shell/menus_drag.js).
+      const was = await rows(), id = was.split(' ')[1], n = +id.slice(3), [x, y] = await middle(`document.querySelector('[data-slot=sidebar] [data-act=open][data-id="${id}"]')`)
+      await tap(x, y, 'right'); await want('the menu', `!!document.querySelector('[data-r=layer] [data-id^="rename"]')`); await click('[data-r=layer] [data-id^="rename"]'); if (!await waitFor(`document.activeElement?.matches('${FIELD}')`)) throw Error('No field for the name')
+      await cdp.eval(`document.activeElement.select()`); await cdp.send('Input.insertText', {text:'Sail '})
+      for (const [name, more] of [['works', {status:'running', activeRunId:'r', latestRunStartedAt:at, latestRunRequestedAt:at}], ['settles', {settledOverride:'settled', settledAt:at}], ['is pinned', {pinnedAt:at}]]) {
+        await tell([thread(n, more)]); await pause(120); await cdp.send('Input.insertText', {text:name[0]})
+        if (await rows() !== was || !await cdp.eval(`document.activeElement?.matches('${FIELD}')`)) bad.push('the name while the thread ' + name)
+      }
+      await want('the words typed', `document.querySelector('${FIELD}')?.value === 'Sail wsi'`); await cdp.screenshot('stays-name')
+      await press('Escape'); await want('the row moves after', `!document.querySelector('${FIELD}') && [...document.querySelectorAll('[data-slot=sidebar] [data-r^="side:put"]')].map(e => e.dataset.r.slice(5)).join(' ') !== '${was}'`)
+      // A comment on line 3 of a file, and then a line more above it, and that taken back.
+      const said = `(${pen}?.said() ?? '')`, code = `[...document.querySelectorAll('[data-watch=panel-file] diffs-container')].at(-1)?.shadowRoot`, num = k => `${code}?.querySelector('[data-gutter] > [data-column-number="${k}"]')`
+      await cdp.eval(`bloodCode.event('panel-tab', 'file:notes.txt', '')`); if (!await waitFor(`!!${num(3)}`)) throw Error('No file')
+      const three = await middle(num(3)); await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:three[0], y:three[1]}); await pause(80); await tap(three[0], three[1])
+      if (!await waitFor(`document.activeElement?.matches('[data-input=panel-note-text]')`)) { const plus = await cdp.eval(`(() => { const r = document.querySelector('[data-watch=panel-file] [data-utility-button]')?.getBoundingClientRect(); return r && [r.x + r.width / 2, r.y + r.height / 2] })()`); if (plus) await tap(...plus) }
+      if (!await waitFor(`document.activeElement?.matches('[data-input=panel-note-text]')`)) throw Error('No comment box')
+      await cdp.send('Input.insertText', {text:'Look here'}); await press('Enter', await modKey(cdp)); await want('the comment is in the message', `/line 3|L3/i.test(${said})`)
+      const one = await middle(num(1)); await tap(one[0] + 120, one[1]); await press('Enter'); await want('the comment moved with its line', `/line 4|L4/i.test(${said})`); await cdp.screenshot('stays-comment')
+      await cdp.eval(`document.execCommand('undo')`); await want('and back', `/line 3|L3/i.test(${said})`)
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, said: await cdp.eval(said), errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('stays-stop').catch(() => {}); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await post(baseUrl + '/e2e/reads'); await cdp.goto(url); await cdp.eval(`${pen} && ${pen}.edit(0, ${pen}.said().length, '')`).catch(() => {}) }
   },
 
   // A press on a picture in the Files panel opens it large, as T3 Code does; the size it has in the panel stays.

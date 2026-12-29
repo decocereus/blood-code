@@ -191,10 +191,10 @@ Object.assign(extra, {
     try { file.url = new URL(file.url, place ? pinned(place).http + '/' : location.href).href } catch { return said('fetch-failed') }
     Promise.resolve().then(() => bridge.copyFile(file)).then(how => said(how || 'clipboard-failed'), e => said(e?.message ?? ''))
   },
-  // `what`, the address and the name, each on its own line.
+  // `what`, the address and the name, each on its own line. "add 3" says which picture it is about.
   'media-deed': v => {
     const [what, rest] = cut(v), [u, name] = cut(rest), said = (ok, why) => setTimeout(() => { if (what === 'file') clearTimeout(slow); ok ? app.event('media-did', what, '1') : app.event('media-undone', what, why) })
-    let run; try { run = Promise.resolve((deeds[what] ?? (async (u, name) => save(name, await read(u))))(u, name)) } catch (e) { run = Promise.reject(e) }
+    let run; try { run = Promise.resolve((deeds[what.split(' ')[0]] ?? (async (u, name) => save(name, await read(u))))(u, name)) } catch (e) { run = Promise.reject(e) }
     run.then(() => said(true), e => said(false, e?.message ?? ''))
   },
 })
