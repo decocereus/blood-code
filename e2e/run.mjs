@@ -888,6 +888,31 @@ const SUITES = {
     } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { second.proc.kill(); await cdp.eval(`['blood:pairs', 'blood:unsent'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await list(null) }
   },
 
+  // In the desktop app, a link to this computer made while a thread of another machine is open: it has the addresses of this computer.
+  async linkHere(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], [own, far] = await Promise.all([['env-e2e-two', 'Second'], ['env-e2e-far', 'Far']].map(([id, label]) => startServer('mock-server.mjs', ['--dist', distDir, '--env-id', id, '--label', label, '--second'])))
+    const there = {id:'far-boat', projectId:'proj-alpha', title:'Boat far away', providerInstanceId:'claudeAgent', modelSelection:{instanceId:'claudeAgent', model:'claude-opus-5-6'}, runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:'2026-12-24T04:00:00.000Z', updatedAt:'2026-12-24T04:00:00.000Z', lastVisitedAt:'2026-12-24T04:00:00.000Z', archivedAt:null, settledAt:null}
+    const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-far', label:'Far', http:far.url, until:Date.now() + 1e9, token:'e2e'}]))})
+      const net = { mode:'local-only', endpointUrl:null, advertisedHost:null, tailscaleServeEnabled:false, tailscaleServePort:443 }
+      window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getHostEnvironmentId: async () => 'env-e2e-two', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${own.url}', wsBaseUrl: '${own.url.replace('http', 'ws')}', bootstrapToken: 'e2e' }],
+        getServerExposureState: async () => net, getAdvertisedEndpoints: async () => [], setServerExposureMode: async () => net, setTailscaleServeEnabled: async () => net }`)
+    try {
+      await post(far.url + '/e2e/list', {changes:[{kind:'thread.updated', thread:there}]})
+      await cdp.goto(baseUrl + '/'); await waitFor(`e2eSaid.some(s => s[0] === 'desk-near' && s[1] === 'env-e2e-two')`)
+      await click('[data-r="side:far-boat"] [data-act=open]')
+      // Now this computer is the one that is connected on the side.
+      if (!await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-two')`)) throw Error('The thread of the other machine did not open')
+      await cdp.eval(`bloodCode.event('page', 'settings/access', '')`); await click('[data-act=menu-share-at]'); await click('[data-act=share-at][data-id="env-e2e-two"]')
+      if (!await waitFor(`!!document.querySelector('[aria-label="Enable network access"][data-act=menu-mac-net]')`)) bad.push('no switch for the network')
+      await click('[data-act=menu-set-link]'); await click('[data-act=set-link-make]')
+      if (!await waitFor(`!!document.querySelector('[data-r=layer] [data-act=share-link]')`)) bad.push('no link')
+      if (!await waitFor(`!!document.querySelector('[data-r=layer] svg[aria-label^="Pairing link. Scan"]')`)) bad.push('no code to scan')
+      const said = await cdp.eval(`document.querySelector('[data-r=layer]').innerText`); await cdp.screenshot('link-here')
+      if (!said.includes('http://192.168.7.7:3773/pair#token=E2ECODE') || said.includes('reachable host')) bad.push(['link', said])
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+  },
+
   async existingGroups(cdp, baseUrl) {
     const {click, waitFor} = controls(cdp)
     const moves = async () => {
