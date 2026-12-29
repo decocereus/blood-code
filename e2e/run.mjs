@@ -923,7 +923,7 @@ const SUITES = {
       const said = await cdp.eval(`document.querySelector('[data-r=layer]').innerText`); await cdp.screenshot('link-here')
       if (!said.includes('http://192.168.7.7:3773/pair#token=E2ECODE') || said.includes('reachable host')) bad.push(['link', said])
       return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
-    } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:pairs')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+    } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("['blood:pairs', 'blood:machine'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
 
   async existingGroups(cdp, baseUrl) {
@@ -2146,7 +2146,7 @@ const SUITES = {
     const waitFor = (c, ms) => cdp.waitFor(c, ms).then(() => true, () => false), two = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), got = {}
     // `ms` is when the server is there, or a condition: once the program is loaded, the list of machines read before it is out of date.
     const visit = async (ms, far) => {
-      const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(${typeof ms === 'string' ? ms : `performance.now() >= ${ms}`} ? { bootstrapToken: 'e2e' } : {}) }] }`)
+      const deaf = await listen(cdp, `localStorage.removeItem('blood:machine'); localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(${typeof ms === 'string' ? ms : `performance.now() >= ${ms}`} ? { bootstrapToken: 'e2e' } : {}) }] }`)
       try {
         await cdp.goto(baseUrl + '/'); const said = n => `e2eSaid.some(s => s[0] === '${n}')`, box = "!!document.querySelector('[data-machines]')", asks = ms > 15000 && await waitFor(box, 20000)
         const up = await waitFor(`e2eSaid.some(s => s[0] === 'conn-up' && s[1] === 'env-e2e-two')`, 10000); await pause(300)
