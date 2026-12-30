@@ -21,9 +21,12 @@ const hang = () => {
   const r = b.getBoundingClientRect(), q = p.getBoundingClientRect(), under = r.bottom + 10, over = r.top - 10 - q.height
   p.style.left = between(r.right - q.width, 5, innerWidth - q.width - 5) + 'px'; p.style.top = between(under + q.height <= innerHeight - 5 || r.top < innerHeight - r.bottom ? under : over, 5, Math.max(5, innerHeight - q.height - 5)) + 'px'; p.style.visibility = ''
 }
-let open = null, from = null
+let open = null, from = null, opener = null, stood = false
+// What had the focus before the editor stood there gets it back, unless something else took it.
+document.addEventListener('focusin', e => { if (!panel() && e.target !== document.body) opener = e.target })
 new MutationObserver(all => {
   lay()
+  if (stood !== !!panel()) { stood = !stood; if (!stood && opener?.isConnected && (document.activeElement === document.body || !document.activeElement)) opener.focus({ preventScroll: true }) }
   // A colour changed elsewhere shows in its field, unless the reader is typing there.
   for (const f of room.querySelectorAll('[data-theme-field]')) if (f !== document.activeElement && f.value !== f.defaultValue) f.value = f.defaultValue
   for (const f of room.querySelectorAll('[data-tone-key][type=range]')) if (f.value !== f.defaultValue) f.value = f.defaultValue
@@ -63,6 +66,7 @@ const field = e => e.target.dataset?.themeField
 document.addEventListener('input', e => { const k = field(e); if (k) { app.event('theme-typed', k, e.target.value); if (k === 'css') caret(e.target) } })
 document.addEventListener('focusin', e => { const t = e.target.closest?.('[data-theme-touch]'); if (t && t.matches(':focus-visible,input')) app.event('theme-touch', t.dataset.themeTouch); if (field(e) === 'css') app.event('theme-css-keys', 'on') })
 document.addEventListener('focusout', e => { const k = field(e), t = e.target; if (!k) return; app.event('theme-left', k); setTimeout(() => { if (t.isConnected && t !== document.activeElement && t.value !== t.defaultValue) t.value = t.defaultValue }) })
+document.addEventListener('keydown', e => { const t = e.target; if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || field(e) !== 'hex') return; app.event('theme-enter', 'hex'); setTimeout(() => { if (t.isConnected) t.value = t.defaultValue }) })
 const caret = t => { const n = t.selectionDirection === 'backward' ? t.selectionStart : t.selectionEnd, rows = t.value.slice(0, n).split('\n'); app.event('theme-css-at', String(rows.length), String(rows.at(-1).length + 1)) }
 document.addEventListener('selectionchange', () => { const t = document.activeElement; if (t?.dataset?.themeField === 'css') caret(t) })
 // Inserted as if typed, so it can be undone.

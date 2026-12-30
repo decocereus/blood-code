@@ -91,7 +91,9 @@ let ghost; extra['drag-ghost'] = v => { if (!v) { ghost?.remove(); ghost = null;
 const trail = () => { if (ghost && on) ghost.style.transform = `translate(${on.x + 12}px, ${on.y + 12}px)` }
 const mark = (k, n) => { for (const e of document.querySelectorAll(`[${k}]`)) if (e !== n) e.removeAttribute(k); n?.setAttribute(k, k.endsWith('move-over') ? '' : 'true') }
 const outside = () => { const b = ul()?.getBoundingClientRect(); return b && (on.x < b.left || on.x > b.right) }, box = () => document.elementFromPoint(on.x, on.y)?.closest('[data-thread-context-drop]')
-const folder = () => { const f = document.elementFromPoint(on.x, on.y)?.closest('[data-act=fold-group][data-id^="folder:"]'), own = on.li.parentElement?.closest('li')?.querySelector('[data-id^="folder:"]'); return f && f !== own ? f : null }
+// A lifted pinned row lies between the pointer and the folder.
+const folder = () => { const f = on.into?.size && document.elementsFromPoint(on.x, on.y).map(e => e.closest('[data-act=fold-group][data-id^="folder:"]')).find(Boolean); return f && on.into.has(f.dataset.id) ? f : null }
+extra['drag-folders'] = v => { if (on) on.into = new Set(v.split('\n').filter(Boolean)) }
 const measure = () => {
   const l = ul(), top = l.getBoundingClientRect().top, v = view(l), scale = parseFloat(getComputedStyle(document.documentElement).fontSize) / 16
   const lines = rows(l).map(n => { const r = n.getBoundingClientRect(); return `${key(n)}\t${r.top - top}\t${r.height}` })
@@ -122,7 +124,7 @@ extra['drag-reach'] = v => on?.reach?.(v)
 const once = e => { e.stopPropagation(); removeEventListener('click', once, true) }
 addEventListener('pointerdown', () => removeEventListener('click', once, true), true)
 const step = () => {
-  const out = !!outside(), f = !out && !on.sorts ? folder() : null, v = view(ul())
+  const out = !!outside(), f = out ? null : folder(), v = view(ul())
   if (out !== on.out) {
     if (out) { app.event('menus-drag-out', '1', ''); roomy(ul()); for (const n of rows(ul())) { put(n, 0, true); n.style.visibility = '' } if (on.back && v) v.scrollTop = on.back.top }
     else { app.event('menus-drag-out', '', ''); roomy(ul(), true); if (on.back && v) v.scrollTop = on.back.top + on.back.label; if (on.sorts) measure() }
@@ -130,11 +132,13 @@ const step = () => {
   }
   mark('data-thread-context-over', out ? box() : null); mark('data-thread-move-over', f)
   if (!out && !on.sorts) { if (f) app.event('menus-drag-out', '1', ''); else app.event('menus-drag-out', '', '') }
-  trail(); if (!out && on.sorts) say()
+  trail(); if (out || !on.sorts) return
+  if (!!f !== !!on.rests) { on.rests = !!f; if (f) { app.event('menus-drag-rest', '', ''); for (const n of rows(ul())) put(n, 0, true) } }
+  if (!f) say()
 }
 /** At the edges of the list it scrolls the way the pointer went, faster further out. */
 const roll = t => {
-  if (!on?.live) return; requestAnimationFrame(roll); const v = view(ul()), dt = Math.min(50, t - (on.t ?? t)); on.t = t; if (!v || on.out || !on.sorts || !on.way) return
+  if (!on?.live) return; requestAnimationFrame(roll); const v = view(ul()), dt = Math.min(50, t - (on.t ?? t)); on.t = t; if (!v || on.out || on.rests || !on.sorts || !on.way) return
   const r = v.getBoundingClientRect(), zone = r.height * .05, up = r.top + zone - on.y, down = on.y - (r.bottom - zone), by = on.way < 0 && up >= 0 ? -up : on.way > 0 && down >= 0 ? down : 0; if (!by) return
   const old = v.scrollTop; v.scrollTop += 3 * by / zone * dt / 5; if (v.scrollTop !== old) say()
 }
@@ -159,7 +163,7 @@ document.addEventListener('pointerdown', e => {
   }
   const up = m => {
     if (m.pointerId !== e.pointerId) return; if (!on.live) return end(); on.x = m.clientX; on.y = m.clientY; step(); if (!on) return
-    const f = !on.out && !on.sorts && folder(); end(on.out ? box() ? ['menus-drag-into'] : null : f ? ['menus-drag-folder', f.dataset.id] : on.sorts ? ['menus-drag-drop'] : null)
+    const f = !on.out && folder(); end(on.out ? box() ? ['menus-drag-into'] : null : f ? ['menus-drag-folder', f.dataset.id] : on.sorts ? ['menus-drag-drop'] : null)
   }
   const off = () => end(), no = x => x.preventDefault(), esc = x => { if (x.key === 'Escape') { if (on?.live) swallow(x); end() } }
   on = { key: k, li, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, touch: 0, out: false, mine: [], ears: [['pointermove', move], ['pointerup', up], ['pointercancel', off], ['keydown', esc], ['blur', off], ['resize', off], ['pagehide', off], ['dragstart', no], ['contextmenu', no], ['visibilitychange', off]] }

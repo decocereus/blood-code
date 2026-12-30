@@ -94,22 +94,56 @@ async function bound(id, http, theirs) {
 // A machine of the account: T3 Connect gives a code for it, and the machine gives a token for the code. T3 Code's own token serves while it lasts.
 const LENT = 'blood:relay', lent = () => { try { return JSON.parse(localStorage.getItem(LENT)) ?? {} } catch { return {} } }, minting = new Map()
 export const lender = id => id?.startsWith('learned:') && id.includes('@') ? id.slice(id.indexOf('@') + 1) : id
-function lend(id, direct, more) {
+const lentAs = (id, t) => { localStorage.setItem(LENT, JSON.stringify({ ...lent(), [id]: t })); return t }, OURS = { client_label: 'Blood Code (unofficial)' }, PATIENCE = 15_000
+// T3 Connect gave no answer, or failed itself. A machine it cannot reach is the machine's trouble.
+const outage = ({ why: w } = {}) => w?.step === 'relay' && (w.status === undefined ? w.kind === 'timeout' || w.kind === 'network' : w.body?._tag?.startsWith('Relay') ? /^Relay(InternalError|EnvironmentLinkUnavailableError)$/.test(w.body._tag) : w.status >= 500)
+// It says that this sign-in or this machine's link counts no more.
+const refusal = ({ why: w } = {}) => w?.step === 'relay' && (w.body?._tag?.startsWith('Relay') ? w.body._tag === 'RelayAuthInvalidError' || (w.body._tag === 'RelayEnvironmentConnectNotAuthorizedError' && w.body.reason === 'environment_link_not_found') : w.status === 401 || w.status === 403)
+// While T3 Connect is out, the machine itself renews what it gave before, for a sign-in that is still live. Only over its tunnel: that is always HTTPS, and how the machine knows that it still belongs to the account.
+async function relend(id, had, signIn) {
+  try {
+    const http = had.endpoint.httpBaseUrl, me = signIn(); if (!me || !http.startsWith('https://')) return
+    if (!(await known(id, http)).capabilities?.connectSessionRenewal) return
+    const account_token = await me.live(); if (!account_token) return
+    const got = await trade(http, had.accessToken, ACCESS, { ...OURS, account_token }, { dpop: await proof('POST', new URL('/oauth/token', http).href) })
+    // Refused, or renewed, on another way to it meanwhile.
+    if (had.ours && lent()[id]?.accessToken !== had.accessToken) return
+    return lentAs(id, { accessToken: got.access_token, expiresAtEpochMs: Date.now() + got.expires_in * 1000, endpoint: had.endpoint })
+  } catch { }
+}
+// A code from T3 Connect, or a new token from the machine when T3 Connect gives no answer.
+async function lentCode(id, theirs) {
+  const { mint, signIn } = await import('./account.js'), code = mint(id), mine = lent()[id]
+  const had = [mine && { ...mine, ours: true }, theirs].filter(x => x?.accessToken && x.endpoint?.httpBaseUrl).sort((a, b) => b.expiresAtEpochMs - a.expiresAtEpochMs)[0]
+  if (!had) return { code: await code, signIn }
+  const over = code.then(() => true, () => true); let again
+  if (!await Promise.race([over, new Promise(ok => setTimeout(ok, PATIENCE))])) {
+    again = relend(id, had, signIn); const token = await Promise.race([again, over.then(() => undefined)]); if (token) return { token }
+  }
+  try { return { code: await code, signIn } } catch (e) {
+    if (refusal(e)) { const all = lent(); delete all[id]; localStorage.setItem(LENT, JSON.stringify(all)) }
+    const token = outage(e) && await (again ?? relend(id, had, signIn)); if (token) return { token }; throw e
+  }
+}
+function lend(id, theirs, direct, more) {
   const k = id + '\n' + (direct ?? ''); if (minting.has(k)) return minting.get(k)
   const p = (async () => {
-    const { mint } = await import('./account.js'), r = await mint(id), http = direct ?? r.endpoint.httpBaseUrl; await known(id, http, { ...more, bound: true })
-    const got = await trade(http, r.credential, BOOT, { client_label: 'Blood Code (unofficial)' }, { dpop: await proof('POST', new URL('/oauth/token', http).href) }, { ...more, bound: true })
-    const t = { accessToken: got.access_token, expiresAtEpochMs: Date.now() + got.expires_in * 1000, endpoint: r.endpoint }; localStorage.setItem(LENT, JSON.stringify({ ...lent(), [id]: t })); return t
+    const { code: r, token, signIn } = await lentCode(id, theirs); if (token) return token
+    const http = direct ?? r.endpoint.httpBaseUrl, me = (await known(id, http, { ...more, bound: true })).capabilities?.connectSessionRenewal && signIn()
+    const got = await trade(http, r.credential, BOOT, { ...OURS, ...(me ? { account_session: me.id } : {}) }, { dpop: await proof('POST', new URL('/oauth/token', http).href) }, { ...more, bound: true })
+    return lentAs(id, { accessToken: got.access_token, expiresAtEpochMs: Date.now() + got.expires_in * 1000, endpoint: r.endpoint })
   })().finally(() => minting.delete(k)); minting.set(k, p); return p
 }
 async function borrowed(id, theirs, direct, more) {
   let t = [lent()[id], theirs].filter(x => x?.accessToken && x.expiresAtEpochMs > Date.now() + 30_000).sort((a, b) => b.expiresAtEpochMs - a.expiresAtEpochMs)[0]
   for (let fresh = !t; ; fresh = true) {
-    if (fresh) t = await lend(id, direct?.http, more)
+    if (fresh) t = await lend(id, theirs, direct?.http, more)
     const http = direct?.http ?? t.endpoint.httpBaseUrl, ws = direct?.ws ?? t.endpoint.wsBaseUrl
     try { if (!fresh) await known(id, http, more); return await boundSocket(http, ws, t.accessToken, { ...more, bound: true }) } catch (e) {
       // An old token may have been taken back, and an old tunnel moved. A new code settles both.
       if (fresh || !(e.why?.status === 401 || (!direct && e.why?.step === 'host'))) throw e
+      // It stays as one that ran out: while T3 Connect is out, the machine renews from it.
+      if (e.why.status === 401 && lent()[id]?.accessToken === t.accessToken) lentAs(id, { ...t, expiresAtEpochMs: 0 })
     }
   }
 }

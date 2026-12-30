@@ -204,7 +204,11 @@ export function aside(s) {
 // Where a click was, so Blood can put a menu next to it.
 const at_ = e => { const r = e.getBoundingClientRect(); app.event('at', '', [r.x, r.y, r.width, r.height, innerWidth, innerHeight].map(Math.round).join(' ')) }
 const layer = () => app.place('layer')?.firstElementChild
+// One long press of Escape closes one thing: what lies under it stays. A terminal and a device hear every repeat.
+window.addEventListener('keydown', e => { if (e.key === 'Escape' && e.repeat && !e.target.closest?.('[data-term],x-device,x-far,webview')) { e.preventDefault(); e.stopImmediatePropagation() } }, true)
 document.addEventListener('pointerdown', e => { if (layer() && !e.target.closest('[data-r=layer]')) { if (e.target.closest('[data-act^="menu"]')) return; app.event('layer-close') } }, true)
+// Windows sends this when the key that opened a menu is let go, with the menu under it.
+document.addEventListener('contextmenu', e => { if (e.button !== 2 && !e.ctrlKey && !e.pointerType && e.target.closest?.('[role=menu]') && layer()?.contains(e.target)) { e.preventDefault(); e.stopImmediatePropagation() } }, true)
 document.addEventListener('contextmenu', e => { const b = e.target.closest('[data-menu]'); if (!b) return; e.preventDefault(); app.event('at', '', [e.clientX, e.clientY, 0, 0, innerWidth, innerHeight].map(Math.round).join(' ')); app.event(b.dataset.menu, b.dataset.id ?? '') })
 // A key held on a row of the sidebar picks it (src/menus_picks.blood).
 const held = (e, b) => !b.closest('ul[data-r=list]') ? '' : e.shiftKey ? 'to' : e.metaKey || e.ctrlKey ? 'pick' : ''
@@ -220,6 +224,7 @@ document.addEventListener('input', e => { const k = e.target.dataset?.input; if 
 document.addEventListener('submit', e => { e.preventDefault(); app.event(e.target.dataset.submit ?? 'send') })
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && find('[data-machines]')) { e.preventDefault(); return app.event('machine-close') }
+  if (layer() && e.key === 'Enter' && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && /^(menus-find|panel-find-ref)$/.test(e.target.dataset?.input)) return
   if (layer() && ['Escape', 'ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); return app.event(e.key === 'Escape' ? 'layer-close' : 'layer-key', e.key) }
   if (e.target.dataset?.input === 'draft' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && !extra.holds?.(e)) { e.preventDefault(); app.event('send') }
   if ((e.metaKey || e.ctrlKey) && e.key === 'n') { e.preventDefault(); app.event('new') }

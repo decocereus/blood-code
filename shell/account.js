@@ -104,6 +104,8 @@ export async function relay(method, path, body, scopes) {
     try { return await call(path, method, { authorization: 'DPoP ' + t.token, dpop: await proof(method, place.url + path, t.token) }, body) } catch (e) { if (n || e.why?.body?.reason !== 'invalid_bearer') throw e; tokens.splice(tokens.indexOf(t), 1) }
   }
 }
+/** The sign-in on this device. `live` proves to a machine that it is not over, and nothing more: T3 Connect refuses that token. A machine never sees the one from `session`, which acts for the account. */
+export const signIn = () => { const s = clerk?.session; return s ? { id: s.id, live: () => late(s.getToken({ skipCache: true }), 4000, () => 'late').catch(() => null) } : null }
 /** A code that opens one of the account's machines once, and where that machine is. */
 export async function mint(id) {
   const r = await relay('POST', `/v1/environments/${encodeURIComponent(id)}/connect`, { clientKeyThumbprint: await thumb() }, ['environment:connect'])

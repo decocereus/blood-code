@@ -175,7 +175,7 @@ export const start = async (id, o = {}) => {
 }
 // Reads from a place in the page on.
 export const readFrom = async (id, node, offset) => {
-  const el = root(id); if (!el) return; await learn(el.textContent); const talk = speech(el, want.set?.skipCodeBlocks !== false)
+  const el = root(id), mine = ++asked; if (!el) return; await learn(el.textContent); if (mine !== asked) return; const talk = speech(el, want.set?.skipCodeBlocks !== false)
   const at = talk.map.findIndex(m => m && (m[0] === node ? m[1] >= offset : node.compareDocumentPosition(m[0]) & 4)); start(id, at < 0 ? {} : { at: wordAt(talk.text, at).start, word: true, talk })
 }
 export const pause = () => { if (!job || !['playing', 'loading'].includes(state.status)) return; job.held = true; publish(job.id, 'paused'); if (!job.starting) job.voice?.pause() }

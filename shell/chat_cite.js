@@ -4,8 +4,8 @@ const app = window.bloodCode, find = s => document.querySelector(s), all = s => 
 const draft = () => app.place('draft', 'data-input'), calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches, view = () => ({ width: innerWidth, height: innerHeight })
 const MOST = 8000, answer = id => find(`[data-r="text:${CSS.escape(id)}"], [data-cite-source="${CSS.escape(id)}"]`)
 let clip, watch, field, bar, picked, asked
-// What is selected in an answer, when some of it can be seen.
-function read(release) {
+// What is selected in an answer, when some of it can be seen. The buttons may cover the message box, and text scrolled out of a code block does not push them away.
+function read(releaseX) {
   const picks = getSelection(); if (!field || !picks || picks.isCollapsed) return
   for (const e of all('[data-r^="text:"], [data-cite-source]')) e.dataset.assistantCitationSource = e.dataset.citeSource ?? e.dataset.r.slice(5)
   const got = clip.capture(field, picks); if (!got) return
@@ -15,16 +15,12 @@ function read(release) {
     if (!got.range.intersectsNode(n) || getComputedStyle(n.parentElement).userSelect === 'none') continue
     const part = document.createRange(); part.selectNodeContents(n); if (n === got.range.startContainer) part.setStart(n, got.range.startOffset); if (n === got.range.endContainer) part.setEnd(n, got.range.endOffset)
     const lines = [...part.getClientRects()]; if (!part.toString().trim() || !lines.some(l => clip.seen(l, [bounds]))) continue
-    const clips = [bounds]
-    for (let e = n.parentElement; e && e !== field; e = e.parentElement) {
-      const s = getComputedStyle(e), x = s.overflowX !== 'visible', y = s.overflowY !== 'visible'; if (!x && !y) continue
-      const b = e.getBoundingClientRect(), left = b.left + e.clientLeft, top = b.top + e.clientTop; clips.push({ left: x ? left : -Infinity, right: x ? left + e.clientWidth : Infinity, top: y ? top : -Infinity, bottom: y ? top + e.clientHeight : Infinity })
-    }
-    if (lines.some(l => clip.seen(l, clips))) return { ...got, item: got.source.dataset.assistantCitationSource, spot: { bounds, selection: rect, anchorLeft: got.source.getBoundingClientRect().left, release } }
+    const clips = [bounds, ...clip.clips(n.parentElement, field)]
+    if (lines.some(l => clip.seen(l, clips))) return { ...got, item: got.source.dataset.assistantCitationSource, spot: { bounds: { left: bounds.left, top: bounds.top, right: bounds.right, bottom: innerHeight }, selection: clip.meet(rect, [bounds, ...clip.clips(common.nodeType === 1 ? common : common.parentElement, field)]), anchorLeft: got.source.getBoundingClientRect().left, releaseX } }
   }
 }
 const clear = () => { bar?.remove(); bar = picked = asked = null }
-const update = release => { const now = read(release); clear(); if (!now) return; asked = now; app.event('talk-cite-bar', now.item, String(now.selector.text.length)) }
+const update = releaseX => { const now = read(releaseX); clear(); if (!now) return; asked = now; app.event('talk-cite-bar', now.item, String(now.selector.text.length)) }
 extra['cite-bar'] = html => {
   if (!asked) return; picked = asked; asked = null; bar = node(html); document.body.append(bar)
   bar.style.left = '0px'; bar.style.maxWidth = clip.room({ bounds: picked.spot.bounds, viewport: view() }) + 'px'
@@ -106,8 +102,8 @@ function show(chip, html, note, { from, fresh }) {
   el.addEventListener('mousedown', e => { if (e.target.closest('button')) e.preventDefault() })
   el.addEventListener('keydown', e => {
     e.stopPropagation(); if (e.isComposing || e.keyCode === 229) return
-    if (e.key === 'Escape') { e.preventDefault(); if (box.asks) { parts(); text.focus() } else if (box.hears) app.event('talk-cite-hush'); else quit() }
-    else if (e.key === 'Enter' && e.target === text && !e.shiftKey && !e.altKey) { e.preventDefault(); save(e.metaKey || e.ctrlKey) }
+    if (e.key === 'Escape') { if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return; e.preventDefault(); if (box.asks) { parts(); text.focus() } else if (box.hears) app.event('talk-cite-hush'); else quit() }
+    else if (e.key === 'Enter' && e.target === text && !e.shiftKey && !e.altKey) { e.preventDefault(); if (!e.repeat) save(e.metaKey || e.ctrlKey) }
   })
   parts(); put(); text.focus({ preventScroll: true }); text.setSelectionRange(note.length, note.length); text.scrollTop = text.scrollHeight
 }
