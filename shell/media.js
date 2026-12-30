@@ -18,7 +18,7 @@ on(['load', 'loadedmetadata', 'durationchange'], e => {
   if (e.localName === 'img' && seen.get(e) === e.src) return
   seen.set(e, e.src); held(() => tell('media-loaded', e, tenths(e.duration)))
 })
-on(['error'], e => { if (e.getAttribute('src')) held(() => tell('media-failed', e)) })
+on(['error'], e => { if (e.getAttribute('src')) held(() => tell('media-failed', e, e.localName === 'video' && e.crossOrigin !== null && new URL(e.src).origin !== location.origin ? 'cors' : '')) })
 on(['play', 'pause', 'ended', 'timeupdate'], e => { if (e.localName === 'audio') tell('media-sound', e, `${e.paused ? 0 : 1} ${tenths(e.currentTime)}`) })
 // A video asks for its first picture when it comes near.
 const near = new IntersectionObserver(all => { for (const x of all) if (x.isIntersecting) { x.target.preload = 'metadata'; near.unobserve(x.target) } }, { rootMargin: '200px' })
@@ -133,14 +133,21 @@ addEventListener('keydown', e => {
 }, true)
 
 // What went wrong is one word here; src/chat_media.blood says it.
+const painted = (i, w, h) => {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; if (!w || !h || w * h > 64e6) throw Error('size')
+  const pen = c.getContext('2d'); if (!pen) throw Error('canvas'); pen.drawImage(i, 0, 0)
+  return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(Error('png')), 'image/png'))
+}
+// The video a menu was opened on, and whether its picture can be read.
+let film
+const still = v => Boolean(v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !v.error && (v.crossOrigin !== null || !/^https?:/i.test(v.currentSrc) || new URL(v.currentSrc).origin === location.origin))
+document.addEventListener('contextmenu', e => { const b = e.target.closest?.('[data-menu=menu-media]'); if (!b) return; film = b.querySelector('video'); app.event('media-still', '', still(film) ? '1' : '') }, true)
 const png = async blob => {
   if (blob.type.split(';')[0] === 'image/png') return blob
   const u = URL.createObjectURL(blob), i = new Image(); i.src = u
   try {
     await i.decode().catch(() => { throw Error('decode') })
-    const c = document.createElement('canvas'); c.width = i.naturalWidth; c.height = i.naturalHeight; if (!c.width || !c.height || c.width * c.height > 64e6) throw Error('size')
-    const pen = c.getContext('2d'); if (!pen) throw Error('canvas'); pen.drawImage(i, 0, 0)
-    return await new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(Error('png')), 'image/png'))
+    return await painted(i, i.naturalWidth, i.naturalHeight)
   } finally { URL.revokeObjectURL(u) }
 }
 // The desktop app may not fetch a `data:` address, so it is read here. Escapes in one are bytes, not letters.
@@ -162,15 +169,17 @@ const read = async u => {
   }
   if (b.type.split(';')[0] === 'text/html') throw Error('page'); return b
 }
+// The clipboard is asked for while the press still counts; the picture may come later.
+const clipped = make => {
+  if (!bridge?.writeClipboardPng && !(navigator.clipboard?.write && window.ClipboardItem)) throw Error('clipboard')
+  const b = make(); b.catch(() => { })
+  if (bridge?.writeClipboardPng) return b.then(async b => bridge.writeClipboardPng(new Uint8Array(await b.arrayBuffer())))
+  // The browser has its own words for a picture that never came, so the reason is taken from the picture.
+  return navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]).catch(async e => { await b; throw e })
+}
 const deeds = {
-  copy: u => {
-    // The clipboard is asked for while the press still counts; the picture may come later.
-    if (!bridge?.writeClipboardPng && !(navigator.clipboard?.write && window.ClipboardItem)) throw Error('clipboard')
-    const b = read(u).then(png); b.catch(() => { })
-    if (bridge?.writeClipboardPng) return b.then(async b => bridge.writeClipboardPng(new Uint8Array(await b.arrayBuffer())))
-    // The browser has its own words for a picture that never came, so the reason is taken from the picture.
-    return navigator.clipboard.write([new ClipboardItem({ 'image/png': b })]).catch(async e => { await b; throw e })
-  },
+  copy: u => clipped(() => read(u).then(png)),
+  frame: () => clipped(() => { if (!still(film)) throw Error('gone'); return painted(film, film.videoWidth, film.videoHeight) }),
   add: async (u, name) => { const b = await read(u), d = new DataTransfer(), to = app.place('draft', 'data-input'); if (!to) throw Error("The chat isn't ready to accept input right now."); d.items.add(new File([b], name, { type: b.type })); to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) },
 }
 let slow

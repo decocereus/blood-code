@@ -1,0 +1,274 @@
+/// The one line a workflow shows of a reply: its first sentence as plain words. The rules are T3 Code's.
+namespace blood_code
+
+/// No line of a list shows more than this, however long the paragraph is.
+priv const LINE_MOST: u64 = 4096
+
+priv fn digits_from(t: str, at: u64) -> u64 { let n = at; while n < t.len() && digit(t.byte(n)) { n += 1 }; n - at }
+
+priv fn spaces_from(t: str, at: u64) -> u64 { let n = at; while n < t.len() && t.byte(n) == ' ' { n += 1 }; n - at }
+
+/// The marks of a quote in front of a line, and how many there are.
+priv fn quote_marks(l: str) -> (u64, u64) {
+    let (end, deep) = (0u64, 0u64)
+    while true {
+        let at = end + spaces_from(l, end)
+        if at - end > 3 || at >= l.len() || l.byte(at) != '>' { break }
+        end = at + 1
+        if end < l.len() && (l.byte(end) == ' ' || l.byte(end) == '\t') { end += 1 }
+        deep += 1
+    }
+    (end, deep)
+}
+
+/// The ticks or waves that open or shut a block of code, and what follows them.
+priv fn fence_marks(c: str) -> (str, str) {
+    let from = spaces_from(c, 0)
+    if from > 3 || from >= c.len() || (c.byte(from) != '`' && c.byte(from) != '~') { return ("", "") }
+    let end = from
+    while end < c.len() && c.byte(end) == c.byte(from) { end += 1 }
+    if end - from < 3 { return ("", "") }
+    (c[from..end].clone(), c[end..c.len()].clone())
+}
+
+/// True when only `mark`s, three or more, and spaces are left.
+priv fn is_divider(c: str) -> bool {
+    let from = spaces_from(c, 0)
+    if from > 3 || from >= c.len() || !"-*_".contains(bit_at(c, from, 1)) { return false }
+    let n: u64 = 0
+    for i in from..c.len() { if c.byte(i) == c.byte(from) { n += 1 } else if c.byte(i) != ' ' && c.byte(i) != '\t' { return false } }
+    n >= 3
+}
+
+priv fn is_heading(c: str) -> bool {
+    let from = spaces_from(c, 0)
+    if from > 3 { return false }
+    let end = from
+    while end < c.len() && c.byte(end) == '#' { end += 1 }
+    end > from && end - from <= 6 && (end == c.len() || c.byte(end) == ' ' || c.byte(end) == '\t')
+}
+
+/// An indented line, a tag, a footnote, a heading or a list item ends a table, even with a pipe in it.
+priv fn ends_table(c: str) -> bool {
+    let at = spaces_from(c, 0)
+    if at > 3 { return true }
+    if at >= c.len() { return false }
+    if c.byte(at) == '<' || c.byte(at) == '\t' || bit_at(c, at, 2) == "[^" || is_heading(c) { return true }
+    let n = digits_from(c, at)
+    let end = if "-*+".contains(bit_at(c, at, 1)) { at + 1 } else if n > 0 && n <= 9 && at + n < c.len() && (c.byte(at + n) == '.' || c.byte(at + n) == ')') { at + n + 1 } else { return false }
+    end < c.len() && (c.byte(end) == ' ' || c.byte(end) == '\t')
+}
+
+priv fn table_columns(row: str) -> u64 {
+    let r = row.trim_end()
+    let (n, i) = (1u64, 0u64)
+    while i < r.len() {
+        if r.byte(i) == '\\' && i + 1 < r.len() && (r.byte(i + 1) == '\\' || r.byte(i + 1) == '|') { i += 2; continue }
+        if r.byte(i) == '|' && i > 0 && i + 1 < r.len() { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// `| --- | :-: |` under a row with as many columns.
+priv fn rules_table(head: str, line: str) -> bool {
+    if head.trim_end() == "|" || !line.contains("|") { return false }
+    let l: str = line.trim().clone()
+    if l.starts_with("|") { l = l[1..l.len()].clone() }
+    if l.ends_with("|") { l = l[0..l.len() - 1].clone() } // cut: a pipe is one byte
+    for part in l.split("|") {
+        let p: str = part.trim().clone()
+        if p.starts_with(":") { p = p[1..p.len()].clone() }
+        if p.ends_with(":") { p = p[0..p.len() - 1].clone() } // cut: a colon is one byte
+        if p.is_empty() { return false }
+        for i in 0..p.len() { if p.byte(i) != '-' { return false } }
+    }
+    table_columns(line) == table_columns(head)
+}
+
+priv fn is_alert(c: str) -> bool { one_of("[!note] [!tip] [!important] [!warning] [!caution]", lower(c.trim())) }
+
+/// The first line of prose. Headings, dividers, tables and blocks of code are not; an indented line is only when there is no other.
+priv fn prose_line(t: str) -> str {
+    let lines: Vec<str> = t.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let fence = ""
+    let fence_deep: u64 = 0
+    let table: Option<u64> = .None
+    let spare = ""
+    for i in 0..lines.len() {
+        let l: view str = lines[i]
+        let (cut, deep) = quote_marks(l)
+        let c: str = l[cut..l.len()].clone()
+        let (mark, rest) = fence_marks(c)
+        if deep < fence_deep { fence = "" }
+        if !fence.is_empty() { if deep == fence_deep && mark.starts_with(fence) && rest.trim().is_empty() { fence = "" }; continue }
+        if !mark.is_empty() && !(mark.starts_with("`") && rest.contains("`")) { fence = mark; fence_deep = deep; table = .None; continue }
+        let inside = false
+        if c.contains("|") && !ends_table(c) {
+            inside = if table is .Some(d) { d == deep } else { false }
+            if !inside && i + 1 < lines.len() {
+                let under = after_prefix(lines[i + 1], l[0..cut])
+                inside = !ends_table(under) && rules_table(c.trim_start(), under)
+            }
+        }
+        table = if inside { .Some(deep) } else { .None }
+        if inside || c.trim().is_empty() || is_heading(c) || is_divider(c) || l.trim_start().starts_with("|") { continue }
+        let pad = spaces_from(c, 0)
+        if pad > 3 || (pad < c.len() && c.byte(pad) == '\t') { if spare.is_empty() { spare = lines[i].clone() }; continue }
+        if deep > 0 && is_alert(c) && (i == 0 || quote_marks(lines[i - 1]).1 == 0) && i + 1 < lines.len() && quote_marks(lines[i + 1]).1 > 0 { continue }
+        return l.trim().clone()
+    }
+    spare.trim().clone()
+}
+
+priv fn is_gap(x: str) -> bool { x.len() == 1 && blank(x.byte(0)) }
+
+/// A letter or a digit of any script. Signs of other scripts are none.
+priv fn is_lettered(x: str) -> bool {
+    if x.is_empty() { return false }
+    if x.byte(0) < 128 { return x.len() == 1 && (is_alpha(x.byte(0)) || digit(x.byte(0))) }
+    for c in x.chars() { let n = c.to_u64(); return !((n >= 0x80 && n < 0xC0 && n != 0xAA && n != 0xB5 && n != 0xBA) || (n >= 0x2000 && n < 0x2070) || (n >= 0x2190 && n < 0x2C00) || (n >= 0x3000 && n < 0x3005) || (n >= 0x3008 && n < 0x3021) || (n >= 0xFF00 && n < 0xFF10) || n >= 0x1F000 && n < 0x20000) }
+    false
+}
+
+priv fn is_at(l: Vec<str>, i: u64, any: str) -> bool { i < l.len() && !l[i].is_empty() && any.contains(l[i]) }
+
+priv fn same_from(l: Vec<str>, i: u64, mark: str) -> u64 { let n = i; while n < l.len() && l[n] == mark { n += 1 }; n - i }
+
+/// Code between ticks becomes one piece with a zero in front, so no rule below reads what is in it.
+priv fn code_pieces(l: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < l.len() {
+        let n = same_from(l, i, "`")
+        let shut: u64 = 0
+        if n > 0 { let j = i + n; while j < l.len() { let m = same_from(l, j, "`"); if m == n { shut = j; break }; j += if m > 0 { m } else { 1 } } }
+        if shut == 0 { for k in i..i + (if n > 0 { n } else { 1 }) { out.push(l[k].clone()) }; i += if n > 0 { n } else { 1 }; continue }
+        let said = "\u{0}"
+        for k in i + n..shut { said.push(l[k]) }
+        out.push(said)
+        i = shut + n
+    }
+    out
+}
+
+/// Where the address in brackets that starts at `at` ends, or 0.
+priv fn address_end(l: Vec<str>, at: u64) -> u64 {
+    if at >= l.len() || l[at] != "(" { return 0 }
+    let i = at + 1
+    while i < l.len() && is_gap(l[i]) { i += 1 }
+    if i < l.len() && l[i] == "<" {
+        while i < l.len() && l[i] != ">" { i += if l[i] == "\\" { 2 } else { 1 } }
+        i += 1
+    } else {
+        let deep: u64 = 0
+        while i < l.len() && !is_gap(l[i]) {
+            if l[i] == "\\" { i += 2; continue }
+            if l[i] == "(" { deep += 1 } else if l[i] == ")" { if deep == 0 { break }; deep -= 1 }
+            i += 1
+        }
+        if deep > 0 { return 0 }
+    }
+    let gap = i
+    while i < l.len() && is_gap(l[i]) { i += 1 }
+    if i > gap && i < l.len() && "\"'(".contains(l[i]) {
+        let shut = if l[i] == "(" { ")" } else { l[i].clone() }
+        i += 1
+        while i < l.len() && l[i] != shut { i += if l[i] == "\\" { 2 } else { 1 } }
+        i += 1
+        while i < l.len() && is_gap(l[i]) { i += 1 }
+    }
+    if i < l.len() && l[i] == ")" { i + 1 } else { 0 }
+}
+
+/// Links and pictures read as their words.
+priv fn without_links(l: Vec<str>) -> Vec<str> {
+    // Where each one opens, whether it is a picture, and how many links had ended by then.
+    let open: Vec<(u64, bool, u64)> = []
+    // By place: how much of a link's front is left out, and where the address behind its words ends.
+    let first: Vec<u64> = [0 for _ in 0..l.len()]
+    let ends: Vec<u64> = [0 for _ in 0..l.len()]
+    let links: u64 = 0
+    let i: u64 = 0
+    while i < l.len() {
+        if l[i] == "\\" { i += 2; continue }
+        if l[i] == "!" && i + 1 < l.len() && l[i + 1] == "[" { open.push((i, true, links)); i += 2; continue }
+        if l[i] == "[" { open.push((i, false, links)) }
+        if l[i] == "]" {
+            if !open.is_empty() {
+                let (from, picture, before) = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+                let end = if picture || before == links { address_end(l, i + 1) } else { 0 }
+                if end > 0 { if !picture { links += 1 }; first[from] = if picture { 2 } else { 1 }; ends[i] = end; i = end; continue }
+            }
+        }
+        i += 1
+    }
+    if !(ends.any { e => e > 0 }) { return l.clone() }
+    let out: Vec<str> = []
+    let deep: u64 = 0
+    i = 0
+    while i < l.len() {
+        if first[i] > 0 { deep += 1; i += first[i]; continue }
+        if ends[i] > 0 { deep -= 1; i = ends[i]; continue }
+        if deep > 0 && l[i] == "\\" && is_at(l, i + 1, "![]") { i += 1 }
+        out.push(l[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Takes `_` or `*` off words. An underscore in a name like `snake_case` and a star in a path stay as they are.
+priv fn without_marks(l: Vec<str>, mark: str) -> Vec<str> {
+    let star = mark == "*"
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < l.len() {
+        let n = same_from(l, i, mark)
+        let hit: u64 = 0
+        let took: u64 = 0
+        let barred = i > 0 && (if star { "/\\*".contains(l[i - 1]) } else { "_/".contains(l[i - 1]) || is_lettered(l[i - 1]) })
+        if n > 0 && !barred && !(star && is_at(l, i + 1, ".") && i + 2 < l.len() && ("_{*".contains(l[i + 2]) || is_lettered(l[i + 2]))) {
+            let sizes: Vec<u64> = if star { if n <= 3 { [n] } else { [] } } else if n > 1 { [2, 1] } else { [1] }
+            for m in sizes {
+                let from = i + m
+                if from >= l.len() || is_gap(l[from]) || (star && l[from] == "/") { continue }
+                let j = from + 1
+                while j + m <= l.len() && hit == 0 {
+                    let fits = same_from(l, j, mark) >= m && !is_gap(l[j - 1]) && (if star { same_from(l, j, mark) == m && !"/\\*".contains(l[j - 1]) } else { !(j + m < l.len() && ("_/".contains(l[j + m]) || is_lettered(l[j + m]))) })
+                    if fits { hit = j; took = m }
+                    j += 1
+                }
+                if hit > 0 { break }
+            }
+        }
+        if hit > 0 { for k in i + took..hit { out.push(l[k].clone()) }; i = hit + took; continue }
+        out.push(l[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Where the first sentence ends. Those of Chinese and Japanese have no space after them.
+priv fn sentence_end(l: Vec<str>) -> u64 {
+    for i in 0..l.len() {
+        if is_at(l, i, "。！？") { return if is_at(l, i + 1, "\"'”’）」』]") { i + 2 } else { i + 1 } }
+        if !is_at(l, i, ".!?") || (i > 0 && is_at(l, i - 1, "\"'“‘") && (i == 1 || is_gap(l[i - 2]))) { continue }
+        let end = if is_at(l, i + 1, "\"'”’") { i + 2 } else { i + 1 }
+        if end >= l.len() || is_gap(l[end]) { return end }
+    }
+    l.len()
+}
+
+/// The first sentence of a reply as one line of plain text.
+pub fn flow_line(t: str) -> str {
+    let line = prose_line(t)
+    while line.starts_with(">") { line = line[1..line.len()].trim_start().clone() }
+    let n = if line.starts_with("-") || line.starts_with("*") { 1 } else { let d = digits_from(line, 0); if d > 0 && d < line.len() && line.byte(d) == '.' { d + 1 } else { 0 } }
+    if n > 0 && n < line.len() && blank(line.byte(n)) { line = line[n..line.len()].trim_start().clone() }
+    let l = [std.text.from_scalar(c) for c in some_of(line, 0, LINE_MOST).chars() if c != '\0']
+    let said = without_marks(without_marks(without_links(code_pieces(l)), "_"), "*")
+    let out = ""
+    for x in said[0..sentence_end(said)] { out.push(if x.starts_with("\u{0}") { after_prefix(x, "\u{0}") } else { x.clone() }) }
+    out
+}

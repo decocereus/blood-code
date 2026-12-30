@@ -37,6 +37,7 @@ var previewStreamDownloadUrl = (target, id) => withDeviceHubQuery(`${target.acce
 }).toString()}`, target.access);
 var isSelectMenuOptions = (value) => Array.isArray(value) && value.every((option) => typeof option === "object" && option !== null && typeof option.label === "string" && typeof option.disabled === "boolean");
 var previewStreamModifiers = (event) => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+var previewStreamShortcutEditsInput = (event) => (event.ctrlKey || event.metaKey) && (event.key === "Backspace" || event.key === "Delete" || event.key.toLowerCase() === "z" && event.ctrlKey !== event.metaKey && !event.altKey && !event.shiftKey);
 var ACK_MESSAGE = JSON.stringify({ type: "ack" });
 var PAUSE_MESSAGE = JSON.stringify({ type: "pause" });
 var RESUME_MESSAGE = JSON.stringify({ type: "resume" });
@@ -340,6 +341,7 @@ var decodeHostSetup = (reason) => {
 var previewStreamHostSetupMessage = (setup, resolve = mSource) => setup.need === "sandbox" ? resolve(msg("This server's host blocks the sandbox its browser runs in. Run this once on the host, then try again:")) : resolve(msg("This server's host is missing libraries its browser needs. Run this once on the host, then try again:"));
 export {
   uploadPreviewStreamFiles,
+  previewStreamShortcutEditsInput,
   previewStreamModifiers,
   previewStreamHostSetupMessage,
   previewStreamDownloadUrl,
