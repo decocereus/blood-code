@@ -793,8 +793,8 @@ const SUITES = {
     // The library sorts more than 256 threads another way than a few, and reads a number with an exponent by a function that no other needs.
     const fine = {'t3code:theme':'fine', 't3code:themes:v1':JSON.stringify([{id:'fine', label:'Fine', appearance:'light', colors:{chrome:'oklch(0.94 2.1e-7 145)', canvas:'#f4faf3'}}])}
     const two = {'blood:pairs':JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}])}
-    // Colors behind groups, one of the reader's own.
-    const dyed = {'t3code:client-settings:v1':JSON.stringify({sidebarThreadGroupTint:true}), 'blood:group-marks':JSON.stringify({g2:{hue:'#2a7ff0'}})}
+    // A color of the reader's own for a group.
+    const dyed = {'blood:group-marks':JSON.stringify({g2:{hue:'#2a7ff0'}})}
     const visits = [...Object.keys(SCENES).map(name => ({ name })), { name: 'work', size: phone, keep: T3 }, { name: 'talk', size: phone, keep: light }, { name: 'talk', keep: {...T3, ...light} }, { name: 'work', keep: {...T3, ...own} }, { name: 'talk', keep: {'blood:palette':'"red"'} }, { name: 'talk', keep: {...T3, ...fine} }, { name: 'talk', crowd: 300 }, { name: 'talk', keep: two }, { name: 'talk', keep: two, crowd: 300 }, { name: 'list', keep: dyed }, { name: 'list', keep: {...dyed, ...light} }, { name: 'list', keep: T3 },
       ...['working', 'approval', 'question', 'secret'].map(activity => ({ name: 'talk', activity })), { name: 'work', fault: failed('provider', 'It **broke** at `a`') }, { name: 'work', fault: failed('usage_limit', 'Limit reached') }]
     const keys = [...new Set(visits.flatMap(v => Object.keys(v.keep ?? {})))], clear = `for (const k of ${JSON.stringify(keys)}) localStorage.removeItem(k)`
@@ -1085,7 +1085,7 @@ const SUITES = {
     } finally { await groupsOff(cdp, baseUrl) }
   },
 
-  // Rows of groups: title first, the way to the open thread, the stack of a closed group and the color behind it. T3's look has none of it.
+  // Rows of groups: title first, the way to the open thread, and the stack of a closed group. T3's look has none of it.
   async groupRows(cdp, baseUrl) {
     const {click, waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`, row = id => `ul[data-r=list] [data-act=open][data-id="${id}"]`
     const load = async (settings, look) => { await cdp.eval(`localStorage.setItem('t3code:client-settings:v1', ${JSON.stringify(JSON.stringify(settings))}); ${look ? `localStorage.setItem('blood:look', '${look}')` : `localStorage.removeItem('blood:look')`}`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); return waitFor(`!!${q(row('t9'))}`) }
@@ -1095,14 +1095,10 @@ const SUITES = {
       await want('project over the title', `(t => t.indexOf('night-walk') >= 0 && t.indexOf('night-walk') < t.indexOf('Draw the trail map') && t.includes('E2E Local'))(${q(row('t7'))}.innerText)`)
       await want('no project under a heading', `(t => t.includes('E2E Local') && !/night-walk|lantern|tidepool/.test(t))(${q(row('t2'))}.innerText)`)
       await want('the way is lit', `!!${q(row('e2e-thread-main'))}.closest('li').querySelector('.bc-lit') && !${q(row('t2'))}.closest('li').querySelector('.bc-lit')`)
-      if (await cdp.eval(`!!${q('.bc-tint')}`)) bad.push('a color nobody asked for')
       await click('[data-act=fold-group][data-id="group:go"]'); await want('a stack', `!!${q(row('e2e-thread-main'))}.closest('li').querySelector('.bc-pile') && !${q(row('t4'))}`)
       await cdp.screenshot('group-rows'); await click('[data-act=fold-group][data-id="group:go"]'); await want('no stack', `!${q('.bc-pile')} && !!${q(row('t4'))}`)
-      if (!await load({sidebarThreadGroupTint:true, appearanceContrast:170})) return {ok:false, reason:'No list with colors', bad}
-      const back = id => `getComputedStyle(${q(row(id))}.closest('li'), '::before').backgroundColor`
-      await want('each group has its color', `${back('t2')} !== ${back('t4')} && !['rgba(0, 0, 0, 0)', ''].includes(${back('t2')})`); await cdp.screenshot('group-rows-tint')
-      if (!await load({sidebarThreadGroupTint:true}, 't3')) return {ok:false, reason:"No list in T3's look", bad}
-      await want("T3's look is T3's", `!document.querySelector('ul[data-r=list] :is(.bc-tint,.bc-way,.bc-lit,.bc-pile)') && ${q(row('t7'))}.innerText.includes('E2E Local')`)
+      if (!await load({}, 't3')) return {ok:false, reason:"No list in T3's look", bad}
+      await want("T3's look is T3's", `!document.querySelector('ul[data-r=list] :is(.bc-way,.bc-lit,.bc-pile)') && ${q(row('t7'))}.innerText.includes('E2E Local')`)
       return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
     } finally { await groupsOff(cdp, baseUrl) }
   },

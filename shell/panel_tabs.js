@@ -37,7 +37,8 @@ document.addEventListener('dblclick', e => { const t = tabOf(e); if (t && !e.shi
 function rollWheel(e) { const v = strip(); if (!v || !v.contains(e.target) || e.ctrlKey || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return; const was = v.scrollLeft; v.scrollLeft += e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? v.clientWidth : 1); if (v.scrollLeft !== was) e.preventDefault() }
 extra['panel-tabs-roll'] = to => { const v = strip(); v?.scrollBy({ left: to * Math.max(120, v.clientWidth * .75), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }) }
 let seen, told = ''
-const room = () => { const v = strip(); if (!v) return; const bar = v.parentElement.parentElement.clientWidth, more = v.scrollWidth - bar > 1, now = !more ? '' : `+${v.scrollLeft > 1 ? 'l' : ''}${v.scrollLeft + v.clientWidth < v.scrollWidth - 1 ? 'r' : ''}`; if (now === told) return; const grew = !told && now; told = now; app.event('panel-tabs-room', '', now); if (grew) extra['panel-near']('') }
+// While all tabs fit there is nothing to roll, and a finger's way to the side is a drag.
+const room = () => { const v = strip(); if (!v) return; const bar = v.parentElement.parentElement.clientWidth, more = v.scrollWidth - bar > 1; v.firstElementChild.style.touchAction = more ? '' : 'pan-y pinch-zoom'; const now = !more ? '' : `+${v.scrollLeft > 1 ? 'l' : ''}${v.scrollLeft + v.clientWidth < v.scrollWidth - 1 ? 'r' : ''}`; if (now === told) return; const grew = !told && now; told = now; app.event('panel-tabs-room', '', now); if (grew) extra['panel-near']('') }
 const watch = new ResizeObserver(() => queueMicrotask(room))
 // The panel leaves the page beside it some room: how wide both are together, and the window, decide how wide it may be.
 let rowOn, rowWas; const rowSize = new ResizeObserver(l => { const w = Math.floor(l.at(-1).contentRect.width), n = `${w} ${innerWidth}`; if (w && n !== rowWas) app.event('panel-row', '', rowWas = n) })

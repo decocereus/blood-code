@@ -12,7 +12,7 @@ const count = (said, what) => Number(said.match(new RegExp(`\\b${what}=(\\d+)`))
 const names = readdirSync(join(root, 'src')).filter(f => f.endsWith('.blood')).sort()
   .flatMap(f => [...readFileSync(join(root, 'src', f), 'utf8').matchAll(/^\s*(?:@.*\s)?test\s*"((?:[^"\\\n]|\\.)*)"/gm)].map(m => m[1].replace(/\\(.)/g, '$1').replaceAll('$$', '$')))
 if (which === '--check') {
-  const { ok, said } = blood('--list'), all = [...said.matchAll(/^\w+\.(.+) \(depth \d+, \w+\) \w+$/gm)].map(m => m[1])
+  const { ok, said } = blood('--list'), all = [...said.matchAll(/^\w+\.(.+) \(depth \d+, \w+\)(?: \w+)?$/gm)].map(m => m[1])
   if (!ok || !all.length || all.length !== count(said, 'listed')) { console.error(said, `\nRead ${all.length} names in the list of the compiler.`); process.exit(1) }
   const less = (a, b) => { const left = [...b]; return a.filter(x => { const at = left.indexOf(x); if (at >= 0) left.splice(at, 1); return at < 0 }) }
   const missed = less(all, names), extra = less(names, all)

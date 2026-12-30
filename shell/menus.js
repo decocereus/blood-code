@@ -139,6 +139,9 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keydown', e => {
   const cmd = e.metaKey || e.ctrlKey, stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
   const box = aside('[data-command-palette]'); if (!box || e.isComposing) return
+  if (box.matches('[data-palette-mode=content]') && /^(Enter|Arrow(Up|Down))$/.test(e.key) && (cmd || e.altKey || e.shiftKey)) return e.stopImmediatePropagation()
+  // A press that goes on must not take the next step as well.
+  if (e.key === 'Enter' && e.repeat) return stop()
   if (e.key === 'Enter') { if (e.target.closest?.('button')) return e.stopImmediatePropagation(); stop(); return app.event('menus-pal-key', cmd ? 'Go' : 'Enter') }
   if (e.key === 'Backspace') { if (e.target.value === '') { stop(); app.event('menus-pal-key', 'Backspace') } return }
   if (['Escape', 'Tab', 'ArrowUp', 'ArrowDown'].includes(e.key) && !e.shiftKey) { stop(); app.event('menus-pal-key', e.key) }
