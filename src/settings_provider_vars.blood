@@ -1,0 +1,137 @@
+/// The environment variables of an agent, and the arguments it is started with. The variables are saved as one list, so a row
+/// that cannot be saved holds back the others: the rows then wait under "agent:envs". Empty rows are only counted, as "agent:env-blank".
+namespace blood_code
+
+priv const NEW_ROW: str = "{\"name\":\"\",\"value\":\"\",\"sensitive\":true}"
+
+/// Whether a variable can have this name.
+pub fn env_name(t: str) -> bool {
+    if t.is_empty() || (t.byte(0) >= '0' && t.byte(0) <= '9') { return false }
+    for i in 0..t.len() { let c = t.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+priv fn row_shut(row: str) -> bool { json_at(row, "valueRedacted") == "true" }
+
+/// Whether a row keeps all of them from being saved. One nobody has filled in does not.
+pub fn env_blocks(row: str) -> bool {
+    let name = json_text(row, "name").trim()
+    if env_name(name) { return false }
+    let value = json_at(row, "value")
+    !name.is_empty() || (value != "\"\"" && !value.is_empty()) || json_at(row, "sensitive") != "true" || row_shut(row)
+}
+
+/// The rows as the page shows them. The key an agent signs in with has a row of its own.
+pub fn App.env_rows(s: App, set: str) -> Vec<str> {
+    let held = s.typed("agent:envs", "")
+    if !held.is_empty() { return [r.clone() for (_, r) in json_each(held)] }
+    let own = field_of(env_own(json_text(set, "driver")), 0)
+    let out: Vec<str> = [v.clone() for (_, v) in json_each(json_at(set, "environment")) if own.is_empty() || json_text(v, "name") != own]
+    let more = s.typed("agent:env-blank", "0").parse_i64() ?? 0
+    for _ in 0..more { out.push(NEW_ROW.clone()) }
+    out
+}
+
+/// Keeps the rows, and saves them when each of them can be.
+priv fn App.env_put(mut s: App, rows: Vec<str>) {
+    if rows.any({ r => env_blocks(r) }) { s.type_put("agent:envs", "[${joined(rows, ",")}]"); return }
+    let set = s.agent_set(s.agent_here())
+    s.type_off("agent:envs")
+    let named: Vec<str> = [r.clone() for r in rows if !json_text(r, "name").is_empty()]
+    s.type_put("agent:env-blank", "${rows.len() - named.len()}")
+    let own = field_of(env_own(json_text(set, "driver")), 0)
+    // One that was named like the key takes its place.
+    if !own.is_empty() && !named.any({ r => json_text(r, "name") == own }) { for (_, v) in json_each(json_at(set, "environment")) { if json_text(v, "name") == own { named.insert(0, v.clone()) ?? {} } } }
+    let next = if named.is_empty() { "" } else { "[${joined(named, ",")}]" }
+    if next != json_at(set, "environment") && !(named.is_empty() && json_each(json_at(set, "environment")).is_empty()) { s.agent_field_put("environment", next) }
+}
+
+/// Changes one row: its `name`, its `value` as JSON, its `lock`, or `drop`s it.
+pub fn App.env_change(mut s: App, at: u64, what: str, value: str) {
+    let rows = s.env_rows(s.agent_set(s.agent_here()))
+    if at >= rows.len() { return }
+    let old = rows[at].clone()
+    let _ = s.pages.settings.wrong.remove("agent:env:$at")
+    // Named like one the organization sets, the row could not be changed any more.
+    let held = if what == "name" { s.agent_held(json_text(s.agent_set(s.agent_here()), "driver"), "environment.${value.trim()}") } else { "" }
+    if !held.is_empty() { s.pages.settings.wrong.insert("agent:env:$at", held); return }
+    if what == "drop" { rows[at] = ""; rows.retain { r => !r.is_empty() }; s.env_put(rows); return }
+    rows[at] = match what {
+        "name" => json_put(old, "name", quote(value.trim())),
+        "value" => json_put(json_put(old, "valueRedacted", ""), "value", value),
+        "lock" => if row_shut(old) || json_at(old, "value").starts_with("{") { return } else { json_put(old, "sensitive", yes(json_at(old, "sensitive") != "true")) },
+        _ => return,
+    }
+    if rows[at] != old { s.env_put(rows) }
+}
+
+/// A new empty row, with the caret in it.
+pub fn App.env_more(mut s: App) {
+    let rows = s.env_rows(s.agent_set(s.agent_here()))
+    let n = rows.len()
+    if s.typed("agent:envs", "").is_empty() { s.type_put("agent:env-blank", "${(s.typed("agent:env-blank", "0").parse_i64() ?? 0) + 1}") } else { rows.push(NEW_ROW.clone()); s.type_put("agent:envs", "[${joined(rows, ",")}]") }
+    s.dom.tell('J', "set-focus", "agent:env:$n:name")
+}
+
+/// What a row holds for its secret field: "\"set\"" for one the machine keeps.
+pub fn App.env_held(s: App, at: u64) -> str {
+    let rows = s.env_rows(s.agent_set(s.agent_here()))
+    if at >= rows.len() { "" } else if row_shut(rows[at]) { "\"set\"" } else { json_at(rows[at], "value") }
+}
+
+pub fn App.env_safe(s: App, at: u64) -> bool { let rows = s.env_rows(s.agent_set(s.agent_here())); at < rows.len() && json_at(rows[at], "sensitive") == "true" }
+
+pub fn App.v_agent_vars(s: App, set: str) -> str {
+    let list = s.env_rows(set)
+    let rows = ""
+    let stuck = list.any({ r => env_blocks(r) })
+    let kept = list.any({ r => row_shut(r) })
+    for i in 0..list.len() { let name = json_text(list[i], "name"); let twice = !name.is_empty() && [r.clone() for r in list if json_text(r, "name") == name].len() > 1; let held = if name.is_empty() { "" } else { s.agent_held(json_text(set, "driver"), "environment.$name") }; rows.push(if held.is_empty() { s.env_row(i, list[i], twice) } else { "<div data-k=\"var:$i\" class=\"flex min-w-0 flex-wrap items-center gap-1.5\"><code class=\"min-w-0 truncate text-xs @min-[32rem]/settings-row:w-2/5 @min-[32rem]/settings-row:shrink-0\">${esc(name)}</code><span class=\"text-xs text-muted-foreground\">${esc(held)}</span></div>" }) }
+    let notes = "${if stuck && list.len() > 1 { "<p class=\"text-xs text-muted-foreground\">Changes to the other variables are saved once the marked one is fixed.</p>" } else { "" }}${if kept { "<p class=\"text-xs text-muted-foreground\">To rename a saved secret or make it plain text, enter its value again.</p>" } else { "" }}"
+    let below = if rows.is_empty() { "" } else { "<div class=\"mt-3 min-w-0 space-y-3 pb-2 @min-[32rem]/settings-row:space-y-2\">$rows$notes</div>" }
+    let line = v_line("", "Environment variables", s.v_mark("env"), "Set each time this provider starts, for example an API key or a base URL.", v_button("outline:sm", "set-agent-more", "", "", "${icon("plus", "")}Add variable"), below, false)
+    let why = s.agent_held(json_text(set, "driver"), "environment")
+    if why.is_empty() { line } else { "<div inert=\"\"><div class=\"px-3 pt-3 sm:px-4\">${v_managed_note(why)}</div><div class=\"opacity-50\">$line</div></div>" }
+}
+
+priv fn App.env_row(s: App, i: u64, row: str, twice: bool) -> str {
+    let name = json_text(row, "name")
+    let shut = row_shut(row)
+    let safe = json_at(row, "sensitive") == "true"
+    let value = json_at(row, "value")
+    let refused = s.pages.settings.wrong.get("agent:env:$i") ?? ""
+    let stuck = env_blocks(row) || !refused.is_empty()
+    let hint = if !refused.is_empty() { refused } else if name.is_empty() { "Not saved yet. Enter a name." } else if stuck { "Use letters, numbers, and underscores for the name, and don't start with a number." } else if twice { "Another variable has this name. Only the last one is used." } else { "" }
+    let who = esc(if name.is_empty() { "${i + 1}" } else { name.clone() })
+    let key = "agent:env:$i:value"
+    let title = "Environment variable value ${i + 1}"
+    let (source, field) = if safe { s.secret_live_parts(key, title, "value", if shut { "\"set\"" } else { value.clone() }) } else { ("", v_text(key, unquoted(value), "value", title, "min-w-0 flex-1 font-mono tabular-nums", "autocomplete=\"off\"")) }
+    let say = if shut { "Saved as a secret. Enter a new value to make it plain text." } else if safe { "Secret. Click to make it plain text that stays visible." } else { "Plain text. Click to make it a secret that is hidden once saved." }
+    let lock = if value.starts_with("{") { "<span class=\"hidden size-7 shrink-0 @min-[32rem]/settings-row:block\"></span>" } else { "<span class=\"inline-flex\" data-say=\"$say\">${v_button("ghost-muted:icon-sm", "set-agent-lock", "$i", "${if shut { "disabled=\"\" " } else { "" }}aria-pressed=\"${yes(safe)}\" aria-label=\"Mark environment variable $who as sensitive\"", icon(if safe { "lock" } else { "lock-open" }, "size-3.5"))}</span>" }
+    let below = if hint.is_empty() { "" } else { "<p id=\"env-hint-$i\" ${if stuck { "role=\"alert\" " } else { "" }}class=\"text-2xs ${if stuck { "text-destructive" } else { "text-muted-foreground" }}\">$hint</p>" }
+    "<div data-k=\"var:$i\" class=\"min-w-0 space-y-1\"><div class=\"flex min-w-0 flex-wrap items-start gap-1.5 @min-[32rem]/settings-row:flex-nowrap\">${v_text("agent:env:$i:name", name, "VARIABLE_NAME", "Environment variable name ${i + 1}", "font-mono tabular-nums w-full min-w-0 @min-[32rem]/settings-row:w-2/5 @min-[32rem]/settings-row:shrink-0", "autocomplete=\"off\" data-lines=\"\" ${if shut { "disabled=\"\"" } else if stuck { "aria-invalid=\"true\"" } else { "" }} ${if hint.is_empty() { "" } else { "aria-describedby=\"env-hint-$i\"" }}")}$source$field$lock${v_button("ghost-destructive:icon-sm", "set-agent-less", "$i", "data-say=\"Remove variable\" aria-label=\"Remove environment variable $who\"", icon("x", "size-3.5"))}</div>$below</div>"
+}
+
+// Arguments
+
+pub fn App.v_agent_args(s: App, set: str) -> str {
+    let rows = ""
+    let i = 0i64
+    for (_, a) in json_each(json_at(set, "config.commandArgs")) {
+        rows.push("<div data-k=\"arg:$i\" class=\"flex min-w-0 items-center gap-1.5\">${v_text("agent:arg:$i", unquoted(a), "", "Argument ${i + 1}", "w-full", "autocomplete=\"off\"").replace("<input ", "<input data-lines=\"\" style=\"font-family:var(--font-mono);font-variant-numeric:tabular-nums\" ")}${v_button("ghost-destructive:icon-sm", "set-agent-arg-less", "$i", "data-say=\"Remove argument\" aria-label=\"Remove argument ${i + 1}\"", icon("x", "size-3.5"))}</div>")
+        i += 1
+    }
+    let held = s.agent_held(json_text(set, "driver"), "config.commandArgs")
+    v_line("", "Arguments", s.v_mark("arg"), "One per row, in order. Each is passed exactly as written, so leave out quotes.", v_inert(held, "Arguments", v_button("outline:sm", "set-agent-arg-more", "", "", "${icon("plus", "")}Add argument")), if rows.is_empty() { "" } else { "<div ${if held.is_empty() { "" } else { "inert=\"\" " }}class=\"mt-3 pb-2\"><div class=\"min-w-0 space-y-2\">$rows</div></div>" }, false)
+}
+
+/// The arguments with one changed, `at` past the end for a new one, or without it.
+pub fn args_with(raw: str, at: i64, value: str, less: bool) -> str {
+    let out: Vec<str> = []
+    let i = 0i64
+    for (_, a) in json_each(raw) { if i != at { out.push(unquoted(a)) } else if !less { out.push(value.clone()) }; i += 1 }
+    if !less && at >= i { out.push(value.clone()) }
+    list_json(out)
+}
+
+pub fn App.args_put(mut s: App, at: i64, value: str, less: bool) { let raw = json_at(s.agent_set(s.agent_here()), "config.commandArgs"); s.agent_cfg("commandArgs", args_with(raw, at, value, less)) }

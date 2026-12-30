@@ -1,0 +1,209 @@
+/// How an agent is doing, in the words of its row and its page, and the notes above its settings: what is wrong, and what its version asks for.
+namespace blood_code
+
+/// Text of a machine with its `commands` set as code. An odd backtick is a sign like any other.
+pub fn ticked(text: str) -> str {
+    let parts: Vec<str> = [p.clone() for p in text.split("`")]
+    if parts.len() % 2 == 0 { return esc(text) }
+    let out = ""
+    for i in 0..parts.len() { out.push(if i % 2 == 0 { esc(parts[i]) } else { "<code class=\"font-mono text-foreground\">${esc(parts[i])}</code>" }) }
+    out
+}
+
+/// Whether the machine still looks for this agent. One that is not there yet reports the same.
+pub fn agent_sought(live: str) -> bool { !live.is_empty() && json_at(live, "installed") != "true" && json_text(live, "status") == "warning" && json_text(live, "auth.status") == "unknown" }
+
+/// Antigravity cannot say whether its Google account is signed in.
+priv fn agent_unsure(live: str) -> bool { json_text(live, "driver") == "antigravity" && json_at(live, "installed") == "true" && json_text(live, "status") == "warning" && json_text(live, "auth.status") == "unknown" && one_of("oauth-personal oauth-business", if json_text(live, "auth.type").is_empty() { "oauth-personal" } else { json_text(live, "auth.type") }) }
+
+/// The account or plan it is signed in with, "" when the machine says no more than that it is.
+pub fn agent_plan(live: str) -> str {
+    let kind = json_text(live, "auth.type")
+    if kind == "customEndpoint" { return "Custom API endpoint" }
+    let label = json_text(live, "auth.label")
+    if label.is_empty() { return kind }
+    if label == "${driver_name(json_text(live, "driver"))} account" { return "" }
+    let tail = " Subscription"
+    // "ChatGPT Pro 200 Subscription" is a plan without its last word; "Claude Subscription" is none.
+    if label.ends_with(tail) { let stem: str = label[0..label.len() - tail.len()].clone(); if stem.contains(" ") { return stem } }
+    label
+}
+
+priv fn agent_gone(live: str) -> bool { json_text(live, "availability") == "unavailable" }
+
+/// `off`, `good`, `warning` or `danger`.
+pub fn agent_tone(live: str, on: bool) -> str {
+    if !on || live.is_empty() || (json_text(live, "driver") != "acpRegistry" && agent_sought(live)) { return "off" }
+    let state = json_text(live, "status")
+    if agent_gone(live) { state = "error" } else if agent_unsure(live) { state = "neutral" }
+    match state {
+        "ready" => "good",
+        "warning" => "warning",
+        "error" => if json_at(live, "installed") != "true" || json_text(live, "auth.status") == "unauthenticated" { "warning" } else { "danger" },
+        _ => "off",
+    }
+}
+
+/// How an agent is doing: its tone, the line, and what is behind it.
+pub fn agent_state(live: str, on: bool) -> (str, str, str) {
+    let tone = agent_tone(live, on)
+    if !on { return (tone, "Off", "") }
+    if live.is_empty() { return (tone, "Checking provider status", "Waiting for the server to report installation and authentication details.") }
+    let told = json_text(live, "message")
+    let state = json_text(live, "status")
+    let auth = json_text(live, "auth.status")
+    if agent_gone(live) { let why = json_text(live, "unavailableReason"); return (tone, "Unavailable", if why.is_empty() { told } else { why }) }
+    // Off on the machine, but on for the chosen project: nothing has checked it.
+    if state == "disabled" { return (tone, "Not checked yet", "") }
+    if agent_sought(live) && json_text(live, "driver") != "acpRegistry" { return (tone, "Checking provider status", told) }
+    if json_at(live, "installed") != "true" { return (tone, "Not installed", if told.is_empty() { "This provider's command-line tool wasn't found." } else { told }) }
+    let plan = agent_plan(live)
+    let tail = if plan.is_empty() { "" } else { " · $plan" }
+    if auth == "unauthenticated" { return (tone, "Not signed in$tail", told) }
+    if agent_unsure(live) { return (tone, "Sign-in not checked", told) }
+    if state == "warning" { return (tone, "Needs attention", if told.is_empty() { "The provider is installed, but the server could not fully verify it." } else { told }) }
+    if state == "error" { return (tone, "Unavailable", if told.is_empty() { "The provider failed its startup checks." } else { told }) }
+    if auth == "authenticated" { return (tone, "Signed in$tail", told) }
+    (tone, "Ready", told)
+}
+
+/// The version that runs, "" for an agent that is not there.
+pub fn agent_version(live: str) -> str { if json_at(live, "installed") == "true" { version_said(json_text(live, "version")) } else { "" } }
+
+/// Why an agent that is missing cannot start: a title, what to do, and a command that installs it. Nothing when its program is not the reason.
+pub fn agent_lacks(set: str, live: str) -> Option<(str, str, str)> {
+    let kind = json_text(set, "driver")
+    if live.is_empty() || json_at(live, "installed") == "true" || kind == "antigravity" || codex_kept(set) || !json_text(set, "config.serverUrl").trim().is_empty() { return .None }
+    let usual = ""
+    for f in driver_fields(kind) { if field_of(f, 0) == "binaryPath" { usual = field_of(f, 4) } }
+    if usual.is_empty() { return .None }
+    let own = json_text(set, "config.binaryPath").trim().clone()
+    let same = own.is_empty() || own == usual
+    let install = if same && kind == "pi" { "npm install -g --ignore-scripts @earendil-works/pi-coding-agent" } else { "" }
+    .Some(("Can't start `${if same { usual.clone() } else { own }}`", if same { "Install ${driver_name(kind)}, or enter the full path to it." } else { "Change the command, or clear it to use `$usual`." }, install))
+}
+
+/// A note above the settings. `look` is `info`, `warning` or `error`; `first` lets the mark and the button stand at its first line.
+pub fn v_alert(look: str, mark: str, title: str, about: str, tools: str, role: str, first: bool) -> str {
+    let tint = match look {
+        "error" => "text-sm border-error/32 bg-error-surface text-error-foreground [&amp;_[data-slot=alert-description]]:text-error-foreground/80 [&amp;_svg]:text-error",
+        "warning" => "text-sm border-warning/32 bg-warning-surface text-warning-foreground [&amp;_[data-slot=alert-description]]:text-warning-foreground/80 [&amp;_svg]:text-warning",
+        _ => "text-card-foreground text-sm border-info/32 bg-info/4 [&amp;_svg]:text-info",
+    }
+    let row = if !first { "items-center" } else if tools.is_empty() { "items-start" } else { "items-start min-h-7 pt-1 sm:min-h-6 sm:pt-0.5" }
+    let foot = if tools.is_empty() { "" } else { "<div class=\"ml-auto flex shrink-0 items-center ${if first { "h-lh self-start" } else { "self-center" }}\"><div class=\"flex gap-1\" data-slot=\"alert-action\">$tools</div></div>" }
+    "<div class=\"relative rounded-xl border px-3.5 py-3 $tint\" data-slot=\"alert\" data-variant=\"$look\" role=\"$role\"><div class=\"flex flex-wrap gap-2 $row\">${if mark.is_empty() { "" } else { "<div class=\"flex shrink-0 items-center justify-center ${if first { "h-lh w-4 [&amp;&gt;svg]:size-4" } else { "size-4 [&amp;&gt;svg]:size-full" }}\">${icon(mark, "")}</div>" }}<div class=\"flex min-w-0 max-w-max grow basis-[min(10rem,calc(100%-1.5rem))] flex-col gap-0.5\">${if title.is_empty() { "" } else { "<div class=\"font-medium\" data-slot=\"alert-title\">$title</div>" }}${if about.is_empty() { "" } else { "<div class=\"flex flex-col gap-2.5 text-muted-foreground\" data-slot=\"alert-description\">$about</div>" }}</div>$foot</div></div>"
+}
+
+/// A command to run by hand, with a button that copies it.
+priv fn v_command(id: str, command: str, installs: bool) -> str { "<div class=\"flex w-fit max-w-full min-w-0 items-center gap-1 rounded-md border border-border/70 bg-background/60 py-0.5 pr-0.5 pl-2\"><code dir=\"ltr\" class=\"min-w-0 truncate font-mono text-xs text-foreground\">${esc(command)}</code>${v_button("ghost-muted:icon-xs", if installs { "set-agent-command-in" } else { "set-agent-command" }, id, "data-say=\"Copy command\" aria-label=\"Copy ${if installs { "install" } else { "update" }} command\"", icon("copy", ""))}</div>" }
+
+/// What stands above the settings of an agent. `shut`: this session cannot change it.
+pub fn App.v_agent_notes(s: App, id: str, shut: bool) -> str {
+    let set = s.agent_set(id)
+    let live = s.agent_live(id)
+    let on = s.agent_goes(id)
+    let (tone, line, why) = agent_state(live, on)
+    let news = version_news(live, on)
+    let going = s.version_going(id, live)
+    let out = ""
+    let link = json_text(live, "auth.action.url")
+    // The account's own rows offer the install or the sign-in.
+    let inside = json_at(live, "installed") == "true"
+    let below = !shut && !live.is_empty() && (if inside { json_text(live, "auth.status") == "unauthenticated" && agent_account_can(live) } else { json_at(live, "setup.canInstall") == "true" })
+    if !link.is_empty() && !shut {
+        out.push(v_alert("warning", "log-in", "Sign in to continue", "<p>${ticked(json_text(live, "auth.action.message"))}</p><code dir=\"ltr\" class=\"font-mono text-xs break-all\">${esc(link)}</code>", v_button("outline:xs", "acp-link", id, "", "${icon("external-link", "")}Continue authentication"), "alert", false))
+    } else if (tone == "warning" || tone == "danger") && !below && !news.again && going.is_empty() {
+        let (title, about, install) = agent_lacks(set, live) ?? (line, why.clone(), "")
+        let lacks = agent_lacks(set, live) is .Some(_)
+        let body = if about.is_empty() { "" } else { "<p class=\"text-muted-foreground [overflow-wrap:anywhere]\">${ticked(about)}</p>${if install.is_empty() { "" } else { v_command(id, install, true) }}" }
+        out.push(v_alert(if tone == "danger" { "error" } else { "warning" }, "triangle-alert", "<span class=\"text-foreground [overflow-wrap:anywhere]\">${ticked(title)}</span>", body, if lacks && !shut { v_button("outline:xs", "set-agent-program", id, "", "Edit command") } else { "" }, "alert", true))
+    }
+    if !news.title.is_empty() {
+        let strong = version_warns(live, on) || news.again
+        let failed = version_failed(live, going)
+        let run = if shut { "" } else { version_run(live, news) }
+        let body = ""
+        if !news.about.is_empty() { body.push("<p class=\"[overflow-wrap:anywhere]\">${ticked(news.about)}</p>") }
+        if news.again && !why.is_empty() { body.push("<p class=\"text-xs [overflow-wrap:anywhere]\">${ticked(why)}</p>") }
+        if !failed.is_empty() { body.push("<p class=\"text-warning [overflow-wrap:anywhere]\">${ticked(failed)}</p>") }
+        if !news.command.is_empty() && (run.is_empty() || !failed.is_empty()) { body.push(v_command(id, news.command, false)) }
+        let button = if run.is_empty() { "" } else { v_button("outline:xs", "set-agent-update", "$id\t${news.target}", if going.is_empty() { "aria-busy=\"false\"" } else { "aria-busy=\"true\" disabled=\"\"" }, if going.is_empty() { "${icon("download", "")}${esc(run)}" } else { "${icon("loader-circle", "animate-spin").replace("aria-hidden=\"true\"", "aria-label=\"Loading\"")}Updating" }) }
+        out.push(v_alert(if strong { "warning" } else { "info" }, if strong { "triangle-alert" } else if news.check_failed { "info" } else { "circle-arrow-up" }, news.title, body, button, "status", false))
+    }
+    let waits = if on && going.is_empty() { up_restart_note(live) } else { "" }
+    if !waits.is_empty() { out.push(v_alert("info", "info", "", "<p class=\"[overflow-wrap:anywhere]\">${ticked(waits)}</p>", "", "status", false)) }
+    out
+}
+
+// How the last save of a field went
+
+/// The place on the page that a field or a button saves. One name for what saves together.
+priv fn mark_place(key: str) -> str {
+    if one_of("name accent", key) { return "name" }
+    for lead in ["arg", "env", "key"] { if key.starts_with("$lead:") { return lead.clone() } }
+    if key.starts_with("cfg:") { key[0..key.find("@") ?? key.len()].clone() } else { "" }
+}
+
+priv fn mark_event(name: str, id: str) -> str { match name {
+    "set-agent-usage" => "usage",
+    "set-agent-hue" => "name",
+    "set-agent-clear" => "cfg:$id",
+    "set-agent-more" | "set-agent-less" | "set-agent-lock" => "env",
+    "set-agent-arg-more" | "set-agent-arg-less" => "arg",
+    "set-agent-key-off" => "key",
+    _ => "",
+} }
+
+pub fn App.mark_puts(s: App) -> str { s.typed("agent:puts", "0") }
+
+/// Something at `key` was changed, or `name` was clicked. `before`: how many saves there were until then.
+pub fn App.mark_note(mut s: App, key: str, name: str, id: str, before: str) {
+    let place = if name.is_empty() { mark_place(key) } else { mark_event(name, id) }
+    let now = s.mark_puts()
+    let old = s.typed("agent:mark", "")
+    if now != before { s.type_put("agent:mark", if place.is_empty() { "" } else { "$place\tsaving\t$now" }) }
+    // What could not be saved was typed back to what is saved.
+    else if !place.is_empty() && old.starts_with("$place\tfailed") { s.type_off("agent:mark") }
+}
+
+/// The machine answered the last save.
+pub fn App.mark_settle(mut s: App, saved: bool) {
+    let at = s.typed("agent:mark", "")
+    if field_of(at, 1) != "saving" { return }
+    let (place, n) = (field_of(at, 0), field_of(at, 2))
+    s.type_put("agent:mark", "$place\t${if saved { "saved" } else { "failed" }}\t$n")
+    if saved { s.dom.tell('J', "set-later", "[2000,${quote("agent-mark\t$n")}]") }
+}
+
+/// Two seconds later the mark goes, unless there is a newer one.
+pub fn App.mark_gone(mut s: App, n: str) { if s.typed("agent:mark", "").ends_with("\tsaved\t$n") { s.type_off("agent:mark") } }
+
+/// Sends again what could not be saved, and only that.
+pub fn App.mark_again(mut s: App) {
+    let place = field_of(s.typed("agent:mark", ""), 0)
+    let tried = s.typed("agent:again", "")
+    if tried.is_empty() { return }
+    let before = s.mark_puts()
+    if place == "env" { s.agent_field_put("environment", json_at(tried, "environment")) }
+    else if place == "arg" { s.agent_cfg("commandArgs", json_at(tried, "config.commandArgs")) }
+    else if place.starts_with("cfg:") { let key = after_prefix(place, "cfg:"); s.agent_cfg(key, json_at(tried, "config.$key")) }
+    if s.mark_puts() != before { s.type_put("agent:mark", "$place\tsaving\t${s.mark_puts()}") }
+}
+
+/// What a field holds that could not be saved, or what is saved.
+pub fn App.mark_held(s: App, key: str, saved: str) -> str { if s.typed("agent:mark", "").starts_with("cfg:$key\tfailed") { json_text(s.typed("agent:again", ""), "config.$key") } else { saved } }
+
+/// Shows right after a field's name how its save went. It takes no room, so nothing moves.
+pub fn App.v_mark(s: App, place: str) -> str {
+    let at = s.typed("agent:mark", "")
+    let state = if field_of(at, 0) == place { field_of(at, 1) } else { "" }
+    let again = place == "env" || place == "arg" || place.starts_with("cfg:")
+    let (told, shown) = match state {
+        "failed" => ("Not saved", "<span data-k=\"no\" aria-hidden=\"true\" class=\"text-destructive\">Not saved</span>${if again { v_button("outline:micro", "set-agent-retry", "", "", "Try again") } else { "" }}"),
+        // Most saves finish before this appears.
+        "saving" => ("", "<span data-k=\"on\" aria-hidden=\"true\" class=\"text-muted-foreground transition-opacity delay-400 starting:opacity-0\">Saving…</span>"),
+        _ => (if state == "saved" { "Saved" } else { "" }, "<span data-k=\"yes\" aria-hidden=\"true\" class=\"inline-flex items-center gap-1 text-muted-foreground transition-opacity duration-200${if state == "saved" { "" } else { " invisible opacity-0 transition-[opacity,visibility]" }}\">${icon("check", "size-3")}Saved</span>"),
+    }
+    "<span class=\"relative inline-block h-5 w-0 align-top font-normal\" style=\"margin-inline-start:-6px\"><span role=\"status\" class=\"sr-only\">$told</span><span class=\"absolute inset-y-0 start-2 inline-flex items-center gap-1.5 whitespace-nowrap text-xs\">$shown</span></span>"
+}

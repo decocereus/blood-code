@@ -961,6 +961,40 @@ const SUITES = {
     } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("['blood:pairs', 'blood:machine'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
 
+  // Sharing & access of a machine that is not in use: the switches of T3 Connect are there and change that machine, no thread opens, and a reload shows the same machine.
+  async accessFar(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], far = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
+    const text = () => cdp.eval(`document.querySelector('#connections-environment')?.closest('section, [data-slot]')?.parentElement.innerText ?? document.body.innerText`)
+    // The machine answers for its link; nobody is really signed in, so T3 Connect itself is never asked.
+    const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:far.url, until:Date.now() + 1e9, token:'e2e'}]))})
+      const link = window.e2eLink = { linked:true, cloudUserId:'u', managedTunnelActive:true, publishAgentActivity:false, holdWebhooksWhileOffline:false, linkRevoked:false, linkableHere:true, reachability:{status:'reachable', readyConnections:4, protocol:'quic'} }, sent = window.e2eSent = [], real = window.fetch
+      const may = ['access:read', 'access:write', 'relay:read', 'relay:write', 'relay:configure', 'orchestration:read', 'orchestration:operate', 'settings:write']
+      window.fetch = async (to, o) => {
+        const u = new URL(to?.url ?? to, location.href), json = v => new Response(JSON.stringify(v), {headers:{'content-type':'application/json'}})
+        if (u.pathname === '/api/connect/link-state') return json(u.origin === '${far.url}' ? link : {...link, linked:false, managedTunnelActive:false})
+        if (u.pathname.startsWith('/api/connect/')) { sent.push(u.origin + u.pathname); if (u.pathname.endsWith('/unlink')) Object.assign(link, {linked:false, managedTunnelActive:false, reachability:undefined}); return json({}) }
+        if (u.pathname === '/api/auth/session') return json({authenticated:true, permissions:may, scopes:may})
+        return real(to, o)
+      }`)
+    const TUNNEL = '[data-act=link-tunnel][data-id="env-e2e-two"]', signed = () => cdp.eval(`bloodCode.event('acct', 'in', '{"id":"u"}')`)
+    // Suites before this one in the same browser may have started threads.
+    const launched = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === 'orchestration.launchThread').length, before = await launched()
+    try {
+      await cdp.goto(baseUrl + '/settings/access'); await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-two')`); await signed()
+      await click('[data-act=menu-share-at]'); await click('[data-act=share-at][data-id="env-e2e-two"]')
+      if (!await waitFor(`document.querySelector('${TUNNEL}')?.ariaChecked === 'true' && !document.querySelector('${TUNNEL}').disabled`)) throw Error('No T3 Connect switch: ' + (await text()).slice(0, 600))
+      const said = await text(); for (const w of ['This environment is available to your other devices through T3 Connect.', 'Tunnel connected · 4 connections · QUIC', 'Publish agent activity', 'Hold webhooks while offline', 'Use in another app (MCP)']) if (!said.includes(w) && !await cdp.eval(`document.body.innerText.includes(${JSON.stringify(w)})`)) bad.push(['missing', w])
+      await cdp.screenshot('access-far'); await click(TUNNEL)
+      if (!await waitFor(`document.querySelector('${TUNNEL}')?.ariaChecked === 'false'`)) bad.push(['still on', (await text()).slice(0, 600)])
+      const sent = await cdp.eval('e2eSent'); if (sent.length !== 1 || sent[0] !== far.url + '/api/connect/unlink') bad.push(['sent', sent])
+      const at = await cdp.eval('location.pathname + location.search'); if (at !== '/settings/access?machine=env-e2e-two') bad.push(['address', at])
+      if (await launched() !== before) bad.push('a thread was started')
+      await cdp.goto(baseUrl + '/settings/access?machine=env-e2e-two'); await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-two')`); await signed()
+      if (!await waitFor(`!!document.querySelector('${TUNNEL}')`)) bad.push('lost after a reload')
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('access-far-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await deaf(); far.proc.kill(); await cdp.eval("['blood:pairs', 'blood:machine'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+  },
+
   async existingGroups(cdp, baseUrl) {
     const {click, waitFor} = controls(cdp)
     const moves = async () => {
@@ -2287,6 +2321,25 @@ const SUITES = {
       const all = JSON.parse(await cdp.eval(`e2eSaid.findLast(s => s[0] === 'routing-ends')[2]`)), of = id => all.find(w => w.target.environmentId === id)?.profile, odd = of('odd'), bad = of('bad')
       return {ok: odd?.httpBaseUrl === 'http://[::1]:9' && odd.wsBaseUrl === 'ws://[::1]:9' && bad?.httpBaseUrl === 'ftp://bad.test' && of('loose') === null, odd, bad, loose: of('loose')}
     } finally { await deaf() }
+  },
+
+  // ChatGPT for Codex: a connected plan is greeted once, however the window is closed, and an answer brought back in the address goes to its machine.
+  async codexBack(cdp, baseUrl) {
+    const {waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, KEY = 't3:chatgpt-sharing-welcome:v1'
+    const plan = is => post(`${baseUrl}/e2e/plan?is=${is}`), hello = `document.body.innerText.includes('Your ChatGPT plan is connected')`
+    try {
+      await plan(1); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await cdp.eval(`localStorage.removeItem('${KEY}')`)
+      for (const look of ['blood', 't3']) {
+        await cdp.eval(`localStorage.removeItem('${KEY}'); localStorage.setItem('blood:look', '${look}')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        await want(look + ': the greeting', hello); await cdp.screenshot('chatgpt-hello-' + look); await press('Escape'); await want(look + ': it closes', `!(${hello}) && JSON.parse(localStorage.getItem('${KEY}')).length === 1`)
+      }
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('the thread', `!!document.querySelector('[data-input=draft]')`); await pause(2500); if (await cdp.eval(hello)) bad.push('it came twice')
+      const came = encodeURIComponent(JSON.stringify({environmentId:'env-e2e-local', instanceId:'codex', flowId:'flow-e2e', callbackUrl:'http://localhost:1455/auth/callback?code=c&state=s', returnHash:''}))
+      await cdp.goto(baseUrl + '/settings/providers#codex-auth=' + came); await want('the address is clean', `!location.href.includes('codex-auth')`)
+      let sent = []; for (let i = 0; i < 40 && !sent.length; i++) { sent = (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(l => l.tag === 'provider.auth.complete'); await pause(100) }
+      if (sent.length !== 1) bad.push(`the answer was sent ${sent.length} times`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await plan(0); await cdp.eval(`['blood:look', '${KEY}'].forEach(k => localStorage.removeItem(k))`).catch(() => {}) }
   },
 
   async auth(cdp, baseUrl) {

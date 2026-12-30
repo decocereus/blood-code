@@ -14,8 +14,10 @@ pub fn App.set_pick_of(s: App, key: str) -> Option<Pick> {
 }
 
 /// The first ready agent's own default.
-priv fn App.set_first_pick(s: App) -> Option<Pick> {
-    for a in s.menus.agents {
+priv fn App.set_first_pick(s: App) -> Option<Pick> { s.first_pick_at(s.aim().spot) }
+
+priv fn App.first_pick_at(s: App, spot: str) -> Option<Pick> {
+    for a in s.spot_agents(spot) {
         if !a.enabled || !a.ready || a.cards.is_empty() { continue }
         let best = 0u64
         for i in 0..a.cards.len() { if a.cards[i].usual { best = i; break } }
@@ -25,8 +27,24 @@ priv fn App.set_first_pick(s: App) -> Option<Pick> {
 }
 
 pub fn App.traits_of(s: App, p: Pick) -> Vec<Trait> {
-    let .Some(c) = s.card(p.agent, p.model) else { return [] }
-    cron_traits(c, p)
+    if s.spot_card(p.agent, p.model) is .Some(c) { return cron_traits(c, p) }
+    if !s.model_gone(p) || s.spot_driver(p.agent) == "antigravity" { return [] }
+    // What was chosen stays, to be seen and kept.
+    let out: Vec<Trait> = []
+    for i in 0..p.ids.len() {
+        let v = p.values[i].clone()
+        let toggle = one_of("true false", v)
+        out.push(Trait { id: p.ids[i].clone(), label: match p.ids[i] { "agent" => "Agent", "effort" => "Effort", "reasoningEffort" => "Reasoning effort", "variant" => "Reasoning", _ => p.ids[i].clone() }, toggle, value: v.clone(), reasoning: false, choices: if toggle { [] } else { [Choice { id: unquoted(v), label: unquoted(v), about: "", usual: false }] } })
+    }
+    out
+}
+
+priv fn App.spot_driver(s: App, agent: str) -> str { for a in s.spot_agents(s.aim().spot) { if a.id == agent { return a.driver.clone() } }; "" }
+
+/// Whether an agent that tells its models itself has this one no more.
+priv fn App.model_gone(s: App, p: Pick) -> bool {
+    let driver = s.spot_driver(p.agent)
+    one_of("codex opencode antigravity cursor githubCopilot pi acpRegistry", driver) && !one_of("antigravity:antigravity-default acpRegistry:default", "$driver:${p.model}") && s.spot_card(p.agent, p.model) is .None
 }
 
 pub fn trait_said(t: Trait) -> str {
@@ -36,13 +54,45 @@ pub fn trait_said(t: Trait) -> str {
     ""
 }
 
+/// Whether no machine has a default model and what each would take by itself differs. One that has not told its agents yet does not count.
+priv fn App.auto_mixed(s: App) -> bool {
+    if s.set_raw("s:defaultModelSelection").starts_with("{") || s.set_mixed("s:defaultModelSelection") { return false }
+    let first = ""
+    for a in s.aims_up() {
+        if a.spot != "own" && !s.pages.settings.cron.far.contains(a.spot) { continue }
+        let now = if s.first_pick_at(a.spot) is .Some(p) { p.key() } else { "-" }
+        if first.is_empty() { first = now } else if first != now { return true }
+    }
+    false
+}
+
+/// What is said of the default model and under it.
+pub fn App.first_model_said(s: App, about: str) -> str {
+    let key = "s:defaultModelSelection"
+    let saved = s.set_raw(key).starts_with("{")
+    let (mixed, auto) = (s.set_mixed(key), s.auto_mixed())
+    let .Some(p) = s.set_pick_of(key) else { return about.clone() }
+    let says = if !s.pages.settings.scope.is_empty() { "Model for new threads in this project." } else if !saved && !mixed && !auto { "New threads use the current thread’s model or your last pick, then the model shown here. Projects can override this." } else { about.clone() }
+    let more = if auto { "Automatic defaults differ. Select one environment or choose a shared model to edit effort." } else if mixed { "Defaults differ. Select one environment or choose a shared model to edit effort." } else if saved { let lost = s.agent_lost(p.agent); if lost.is_empty() { s.model_barred(key, p.agent, p.model) } else { lost } } else { "" }
+    if more.is_empty() { says } else { "$says</p><p class=\"pt-0.5 text-xs text-muted-foreground\">${esc(more)}" }
+}
+
+/// Why the agent of a saved model cannot run, "" when it can.
+priv fn App.agent_lost(s: App, id: str) -> str {
+    let all = s.spot_agents(s.aim().spot)
+    if all.is_empty() { return "" }
+    for a in all { if a.id == id { let name = if a.name.is_empty() { driver_name(a.driver) } else { a.name.clone() }; return if !a.enabled { "$name is turned off." } else if !a.ready { "$name is unavailable." } else { "" } } }
+    "This provider is not available on this environment."
+}
+
 /// The two buttons that choose a model and its options.
 pub fn App.v_model_pick(s: App, key: str, name: str) -> str {
     let more = ""
+    if one_of("s:defaultModelSelection s:fallbackModelSelection", key) && !s.set_raw(key).starts_with("{") && s.set_pick_of("s:defaultModelSelection") is .None { return "<span class=\"text-sm text-muted-foreground\">${if s.set_mixed(key) { "Mixed" } else { "No providers available" }}</span>" }
     if s.set_pick_of(key) is .Some(now) {
         let said: Vec<str> = []
         for t in s.traits_of(now) { let w = trait_said(t); let twice = false; for x in said { if x == w { twice = true } }; if !w.is_empty() && !twice { said.push(w) } }
-        if !said.is_empty() && !s.set_mixed(key) {
+        if !said.is_empty() && !s.set_mixed(key) && !(key == "s:defaultModelSelection" && s.auto_mixed()) {
             let all = esc(std.text.join(said, " · "))
             more = "<button type=\"button\" class=\"${esc(css("pick_more"))}\" aria-label=\"$all\" aria-haspopup=\"menu\" data-slot=\"menu-trigger\" data-act=\"menu-set-pick\" data-id=\"@traits:$key\"><span class=\"flex min-w-0 w-full items-center gap-1.5\">${icon("gauge", "shrink-0 size-4").replace("<svg ", "<svg data-composer-control-icon=\"true\" ")}<span data-composer-control-label=\"true\" class=\"min-w-0 truncate\">$all</span></span></button>"
         }
@@ -68,16 +118,19 @@ pub fn App.v_model_button(s: App, key: str, name: str) -> str {
     let label = "None"
     let full = label.clone()
     let logo = ""
+    let gone = false
     if s.set_pick_of(key) is .Some(now) {
         label = now.model.clone()
         full = now.model.clone()
-        if s.card(now.agent, now.model) is .Some(c) { label = c.short.clone(); full = c.name.clone() }
-        let a = s.agent_at(now.agent)
+        if s.spot_card(now.agent, now.model) is .Some(c) { label = c.short.clone(); full = c.name.clone() } else if s.model_gone(now) { full = "${now.model} (Unavailable)"; gone = true }
+        let known = s.spot_driver(now.agent)
+        let driver = if known.is_empty() { now.agent.clone() } else { known }
         let writer = s.writer_face(now.agent, "h-4", "size-4 mx-0!", "var(--contrast-input)")
-        logo = "<span data-chat-provider-model-picker-icon=\"true\" class=\"contents\">${if !writer.is_empty() && one_of(TEXT_MODELS, key) { writer } else { "<span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible h-4\">${set_logo(if a == std.u64.MAX { now.agent.clone() } else { s.menus.agents[a].driver.clone() }, "size-4 mx-0!")}</span>" }}</span>"
-        if s.set_mixed(key) { label = "Mixed"; full = "Mixed"; logo = "" }
+        logo = "<span data-chat-provider-model-picker-icon=\"true\" class=\"contents\">${if !writer.is_empty() && one_of(TEXT_MODELS, key) { writer } else { "<span class=\"relative isolate z-30 inline-flex shrink-0 items-center justify-center overflow-visible h-4\">${set_logo(driver, "size-4 mx-0!")}</span>" }}</span>"
+        if s.set_mixed(key) { label = "Mixed"; full = "Mixed"; logo = "" } else if key == "s:defaultModelSelection" && s.auto_mixed() { label = "Automatic (mixed)"; full = label.clone(); logo = "" }
     }
-    "<button type=\"button\" class=\"${esc(css("pick"))}\" aria-label=\"${esc("${model_setting(key, name)}: $full")}\" data-chat-provider-model-picker=\"true\" aria-haspopup=\"dialog\" data-slot=\"popover-trigger\" data-act=\"menu-model\" data-id=\"$key\"><span class=\"flex min-w-0 flex-1 items-center gap-1.5\">$logo<span class=\"min-w-0 flex-1 overflow-hidden truncate\" data-chat-provider-model-picker-label=\"true\">${esc(label)}</span></span></button>"
+    if label == "Mixed" || label == "Automatic (mixed)" { gone = false }
+    "<button type=\"button\" class=\"${esc(css("pick"))}\" aria-label=\"${esc("${model_setting(key, name)}: $full")}\" data-chat-provider-model-picker=\"true\" aria-haspopup=\"dialog\" data-slot=\"popover-trigger\" data-act=\"menu-model\" data-id=\"$key\"><span class=\"flex min-w-0 flex-1 items-center gap-1.5\">$logo<span class=\"min-w-0 flex-1 overflow-hidden truncate\" data-chat-provider-model-picker-label=\"true\">${esc(label)}</span>${if gone { "<span data-slot=\"badge\" class=\"$TINY_TAG\">Unavailable</span>" } else { "" }}</span></button>"
 }
 
 /// The options of the model a setting holds.

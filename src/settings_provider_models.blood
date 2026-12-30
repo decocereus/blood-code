@@ -1,0 +1,248 @@
+/// The models of an agent on its page: which the picker shows, favourites, their order, and models of the reader's own.
+namespace blood_code
+
+priv fn has_fast(m: str) -> bool {
+    for (_, d) in json_each(json_at(m, "capabilities.optionDescriptors")) {
+        if json_text(d, "id") == "fastMode" { return true }
+        if json_text(d, "id") == "serviceTier" && json_text(d, "type") == "select" { for (_, o) in json_each(json_at(d, "options")) { if json_text(o, "id") == "fast" || json_text(o, "label") == "Fast" { return true } } }
+    }
+    false
+}
+
+priv fn has_reasoning(m: str) -> bool { for (_, d) in json_each(json_at(m, "capabilities.optionDescriptors")) { if (json_text(d, "type") == "select" && json_text(d, "role") == "reasoning") || one_of("reasoningEffort effort reasoning variant reasoning_effort thinking_level thought_level thinking", json_text(d, "id")) { return true } }; false }
+
+pub struct ModelRow { slug: str, name: str, own: bool, note: str, group: i64, off: bool, gone: bool }
+
+priv fn App.agent_favs(s: App, id: str) -> Vec<str> { let out: Vec<str> = []; for (_, f) in json_each(s.set_raw("s:favorites")) { if json_text(f, "provider") == id { out.push(json_text(f, "model")) } }; out }
+
+priv fn App.agent_hidden(s: App, id: str) -> Vec<str> { [unquoted(m) for (_, m) in json_each(json_at(s.set_raw("s:providerModelPreferences"), "$id.hiddenModels"))] }
+
+/// The models of an agent as its page lists them: favourites, the rest, the hidden.
+priv fn App.agent_models(s: App, id: str) -> Vec<ModelRow> {
+    let live = s.agent_live(id)
+    let favs = s.agent_favs(id)
+    let hidden = s.agent_hidden(id)
+    let order: Vec<str> = [unquoted(m) for (_, m) in json_each(json_at(s.set_raw("s:providerModelPreferences"), "$id.modelOrder"))]
+    let all: Vec<ModelRow> = []
+    let reasons = false
+    for (_, m) in json_each(json_at(live, "models")) { if has_reasoning(m) { reasons = true } }
+    let lists: Vec<Vec<(str, str)>> = [json_each(json_at(live, "models")), json_each(json_at(s.agent_set(id), "config.customModels"))]
+    let first = true
+    for list in lists {
+        for (_, m) in list {
+            let plain = m.starts_with("\"")
+            let slug = if plain { unquoted(m) } else { json_text(m, "slug") }
+            let known = false
+            for a in all { if a.slug == slug { known = true } }
+            if known || slug.is_empty() { continue }
+            let own = !first || json_at(m, "isCustom") == "true"
+            let name = if plain { slug.clone() } else { json_text(m, "name") }
+            let quick = has_fast(m)
+            let bare = reasons && first && !own && json_at(m, "capabilities").starts_with("{") && slug != "default" && slug != "auto" && !has_reasoning(m)
+            all.push(ModelRow { slug: slug.clone(), name: if name.is_empty() { slug.clone() } else { name }, own, note: if quick && bare { "Fast mode · No reasoning" } else if quick { "Fast mode" } else if bare { "No reasoning" } else { "" }, group: if favs.contains(slug) { 0 } else if !own && (s.typed("agent:held:$slug", if hidden.contains(slug) { "yes" } else { "" }) == "yes") { 2 } else { 1 }, off: !own && hidden.contains(slug), gone: false })
+        }
+        first = false
+    }
+    // A favourite the agent no longer reports keeps a row, or its star could not go.
+    for f in favs { let known = false; for a in all { if a.slug == f { known = true } }; if !known { all.push(ModelRow { slug: f.clone(), name: f.clone(), own: false, note: "", group: 0, off: hidden.contains(f), gone: true }) } }
+    let out: Vec<ModelRow> = []
+    for g in 0i64..3i64 {
+        for o in order { for m in all { if m.group == g && m.slug == o { out.push(m.clone()) } } }
+        for m in all { if m.group == g && !order.contains(m.slug) { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// Whether a model's ID says no more than its name: "Claude Opus 5" and "claude-opus-5".
+pub fn slug_repeats(name: str, slug: str) -> bool { slug_flat(name) == slug_flat(slug) }
+
+priv fn slug_flat(t: str) -> str {
+    let out = ""
+    let gap = false
+    for p in lower(t).replace("_", " ").replace(".", " ").replace("-", " ").replace("\t", " ").split(" ") { if !p.is_empty() { if gap { out.push("-") }; out.push(p) } else { continue }; gap = true }
+    out
+}
+
+/// What the button for all of them does: hides the ones that are shown, or shows them again when none is.
+priv fn models_bulk(shown: Vec<ModelRow>) -> (bool, Vec<str>) {
+    let on: Vec<str> = [m.slug.clone() for m in shown if !m.own && !m.off]
+    if !on.is_empty() { return (true, on) }
+    (false, [m.slug.clone() for m in shown if !m.own && m.off])
+}
+
+priv fn App.models_found(s: App, all: Vec<ModelRow>) -> Vec<ModelRow> {
+    let want = if all.len() > 8 { sought(s.typed("agent:filter", "").trim()) } else { "" }
+    [m.clone() for m in all if want.is_empty() || sought(m.name).contains(want) || sought(m.slug).contains(want)]
+}
+
+/// A long list shows its first twenty, with every favourite, every own model, and what was just moved.
+priv fn App.models_cut(s: App, shown: Vec<ModelRow>) -> Vec<ModelRow> {
+    if shown.len() <= 25 { return [m.clone() for m in shown] }
+    let out: Vec<ModelRow> = []
+    for i in 0..shown.len() { if i < 20 || shown[i].group == 0 || shown[i].own || !s.typed("agent:near:${shown[i].slug}", "").is_empty() { out.push(shown[i].clone()) } }
+    out
+}
+
+priv const ON_ROW: str = "opacity-0 group-hover/model:opacity-100 group-focus-within/model:opacity-100 pointer-coarse:opacity-100"
+
+priv fn how_many(n: u64, one: str, more: str) -> str { "$n ${if n == 1 { one.clone() } else { more.clone() }}" }
+
+pub fn App.v_agent_models(s: App, id: str, set: str) -> str {
+    let all = s.agent_models(id)
+    let find = all.len() > 8
+    let shown = s.models_found(all)
+    let seeks = find && !s.typed("agent:filter", "").trim().is_empty()
+    let may = s.one_can("settings:write")
+    let edit = s.one_can("orchestration:operate")
+    let own = 0u64
+    let built = 0u64
+    let favs = 0u64
+    let hidden = 0u64
+    for m in all { if m.own { own += 1 } else if !m.gone { built += 1 }; if m.group == 0 { favs += 1 }; if m.off { hidden += 1 } }
+    let (hides, slugs) = models_bulk(shown)
+    let n = slugs.len()
+    let word = if seeks { "${if hides { "Hide" } else { "Show" }} ${how_many(n, "match", "matches")}" } else if hides { "Hide all" } else { "Show all" }
+    let bulk = if may && built > 1 && n > 0 { v_button("outline:xs", "set-model-all", id, "", word) } else { "" }
+    let adds = edit && json_text(set, "driver") != "antigravity"
+    let adding = adds && !s.typed("agent:adding", "").is_empty()
+    let about = if all.is_empty() { "No models yet. They appear here once this provider is set up." } else if !may { "This connection lacks permission to change settings on the selected environment." } else if built > 0 { "Turn a model off to hide it from the model picker." } else { "" }
+    let tools = "<div class=\"flex max-w-full flex-wrap items-center justify-end gap-2\">${if find { "" } else { bulk.clone() }}${if adds { v_button("outline:xs", "set-model-add", "", "aria-expanded=\"${yes(adding)}\"", "${icon("plus", "")}Add custom model") } else { "" }}</div>"
+    let body = ""
+    if adding {
+        let wrong = let_wrong(s, "model")
+        let hint = match json_text(set, "driver") { "codex" => "gpt-6.7-codex-ultra-preview", "claudeAgent" => "claude-sonnet-5", "cursor" => "claude-sonnet-4-6", "opencode" => "openai/gpt-5", "pi" => "anthropic/claude-sonnet-5", _ => "model-slug" }
+        body.push("<div data-k=\"model-new\" class=\"flex flex-col gap-3 rounded-md border border-border bg-muted/20 p-3\"><div class=\"flex flex-col gap-1\"><label class=\"text-xs text-muted-foreground\">Model ID</label>${v_text("agent:model", s.typed("agent:model", ""), hint, "Model ID", "@min-[32rem]/models:w-96", "data-live=\"\" data-enter=\"set-model-save\" data-escape=\"set-model-stop\" aria-invalid=\"${yes(!wrong.is_empty())}\"")}${if wrong.is_empty() { "" } else { "<p role=\"alert\" class=\"text-xs text-destructive\">${esc(wrong)}</p>" }}</div><div class=\"flex gap-2\">${v_button("default:sm", "set-model-save", id, "", "Add")}${v_button("ghost:sm", "set-model-stop", "", "", "Cancel")}</div></div>")
+    }
+    if find {
+        let count = "${how_many(all.len(), "model", "models")}${if favs > 0 { " · ${how_many(favs, "favorite", "favorites")}" } else { "" }}${if hidden > 0 { " · $hidden hidden" } else { "" }}"
+        body.push("<div data-k=\"model-find\" class=\"flex flex-wrap items-center gap-2\"><div class=\"w-full @min-[28rem]/models:w-56\">${v_text("agent:filter", s.typed("agent:filter", ""), "Filter models", "Filter models", "w-full", "data-live=\"\" data-escape=\"set-model-all-words\"")}</div><span class=\"text-xs text-muted-foreground\">$count</span>${if bulk.is_empty() { "" } else { "<div class=\"ms-auto flex\">$bulk</div>" }}</div>")
+    }
+    if seeks && shown.is_empty() { body.push("<div data-k=\"model-none\" class=\"flex flex-wrap items-center gap-3\"><p class=\"text-sm text-muted-foreground\">No models match.</p>${v_button("outline:sm", "set-model-all-words", "", "", "Clear filter")}</div>") }
+    let cut = s.models_cut(shown)
+    let open = !s.typed("agent:every", "").is_empty()
+    let folds = cut.len() < shown.len()
+    let list = if open { shown.clone() } else { cut }
+    let rows = ""
+    let last: i64 = -1
+    for i in 0..list.len() {
+        let m: view ModelRow = list[i]
+        if m.group != last && (favs > 0 || m.group == 2) { rows.push("<div class=\"px-2 pb-1 text-xs text-muted-foreground ${if i == 0 { "pt-1" } else { "pt-4" }}\">${match m.group { 0 => "Favorites", 1 => "All", _ => "Hidden from picker" }}</div>") }
+        last = m.group
+        let at = 0u64
+        for j in 0..all.len() { if all[j].slug == m.slug { at = j } }
+        let up = at > 0 && all[at - 1].group == m.group
+        let down = at + 1 < all.len() && all[at + 1].group == m.group
+        rows.push("<div data-k=\"model:${esc(m.slug)}\">${s.v_model_row(m, up, down, may && !seeks, may, edit, own > 0)}${if m.own && edit && s.typed("own:at", "") == m.slug { s.v_own(m.slug, json_text(set, "driver")) } else { "" }}</div>")
+    }
+    body.push("<div data-k=\"model-list\" class=\"-mx-2\">$rows</div>")
+    if folds { body.push(v_button("outline:sm", "set-model-every", "", "aria-expanded=\"${yes(open)}\"", if open { "Show less" } else { "Show all ${shown.len()} ${if seeks { "matches" } else { "models" }}" }).replace("<button type=\"button\" class=\"", "<button type=\"button\" class=\"w-full ")) }
+    v_part("", "Models", if about.is_empty() { tools } else { "$tools\t$about" }, "<div class=\"@container/models flex flex-col gap-2 px-3 pb-3 sm:px-4\">$body</div>", false)
+}
+
+priv fn App.v_model_row(s: App, m: ModelRow, up: bool, down: bool, moves: bool, may: bool, edit: bool, menus: bool) -> str {
+    let name = esc(m.name)
+    let slug = esc(m.slug)
+    let fav = m.group == 0
+    let text = "<span tabindex=\"0\" data-say=\"$slug\" class=\"flex min-w-0 flex-1 flex-col rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @min-[28rem]/models:flex-row @min-[28rem]/models:items-baseline @min-[28rem]/models:gap-2\"><span class=\"flex min-w-0 items-baseline gap-2\"><span dir=\"auto\" class=\"text-sm [overflow-wrap:anywhere] @min-[28rem]/models:truncate ${if m.off { "text-muted-foreground" } else { "text-foreground/90" }}\">$name</span>${if m.own { "<span class=\"shrink-0 text-xs text-muted-foreground\">custom</span>" } else { "" }}</span>${if slug_repeats(m.name, m.slug) { "" } else { "<code class=\"font-mono text-xs text-muted-foreground [overflow-wrap:anywhere] @min-[28rem]/models:shrink-99 @min-[28rem]/models:truncate\">$slug</code>" }}${if m.note.is_empty() { "" } else { "<span class=\"hidden shrink-0 text-xs text-muted-foreground @min-[28rem]/models:inline\">${m.note}</span>" }}</span>"
+    let steps = if !moves { "" } else { "<span class=\"flex shrink-0 ${if m.off { "invisible" } else { ON_ROW.clone() }}\">${v_button("ghost-muted:icon-xs", "set-model-up", m.slug, "${if up { "" } else { "disabled=\"\" " }}aria-label=\"Move $name up\" data-say=\"Move up\"", icon("arrow-up", ""))}${v_button("ghost-muted:icon-xs", "set-model-down", m.slug, "${if down { "" } else { "disabled=\"\" " }}aria-label=\"Move $name down\" data-say=\"Move down\"", icon("arrow-down", ""))}</span>" }
+    let menu = if !edit || !menus { "" } else if m.own { v_button("ghost-muted:icon-sm", "menu-agent-model", m.slug, "aria-haspopup=\"menu\" aria-label=\"More actions for $name\" data-say=\"More actions\"", icon("ellipsis-vertical", "")) } else { "<span aria-hidden=\"true\" class=\"hidden size-8 shrink-0 sm:size-7 @min-[28rem]/models:block\"></span>" }
+    let star = "<span class=\"flex shrink-0 ${if fav { "" } else if may { ON_ROW.clone() } else { "invisible" }}\">${v_button("ghost-muted:icon-xs", "set-model-fav", m.slug, "${if may { "" } else { "disabled=\"\" " }}aria-label=\"${if fav { "Remove $name from favorites" } else { "Add $name to favorites" }}\" data-say=\"${if fav { "Remove from favorites" } else { "Add to favorites" }}\"", icon("star", if fav { "fill-current text-warning" } else { "" }))}</span>"
+    "<div data-model-slug=\"$slug\" class=\"group/model flex min-h-8 items-center gap-1 @min-[28rem]/models:gap-2 rounded-md px-2 py-0.5 transition-colors hover:bg-muted/30 pointer-coarse:min-h-11\">$text$steps$menu$star<span class=\"flex shrink-0 items-center\" data-say=\"${if m.own { "Custom models are always shown in the picker" } else if m.off { "Hidden from picker" } else { "Shown in picker" }}\">${v_switch(!m.off, "Show ${m.name} in the model picker", "set-model-flip", m.slug, m.own || !may).replace(esc(css("switch")), esc(css("switch_small"))).replace(esc(css("thumb")), esc(css("thumb_small")))}</span></div>"
+}
+
+/// The preferences of an agent's models: `key` is `hiddenModels` or `modelOrder`.
+priv fn App.model_put(mut s: App, id: str, key: str, list: Vec<str>) {
+    let all = s.set_raw("s:providerModelPreferences")
+    if !all.starts_with("{") { all = "{}" }
+    let own = json_at(all, id)
+    if own.is_empty() { own = "{\"hiddenModels\":[],\"modelOrder\":[]}" }
+    let next = json_put(all, id, json_put(own, key, list_json(list)))
+    s.set_save("providerModelPreferences", next, "{\"providerModelPreferences\":$next}")
+}
+
+/// Hides or shows these, and leaves the others.
+priv fn App.models_hide(mut s: App, id: str, slugs: Vec<str>, hide: bool) {
+    let now = s.agent_hidden(id)
+    now.retain { m => !slugs.contains(m) }
+    if hide { for m in slugs { now.push(m.clone()) } }
+    s.model_put(id, "hiddenModels", now)
+}
+
+pub fn App.agent_models_event(mut s: App, name: str, id: str) -> bool {
+    let me = s.agent_here()
+    match name {
+        "menu-agent-model" => s.show_layer("menu:agent-model", id),
+        "set-model-fav" => {
+            s.type_put("agent:near:$id", "1")
+            let out: Vec<str> = []
+            let had = false
+            for (_, f) in json_each(s.set_raw("s:favorites")) { if json_text(f, "provider") == me && json_text(f, "model") == id { had = true } else { out.push(f.clone()) } }
+            if !had { out.push("{\"provider\":${quote(me)},\"model\":${quote(id)}}") }
+            let next = "[${joined(out, ",")}]"
+            s.set_save("favorites", next, "{\"favorites\":$next}")
+        },
+        "set-model-flip" => { let off = s.agent_hidden(me).contains(id); if s.typed("agent:held:$id", "").is_empty() { s.type_put("agent:held:$id", if off { "yes" } else { "no" }) }; s.models_hide(me, [id.clone()], !off) },
+        "set-model-every" => if s.typed("agent:every", "").is_empty() { s.type_put("agent:every", "1") } else { s.type_off("agent:every") },
+        "set-model-all-words" => s.type_off("agent:filter"),
+        "set-model-all" => {
+            let (hide, slugs) = models_bulk(s.models_found(s.agent_models(id)))
+            if slugs.is_empty() { return true }
+            s.type_off("agent:held:")
+            let was = "$id\t${if hide { "show" } else { "hide" }}\t${joined(slugs, "\t")}"
+            let n = slugs.len()
+            s.models_hide(id, slugs, hide)
+            s.work_tell("${how_many(n, "model", "models")} ${if hide { "hidden from" } else { "shown in" }} the model picker", "success")
+            s.pages.work.said_do = ("set-model-undo", was, "Undo")
+            s.work_toast()
+        },
+        "set-model-undo" => {
+            let part: Vec<str> = [p.clone() for p in id.split("\t")]
+            if part.len() < 3 { return true }
+            let slugs: Vec<str> = [part[i].clone() for i in 2..part.len()]
+            s.models_hide(part[0].clone(), slugs, part[1] == "hide")
+            s.pages.work.said = ""
+            s.work_toast()
+        },
+        "set-model-up" | "set-model-down" => {
+            let list: Vec<str> = [m.slug.clone() for m in s.agent_models(me)]
+            let at = std.u64.MAX
+            for i in 0..list.len() { if list[i] == id { at = i } }
+            if at == std.u64.MAX { return true }
+            let to = if name == "set-model-up" { if at == 0 { return true } else { at - 1 } } else { at + 1 }
+            if to >= list.len() { return true }
+            s.type_put("agent:near:$id", "1")
+            let other = list[to].clone()
+            list[to] = id.clone()
+            list[at] = other
+            s.model_put(me, "modelOrder", list)
+        },
+        "set-model-add" => { s.type_put("agent:adding", "1"); s.dom.tell('J', "set-focus", "agent:model") },
+        "set-model-stop" => { s.type_off("agent:adding"); s.type_off("agent:model"); let _ = s.pages.settings.wrong.remove("model") },
+        "set-model-save" => {
+            // Enter in the field names no agent; its button does.
+            let slug = s.typed("agent:model", "").trim()
+            let wrong = if slug.is_empty() { "Enter a model ID." } else { "" }
+            for m in s.agent_models(me) { if m.slug == slug { wrong = if m.own { "That custom model is already saved." } else { "That model is already built in." } } }
+            if !wrong.is_empty() { s.pages.settings.wrong.insert("model", wrong); return true }
+            let list: Vec<str> = [m.clone() for (_, m) in json_each(json_at(s.agent_set(me), "config.customModels"))]
+            list.push(quote(slug))
+            s.type_off("agent:adding"); s.type_off("agent:model"); s.type_off("agent:filter")
+            let _ = s.pages.settings.wrong.remove("model")
+            s.agent_cfg("customModels", "[${joined(list, ",")}]")
+        },
+        "set-model-drop" => {
+            s.close_layer()
+            if s.typed("own:at", "") == id { s.type_off("own:") }
+            let order: Vec<str> = [unquoted(m) for (_, m) in json_each(json_at(s.set_raw("s:providerModelPreferences"), "$me.modelOrder"))]
+            if order.contains(id) { order.retain { m => m != id }; s.model_put(me, "modelOrder", order) }
+            if s.agent_favs(me).contains(id) { let _ = s.agent_models_event("set-model-fav", id) }
+            let list: Vec<str> = [m.clone() for (_, m) in json_each(json_at(s.agent_set(me), "config.customModels")) if unquoted(m) != id && json_text(m, "slug") != id]
+            s.agent_cfg("customModels", if list.is_empty() { "" } else { "[${joined(list, ",")}]" })
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// What a model of the reader's own is called.
+pub fn App.model_called(s: App, slug: str) -> str { for m in s.agent_models(s.agent_here()) { if m.slug == slug { return m.name.clone() } }; slug.clone() }
