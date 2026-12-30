@@ -1118,7 +1118,7 @@ const SUITES = {
       // The empty panel by the arrow keys.
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await click('[data-right-panel-toggle]'); const LAUNCH = '[data-surface-launcher-keys]', can = `[...document.querySelectorAll('${LAUNCH} [data-act=panel-open]')]`
       if (await waitFor(`!!${q(LAUNCH)}`)) {
-        await cdp.eval(`${q(LAUNCH)}.focus()`); await press('ArrowDown'); await want('down goes to the first', `document.activeElement === ${can}[0]`); await press('ArrowDown'); await want('and to the second', `document.activeElement === ${can}[1]`)
+        await cdp.eval(`${q(LAUNCH)}.focus()`); await press('ArrowDown'); await want('down goes to the first', `document.activeElement === ${can}[0]`); await cdp.eval(`window.bloodCode && import('./main.js').then(m => { m.extra['panel-focus']('${LAUNCH}'); return new Promise(r => requestAnimationFrame(() => r())) })`); await want('a late focus leaves it there', `document.activeElement === ${can}[0]`); await press('ArrowDown'); await want('and to the second', `document.activeElement === ${can}[1]`)
         await press('ArrowUp'); await press('ArrowUp'); await want('round at the end', `${q(LAUNCH)}.contains(document.activeElement) && document.activeElement !== ${can}[0]`)
       } else bad.push('no empty panel')
       // A pasted list is taken back in one step, and what was typed before it stays.
@@ -1132,8 +1132,16 @@ const SUITES = {
       await type('i love slop'); await want('the phrase shows it', `JSON.parse(localStorage.getItem('t3code:client-settings:v1') ?? '{}').hiddenSettingsUnlocked === true`)
       await cdp.goto(baseUrl + '/settings/labs'); await want('it is there', `document.body.innerText.includes('Slop') && document.body.innerText.includes('Hide again')`); await cdp.screenshot('labs-hidden')
       await click('[data-act=set-slop-hide]'); await want('hidden again', `!document.body.innerText.includes('Hide again')`)
+      // Reading aloud goes on behind settings and ends when its thread is left, for another thread or a page. The voice only counts.
+      await cdp.eval(`localStorage.setItem('t3code:client-settings:v1', '{"readAloud":{"provider":"system","voice":"","speed":1,"skipCodeBlocks":true}}')`)
+      const SAY = '[data-act=aloud-toggle]', BAR = '[data-act=aloud-stop]', on = `!!${q(BAR)} && window.saying === true`, off = `!${q(BAR)} && window.saying === false`
+      const read = async name => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want(name + ': the button', `!!${q(SAY)}`); await cdp.eval(`speechSynthesis.speak = () => { window.saying = true }; speechSynthesis.cancel = () => { window.saying = false }`); await click(SAY); await want(name + ': it reads', on) }
+      await read('thread'); await click('[data-act=page][data-id=settings]'); await want('settings are open', `location.pathname.startsWith('/settings')`); await pause(200); if (!await cdp.eval(`window.saying === true`)) bad.push('settings ended the reading')
+      await press('Escape'); await want('it still reads after settings', on); await click(row('t7')); await want('another thread ends it', off)
+      const found = await cdp.eval(`import('./panel_pdf.js').then(m => JSON.stringify([m.holds(['co\\u00adop', 'er'], 'cooper'), m.holds(['x\\u0332-', '\\n', 'ray'], 'x\\u0332ray'), m.holds(['12-', '\\n', '13'], '12-13')]))`); if (found !== '[[true,true],[true,false,true],[true,false,true]]') bad.push('words in a PDF: ' + found)
+      await read('page'); await cdp.eval(`window.bloodCode.event('page', 'pull-requests', '')`); await want('a page ends it', `window.saying === false`)
       return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
-    } finally { await cdp.eval(`['blood:panel', 'blood:unsent'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await groupsOff(cdp, baseUrl) }
+    } finally { await cdp.eval(`['blood:panel', 'blood:unsent', 't3code:client-settings:v1'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await groupsOff(cdp, baseUrl) }
   },
 
   // Threads picked with Cmd and Shift, and dragged by one of them into a group, with the real mouse.

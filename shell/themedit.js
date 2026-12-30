@@ -21,9 +21,12 @@ const hang = () => {
   const r = b.getBoundingClientRect(), q = p.getBoundingClientRect(), under = r.bottom + 10, over = r.top - 10 - q.height
   p.style.left = between(r.right - q.width, 5, innerWidth - q.width - 5) + 'px'; p.style.top = between(under + q.height <= innerHeight - 5 || r.top < innerHeight - r.bottom ? under : over, 5, Math.max(5, innerHeight - q.height - 5)) + 'px'; p.style.visibility = ''
 }
-let open = null, from = null
+let open = null, from = null, opener = null, stood = false
+// What had the focus before the editor stood there gets it back, unless something else took it.
+document.addEventListener('focusin', e => { if (!panel() && e.target !== document.body) opener = e.target })
 new MutationObserver(all => {
   lay()
+  if (stood !== !!panel()) { stood = !stood; if (!stood && opener?.isConnected && (document.activeElement === document.body || !document.activeElement)) opener.focus({ preventScroll: true }) }
   // A colour changed elsewhere shows in its field, unless the reader is typing there.
   for (const f of room.querySelectorAll('[data-theme-field]')) if (f !== document.activeElement && f.value !== f.defaultValue) f.value = f.defaultValue
   for (const f of room.querySelectorAll('[data-tone-key][type=range]')) if (f.value !== f.defaultValue) f.value = f.defaultValue

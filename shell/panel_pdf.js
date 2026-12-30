@@ -9,10 +9,10 @@ const css = new CSSStyleSheet(); css.replaceSync(`/* TextLayer geometry follows 
 document.adoptedStyleSheets.push(css)
 const app = window.bloodCode, all = new Map()
 // Text as it is searched, by the rules of PDF.js: a word cut at the end of a line is whole again, and any white space is one blank.
-const plain = t => t.toLowerCase().replace(/[\uff10-\uff19\uff41-\uff5a\ufb00-\ufb06]/g, c => c.normalize('NFKC')).normalize('NFC').replace(/i\u0307/g, 'i').normalize('NFC').replace(/ς/g, 'σ').replace(/[\u2010\u2011]/g, '-').replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/¼/g, '1/4').replace(/½/g, '1/2').replace(/¾/g, '3/4')
+const plain = t => t.replace(/\u00ad/g, '').toLowerCase().replace(/[\uff10-\uff19\uff41-\uff5a\ufb00-\ufb06]/g, c => c.normalize('NFKC')).normalize('NFC').replace(/i\u0307/g, 'i').normalize('NFC').replace(/ς/g, 'σ').replace(/[\u2010\u2011]/g, '-').replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/¼/g, '1/4').replace(/½/g, '1/2').replace(/¾/g, '3/4')
 // "Wi-" and "Fi" keep their hyphen. Looked for while capitals can still be told.
 const NAME = /(?<=\p{Ll}\p{M}*[-\u2010\u2011])\n(?=\p{Lu})/gu, KANA = '[\\p{Ideographic}\\u3005\\u303b\\u3040-\\u30ff\\u31f0-\\u31ff\\uff66-\\uff9f]', EAST = new RegExp(`(${KANA})\n(?=${KANA})`, 'gu')
-export const fold = t => plain(t.replace(NAME, '')).replace(/(\p{L})-\n(?=\p{L})/gu, '$1').replace(EAST, '$1').replace(/\S-(?:\n-)*\n/gu, m => m.replace(/\n/g, '')).replace(/\s+/g, ' ')
+export const fold = t => plain(t.replace(NAME, '')).replace(EAST, '$1').replace(/(?<=\p{L}\p{M}*)-\n(?=\p{L})/gu, '').replace(/\S-(?:\n-)*\n/gu, m => m.replace(/\n/g, '')).replace(/\s+/g, ' ')
 const asked = t => { const q = plain(t).replace(/\s+/g, ' '); return q.trim() ? q : '' }
 // A letter with the accents after it, or a Korean syllable in its parts: they become one sign together.
 const SIGN = /^[^][\p{M}\u1160-\u11ff]*/u
@@ -22,12 +22,12 @@ export const holds = (runs, query) => {
   const text = fold(all); if (!text.includes(q)) return hit
   // Every sign keeps its place while it is folded one at a time; what the rules join is left out.
   const own = [], out = []; let from = 0; const gone = new Set([...all.matchAll(NAME)].map(m => m.index)); runs.forEach((r, i) => { for (let k = 0; k < r.length;) { const c = SIGN.exec(r.slice(k, k + 40))[0]; if (!gone.has(from + k)) for (const x of plain(c)) { out.push(x); own.push(i) } k += c.length } from += r.length })
-  let t = ''; const who = [], east = new RegExp(KANA, 'u'), letter = /\p{L}/u
+  let t = '', base = ''; const who = [], east = new RegExp(KANA, 'u'), letter = /\p{L}/u
   for (let i = 0; i < out.length; i++) {
     const c = out[i], last = t.at(-1) ?? ''
     if (c === '\n' && (east.test(last) && east.test(out[i + 1] ?? '') || out[i - 1] === '-' && /\S/.test(t.at(-2) ?? ' '))) continue
-    if (/\s/.test(c)) { if (last !== ' ') { t += ' '; who.push(own[i]) } } else if (c === '-' && out[i + 1] === '\n' && letter.test(last) && letter.test(out[i + 2] ?? '')) i++
-    else { t += c; for (let u = 0; u < c.length; u++) who.push(own[i]) }
+    if (/\s/.test(c)) { if (last !== ' ') { t += ' '; base = ' '; who.push(own[i]) } } else if (c === '-' && out[i + 1] === '\n' && letter.test(base) && letter.test(out[i + 2] ?? '')) i++
+    else { t += c; if (!/\p{M}/u.test(c)) base = c; for (let u = 0; u < c.length; u++) who.push(own[i]) }
   }
   for (let at = t.indexOf(q); at >= 0; at = t.indexOf(q, at + q.length)) for (let u = at; u < at + q.length; u++) hit[who[u]] = true
   return hit

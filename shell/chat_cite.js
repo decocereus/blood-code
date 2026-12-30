@@ -102,8 +102,8 @@ function show(chip, html, note, { from, fresh }) {
   el.addEventListener('mousedown', e => { if (e.target.closest('button')) e.preventDefault() })
   el.addEventListener('keydown', e => {
     e.stopPropagation(); if (e.isComposing || e.keyCode === 229) return
-    if (e.key === 'Escape') { e.preventDefault(); if (box.asks) { parts(); text.focus() } else if (box.hears) app.event('talk-cite-hush'); else quit() }
-    else if (e.key === 'Enter' && e.target === text && !e.shiftKey && !e.altKey) { e.preventDefault(); save(e.metaKey || e.ctrlKey) }
+    if (e.key === 'Escape') { if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return; e.preventDefault(); if (box.asks) { parts(); text.focus() } else if (box.hears) app.event('talk-cite-hush'); else quit() }
+    else if (e.key === 'Enter' && e.target === text && !e.shiftKey && !e.altKey) { e.preventDefault(); if (!e.repeat) save(e.metaKey || e.ctrlKey) }
   })
   parts(); put(); text.focus({ preventScroll: true }); text.setSelectionRange(note.length, note.length); text.scrollTop = text.scrollHeight
 }
