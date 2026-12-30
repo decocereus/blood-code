@@ -84,6 +84,9 @@ priv fn App.checkout_root(s: App, spot: str, project: str) -> str {
 /// One project group across connected machines, preserving per-machine checkouts even when two machines share project IDs.
 pub struct ScopeGroup { key: str, name: str, lead: Project, all: Vec<Project>, ids: Vec<str>, gone: bool }
 
+/// The folder a project is told by: the one on the machine in use, where it has one.
+pub fn ScopeGroup.root(g: ScopeGroup) -> str { for p in g.all { if p.host.is_empty() { return p.root.clone() } }; g.lead.root.clone() }
+
 /// Every checkout across all connected machines in T3 environment order (remote machines first, serving machine last),
 /// stripped of heavy `raw` / `favicon` payloads.
 pub fn App.scope_projects(s: App) -> Vec<Project> {
@@ -133,11 +136,13 @@ pub fn App.scope_clear(mut s: App) {
     s.pages.settings.scope = ""
     let _ = s.pages.settings.data.remove("across:key")
     let _ = s.pages.settings.data.remove("across:in")
+    let _ = s.pages.settings.data.remove("across:want")
 }
 
 /// Selects a project scope (`"id\tgroup_key"` or legacy bare `"id"`), keeping `across:key` in sync.
 pub fn App.scope_pick(mut s: App, id: str) {
     let tab = id.find("\t") ?? id.len()
+    let _ = s.pages.settings.data.remove("across:want")
     if id.is_empty() {
         s.scope_clear()
     } else if tab < id.len() {
@@ -150,6 +155,45 @@ pub fn App.scope_pick(mut s: App, id: str) {
         let _ = s.pages.settings.data.remove("across:in")
     }
     s.pages.settings.drafts = Map.new()
+}
+
+// The address
+
+/// What the pages of settings add to their address, so a reload and a link keep it: the project by the key of its group, the machine and the checkout, as T3 writes them.
+pub fn App.scope_kept(s: App, machine: bool) -> str {
+    let w: view Settings = s.pages.settings
+    let out = ""
+    let want = s.set_data("across:want")
+    if !w.scope.is_empty() { let key = s.set_data("across:key"); if key.is_empty() { if s.scope_selected() is .Some(g) { key = g.key.clone() } }; if !key.is_empty() { out.push("&project=${percent(key)}") } }
+    let on = s.spot_on()
+    if machine && on != "*" && (on != "own" || s.machines_on().len() > 1) { let id = if on == "own" { s.machine_id() } else { on }; if !id.is_empty() { out.push("&machine=${percent(id)}") } }
+    let one = s.set_data("across:in")
+    if want.is_empty() && !one.is_empty() { for p in s.scope_checkouts() { if p.id == one { want = s.kin_folder(p); break } } }
+    if !want.is_empty() { out.push("&checkout=${percent(want)}") }
+    out
+}
+
+/// Takes the project, machine and checkout from an address. One that names none of them leaves what was chosen, as moving between the pages does.
+pub fn App.scope_asked(mut s: App, page: str, ask: str) {
+    let (project, checkout) = (addr_of(ask, "project"), addr_of(ask, "checkout"))
+    let machine = addr_of(ask, "machine")
+    if machine.is_empty() && project.is_empty() && !page.ends_with("/scheduled-tasks") { machine = addr_of(ask, "environmentId") }
+    if project.is_empty() && checkout.is_empty() && machine.is_empty() { return }
+    s.scope_clear()
+    // The projects may not be there yet, so the key stands for the group until they are.
+    if !project.is_empty() { s.scope_pick("$project\t$project"); s.pages.settings.data.insert("across:want", checkout) }
+    if machine.is_empty() { let _ = s.pages.settings.data.remove("across:on") } else { s.pages.settings.data.insert("across:on", if machine == s.machine_id() { "own" } else { machine }) }
+}
+
+/// Finds the project and the checkout an address named, once the machines told theirs.
+pub fn App.scope_settle(mut s: App) {
+    if !s.pages.settings.data.contains("across:want") { return }
+    let .Some(g) = s.scope_selected() else { return }
+    let checkout = s.set_data("across:want")
+    let _ = s.pages.settings.data.remove("across:want")
+    s.pages.settings.scope = g.lead.id.clone()
+    if checkout.is_empty() { return }
+    for p in g.all { if s.kin_folder(p) == checkout { s.pages.settings.data.insert("across:in", p.id.clone()); s.pages.settings.data.insert("across:on", if p.host.is_empty() { "own" } else { p.host.clone() }); return } }
 }
 
 /// Picks the selected project group out of a pre-built `groups` list (avoids rebuilding `scope_groups_raw`).
@@ -606,18 +650,10 @@ pub fn App.set_lock(s: App, key: str) -> str {
     if !key.starts_with("s:") { return "" }
     let all = s.aims()
     let up: Vec<Aim> = [a.clone() for a in all if a.up]
-    for a in up { let rule = if a.spot == "own" { s.set_data("config.managedPolicy") } else { s.spot_conf(a.spot, "managedPolicy") }; if !rule.is_empty() { let why = policy_locks(rule, key[2..key.len()].clone()); if !why.is_empty() { return why } } }
+    for a in up { let rule = if a.spot == "own" { s.set_data("config.managedPolicy") } else { s.spot_conf(a.spot, "managedPolicy") }; if !rule.is_empty() { let why = policy_locks(rule, key[2..key.len()].clone()); if !why.is_empty() { return why }; if key == "s:guestSharingEnabled" && s.set_raw(key) != "true" { let no = policy_denies(rule, "connect", "T3 Connect"); if !no.is_empty() { return no } } } }
     if up.is_empty() {
         for a in all { if a.link != std.u64.MAX && s.fleet.links[a.link].tie == .Up && !s.pages.settings.wrong.contains("dconf@${a.spot}") { return "Loading…" } }
-        if all.is_empty() {
-            let on = s.spot_on()
-            if on != "*" && on != "own" && !s.machines.list.any({ m => m.id == on }) { return "This environment is no longer available." }
-            if !s.pages.settings.scope.is_empty() {
-                if s.scope_selected() is .None { return "This project is no longer available." }
-                if on != "*" { return "This project has no checkout on this environment." }
-            }
-            return ""
-        }
+        if all.is_empty() { return s.scope_gone(page) }
         return "Reconnect the selected environment to change this setting."
     }
     let no: Vec<str> = []
@@ -625,6 +661,96 @@ pub fn App.set_lock(s: App, key: str) -> str {
     if !no.is_empty() { return "This connection lacks permission to change settings on ${std.text.join(no, ", ")}." }
     if !s.pages.settings.scope.is_empty() && !s.set_scoped(key) { return "Environment-wide setting. Select All projects to change it." }
     ""
+}
+
+/// What says that the choice above a page points at nothing any more.
+pub fn App.scope_gone(s: App, page: str) -> str {
+    let on = if aim_one(page) { s.one_on() } else { s.spot_on() }
+    if on != "*" && on != "own" && !s.machines.list.any({ m => m.id == on }) { return "This environment is no longer available." }
+    if s.pages.settings.scope.is_empty() { return "" }
+    if s.scope_selected() is .None { return "This project is no longer available." }
+    if s.aims().is_empty() { "This project has no checkout on this environment." } else { "" }
+}
+
+/// What stands in place of a page when what is chosen above it is gone or away. The pages of tasks and projects say it themselves.
+pub fn App.scope_lost(s: App, page: str) -> str {
+    if aim_free(page) || one_of("projects scheduled-tasks", page) || !s.pages.settings.at { return "" }
+    let gone = s.scope_gone(page)
+    if !gone.is_empty() || !s.pages.settings.scope.is_empty() { return gone }
+    let on = if aim_one(page) { s.one_on() } else { s.spot_on() }
+    if on == "*" || on == "own" { return "" }
+    // On its way for the first time it is not away, and until it told its settings there is nothing to show.
+    let k = s.link_of(on)
+    if k != std.u64.MAX && s.fleet.links[k].tie != .Up && s.fleet.links[k].tries == 0 { return SCOPE_WAITS.clone() }
+    if !s.up_on(on) { return "Reconnect ${s.spot_label(on)} to change its settings." }
+    if s.set_data("far:sets@$on").is_empty() && s.far_asked(k, "set:dconf\t$on") { SCOPE_WAITS.clone() } else { "" }
+}
+
+priv const SCOPE_WAITS: str = "Loading…"
+
+/// The sentence in place of a page.
+pub fn v_scope_lost(why: str) -> str {
+    if why != SCOPE_WAITS { return "<p class=\"text-sm text-muted-foreground\">${esc(why)}</p>" }
+    "<p role=\"status\" class=\"inline-flex items-center gap-2 text-sm text-muted-foreground\">${icon("loader-circle", "motion-safe:animate-spin size-3.5 text-muted-foreground")}$why</p>"
+}
+
+/// The address of the machine that serves this page, which only the browser knows.
+pub fn App.base_needs(mut s: App) { if !s.pages.settings.asked.contains("base") { s.pages.settings.asked.push("base"); s.dom.tell('J', "set-base", "") } }
+
+/// Where a machine is reached. The one that serves this page is at the page's own address.
+priv fn App.spot_address(s: App, p: Site) -> str {
+    let own = if p.id == "own" && p.about == "This device" { s.set_data("base") } else { "" }
+    strip_url_host(if own.is_empty() { p.about } else { own })
+}
+
+/// One of the machines, or all of them, to choose from as a row.
+priv fn v_scope_choice(act: str, id: str, mark: str, label: str, about: str) -> str {
+    "<button type=\"button\" data-k=\"spot:${esc(id)}\" data-act=\"$act\" data-id=\"${esc(id)}\" class=\"first:rounded-t-xl last:rounded-b-xl px-3 py-3 sm:px-4 flex w-full min-w-0 cursor-pointer items-center gap-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\">$mark<span class=\"flex min-w-0 flex-1 items-baseline gap-2\"><span class=\"min-w-0 truncate text-sm font-medium\" dir=\"auto\">${esc(label)}</span>${if about.is_empty() { "" } else { "<span dir=\"ltr\" title=\"${esc(about)}\" class=\"min-w-16 flex-1 truncate text-xs text-muted-foreground\">${esc(about)}</span>" }}</span>${icon("chevron-right", "size-4 shrink-0 text-muted-foreground")}</button>"
+}
+
+/// A line, and the machines to choose from as rows: those of `ids`, or all.
+pub fn App.v_scope_choices(s: App, line: str, ids: Vec<str>, act: str) -> str {
+    let rows = ""
+    for p in s.spots() { if ids.is_empty() || ids.contains(p.id) { rows.push(v_scope_choice(act, p.id, s.spot_mark(p.id, SCOPE_MARK), p.label, s.spot_address(p))) } }
+    v_scope_told(line, rows)
+}
+
+priv const SCOPE_MARK: str = "size-4 shrink-0 text-muted-foreground"
+
+priv fn v_scope_told(line: str, rows: str) -> str { "<div class=\"space-y-3\"><p role=\"status\" class=\"px-3 text-sm text-muted-foreground sm:px-4\">$line</p>${if rows.is_empty() { "" } else { v_card(rows) }}</div>" }
+
+// A found setting that what is chosen above the page does not hold
+
+/// Settings each machine has for itself, and those of machines that a project does not change.
+priv const OWNER_ONE: str = "worktree-fast-checkout speech-post-processing-model telemetry-export mcp-servers"
+priv const OWNER_ALL: str = "storage-delete-now storage-worktrees-location storage-artifacts fallback-model snooze-options thread-groups guest-links workflows-beta background-compaction-beta delete-old-tool-calls compact-idle-threads provider-update-checks keep-awake-while-agents-work background-activity add-project-starts-in ghq-clone-layout prompt-suggestions agent-feedback issue-trackers source-control"
+
+/// Where a setting can be changed when not here: on "one" machine or on "all" of them.
+pub fn App.scope_owner(s: App, page: str, row: str) -> str {
+    if row.is_empty() || aim_free(page) { return "" }
+    let scoped = !s.pages.settings.scope.is_empty()
+    if one_of(OWNER_ONE, row) { return if scoped || (!aim_one(page) && s.spot_on() == "*" && s.spots().len() > 1) { "one" } else { "" } }
+    if scoped && (one_of(OWNER_ALL, row) || row.starts_with("source-control-host-")) { "all" } else { "" }
+}
+
+/// Said in place of the page the search led to, with where to go instead.
+pub fn App.v_scope_owner(s: App, page: str) -> str {
+    let row = s.set_data("across:owner")
+    let owner = s.scope_owner(page, row)
+    if owner.is_empty() { return "" }
+    let title = ""
+    for line in set_finds().split("\n") { if field_of(line, 0) == row { title = field_of(line, 1); break } }
+    let line = "${esc(title)} is not available for the selected target. Choose its owning scope to continue."
+    if owner == "one" { return s.v_scope_choices(line, [], "set-owner") }
+    v_scope_told(line, v_scope_choice("set-owner", "*", icon("layers", SCOPE_MARK), "Open all environments", ""))
+}
+
+/// Goes to where the setting is, and shows it.
+priv fn App.scope_owned(mut s: App, on: str) {
+    let row = s.set_data("across:owner")
+    s.scope_clear()
+    let _ = s.scope_event("set-across", on)
+    if !row.is_empty() { s.set_go("${s.set_page()}\t$row") }
 }
 
 /// A control that cannot be used says why when the pointer or the keyboard is on it.
@@ -830,6 +956,25 @@ priv fn App.checkouts_in(s: App, g: ScopeGroup, on: str) -> Vec<Project> {
     if out.len() < 2 || out.any({ p => p.host != out[0].host }) { [] } else { out }
 }
 
+/// Whose access is shown, when this device knows more than one machine.
+pub fn App.v_share_picker(s: App) -> str {
+    let list = s.machines_on()
+    if list.len() < 2 { return "" }
+    let (all, at) = (s.share_all(), if s.share_at().is_empty() { s.machine_id() } else { s.share_at() })
+    "<p class=\"flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4\">${v_scope("Showing access for", if all { "All environments" } else { s.machine_name(at) }, "Environment scope", "menu-share-at", if all { "" } else { machine_mark(s.place_kind(at), "size-3.5 shrink-0") }, list.len() > 6)}</p>"
+}
+
+pub fn App.v_share_list(s: App) -> str {
+    let list: Vec<Way> = [Way { id: "", name: "All environments", about: "", mark: icon("layers", "size-3.5 shrink-0"), off: false, pin: "", line: false }]
+    let own = s.machine_id()
+    for m in s.machines_on() {
+        let about = ""
+        for p in s.spots() { if p.id == (if m.id == own { "own" } else { m.id.clone() }) { about = s.spot_address(p) } }
+        list.push(Way { id: m.id.clone(), name: m.label.clone(), about, mark: machine_mark(s.place_kind(m.id), "size-3.5 shrink-0"), off: false, pin: "", line: list.len() == 1 })
+    }
+    s.v_ways("share-at", if s.share_all() { "" } else if s.share_at().is_empty() { own } else { s.share_at() }, list, "Search environments")
+}
+
 priv fn v_scope(lead: str, name: str, about: str, act: str, mark: str, long: bool) -> str {
     "<span class=\"flex min-w-0 flex-wrap items-center gap-1.5\"><span class=\"shrink-0\">$lead</span><button type=\"button\" class=\"${esc(css("scope"))} min-w-0 max-w-72 shrink\" ${if long { "data-slot=\"combobox-trigger\" role=\"combobox\" aria-haspopup=\"dialog\"" } else { "data-slot=\"menu-trigger\" aria-haspopup=\"menu\"" }} aria-label=\"$about: ${esc(name)}\" data-act=\"$act\" data-id=\"$lead\">$mark<span class=\"min-w-0 truncate\" dir=\"auto\">${esc(name)}</span>${icon("chevron-down", "-me-0.5 size-3.5 shrink-0 text-muted-foreground opacity-70")}</button></span>"
 }
@@ -919,8 +1064,8 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
             let id: view str = sorted[i]
             let spot: str = if id == own { "own" } else { sorted[i].clone() }
             for p in spots {
-                if p.id != spot || (one && spot != "own" && s.set_page() != "providers") { continue }
-                let about = if s.machines.list.len() < 2 { "" } else { strip_url_host(p.about) }
+                if p.id != spot { continue }
+                let about = if s.machines.list.len() < 2 { "" } else { s.spot_address(p) }
                 list.push(Way { id: spot.clone(), name: p.label.clone(), about, mark: s.spot_mark(spot, "size-3.5 shrink-0"), off: !(if spot == "own" { !s.lost } else { p.up }), pin: s.v_pin(id, p.label), line: !one && (i == 0 || (s.pinned(sorted[i - 1]) && !s.pinned(id))) })
             }
         }
@@ -928,7 +1073,7 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
         return s.v_ways("set-across", if on == "*" { "" } else { on }, list, "Search environments")
     }
     list.push(Way { name: "All projects", ..whole.clone() })
-    let on = if aim_one(s.set_page()) { "*" } else { s.spot_on() }
+    let on = s.spot_on()
     let selected = s.scope_selected()
     let now = ""
     let groups = s.scope_groups()
@@ -959,7 +1104,7 @@ pub fn App.v_scope_list(s: App, layer: str) -> str {
                 if visible[j].1 == machines { twin_same_machine = true }
             }
         }
-        let where = if !twin { if s.machines.list.len() > 1 { g.lead.root.clone() } else { "" } } else if twin_same_machine { "$machines · ${g.lead.root}" } else { machines.clone() }
+        let where = if !twin { if s.machines.list.len() > 1 { g.root().clone() } else { "" } } else if twin_same_machine { "$machines · ${g.root()}" } else { machines.clone() }
         list.push(Way { id: opt_id, name: g.name.clone(), about: if g.gone { if where.is_empty() { "Archived" } else { "Archived · $where" } } else { where }, mark: project_mark(g.lead, true), line: list.len() == 1, ..whole.clone() })
     }
     s.v_ways("set-scope", now, list, "Search projects")
@@ -980,9 +1125,10 @@ priv fn App.kin_label(s: App, p: Project) -> str {
 
 pub fn App.scope_event(mut s: App, name: str, id: str) -> bool {
     match name {
-        "menu-set-scope" | "menu-set-machine" | "menu-set-checkout" => { s.type_off("scope:"); s.show_layer("menu:${name[5..name.len()]}", ""); s.dom.tell('J', "panel-focus", "[data-set=\"scope:find\"]") },
+        "menu-set-scope" | "menu-set-machine" | "menu-set-checkout" => { s.base_needs(); s.type_off("scope:"); s.show_layer("menu:${name[5..name.len()]}", ""); s.dom.tell('J', "panel-focus", "[data-set=\"scope:find\"]") },
         "set-clean-mode" => s.clean_mode_put(id),
         "set-scope" => { s.scope_pick(id); s.close_layer() },
+        "set-owner" => s.scope_owned(id),
         "set-across" => { let _ = s.pages.settings.data.remove("across:in"); if id.is_empty() || id == "*" { let _ = s.pages.settings.data.remove("across:on") } else { s.pages.settings.data.insert("across:on", id.clone()) }; s.pages.settings.drafts = Map.new(); s.close_layer() },
         "set-checkout" => {
             s.close_layer()

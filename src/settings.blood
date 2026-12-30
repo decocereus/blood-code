@@ -67,6 +67,9 @@ pub fn after_prefix(s: str, prefix: str) -> str {
     if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { "" }
 }
 
+/// The JSON under one key as it is written: a key can hold dots, which `json_at` reads as a path.
+pub fn json_under(raw: str, key: str) -> str { for (k, v) in json_each(raw) { if k == key { return v.clone() } }; "" }
+
 /// The same object with `key` set to `value`, or without it when `value` is empty.
 pub fn json_put(raw: str, key: str, value: str) -> str {
     let out = "{"
@@ -289,7 +292,7 @@ pub fn App.set_busy(s: App, name: str) -> bool { s.pages.settings.busy.contains(
 pub fn App.set_data(s: App, name: str) -> str { s.pages.settings.data.get(name) ?? "" }
 
 /// A page of settings opened. What was searched for stays while the reader goes between the results and their pages.
-pub fn App.settings_opened(mut s: App, fresh: bool) { if fresh { s.pages.settings.find = ""; s.pages.settings.hot = 0 }; s.pages.settings.drafts = Map.new() }
+pub fn App.settings_opened(mut s: App, fresh: bool) { if fresh { s.pages.settings.find = ""; s.pages.settings.hot = 0 }; s.pages.settings.drafts = Map.new(); let _ = s.pages.settings.data.remove("across:owner") }
 
 priv fn App.take_settings(mut s: App, raw: str, whole: bool) {
     if whole { let keep: Map<str, str> = Map.new(); for k in s.pages.settings.vals.keys() { if k.starts_with("d:") { keep.insert(k.clone(), s.pages.settings.vals.get(k) ?? "") } }; s.pages.settings.vals = move keep }
@@ -330,6 +333,7 @@ pub fn App.settings_answer(mut s: App, kind: str, v: std.json.Cursor) fails { st
             "snapshot" => s.take_config(json_at(raw, "config")),
             "settingsUpdated" | "settingsPatched" => s.settings_told(raw),
             "keybindingsUpdated" => for (k, x) in json_each(load) { s.pages.settings.data.insert("config.$k", x.clone()) },
+            "usageLimitSourcesUpdated" => s.pages.settings.data.insert("config.usageLimitSources", json_at(load, "sources")),
             "providerStatuses" => { let p = json_at(load, "providers"); if !p.is_empty() { s.pages.settings.data.insert("config.providers", p) } },
             _ => {},
         }
@@ -345,6 +349,7 @@ pub fn App.settings_answer(mut s: App, kind: str, v: std.json.Cursor) fails { st
         let slot: str = rest[6..rest.len()].clone()
         if slot.starts_with("@") { s.save_in(slot, true, raw); return }
         let _ = s.pages.settings.was.remove(slot)
+        if slot == "s:providerInstances" { s.mark_settle(true) }
         return
     }
     if rest.starts_with("did:") { let name: str = rest[4..rest.len()].clone(); s.pages.settings.busy.retain { b => b != name }; s.settings_did(name, raw) }
@@ -363,6 +368,8 @@ pub fn App.settings_event(mut s: App, name: str, id: str, value: str) -> bool {
 priv fn App.settings_heard(mut s: App, name: str, id: str, value: str) -> bool {
     if s.over_event(name, id, value) { return true }
     match name {
+        // The phrase T3 Code hides a section of Labs behind.
+        "settings-find" if plain_words(value).trim() == "i love slop" => { s.set_put("d:hiddenSettingsUnlocked", "true"); s.pages.settings.find = ""; s.dom.tell('J', "set-clear", ""); let _ = s.settings_event("set-go", "labs\thidden-settings", "") },
         "settings-find" => { s.pages.settings.find = value.clone(); s.pages.settings.hot = 0 },
         "set-find-key" => {
             let hits = s.set_found()
@@ -408,11 +415,12 @@ priv fn App.settings_heard(mut s: App, name: str, id: str, value: str) -> bool {
 }
 
 /// Opens a found setting: its page, unfolded, with the row in view.
-priv fn App.set_go(mut s: App, id: str) {
+pub fn App.set_go(mut s: App, id: str) {
     let (page, row) = split_first(id, "\t")
     s.page_to("settings/$page")
     if row.is_empty() { return }
     if page == "access" { row = s.share_found(row) }
+    if !s.scope_owner(page, row).is_empty() { s.pages.settings.data.insert("across:owner", row.clone()) }
     let part = ""
     let deep = false
     for line in set_rows(page).split("\n") {
@@ -448,6 +456,9 @@ pub fn App.settings_paint(mut s: App) {
     s.pages.settings.at = !is_window(s.kit.page)
 }
 
+/// What Settings asks the machine in use for: CONFIG_SLIM, with what its usage sources said last.
+pub const CONFIG_OWN: str = "{\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true,\"usageLimitSources\":true}"
+
 /// The server's config without what no page of Settings reads: the skills and commands of every folder an agent was ever used in, which are nearly all
 /// of it, and what each skill is for. A server that does not know the words sends everything. `server.getConfig` takes no words and always does.
 pub const CONFIG_SLIM: str = "{\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}"
@@ -470,7 +481,7 @@ priv fn App.settings_drawn(mut s: App) {
         s.pages.settings.busy.retain { b => b.starts_with("host-save:") && (same_shell || !b.ends_with("@own")) }
         let _ = s.pages.settings.wrong.remove("cleanup")
         s.pages.settings.flows = Map.new()
-        s.pages.settings.stream = s.ask("settings:config", "subscribeServerConfig", CONFIG_SLIM)
+        s.pages.settings.stream = s.ask("settings:config", "subscribeServerConfig", CONFIG_OWN)
         s.dom.tell('J', "set-read", "")
     }
     if is_welcome(s.kit.page) { s.map_needs(); return }
@@ -482,6 +493,7 @@ priv fn App.settings_drawn(mut s: App) {
         return
     }
     let doing = s.use_doing()
+    s.scope_settle()
     s.settings_needs(if inline_usage { "usage" } else { s.kit.page.clone() })
     s.aim_needs()
     if one_of("settings/general settings/source-control settings/voice", s.kit.page) { s.writers_want() }

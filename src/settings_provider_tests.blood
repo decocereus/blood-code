@@ -1,0 +1,386 @@
+/// Tests of the Providers page: what it says of an agent, and that each of its buttons does what it says, on the machine the page is about.
+namespace blood_code
+
+priv fn prov_out(mut s: App) -> str { std.text.from_utf8_lossy(any_drain(mut s.dom)) }
+
+/// The page with one agent of `kind`. `live` adds to what the machine tells of it, `sets` to its settings.
+priv fn prov_app(kind: str, live: str, sets: str) -> App {
+    let s = App.new()
+    s.now = 1000000
+    s.machine = "Desk"
+    s.kit.page = "settings/providers"
+    s.pages.settings.at = true
+    s.pages.settings.vals.insert("s:providerInstances", "{${quote(kind)}:{\"driver\":${quote(kind)},\"enabled\":true$sets}}")
+    s.pages.settings.data.insert("config.providers", "[{\"instanceId\":${quote(kind)},\"driver\":${quote(kind)},\"enabled\":true$live}]")
+    s.type_put("agent-at", kind)
+    s
+}
+
+test "the row of an agent says how it is doing in few words" {
+    let on = "{\"driver\":\"claudeAgent\",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\",\"type\":\"oauth\",\"label\":\"Claude Max Subscription\"}}"
+    assert agent_state(on, true).1 == "Signed in · Claude Max" && agent_tone(on, true) == "good"
+    assert agent_state(on, false).1 == "Off" && agent_tone(on, false) == "off"
+    let out = "{\"driver\":\"claudeAgent\",\"installed\":true,\"status\":\"error\",\"auth\":{\"status\":\"unauthenticated\"}}"
+    assert agent_state(out, true).1 == "Not signed in" && agent_tone(out, true) == "warning"
+    assert agent_plan("{\"driver\":\"claudeAgent\",\"auth\":{\"label\":\"Claude account\"}}").is_empty() && agent_plan("{\"driver\":\"codex\",\"auth\":{\"label\":\"Claude Subscription\"}}") == "Claude Subscription"
+    let bad = "{\"driver\":\"pi\",\"installed\":true,\"status\":\"error\",\"auth\":{\"status\":\"unknown\"}}"
+    assert agent_state(bad, true).1 == "Unavailable" && agent_tone(bad, true) == "danger"
+    assert ticked("run `a<b` now") == "run <code class=\"font-mono text-foreground\">a&lt;b</code> now" && ticked("a ` b") == "a ` b"
+}
+
+test "a program that is missing is named with what to do about it" {
+    let live = "{\"driver\":\"pi\",\"installed\":false,\"status\":\"error\"}"
+    let (title, about, install) = agent_lacks("{\"driver\":\"pi\"}", live) ?? ("", "", "")
+    assert title == "Can't start `pi`" && about == "Install Pi, or enter the full path to it." && install.starts_with("npm install -g")
+    let own = agent_lacks("{\"driver\":\"pi\",\"config\":{\"binaryPath\":\"/opt/pi\"}}", live) ?? ("", "", "")
+    assert own.0 == "Can't start `/opt/pi`" && own.1 == "Change the command, or clear it to use `pi`." && own.2.is_empty()
+    assert agent_lacks("{\"driver\":\"pi\"}", live.replace("false", "true")) is .None
+}
+
+test "the list has no switch, the page of an agent has it in its head" {
+    let s = prov_app("pi", ",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"unknown\"},\"checkedAt\":\"1970-01-01T00:10:00.000Z\"", "")
+    let page = s.v_providers()
+    let list = page[page.find("<nav aria-label=\"Providers\"") ?? 0..page.find("</nav>") ?? 0].clone() // cut: both ends begin a tag
+    assert !list.contains("role=\"switch\"") && list.contains("Ready") && page.contains("aria-label=\"Enable Pi\"")
+    assert page.contains("Checked ") && page.contains("Add provider") && page.contains("Launch settings") && page.contains("Environment variables") && page.contains("No usage sources yet")
+    let _ = prov_out(mut s)
+    s.event("set-agent-flip", "pi", "")
+    let said = prov_out(mut s)
+    assert said.contains("server.updateSettings") && json_at(s.agent_set("pi"), "enabled") == "false"
+}
+
+test "a variable without a name waits, and holds the others back only while it is half done" {
+    let s = prov_app("pi", ",\"installed\":true", ",\"environment\":[{\"name\":\"A\",\"value\":\"1\",\"sensitive\":false}]")
+    assert env_name("A_1") && !env_name("1A") && !env_name("A-B") && !env_name("")
+    s.env_more()
+    let _ = prov_out(mut s)
+    // Nobody has typed in the new row, so the old one can still be changed.
+    s.set_typed("agent:env:0:value", "2")
+    assert prov_out(mut s).contains("server.updateSettings") && json_text(s.agent_set("pi"), "environment.0.value").is_empty() && json_at(s.agent_set("pi"), "environment").contains("\"value\":\"2\"")
+    s.set_typed("agent:env:1:name", "B C")
+    assert !prov_out(mut s).contains("server.updateSettings") && s.v_agent_vars(s.agent_set("pi")).contains("Use letters, numbers, and underscores for the name")
+    s.set_typed("agent:env:1:name", "B")
+    assert prov_out(mut s).contains("server.updateSettings") && json_each(json_at(s.agent_set("pi"), "environment")).len() == 2
+    s.env_change(0, "drop", "")
+    assert !json_at(s.agent_set("pi"), "environment").contains("\"A\"") && json_at(s.agent_set("pi"), "environment").contains("\"B\"")
+}
+
+test "arguments are kept as they are written, one per row" {
+    assert args_with("[\"a\",\"b\"]", 1, "c d", false) == "[\"a\",\"c d\"]" && args_with("[\"a\"]", 99, "", false) == "[\"a\",\"\"]"
+    assert args_with("[\"a\",\"b\"]", 0, "", true) == "[\"b\"]" && args_with("", 0, "x", false) == "[\"x\"]"
+}
+
+test "an agent that takes a key can sign in or use the key" {
+    let live = ",\"installed\":true,\"status\":\"error\",\"auth\":{\"status\":\"unauthenticated\"},\"setup\":{\"canInstall\":false,\"canAuthenticate\":true}"
+    let s = prov_app("cursor", live, "")
+    s.pages.settings.data.insert("auth:cursor", "{\"phase\":\"idle\",\"methods\":[]}")
+    let page = s.v_agent("cursor")
+    assert page.contains("Use API key") && page.contains("Sign in, or use an API key.") && page.contains(">Sign in<") && page.contains("data-act=\"set-agent-in\"")
+    s.event("set-agent-key", "CURSOR_API_KEY", "")
+    assert s.v_agent("cursor").contains("Paste API key") && !s.v_agent("cursor").contains("data-act=\"set-agent-in\"")
+    let _ = prov_out(mut s)
+    s.set_typed("agent:key:CURSOR_API_KEY", "abc")
+    let said = prov_out(mut s)
+    assert said.contains("CURSOR_API_KEY") && said.contains("server.updateSettings")
+    // The key has a row of its own and is not among the variables.
+    assert !s.v_agent_vars(s.agent_set("cursor")).contains("value=\"CURSOR_API_KEY\"")
+}
+
+test "signing out asks first, and says so once it is done" {
+    let s = prov_app("claudeAgent", ",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\",\"canLogout\":true},\"setup\":{\"canInstall\":false,\"canAuthenticate\":true}", "")
+    s.event("menu-set-ask", "signout\tclaudeAgent", "")
+    assert s.v_agent_ask("signout", "claudeAgent").contains("Sign out of Claude on Desk?")
+    let _ = prov_out(mut s)
+    s.event("set-agent-out", "claudeAgent", "")
+    assert prov_out(mut s).contains("provider.auth.logout")
+    s.settings_did("auth", "{}")
+    assert s.pages.work.said == "Signed out of Claude"
+    // A refusal stands in the row, and the next answer is not taken for this one.
+    s.event("set-agent-out", "claudeAgent", "")
+    assert s.agent_not("auth", "No") && s.typed("agent:done", "").is_empty()
+}
+
+test "a finished install and sign-in are told once" {
+    let s = prov_app("pi", ",\"installed\":true", "")
+    s.settings_flow("install:pi", "{\"phase\":\"downloading\"}")
+    s.settings_flow("install:pi", "{\"phase\":\"succeeded\"}")
+    assert s.pages.work.said == "Installed Pi"
+    s.pages.work.said = ""
+    s.settings_flow("install:pi", "{\"phase\":\"succeeded\"}")
+    s.settings_flow("auth:pi", "{\"phase\":\"succeeded\"}")
+    assert s.pages.work.said.is_empty()
+    s.settings_flow("auth:pi", "{\"phase\":\"waiting\"}")
+    s.settings_flow("auth:pi", "{\"phase\":\"succeeded\"}")
+    assert s.pages.work.said == "Signed in to Pi"
+}
+
+test "hiding every model can be undone and leaves out the reader's own" {
+    let list = joined(["{\"slug\":\"m$i\",\"name\":\"Model $i\"}" for i in 0..30], ",")
+    let s = prov_app("pi", ",\"installed\":true,\"models\":[$list]", ",\"config\":{\"customModels\":[\"mine\"]}")
+    let page = s.v_agent("pi")
+    assert page.contains("Filter models") && page.contains("31 models") && page.contains("Show all 31 models")
+    s.event("set-model-all", "pi", "")
+    let hid = json_at(s.set_raw("s:providerModelPreferences"), "pi.hiddenModels")
+    assert json_each(hid).len() == 30 && !hid.contains("mine") && s.pages.work.said == "30 models hidden from the model picker"
+    let (act, id, _) = s.pages.work.said_do.clone()
+    assert s.agent_models_event(act, id) && json_each(json_at(s.set_raw("s:providerModelPreferences"), "pi.hiddenModels")).is_empty()
+    assert slug_repeats("Claude Opus 5", "claude-opus-5") && !slug_repeats("Best", "claude-opus-5")
+}
+
+test "a usage source needs an address nobody else has, and a hub its key" {
+    let s = prov_app("pi", "", "")
+    s.event("menu-set-hub", "cliproxy", "")
+    let _ = prov_out(mut s)
+    s.event("set-hub-save", "", "")
+    assert !prov_out(mut s).contains("server.updateSettings") && s.v_hub_form("cliproxy").contains("Enter the address.") && s.v_hub_form("cliproxy").contains("Enter the management key.")
+    s.set_typed("hub:url", "https://u:p@hub.test")
+    assert s.v_hub_form("cliproxy").contains("without a user name or password")
+    s.set_typed("hub:url", "https://hub.test:8318")
+    s.set_typed("hub:key", "k")
+    s.event("set-hub-save", "", "")
+    let said = prov_out(mut s)
+    assert said.contains("cliproxy-hub.test-8318") && s.kit.layer.is_empty() && s.pages.work.said.starts_with("Added hub.test:8318")
+    // The key is not kept here, and the next change sends back what stands for it.
+    assert json_text(s.set_raw("s:usageLimitSources"), "cliproxy-hub.test-8318").is_empty() && !s.set_raw("s:usageLimitSources").contains("\"k\"") && s.set_raw("s:usageLimitSources").contains(KEPT_KEY)
+}
+
+test "adding an agent of one's own names what is missing and keeps each choice's details" {
+    let s = prov_app("codex", ",\"installed\":true", "")
+    s.event("menu-set-agent-new", "plain", "")
+    // The tile that stands first is one that is not on the page.
+    assert s.v_adding().contains("More agents") && s.v_adding().contains("Set up manually") && s.new_label() != "Codex"
+    s.event("set-new-kind", "codex", "")
+    s.event("new-next", "", "")
+    assert s.new_label() == "Codex 2" && s.new_key_id() == "codex_2" && s.v_adding().contains("Provider: Codex")
+    s.set_typed("new:label:codex", "Work")
+    assert s.new_key_id() == "codex_work"
+    s.set_typed("new:label:codex", "Codex")
+    let _ = prov_out(mut s)
+    s.event("new-add", "", "")
+    assert !prov_out(mut s).contains("server.updateSettings") && s.v_adding().contains("T3 Code uses the name Codex for the provider itself.")
+    s.event("new-back", "", "")
+    s.event("new-own", "command", "")
+    s.event("new-add", "", "")
+    assert s.v_adding().contains("Enter a name.") && s.v_adding().contains("Enter the command that starts the agent.")
+    s.set_typed("new:label:command", "Mine")
+    s.set_typed("new:cfg:command:commandPath", "dsh")
+    s.event("new-more", "arg", "")
+    s.set_typed("new:arg:0", "--acp now")
+    s.event("new-more", "env", "")
+    s.set_typed("new:env:0:name", "1X")
+    let _ = prov_out(mut s)
+    s.event("new-add", "", "")
+    assert !prov_out(mut s).contains("server.updateSettings") && s.v_adding().contains("don't start with a number")
+    s.set_typed("new:env:0:name", "X")
+    s.set_typed("new:env:0:value", "y")
+    s.event("new-add", "", "")
+    let said = prov_out(mut s)
+    assert said.contains("acpRegistry_mine") && said.contains("\"commandArgs\":[\"--acp now\"]") && said.contains("\"sensitive\":true")
+    s.settings_did("agent:new", "{}")
+    assert s.kit.layer.is_empty() && s.agent_here() == "acpRegistry_mine" && s.pages.work.said == "Mine added"
+}
+
+test "a provider that could not be added is told after the window is closed" {
+    let s = prov_app("codex", "", "")
+    s.event("menu-set-agent-new", "plain", "")
+    s.event("set-new-kind", "pi", "")
+    s.event("new-next", "", "")
+    s.event("new-add", "", "")
+    s.new_not("Disk full")
+    assert s.pages.work.said.is_empty()
+    s.close_layer()
+    s.new_not("Disk full")
+    assert s.pages.work.said == "Could not add Pi" && s.pages.work.said_more == "Disk full"
+}
+
+test "opened from elsewhere, adding goes on to signing in" {
+    let s = prov_app("pi", "", "")
+    s.event("menu-set-agent-new", "", "")
+    s.event("set-new-kind", "codex", "")
+    s.event("new-next", "", "")
+    s.event("new-add", "", "")
+    s.settings_did("agent:new", "{}")
+    assert s.v_adding().contains("Sign in to Codex 2") && s.v_adding().contains("Checking how to sign in…") && s.v_adding().contains("Skip for now")
+}
+
+test "every button of the page goes to the machine the page is about" {
+    let s = two_places([], "{\"providerInstances\":{\"pi\":{\"driver\":\"pi\",\"displayName\":\"Theirs\",\"enabled\":true}}}")
+    s.kit.page = "settings/providers"
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.pages.settings.at = true
+    s.type_put("agent-at", "pi")
+    for (act, id, asks) in [("set-agents-again", "", "did:agents"), ("set-agent-install", "pi", "did:install"), ("set-agent-out", "pi", "did:auth"), ("set-agent-update", "pi\t", "did:update:pi"), ("set-agent-flip", "pi", "saved:agents"), ("set-agent-drop", "pi", "did:agent:drop")] {
+        let _ = prov_out(mut s)
+        s.event(act, id, "")
+        s.pages.settings.at = true
+        assert s.far_asked(0, "set:one:$asks\tfar")
+        assert !prov_out(mut s).contains("S{\"_tag\":\"Request\"")
+    }
+}
+
+test "the ChatGPT account of a kept Codex says where it stands" {
+    let sets = ",\"config\":{\"setupMode\":\"managed\"}"
+    let live = ",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"unauthenticated\"},\"setup\":{\"canInstall\":true,\"canAuthenticate\":true}"
+    let s = prov_app("codex", live, sets)
+    let row = s.v_gpt("codex", s.agent_set("codex"), s.agent_live("codex"))
+    assert row.contains("Use your ChatGPT subscription.") && row.contains("Continue with ChatGPT")
+    s.pages.settings.data.insert("install:codex", "{\"phase\":\"downloading\",\"downloadedBytes\":50000000,\"totalBytes\":100000000,\"operationId\":\"o\"}")
+    let load = s.v_gpt("codex", s.agent_set("codex"), s.agent_live("codex"))
+    assert load.contains("Downloading 50.0 of 100.0 MB.") && load.contains("value=\"50\"") && load.contains("Cancel installation")
+    s.pages.settings.data.insert("install:codex", "{\"phase\":\"idle\",\"installedVersion\":\"1.0.0\"}")
+    s.pages.settings.data.insert("auth:codex", "{\"phase\":\"waiting\",\"flowId\":\"f\",\"authorizationUrl\":\"https://auth.test/\"}")
+    let wait = s.v_gpt("codex", s.agent_set("codex"), s.agent_live("codex"))
+    assert wait.contains("Waiting for you to finish in your browser…") && wait.contains("Open sign-in page") && wait.contains("Copy sign-in link") && wait.contains("Having trouble signing in?")
+    let inside = prov_app("codex", live.replace("unauthenticated\"", "authenticated\",\"email\":\"a@b.test\""), sets)
+    let done = inside.v_gpt("codex", inside.agent_set("codex"), inside.agent_live("codex"))
+    assert done.contains("Signed in as ") && done.contains("Manage usage") && inside.v_gpt_menu("codex").contains("Switch account") && inside.v_gpt_menu("codex").contains("Sign out")
+}
+
+test "a page that cannot be shown says why, and moves nothing" {
+    let s = two_places([], "{}")
+    s.kit.page = "settings/providers"
+    s.pages.settings.data.insert("across:on", "far")
+    s.one_follow()
+    s.fleet.links[0].tie = .Off
+    let bare = s.v_providers()
+    assert bare.contains("Provider settings are unavailable") && bare.contains("Offline") && !bare.contains("animate-spin")
+    s.fleet.links[0].tie = .Dialling
+    s.fleet.links[0].tries = 2
+    assert s.v_providers().contains("Failed to connect. Reconnecting...")
+}
+
+test "a kept Codex that was updated says so" {
+    let live = ",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\"},\"setup\":{\"canInstall\":true,\"canAuthenticate\":true}"
+    let s = prov_app("codex", live, ",\"config\":{\"setupMode\":\"managed\"}")
+    s.pages.settings.data.insert("install:codex", "{\"phase\":\"downloading\"}")
+    s.agent_flow("install:codex", "{\"phase\":\"succeeded\"}")
+    assert s.pages.work.said == "Updated Codex"
+    s.pages.settings.data.insert("auth:codex", "{\"phase\":\"waiting\"}")
+    s.agent_flow("auth:codex", "{\"phase\":\"succeeded\"}")
+    assert s.pages.work.said.starts_with("Signed in to ")
+}
+
+test "a field says how its save went, and sends again what was refused" {
+    let s = prov_app("codex", "", "")
+    s.set_typed("agent:cfg:binaryPath", "/opt/codex")
+    assert s.v_mark("cfg:binaryPath").contains("Saving…") && !s.v_mark("name").contains("Saving…")
+    s.settings_answer("settings:saved:s:providerInstances", std.json.Cursor.new("{}"))?
+    assert s.v_mark("cfg:binaryPath").contains("class=\"sr-only\">Saved<")
+    s.event("set-later", "agent-mark\t1", "")
+    assert s.v_mark("cfg:binaryPath").contains("invisible")
+    s.set_typed("agent:cfg:binaryPath", "/opt/new")
+    assert s.agent_not("s:providerInstances", "Disk full")
+    s.settings_refused("settings:saved:s:providerInstances", "Disk full")
+    assert s.v_mark("cfg:binaryPath").contains("Not saved") && s.v_mark("cfg:binaryPath").contains("Try again")
+    assert json_text(s.agent_set("codex"), "config.binaryPath") == "/opt/codex" && s.v_agent("codex").contains("value=\"/opt/new\"")
+    let _ = prov_out(mut s)
+    s.event("set-agent-retry", "", "")
+    assert prov_out(mut s).contains("/opt/new") && s.v_mark("cfg:binaryPath").contains("Saving…")
+    // A switch that has no such mark leaves none behind.
+    s.event("set-agent-flip", "codex", "")
+    assert !s.v_mark("cfg:binaryPath").contains("Saving…")
+    s.event("set-agent-usage", "codex", "")
+    assert s.agent_not("s:providerInstances", "") && s.v_mark("usage").contains("Not saved") && !s.v_mark("usage").contains("Try again")
+}
+
+test "a refused sign-out is told at its row, and not a second time over the page" {
+    let s = prov_app("codex", ",\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\"},\"setup\":{\"canAuthenticate\":true}", "")
+    s.event("set-agent-out", "codex", "")
+    let id = ask_of(s, "settings:did:auth")
+    assert !id.is_empty()
+    s.hear("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"ProviderSetupError\",\"message\":\"No keychain.\"}}]}}")?
+    assert let_wrong(s, "auth") == "No keychain." && s.notice.is_empty()
+    assert s.one_not("settings:flow:install:codex", "Installation is not available.") && s.notice.is_empty() && !let_wrong(s, "install:codex").is_empty()
+}
+
+test "a usage source whose name holds dots can be changed, and says what is wrong with it" {
+    let s = prov_app("codex", "", "")
+    s.pages.settings.vals.insert("s:usageLimitSources", "{\"cliproxy-127.0.0.1-9\":{\"kind\":\"cliproxy\",\"url\":\"http://127.0.0.1:9\",\"managementKey\":\"••••••\",\"enabled\":true}}")
+    s.settings_answer("settings:config", std.json.Cursor.new("{\"type\":\"usageLimitSourcesUpdated\",\"payload\":{\"sources\":[{\"id\":\"cliproxy-127.0.0.1-9\",\"error\":\"The hub management request failed.\"}]}}"))?
+    assert s.v_sources().contains("The hub management request failed.")
+    s.event("menu-set-hub", "cliproxy\tcliproxy-127.0.0.1-9", "")
+    assert s.v_hub_form("cliproxy").contains("Edit 127.0.0.1:9") && s.v_hub_form("cliproxy").contains("Saved, type to replace")
+    let _ = prov_out(mut s)
+    s.set_typed("hub:label", "Hub")
+    s.event("set-hub-save", "cliproxy", "")
+    assert prov_out(mut s).contains("\"usageLimitSources\":{\"cliproxy-127.0.0.1-9\":{\"kind\":\"cliproxy\",\"label\":\"Hub\",\"url\":\"http://127.0.0.1:9\",\"managementKey\":\"••••••\",\"enabled\":true}}")
+    s.event("set-source-drop", "cliproxy-127.0.0.1-9", "")
+    assert prov_out(mut s).contains("{\"cliproxy-127.0.0.1-9\":null}")
+}
+
+test "a ChatGPT sign-in that could not start offers its button again" {
+    let s = prov_app("codex", ",\"installed\":true,\"status\":\"warning\",\"auth\":{\"status\":\"unauthenticated\"},\"setup\":{\"canInstall\":true,\"canAuthenticate\":true}", ",\"config\":{\"setupMode\":\"managed\"}")
+    s.pages.settings.data.insert("install:codex", "{\"phase\":\"idle\",\"installedVersion\":\"1.0.0\"}")
+    s.pages.settings.data.insert("auth:codex", "{\"phase\":\"idle\",\"methods\":[{\"id\":\"chatgpt\",\"name\":\"ChatGPT\"}]}")
+    s.event("gpt-go", "codex\tchatgpt", "")
+    s.event("gpt-from", "codex\tchatgpt", "http://localhost/\t")
+    assert s.v_agent("codex").contains("Starting sign-in…")
+    let id = ask_of(s, "settings:did:auth")
+    s.hear("{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"ProviderSetupError\",\"message\":\"Busy.\"}}]}}")?
+    let page = s.v_agent("codex")
+    assert page.contains("Busy.") && page.contains("Continue with ChatGPT") && !page.contains("Starting sign-in…")
+}
+
+test "a row without a sentence keeps no empty line, and one with a status keeps both" {
+    assert !v_line_told("Name", "", "", "x", "").contains("<p ")
+    let bad = v_line_told("Name", "", "Taken", "x", "")
+    assert !bad.contains("<p ") && bad.contains(">Taken</div>") && !bad.contains("@told")
+    let both = v_line_told("Name", "About it.", "Taken", "x", "")
+    assert both.contains(">About it.</p>") && both.contains(">Taken</div>") && !both.contains("@told")
+}
+
+test "models that are all your own, or gone, are not said to be hideable" {
+    let mine = "{\"slug\":\"mine\",\"name\":\"mine\",\"isCustom\":true}"
+    let s = prov_app("codex", ",\"installed\":true,\"models\":[$mine]", ",\"displayName\":\"Work\"")
+    s.pages.settings.vals.insert("s:providerModelPreferences", "{\"codex\":{\"favorites\":[\"gone\"]}}")
+    assert !s.v_agent_models("codex", s.agent_set("codex")).contains("Turn a model off to hide it")
+    let two = prov_app("codex", ",\"setup\":{\"canAuthenticate\":true,\"canInstall\":true},\"installed\":false,\"status\":\"error\",\"auth\":{\"status\":\"unauthenticated\"},\"models\":[$mine,{\"slug\":\"a\",\"name\":\"A\",\"isCustom\":false}]", ",\"displayName\":\"Work\"")
+    assert two.v_agent_models("codex", two.agent_set("codex")).contains("Turn a model off to hide it")
+    // What has to be installed is the program, whatever this one is called.
+    assert two.v_agent("codex").contains("Install Codex to sign in.")
+}
+
+priv const PROV_HELD: str = "{\"organization\":\"Example Corp\",\"lockedSettings\":[\"providerInstances.claudeAgent\"],\"limits\":{\"providers\":{\"allowedDrivers\":[\"codex\"],\"lockedInstanceFields\":{\"claudeAgent\":[\"config.binaryPath\",\"environment.API_BASE\"]}}}}"
+
+test "what an organization holds of an agent is locked and says who holds it" {
+    let vars = ",\"environment\":[{\"name\":\"API_BASE\",\"value\":\"x\"},{\"name\":\"OTHER\",\"value\":\"y\"}]"
+    let s = prov_app("claudeAgent", "", vars)
+    let free = s.v_agent("claudeAgent")
+    assert !free.contains("Managed by") && free.contains("value=\"API_BASE\"")
+    s.pages.settings.data.insert("config.managedPolicy", PROV_HELD.clone())
+    let page = s.v_agent("claudeAgent")
+    // The command and one variable are the organization's, the other variable stays the reader's.
+    assert page.contains("aria-description=\"Managed by Example Corp.\"") && page.contains(">API_BASE</code>") && !page.contains("value=\"API_BASE\"") && page.contains("value=\"OTHER\"")
+    // On, it can be turned off; off, it cannot be turned on.
+    let no = "Example Corp&#39;s policy does not allow the Claude provider."
+    assert !page.contains("policy does not allow")
+    s.pages.settings.vals.insert("s:providerInstances", s.set_raw("s:providerInstances").replace("\"enabled\":true", "\"enabled\":false"))
+    assert s.v_agent("claudeAgent").replace("'", "&#39;").contains(no)
+    assert s.agent_layer("menu:agent-more", "claudeAgent").contains("aria-disabled=\"true\"")
+    // Another variable cannot take a name that is held.
+    s.env_change(1, "name", "API_BASE")
+    assert s.v_agent("claudeAgent").contains("aria-invalid=\"true\"") && json_text(s.env_rows(s.agent_set("claudeAgent"))[1], "name") == "OTHER"
+    s.pages.settings.data.insert("config.managedPolicy", PROV_HELD.replace("\"environment.API_BASE\"", "\"environment\""))
+    assert s.v_agent("claudeAgent").contains("mt-0.5 size-3.5 shrink-0") && s.v_writers().is_empty()
+}
+
+test "an agent that was open and is gone is said to be gone, and one that was reset stays open" {
+    let s = prov_app("pi", "", "")
+    s.type_put("agent-at", "work")
+    assert s.v_providers().contains("This provider is no longer available on this device.")
+    s.type_put("agent-at", "pi")
+    s.event("set-agent-drop", "pi", "")
+    assert s.agent_here() == "pi"
+}
+
+test "machines that could not look up a newest version are named over the list" {
+    let s = prov_app("pi", "", "")
+    s.shell = 1
+    s.machines.list = [Machine { id: "m1", label: "Desk", about: "", on: true, ours: true, off: false, relay: false }]
+    let agent = "{\"driver\":\"pi\",\"enabled\":true,\"versionAdvisory\":{\"canUpdate\":true,\"checkFailed\":true,\"status\":\"unknown\"}}"
+    s.update.places = [UpPlace { id: "m1", agents: "[$agent]", env: "", goes_on: false, denied: "", nightly: true, org: "", may: ",providers:manage,", stage: "", aim: "", since: 0, why: "", back: 0, wire: "", cwd: "", refused: "" }]
+    assert s.v_providers().contains("Could not check for provider updates: Desk (Pi)")
+    s.update.places[0].agents = "[${agent.replace("unknown", "behind_latest")}]"
+    assert !s.v_providers().contains("Could not check for provider updates")
+}

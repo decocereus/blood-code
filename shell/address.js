@@ -15,5 +15,5 @@ export const hash = () => {
 export const write = to => {
   if (!paths) return history.replaceState(null, '', to || location.pathname + location.search)
   const cut = to.indexOf('?'), under = (cut < 0 ? to : to.slice(0, cut)).slice(1), page = cut < 0 ? '' : to.slice(cut + 1)
-  history.replaceState(page ? { under } : null, '', page ? '/' + page : /^\/[^/]+\/./.test(under) ? under : '/')
+  history.replaceState(page ? { under } : null, '', page ? '/' + (page.startsWith('settings/') && !page.includes('?') ? page.replace('&', '?') : page) : /^\/[^/]+\/./.test(under) ? under : '/')
 }

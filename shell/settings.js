@@ -74,6 +74,11 @@ Object.assign(extra, {
   'set-key-focus': q => setTimeout(() => q ? find(q)?.focus() : document.activeElement?.blur()),
   'set-key-press': q => setTimeout(() => find(q)?.click()),
   'set-focus': k => setTimeout(() => (find(`[data-set="${CSS.escape(k)}"]`) ?? document.getElementById(k))?.focus(), 40),
+  // Scrolls the open provider into its list, and leaves the page where it is.
+  'set-agent-near': id => setTimeout(() => { const row = find(`[data-provider-list] [data-id="${CSS.escape(id)}"]`), list = row?.closest('[data-provider-list]'); if (!list) return
+    const a = list.getBoundingClientRect(), b = row.getBoundingClientRect()
+    if (b.left < a.left || b.right > a.right) list.scrollLeft += b.left - a.left - 24
+    if (b.top < a.top || b.bottom > a.bottom) list.scrollTop += b.top - a.top - 24 }, 40),
   // The rows of arguments moved: each field shows what its row holds now, and `k` gets the focus.
   'set-rows': k => setTimeout(() => { for (const e of document.querySelectorAll('[data-lines]')) if (e.value !== e.defaultValue) e.value = e.defaultValue; if (k) find(`[data-set="${CSS.escape(k)}"]`)?.focus() }, 40),
   // Asks the open machine over HTTP. The answer comes back as `set-http`, a refusal as `set-http-no`.
@@ -188,9 +193,11 @@ document.addEventListener('mouseover', e => {
 })
 document.addEventListener('click', () => { clearTimeout(wait); peek = null }, true)
 // Lists fade where they go on.
-const fade = e => { const n = e.scrollHeight - e.clientHeight; e.style.setProperty('--scroll-area-overflow-y-start', e.scrollTop + 'px'); e.style.setProperty('--scroll-area-overflow-y-end', n - e.scrollTop + 'px') }
+const fade = e => { for (const [way, at, n] of [['y', e.scrollTop, e.scrollHeight - e.clientHeight], ['x', e.scrollLeft, e.scrollWidth - e.clientWidth]]) { e.style.setProperty(`--scroll-area-overflow-${way}-start`, at + 'px'); e.style.setProperty(`--scroll-area-overflow-${way}-end`, n - at + 'px') } }
+const fades = () => { for (const e of document.querySelectorAll('[data-set-fade]')) fade(e) }
 document.addEventListener('scroll', e => { if (e.target.hasAttribute?.('data-set-fade')) fade(e.target) }, true)
-new MutationObserver(() => { const e = find('[data-set-fade]'); if (e) fade(e) }).observe(app.place('window') ?? document.body, { childList: true, subtree: true })
+addEventListener('resize', fades)
+new MutationObserver(fades).observe(app.place('window') ?? document.body, { childList: true, subtree: true })
 // T3 Code's window on a Mac has no bar of its own: ours stays below its buttons.
 if (document.documentElement.matches('.electron.mac')) document.documentElement.style.setProperty('--titlebar', '52px')
 // A window of the settings takes the focus when it opens, its first control first, as T3's do.

@@ -113,8 +113,8 @@ Object.assign(extra, {
   },
   // Another address is taken from now on.
   placeAgain: id => { if (extra.hereNow() === id) extra.afresh(); else extra.fleetDial?.(id) },
-  // A whole link was pasted: the field someone is in keeps only its address.
-  placeFill: host => { const e = find('[data-r=layer] [data-set="place:host"]'); if (e) e.value = host },
+  // A whole link was pasted, into either field.
+  placeFill: both => { const at = both.indexOf('\t'); for (const [k, v] of [['host', both.slice(0, at)], ['code', both.slice(at + 1)]]) { const e = find(`[data-r=layer] [data-set="place:${k}"]`); if (e) e.value = v } },
   placeFocus: () => requestAnimationFrame(() => { const e = find('[data-r=layer] [data-place-first]:not([disabled])'); e?.focus(); e?.select() }),
 })
 // Enter in one of these forms presses its button.
