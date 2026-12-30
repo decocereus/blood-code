@@ -63,6 +63,7 @@ const field = e => e.target.dataset?.themeField
 document.addEventListener('input', e => { const k = field(e); if (k) { app.event('theme-typed', k, e.target.value); if (k === 'css') caret(e.target) } })
 document.addEventListener('focusin', e => { const t = e.target.closest?.('[data-theme-touch]'); if (t && t.matches(':focus-visible,input')) app.event('theme-touch', t.dataset.themeTouch); if (field(e) === 'css') app.event('theme-css-keys', 'on') })
 document.addEventListener('focusout', e => { const k = field(e), t = e.target; if (!k) return; app.event('theme-left', k); setTimeout(() => { if (t.isConnected && t !== document.activeElement && t.value !== t.defaultValue) t.value = t.defaultValue }) })
+document.addEventListener('keydown', e => { const t = e.target; if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || field(e) !== 'hex') return; app.event('theme-enter', 'hex'); setTimeout(() => { if (t.isConnected) t.value = t.defaultValue }) })
 const caret = t => { const n = t.selectionDirection === 'backward' ? t.selectionStart : t.selectionEnd, rows = t.value.slice(0, n).split('\n'); app.event('theme-css-at', String(rows.length), String(rows.at(-1).length + 1)) }
 document.addEventListener('selectionchange', () => { const t = document.activeElement; if (t?.dataset?.themeField === 'css') caret(t) })
 // Inserted as if typed, so it can be undone.

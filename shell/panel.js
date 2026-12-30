@@ -267,6 +267,12 @@ document.addEventListener('keydown', e => {
   const cmd = /Mac/.test(navigator.platform) ? e.metaKey : e.ctrlKey, go = (a, id = '') => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id) }
   if (e.target.closest?.('[data-surface-launcher-keys]') && !cmd && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) go('panel-key', e.key)
 }, true)
+// The arrow keys go through what the empty panel can open, round at both ends. A menu inside keeps its own keys.
+document.addEventListener('keydown', e => {
+  const list = e.target.closest?.('[data-surface-launcher-keys]'), step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]; if (!list || !step || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+  const rows = [...list.querySelectorAll('[data-act=panel-open],[data-act=panel-launch-more]')], at = rows.indexOf(e.target); if (at < 0 && e.target !== list) return
+  e.preventDefault(); rows.at(at < 0 ? (step > 0 ? 0 : -1) : (at + step) % rows.length)?.focus()
+})
 app.event('panel-server', '', window.bloodCodeServer ?? '')
 const recall = () => { const last = localStorage.getItem('blood:panel'); knew = parsed(last); if (last) app.event('panel-last', '', last); if (popped) app.event('pop-bare') }; recall(); hello.push(recall)
 // Over the page, the panel closes with Escape unless something inside it used the key.

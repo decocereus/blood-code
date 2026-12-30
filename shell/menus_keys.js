@@ -16,7 +16,7 @@ const spelled = e => {
   return [...new Set(all)].map(x => [...mods, x].join('+')).filter(x => table.has(x))
 }
 const first = () => { const p = extra.pen?.(), r = p?.range(); return !!r && !r.start && !r.end }
-const here = e => { const on = deep(), box = on?.dataset?.input === 'draft'; return [e.repeat && 'again', mac && 'isMac', aside(ASKS) && 'modalOpen', window.desktopBridge ? 'isDesktop' : 'isWeb', on?.closest('[data-term]') && 'terminalFocus', (on?.localName === 'webview' || on?.closest('[data-preview-panel-mode]') && !on.closest('x-chat')) && 'previewFocus', (on?.closest(WRITES) || on?.getRootNode().host?.closest(WRITES)) && 'editableFocus', box && 'composerFocus', claims && 'undoMine', box && first() && 'caretFirst'].filter(Boolean).join(' ') }
+const here = e => { const on = deep(), box = on?.dataset?.input === 'draft'; return [e.repeat && 'again', mac && 'isMac', aside(ASKS) && 'modalOpen', window.desktopBridge ? 'isDesktop' : 'isWeb', on?.closest('[data-term]') && 'terminalFocus', (on?.localName === 'webview' || on?.closest('[data-preview-panel-mode]') && !on.closest('x-chat,[data-term]')) && 'previewFocus', (on?.closest(WRITES) || on?.getRootNode().host?.closest(WRITES)) && 'editableFocus', box && 'composerFocus', claims && 'undoMine', box && first() && 'caretFirst'].filter(Boolean).join(' ') }
 /// True when the key was one of the table's and did something. Asked twice about the same press, it answers for the first time only.
 export const take = e => {
   if (seen.has(e) || e.isComposing || e.keyCode === 229) return false
@@ -31,6 +31,19 @@ window.addEventListener('beforeinput', () => { claims = false }, true)
 const own = e => e.target.closest?.('[data-set-record],[data-keys]') || aside('[data-set-record]')
 // An editor keeps the keys of its own search; everything else in the table comes before what has the focus.
 const editor = e => /^panel-(pen|find|file)/.test(e.composedPath()[0]?.dataset?.input ?? '') && !e.shiftKey && e.code === 'KeyF'
+// ⌘G steps through what was found, in the bar the reader is in or else in the thread's, and ⇧⌘G goes back. A shortcut on the same key waits meanwhile.
+window.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter' && e.target.dataset?.input === 'panel-look-find') { e.preventDefault(); e.stopImmediatePropagation(); return app.event('panel-look-next', e.shiftKey ? '-1' : '1') }
+  if (e.altKey || e.metaKey !== mac || e.ctrlKey === mac || !(e.key.toLowerCase() === 'g' || (e.code === 'KeyG' && /[^\x00-\x7f]/.test(e.key)))) return
+  const by = e.shiftKey ? '-1' : '1', own = e.target.closest?.('[data-web-find],[data-term-bar],[data-pdf-find],[data-thread-find-bar]'), t = deep()
+  const bar = own ?? (!app.place('layer')?.firstElementChild && !t?.closest('[data-term],[data-preview-panel-mode],[data-set-pane]') && (t?.dataset.input === 'draft' || !t?.closest(WRITES)) ? find('[data-thread-find-bar]') : null)
+  if (!bar) return
+  e.preventDefault(); e.stopImmediatePropagation()
+  if (bar.matches('[data-web-find]')) app.event(e.shiftKey ? 'web-find-last' : 'web-find-next')
+  else if (bar.matches('[data-term-bar]')) app.event(e.shiftKey ? 'panel-term-back' : 'panel-term-ahead', bar.dataset.termBar)
+  else app.event(bar.matches('[data-pdf-find]') ? 'panel-look-next' : 'menus-hunt-step', by)
+}, true)
 window.addEventListener('keydown', e => { if (extra.recentKey?.(e, here, spelled)) return; if (e.key !== 'Escape' && !own(e) && !editor(e)) take(e) }, true)
 // Escape closes what is open first.
 window.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !own(e) && !app.place('layer')?.firstElementChild && !find('[role=dialog]:not([data-set-pane]),[role=alertdialog],[role=menu],[role=listbox]')) { if (find('[data-picked]')) { e.preventDefault(); app.event('menus-pick-off') } else take(e) } })

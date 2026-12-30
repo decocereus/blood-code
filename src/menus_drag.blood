@@ -102,6 +102,8 @@ pub fn App.drag_event(mut s: App, name: str, id: str, value: str) -> bool {
         "menus-drag-on" => s.drag_begin(id),
         "menus-drag-seen" => s.drag_seen(value),
         "menus-drag-at" => s.drag_move(value),
+        // Over a folder that takes the thread every row goes home, so that the lifted one does not cover it.
+        "menus-drag-rest" => if s.drags() && !s.menus.drag.tops.is_empty() { let on = s.menus.drag.on.clone(); s.drag_shift(on) },
         "menus-drag-out" => s.drag_out(id == "1"),
         "menus-drag-drop" => s.drag_drop(),
         "menus-drag-into" => { let list = s.dragged(); s.drag_end(); for t in list { s.fill_thread(t) } },
@@ -124,9 +126,13 @@ priv fn App.drag_begin(mut s: App, id: str) {
     d.on = id.clone()
     d.to = d.part.clone()
     d.near = if d.part == "pinned" { "pinned" } else { "active" }
-    // Working goes by itself, folders have their own order, and a search shows a part of the list only.
-    d.fixed = folders || d.part == "working" || !s.search.trim().is_empty() || (id.starts_with("group:") && d.part != "pinned" && d.part != "active")
+    // Working goes by itself, folders have their own order below Pinned, and a search shows a part of the list only.
+    d.fixed = (folders && d.part != "pinned") || d.part == "working" || !s.search.trim().is_empty() || (id.starts_with("group:") && d.part != "pinned" && d.part != "active")
     d.aside = d.fixed
+    if folders {
+        s.dom.tell('J', "drag-folders", joined(s.folders_for(id), "\n"))
+        if !d.aside { let end: u64 = 0; for i in 0..rows.len() { if rows[i].key == "pinned-divider" { end = i + 1 } }; rows = rows[0..end].to_vec() }
+    }
     d.steps = std.mem.replace(mut s.menus.drag.steps, [])
     d.was = std.mem.replace(mut s.menus.drag.was, [])
     let i = s.thread_at(id)
@@ -142,8 +148,8 @@ priv fn App.drag_begin(mut s: App, id: str) {
         let (now, old): (u64, u64) = (0, 0)
         for r in rows { if r.kind == 't' { if r.part == "active" { now += 1 } else if r.part == "settled" { old += 1 } } }
         let hints: u64 = 0
-        if now == 0 || (d.part == "active" && now == 1) { hints += 1 }
-        if old == 0 || (d.part == "settled" && old == 1) { hints += 1 }
+        if !folders && (now == 0 || (d.part == "active" && now == 1)) { hints += 1 }
+        if !folders && (old == 0 || (d.part == "settled" && old == 1)) { hints += 1 }
         s.dom.tell('J', "drag-reach", "$hints ${if d.part == "settled" || d.part == "snoozed" { "1" } else { "0" }} ${if d.part == "pinned" { "1" } else { "2" }}")
     }
     if !d.aside && (d.part == "pinned" || d.part == "active") && s.picks_with(id) {
@@ -223,7 +229,8 @@ priv fn App.drag_plan(s: App, over: str) -> DragPlan {
     let d: view Drag = s.menus.drag
     let at = drop_at(d.rows, d.on, over)
     let out = DragPlan { ok: false, at: DropAt.none(), plan: DropPlan { kind: "", own: "", writes: [], unpin: false, unsettle: false, wake: false }, joins: false }
-    if !at.ok { return out }
+    // Between folders only Pinned has an order of its own.
+    if !at.ok || s.pages.settings.live.folders && at.part != "pinned" { return out }
     let pins = [r.key.clone() for r in d.rows if r.kind == 't' && r.part == "pinned"]
     let actives = [r.key.clone() for r in d.rows if r.kind == 't' && r.part == "active"]
     if s.drags_group() {
@@ -487,13 +494,26 @@ priv fn App.drag_out(mut s: App, out: bool) {
     s.dom.tell('J', "drag-ghost", drag_card(if title.trim().is_empty() { "Thread" } else { title }, if list.len() > 1 { "<span class=\"shrink-0 rounded-full bg-muted px-1.5 text-xs text-secondary-label\">+${list.len() - 1}</span>" } else { "" }))
 }
 
+/// The project a thread goes to when it is dropped on a folder. Empty for its own, for one its machine does not have and while the thread works.
+priv fn App.folder_takes(s: App, i: u64, key: str) -> str {
+    if !s.threads[i].run.is_empty() || s.kin_of(s.threads[i].project) == key { return "" }
+    if s.kin_named(key) is .Some(k) { for n in k.all { if s.projects[n].host == s.threads[i].host && !s.projects[n].archived { return s.projects[n].id.clone() } } }
+    ""
+}
+
+/// The folders a thread can be dropped on.
+priv fn App.folders_for(s: App, id: str) -> Vec<str> {
+    let i = s.thread_at(id)
+    if i == std.u64.MAX { return [] }
+    ["folder:${k.key}" for k in s.kins_open(true, false) if !s.folder_takes(i, k.key).is_empty()]
+}
+
 /// A thread dropped on the folder of another project: asks whether to move it there.
 priv fn App.drag_folder(mut s: App, thread: str, folder: str) {
     let i = s.thread_at(thread)
-    if i == std.u64.MAX || !folder.starts_with("folder:") || !s.threads[i].run.is_empty() { return }
-    let key = folder[7..folder.len()].clone()
-    if s.kin_of(s.threads[i].project) == key { return }
-    if s.kin_named(key) is .Some(k) { for n in k.all { if s.projects[n].host == s.threads[i].host && !s.projects[n].archived { let to = s.projects[n].id.clone(); s.moveto_open(thread); s.menus.mv.pick = to; return } } }
+    if i == std.u64.MAX { return }
+    let to = s.folder_takes(i, after_prefix(folder, "folder:"))
+    if !to.is_empty() { s.moveto_open(thread); s.menus.mv.pick = to }
 }
 
 priv fn App.drag_drop(mut s: App) {
@@ -660,6 +680,7 @@ pub fn App.v_drag_mark(s: App, name: str) -> str {
         let label = if named { "<div class=\"sidebar-drag-boundary-label absolute inset-x-2 top-1 flex h-4 items-center gap-2\"><span class=\"shrink-0 text-xs font-medium ${if on { "text-primary" } else { "text-sidebar-foreground/80" }}\">${if part == "pinned" { "Pinned" } else { "Active" }}</span><span aria-hidden=\"true\" class=\"h-px flex-1 ${if on { "bg-primary/50" } else { "bg-sidebar-foreground/25" }}\"></span></div>" } else { "" }
         return "$row pointer-events-none relative mx-0.5 -mb-px ${if named { "h-6" } else { "h-0" }}\">$label</li>"
     }
+    if s.pages.settings.live.folders { return "" }
     let part = if name == "active-placeholder" { "active" } else { "settled" }
     let rows: u64 = 0
     for r in d.rows { if r.kind == 't' && r.part == part { rows += 1 } }
@@ -671,7 +692,7 @@ pub fn App.v_drag_mark(s: App, name: str) -> str {
 
 /// The heading of Settled stands out while something can be dropped there.
 pub fn App.drag_shelf(s: App, html: str) -> str {
-    if !s.drags() || s.drags_group() { return html.clone() }
+    if !s.drags() || s.drags_group() || s.pages.settings.live.folders { return html.clone() }
     let on = s.menus.drag.to == "settled"
     html.replace("px-2 text-sidebar-muted-foreground", if on { "px-2 text-primary" } else { "px-2 text-sidebar-foreground/80" }).replace("bg-sidebar-border/50 invisible", if on { "bg-primary/50 invisible" } else { "bg-sidebar-foreground/25 invisible" })
 }
@@ -701,12 +722,9 @@ pub fn App.drag_row(s: App, html: str, t: Thread) -> str {
     let inside = d.to != "settled" && !d.join.is_empty()
     let out = html.replace("class=\"list-none", "data-drag-on=\"\" class=\"list-none relative z-20${if inside { " ps-5" } else { "" }}")
     out = out.replace("list-none relative z-20${if inside { " ps-5" } else { "" }} ps-5 relative", "list-none relative z-20${if inside { " ps-5" } else { "" }}")
-    let tint = out.find(" isolate before:absolute") ?? 0
-    out = out.replace(" bc-tint-end", "").replace(" bc-tint", "").replace(" bc-piled", "").replace(v_pile(), "")
-    if tint > 0 { let end = out.find_from("\"", tint) ?? tint; out = "${out[0..tint]}${out[end..out.len()]}" }
+    out = out.replace(" bc-piled", "").replace(v_pile(), "")
     if !inside { let g = out.find("<span aria-hidden=\"true\" class=\"bc-link pointer-events-none absolute start-3") ?? 0; if g > 0 { let e = past_element(out, g, "span"); out = "${out[0..g]}${out[e..out.len()]}" } }
-    let tone = row_tone_with(t, s.open, s.holds_words_in(t.host, t.id))
-    out = out.replace(row_tone_strong(tone), tone).replace(row_tone_with(t, s.open, s.holds_words_in(t.host, t.id)), "text-sidebar-foreground").replace("group/sidebar-row relative", "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active opacity-100 shadow-lg group/sidebar-row relative")
+    out = out.replace(row_tone_with(t, s.open, s.holds_words_in(t.host, t.id)), "text-sidebar-foreground").replace("group/sidebar-row relative", "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active opacity-100 shadow-lg group/sidebar-row relative")
     // The time, the state and the buttons make room for the word of the drop.
     let slot = out.find("<span class=\"group/sidebar-status-slot") ?? out.find("<span class=\"relative flex h-6 shrink-0 items-center justify-end") ?? 0
     if slot > 0 { let e = past_element(out, slot, "span"); out = "${out[0..slot]}${verb_badge(drop_verb(d.part, d.to))}${out[e..out.len()]}" }

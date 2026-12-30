@@ -1,0 +1,132 @@
+/// Settings > Labs > Slop > Fold background updates: turns that a finished task or a watched pull request started join the turn before them,
+/// and a short update folds once a newer one took its place.
+namespace blood_code
+
+/// The turn each item came with, before any joined another.
+priv fn App.first_turns(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let own = ""
+    for i in 0..s.items.len() {
+        let it: view Item = s.items[i]
+        if i == 0 || s.items[i - 1].run != it.run { own = it.run.clone() }
+        if it.kind == "notification" { if s.talk.facts.get_view(it.id) is .Some(f) { if !f.hot.run.is_empty() && s.home_turn(f.hot.run) == it.run { own = f.hot.run.clone() } } }
+        out.push(own.clone())
+    }
+    out
+}
+
+/// Joins turns anew each time, because a newer update decides whether an older one still stands on its own.
+pub fn App.updates_join(mut s: App) {
+    let folds = s.pages.settings.live.folds_updates
+    if !folds && !s.talk.updates { s.wakes_join(); return }
+    s.talk.updates = folds
+    let was = std.mem.replace(mut s.talk.wakes, [])
+    let shown: Vec<str> = []
+    for i in s.items { shown.push(i.run.clone()) }
+    s.talk.wakes = was.clone()
+    let first = s.first_turns()
+    s.talk.wakes = []
+    for i in 0..s.items.len() { s.items[i].run = first[i].clone() }
+    if folds { s.updates_link() } else { s.wakes_join() }
+    for i in 0..s.items.len() {
+        if s.items[i].run == shown[i] { continue }
+        for run in [shown[i].clone(), s.items[i].run.clone()] { let id: str = "turn:$run"; if !s.stale.contains(id) { s.stale.push(id) } }
+    }
+}
+
+priv fn App.updates_link(mut s: App) {
+    let before = ""
+    for i in 0..s.items.len() {
+        if s.items[i].kind == "notification" {
+            if s.woken_by(i, before) is .Some((own, from)) {
+                if (!s.talk.wakes.any { w => w.own == own }) { s.talk.wakes.push(Woken { own, fold: from.clone(), from: from.clone() }) }
+                before = from.clone()
+                continue
+            }
+        }
+        if s.items[i].kind != "user_message" || !s.is_steer(i) { before = s.sent_from(s.items[i].run) }
+    }
+    // Which turn each wake stands in: a full answer before it, not replaced since, starts a new one.
+    for k in 0..s.talk.wakes.len() {
+        let w: Woken = s.talk.wakes[k].clone()
+        let fold = w.from.clone()
+        for o in 0..k { if s.talk.wakes[o].from == w.from { fold = s.talk.wakes[o].fold.clone() } }
+        if s.told_before(w) { fold = w.own.clone() }
+        s.talk.wakes[k].fold = fold
+    }
+    for i in 0..s.items.len() { let home = s.home_turn(s.items[i].run); if home != s.items[i].run { s.items[i].run = home } }
+}
+
+/// True when the turn right before a wake ended on a full answer that nothing replaced.
+priv fn App.told_before(s: App, w: Woken) -> bool {
+    let i: u64 = 0
+    while i < s.items.len() && s.items[i].run != w.own { i += 1 }
+    while i > 0 {
+        i -= 1
+        let it: view Item = s.items[i]
+        if s.sent_from(it.run) != w.from { return false }
+        if it.kind == "assistant_message" && !it.text.is_empty() { return says_much(it.text) && !s.replaced(i) }
+        if s.wake_at(i, w.from) { return false }
+    }
+    false
+}
+
+/// True when item `i` is the notice that began a later part of the turn `from`.
+priv fn App.wake_at(s: App, i: u64, from: str) -> bool {
+    if s.items[i].kind != "notification" { return false }
+    let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return false }
+    let own: view str = f.hot.run
+    s.talk.wakes.any { w => w.own == own && w.from == from }
+}
+
+/// The reader spoke here: by a message, or by the answer to a question.
+priv fn App.reader_spoke(s: App, i: u64) -> bool { s.items[i].kind == "user_message" || s.sort_at(i) is .Asked }
+
+/// Short enough to be only an update.
+priv fn only_update(text: str) -> bool { let t = text.trim(); t.len() < 400 && !t.contains("![") }
+
+/// A short update of a turn nobody asked for, which the answer of a later one replaced. The first answer after the reader spoke never counts.
+pub fn App.replaced(s: App, i: u64) -> bool {
+    if !only_update(s.items[i].text) { return false }
+    let from = s.sent_from(s.items[i].run)
+    let (woke, answered) = (false, false)
+    let j = i
+    while j > 0 {
+        j -= 1
+        if s.sent_from(s.items[j].run) != from || s.reader_spoke(j) { break }
+        if s.wake_at(j, from) { woke = true } else if woke && s.items[j].kind == "assistant_message" && !s.items[j].text.is_empty() { answered = true; break }
+    }
+    if !answered { return false }
+    let (next, told) = (false, false)
+    for k in i + 1..s.items.len() {
+        if s.sent_from(s.items[k].run) != from { break }
+        if s.reader_spoke(k) { return false }
+        if s.wake_at(k, from) { if told { return true }; next = true }
+        else if next && s.items[k].kind == "assistant_message" && !s.items[k].text.is_empty() { told = true }
+    }
+    told
+}
+
+/// The last answer before a wake stays in sight until a newer one takes its place.
+pub fn App.update_stays(s: App, i: u64) -> bool {
+    if !s.talk.updates { return false }
+    for j in i + 1..s.items.len() {
+        let next: view Item = s.items[j]
+        if next.run != s.items[i].run || (next.kind == "assistant_message" && !next.text.is_empty()) || s.reader_spoke(j) { return false }
+        if next.kind != "notification" { continue }
+        if s.talk.facts.get_view(next.id) is .Some(f) { if f.hot.run != next.run { return !s.replaced(i) } }
+    }
+    false
+}
+
+/// A wake that ended without a word is still the newest there is.
+pub fn App.wake_stays(s: App, i: u64) -> bool {
+    s.talk.updates && s.last_reply(i)
+}
+
+/// A notice of a watched pull request joins the turn before it, when that one did anything.
+pub fn App.watch_joins(s: App, i: u64, before: str) -> bool {
+    if !s.talk.updates { return false }
+    for j in 0..i { if s.items[j].kind != "user_message" && s.sent_from(s.items[j].run) == before { return true } }
+    false
+}

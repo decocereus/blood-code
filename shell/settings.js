@@ -156,6 +156,12 @@ document.addEventListener('mouseover', e => { const r = e.target.closest?.('[dat
 const level = e => { if (/^[ds]:/.test(e.dataset?.set ?? '') && /^(text|number|textarea)$/.test(e.type) && e !== document.activeElement && e.value !== e.defaultValue) e.value = e.defaultValue }
 new MutationObserver(list => { for (const m of list) level(m.target) }).observe(document, { subtree: true, attributeFilter: ['value'] })
 document.addEventListener('focusout', e => { if (e.target.dataset?.set) setTimeout(level, 50, e.target) })
+// The field of a colour, in the settings and in a group: Enter and leaving it take three digits, Escape forgets them.
+const hued = (e, how) => { const t = e.target; if (t.dataset?.set !== 'hue:hex' && t.dataset?.input !== 'menus-grp-hex') return; app.event('hue-field', '', how); if (how !== 'Escape') setTimeout(() => { if (t.isConnected && (how === 'left' || t.defaultValue.length === 7)) t.value = t.defaultValue }) }
+document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === 'Escape') && !e.isComposing && e.keyCode !== 229) hued(e, e.key) }, true)
+document.addEventListener('focusout', e => hued(e, 'left'))
+// Leaving the field would take this button away in the middle of the click.
+document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-act=hue-keep]')) e.preventDefault() })
 document.addEventListener('click', e => { if (e.target.closest?.('[data-act=set-reset]')) setTimeout(() => document.querySelectorAll('textarea[data-set]').forEach(level), 50) })
 document.addEventListener('change', e => { const k = e.target.dataset?.set; if (k) app.event('set-text', k, e.target.value) })
 // Lines pasted into the row of an argument become a row each. A single line copied with its line break stays in its row.

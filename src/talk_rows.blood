@@ -48,7 +48,7 @@ pub fn App.talk_stays(s: App, i: u64) -> bool {
                 for j in i + 1..s.items.len() { if s.items[j].kind == "compaction" { return false } }
                 return true
             }
-            if it.kind == "notification" { return f.hot.run == it.run }
+            if it.kind == "notification" { return f.hot.run == it.run || s.wake_stays(i) }
             it.kind == "error" || it.kind == "system_notice" || f.icon == "circle-dot" || one_of("page sent widget", f.action)
         },
     }
@@ -57,12 +57,13 @@ pub fn App.talk_stays(s: App, i: u64) -> bool {
 /// What the agent said right before an answered question stays with it. So does an answer before the reader or a subagent spoke again.
 pub fn App.leads_answer(s: App, i: u64) -> bool {
     if s.items[i].kind != "assistant_message" { return false }
+    if s.update_stays(i) { return true }
     for j in i + 1..s.items.len() {
         let next: view Item = s.items[j]
         if next.run != s.items[i].run || next.kind == "assistant_message" { return false }
         if next.kind == "user_message" { if s.talk_folded(j) { continue }; return s.is_steer(j) && says_much(s.items[i].text) }
         let .Some(f) = s.talk.facts.get_view(next.id) else { continue }
-        if next.kind == "notification" && f.hot.run != next.run { return says_much(s.items[i].text) }
+        if next.kind == "notification" && f.hot.run != next.run { return !s.talk.updates && says_much(s.items[i].text) }
         let k = s.sort_at(j)
         if k is .Asked { return true }
         if !(k is .Hidden) && f.action != "think" { return false }
@@ -71,7 +72,7 @@ pub fn App.leads_answer(s: App, i: u64) -> bool {
 }
 
 /// Long enough to be an answer, and not a word on what comes next.
-priv fn says_much(text: str) -> bool {
+pub fn says_much(text: str) -> bool {
     let t: str = text.trim().clone()
     t.len() >= 120 && !(t.len() < 320 && !t.contains("\n\n") && !t.contains("\n- ") && narrates(lower(first_part(t, 60)).replace("’", "'")))
 }
@@ -95,29 +96,58 @@ priv fn narrates(said: str) -> bool {
 }
 
 /// A turn that only took in what a subagent sent back joins the turn that sent it off, once it is over.
+/// After an answer it stands on its own, with its notice above it, and brief ones that follow join it.
 pub fn App.wakes_join(mut s: App) {
     let before = ""
     for i in 0..s.items.len() {
         if s.items[i].kind == "notification" {
-            if s.woken_by(i, before) is .Some((own, home)) {
-                if (!s.talk.wakes.any { w => w.0 == own }) { s.talk.wakes.push((own.clone(), home.clone())); s.stale.push("turn:$home") }
-                for j in i..s.items.len() { if s.items[j].run == own { s.items[j].run = home.clone() } }
-                before = home.clone()
+            if s.woken_by(i, before) is .Some((own, from)) {
+                if (!s.talk.wakes.any { w => w.own == own }) {
+                    let fold = if s.answered_by(i, from) { own.clone() } else { from.clone() }
+                    if fold == from { for w in s.talk.wakes { if w.from == from { fold = w.fold.clone() } } }
+                    s.stale.push("turn:$from")
+                    if fold != from { s.stale.push("turn:$fold") }
+                    s.talk.wakes.push(Woken { own: own.clone(), fold, from: from.clone() })
+                }
+                let fold = s.home_turn(own)
+                if fold != own { for j in i..s.items.len() { if s.items[j].run == own { s.items[j].run = fold.clone() } } }
+                before = from.clone()
                 continue
             }
         }
-        if s.items[i].kind != "user_message" || !s.is_steer(i) { before = s.items[i].run.clone() }
+        if s.items[i].kind != "user_message" || !s.is_steer(i) { before = s.sent_from(s.items[i].run) }
     }
 }
 
+/// True when the last thing before notice `i` is an answer, not a word between two steps.
+priv fn App.answered_by(s: App, i: u64, from: str) -> bool {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let it: view Item = s.items[j]
+        if s.sent_from(it.run) != from { return false }
+        if it.kind == "assistant_message" { if it.text.is_empty() { continue }; return says_much(it.text) }
+        if it.kind == "subagent" || it.kind == "checkpoint" { continue }
+        if s.talk.facts.get_view(it.id) is .Some(f) { if f.action == "think" { continue } }
+        return false
+    }
+    false
+}
+
+/// The turn that sent off what a turn's rows are about: its own, or the one a finished task led back to.
+pub fn App.sent_from(s: App, run: str) -> str { for w in s.talk.wakes { if w.own == run { return w.from.clone() } }; run.clone() }
+
 /// The turn a notice started and the one it belongs to.
-priv fn App.woken_by(s: App, i: u64, before: str) -> Option<(str, str)> {
+pub fn App.woken_by(s: App, i: u64, before: str) -> Option<(str, str)> {
     let .Some(f) = s.talk.facts.get_view(s.items[i].id) else { return .None }
     let own = f.hot.run.clone()
-    for w in s.talk.wakes { if w.0 == own { return .Some((own, w.1.clone())) } }
+    for w in s.talk.wakes { if w.own == own { return .Some((own, w.from.clone())) } }
     let at = s.run_at(own)
-    if before.is_empty() || own.is_empty() || own == before || at == std.u64.MAX || s.runs[at].finished == 0 || s.undone(own) || one_of("updated unknown", f.hot.outcome) { return .None }
+    if before.is_empty() || own.is_empty() || own == before || at == std.u64.MAX || s.runs[at].finished == 0 || s.undone(own) { return .None }
+    let watched = f.hot.source == "monitor" && s.watch_joins(i, before)
+    if !watched && one_of("updated unknown", f.hot.outcome) { return .None }
     if s.runs[at].status != "completed" && s.last_run() == own { return .None }
+    if watched { return .Some((own, before.clone())) }
     if f.hot.source == "delegated_task" {
         if f.object.is_empty() { return .None }
         for id in f.object.split("\n") { if s.sent_off(i, id, "") != before { return .None } }
@@ -134,13 +164,13 @@ priv fn App.sent_off(s: App, i: u64, id: str, thread: str) -> str {
     while j > 0 {
         j -= 1
         if s.items[j].kind != "subagent" { continue }
-        if s.talk.facts.get_view(s.items[j].id) is .Some(a) { if if id.is_empty() { a.hot.child == thread } else { a.object == id } { return s.items[j].run.clone() } }
+        if s.talk.facts.get_view(s.items[j].id) is .Some(a) { if if id.is_empty() { a.hot.child == thread } else { a.object == id } { return s.sent_from(s.items[j].run) } }
     }
     ""
 }
 
 /// The turn whose rows a turn's items stand among: its own, or the one it joined.
-pub fn App.home_turn(s: App, run: str) -> str { for w in s.talk.wakes { if w.0 == run { return w.1.clone() } }; run.clone() }
+pub fn App.home_turn(s: App, run: str) -> str { for w in s.talk.wakes { if w.own == run { return w.fold.clone() } }; run.clone() }
 
 /// The turn the server knows item `i` by. The notice that starts a joined turn stands before everything in it.
 pub fn App.own_turn(s: App, i: u64) -> str {
@@ -361,7 +391,6 @@ pub fn App.talk_end(s: App, mut out: Vec<Row>) {
     for i in 0..s.items.len() { if s.secret_waits(i) { out.push(Row { id: s.items[i].id.clone(), kind: .Tool, at: i }) } }
     if s.calm() { if !s.guest_unplaced().is_empty() { out.push(Row { id: "mine:", kind: .Tool, at: 0 }) }; return }
     s.sent_steers(mut out)
-    if s.hands_over() is .Some(_) { out.push(Row { id: "handoff:", kind: .Tool, at: 0 }) }
     if s.merged_back() { out.push(Row { id: "merged:", kind: .Tool, at: 0 }) }
     if s.has_now() { out.push(Row { id: "now:", kind: .Tool, at: 0 }) }
     if s.has_status() { out.push(Row { id: "status:", kind: .Tool, at: 0 }) }
@@ -403,7 +432,7 @@ pub fn App.tail(s: App, part: Stretch) -> bool {
 
 /// Turns ids of changed items into ids of the rows that show them, and keeps running clocks going.
 pub fn App.rows_paint(mut s: App) {
-    if !s.stale.is_empty() { s.wakes_join() }
+    if !s.stale.is_empty() { s.updates_join() }
     let more: Vec<str> = []
     // Where the items are, when many changed at once, and which of them were named already.
     let many = s.stale.len() > 8
@@ -478,7 +507,7 @@ priv fn Tally.words(t: Tally) -> str {
     }
 }
 
-/// One line for several tools: who they belong to, the two that say most, then how many others there were.
+/// One line for several tools: who they belong to, the two or three that say most, then how many others there were.
 pub fn summary(facts: Vec<Fact>) -> str {
     let all: Vec<Tally> = []
     let from: Vec<str> = []
@@ -504,8 +533,10 @@ pub fn summary(facts: Vec<Fact>) -> str {
         if at == all.len() { all.push(Tally { action, own, calls: [] }) }
         all[at].calls.push(f.clone())
     }
+    // A third one is said by its name: "1 other action" would take as much room.
+    let most: u64 = if all.len() == 3 { 3 } else { 2 }
     let keep: Vec<u64> = []
-    for level in 0..3u64 { for i in 0..all.len() { if tw_rank(all[i].action) == level && keep.len() < 2 { keep.push(i) } } }
+    for level in 0..3u64 { for i in 0..all.len() { if tw_rank(all[i].action) == level && keep.len() < most { keep.push(i) } } }
     let parts: Vec<str> = []
     if !from.is_empty() { parts.push(if whole { "Used ${and_list(from)} ${if from.len() == 1 { "integration" } else { "integrations" }}" } else { "Used ${and_list(from)}" }) }
     for i in 0..all.len() { if keep.contains(i) { parts.push(all[i].words()); steps -= all[i].calls.len() } }

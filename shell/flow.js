@@ -33,7 +33,7 @@ document.addEventListener('keydown', e => {
   if (e.target.matches?.('[data-flow-name]') && e.key === 'Escape') { e.preventDefault(); app.event('flow-file-unname'); return }
   const can = find('[data-flow-keys]')?.dataset.flowKeys; if (can === undefined || e.defaultPrevented || e.isComposing) return
   const area = areaOf(e.target), has = c => can.includes(c), key = /^Key[A-Z]$/.test(e.code) && /[^\x00-\x7f]/.test(e.key) ? e.code[3].toLowerCase() : e.key
-  const go = k => { e.preventDefault(); app.event('flow-key', k, area) }
+  const go = k => { e.preventDefault(); if (k !== 'Enter' || !e.repeat) app.event('flow-key', k, area) }
   if (e.metaKey || e.ctrlKey || e.altKey) { if (key === 'Enter' && !e.altKey && !e.shiftKey && has('e') && e.target.matches?.('[data-flow-why]')) go('Enter'); return }
   if (area === 'outside' || area === 'viewer-widget' || e.target.closest?.('[role=dialog],[role=alertdialog]')) return
   const number = has('a') && /^[1-9]$/.test(key), on = key === 'j' || key === 'k' || (key === 'l' && has('l'))
