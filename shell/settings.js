@@ -3,6 +3,7 @@ import { extra, hello, aside } from './main.js'; import { request, base } from '
 import './share.js'
 import { changeLook, prepareReveal } from './mark.js'
 import './here.js'
+import { came } from './address.js'
 const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const app = window.bloodCode, find = s => document.querySelector(s), KEY = 't3code:client-settings:v1', bridge = window.desktopBridge
 // Settings T3 keeps beside its client settings.
@@ -205,6 +206,7 @@ document.addEventListener('scroll', e => { if (e.target.hasAttribute?.('data-set
 addEventListener('resize', fades)
 new MutationObserver(fades).observe(app.place('window') ?? document.body, { childList: true, subtree: true })
 // T3 Code's window on a Mac has no bar of its own: ours stays below its buttons.
+if (came) answer('gpt-came', '', came)
 if (document.documentElement.matches('.electron.mac')) document.documentElement.style.setProperty('--titlebar', '52px')
 // A window of the settings takes the focus when it opens, its first control first, as T3's do.
 // One that names its first control, by data-first, does so everywhere.

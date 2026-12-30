@@ -103,6 +103,8 @@ function sayList(ws, id, ask) {
 let mute = [], reads = false, writes = false
 // While the list is held back, nothing behind it on that socket arrives either, as on a slow line.
 let hold = false
+// Whether Codex is signed in here with a ChatGPT plan that is shared.
+let plan = false
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z', ...(busy ? { status: 'running', activeRunId: `run-crowd-${i}`, latestRunStartedAt: new Date(Date.now() - 90000 * (i + 1)).toISOString() } : {}) }))
 // Threads that a first message made: the turn runs until /e2e/finish.
 const launched = new Map()
@@ -247,6 +249,7 @@ const server = Bun.serve({
     if (u.pathname === '/e2e/hold' && req.method === 'POST') { hold = u.searchParams.get('is') === '1'; if (!hold) for (const ws of sockets) { const had = ws.data.held ?? []; ws.data.held = null; for (const o of had) sendJson(ws, o) } return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/deaf' && req.method === 'POST') { for (const ws of sockets) ws.data.deaf = true; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; writes = reads && u.searchParams.get('write') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/plan' && req.method === 'POST') { plan = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/scene' && req.method === 'POST') { const is = u.searchParams.get('is') ?? ''; if (is && !SCENES[is]) return new Response(null, { status: 400 }); scene = is; return Response.json({ ok: true }) }
@@ -271,7 +274,7 @@ const server = Bun.serve({
       return Response.json({
         environmentId: envId, label, orchestrationProtocolVersion: 2,
         httpBaseUrl: u.origin, wsBaseUrl: u.origin.replace(/^http/, 'ws'),
-        capabilities: { storageCleanupRun: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
+        capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
       }, { headers: CORS })
     }
     if (u.pathname === '/e2e/lock' && req.method === 'POST') { lock = u.searchParams.get('code') ?? ''; locked = !!lock; return Response.json({ ok: true }) }
@@ -401,17 +404,18 @@ const server = Bun.serve({
             environmentId: envId,
             ...(second ? { cwd: '/home/e2e', directEndpoints: [{ kind: 'lan', httpBaseUrl: 'http://192.168.7.7:3773/' }] } : {}),
             label,
-            environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, attachmentUploads: true } },
+            environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true } },
             providers: [
               { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, installed:true, auth:{}, status: 'ready',
                 usageLimits:{checkedAt:new Date().toISOString(),windows:[
                   {id:'five_hour',kind:'session',label:'Session',usedPercent:23,windowDurationMins:300,resetsAt:new Date(Date.now()+7200000).toISOString()},
                   {id:'seven_day',kind:'weekly',label:'Weekly',usedPercent:100,windowDurationMins:10080,resetsAt:new Date(Date.now()+172800000).toISOString()},
                 ]}, models: [{ id: 'claude-opus-5-6', name: 'Opus 5.6', default: true }] },
+              ...(plan ? [{ instanceId: 'codex', driver: 'codex', displayName: 'Codex', enabled: true, installed: true, status: 'ready', auth: { status: 'authenticated', type: 'chatgpt', email: 'reader@example.com', subscriptionSharing: true }, models: [] }] : []),
             ],
             settings: serverSettings,
             keybindings: [{ command: 'sidebar.toggle', shortcut: { key: 'b', modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } }],
-            capabilities: { storageCleanupRun: true, attachmentUploads: true },
+            capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true },
           }
           sendJson(ws, tag === 'server.getConfig' ? okExit(id, cfg) : chunk(id, [{ type: 'snapshot', config: cfg }]))
           return

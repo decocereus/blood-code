@@ -2315,6 +2315,25 @@ const SUITES = {
     } finally { await deaf() }
   },
 
+  // ChatGPT for Codex: a connected plan is greeted once, however the window is closed, and an answer brought back in the address goes to its machine.
+  async codexBack(cdp, baseUrl) {
+    const {waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, KEY = 't3:chatgpt-sharing-welcome:v1'
+    const plan = is => post(`${baseUrl}/e2e/plan?is=${is}`), hello = `document.body.innerText.includes('Your ChatGPT plan is connected')`
+    try {
+      await plan(1); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await cdp.eval(`localStorage.removeItem('${KEY}')`)
+      for (const look of ['blood', 't3']) {
+        await cdp.eval(`localStorage.removeItem('${KEY}'); localStorage.setItem('blood:look', '${look}')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        await want(look + ': the greeting', hello); await cdp.screenshot('chatgpt-hello-' + look); await press('Escape'); await want(look + ': it closes', `!(${hello}) && JSON.parse(localStorage.getItem('${KEY}')).length === 1`)
+      }
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('the thread', `!!document.querySelector('[data-input=draft]')`); await pause(2500); if (await cdp.eval(hello)) bad.push('it came twice')
+      const came = encodeURIComponent(JSON.stringify({environmentId:'env-e2e-local', instanceId:'codex', flowId:'flow-e2e', callbackUrl:'http://localhost:1455/auth/callback?code=c&state=s', returnHash:''}))
+      await cdp.goto(baseUrl + '/settings/providers#codex-auth=' + came); await want('the address is clean', `!location.href.includes('codex-auth')`)
+      let sent = []; for (let i = 0; i < 40 && !sent.length; i++) { sent = (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(l => l.tag === 'provider.auth.complete'); await pause(100) }
+      if (sent.length !== 1) bad.push(`the answer was sent ${sent.length} times`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await plan(0); await cdp.eval(`['blood:look', '${KEY}'].forEach(k => localStorage.removeItem(k))`).catch(() => {}) }
+  },
+
   async auth(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/connect-agent?client_id=e2e-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&response_type=code&scope=read&state=s1`)
     const res = await cdp.eval(`(async () => {

@@ -1,6 +1,10 @@
 // How the address says what is open. In the desktop app it is `#/<machine>/<thread>?<page>`. A page that a T3 server serves itself has T3 Code's own
 // addresses, `/<machine>/<thread>` and `/settings/general`; everything here still speaks the first form, and this file translates.
 let paths = false
+// T3 Code's desktop app brings the answer of a ChatGPT sign-in back after the #. It leaves the address before anything reads that.
+const CAME = '#codex-auth='
+export const came = location.hash.startsWith(CAME) ? location.hash.slice(CAME.length) : ''
+if (came) { let back = ''; try { back = JSON.parse(decodeURIComponent(came)).returnHash } catch { } history.replaceState(history.state, '', location.pathname + location.search + (/^#agents:[\w-]+$/.test(back) ? back : '')) }
 // A chat in a frame, beside this one or in a window of its own, is told its thread after the #: the path there is that of the page around it.
 const framed = parent !== window && /[?&](one|pop)=/.test(location.search)
 export const usePaths = () => { paths = !framed }
