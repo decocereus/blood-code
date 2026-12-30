@@ -135,7 +135,7 @@ const keep = v => {
 }
 Object.assign(extra, {
   'panel-keep': v => popped ? main.say('pop-side', popped, v) : keep(v),
-  'panel-focus': q => requestAnimationFrame(() => deep(q)?.focus({ preventScroll: true })),
+  'panel-focus': q => requestAnimationFrame(() => { const e = deep(q); if (!e?.matches('[data-surface-launcher-keys]') || !e.contains(document.activeElement)) e?.focus({ preventScroll: true }) }),
   // After rows were drawn: watch a new scroller, and report rows that came out taller or shorter than was worked out.
   'panel-drawn': name => {
     const w = deep(`[data-watch="${name}"]`); if (!w) return
