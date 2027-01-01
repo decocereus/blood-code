@@ -1,0 +1,170 @@
+/// The host's index only contains project references. Playback state, drafts and
+/// credentials belong to the client that opened the thread.
+namespace blood_code
+
+pub const STUDIO_DIR: str = ".blood-code/video/v1"
+pub const STUDIO_LIMIT: u64 = 131072
+
+@derive(std.Json)
+pub struct VideoThread { environmentId: str, threadId: str }
+
+@derive(std.Json)
+pub struct VideoRecord {
+    id: str, projectId: str, checkout: str, primary: VideoThread, supporting: Vec<VideoThread>
+    folder: str, film: str, clip: str
+}
+
+@derive(std.Json)
+pub struct VideoCatalog { schema: i64, environmentId: str, projects: Vec<VideoRecord> }
+
+pub struct VideoFile { path: str, revision: str, catalog: VideoCatalog }
+
+/// A path is generated once, even if another client is initializing the same host.
+pub fn studio_uuid(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if b != '-' { return false } }
+        else if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+pub fn studio_catalog_path(path: str) -> bool {
+    let name = after_prefix(path, "$STUDIO_DIR/catalog-")
+    name.len() == 41 && name.ends_with(".json") && studio_uuid(some_of(name, 0, 36))
+}
+
+pub fn studio_checkout(root: str) -> str { split_first(revision_of(root), ":").1 }
+
+pub fn VideoProject.valid(p: VideoProject) -> bool {
+    (p.folder.is_empty() || video_path(p.folder)) &&
+    (p.clip.is_empty() || video_path(p.clip) && video_clip(p.clip)) &&
+    (p.film.is_empty() || video_path(p.film) && (p.film.ends_with(".blood") || p.film.ends_with(".json")))
+}
+
+pub fn VideoRecord.media(r: VideoRecord) -> VideoProject {
+    VideoProject { folder: r.folder.clone(), film: r.film.clone(), clip: r.clip.clone() }
+}
+
+pub fn VideoRecord.same(r: VideoRecord, p: VideoProject) -> bool { r.folder == p.folder && r.film == p.film && r.clip == p.clip }
+
+pub fn VideoCatalog.valid(c: VideoCatalog, host: str) -> bool {
+    if c.schema != 1 || c.environmentId != host || host.is_empty() { return false }
+    let seen: Set<str> = Set.new()
+    for r in c.projects {
+        if !studio_uuid(r.id) || r.projectId.is_empty() || r.checkout.len() != 64 || !r.media().valid() || seen.contains(r.id) { return false }
+        seen.insert(r.id.clone())
+        if r.primary.environmentId != host || r.primary.threadId.is_empty() { return false }
+        let members: Set<str> = Set.new()
+        members.insert(r.primary.threadId.clone())
+        for t in r.supporting {
+            if t.environmentId != host || t.threadId.is_empty() || members.contains(t.threadId) { return false }
+            members.insert(t.threadId.clone())
+        }
+    }
+    true
+}
+
+/// A response belongs to a single request on a single socket generation.
+/// A save also remembers the specific checkout and thread that authorized it.
+pub struct VideoHost {
+    id: str, root: str, registered: str, phase: str, tag: str, started: i64, error: str
+    files: Vec<VideoFile>, paths: Vec<str>, index: Map<str, Vec<(u64,u64)>>
+    owner: str, intent: str, path: str, contents: str, expected: str
+}
+
+pub fn VideoHost.new(id: str, root: str) -> VideoHost {
+    VideoHost { id: id.clone(), root: root.clone(), registered: "", phase: "", tag: "", started: 0, error: "",
+        files: [], paths: [], index: Map.new(), owner: "", intent: "", path: "", contents: "", expected: "" }
+}
+
+pub struct VideoLinks {
+    roots: Map<str,str>, hidden_raw: str
+    hosts: Vec<VideoHost>, seq: u64, hidden: Map<str,bool>, dialog: str, subject: str
+    selected: VideoProject, pinned: str, home: bool, socket: u64, show_team: bool, deferred: bool
+}
+
+pub fn VideoLinks.new() -> VideoLinks {
+    VideoLinks { roots: Map.new(), hidden_raw: "", hosts: [], seq: 0, hidden: Map.new(), dialog: "", subject: "", selected: VideoProject.blank(), pinned: "", home: false, socket: 0, show_team: false, deferred: false }
+}
+
+pub fn VideoLinks.at(l: VideoLinks, id: str) -> u64 {
+    for k in 0..l.hosts.len() { if l.hosts[k].id == id { return k } }
+    std.u64.MAX
+}
+
+pub fn VideoLinks.root(mut l: VideoLinks, id: str, root: str) {
+    if id.is_empty() { return }
+    let k = l.at(id)
+    if k == std.u64.MAX { l.hosts.push(VideoHost.new(id, root)) }
+    else if l.hosts[k].root != root { l.hosts[k] = VideoHost.new(id, root) }
+}
+
+pub fn VideoLinks.change_seat(l: VideoLinks) -> VideoLinks {
+    let next = VideoLinks.new()
+    next.seq = l.seq + 1
+    next.roots = l.roots.clone()
+    next.hidden_raw = l.hidden_raw.clone()
+    next.hidden = l.hidden.clone()
+    next.show_team = l.show_team
+    for h in l.hosts { next.root(h.id, h.root) }
+    next
+}
+
+pub fn VideoLinks.clear_pick(mut l: VideoLinks) {
+    l.deferred = false
+    l.selected = VideoProject.blank()
+    l.pinned = ""
+    l.dialog = ""
+    l.subject = ""
+}
+
+priv fn VideoHost.add_ref(mut h: VideoHost, thread: str, f: u64, j: u64) {
+    let list = h.index.remove(thread) ?? []
+    list.push((f,j))
+    h.index.insert(thread.clone(), move list)
+}
+
+pub fn VideoHost.index_files(mut h: VideoHost) {
+    h.index = Map.new()
+    for f in 0..h.files.len() {
+        for j in 0..h.files[f].catalog.projects.len() {
+            let primary = h.files[f].catalog.projects[j].primary.threadId.clone()
+            let supporting = h.files[f].catalog.projects[j].supporting.clone()
+            h.add_ref(primary, f,j)
+            for t in supporting { h.add_ref(t.threadId, f,j) }
+        }
+    }
+}
+
+/// Only hash a checkout for a thread that actually has a catalog entry.
+pub fn VideoHost.matches(h: VideoHost, project: str, root: str, thread: str) -> Vec<(u64,u64)> {
+    if h.phase != "ready" || root.is_empty() { return [] }
+    let .Some(rows) = h.index.get_view(thread) else { return [] }
+    let fingerprint = studio_checkout(root)
+    let result: Vec<(u64,u64)> = []
+    for (f,j) in rows {
+        let r: view VideoRecord = h.files[f].catalog.projects[j]
+        if r.projectId == project && r.checkout == fingerprint { result.push((f,j)) }
+    }
+    result
+}
+
+pub fn App.video_matches(s: App, k: u64) -> Vec<(u64,u64)> {
+    if k >= s.pages.studio.links.hosts.len() || s.open.is_empty() { return [] }
+    let h: view VideoHost = s.pages.studio.links.hosts[k]
+    if h.id != s.seat_env_here() { return [] }
+    h.matches(s.project_open(),s.root(),s.open)
+}
+
+pub fn App.video_writable(s: App, id: str) -> bool {
+    if id != s.seat_env_here() || !s.can_read_files() || !s.up_on(id) { return false }
+    for p in s.update.places {
+        if p.id == id {
+            return p.can("filesystem:write") && p.can("filesystem:read") && json_text(p.env, "environmentId") == id &&
+                version_order(p.version(), "0.1.19-nightly.20261231.7058") >= 0
+        }
+    }
+    false
+}

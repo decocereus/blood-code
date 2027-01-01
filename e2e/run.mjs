@@ -149,6 +149,359 @@ const isWhole = async baseUrl => !WebAssembly.Module.customSections(new WebAssem
 const HELD = "Promise.race([bloodCode.ready().then(() => false), new Promise(r => setTimeout(r, 60, true))])", isHeld = cdp => cdp.eval(HELD)
 
 const SUITES = {
+  async studio(cdp, baseUrl) {
+    await post(baseUrl + '/e2e/reset')
+    const {click, waitFor, drag, loaded} = controls(cdp)
+    const act = name => '[data-act="studio-' + name + '"]'
+    const want = async (label, condition) => { if (!await waitFor(condition)) throw Error(label) }
+    const home = 'main[aria-label="Video workspace"]'
+    const choose = file => click(act('item') + '[data-id="' + file + '"]')
+    const play = "document.querySelector('x-studio video')?.videoWidth === 160"
+    await post(baseUrl + '/e2e/studio?on')
+    await post(baseUrl + '/e2e/reads?is=1')
+    await post(baseUrl + '/e2e/groups', {'e2e-thread-main':{id:'movie',name:'Production'}})
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    const saved = await cdp.eval("Object.fromEntries(['blood:look','t3code:theme-appearance-mode','t3code:client-settings:v1','blood:unsent'].map(k=>[k,localStorage.getItem(k)]))")
+    try {
+      await loaded('studio.js')
+      await click('[data-act=menu-studio]')
+      await click('[data-r=layer] [data-id=video]')
+      await click(home + ' ' + act('group'))
+      const cut = {id:'earlier-cut', projectId:'proj-alpha', title:'Earlier cut', group:{id:'movie',name:'Production'}, status:'completed'}
+      const earlier = "document.querySelector('[data-act=studio-thread][data-id$=earlier-cut]')"
+      await post(baseUrl + '/e2e/tell', [{kind:'thread.updated', thread:cut}])
+      await want('completed but open cut missing', earlier)
+      await post(baseUrl + '/e2e/tell', [{kind:'thread.updated', thread:{...cut, settledOverride:'settled', settledAt:new Date().toISOString()}}])
+      await want('settled cut still on Video home', '!' + earlier)
+      await cdp.screenshot('video-home')
+      await click(home + ' ' + act('pick'))
+      await want('settled cut in the project picker', "!!document.querySelector('main [data-act=studio-new]') && !" + earlier)
+      await click(home + ' ' + act('thread'))
+      await click('section[aria-label="Video Studio"] ' + act('pick'))
+      await want('settled cut in Switch thread', "!!document.querySelector('section [data-act=studio-new]') && !" + earlier)
+      await click('section[aria-label="Video Studio"] ' + act('thread'))
+      await choose('film.blood')
+      await choose('target')
+      await choose('target/cut.webm')
+      await want('render did not load', play)
+      await click('x-studio video')
+      await want('playback did not advance', "document.querySelector('x-studio video').currentTime > .25")
+      await click(act('tool') + '[data-id=box]')
+      await drag('x-studio canvas', 84, 38)
+      await click(act('tool') + '[data-id=text]')
+      await click('[data-input=studio-label]')
+      await cdp.send('Input.insertText', {text:'Hold here'})
+      await click('x-studio canvas')
+      await want('missing marks', "document.querySelectorAll('[data-act=studio-jump]').length === 2")
+      await cdp.screenshot('video-annotations')
+      for (const [look, mode] of [['t3','dark'], ['t3','light'], ['blood','dark']]) {
+        await cdp.eval(`localStorage.setItem('blood:look','${look}');localStorage.setItem('t3code:theme-appearance-mode','${mode}');localStorage.setItem('t3code:client-settings:v1',JSON.stringify({appearanceContrast:170}))`)
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        await want('lost project on reload', play + " && document.querySelectorAll('[data-act=studio-jump]').length === 2")
+        await want('contrast and theme',`document.documentElement.classList.contains('dark')===${mode==='dark'} && document.documentElement.style.getPropertyValue('--appearance-contrast-boost')==='70%'`)
+        await click(act('jump'))
+        await want('seek to annotation', "document.querySelector('x-studio video').currentTime > .2 && !document.querySelector('x-studio video').seeking")
+        await cdp.screenshot('video-'+look+'-'+mode)
+      }
+      // Start a real media seek on the click, before the document handler can capture the frame.
+      await cdp.eval(`document.querySelector('[data-act=studio-share]').addEventListener('click', () => {
+        const v = document.querySelector('x-studio video')
+        v.currentTime = 1.5
+        window.studioSeeking = v.seeking
+      }, {once:true})`)
+      await click(act('share'))
+      await want('capture during seek', "window.studioSeeking && document.querySelector('[data-input=draft]')?.textContent.includes('0:01.500')")
+      await want('missing note', "document.querySelector('[data-input=draft]')?.textContent.includes('Hold here')")
+      await want('marked frame was not attached', "document.querySelector('[data-input=draft]')?.textContent.includes('frame-')")
+      const draft = await cdp.eval("document.querySelector('[data-input=draft]').textContent")
+      // Release the fixture attachment before the next suite reloads the same thread.
+      await cdp.eval("(() => { const p = document.querySelector('[data-input=draft]').pen; p.edit(0, p.said().length, ''); p.tell() })()")
+      await click('[data-act=panel-close][data-id=studio]')
+      await click('[data-right-panel-toggle]')
+      await click('[data-act=panel-open][data-id=studio]')
+      await want('annotations not restored', play + " && document.querySelectorAll('[data-act=studio-jump]').length === 2")
+      await click(act('undo'))
+      await click(act('home'))
+      await click(home + ' [data-id=code]')
+      await click('[data-act=fleet-toggle]')
+      await click('[data-act=panel-close][data-id=studio]')
+      await want('return to chat', "document.querySelector('[data-input=draft]')?.checkVisibility() && !document.querySelector('x-studio')")
+      const log = (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog
+      const file = log.find(r => r.tag === 'assets.createUrl' && r.payload.resource?.path === 'target/cut.webm')?.payload.resource
+      const frames = log.filter(r => r.tag === 'studio.frameReceived')
+      const ok = file?.threadId === 'e2e-thread-main' && draft.includes('target/cut.webm') && draft.includes('film.blood')
+        && draft.includes('frame-1500.png') && !draft.includes('upload failed') && frames.length === 1 && frames[0].payload.png
+      return {ok, file, draft, uploads:frames.length}
+    } catch (err) {
+      await cdp.screenshot('studio-failed')
+      return {ok:false, error:err.message, detail:await cdp.eval("({body:document.body.innerText.slice(-360), errors:window.bloodCodeErrors, time:document.querySelector('x-studio video')?.currentTime, seekable:document.querySelector('x-studio video')?.seekable.length})")}
+    } finally {
+      await cdp.eval("Object.keys(localStorage).filter(k=>k.startsWith('blood:video:')||k==='blood:workspaces'||k==='blood:panel').forEach(k=>localStorage.removeItem(k))")
+      await cdp.eval(`for(const [k,v] of Object.entries(${JSON.stringify(saved)})) if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)`)
+      await post(baseUrl + '/e2e/groups', null)
+      await post(baseUrl + '/e2e/studio')
+      await post(baseUrl + '/e2e/reads')
+    }
+  },
+  async studioCanvas(cdp,baseUrl) {
+    const {click,drag,waitFor,press} = controls(cdp)
+    const want = async (cond,why) => { if (!await waitFor(cond)) throw Error(why) }
+    const here = baseUrl+'/env-e2e-local/e2e-thread-main'
+    const player = "document.querySelector('x-studio video')"
+    const action = a => click('[data-act=studio-'+a+']')
+    const first = '.sv-pos-1'
+    const geometry = "document.querySelector('[data-r=studio-geometry] style')?.textContent"
+    const layout = "JSON.parse(localStorage.getItem(Object.keys(localStorage).find(k=>k.startsWith('blood:canvas:'))))"
+    const cards = "document.querySelectorAll('.sv-card img').length"
+    const keys = ['blood:look','t3code:theme-appearance-mode','t3code:client-settings:v1']
+    let saved
+    await post(baseUrl+'/e2e/reset')
+    await post(baseUrl+'/e2e/studio?on')
+    await post(baseUrl+'/e2e/reads?is=1')
+    try {
+      await cdp.goto(here)
+      saved = await cdp.eval(`Object.fromEntries(${JSON.stringify(keys)}.map(k=>[k,localStorage.getItem(k)]))`)
+      await click('[data-right-panel-toggle]')
+      await click('[data-act=panel-open][data-id=studio]')
+      await click('[data-act=studio-item][data-id=target]')
+      await click('[data-act=studio-item][data-id$=webm]')
+      await want(player+'?.readyState>=2','missing clip')
+      await cdp.eval('window.originalPlayer='+player+'; true')
+      await action('canvas')
+      await want("!!document.querySelector('x-studio-board.sv-on')","no canvas")
+      await action('play')
+      await want('originalPlayer.currentTime>.2','playback')
+      await action('pin')
+      await want("!!document.querySelector('[data-still][width]')",'pin missing')
+      const t = await cdp.eval('originalPlayer.currentTime')
+      const send = all => post(baseUrl+'/e2e/studies',all)
+      await send(['Wide','Low'])
+      await want(cards+"===2 && [...document.querySelectorAll('.sv-card img')].every(i=>i.complete && i.naturalWidth)",'first images')
+      await action('fit')
+      await drag('.sv-movie .sv-handle',10,-12)
+      const moved = await cdp.eval(layout)
+      if (moved.nodes[0].x<5 || moved.nodes[0].y>=0) throw Error('clip did not move')
+      await cdp.screenshot('studio-canvas')
+      const corner = await cdp.eval("(()=>{const r=document.querySelector('.sv-on').getBoundingClientRect();return {x:r.left+22,y:r.top+22}})()")
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',...corner,deltaX:0,deltaY:-24,modifiers:2})
+      await want(layout+'.zoom>'+moved.zoom,'zoom at cursor')
+      await action('fit')
+      const xy = () => cdp.eval("document.querySelector('"+first+"').getBoundingClientRect().x")
+      const before = await xy()
+      await drag(first+' .sv-handle',22,-18)
+      if (await xy() < before+16) throw Error('drag did not move the first node')
+      await click(first+' [data-act=studio-branch]')
+      await want("document.querySelector('.sv-pos-1 [data-act=studio-branch]')?.getAttribute('aria-pressed')==='true'",'set branch')
+      await action('zoom-in')
+      const placed = await cdp.eval(layout)
+      await send(['Wide','Low','Reverse'])
+      await want(cards+"===3 && document.querySelectorAll('.sv-wires > path').length===3","new take")
+      const after = await cdp.eval(layout)
+      if (after.nodes[3].parent!==1 || JSON.stringify(placed.nodes)!==JSON.stringify(after.nodes.slice(0,3)) || ['x','y','zoom'].some(k=>placed[k]!==after[k])) throw Error('changed placement or viewport')
+      if (JSON.stringify(after).includes('mcp-claude') || !await cdp.eval(player+'===originalPlayer && Math.abs(originalPlayer.currentTime-'+t+')<.01')) throw Error('URL persisted or active cut changed')
+      await action('fit')
+      await click(first+' .sv-card-image')
+      await want("!!document.querySelector('[data-r=layer] img')",'image preview')
+      await press('Escape')
+      await action('canvas')
+      await want(player+"===originalPlayer && !document.querySelector('.sv-on')",'lost the mounted player')
+      await action('canvas')
+      await click('[data-act=panel-close][data-id=studio]')
+      await want("!!document.querySelector('[data-act=studio-open]')","no thread shortcut")
+      await cdp.screenshot('canvas-thread-shortcut')
+      if (!await isWhole(baseUrl)) {
+        await post(baseUrl+'/e2e/rest?is=hold')
+        try {
+          await cdp.goto(here)
+          await want("!!document.querySelector('[data-input=draft]')?.pen && !!document.querySelector('[data-act=studio-open]')",'saved cut delayed chat')
+          if (await isHeld(cdp)) throw Error('shortcut needs the deferred program')
+        } finally { await post(baseUrl+'/e2e/rest?is=') }
+      }
+      await action('open')
+      await want(cards+"===3","thread shortcut lost the project")
+      for (const [look,mode] of [['blood','dark'],['blood','light'],['t3','light'],['t3','dark']]) {
+        await cdp.eval(`localStorage.setItem('blood:look','${look}');localStorage.setItem('t3code:theme-appearance-mode','${mode}');localStorage.setItem('t3code:client-settings:v1',JSON.stringify({appearanceContrast:170}))`)
+        await cdp.goto(here)
+        await want(cards+"===3 && "+geometry+"?.includes('left:"+after.nodes[1].x+"px')",'layout after reload')
+        await want(`document.documentElement.classList.contains('dark')===${mode==='dark'} && document.documentElement.style.getPropertyValue('--appearance-contrast-boost')==='70%'`,'appearance')
+        await cdp.screenshot('canvas-'+look+'-'+mode)
+      }
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width:360,height:780,deviceScaleFactor:1,mobile:false})
+      await want("document.querySelector('x-studio-board')?.clientWidth<360",'phone board')
+      await action('fit')
+      await cdp.screenshot('canvas-phone')
+      await action('canvas')
+      await want("!document.querySelector('.sv-on')",'phone focus')
+      const log=(await (await fetch(baseUrl+'/e2e/log')).json()).rpcLog
+      return {ok:!log.some(r=>r.tag==='projects.writeFile'||r.tag==='orchestration.dispatchCommand' && r.payload.type==='thread.turn.start'),nodes:after.nodes.length}
+    } catch(e) {
+      await cdp.screenshot('canvas-failed')
+      return {ok:false,error:e.message,detail:await cdp.eval("document.body.innerText.slice(-540)")}
+    } finally {
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false})
+      await cdp.eval(`Object.keys(localStorage).filter(k=>k.startsWith('blood:canvas:')||k.startsWith('blood:video:')||k==='blood:workspaces'||k==='blood:panel').forEach(k=>localStorage.removeItem(k)); for(const [k,v] of Object.entries(${JSON.stringify(saved||{})})) v===null?localStorage.removeItem(k):localStorage.setItem(k,v)`).catch(()=>{})
+      await post(baseUrl+'/e2e/studio')
+      await post(baseUrl+'/e2e/reads')
+    }
+  },
+
+  async studioReview(cdp, baseUrl) {
+    const {click,waitFor,press} = controls(cdp)
+    const here = baseUrl+'/env-e2e-local/e2e-thread-main'
+    const player = "document.querySelector('x-studio video')"
+    const act = a => click('[data-act=studio-'+a+']')
+    const want = async (cond,reason) => { if (!await waitFor(cond)) throw Error(reason) }
+    const resize = (width,height) => cdp.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false})
+    await post(baseUrl+'/e2e/reset')
+    await post(baseUrl+'/e2e/studio?on')
+    await post(baseUrl+'/e2e/reads?is=1')
+    try {
+      await cdp.goto(here)
+      await click('[data-right-panel-toggle]')
+      await click('[data-act=panel-open][data-id=studio]')
+      await click('[data-act=studio-item][data-id=target]')
+      await click('[data-act=studio-item][data-id$=webm]')
+      await want(player+'?.readyState>=2','movie did not load')
+      await act('mute')
+      await act('loop')
+      await want(player+'.muted && '+player+'.loop','loop and mute did not apply')
+      await click('[data-studio-seek]')
+      await want(player+'.currentTime>1 && !'+player+'.seeking','scrub failed')
+      const start = await cdp.eval(player+'.currentTime')
+      await press('ArrowRight')
+      await want(player+'.currentTime>'+start+'+.08 && !'+player+'.seeking','keyboard seek failed')
+      await act('pin')
+      await want("!!document.querySelector('[data-still][width]')",'the decoded frame was not pinned')
+      const at = await cdp.eval(player+'.currentTime')
+      await act('pin')
+      await want("document.querySelectorAll('[data-act=studio-jump]').length===1",'duplicate frame saved')
+      await click('.sv-play')
+      await want(player+'.currentTime>'+at+'+.08','transport play did not advance')
+      await act('jump')
+      await want(player+'.paused && !'+player+'.seeking && Math.abs('+player+'.currentTime-'+at+')<.01','jump failed')
+      const requests = async () => (await (await fetch(baseUrl+'/e2e/log')).json()).rpcLog.filter(r=>r.tag==='assets.createUrl' && r.payload.resource?.path==='target/cut.webm')
+      await act('home')
+      await want("!!document.querySelector('x-studio-poster canvas[width]')",'missing review poster')
+      if ((await requests()).length!==1) throw Error('preview fetched another video')
+      await click('main[aria-label="Video workspace"] [data-act=studio-thread]')
+      await want(player+'?.readyState>=2 && Math.abs('+player+'.currentTime-'+at+')<.01 && !!document.querySelector("[data-still][width]")','same revision did not resume')
+      await resize(360,760)
+      await want("document.querySelector('.sv-studio')?.clientWidth<360",'narrow Studio')
+      const fit = await cdp.eval("(()=>{const p=document.querySelector('.sv-studio'), box=s=>p.querySelector(s).getBoundingClientRect();return p.scrollWidth<=p.clientWidth+1 && box('.sv-transport').bottom<=box('.sv-tools').top+1 && [...p.querySelectorAll('button,input,select')].every(b=>!b.offsetWidth || b.offsetWidth>=44&&b.offsetHeight>=44)})()")
+      await cdp.screenshot('studio-review-phone')
+      return {ok:fit,at}
+    } catch(e) {
+      await cdp.screenshot('studio-review-failed')
+      return {ok:false,error:e.message}
+    } finally {
+      await resize(1440,900)
+      await cdp.eval("Object.keys(localStorage).filter(k=>k.startsWith('blood:video:')||k==='blood:workspaces'||k==='blood:panel').forEach(k=>localStorage.removeItem(k))")
+      await post(baseUrl+'/e2e/studio')
+      await post(baseUrl+'/e2e/reads')
+    }
+  },
+  async studioNew(cdp, baseUrl) {
+    await post(baseUrl + '/e2e/reset')
+    const {click, waitFor, press} = controls(cdp)
+    const want = async (what, cond) => { if (!await waitFor(cond)) throw Error(what) }
+    await post(baseUrl + '/e2e/studio?on')
+    await post(baseUrl + '/e2e/reads?is=1')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      await click('[data-right-panel-toggle]')
+      await click('[data-act=panel-open][data-id=studio]')
+      await click('[data-act=studio-pick]')
+      await click('[data-act=studio-new][data-id$=proj-beta]')
+      await want('new thread in beta', "!location.pathname.includes('e2e-thread-main') && document.querySelector('section[aria-label=\"Video Studio\"]')?.textContent.includes('beta')")
+      await click('[data-act=studio-item][data-id=target]')
+      await click('[data-act=studio-item][data-id$=webm]')
+      await want('new draft render', "document.querySelector('x-studio video')?.readyState >= 2")
+      await click('[data-act=studio-tool][data-id=arrow]')
+      await controls(cdp).drag('x-studio canvas', -65, -45)
+      await click('[data-input=draft]')
+      await cdp.send('Input.insertText',{text:'Review this cut'})
+      await press('Enter')
+      await want('new thread did not keep studio', "location.pathname.includes('e2e-draft-') && document.querySelector('x-studio video')?.readyState >= 2")
+      await want('draft annotations were lost', "document.querySelectorAll('[data-act=studio-jump]').length === 1")
+      const log = (await (await fetch(baseUrl+'/e2e/log')).json()).rpcLog
+      const launches = log.filter(r=>r.tag==='orchestration.launchThread')
+      const owner = log.filter(r=>r.tag==='assets.createUrl').at(-1)?.payload.resource
+      const ok = launches.length===1 && launches[0].payload.projectId==='proj-beta' && owner.threadId==='e2e-draft-'+launches[0].id
+      return {ok,owner}
+    } catch(e) {
+      await cdp.screenshot('new-failed')
+      return {ok:false, error:e.message, state:await cdp.eval("({path:location.pathname,prefs:localStorage.getItem('blood:workspaces'),text:document.body.innerText.slice(-440),errors:window.bloodCodeErrors})")}
+    } finally {
+      await cdp.eval("['blood:workspaces','blood:panel'].forEach(k=>localStorage.removeItem(k))")
+      await post(baseUrl + '/e2e/studio')
+      await post(baseUrl + '/e2e/reads')
+    }
+  },
+  async studioLinks(cdp, baseUrl) {
+    const {click,waitFor} = controls(cdp)
+    const page = baseUrl+'/env-e2e-local/e2e-thread-main'
+    const link = what => '[data-act=studio-link-'+what+']'
+    const home = 'main[aria-label="Video workspace"]'
+    const row = home+' [data-act=studio-thread]'
+    const calls = async () => (await (await fetch(baseUrl+'/e2e/log')).json()).rpcLog
+    const want = async (condition,why) => { if (!await waitFor(condition)) throw Error(why) }
+    const clean = () => cdp.eval("for(const k of ['blood:workspaces','blood:panel','blood:studio-hidden'])localStorage.removeItem(k)")
+    await post(baseUrl+'/e2e/reset')
+    await post(baseUrl+'/e2e/studio?on&links')
+    await post(baseUrl+'/e2e/reads?is=1&write=1')
+    try {
+      // A server advertising its scratch workspace should still open a Code
+      // thread while the second part of the program is unavailable.
+      await post(baseUrl+'/e2e/rest?is=hold')
+      try {
+        await cdp.goto(page)
+        await want("!!document.querySelector('[data-input=draft]')?.pen",'chat waited for Studio')
+        if (await isHeld(cdp)) throw Error('scratch workspace pulled in the deferred program')
+      } finally { await post(baseUrl+'/e2e/rest?is=') }
+      await click('[data-right-panel-toggle]')
+      if ((await calls()).some(r=>r.payload?.cwd==='/fixtures/scratch')) throw Error('Code startup read Video metadata')
+      await click('[data-act=panel-open][data-id=studio]')
+      for (const path of ['film.blood','target','target/cut.webm']) await click('[data-act=studio-item][data-id="'+path+'"]')
+      await click(link('manage'))
+      await click(link('cancel'))
+      if ((await calls()).some(r=>r.tag==='projects.writeFile')) throw Error('cancel wrote a link')
+      await click(link('manage'))
+      await click(link('save'))
+      await want("document.body.innerText.includes('Primary thread')",'save did not finish')
+      await click(link('manage'))
+      await click(link('team'))
+      await click(link('join')+'[data-id=e2e-lighting]')
+      await want("document.body.innerText.includes('Primary thread')",'supporting thread not saved')
+      const writes = (await calls()).filter(r=>r.tag==='projects.writeFile')
+      if (writes.length!==2 || writes.some(r=>r.payload.cwd!=='/fixtures/scratch') || !writes[1].payload.ifRevisions?.length) throw Error('wrong write scope or missing revision')
+      const saved = JSON.parse(writes[1].payload.contents)
+      if (saved.projects[0].supporting[0].threadId!=='e2e-lighting' || writes[1].payload.contents.includes('/tmp/e2e')) throw Error('unexpected link record')
+      await clean()
+      await post(baseUrl+'/e2e/reads?is=1')
+      await cdp.goto(page)
+      await click('[data-act=menu-studio]')
+      await click('[data-r=layer] [data-id=video]')
+      await want(`document.querySelector('${row}')?.innerText.includes('cut.webm')`,'fresh client failed to discover movie')
+      if (await cdp.eval(`document.querySelectorAll('${row}').length!==1`)) throw Error('supporting threads must start collapsed')
+      await click(link('toggle-team'))
+      await want(`document.querySelectorAll('${row}').length===2`,'missing supporting thread')
+      await click(row+'[data-id$=e2e-thread-main]')
+      await want("document.querySelector('x-studio video')?.readyState>=2",'linked movie did not play')
+      await click(link('manage'))
+      if (await cdp.eval(`!!document.querySelector('${link('remove')}')`)) throw Error('read-only client can edit links')
+      await click(link('hide'))
+      await click('[data-act=studio-home]')
+      await want(`!document.querySelector('${row}[data-id$=e2e-thread-main]')`,'local hide failed')
+      return {ok:(await calls()).filter(r=>r.tag==='projects.writeFile').length===2}
+    } catch(e) {
+      await cdp.screenshot('studio-links-failed')
+      return {ok:false,error:e.message,view:await cdp.eval("document.body.innerText.slice(-550)")}
+    } finally {
+      await clean()
+      await post(baseUrl+'/e2e/studio')
+      await post(baseUrl+'/e2e/reads')
+    }
+  },
   async cite(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/env-e2e-local/e2e-thread-main`)
     const res = await cdp.eval(`(async () => {

@@ -1,0 +1,206 @@
+/// The project browser asks only for the folder in view. T3 supplies the playback URL.
+namespace blood_code
+
+pub fn video_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains(":") || path.contains("\u{0}") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+pub fn video_clip(path: str) -> bool { medium_of(path) is .Some(.Video) }
+
+priv fn Studio.reset(mut v: Studio) {
+    v.canvas = StudioCanvas.new()
+    v.player = StudioPlayer.default()
+    v.order += 1
+    v.waiting = ""
+    v.plain = false
+    v.url = ""
+    v.revision = ""
+    v.error = ""
+    v.files = []
+    v.more = false
+    v.marks = []
+    v.tool = ""
+    v.label = ""
+}
+
+priv fn App.studio_load(mut s: App) {
+    s.pages.studio.reset()
+    let v: view Studio = s.pages.studio
+    let path = s.video_current().clip
+    let browse = v.browsing || path.is_empty()
+    let folder = v.folder.clone()
+    let tag = "studio:${if browse { "list" } else { "clip" }}:${v.order}"
+    if !folder.is_empty() && !video_path(folder) || !path.is_empty() && (!video_path(path) || !video_clip(path)) {
+        s.pages.studio.error = "Choose a file in this project."
+        return
+    }
+    s.pages.studio.waiting = tag.clone()
+    if browse {
+        let _ = s.ask("panel:$tag", "projects.listEntries", "{\"cwd\":${quote(s.root())},\"directoryPath\":${quote(folder)}}")
+    } else {
+        // A thread's video uses T3's media resource. Workspace preview files have a different type allowlist.
+        if s.open.is_empty() { s.asset("panel:$tag", path); return }
+        let _ = s.ask("panel:$tag", "assets.createUrl", "{\"resource\":{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote(path)},\"hostOnly\":true}}")
+    }
+}
+
+pub fn App.studio_active(s: App) -> bool {
+    s.panel_tab() == "studio" && s.panel_on() && s.kit.page.is_empty() && !s.lost && s.can_read_files() && !s.lk_on()
+}
+
+pub fn App.studio_follow(mut s: App) {
+    let focused = s.panel_tab() == "studio" && s.kit.page.is_empty() && s.panel_on()
+    if focused || s.pages.studio.focused || s.pages.studio.links.home || s.place() == FLEET_PAGE && s.video_mode() { s.video_link_follow(focused) }
+    if focused != s.pages.studio.focused {
+        s.pages.studio.focused = focused
+        s.dom.tell('J', "studio-focus", if focused { "on" } else { "" })
+    }
+    let owner = if s.studio_active() && !s.pages.studio.picker { s.video_owner() } else { "" }
+    if owner == s.pages.studio.owner {
+        if !owner.is_empty() && (s.video_restore(s.video_here()) || s.pages.studio.links.deferred && !s.video_discovering()) { s.video_load_pick() }
+        return
+    }
+    s.pages.studio.links.clear_pick()
+    s.pages.studio.owner = owner.clone()
+    if owner.is_empty() { s.pages.studio.reset(); return }
+    if !s.pages.spaces.projects.contains(owner) && s.video_discovering() {
+        // A linked project needs only its movie. Do not fetch the whole root
+        // directory while waiting to find out what to open.
+        s.pages.studio.reset()
+        s.pages.studio.links.deferred = true
+        return
+    }
+    let _ = s.video_restore(s.video_here())
+    s.video_load_pick()
+}
+
+pub fn App.video_load_pick(mut s: App) {
+    s.pages.studio.links.deferred = false
+    let project = s.video_current()
+    s.pages.studio.browsing = project.clip.is_empty()
+    s.pages.studio.folder = project.folder
+    s.studio_load()
+}
+
+priv fn App.video_discovering(s: App) -> bool {
+    let k = s.video_here()
+    k < s.pages.studio.links.hosts.len() && one_of("list read",s.pages.studio.links.hosts[k].phase)
+}
+
+priv fn App.studio_waits(s: App, tag: str) -> bool {
+    s.pages.studio.waiting == tag && s.studio_active() && s.pages.studio.owner == s.video_owner()
+}
+
+pub fn App.studio_refused(mut s: App, tag: str) {
+    if !s.studio_waits(tag) { return }
+    s.pages.studio.waiting = ""
+    s.pages.studio.error = "Could not open this item. Check the project folder and try again."
+}
+
+pub fn App.studio_answer(mut s: App, tag: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if !s.studio_waits(tag) { return }
+    if tag.starts_with("studio:list:") {
+        let more = v.bool_or("truncated", false)?
+        let files: Vec<Leaf> = []
+        if v.opt_field("entries")? is .Some(entries) {
+            let entries = entries
+            while entries.next_elem()? is .Some(f) {
+                let path = f.str_or("path", "")?
+                if !video_path(path) || parent_of(path) != s.pages.studio.folder { continue }
+                let dir = f.str_or("kind", "")? == "directory"
+                if dir || video_clip(path) || path.ends_with(".blood") || path.ends_with(".json") {
+                    files.push(Leaf { path: move path, dir })
+                }
+            }
+        }
+        by_name(mut files)
+        s.pages.studio.files = move files
+        s.pages.studio.more = more
+    } else {
+        let url = v.str_or("relativeUrl", "")?
+        if !url.starts_with("/") || url.starts_with("//") || url.contains("\\") { s.studio_refused(tag); return }
+        if v.opt_field("fileRevision")? is .Some(r) { s.pages.studio.revision = std.text.from_utf8_lossy(r.raw()?) }
+        s.pages.studio.url = url
+        s.dom.tell('J', "studio-read", s.studio_mark_key())
+        s.dom.tell('J', "studio-layout-read", "[${s.pages.studio.order},${quote(s.studio_mark_key())}]")
+    }
+    s.pages.studio.waiting = ""
+}
+
+pub fn App.video_from_chat(mut s: App, clip: str) {
+    let key = s.video_owner()
+    if !video_path(clip) || !video_clip(clip) || !s.can_read_files() || key.is_empty() || s.lost { return }
+    let p = if s.pages.studio.owner == key { s.video_current() } else { s.pages.spaces.projects.get(key) ?? VideoProject.blank() }
+    s.video_open()
+    s.pages.studio.owner = key
+    s.studio_bind(VideoProject { folder: parent_of(clip), film: if p.folder == parent_of(clip) { p.film } else { "" }, clip: clip.clone() })
+}
+
+priv fn App.studio_bind(mut s: App, move p: VideoProject) {
+    let owner = s.pages.studio.owner.clone()
+    s.pages.studio.links.clear_pick()
+    s.pages.studio.folder = p.folder.clone()
+    s.pages.studio.browsing = p.clip.is_empty()
+    s.pages.spaces.projects.insert(owner, move p)
+    s.workspace_keep()
+    s.studio_load()
+}
+
+pub fn App.video_media_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if !s.studio_active() || s.pages.studio.owner.is_empty() || s.pages.studio.owner != s.video_owner() { return false }
+    let k = s.video_here()
+    if k < s.pages.studio.links.hosts.len() && !s.pages.studio.links.hosts[k].owner.is_empty() && one_of("studio-item studio-detach studio-folder",name) { return true }
+    let p = s.video_current()
+    match name {
+        "studio-layout" | "studio-canvas" | "studio-branch" | "studio-fit" | "studio-zoom-in" | "studio-zoom-out" | "studio-preview" => s.canvas_event(name,id,value),
+        "studio-browse" => {
+            s.pages.studio.browsing = id != "back"
+            s.pages.studio.folder = p.folder
+            s.studio_load()
+        },
+        "studio-up" => { s.pages.studio.folder = parent_of(s.pages.studio.folder); s.studio_load() },
+        "studio-folder" => {
+            if !s.pages.studio.folder.is_empty() && !video_path(s.pages.studio.folder) { return true }
+            let project = VideoProject { folder: s.pages.studio.folder.clone(), ..VideoProject.blank() }
+            s.studio_bind(move project)
+        },
+        "studio-item" => {
+            for f in s.pages.studio.files {
+                if f.path != id { continue }
+                if f.dir { s.pages.studio.folder = f.path.clone(); s.studio_load() }
+                else if video_clip(id) { s.studio_bind(VideoProject { folder: parent_of(id), film: p.film.clone(), clip: id.clone() }) }
+                else { s.studio_bind(VideoProject { folder: parent_of(id), film: id.clone(), clip: "" }) }
+                return true
+            }
+        },
+        "studio-render" => {
+            if !s.asking() && video_path(p.film) {
+                let prompt = "Render a preview of ${p.film} with Bloodshot in this project. Keep the existing files and share the new video path here."
+                s.dom.tell('J', "put-all", "[{\"cut\":\"\",\"text\":${quote(prompt)}}]")
+            }
+        },
+        "studio-source" => { if video_path(p.film) { s.panel_show("file:${p.film}") } },
+        "studio-detach" => {
+            let key = s.pages.studio.owner.clone()
+            let _ = s.pages.spaces.projects.remove(key)
+            s.workspace_keep()
+            s.pages.studio.folder = ""
+            s.pages.studio.browsing = true
+            s.studio_load()
+        },
+        "studio-refresh" => {
+            s.pages.studio.links.dialog = ""
+            if k < s.pages.studio.links.hosts.len() && s.pages.studio.links.hosts[k].tag.is_empty() { s.video_reload(k) }
+            s.studio_load()
+        },
+        "studio-play-error" => {
+            if id != "${s.pages.studio.order}" { return true }
+            if !s.pages.studio.plain { s.pages.studio.plain = true; s.pages.studio.order += 1 }
+            else { s.pages.studio.error = "This video cannot play yet. Refresh after rendering or choose another file." }
+        },
+        _ => return s.studio_mark_event(name, id, value),
+    }
+    true
+}

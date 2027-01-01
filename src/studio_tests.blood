@@ -1,0 +1,449 @@
+namespace blood_code
+
+priv fn studio_fixture() -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.start("studio")
+    s.frame("{\"_tag\":\"Chunk\",\"requestId\":\"${s.shell}\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"Pictures\",\"workspaceRoot\":\"/work\"}],\"threads\":[{\"id\":\"a\",\"projectId\":\"p\",\"title\":\"First cut\",\"group\":{\"id\":\"g\",\"name\":\"Production\"}},{\"id\":\"b\",\"projectId\":\"p\",\"title\":\"Second cut\"}]}}]}")?
+    s.home = "p"
+    s.menus.place = "here"
+    s.select("a")
+    s.video_open()
+    s.studio_follow()
+    s
+}
+
+test "studio keeps folder reads on the selected machine, thread and checkout" {
+    let s = studio_fixture()?
+    let key = s.video_owner()
+    assert key == video_key("here", "p", "/work", "a")
+    assert key != video_key("away", "p", "/work", "a")
+    assert key != video_key("here", "p", "/tree", "a")
+    let list = s.pages.studio.waiting.clone()
+    assert list.starts_with("studio:list:")
+    s.studio_answer(list, std.json.Cursor.new("{\"entries\":[{\"path\":\"cut.mp4\"},{\"path\":\"notes.txt\"},{\"path\":\"../outside.mp4\"},{\"path\":\"other/clip.mov\"}]}"))?
+    assert s.pages.studio.files.len() == 1
+    let _ = s.studio_event("studio-item", "cut.mp4", "")
+    let old = s.pages.studio.waiting.clone()
+    assert old.starts_with("studio:clip:")
+    s.select("b")
+    s.video_open()
+    s.studio_follow()
+    s.studio_answer(old, std.json.Cursor.new("{\"relativeUrl\":\"/asset/old\"}"))?
+    assert s.pages.studio.url.is_empty() && s.video_current().clip.is_empty()
+    assert s.pages.spaces.projects.get(key)?.clip == "cut.mp4"
+    s.select("a")
+    s.studio_follow()
+    assert s.pages.studio.waiting != old
+    s.studio_answer(old, std.json.Cursor.new("{\"relativeUrl\":\"/asset/old\"}"))?
+    assert s.pages.studio.url.is_empty()
+}
+
+test "studio restores group choices without changing T3 and ignores malformed preferences" {
+    let s = studio_fixture()?
+    let before = s.threads[0].group.clone()
+    s.video_group("g")
+    let raw = std.json.encode<Workspaces>(s.pages.spaces)
+    s.video_group("g")
+    assert !s.video_threads(false).contains("First cut")
+    let _ = s.studio_event("studio-prefs", "", raw)
+    let _ = s.studio_event("studio-prefs", "", "{")
+    assert s.video_threads(false).contains("First cut") && !s.video_threads(false).contains("Second cut")
+    assert s.threads[0].group == before
+}
+
+test "settled threads leave Video home and both pickers without losing their projects" {
+    let s = studio_fixture()?
+    s.video_group("g")
+    s.video_from_chat("cut.mp4")
+    let at = s.thread_at("a")
+    s.threads[at].settled = true
+    s.select("b")
+    assert !s.video_threads(false).contains("First cut")
+    assert !s.video_threads(false).contains("Production")
+    assert !s.video_threads(true).contains("First cut") && s.video_threads(true).contains("Second cut")
+    s.pages.studio.query = "First"
+    assert !s.video_threads(true).contains("First cut")
+    let _ = s.studio_event("studio-thread", "\ta", "")
+    assert s.open == "b"
+    s.threads[at].settled = false
+    assert s.video_threads(false).contains("cut.mp4") && s.video_threads(true).contains("First cut")
+}
+
+test "studio notes are specific to a file revision and only accept pairs within the picture" {
+    let v = Studio.new()
+    v.tool = "text"
+    v.label = "Hold here"
+    v.marked("[9234, 820, 930, 41]")
+    assert v.marks.is_empty()
+    v.marked("[9234, -12, 12345]")
+    assert v.marks[0].points == [0i64, 10000i64] && v.marks[0].text == "Hold here"
+    assert v.marks[0].until == 11234 && video_time(v.marks[0].at) == "0:09.234"
+    assert video_marks_key("a", "1.mp4", "r1") != video_marks_key("a", "1.mp4", "r2")
+    assert video_marks_key("a", "1.mp4", "r1") != video_marks_key("b", "1.mp4", "r1")
+}
+
+test "studio can only open relative render paths" {
+    assert video_path("takes/拍摄/cut.mp4") && video_clip("CUT.MP4")
+    for bad in ["", ".", "../x", "/absolute", "./video", "sub//cut", "x/../cut", "c:\\video", "https://example.com/a"] { assert !video_path(bad) }
+}
+
+test "studio opens clips from this thread only and rejects stale drawing and playback events" {
+    let s = studio_fixture()?
+    s.video_from_chat("../outside.mp4")
+    assert s.pages.spaces.projects.is_empty()
+    s.video_from_chat("work/montage.mp4")
+    let tag = s.pages.studio.waiting.clone()
+    s.studio_answer(tag, std.json.Cursor.new("{\"relativeUrl\":\"/assets/test\",\"fileRevision\":\"first\"}"))?
+    assert s.video_current().clip == "work/montage.mp4" && s.pages.studio.url == "/assets/test"
+    let token = "${s.pages.studio.order}"
+    let _ = s.studio_event("studio-tool", "arrow", "")
+    let _ = s.studio_event("studio-draw", token, "[100,50,50,20,20]")
+    assert s.pages.studio.marks.len() == 1
+    s.video_from_chat("work/alternate.mp4")
+    let next = s.pages.studio.waiting.clone()
+    s.studio_answer(next, std.json.Cursor.new("{\"relativeUrl\":\"/assets/other\"}"))?
+    let _ = s.studio_event("studio-play-error", token, "")
+    let _ = s.studio_event("studio-tool", "arrow", "")
+    let _ = s.studio_event("studio-draw", token, "[150,30,30,20,20]")
+    assert s.pages.studio.marks.is_empty() && s.pages.studio.error.is_empty() && !s.pages.studio.plain
+}
+
+test "studio ignores a cross-origin asset and leaves the normal panel width alone" {
+    let s = studio_fixture()?
+    s.video_from_chat("work/montage.webm")
+    let tag = s.pages.studio.waiting.clone()
+    s.studio_answer(tag, std.json.Cursor.new("{\"relativeUrl\":\"//other.invalid/video\"}"))?
+    assert !s.pages.studio.error.is_empty() && s.pages.studio.url.is_empty()
+    s.panel_roomed(Room { row: 1440, win: 1440 })
+    assert s.panel_width() == 960
+    s.panel_widen(850)
+    assert s.panel_width() == 850
+    s.panel_show("files")
+    assert s.panel_width() == PANEL_WIDE
+    s.workspace_switch("missing", true)
+    assert !s.video_mode()
+}
+
+
+priv const VIDEO_FILE_ID: str = "764c93c5-9803-4b16-8a8f-3c38f94f9f00"
+priv const VIDEO_ROW_ID: str = "e87b6c5c-8f6d-42c5-bdb9-4919c4c2fa83"
+
+priv fn shared_fixture() -> App fails { std.json.Bad } {
+    let s = studio_fixture()?
+    s.event("machines","","[{\"id\":\"here\",\"label\":\"Desk\",\"about\":\"\",\"on\":true}]")
+    s.menus.mv.loose = "/scratch"
+    s.up_heard("here",std.json.Cursor.new("{\"type\":\"snapshot\",\"config\":{\"environment\":{\"environmentId\":\"here\",\"serverVersion\":\"0.1.19-nightly.20261231.7071\"},\"scratchWorkspaceRoot\":\"/scratch\"}}"))?
+    let _ = s.up_event("up-may","here","orchestration:read,filesystem:read,filesystem:write")
+    s.studio_follow()
+    s
+}
+
+priv fn fixture_catalog() -> VideoCatalog {
+    let project = VideoRecord { id: VIDEO_ROW_ID, projectId:"p",checkout: studio_checkout("/work"),
+        primary: VideoThread { environmentId:"here",threadId:"a" },supporting:[],
+        folder:"out",film:"movie.blood",clip:"out/take.mp4" }
+    VideoCatalog { schema:1,environmentId:"here",projects:[project] }
+}
+
+priv fn fixture_links(mut s: App, catalog: VideoCatalog) {
+    let folder = VideoFile { path:"$STUDIO_DIR/catalog-$VIDEO_FILE_ID.json",revision:"old",catalog:catalog.clone() }
+    s.pages.studio.links.hosts[0].files = [folder]
+    s.pages.studio.links.hosts[0].index_files()
+}
+
+test "sharing needs a save click and a matching scratch project snapshot" {
+    let s = shared_fixture()?
+    s.video_from_chat("take.mp4")
+    let _ = drain(mut s)
+    s.event("studio-link-manage","","")
+    assert s.video_link_panel().contains("Keep on this device")
+    s.event("studio-link-cancel","","")
+    assert !drain(mut s).contains("projects.ensureScratch")
+    s.event("studio-link-manage","","")
+    s.event("studio-link-save","","")
+    let tag = s.pages.studio.links.hosts[0].tag.clone()
+    s.event("studio-link-ids",tag,"$VIDEO_FILE_ID/$VIDEO_ROW_ID")
+    let got = drain(mut s)
+    assert got.contains("projects.ensureScratch") && !got.contains("projects.writeFile")
+    let request = s.pages.studio.links.hosts[0].tag.clone()
+    s.video_link_answer(request,std.json.Cursor.new("{\"projectId\":\"q\"}"))
+    s.projects.push(read_project(std.json.Cursor.new("{\"id\":\"other\",\"title\":\"No project\",\"workspaceRoot\":\"/scratch\"}"))?)
+    s.studio_follow()
+    assert !drain(mut s).contains("projects.writeFile")
+    s.projects[s.project("other")].id = "q"
+    s.studio_follow()
+    let put = drain(mut s)
+    assert put.contains("projects.writeFile") && put.contains("$STUDIO_DIR/catalog-$VIDEO_FILE_ID.json")
+    let body = s.pages.studio.links.hosts[0].contents.clone()
+    assert body.contains("take.mp4") && !body.contains("/work") && !body.contains("draft")
+}
+
+test "switching thread cancels pending share before any host file write" {
+    let s = shared_fixture()?
+    s.video_from_chat("one.mp4")
+    s.event("studio-link-manage","","")
+    s.event("studio-link-save","","")
+    let tag = s.pages.studio.links.hosts[0].tag.clone()
+    let _ = drain(mut s)
+    s.select("b")
+    s.video_open()
+    s.studio_follow()
+    s.event("studio-link-ids",tag,"$VIDEO_FILE_ID/$VIDEO_ROW_ID")
+    let got = drain(mut s)
+    assert !got.contains("projects.ensureScratch") && !got.contains("projects.writeFile") && s.video_current().clip.is_empty()
+}
+
+test "catalog rejects unsafe paths, another owner, invalid versions and foreign primary references" {
+    let a = fixture_catalog()
+    assert a.valid("here") && !a.valid("other")
+    assert studio_catalog_path("$STUDIO_DIR/catalog-$VIDEO_FILE_ID.json")
+    assert !studio_catalog_path("$STUDIO_DIR/../catalog-$VIDEO_FILE_ID.json")
+    assert !studio_catalog_path("$STUDIO_DIR/catalog-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé.json")
+    a.schema = 2
+    assert !a.valid("here")
+    a.schema = 1
+    a.projects[0].primary.environmentId = "other"
+    assert !a.valid("here")
+    a.projects[0].primary.environmentId = "here"
+    for path in ["../clip.mp4","/movie.mp4","http://host/cut.webm","a\\cut.mp4","bad.txt"] {
+        a.projects[0].clip = path.clone()
+        assert !a.valid("here")
+    }
+}
+
+test "catalog discovery respects checkout and keeps hidden, local and shared choices distinct" {
+    let s = shared_fixture()?
+    let c = fixture_catalog()
+    fixture_links(mut s,c)
+    assert s.video_threads(false).contains("take.mp4")
+    assert s.pages.studio.links.hosts[0].matches("p","/elsewhere","a").is_empty()
+    assert s.pages.studio.links.hosts[0].matches("other","/work","a").is_empty()
+    assert s.video_restore(0)
+    assert s.video_current().clip == "out/take.mp4" && s.pages.spaces.projects.is_empty()
+    s.event("studio-link-hide","","")
+    assert !s.video_threads(false).contains("First cut") && s.video_threads(true).contains("First cut")
+    s.event("studio-link-use","","")
+    assert s.video_current().clip == "out/take.mp4"
+    s.video_from_chat("local.mp4")
+    assert !s.video_restore(0) && s.video_current().clip == "local.mp4"
+    s.event("studio-link-use","","")
+    assert s.video_current().clip == "out/take.mp4" && s.pages.spaces.projects.is_empty()
+}
+
+test "a second catalog claiming a thread needs a choice, never automatic playback" {
+    let s = shared_fixture()?
+    let c = fixture_catalog()
+    fixture_links(mut s,c)
+    let second = s.pages.studio.links.hosts[0].files[0].clone()
+    second.path = "$STUDIO_DIR/catalog-$VIDEO_ROW_ID.json"
+    second.catalog.projects[0].clip = "out/other.mp4"
+    s.pages.studio.links.hosts[0].files.push(move second)
+    s.pages.studio.links.hosts[0].index_files()
+    assert !s.video_restore(0)
+    assert s.video_link_panel().contains("Conflicting project links") && s.video_current().clip.is_empty()
+}
+
+test "a supporting thread uses its primary cut without losing a draft or being hidden after settlement" {
+    let s = shared_fixture()?
+    let c = fixture_catalog()
+    c.projects[0].supporting.push(VideoThread { environmentId:"here",threadId:"b" })
+    fixture_links(mut s,c)
+    assert !s.video_threads(false).contains("Second cut") && s.video_threads(true).contains("Second cut")
+    s.event("studio-link-toggle-team","","")
+    assert s.video_threads(false).contains("Second cut")
+    s.event("studio-link-toggle-team","","")
+    let a = s.thread_at("a")
+    s.threads[a].settled = true
+    assert s.video_threads(false).contains("Second cut")
+    s.select("b")
+    s.video_open()
+    s.studio_follow()
+    assert s.video_current().clip == "out/take.mp4" && s.video_link_panel().contains("Supporting thread")
+}
+
+test "missing edit grants and unverified hosts never offer or send shared writes" {
+    let s = shared_fixture()?
+    s.video_from_chat("local.mp4")
+    let _ = s.up_event("up-may","here","orchestration:read,filesystem:read")
+    let _ = drain(mut s)
+    assert !s.video_link_panel().contains("Share project link")
+    s.event("studio-link-manage","","")
+    s.event("studio-link-save","","")
+    assert !drain(mut s).contains("studio-ids")
+    let _ = s.up_event("up-may","here","orchestration:read,filesystem:read,filesystem:write")
+    s.up_heard("here",std.json.Cursor.new("{\"config\":{\"environment\":{\"environmentId\":\"here\",\"serverVersion\":\"0.1.18\"}}}"))?
+    assert !s.video_writable("here")
+}
+
+test "a stale catalog answer cannot restore an earlier generation or an unreadable file" {
+    let s = shared_fixture()?
+    s.projects.push(read_project(std.json.Cursor.new("{\"id\":\"q\",\"title\":\"No project\",\"workspaceRoot\":\"/scratch\"}"))?)
+    s.video_reload(0)
+    let first = s.pages.studio.links.hosts[0].tag.clone()
+    s.video_reload(0)
+    let second = s.pages.studio.links.hosts[0].tag.clone()
+    assert first != second
+    let path = "$STUDIO_DIR/catalog-$VIDEO_FILE_ID.json"
+    let rows = "{\"entries\":[{\"kind\":\"file\",\"path\":\"$path\"}]}"
+    s.video_link_answer(first,std.json.Cursor.new(rows))
+    assert s.pages.studio.links.hosts[0].tag == second
+    s.video_link_answer(second,std.json.Cursor.new(rows))
+    let request = s.pages.studio.links.hosts[0].tag.clone()
+    let body = quote(std.json.encode<VideoCatalog>(fixture_catalog()))
+    s.video_link_answer(request,std.json.Cursor.new("{\"relativePath\":\"$path\",\"contents\":$body,\"truncated\":true}"))
+    assert s.pages.studio.links.hosts[0].phase == "error" && !s.video_restore(0)
+    s.video_reload(0)
+    let next = s.pages.studio.links.hosts[0].tag.clone()
+    s.video_link_answer(next,std.json.Cursor.new("{\"entries\":[],\"truncated\":true}"))
+    assert s.pages.studio.links.hosts[0].phase == "error"
+}
+
+test "a host registration arriving after a switch cannot write the previous selection" {
+    let s = shared_fixture()?
+    s.video_from_chat("first.mp4")
+    s.event("studio-link-manage","","")
+    s.event("studio-link-save","","")
+    let ids = s.pages.studio.links.hosts[0].tag.clone()
+    s.event("studio-link-ids",ids,"$VIDEO_FILE_ID/$VIDEO_ROW_ID")
+    let ensure = s.pages.studio.links.hosts[0].tag.clone()
+    assert drain(mut s).contains("projects.ensureScratch")
+    s.select("b")
+    s.video_open()
+    s.studio_follow()
+    s.projects.push(read_project(std.json.Cursor.new("{\"id\":\"q\",\"workspaceRoot\":\"/scratch\"}"))?)
+    s.video_link_answer(ensure,std.json.Cursor.new("{\"projectId\":\"q\"}"))
+    s.studio_follow()
+    assert !drain(mut s).contains("projects.writeFile")
+}
+
+test "a conflicting host edit preserves this device's cut and requires a fresh revision" {
+    let s = shared_fixture()?
+    s.projects.push(read_project(std.json.Cursor.new("{\"id\":\"q\",\"workspaceRoot\":\"/scratch\"}"))?)
+    s.pages.studio.links.hosts[0].registered = "q"
+    s.video_from_chat("local.mp4")
+    fixture_links(mut s,fixture_catalog())
+    s.event("studio-link-manage","","")
+    s.event("studio-link-update","","")
+    let put = s.pages.studio.links.hosts[0].tag.clone()
+    let sent = drain(mut s)
+    assert sent.contains("projects.writeFile") && sent.contains("ifRevisions") && sent.contains("old")
+    s.video_link_failed(put,std.json.Cursor.new("{\"cause\":[{\"error\":{\"failure\":\"changed_on_disk\"}}]}"))?
+    s.event("studio-link-update","","")
+    assert s.video_current().clip == "local.mp4" && !drain(mut s).contains("projects.writeFile")
+    assert s.video_link_panel().contains("Refresh links")
+}
+
+test "a frame pin is a local jump target and never an annotation at the image origin" {
+    let s = studio_fixture()?
+    s.video_from_chat("out/film.mp4")
+    let ask = s.pages.studio.waiting.clone()
+    s.studio_answer(ask, std.json.Cursor.new("{\"relativeUrl\":\"/asset/movie\",\"fileRevision\":\"first\"}"))?
+    let token = "${s.pages.studio.order}"
+    let _ = drain(mut s)
+    let _ = s.studio_event("studio-pinned","stale","2300")
+    assert s.pages.studio.marks.is_empty()
+    let _ = s.studio_event("studio-pinned",token,"2300")
+    let _ = s.studio_event("studio-pinned",token,"2300")
+    assert s.pages.studio.marks.len() == 1 && s.pages.studio.marks[0].kind == "pin"
+    assert s.video_panel().contains("Pinned frame at 0:02.300")
+    let _ = s.studio_event("studio-jump","0","")
+    assert drain(mut s).contains("studio-time")
+    let _ = s.studio_event("studio-frame",token,"2300")
+    let text = drain(mut s)
+    assert text.contains("film.mp4 at 0:02.300") && !text.contains("pin at")
+    let _ = s.studio_event("studio-undo","","")
+    assert s.pages.studio.marks.is_empty()
+}
+
+test "the playback clock is isolated from stale clips and only the exact reviewed cut resumes" {
+    let s = studio_fixture()?
+    s.video_from_chat("out/film.mp4")
+    let ask = s.pages.studio.waiting.clone()
+    s.studio_answer(ask, std.json.Cursor.new("{\"relativeUrl\":\"/asset/movie\",\"fileRevision\":\"first\"}"))?
+    let token = "${s.pages.studio.order}"
+    let _ = s.studio_event("studio-media",token,"[5000,1920,1080,0,0,1,0]")
+    s.event("studio-clock",token,"1100")
+    s.event("studio-clock","stale","3100")
+    assert s.pages.studio.player.at == 1100 && s.pages.studio.player.looping
+    let _ = s.studio_event("studio-home","","")
+    assert s.video_threads(false).contains("Resume at 0:01.100")
+    s.pages.studio.owner = s.pages.studio.recent.owner.clone()
+    s.pages.studio.revision = s.pages.studio.recent.revision.clone()
+    assert s.pages.studio.can_resume("out/film.mp4")
+    assert !s.pages.studio.can_resume("out/another.mp4")
+    s.pages.studio.revision = "next"
+    assert !s.pages.studio.can_resume("out/film.mp4")
+    s.pages.studio.revision = s.pages.studio.recent.revision.clone()
+    s.pages.studio.owner = video_key("other","p","/work","a")
+    assert !s.pages.studio.can_resume("out/film.mp4")
+}
+
+test "canvas growth keeps hand placements, avoids collisions and restores each branch" {
+    let b = StudioCanvas.new()
+    b.restore("")
+    b.layout.on = true
+    b.grow("first","Wide")
+    b.grow("second","Low")
+    // Drag the first study across the next automatic placement.
+    b.layout.nodes[1].x = -384
+    b.slot = 0
+    b.layout.x = 85
+    b.layout.zoom = 63
+    b.grow("first","Duplicate")
+    for i in 1..49 { b.grow("still-$i","Study $i") }
+    assert b.layout.nodes.len() == 51
+    assert b.layout.nodes[1].x == -384 && b.layout.x == 85 && b.layout.zoom == 63
+    for i in 1..b.layout.nodes.len() {
+        let a: view StudioNode = b.layout.nodes[i]
+        for j in 1..i {
+            let n: view StudioNode = b.layout.nodes[j]
+            assert std.num.max(n.x-a.x,a.x-n.x) >= 208 || std.num.max(n.y-a.y,a.y-n.y) >= 164
+        }
+    }
+    b.branch = 1
+    b.slot = 0
+    b.grow("angle","New angle")
+    let copy = StudioCanvas.new()
+    copy.restore(std.json.encode<StudioLayout>(b.layout))
+    copy.grow("angle","Duplicate after reload")
+    assert copy.layout.nodes.len() == 52 && copy.layout.nodes[51].parent == 1
+    assert copy.layout.nodes[1].x == -384 && copy.layout.x == 85 && copy.layout.zoom == 63
+    b.layout.nodes[3].parent = 999
+    let broken = StudioCanvas.new()
+    broken.restore(std.json.encode<StudioLayout>(b.layout))
+    assert broken.ready && !broken.layout.on && broken.layout.nodes.len() == 1
+}
+
+test "canvas consumes only in-project images and current tool results and drops stale motion" {
+    let s = studio_fixture()?
+    assert !s.studio_shortcut()
+    s.video_from_chat("work/cut.mp4")
+    let tag = s.pages.studio.waiting.clone()
+    s.studio_answer(tag, std.json.Cursor.new("{\"relativeUrl\":\"/assets/test\",\"fileRevision\":\"first\"}"))?
+    let token = "${s.pages.studio.order}"
+    let _ = s.studio_event("studio-layout",token,"")
+    let _ = s.studio_event("studio-canvas",token,"")
+    assert s.studio_shortcut() && s.pages.studio.canvas.layout.on
+    for path in ["https://example.org/a.jpg","/work/../bad.png","/work-later/other.png","t3-file:abc","music.wav","cut.webm","/work/poses/one.png","t3-tool:item:0","/work/poses/one.png"] {
+        let shot = Shot.of(path,"Review")
+        let .Some((key,asset)) = s.asset_for(shot) else { continue }
+        let i = s.keep(key,asset)
+        s.studio_picture(shot,key,i)
+    }
+    assert s.pages.studio.canvas.layout.nodes.len() == 3
+    s.canvas_motion(token,"[0,55,20,1]")
+    s.canvas_motion(token,"[-1,20,35,1]")
+    s.canvas_motion(token,"[0,9223372036854775807,1,1]")
+    assert s.pages.studio.canvas.layout.nodes[0].x == 55 && s.pages.studio.canvas.layout.x == -20
+    let old = std.json.encode<StudioLayout>(s.pages.studio.canvas.layout)
+    s.video_from_chat("work/another.mp4")
+    let next = s.pages.studio.waiting.clone()
+    s.studio_answer(next, std.json.Cursor.new("{\"relativeUrl\":\"/assets/other\"}"))?
+    let _ = s.studio_event("studio-layout",token,old)
+    let _ = s.studio_event("studio-canvas",token,"")
+    s.canvas_motion(token,"[0,55,20,1]")
+    assert !s.pages.studio.canvas.ready && s.pages.studio.canvas.layout.nodes[0].x == 0
+    s.select("b")
+    s.studio_follow()
+    assert !s.studio_shortcut() && s.pages.studio.canvas.seen.is_empty()
+}

@@ -1,0 +1,221 @@
+/// The player is node zero. New work adds children without moving existing
+/// nodes, changing the viewport or replacing the reviewed cut.
+namespace blood_code
+
+@derive(std.Json)
+pub struct StudioNode { key: str, title: str, parent: u64, x: i64, y: i64 }
+
+@derive(std.Json)
+pub struct StudioLayout { on: bool, zoom: i64, x: i64, y: i64, nodes: Vec<StudioNode> }
+
+pub struct StudioCanvas {
+    layout: StudioLayout, seen: Map<str,u64>, images: Map<str,str>
+    width: i64, height: i64, branch: u64, added: u64, slot: i64, carry_x: i64, carry_y: i64
+    ready: bool, changed: bool, draw: bool, fit: bool
+}
+
+pub fn StudioCanvas.new() -> StudioCanvas {
+    let root = StudioNode { key: "", title: "", parent: 0, x: 0, y: 0 }
+    StudioCanvas { layout: StudioLayout { on: false, zoom: 100, x: 0, y: 0, nodes: [move root] },
+        seen: Map.new(), images: Map.new(), width: 0, height: 0, branch: 0, added: 0, slot: 0, carry_x: 0, carry_y: 0,
+        ready: false, changed: false, draw: true, fit: true }
+}
+
+priv fn in_world(x: i64, y: i64) -> bool {
+    x >= -1000000 && x <= 1000000 && y >= -1000000 && y <= 1000000
+}
+
+// Keys only name entries in the thread's own media cache. No URL or
+// permission to read a file comes from storage.
+pub fn StudioCanvas.restore(mut b: StudioCanvas, raw: str) {
+    if b.ready { return }
+    b.ready = true
+    if raw.is_empty() || raw.len() > 2097152 { return }
+    let l = try { std.json.decode<StudioLayout>(raw)? } catch { std.json.Bad { .. } => return }
+    if l.nodes.is_empty() || l.nodes.len() > 1024 || l.zoom < 5 || l.zoom > 250 || !in_world(l.x,l.y) { return }
+    let seen: Map<str,u64> = Map.new()
+    for i in 0..l.nodes.len() {
+        let n: view StudioNode = l.nodes[i]
+        if !in_world(n.x,n.y) || n.key.len() > 1024 || n.title.len() > 256 { return }
+        if i == 0 {
+            if n.parent != 0 || !n.key.is_empty() { return }
+        } else if n.parent >= i || n.key.is_empty() || seen.replace(n.key.clone(),i) is .Some(_) { return }
+    }
+    b.layout = move l
+    b.seen = move seen
+    b.fit = !b.layout.on
+}
+
+pub fn StudioNode.half_width(n: StudioNode) -> i64 { if n.key.is_empty() { 240 } else { 104 } }
+priv fn StudioNode.half_height(n: StudioNode) -> i64 { if n.key.is_empty() { 179 } else { 82 } }
+
+/// Walk outward in rings, starting beside the reference. Resume at the
+/// first untried slot until a manual move or a new branch changes the search.
+pub fn StudioCanvas.grow(mut b: StudioCanvas, key: str, title: str) {
+    if key.is_empty() || key.len() > 1024 || b.seen.contains(key) || b.layout.nodes.len() >= 1024 { return }
+    let parent = b.branch
+    let source: view StudioNode = b.layout.nodes[parent]
+    let (sx,sy,gap) = (source.x,source.y,source.half_width()+144)
+    let ring: i64 = 1
+    while b.slot < 65536 {
+        let slot = b.slot
+        b.slot += 1
+        while 4*ring*ring <= slot { ring += 1 }
+        let at = slot/4 - (ring-1)*(ring-1)
+        let (col,row) = if at < ring { (ring-1,at) } else { (at-ring,ring-1) }
+        let x = sx + (if slot%4 < 2 { 1 } else { -1 }) * (gap+col*248)
+        let y = sy + (if slot%2 == 0 { -1 } else { 1 }) * (96+row*192)
+        if !in_world(x,y) { continue }
+        if b.layout.nodes.any({ n => std.num.max(n.x-x,x-n.x) < n.half_width()+128 && std.num.max(n.y-y,y-n.y) < n.half_height()+98 }) { continue }
+        b.seen.insert(key.clone(), b.layout.nodes.len())
+        b.layout.nodes.push(StudioNode { key: key.clone(), title: some_of(title,0,256), parent, x, y })
+        b.changed = true
+        b.draw = true
+        b.added += 1
+        return
+    }
+}
+
+pub fn StudioCanvas.frame_all(mut b: StudioCanvas) {
+    if b.width < 1 || b.height < 1 { b.fit = true; return }
+    let (left,top,right,bottom) = (1000001i64,1000001i64,-1000001i64,-1000001i64)
+    for n in b.layout.nodes {
+        left = std.num.min(left,n.x-n.half_width())
+        top = std.num.min(top,n.y-n.half_height())
+        right = std.num.max(right,n.x+n.half_width())
+        bottom = std.num.max(bottom,n.y+n.half_height())
+    }
+    b.layout.x = (left+right)/2
+    b.layout.y = (top+bottom)/2
+    b.layout.zoom = std.num.clamp(std.num.min((b.width-48)*100/(right-left),(b.height-132)*100/(bottom-top)),5,115)
+    b.added = 0
+    b.draw = true
+    b.fit = false
+    b.changed = true
+}
+
+/// Reuse the authorization and address already obtained for chat. Ignore
+/// remote embeds, attachments and files outside the current checkout.
+pub fn App.studio_picture(mut s: App, x: Shot, key: str, i: u64) {
+    if x.waits || i >= s.media.all.len() { return }
+    let a: view Asset = s.media.all[i]
+    if !(a.kind is .Picture) || a.wants.is_empty() { return }
+    let tool = x.src.starts_with("t3-tool:")
+    if !tool && !video_path(s.within(a.path)) { return }
+    let url = if a.bad || a.broken { "" } else { s.address(a) }
+    if url != (s.pages.studio.canvas.images.lookup(key) ?? "") {
+        s.pages.studio.canvas.images.insert(key.clone(),url)
+        s.pages.studio.canvas.draw = true
+    }
+    if s.pages.studio.canvas.seen.contains(key) { return }
+    let title = if tool { "Tool image ${s.pages.studio.canvas.layout.nodes.len()}" }
+        else if x.alt.trim().is_empty() { a.name.clone() } else { x.alt.clone() }
+    s.pages.studio.canvas.grow(key,title)
+}
+
+pub fn App.canvas_store(mut s: App) {
+    let b: view StudioCanvas = s.pages.studio.canvas
+    if !b.ready || !b.changed { return }
+    let raw = "[${quote(s.studio_mark_key())},${std.json.encode<StudioLayout>(b.layout)}]"
+    s.dom.tell('J',"studio-layout-write",raw)
+    s.pages.studio.canvas.changed = false
+}
+
+pub fn App.canvas_event(mut s: App, name: str, id: str, value: str) {
+    let (token, index) = split_first(id,"/")
+    if s.pages.studio.url.is_empty() || token != "${s.pages.studio.order}" { return }
+    if name == "studio-layout" { s.pages.studio.canvas.restore(value); return }
+    if !s.pages.studio.canvas.ready { return }
+    match name {
+        "studio-preview" => {
+            let i = index.parse_u64() ?? return
+            if !s.pages.studio.canvas.layout.on || i == 0 || i >= s.pages.studio.canvas.layout.nodes.len() { return }
+            let n: view StudioNode = s.pages.studio.canvas.layout.nodes[i]
+            if (s.pages.studio.canvas.images.lookup(n.key) ?? "").is_empty() { return }
+            let key = n.key.clone()
+            s.media.list = [key.clone()]
+            s.media.names = [n.title.clone()]
+            s.media.at = 0
+            s.media.menu = ""
+            s.show_layer("media:view",key)
+        },
+        "studio-canvas" => {
+            let on = !s.pages.studio.canvas.layout.on
+            s.pages.studio.canvas.layout.on = on
+            s.pages.studio.canvas.changed = true
+            s.pages.studio.canvas.draw = true
+            s.pages.studio.canvas.fit = on
+            s.pages.studio.canvas.slot = 0
+            s.pages.studio.canvas.branch = 0
+        },
+        "studio-branch" => {
+            let i = index.parse_u64() ?? return
+            if i >= s.pages.studio.canvas.layout.nodes.len() { return }
+            s.pages.studio.canvas.slot = 0
+            s.pages.studio.canvas.branch = if i == s.pages.studio.canvas.branch { 0 } else { i }
+            s.pages.studio.canvas.draw = true
+        },
+        "studio-fit" => { s.pages.studio.canvas.frame_all(); s.pages.studio.canvas.changed = true },
+        "studio-zoom-in" | "studio-zoom-out" => {
+            let old = s.pages.studio.canvas.layout.zoom
+            s.pages.studio.canvas.layout.zoom = std.num.clamp(if name == "studio-zoom-in" { (old*5+3)/4 } else { old*4/5 },5,250)
+            s.pages.studio.canvas.draw = true
+            s.pages.studio.canvas.changed = true
+        },
+        _ => return,
+    }
+    if !s.pages.studio.canvas.layout.on { s.canvas_store() }
+}
+
+/// Pointer samples bypass the conversation render, like the player clock.
+/// The shell supplies screen-space deltas and only the last sample is saved.
+pub fn App.canvas_motion(mut s: App, id: str, raw: str) {
+    if id != "${s.pages.studio.order}" || !s.pages.studio.canvas.layout.on || !s.studio_active() || s.pages.studio.owner != s.video_owner() { return }
+    let data = try { std.json.decode<Vec<i64>>(raw)? } catch { std.json.Bad { .. } => return }
+    if data.len() < 4 || !in_world(data[1],data[2]) { return }
+    if data[0] == -3 && data.len() == 5 {
+        s.pages.studio.canvas.layout.pinch(data[1],data[2],data[4])
+    } else if data.len() == 4 && data[0] >= -2 {
+        s.pages.studio.canvas.motion(data[0],data[1],data[2])
+    } else { return }
+    if data[3] == 1 {
+        s.pages.studio.canvas.carry_x = 0
+        s.pages.studio.canvas.carry_y = 0
+        s.pages.studio.canvas.changed = true
+    }
+    if data[3] == 1 || data[0] == -2 { s.canvas_store() }
+    if data[0] >= 0 { s.canvas_edges() } else { s.canvas_viewport() }
+}
+
+/// Keep the world point under the cursor fixed when the trackpad zooms.
+priv fn StudioLayout.pinch(mut l: StudioLayout, x: i64, y: i64, delta: i64) {
+    if delta == 0 { return }
+    let step = std.num.clamp(delta,-100,100)*l.zoom/250
+    let zoom = std.num.clamp(l.zoom - (if step != 0 { step } else if delta > 0 { 1 } else { -1 }),5,250)
+    l.x = std.num.clamp(l.x+x*100/l.zoom-x*100/zoom,-1000000,1000000)
+    l.y = std.num.clamp(l.y+y*100/l.zoom-y*100/zoom,-1000000,1000000)
+    l.zoom = zoom
+}
+
+priv fn StudioCanvas.motion(mut b: StudioCanvas, what: i64, dx: i64, dy: i64) {
+    if what == -2 {
+        b.width = dx
+        b.height = dy
+        if b.fit { b.frame_all() }
+        return
+    }
+    let zoom = b.layout.zoom
+    let (px,py) = (dx*100+b.carry_x,dy*100+b.carry_y)
+    let (x,y) = (px/zoom,py/zoom)
+    b.carry_x = px%zoom
+    b.carry_y = py%zoom
+    if what == -1 {
+        b.layout.x = std.num.clamp(b.layout.x-x,-1000000,1000000)
+        b.layout.y = std.num.clamp(b.layout.y-y,-1000000,1000000)
+    } else if what >= 0 && what.to_u64() < b.layout.nodes.len() {
+        b.slot = 0
+        let i = what.to_u64()
+        b.layout.nodes[i].x = std.num.clamp(b.layout.nodes[i].x+x,-1000000,1000000)
+        b.layout.nodes[i].y = std.num.clamp(b.layout.nodes[i].y+y,-1000000,1000000)
+    }
+}

@@ -21,7 +21,18 @@ const button = () => frame()?.querySelector(`[data-sidebar-control] ${TOGGLE}`)
 const lost = s => { const e = document.activeElement; return !e || e === document.body || s.contains(e) }
 const lay = on => { if (sheet === on) return; const s = side(), back = !on && s && lost(s); sheet = on; draw(); if (on) s?.querySelector(TOGGLE)?.focus({ preventScroll: true }); else if (back) button()?.focus({ preventScroll: true }) }
 export const isWide = () => wide
-export const setWide = on => { if (wide === on) return; hold?.(false); const s = side(), back = !on && !narrow.matches && s?.contains(document.activeElement); wide = on; localStorage.setItem('blood:sidebar', on ? 'open' : 'closed'); draw(); if (back) button()?.focus({ preventScroll: true }) }
+let restoreWide
+extra['studio-focus'] = mode => {
+  if (mode) {
+    restoreWide ??= wide
+    wide = false
+  } else if (restoreWide !== undefined) {
+    wide = restoreWide
+    restoreWide = undefined
+  }
+  draw()
+}
+export const setWide = on => { if (wide === on) return; hold?.(false); const s = side(), back = !on && !narrow.matches && s?.contains(document.activeElement); wide = on; if (restoreWide === undefined) localStorage.setItem('blood:sidebar', on ? 'open' : 'closed'); draw(); if (back) button()?.focus({ preventScroll: true }) }
 const toggle = () => narrow.matches ? lay(!sheet) : setWide(!wide)
 extra.sidebar = toggle
 // Going somewhere from the sheet closes it: src/side.blood says when.

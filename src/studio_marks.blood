@@ -1,0 +1,121 @@
+/// Coordinates are in ten-thousandths of the picture, independent of panel and display scale.
+namespace blood_code
+
+@derive(std.Json)
+pub struct VideoMark { at: i64, until: i64, points: Vec<i64>, text: str, kind: str }
+
+pub fn video_marks_key(owner: str, clip: str, rev: str) -> str { std.json.encode<Vec<str>>([owner.clone(), clip.clone(), rev.clone()]) }
+
+pub fn App.studio_mark_key(s: App) -> str { video_marks_key(s.pages.studio.owner, s.video_current().clip, s.pages.studio.revision) }
+
+pub fn video_time(at: i64) -> str {
+    let t = std.num.clamp(at, 0, 864000000)
+    let sec = (t / 1000) % 60
+    let frac = t % 1000
+    "${t / 60000}:${if sec < 10 { "0" } else { "" }}$sec.${if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }}$frac"
+}
+
+pub fn Studio.marked(mut v: Studio, raw: str) {
+    let data = try { std.json.decode<Vec<i64>>(raw)? } catch { std.json.Bad { .. } => return }
+    if data.len() < 3 || data.len() > 1025 || data.len() % 2 != 1 || v.tool.is_empty() { return }
+    let at = std.num.clamp(data[0], 0, 864000000)
+    let points = [std.num.clamp(data[i], 0, 10000) for i in 1..data.len()]
+    if v.tool == "text" && v.label.trim().is_empty() { return }
+    v.marks.push(VideoMark { at, until: at + 2000, points: move points, kind: v.tool.clone(), text: if v.tool == "text" { v.label.clone() } else { "" } })
+}
+
+priv fn App.studio_save_marks(mut s: App) {
+    let v: view Studio = s.pages.studio
+    let data = "[${quote(s.studio_mark_key())},${std.json.encode<Vec<VideoMark>>(v.marks)}]"
+    s.dom.tell('J', "studio-write", data)
+}
+
+pub fn App.studio_mark_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if s.pages.studio.url.is_empty() { return false }
+    let token = "${s.pages.studio.order}"
+    match name {
+        "studio-media" => {
+            if id != token { return true }
+            let data = try { std.json.decode<Vec<i64>>(value)? } catch { std.json.Bad { .. } => return true }
+            if data.len() != 7 { return true }
+            s.pages.studio.player = StudioPlayer { at:s.pages.studio.player.at, duration: std.num.clamp(data[0],0,864000000),
+                width: data[1], height: data[2], playing: data[3] == 1, muted: data[4] == 1, looping: data[5] == 1, full: data[6] == 1 }
+        },
+        "studio-play" => {
+            if id != token { return true }
+            s.pages.studio.tool = ""
+            s.dom.tell('J',"studio-play",token)
+        },
+        "studio-mute" => s.dom.tell('J',"studio-mute",token),
+        "studio-loop" => s.dom.tell('J',"studio-loop",token),
+        "studio-full" => s.dom.tell('J',"studio-full",token),
+        "studio-speed" => { if one_of("0.25 0.5 0.75 1 1.25 1.5 2",value) { s.dom.tell('J',"studio-speed",value) } },
+        "studio-playback-error" => { if id == token { s.say("This playback control is unavailable.") } },
+        "studio-download" => {
+            let file = base_of(s.video_current().clip)
+            if !file.contains("\n") { s.dom.tell('J',"panel-fetch","$file\n${s.panel.files.server}${s.pages.studio.url}") }
+        },
+        "studio-pin" => s.dom.tell('J',"studio-pin",token),
+        "studio-pinned" => {
+            if id != token { return true }
+            let at = value.parse_i64() ?? return true
+            if at < 0 || at > 864000000 || s.pages.studio.marks.any({ m => m.at == at && m.kind == "pin" }) { return true }
+            s.pages.studio.marks.push(VideoMark { at, until: at+2000, kind: "pin", text:"", points:[0,0] })
+            s.studio_save_marks()
+            s.dom.tell('J',"studio-thumb","$token/${s.pages.studio.marks.len()-1}/$at")
+        },
+        "studio-marks" => {
+            if id != s.studio_mark_key() { return true }
+            let marks = try { std.json.decode<Vec<VideoMark>>(value)? } catch { std.json.Bad { .. } => return true }
+            s.pages.studio.marks = [m.clone() for m in marks if m.points.len() >= 2 && m.points.len() <= 1024 && m.points.len() % 2 == 0 && m.at >= 0 && m.at <= 864000000]
+            let v: view Studio = s.pages.studio
+            if !v.marks.is_empty() && v.can_resume(s.video_current().clip) {
+                s.dom.tell('J',"studio-restore-reel","$token/${v.recent.token}")
+            }
+        },
+        "studio-tool" => {
+            if id.is_empty() || one_of("text box arrow draw", id) {
+                s.pages.studio.tool = if id == s.pages.studio.tool { "" } else { id.clone() }
+                if !s.pages.studio.tool.is_empty() { s.dom.tell('J', "studio-pause", token) }
+            }
+        },
+        "studio-label" => s.pages.studio.label = value.clone(),
+        "studio-draw" => {
+            if id != token { return true }
+            if s.pages.studio.tool == "text" && s.pages.studio.label.trim().is_empty() { s.say("Enter text first."); return true }
+            let n = s.pages.studio.marks.len()
+            s.pages.studio.marked(value)
+            if s.pages.studio.marks.len() > n { s.dom.tell('J',"studio-thumb","$token/$n/${s.pages.studio.marks[n].at}") }
+            s.studio_save_marks()
+        },
+        "studio-undo" => {
+            if !s.pages.studio.marks.is_empty() { let _ = s.pages.studio.marks.pop() ?? return true; s.studio_save_marks() }
+        },
+        "studio-jump" => {
+            let n = id.parse_u64() ?? return true
+            if n < s.pages.studio.marks.len() {
+                let at = s.pages.studio.marks[n].at
+                s.dom.tell('J', "studio-time", "$at")
+                s.dom.tell('J',"studio-thumb","$token/$n/$at")
+            }
+        },
+        "studio-share" => { if !s.asking() { s.dom.tell('J', "studio-capture", token) } },
+        "studio-frame" => {
+            if id != token || s.asking() { return true }
+            let at = value.parse_i64() ?? return true
+            if at < 0 { s.say("Could not capture the frame. Try again after the video loads."); return true }
+            let p = s.video_current()
+            let body = "${p.clip} at ${video_time(at)}"
+            if !p.film.is_empty() { body.push(" (${p.film})") }
+            for m in s.pages.studio.marks {
+                if m.kind != "pin" && m.at <= at && m.until > at && m.points.len() >= 2 {
+                    body.push("\n${m.kind} at (${m.points[0] / 100}%, ${m.points[1] / 100}%) ${m.text}")
+                }
+            }
+            s.dom.tell('J', "put-all", "[{\"cut\":\"\",\"text\":${quote("$body\n")}}]")
+            if !s.pages.studio.plain { s.dom.tell('J', "studio-attach", token) }
+        },
+        _ => return false,
+    }
+    true
+}

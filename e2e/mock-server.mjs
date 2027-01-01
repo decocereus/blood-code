@@ -3,6 +3,7 @@
 // Serves dist/ + deterministic T3 Code RPC fixtures + read-only /e2e/health and /e2e/log endpoints.
 // Never touches :3773 or ~/.t3/userdata.
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { inScene, SCENES } from './scenes.mjs'
 import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
@@ -75,7 +76,10 @@ let crowd = 0, low = false, busy = false, fault = null, files = []
 // One of the conversations of scenes.mjs in place of the short one.
 let scene = ''
 // Groups by thread, for the suite that asks for them. They stay through a reload, as on a real server.
-let groups = null
+let groups = null, studio = false, studies = []
+// An existing scratch workspace. Only the sharing suite turns it on.
+const reviewRoot = '/fixtures/scratch'
+let reviewLinks
 const grouped = t => groups && t.id in groups ? { ...t, group: groups[t.id] } : t
 const sockets = new Set()
 // The list as a real server keeps it, for the suite that asks for it: each change has a number, and a client that says how far it heard gets only the rest.
@@ -131,6 +135,11 @@ let activity = ''
 let lock = '', locked = false
 function activitySnapshot() {
   const projection = scene ? inScene(scene, makeMainProjection()) : makeMainProjection()
+  if (studies.length) {
+    const item = projection.turnItems.find(t => t.id === MSG_ASSIST_ID)
+    const text = studies.map((title,i) => '!['+title+'](target/study-'+i+'.png)').join('\n\n')
+    projection.turnItems.push({...item,id:'study-'+studies.length,ordinal:5,messageId:'still-'+studies.length,text})
+  }
   if (files.length) projection.turnItems[0].attachments = files.map((name, i) => ({ type: 'file', id: `file-${i}`, name, mimeType: 'application/octet-stream', sizeBytes: 2048 }))
   if (fault) {
     Object.assign(projection.runs[0], { id: fault.run, status: 'failed' })
@@ -251,6 +260,33 @@ const server = Bun.serve({
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; writes = reads && u.searchParams.get('write') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/plan' && req.method === 'POST') { plan = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/studio' && req.method === 'POST') {
+      studio = u.searchParams.has('on')
+      studies = []
+      reviewLinks = u.searchParams.has('links') ? new Map() : undefined
+      return Response.json({ ok: true })
+    }
+    if (studio && u.pathname === '/e2e/studies' && req.method === 'POST') {
+      return req.json().then(all => { studies = all; tellThread(THREAD_MAIN); return Response.json({ok:true}) })
+    }
+    if (studio && u.pathname === '/e2e/marked-frame' && req.method === 'POST') {
+      return req.arrayBuffer().then(data => {
+        const bytes = new Uint8Array(data)
+        const png = [137,80,78,71,13,10,26,10].every((b,i) => bytes[i] === b)
+        rpcLog.push({ tag: 'studio.frameReceived', payload: { png, bytes: bytes.length } })
+        return new Response(null, { status: png ? 204 : 400 })
+      })
+    }
+    // Three seconds of silent VP8 with a rectangle, so the player and the captured frame use a real decoder.
+    if (studio && u.pathname === '/e2e/render.webm') {
+      const bytes = Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAPJEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEyTbuMU6uEHFO7a1OsggOz7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDJXQYxMYXZmNjMuMS4xMDJEiYhAp3AAAAAAABZUrmvXrgEAAAAAAABO14EBc8WIWCrKcfqkmCmcgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QdzWUA4JCwgaC6gVqagQJVsIRVuYEBVe6BAOwBAAAAAAAAAgAAElTDZ/pzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYzLjEuMTAyc3PVY8CLY8WIWCrKcfqkmClnyKBFo4dFTkNPREVSRIeTTGF2YzYzLjEuMTAyIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDMuMDAwMDAwMDAwAB9DtnVB/OeBAKNBdIEAAIAwDgCdASqgAFoAAEcIhYWIhYSIAgIDQFUL+zadDyuiA2YD6AP9AvZr9gPgB/YD0q80B/gMyg/CX9VdEC8wP8B/JL2cZhP+mQQXCCUQDoEUi8GI9NAS+BOBXQyWScVTgGobGTiqcA1CWdP3likAr1rL3xbRtDmtKpjbTwD+/nPl8lPlFlFz3eUr0k0k6WDg+G/7/9V84J/8yy/47Nyb/lHGpM/9J5l2/+4aHPOyZll7b+gslaPAAjtxj4+5PPMXNWIVFtTJOXCd+LvjS2Bn+TCad/sOhK+RAaTeHP9GMkY6l/9w0fSu7uj6JqBObCy69Zxq7l1k54/4wDVBj0ps/fPd/RZ4+dVcn3OW37b3+G+sJKIB9PBxEleTr/xHFWEC61c4TmfY/AZSZ26+DIl+OSSz1Pv2YJMhg/yjTcBik/r/DX779C/DzoO+JiFAutb3rEWj0lv+BP/6gpmnfCcz/E59Bm4cWh6KLgyL9jh6ckTkAKOYgQH0ABECAAQQjAAYABhYL/QACICBAAAAo5iBA+gAEQIABBCMABgAGFgv9AAIgIEAAACjmIEF3AARAgAEEIwAGAAYWC/0AAiAgQAAAKOYgQfQABECAAQQjAAYABhYL/QACICBAAAAo5iBCcQAEQIABBCMABgAGFgv9AAIgIEAAAAcU7trkbuPs4EAt4r3gQHxggGx8IED', 'base64')
+      const range = /^bytes=(\d+)-(\d*)/.exec(req.headers.get('range') ?? '')
+      const headers = {'Content-Type':'video/webm','Accept-Ranges':'bytes'}
+      if (!range) return new Response(bytes, {headers})
+      const start = Number(range[1]), end = Math.min(Number(range[2] || bytes.length-1),bytes.length-1)
+      if (start > end) return new Response(null, {status:416})
+      return new Response(bytes.subarray(start,end+1), {status:206,headers:{...headers,'Content-Range':`bytes ${start}-${end}/${bytes.length}`}})
+    }
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/scene' && req.method === 'POST') { const is = u.searchParams.get('is') ?? ''; if (is && !SCENES[is]) return new Response(null, { status: 400 }); scene = is; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
@@ -316,7 +352,7 @@ const server = Bun.serve({
           const thread = {...THREADS[0], id: 'e2e-draft-' + id, projectId: payload.projectId,
             title: payload.title, group: payload.group, status: 'completed'}
           // In a crowd it runs until it is told to end; the older suites get one that has ended.
-          if (crowd) {
+          if (crowd || studio) {
             const at = new Date().toISOString(), run = 'run-' + id
             Object.assign(thread, {title: payload.title ?? payload.initialMessage?.text, status: 'running', activeRunId: run, runId: run, latestRunStartedAt: at, createdAt: low ? '2026-12-01T00:00:00.000Z' : at, updatedAt: low ? '2026-12-01T00:00:00.000Z' : at})
             launched.set(thread.id, {thread, text: payload.initialMessage?.text ?? ''})
@@ -326,6 +362,12 @@ const server = Bun.serve({
           return
         }
         case 'orchestration.subscribeShell':
+          if (reviewLinks) {
+            const scratch = { ...PROJECTS[1], id:'scratch', title:'No project', workspaceRoot:reviewRoot }
+            const helper = { ...THREADS[0], id:'e2e-lighting', title:'Lighting' }
+            sendJson(ws, chunk(id, [{kind:'snapshot',snapshot:{projects:[...PROJECTS,scratch],threads:[...THREADS,helper]}}]))
+            return
+          }
           ws.data.shellId = id
           if (hold) ws.data.held ??= []
           if (ledger) return sayList(ws, id, payload)
@@ -404,7 +446,8 @@ const server = Bun.serve({
             environmentId: envId,
             ...(second ? { cwd: '/home/e2e', directEndpoints: [{ kind: 'lan', httpBaseUrl: 'http://192.168.7.7:3773/' }] } : {}),
             label,
-            environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true } },
+            ...(reviewLinks ? { scratchWorkspaceRoot:reviewRoot } : {}),
+            environment: { environmentId: envId, label, ...(reviewLinks ? {serverVersion:'0.1.19'} : {}), capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true } },
             providers: [
               { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, installed:true, auth:{}, status: 'ready',
                 usageLimits:{checkedAt:new Date().toISOString(),windows:[
@@ -470,14 +513,45 @@ const server = Bun.serve({
         case 'issues.templates':
           sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
           return
+        case 'projects.listEntries': {
+          if (reviewLinks && payload.cwd === reviewRoot) {
+            sendJson(ws, okExit(id,{entries:[...reviewLinks.keys()].map(path=>({path,kind:'file'})),truncated:false}))
+            return
+          }
+          const entries = payload.directoryPath === 'target' ? [{ path: 'target/cut.webm', kind: 'file' }] : [{ path: 'target', kind: 'directory' }, { path: 'film.blood', kind: 'file' }]
+          sendJson(ws, okExit(id, studio ? { entries } : {}))
+          return
+        }
         case 'projects.readFile':
+          if (reviewLinks && payload.cwd === reviewRoot) {
+            const contents = reviewLinks.get(payload.relativePath)
+            sendJson(ws, okExit(id,{relativePath:payload.relativePath,contents:contents??'',exists:contents!==undefined,truncated:false}))
+            return
+          }
           sendJson(ws, okExit(id, { relativePath: payload.relativePath, contents: EIGHT, byteLength: EIGHT.length, truncated: false }))
           return
         case 'projects.writeFile':
+          if (reviewLinks && payload.cwd === reviewRoot) {
+            const old = reviewLinks.get(payload.relativePath)
+            const guard = old !== undefined && old.length + ':' + createHash('sha256').update(old).digest('hex')
+            if (!writes || (old !== undefined && !payload.ifRevisions?.includes(guard))) {
+              sendJson(ws,failExit(id,'Missing edit rights or stale revision'))
+              return
+            }
+            reviewLinks.set(payload.relativePath,payload.contents)
+          }
           sendJson(ws, okExit(id, { relativePath: payload.relativePath }))
+          return
+        case 'attachments.createUploadUrl':
+          sendJson(ws, okExit(id, studio ? { attachmentId: 'frame-' + id, relativeUrl: '/e2e/marked-frame' } : {}))
           return
         // A picture of the project is one that the page itself carries.
         case 'assets.createUrl':
+          if (studio && ['media-file','draft-workspace-file'].includes(payload.resource?._tag) && payload.resource.path === 'target/cut.webm') { sendJson(ws, okExit(id, {relativeUrl:'/e2e/render.webm',fileRevision:'v1'})); return }
+          if (studio && /\/target\/study-\d+\.png$/.test(payload.resource?.path)) {
+            sendJson(ws,okExit(id,{relativeUrl:'/mcp-claude.png?still='+encodeURIComponent(payload.resource.path)}))
+            return
+          }
           sendJson(ws, okExit(id, payload.resource?.path === 'picture.png' ? { relativeUrl: '/mcp-claude.png' } : {}))
           return
         default:

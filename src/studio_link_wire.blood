@@ -1,0 +1,203 @@
+/// Stock T3 file operations on the host owning a project. The client only
+/// discovers links while a Video surface is visible. Only the active seat writes.
+namespace blood_code
+
+priv const VIDEO_UNAVAILABLE: str = "Could not read shared projects. Refresh to try again."
+
+pub fn App.video_registration(s: App, h: VideoHost) -> str {
+    let host = if h.id == s.seat_env_here() { "" } else { h.id.clone() }
+    for p in s.projects { if p.host == host && p.root == h.root && !p.archived { return p.id.clone() } }
+    ""
+}
+
+pub fn VideoHost.reset_links(mut h: VideoHost) { h = VideoHost.new(h.id,h.root) }
+
+pub fn VideoHost.stop(mut h: VideoHost, why: str) {
+    h.reset_links()
+    h.phase = "error"
+    h.error = why.clone()
+}
+
+pub fn App.video_host_allowed(s: App, id: str) -> bool {
+    if !s.up_on(id) || id == s.machine_id() && !s.can_read_files() { return false }
+    for p in s.update.places { if p.id == id { return p.can("filesystem:read") } }
+    false
+}
+
+pub fn App.video_save_valid(s: App, k: u64) -> bool {
+    let h: view VideoHost = s.pages.studio.links.hosts[k]
+    if h.id != s.seat_env_here() || h.owner.is_empty() || !s.studio_active() || s.pages.studio.picker ||
+        h.owner != s.pages.studio.owner || h.owner != s.video_owner() || !s.video_writable(h.id) { return false }
+    let at = s.thread_at(s.open)
+    at != std.u64.MAX && s.threads[at].video_candidate()
+}
+
+pub fn App.video_ticket(mut s: App, k: u64, phase: str) -> str {
+    s.pages.studio.links.seq += 1
+    let tag = "studio:${s.pages.studio.links.seq}:$phase"
+    s.pages.studio.links.hosts[k].tag = tag.clone()
+    s.pages.studio.links.hosts[k].started = s.now
+    s.pages.studio.links.hosts[k].phase = phase.clone()
+    tag
+}
+
+pub fn App.video_call(mut s: App, k: u64, phase: str, method: str, body: str) {
+    let host = s.pages.studio.links.hosts[k].id.clone()
+    let here = host == s.machine_id()
+    let link = if here { std.u64.MAX } else { s.link_of(host) }
+    if !s.video_host_allowed(host) || !here && (link == std.u64.MAX || !one_of("list read", phase)) {
+        s.pages.studio.links.hosts[k].stop(VIDEO_UNAVAILABLE)
+        return
+    }
+    let ticket = s.video_ticket(k, phase)
+    s.fleet_ask(link,ticket,method,body)
+}
+
+pub fn App.video_reload(mut s: App, k: u64) {
+    s.pages.studio.links.hosts[k].reset_links()
+    let registered = s.video_registration(s.pages.studio.links.hosts[k])
+    if registered.is_empty() {
+        s.pages.studio.links.hosts[k].phase = "ready"
+        return
+    }
+    s.pages.studio.links.hosts[k].registered = registered
+    let root = quote(s.pages.studio.links.hosts[k].root)
+    s.video_call(k, "list", "projects.listEntries", "{\"cwd\":$root,\"directoryPath\":\"$STUDIO_DIR\"}")
+}
+
+priv fn VideoHost.ready(mut h: VideoHost) {
+    h.phase = "ready"
+    h.tag = ""
+    h.index_files()
+}
+
+/// Check for a dropped connection even if the panel closed before its reply.
+pub fn App.video_link_follow(mut s: App, focused: bool) {
+    let home = s.place() == FLEET_PAGE && s.video_mode()
+    let entering = focused && !s.pages.studio.focused
+    if s.pages.studio.links.socket != s.shell {
+        s.pages.studio.links.socket = s.shell
+        for h in mut s.pages.studio.links.hosts { h.reset_links() }
+    }
+    let own = s.seat_env_here()
+    if !s.pages.studio.links.hidden_raw.is_empty() {
+        let raw = std.mem.replace(mut s.pages.studio.links.hidden_raw,"")
+        let _ = try { s.pages.studio.links.hidden = std.json.decode<Map<str,bool>>(raw)?; true } catch { std.json.Bad { .. } => false }
+    }
+    if !s.pages.studio.links.roots.is_empty() {
+        let roots = std.mem.replace(mut s.pages.studio.links.roots,Map.new())
+        for (id,root) in roots.entries() { s.pages.studio.links.root(id,root) }
+    }
+    if !s.menus.mv.loose.is_empty() { s.pages.studio.links.root(own,s.menus.mv.loose) }
+    let fresh = home && !s.pages.studio.links.home
+    s.pages.studio.links.home = home
+    for k in 0..s.pages.studio.links.hosts.len() {
+        let h: view VideoHost = s.pages.studio.links.hosts[k]
+        if h.root.is_empty() || !s.video_host_allowed(h.id) {
+            if !h.phase.is_empty() { s.pages.studio.links.hosts[k].reset_links() }
+            continue
+        }
+        if !h.owner.is_empty() && !s.video_save_valid(k) { s.pages.studio.links.hosts[k].reset_links(); continue }
+        if !h.tag.is_empty() {
+            if s.now - h.started > 30000 { s.pages.studio.links.hosts[k].stop("Connection interrupted. Refresh to check the saved link."); continue }
+            if h.phase == "registration" && s.video_registration(h) == h.registered { s.video_write(k) }
+            continue
+        }
+        if !home && (own != h.id || !s.studio_active()) { continue }
+        if fresh || h.phase.is_empty() || entering && h.phase == "error" ||
+            h.phase == "ready" && s.video_registration(h) != h.registered { s.video_reload(k) }
+    }
+}
+
+pub fn VideoLinks.waiting(l: VideoLinks, tag: str) -> u64 {
+    if !tag.is_empty() { for k in 0..l.hosts.len() { if l.hosts[k].tag == tag { return k } } }
+    std.u64.MAX
+}
+
+pub fn App.video_link_failed(mut s: App, tag: str, exit: std.json.Cursor) fails { std.json.Bad } {
+    let k = s.pages.studio.links.waiting(tag)
+    if k == std.u64.MAX { return }
+    let phase = s.pages.studio.links.hosts[k].phase.clone()
+    let error = ""
+    if exit.opt_field("cause")? is .Some(chain) {
+        let chain = chain
+        if chain.next_elem()? is .Some(first) {
+            if first.opt_field("error")? is .Some(e) { error = std.text.from_utf8_lossy(e.raw()?) }
+        }
+    }
+    let why = json_text(error,"failure")
+    if phase == "list" && why == "directory_list_failed" && json_text(error,"cause.cause.message").starts_with("ENOENT:") {
+        s.pages.studio.links.hosts[k].ready()
+    } else if phase == "write" && why == "changed_on_disk" {
+        s.pages.studio.links.hosts[k].stop("Someone changed this project. Refresh and review the new link before saving.")
+    } else {
+        s.pages.studio.links.hosts[k].stop(if one_of("write ensure verify", phase) { "Could not confirm the save. Refresh to check the link on this machine." } else { VIDEO_UNAVAILABLE })
+    }
+}
+
+priv fn App.video_read_next(mut s: App, k: u64) {
+    let h: view VideoHost = s.pages.studio.links.hosts[k]
+    if h.files.len() == h.paths.len() { s.pages.studio.links.hosts[k].ready(); return }
+    let body = "{\"cwd\":${quote(h.root)},\"relativePath\":${quote(h.paths[h.files.len()])},\"allowMissing\":true}"
+    s.video_call(k,"read","projects.readFile",body)
+}
+
+pub fn App.video_link_answer(mut s: App, tag: str, v: std.json.Cursor) {
+    let k = s.pages.studio.links.waiting(tag)
+    if k == std.u64.MAX { return }
+    let h: view VideoHost = s.pages.studio.links.hosts[k]
+    if !s.video_host_allowed(h.id) || !h.owner.is_empty() && !s.video_save_valid(k) {
+        s.pages.studio.links.hosts[k].reset_links()
+        return
+    }
+    let ok = try { s.video_received(k,v)? } catch { std.json.Bad { .. } => false }
+    if !ok { s.pages.studio.links.hosts[k].stop(VIDEO_UNAVAILABLE) }
+}
+
+priv fn App.video_received(mut s: App, k: u64, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let h: view VideoHost = s.pages.studio.links.hosts[k]
+    if h.phase == "ensure" {
+        let id = v.field("projectId")?.as_str()?
+        if id.is_empty() { return false }
+        s.pages.studio.links.hosts[k].registered = id.clone()
+        let _ = s.video_ticket(k,"registration")
+        return true
+    }
+    if s.video_registration(h) != h.registered || h.registered.is_empty() { return false }
+    if h.phase == "list" {
+        if v.bool_or("truncated",false)? { return false }
+        let list = v.field("entries")?
+        let paths: Vec<str> = []
+        while list.next_elem()? is .Some(f) {
+            let path = f.str_or("path","")?
+            if !studio_catalog_path(path) { continue }
+            if f.str_or("kind","")? != "file" || paths.len() >= 16 || paths.contains(path) { return false }
+            paths.push(path)
+        }
+        paths.sort()
+        s.pages.studio.links.hosts[k].paths = move paths
+        s.video_read_next(k)
+        return true
+    }
+    if h.phase == "write" {
+        if v.str_or("relativePath","")? != h.path { return false }
+        let read = "{\"cwd\":${quote(h.root)},\"relativePath\":${quote(h.path)}}"
+        s.video_call(k,"verify","projects.readFile",read)
+        return true
+    }
+    if !v.bool_or("exists",true)? || v.bool_or("truncated",false)? || v.bool_or("readOnly",false)? { return false }
+    let path = v.field("relativePath")?.as_str()?
+    let text = v.field("contents")?.as_str()?
+    if h.phase == "verify" {
+        if h.path != path || text != h.contents { return false }
+        s.video_saved(k)
+        return true
+    }
+    if h.phase != "read" || h.files.len() >= h.paths.len() || path != h.paths[h.files.len()] || text.len() > STUDIO_LIMIT { return false }
+    let catalog = std.json.decode<VideoCatalog>(text)?
+    if !catalog.valid(h.id) { return false }
+    let file = VideoFile { path: path.clone(), revision: revision_of(text), catalog: move catalog }
+    s.pages.studio.links.hosts[k].files.push(move file)
+    s.video_read_next(k)
+    true
+}
