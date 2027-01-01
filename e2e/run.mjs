@@ -997,7 +997,9 @@ const SUITES = {
       if (!await waitFor(`wslSaid.some(s => s[0] === 'distro' && s[1] === 'Debian') && document.querySelector('#wsl-backend').innerText.includes('Debian')`)) bad.push(['not changed', await cdp.eval('JSON.stringify(wslSaid)')])
       await cdp.screenshot('wsl-row')
       await cdp.goto(baseUrl + '/'); await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-wsl')`)
-      await cdp.eval(`bloodCode.event('menu-palette', '', '')`); await cdp.eval(`bloodCode.event('menus-pal', '', 'wsl')`); await click('[data-act=menus-pal-pick][data-id="wsl-folder"]'); await click('[data-act=desk-pick]')
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`); await cdp.eval(`bloodCode.event('menus-pal', '', 'wsl')`); await click('[data-act=menus-pal-pick][data-id="wsl-folder"]')
+      // The button moves once the folders were read.
+      if (!await waitFor(`document.querySelector('[data-r=layer]').innerText.includes('Create & Add')`)) bad.push('the folders are not read'); await click('[data-act=desk-pick]')
       if (!await waitFor(`wslSaid.some(s => s[0] === 'pick' && s[1].includes('"targetEnvironmentId":"wsl:Ubuntu"'))`)) bad.push(['the window is not for WSL', await cdp.eval('JSON.stringify(wslSaid)')])
       await cdp.screenshot('wsl-folder')
       return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
@@ -1425,7 +1427,7 @@ const SUITES = {
       await harbor({latestRunCompletedAt:at}); await post(second.url + '/e2e/tell', [thread(left, {latestRunCompletedAt:at})]); await keeps('a thread that finished unread is kept', 'env-e2e-two\t' + left, true)
       await click(row(read)); await want('its messages are there', shows(read)); await keeps('a thread that was read is kept', 'env-e2e-two\t' + read, true)
       // The list is written every 10 seconds at most. Until then it says that the other one is still at work.
-      const list = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, v = db.transaction('lists').objectStore('lists').get('env-e2e-two'); v.onsuccess = () => { db.close(); ok(v.result ?? 'running') } } })`; for (const end = Date.now() + 15000; Date.now() < end && (await cdp.eval(list)).includes('running'); await pause(100));
+      const list = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onupgradeneeded = () => r.transaction.abort(); r.onsuccess = () => { const db = r.result, v = db.transaction('lists').objectStore('lists').get('env-e2e-two'); v.onsuccess = () => { db.close(); ok(v.result ?? 'running') } } })`; for (const end = Date.now() + 15000; Date.now() < end && (await cdp.eval(list)).includes('running'); await pause(100));
       second.proc.kill(); await cdp.goto(url); await want('its row is there after a reload', `!!document.querySelector('${row(read)}')`)
       await click(row(read)); await want('what was read shows while its machine is away', shows(read)); await cdp.screenshot('side-talks')
       await click(row(left)); await want('what finished unread shows too', shows(left))
@@ -1438,9 +1440,10 @@ const SUITES = {
   async sideGone(cdp, baseUrl) {
     const {waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, url = baseUrl + '/env-e2e-local/e2e-thread-main', here = JSON.stringify([{id:'env-e2e-local', label:'E2E', http:baseUrl, until:Date.now() + 1e9, token:'e2e'}])
     const list = names => JSON.stringify({targets:names.map(id => ({_tag:'BearerConnectionTarget', connectionId:'bearer:' + id, environmentId:id, label:id})), profiles:names.map(id => ({_tag:'BearerConnectionProfile', connectionId:'bearer:' + id, environmentId:id, label:id, httpBaseUrl:'http://127.0.0.1:9/', wsBaseUrl:'ws://127.0.0.1:9/'})), credentials:[]})
-    const lists = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, k = db.transaction('lists').objectStore('lists').getAllKeys(); k.onsuccess = () => { db.close(); ok(k.result.join(' ')) } } })`
+    // Asked before the app made its store: none is made here, and there is nothing in it.
+    const lists = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onupgradeneeded = () => r.transaction.abort(); r.onsuccess = () => { const db = r.result, k = db.transaction('lists').objectStore('lists').getAllKeys(); k.onsuccess = () => { db.close(); ok(k.result.join(' ')) } } })`
     // A copy of a machine that is not listed. The app lets it go once it reads it, as it holds nothing, so it is put there anew for each case.
-    const seed = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onsuccess = () => { const db = r.result, s = db.transaction('lists', 'readwrite').objectStore('lists'); s.put('{"v":1}', 'env-e2e-gone').onsuccess = () => { db.close(); ok() } } })`
+    const seed = `new Promise(ok => { const r = indexedDB.open('blood-lists', 1); r.onupgradeneeded = () => r.result.createObjectStore('lists').createIndex('about', 'about'); r.onsuccess = () => { const db = r.result, s = db.transaction('lists', 'readwrite').objectStore('lists'); s.put('{"v":1}', 'env-e2e-gone').onsuccess = () => { db.close(); ok() } } })`
     const waits = `Object.keys(localStorage).some(k => k === 'blood:triage:e2e-gone')`, told = of => `e2eSaid.filter(s => s[0] === 'machines' && ${of}).length`
     await cdp.goto(url); await want('the page is there', `!!document.querySelector('[data-input=draft]')?.pen`)
     for (const end = Date.now() + 15000; Date.now() < end && !(await cdp.eval(lists)).includes('env-e2e-local'); await pause(100));
@@ -3113,7 +3116,9 @@ async function worker(others) {
       // What the one before kept in the browser is not for this one. A server or browser that was given keeps what it has.
       if (!externalUrl && !externalCdp) { await cdp.send('Page.navigate', { url: 'about:blank' }); await cdp.send('Storage.clearDataForOrigin', { origin: new URL(baseUrl).origin, storageTypes: 'all' }); await pause(250) }
       const t0 = performance.now()
-      const result = await SUITES[name](cdp, baseUrl).catch(e => { throw new Error(`[${name}] broke off: ${e?.message ?? e}`, { cause: e }) })
+      // One that never ends is named, and does not take the time of the whole job.
+      let late; const end = new Promise((_, no) => { late = setTimeout(no, 180000, new Error('no end after three minutes')) })
+      const result = await Promise.race([SUITES[name](cdp, baseUrl), end]).finally(() => clearTimeout(late)).catch(e => { throw new Error(`[${name}] broke off: ${e?.message ?? e}`, { cause: e }) })
       const ms = Math.round(performance.now() - t0)
       const noUncaught = cdp.pageErrors.length === 0
       const ok = Boolean(result?.ok) && noUncaught
