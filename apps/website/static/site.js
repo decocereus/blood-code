@@ -174,6 +174,8 @@ if($('#launch')){
  if(id){
   $('#post-link').href='https://x.com/decocereus/status/'+id
   $('#post-link').hidden=false
+ }
+ if(id&&config.embedAnnouncement){
   const embed=new IntersectionObserver(entries=>{
    if(!entries[0].isIntersecting)return
    embed.disconnect()

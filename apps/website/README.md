@@ -29,7 +29,7 @@ The build only needs Node. It writes a fresh `dist/` containing the landing page
 - `src/circulation.blood` drives the WebAssembly simulation. After editing it, run `npm run build:wasm` with Blood 0.0.19, LLVM clang and wasm-ld installed. Commit the updated `static/circulation.wasm` alongside the source. The regular site build uses that binary and also publishes the Blood source.
 - `static/icons/` contains the [Blood Icons v0.1.1](https://github.com/decocereus/blood-icons/tree/v0.1.1) gallery export. The names index and batches of 64 SVGs share the same order. The first batch supplies the page examples. Keep the font and icon licenses with the files.
 - To refresh the social images, leave a preview running and run `node cards.mjs` in another terminal. Set `SITE_URL` if using a custom port. Review the three images in `static/` and rebuild.
-- Set `announcement` in `static/config.js` to the public X status URL once posted. Until the embed succeeds, the local MP4 remains playable. If replacing the film, update the poster, duration and video metadata as well.
+- The launch section links to the X announcement below the film. In `static/config.js`, `embedAnnouncement` is off because swapping in the taller X widget moves the installer while people use it. If replacing the film, update the poster, duration and video metadata as well.
 
 ## Deploy
 
