@@ -2270,6 +2270,8 @@ const SUITES = {
       if (!await waitFor(`!!document.querySelector('${HELD}')`)) { await cdp.screenshot('draft'); return {ok:false, bad:[...bad, 'no picture in the draft']} }
       await click(HELD); await want('the pen can be picked', `${big} && document.querySelector('[aria-label="Draw on image"]')?.disabled === false`)
       await click('[aria-label="Draw on image"]'); await want('the pen has one colour for Tab', `document.querySelectorAll('${INK}[tabindex="0"]').length === 1`)
+      // The pen takes the focus one picture of the screen later. An arrow there has nothing to turn to.
+      await want('the pen has the focus', `document.activeElement?.dataset.act === 'media-ink-done'`); await press('ArrowRight'); await want('an arrow leaves the pen open', `!!document.querySelector('${INK}')`)
       await cdp.eval(`document.querySelector('${INK}[tabindex="0"]').focus()`); await press('ArrowRight'); await want('an arrow picks the next colour', `document.activeElement?.ariaLabel === 'Red' && document.activeElement.ariaChecked === 'true'`); await cdp.screenshot('draw-pen')
       await press('ArrowLeft'); await want('and back', `document.activeElement?.ariaLabel === 'Theme color'`)
       await press('Escape'); await want('Escape ends the drawing', `${big} && !document.querySelector('${INK}')`)
