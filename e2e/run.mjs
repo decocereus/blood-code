@@ -1286,7 +1286,7 @@ const SUITES = {
       await cdp.screenshot('group-new-machines'); await click(kid('env-e2e-two', 'proj-beta')); await send('Other machine'); await went('Other machine', second.url, 'proj-beta')
       if ((await launches()).some(p => p.initialMessage?.text === 'Other machine')) bad.push('other machine: also here')
       return {ok: !bad.length && !cdp.pageErrors.length, bad, kids, errors: cdp.pageErrors}
-    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { second.proc.kill(); await cdp.eval(`['blood:pairs', 'blood:unsent'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await list(null) }
+    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { second.proc.kill(); await cdp.eval(`['blood:pairs', 'blood:machine', 'blood:unsent'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await list(null) }
   },
 
   // In the desktop app, a link to this computer made while a thread of another machine is open: it has the addresses of this computer.
