@@ -5,6 +5,9 @@ namespace blood_code
 /// Something from outside that waits its turn. `call` is the app's number for a request it wants an answer to; a dropped folder has none.
 pub struct Errand { call: str, path: str, name: str }
 
+/// `slot` is the message box it is for, also once another one is in front, and `note` what is said when it is there.
+pub struct LinkPrompt { id: str, slot: str, text: str, note: str }
+
 pub struct Desk {
     /// Whether the app is around this page. `near` is the machine in the list that is this computer, `env` the id its server goes by.
     on: bool, near: str, env: str
@@ -15,12 +18,19 @@ pub struct Desk {
     /// Where the sidebar is while folders are held over it.
     over: str
     errands: Vec<Errand>, making: str, woken: bool
-    /// The link a question is open about.
-    link: str, pairing: bool
+    /// The link to pair with that a question is open about. It holds a token, so it goes with the question.
+    pair: str, pairing: bool
+    /// Linked prompts that wait for the reader to say so, and how many there were.
+    prompts: Vec<LinkPrompt>, asked: i64
+    /// The link that starts a new thread, and its page.
+    lead: Lead
+    named: OpenFar
     /// The app's own settings.
     own: AppOwn
     ports: Ports, asks: SshAsks, far: EditFar, ssh: SshAdd
     who: WhoPage
+    /// Which step of adding a project, and for what, the folder window was opened from.
+    choosing: str
     /// Whether links were said to open beside the thread.
     links: bool
     /// Threads in windows of their own.
@@ -28,17 +38,13 @@ pub struct Desk {
     more: DeskMore
 }
 
-pub fn Desk.new() -> Desk { Desk { on: false, near: "", env: "", listed: false, told: "", quit: "", over: "", errands: [], making: "", woken: false, link: "", pairing: false, own: AppOwn.new(), ports: Ports.new(), asks: SshAsks.new(), far: EditFar.new(), ssh: SshAdd.new(), who: WhoPage.new(), links: false, pop: PopOut.new(), more: DeskMore.new() } }
+pub fn Desk.new() -> Desk { Desk { on: false, near: "", env: "", listed: false, told: "", quit: "", over: "", errands: [], making: "", woken: false, pair: "", pairing: false, prompts: [], asked: 0, lead: Lead.new(), named: OpenFar.default(), own: AppOwn.new(), ports: Ports.new(), asks: SshAsks.new(), far: EditFar.new(), ssh: SshAdd.new(), who: WhoPage.new(), choosing: "", links: false, pop: PopOut.new(), more: DeskMore.new() } }
 
 /// A folder whose own name ends in a blank: a project cannot keep it.
 priv fn ends_blank(p: str) -> bool { path_blank_end(p, "") }
 
 /// A path as it is compared: without the slash at its end.
-priv fn bare_dir(p: str) -> str {
-    let t = p.trim().clone()
-    while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }
-    t
-}
+priv fn bare_dir(p: str) -> str { no_slash(p.trim()) }
 
 /// True when this computer is the machine in use.
 pub fn App.desk_here(s: App) -> bool { s.desk.on && !s.desk.near.is_empty() && s.desk.near == s.machine_id() }
@@ -51,12 +57,8 @@ priv fn App.desk_ready(s: App) -> bool {
     k != std.u64.MAX && s.fleet.links[k].known && s.fleet.links[k].tie == .Up
 }
 
-/// The machine a link means, by the id its server goes by. Empty when this device does not know it.
-priv fn App.desk_machine(s: App, env: str) -> str {
-    if env == s.menus.place { return s.machine_id() }
-    for m in s.machines.list { if m.id == env { return env.clone() } }
-    if env == s.desk.env { s.desk.near.clone() } else { "" }
-}
+/// The machine a link means: this computer goes by the id of its server too.
+priv fn App.desk_machine(s: App, env: str) -> str { if env == s.desk.env && !s.desk.near.is_empty() && !s.machines.list.any({ m => m.id == env }) { s.desk.near.clone() } else { env.clone() } }
 
 // Folders
 
@@ -73,10 +75,10 @@ priv fn App.desk_next(mut s: App) {
     let near = s.desk.near.clone()
     if !s.desk_here() { if s.open.is_empty() { s.unsent_leave() }; s.sit(near) }
     let path = bare_dir(s.desk.errands[0].path)
-    for p in s.own_projects() { if bare_dir(p.root) == path { let id = p.id.clone(); s.desk_opened(id); return } }
+    for p in s.own_projects() { if kin_path(p.root) == kin_path(path) { let id = p.id.clone(); s.desk_opened(id); return } }
     let id = s.new_id("project")
     s.desk.making = id.clone()
-    let _ = s.ask("desk:made", "projects.mutate", "{\"type\":\"project.create\",\"commandId\":${quote(s.new_id("blood-code-add"))},\"projectId\":${quote(id)},\"title\":${quote(base_of(path))},\"workspaceRoot\":${quote(path)},\"createWorkspaceRootIfMissing\":false,\"defaultModelSelection\":null}")
+    let _ = s.ask("desk:made", "projects.mutate", "{\"type\":\"project.create\",\"commandId\":${quote(s.new_id("blood-code-add"))},\"projectId\":${quote(id)},\"title\":${quote(path_title(path))},\"workspaceRoot\":${quote(path)},\"createWorkspaceRootIfMissing\":false,\"defaultModelSelection\":null}")
 }
 
 /// A new thread in the folder's project, and the answer to whoever asked.
@@ -114,8 +116,8 @@ priv fn App.desk_link(mut s: App, raw: str) {
     if own && json_text(raw, "host") == "pair" {
         let to = json_text(raw, "query.pairingUrl")
         if to.is_empty() { return }
-        s.desk.link = to
         s.show_layer("desk:pair", json_text(raw, "pair"))
+        s.desk.pair = to
         return
     }
     let site = json_text(raw, "origin") == "https://app.t3.codes"
@@ -124,7 +126,7 @@ priv fn App.desk_link(mut s: App, raw: str) {
     if site && path.len() == 3 && path[0] == "threads" { thread = [path[1].clone(), path[2].clone()] }
     if site && path.len() == 2 && json_at(raw, "asked") == "true" { thread = path.clone() }
     if thread.len() == 2 { s.desk_thread(thread[0].clone(), thread[1].clone(), raw); return }
-    if (own && json_text(raw, "host") == "new" && path.is_empty()) || (site && path.len() == 1 && path[0] == "new") { s.desk_new(raw); return }
+    if (own && json_text(raw, "host") == "new" && path.is_empty()) || (site && path.len() == 1 && path[0] == "new") { s.lead_open(raw); return }
     if own { return }
     let url = json_text(raw, "url")
     if s.set_raw("d:pullRequestLinksOpenInApp") != "false" && s.desk_pull(url) { return }
@@ -134,46 +136,88 @@ priv fn App.desk_link(mut s: App, raw: str) {
 /// Goes to a thread, on whichever machine it is.
 priv fn App.desk_thread(mut s: App, env: str, id: str, raw: str) {
     let to = s.desk_machine(env)
-    if to.is_empty() { s.work_say("Could not open the link\nThis device is not connected to that machine.", false); return }
-    s.page_off()
-    if to != s.machine_id() && s.link_of(to) != std.u64.MAX {
-        s.select_remote(to, id, s.lk_on())
-    } else {
-        s.select_local(id)
-    }
-    s.desk_prompt(raw)
+    if !s.select_named(to, id) { s.work_say("Could not open the link\nThis device is not connected to that machine.", false); return }
+    s.desk_prompt(raw, "")
 }
 
-/// Puts the prompt of a link in the message box, or asks first when something is written there.
-priv fn App.desk_prompt(mut s: App, raw: str) {
+/// Puts the prompt of a link in the message box, or asks first when something is written there. `more` goes below it.
+pub fn App.desk_prompt(mut s: App, raw: str, more: str) {
     let wrong = json_text(raw, "prompt.wrong")
     if !wrong.is_empty() { s.work_say("Could not open the linked prompt\n$wrong", false); return }
-    let text = json_text(raw, "prompt.text")
+    let words = json_text(raw, "prompt.text")
+    let text = if more.is_empty() { words } else if words.is_empty() { more.clone() } else { "$words\n\n$more" }
     if text.is_empty() { return }
-    s.desk.link = raw.clone()
-    if s.nothing() || s.draft == text { s.desk_place() } else { s.show_layer("desk:prompt", "") }
-}
-
-priv fn App.desk_place(mut s: App) {
-    let raw = std.mem.replace(mut s.desk.link, "")
-    s.close_layer()
-    for h in s.menus.held.clone() { s.dom.tell('J', "drop-file", h.key) }
-    s.menus.held = []
-    s.draft_put(json_text(raw, "prompt.text"))
     let note = s.desk_model(json_text(raw, "query.provider"), json_text(raw, "query.model"))
     let hidden = json_text(raw, "prompt.hidden").parse_i64() ?? 0
-    if hidden > 0 { s.work_tell("This prompt had hidden characters, it may be malicious\nT3 Code removed $hidden hidden character${if hidden == 1 { "" } else { "s" }}. Read the prompt before you send it.$note", "warning"); return }
+    let keys = s.pkeys_at(s.box_here())
+    if (s.nothing() && !keys) || (s.draft == text && s.menus.held.is_empty() && !keys) { s.desk_place(text); s.desk_told(hidden, note); return }
+    s.desk.asked += 1
+    let id = "${s.desk.asked}"
+    s.desk.prompts.push(LinkPrompt { id: id.clone(), slot: s.box_here(), text, note })
+    // A warning about the words comes with the question.
+    s.work_offer("Linked prompt ready\n${if hidden > 0 { "${desk_hidden(hidden)} " } else { "" }}This thread already has a draft. Replace it with the linked prompt?", if hidden > 0 { "warning" } else { "info" }, "desk-prompt", id, "Replace draft", true)
+    let open = s.open.clone()
+    s.toast_on(open)
+}
+
+/// A page that is not sent yet was put aside or is back, and what waits for it follows.
+pub fn App.prompts_move(mut s: App, from: str, to: str) { for p in mut s.desk.prompts { if p.slot == from { p.slot = to.clone() } } }
+
+/// The box is gone, and with it the questions about it.
+pub fn App.prompts_off(mut s: App, slot: str) {
+    for p in s.desk.prompts.clone() { if p.slot == slot { s.prompt_off(p.id); s.toast_end_act("desk-prompt", p.id) } }
+}
+
+pub fn App.prompt_off(mut s: App, id: str) { s.desk.prompts.retain { p => p.id != id } }
+
+priv fn desk_hidden(n: i64) -> str { "T3 Code removed $n hidden character${if n == 1 { "" } else { "s" }}. Read the prompt before you send it." }
+
+priv fn App.desk_told(mut s: App, hidden: i64, note: str) {
+    if hidden > 0 { s.work_tell("This prompt had hidden characters, it may be malicious\n${desk_hidden(hidden)}$note", "warning"); s.toast_lasts(0); return }
     s.work_tell("Prompt added from a link\nRead it before you send.$note", "info")
 }
 
+/// Says that something hidden was taken out of a link's prompt, before the prompt is anywhere to be read.
+pub fn App.desk_warn(mut s: App, raw: str) { let n = json_text(raw, "prompt.hidden").parse_i64() ?? 0; if n > 0 { s.desk_told(n, "") } }
+
+priv fn App.desk_place(mut s: App, text: str) {
+    for h in s.menus.held.clone() { s.dom.tell('J', "drop-file", h.key) }
+    s.menus.held = []
+    s.draft_put(text)
+}
+
+/// The reader wants the linked prompt in place of what is written: in the box it was for, which may not be in front any more.
+priv fn App.desk_replace(mut s: App, id: str) {
+    let of: Option<LinkPrompt> = .None
+    for p in s.desk.prompts { if p.id == id { of = .Some(p.clone()) } }
+    s.prompt_off(id)
+    s.toast_end_act("desk-prompt", id)
+    let .Some(p) = of else { return }
+    if p.slot == s.box_here() { s.desk_place(p.text) }
+    else {
+        // The page of a new thread was sent or thrown away meanwhile.
+        if p.slot.starts_with("@") && s.unsent_at(after_prefix(p.slot, "@")) == std.u64.MAX { return }
+        if s.menus.aid.boxes.get_view(p.slot) is .Some(b) { for h in b.held.clone() { s.dom.tell('J', "drop-file", h.key) } }
+        s.menus.aid.boxes.insert(p.slot.clone(), Box { draft: p.text.clone(), held: [], refs: [] })
+        s.unsent_count(p.slot)
+    }
+    s.desk_told(0, p.note)
+}
+
+/// The name of an agent in a link, as its driver is called.
+priv fn agent_called(t: str) -> str { let w = lower(t); match w { "claude" => "claudeagent", "copilot" => "githubcopilot", _ => w } }
+
 /// Takes the agent and model a link asks for. Says so when they are not here.
-priv fn App.desk_model(mut s: App, agent: str, model: str) -> str {
+pub fn App.desk_model(mut s: App, agent: str, model: str) -> str {
     if agent.is_empty() || !s.open.is_empty() { return "" }
-    let want = lower(agent)
-    for a in s.menus.agents.clone() {
-        if !a.enabled || (lower(a.driver) != want && lower(a.id) != want && lower(a.name) != want) { continue }
-        for c in a.cards { if c.slug == model { s.pick_model("${a.id}/${c.slug}"); return "" } }
-        for c in a.cards { if c.usual { s.pick_model("${a.id}/${c.slug}"); return if model.is_empty() { "" } else { " The link asked for $model, which $agent does not offer here, so its default model is used." } } }
+    let want = agent_called(agent)
+    for state in ["ready", "warning"] {
+        for a in s.menus.agents.clone() {
+            if !a.enabled || !a.ready || (agent_called(a.driver) != want && lower(a.id) != want && lower(a.name) != want) { continue }
+            if (json_text(s.agent_live(a.id), "status") == "warning") != (state == "warning") { continue }
+            for c in a.cards { if c.slug == model || (!model.is_empty() && lower(c.name) == lower(model)) { s.pick_model("${a.id}/${c.slug}"); return "" } }
+            for c in a.cards { if c.usual { s.pick_model("${a.id}/${c.slug}"); return if model.is_empty() { "" } else { " The link asked for $model, which $agent does not offer here, so its default model is used." } } }
+        }
     }
     " The link asked for $agent, which is not set up here, so your default model is used."
 }
@@ -189,41 +233,6 @@ priv fn App.desk_project(s: App, host: str, path: str) -> str {
         if last > best { best = last; to = id.clone() }
     }
     to
-}
-
-/// `owner/name` is short for GitHub; everything else is the repository's own address.
-pub fn repo_at(t: str) -> (str, str) {
-    let w: str = t.trim().clone()
-    while w.ends_with("/") { w = w[0..w.len() - 1].clone() }
-    if w.ends_with(".git") { w = w[0..w.len() - 4].clone() }
-    let from = w.find("://") ?? w.len()
-    if from == w.len() { return if w.split("/").len() == 2 && !w.contains(":") && !w.contains(" ") && !w.starts_with("/") && !w.ends_with("/") { ("github.com", w) } else { ("", "") } }
-    let rest: str = w[from + 3..w.len()].clone()
-    let cut = rest.find("/") ?? return ("", "")
-    if !w.starts_with("https://") || rest.split("/").len() < 3 { return ("", "") }
-    (rest[0..cut].clone(), rest[cut + 1..rest.len()].clone())
-}
-
-/// A new thread with the prompt of a link: in the project it names, or without one.
-priv fn App.desk_new(mut s: App, raw: str) {
-    let wrong = json_text(raw, "prompt.wrong")
-    if !wrong.is_empty() { s.work_say("Could not open the link\n$wrong", false); return }
-    let pull = json_text(raw, "query.pr")
-    if !pull.is_empty() {
-        let parts = pull.replace("#", "/").split("/")
-        let url = if pull.contains("://") || parts.len() != 3 { pull.clone() } else { "https://github.com/${parts[0]}/${parts[1]}/pull/${parts[2]}" }
-        if !s.desk_pull(url) { s.work_say("Could not open the link\nThis link names a pull request T3 Code cannot read.", false) }
-        return
-    }
-    if json_text(raw, "prompt.text").is_empty() { s.work_say("Could not open the link\nThis link has no prompt.", false); return }
-    let repo = json_text(raw, "query.repo")
-    if repo.is_empty() { s.desk_loose(); s.desk_prompt(raw); return }
-    let (host, path) = repo_at(repo)
-    if host.is_empty() { s.work_say("Could not open the link\nThis link names a repository T3 Code cannot read.", false); return }
-    let to = s.desk_project(host, path)
-    if to.is_empty() { s.desk.link = raw.clone(); s.show_layer("desk:clone", if host == "github.com" { path } else { "$host/$path" }); return }
-    s.start_in(to)
-    s.desk_prompt(raw)
 }
 
 /// A new thread without a project.
@@ -253,9 +262,27 @@ priv fn App.desk_page(mut s: App, url: str) {
     s.web_open(url)
 }
 
-/// Folders for the message: their paths, as links. Another machine would look for them on its own disk.
+/// Folders for the message: their paths, as links. Another machine would look for them on its own disk, and one in WSL knows them by other paths.
 priv fn App.desk_put(mut s: App, list: str) {
-    if !s.desk_here() { s.work_say("Folders can only be referenced on a server running on this computer", false); return }
+    if !s.desk_local() { s.work_say("Folders can only be referenced on a server running on this computer", false); return }
+    let back = s.wsl_back(s.machine_id())
+    if back.is_empty() { s.desk_put_all(list) } else { s.dom.tell('J', "wsl-paths", "{\"back\":${quote(back)},\"key\":${quote(s.prep_hold(""))},\"list\":${quote(list)}}") }
+}
+
+/// The folder window for the message in front.
+pub fn App.desk_put_pick(mut s: App) { let from = if s.wsl_back(s.machine_id()).is_empty() { s.root() } else { "" }; s.dom.tell('J', "desk-pick-put", "{\"key\":${quote(s.prep_hold(""))},\"from\":${quote(from)}}") }
+
+/// Where a folder that is chosen now goes. A clone and the folder of a thread are only for the list they were opened from.
+priv fn App.desk_choosing(s: App) -> str {
+    let p: view Palette = s.menus.pal
+    let own = if p.mode == "folder" || p.view() == "clone" { "${s.kit.layer}\n${s.comp2_box()}\n${p.called}" } else { "" }
+    "${s.machine_id()}\n${s.menus.adding.host}\n${p.mode}\n${p.view()}\n$own"
+}
+
+/// Whether the reader is still where the folder window was opened.
+pub fn App.desk_chooses(s: App) -> bool { s.browses() && (s.desk.choosing.is_empty() || s.desk.choosing == s.desk_choosing()) }
+
+priv fn App.desk_put_all(mut s: App, list: str) {
     for one in list.split("\0") {
         let cut = one.find("\n") ?? one.len()
         let path = bare_dir(one[0..cut])
@@ -264,10 +291,20 @@ priv fn App.desk_put(mut s: App, list: str) {
     }
 }
 
+/// A folder was chosen in the folder window while folders are listed.
+pub fn App.desk_take(mut s: App, value: str) {
+    let clones = s.menus.pal.view() == "clone"
+    // What is cloned goes into a folder whose own name may end in a blank.
+    let path = if clones { no_slash(value) } else { bare_dir(value) }
+    if !clones && ends_blank(value) { s.work_say("Failed to add project\nThis folder's name ends in whitespace, which project paths cannot keep. Rename the folder, then choose it again.", false); return }
+    s.pal_type(if clones && !path_same(path_ends(path).1, s.menus.pal.called, s.pal_win()) { path_into(path, s.menus.pal.called) } else { path })
+    s.pal_go()
+}
+
 /// What the paper clip offers. A folder is picked on this computer, so only its own threads take one.
 pub fn App.attach_ids(s: App) -> Vec<str> {
     let out: Vec<str> = ["files"]
-    if s.desk_here() { out.push("folder") }
+    if s.desk_local() { out.push("folder") }
     if s.pk_can() && !s.pk_picks() { out.push("secret") }
     out
 }
@@ -295,7 +332,7 @@ pub fn App.desk_event(mut s: App, name: str, id: str, value: str) -> bool {
             if !s.desk.on { s.work_tell("Dropping folders needs the desktop app\nBrowsers do not share folder paths. Use Add project to choose a folder.", "info"); return true }
             let cut = value.find("\n") ?? value.len()
             let path: str = value[0..cut].clone()
-            let e = Errand { call: id.clone(), path, name: if cut < value.len() { value[cut + 1..].clone() } else { base_of(path) } }
+            let e = Errand { call: id.clone(), path, name: if cut < value.len() { value[cut + 1..].clone() } else { path_title(path) } }
             let gone = !s.desk_ready()
             let bad = e.path.is_empty()
             s.desk.errands.push(move e)
@@ -306,34 +343,20 @@ pub fn App.desk_event(mut s: App, name: str, id: str, value: str) -> bool {
             else { s.desk_next() }
         },
         "desk-files" => s.work_tell("Only folders can be added as projects\nDrop files on a thread to attach them.", "info"),
-        "desk-wake" => s.desk_next(),
+        "desk-wake" => { s.desk_next(); s.lead_step() },
         "desk-link" => s.desk_link(value),
-        "desk-pair" => { let to = std.mem.replace(mut s.desk.link, ""); s.close_layer(); s.desk.pairing = true; s.machines.busy = true; s.machines.wrong = ""; s.dom.tell('J', "pair", to) },
-        "desk-prompt" => s.desk_place(),
-        "desk-clone" => {
-            let (host, path) = repo_at(json_text(s.desk.link, "query.repo"))
-            let raw = s.desk.link.clone()
-            s.menus_close()
-            s.event("new", "", "")
-            if s.nothing() { s.desk_prompt(raw) }
-            s.pal_open("", "add")
-            s.menus.adding.kind = "url"
-            s.pj_clone("https://$host/$path", "$host/$path")
-        },
-        "desk-bare" => { let raw = s.desk.link.clone(); s.desk_loose(); s.desk_prompt(raw) },
+        "desk-pair" => { let to = std.mem.replace(mut s.desk.pair, ""); if to.is_empty() || s.kit.layer != "desk:pair" { return true }; s.close_layer(); s.desk.pairing = true; s.machines.busy = true; s.machines.wrong = ""; s.dom.tell('J', "pair", to) },
+        "desk-prompt" => s.desk_replace(id),
         // The folder window opens where the reader is in the list of folders. Unlike a project's, its name may end in a blank.
-        "desk-pick" => { let (dir, _) = path_ends(s.menus.pal.query.trim_start().clone()); let from = if s.menus.pal.full.is_empty() { path_firm(dir, s.pj_cwd()) } else { s.menus.pal.full.clone() }; s.dom.tell('J', "desk-pick", from) },
+        "desk-pick" => { s.desk.choosing = s.desk_choosing(); let (dir, _) = s.pal_ends(s.menus.pal.query.trim_start().clone()); let from = if s.menus.pal.full.is_empty() { path_firm(dir, s.pj_cwd(), s.pal_win()) } else { no_slash(s.menus.pal.full) }; let back = s.wsl_back(s.adding_at()); if back.is_empty() { s.dom.tell('J', "desk-pick", from) } else { s.wsl_choose(back, from) } },
         "desk-picked" => {
-            if value.is_empty() || !s.browses() { return true }
-            let clones = s.menus.pal.view() == "clone"
-            // What is cloned goes into a folder whose own name may end in a blank.
-            let path = if clones { value.clone() } else { bare_dir(value) }
-            while clones && path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
-            if !clones && ends_blank(value) { s.work_say("Failed to add project\nThis folder's name ends in whitespace, which project paths cannot keep. Rename the folder, then choose it again.", false); return true }
-            s.pal_type(if clones && base_of(path) != s.menus.pal.called { "$path/${s.menus.pal.called}" } else { path })
-            s.pal_go()
+            if value.is_empty() || !s.desk_chooses() { return true }
+            let (distro, inside) = wsl_unc(value)
+            if distro.is_empty() { s.desk_take(value) } else { s.wsl_picked(distro, inside) }
         },
-        "desk-put" => s.desk_put(value),
+        // The reader may be at another message by now, or this one may have gone to another machine, where the path means nothing.
+        "desk-put" => if id.is_empty() || s.prep_mine(id) { s.desk_put(value) },
+        "desk-put-in" => if s.prep_mine(id) { s.desk_put_all(value) },
         // The page needs the answer while the drag begins, so it is told at once or not at all.
         "desk-drag" => { if s.desk_here() { let at = file_spot(value); s.dom.tell('J', "desk-drag", "{\"environmentId\":${quote(s.desk.env)},\"path\":${quote(s.whole_path(at.path))}}") } },
         "desk-cannot" => s.work_say(value, false),
@@ -349,6 +372,7 @@ pub fn App.desk_paint(mut s: App) {
     s.link_paint()
     s.pop_paint()
     s.dom.paint("clip", s.v_comp2_clip())
+    if s.lead_due() { s.desk.lead.woken = true; s.dom.tell('J', "desk-wake", "") }
     if !s.desk.on { return }
     s.desk2_paint()
     s.port_paint()
@@ -370,7 +394,7 @@ priv fn App.v_desk(s: App) -> str {
         let n: Vec<str> = s.desk.over.split(" ")
         if n.len() == 4 { out.push("<div aria-hidden=\"true\" class=\"pointer-events-none fixed z-30 p-1.5\" style=\"left:${n[0]}px;top:${n[1]}px;width:${n[2]}px;height:${n[3]}px\"><div class=\"flex size-full flex-col items-center justify-center gap-2 rounded-lg px-4 text-center bg-sidebar/90 text-sm text-sidebar-foreground ring-1 ring-inset ring-primary/70\">${icon("folder-plus", "size-5 text-sidebar-muted-foreground")}${if s.desk.on { "Drop folders to add projects" } else { "Dropping folders needs the desktop app" }}</div></div>") }
     }
-    if !s.desk.quit.is_empty() { out.push("<div role=\"status\" class=\"pointer-events-none fixed inset-x-0 top-[22%] z-[150] flex justify-center\"><div class=\"rounded-full bg-foreground/95 px-8 py-4 text-2xl font-bold text-background shadow-xl\">${if s.desk.quit == "hold" { "Hold ⌘Q or press twice to quit" } else { "Press ⌘Q again to quit" }}</div></div>") }
+    if !s.desk.quit.is_empty() { out.push("<div role=\"status\" class=\"pointer-events-none fixed inset-x-0 top-[22%] z-[150] flex justify-center\"><div class=\"rounded-full bg-foreground/95 px-8 py-4 text-2xl font-bold text-background shadow-xl\">${if s.desk.quit == "hold" { "Hold ${s.keys_here("mod+q")} or press twice to quit" } else { "Press ${s.keys_here("mod+q")} again to quit" }}</div></div>") }
     out.push(s.v_desk2())
     out.push(s.v_ssh_ask())
     out
@@ -380,11 +404,16 @@ priv fn App.v_desk(s: App) -> str {
 pub fn App.desk_layer(s: App) -> str {
     match s.kit.layer {
         "desk:pair" => v_ask("Add the backend at ${s.kit.about}?", "", "Confirm", "desk-pair", "", false),
-        "desk:prompt" => v_ask("Linked prompt ready", "This thread already has a draft. Replace it with the linked prompt?", "Replace draft", "desk-prompt", "", false),
-        "desk:clone" => v_ask("You don't have ${s.kit.about}", "Clone it to work on it here, or start without a project.", "Clone ${s.kit.about}", "desk-clone", "", false).replace(v_button("outline:default", "layer-close", "", "", "Cancel"), v_button("outline:default", "desk-bare", "", "", "Use without project")),
         _ => if s.kit.layer.starts_with("desk:who-") { s.who_layer() } else { s.mac_layer() },
     }
 }
 
-/// "Open in Finder" at the end of the palette's keys, while folders of this computer are listed.
-pub fn App.desk_foot(s: App) -> str { if s.browses() && (if s.menus.adding.host.is_empty() { s.desk_here() } else { s.menus.adding.host == s.desk.near }) { v_button("ghost-muted:xs", "desk-pick", "", "style=\"height:auto;margin-left:auto\"", "Open in Finder") } else { "" } }
+/// The machine whose folders are listed.
+priv fn App.adding_at(s: App) -> str { if s.menus.adding.host.is_empty() { s.machine_id() } else { s.menus.adding.host.clone() } }
+
+/// "Open in Finder" at the end of the palette's keys, while folders of this computer are listed. For a thread's own folder a window cannot name the Linux it is in.
+pub fn App.desk_foot(s: App) -> str {
+    let at = s.adding_at()
+    if !s.browses() || !s.desk_runs(at) || (s.menus.pal.mode == "folder" && !s.wsl_back(at).is_empty()) { return "" }
+    v_button("ghost-muted:xs", "desk-pick", "", "style=\"height:auto;margin-left:auto\"", "Open in ${s.files_app()}")
+}

@@ -31,6 +31,10 @@ Object.assign(extra, {
   'pen-offer': v => { offer = JSON.parse(v); pen()?.offer(offer.skills, offer.models) },
   'pen-mode': v => { mode = v; pen()?.mode(v) },
   'pen-lang': v => pen()?.language(v),
+  // The menu of the app pastes as text without a key.
+  'paste-plain': () => { plain = Date.now() },
+  'triage-copy': said => { const [to, text] = said.split('\t'), back = on => app.event('comp-triage-copied', to, on); navigator.clipboard.writeText(text).then(() => { back('1'); if (to === 'hero') setTimeout(() => back(''), 1500) }, () => back('')) },
+  'skill-where': () => { const p = pen(); if (!p) return app.event('comp-skill-at', '0'); const { start, end } = p.range(); app.event('comp-skill-at', start === end ? '1' : '0', p.said().slice(0, start)) },
   // An answer to a question has the thread's own steps back wait for it.
   'pen-turn': v => { const [key, text] = cut(v); turned = key.includes('|') ? key.split('|')[0] + '\0answer' : key; pen()?.turn(turned, text) },
 })

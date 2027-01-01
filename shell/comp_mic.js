@@ -1,8 +1,10 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
-import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { boundary } from './comp_pen.js'; import { openMic } from './desktop.js'
+import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { boundary } from './comp_pen.js'; import { openMic } from './desktop.js'; import { peaks } from './voice_note.js'; import { stray } from './paste.js'
 const app = window.bloodCode, find = s => document.querySelector(s), box = () => app.place('draft', 'data-input'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
+/** A box inside a page: shell/browser_voice.js says what is in it, hears how loud it is, and passes on its keys. */
+export const guest = { on: null }
 const link = import('./link.js')
 // A machine's answer as JSON; `detail` of a refusal is what the machine said about it.
 const reach = async (place, path, o = {}) => {
@@ -61,7 +63,7 @@ async function open(m) {
   const n = m.node = new AudioWorkletNode(c, 'blood-mic', { channelCount: 1 }), past = Array(24).fill(0)
   n.port.onmessage = ({ data }) => {
     if (data === 'stopped') return m.stopped?.(); if (typeof data !== 'number') return m.talk ? m.talk.feed(data) : m.bits.push(data)
-    past.shift(); past.push(data); find('[data-mic-level]')?.childNodes.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(.2, past[i])})`; b.style.opacity = .3 + past[i] * .55 })
+    past.shift(); past.push(data); if (m.field === 'web-mark') guest.level?.(data); find('[data-mic-level]')?.childNodes.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(.2, past[i])})`; b.style.opacity = .3 + past[i] * .55 })
   }
   n.onprocessorerror = broke; c.createMediaStreamSource(s).connect(n); n.connect(c.destination); await c.resume(); if (ear !== m) return false
   c.addEventListener('statechange', () => { if (m.sound === c && c.state !== 'running') broke() }); n.port.postMessage('start'); return true
@@ -89,7 +91,7 @@ async function finish(m) {
   if (!m.pcm.length && !m.talk) return bad(m, wrong('finish-failed', 'retry', 'Could not finish voice recording.'))
   if (m.raw) {
     // It goes to the draft it was spoken in, which may not be in front any more.
-    const key = crypto.randomUUID(); ear = null; app.event('menus-mic-store', key); take([new File([wav(m.pcm)], `recording-${Date.now()}.wav`, { type: 'audio/wav' })], key); app.event('comp-prep-off', key); return app.event('menus-mic-kept')
+    const key = crypto.randomUUID(), sound = wav(m.pcm), name = `recording-${Date.now()}.wav`; ear = null; app.event('comp-voice-wave', name, peaks(sound)); app.event('menus-mic-store', key); take([new File([sound], name, { type: 'audio/wav' })], key); app.event('comp-prep-off', key); return app.event('menus-mic-kept')
   }
   try { await m.ready } catch (e) { return bad(m, e) } if (ear !== m) return
   let text; try { text = m.talk ? await m.talk.finish() : await words(m) } catch (e) { if (ear === m) { if (m.talk) return bad(m, wrong('transcription-failed', 'retry', 'Could not transcribe this recording.')); kept = m; bad(m, wrong('transcription-failed', 'retry', e.detail || LOST)) } return }
@@ -104,7 +106,7 @@ async function finish(m) {
 let spot = null, whole = null // and the whole text when all of it was selected: that is no wish to lose it, so the words go behind it
 const covers = (p, text) => { const r = p.spoken(); return r.end - r.start === text.length }
 const mark = m => {
-  const p = pen(); spot?.drop(); spot = whole = null; m.draft = { text: '', selection: { start: 0, end: 0 } }; if (!p || m.field) return
+  const p = pen(); spot?.drop(); spot = whole = null; m.draft = { text: '', selection: { start: 0, end: 0 } }; if (m.field === 'web-mark' && guest.draft) m.draft = guest.draft(); if (!p || m.field) return
   spot = p.spot(); const text = p.said(); let { start, end } = spot.get(); if (text && covers(p, text)) { spot.from = spot.to; start = end = text.length; whole = text }
   const from = Math.max(0, start - 1024), to = Math.min(end, start + 1024); m.draft = { text: text.slice(from, to) + text.slice(end, end + 1024), selection: { start: start - from, end: to - from } }
 }
@@ -166,12 +168,20 @@ document.addEventListener('pointerover', over); document.addEventListener('focus
 let pressed = null, held = null
 const release = e => { if (!held || (e?.type === 'keyup' && (e.code || e.key) !== held.code && !held.mods.includes(e.key))) return; const h = held; held = null; if (h.mode === 'hold' || (h.mode === 'auto' && performance.now() - h.at >= 300)) app.event('menus-mic-let') }
 addEventListener('keydown', e => { if (!e.repeat && !/^(Shift|Alt|Meta|Control)$/.test(e.key)) pressed = { code: e.code || e.key, mods: ['Alt', 'Control', 'Meta', 'Shift'].filter(k => e.getModifierState(k)) } }, true)
+guest.release = release; guest.press = k => { pressed = { code: k.code || k.key, mods: ['Alt', 'Ctrl', 'Meta', 'Shift'].filter(n => k[n.toLowerCase() + 'Key']).map(n => n === 'Ctrl' ? 'Control' : n) } }
 addEventListener('keyup', release, true); addEventListener('blur', release)
 // Escape throws a recording away, after whatever lies over the message box.
 addEventListener('keydown', e => {
   if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || !(ear || find('[data-mic-bad]'))) return
   const l = app.place('layer'); if ((l?.firstElementChild && !l.querySelector('[data-act=work-mic]')) || find('[data-composer-stash-drawer]') || e.target.closest?.('[role=search]')) return
   e.preventDefault(); e.stopImmediatePropagation(); held = null; app.event('menus-mic-off')
+}, true)
+// Enter sends what is being said also with nothing focused. The box gets the same key, so it means there what it always does.
+let sends = false; extra['mic-enter'] = () => { sends = true }
+addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || !ear || e.repeat || e.shiftKey || e.isComposing || e.keyCode === 229 || !stray(e)) return
+  sends = false; app.event('menus-mic-enter'); const b = box(), { altKey, ctrlKey, metaKey } = e; if (!sends || !b || extra.holds?.({ altKey, ctrlKey, metaKey, target: b })) return
+  e.preventDefault(); e.stopImmediatePropagation(); b.focus({ preventScroll: true }); b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: e.code, keyCode: 13, altKey, ctrlKey, metaKey, bubbles: true, cancelable: true, composed: true }))
 }, true)
 // The buttons leave the caret where it is.
 for (const n of ['pointerdown', 'mousedown']) document.addEventListener(n, e => { if (e.target.closest?.('[data-r=mic] button, [data-r=voice] button, [data-r=voice-far] button')) e.preventDefault() })

@@ -3,7 +3,7 @@ import { extra, hello } from './main.js'; import { apiAt } from './link.js'
 const app = window.bloodCode, bridge = window.desktopBridge, KEPT = 'blood:updated', words = e => e?.message || String(e ?? ''), not = (title, why, else_) => app.event('up-app-not', '', `${title}: ${why || else_}`)
 extra['up-may'] = async raw => {
   const id = raw.split('\t')[0]
-  try { const r = await apiAt(id, '/api/auth/session'), s = await r.json(); app.event('up-may', raw, (s.permissions ?? s.scopes ?? []).join()); if (s.authenticated && s.permissions) app.event('life-grants', id, s.permissions.join()) } catch { app.event('up-may-fail', raw, '') }
+  try { const r = await apiAt(id, '/api/auth/session'), s = await r.json(); app.event('up-policy', id, s.auth?.policy ?? ''); app.event('up-may', raw, (s.permissions ?? s.scopes ?? []).join()); if (s.authenticated && s.permissions) app.event('life-grants', id, s.permissions.join()) } catch { app.event('up-may-fail', raw, '') }
 }
 let last
 const tell = s => { if (s) { last = s; app.event('up-app', '', JSON.stringify(s)) } }
@@ -31,7 +31,7 @@ if (bridge?.getUpdateState) {
   bridge.getUpdateState().then(s => {
     tell(s); let kept; try { kept = JSON.parse(localStorage.getItem(KEPT)) } catch { } localStorage.removeItem(KEPT)
     // The restart ended this page before it could say how the rest went.
-    if (kept) app.event('up-kept', '', kept.to === s.currentVersion ? `Updated this app to ${kept.to}. ${kept.said}`.trim() : `This app did not move to ${kept.to}. ${kept.said}`.trim())
+    if (kept?.said) app.event('up-kept', s.currentVersion, kept.said)
   }).catch(e => console.warn('update', e)); bridge.onUpdateState?.(tell)
 }
 // What is new shows while the pointer or the keyboard is on the button.
@@ -59,7 +59,7 @@ if (bridge?.isCustomFrontend?.() && parent === window) {
   if (kept) {
     app.event('up-own-kept', '', JSON.stringify({ ...kept, now: mine }))
     // The window can be loaded anew before the page got to T3 Code's own update, which was to follow.
-    if (kept.then) setTimeout(async () => { const s = await bridge.getUpdateState?.().catch(() => null); if (s?.status === 'downloaded' && s.downloadedVersion === kept.then) install(kept.then, '') }, 3000)
+    if (kept.then) setTimeout(async () => { const s = await bridge.getUpdateState?.().catch(() => null); if (s?.status === 'downloaded' && s.downloadedVersion === kept.then) install(kept.then, kept.kept ?? '') }, 3000)
   }
   // Every hour, and when the reader comes back after ten minutes or more. A list that did not come is asked for again the next time.
   const back = () => { if (!document.hidden && Date.now() - asked > 600e3) news() }

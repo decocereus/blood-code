@@ -1,0 +1,213 @@
+/// Devices that wait for someone to let them in through T3 Connect, and devices that came in without being asked about, told wherever the reader is.
+/// Upstream: components/ConnectDeviceApprovalCoordinator.tsx and packages/client-runtime/src/connectDeviceNotices.ts.
+namespace blood_code
+
+/// `raw` is what each machine says about who may connect, `need` whether it wants new devices approved. `told` has, by machine and request, what was last
+/// said about one: it is not offered again after the reader put it away. `wait` is when a machine that refused is asked again.
+/// `seen` is, as JSON, up to when this browser knows the devices of each machine, by the clock of that machine; `read` once it is known.
+/// `due`: something changed since it was looked at, with the machines `at`. The lists are long, so they are not read every second.
+/// `news` is what the toast about new devices was made of, and `marks` what putting it away remembers.
+pub struct DeviceAsks { raw: Map<str, str>, need: Map<str, str>, told: Map<str, str>, wait: Map<str, i64>, seen: str, read: bool, news: str, marks: Vec<(str, i64)>, due: bool, at: str }
+
+pub fn DeviceAsks.new() -> DeviceAsks { DeviceAsks { raw: Map.new(), need: Map.new(), told: Map.new(), wait: Map.new(), seen: "{}", read: false, news: "", marks: [], due: false, at: "" } }
+
+/// Whether a machine wants new devices approved, from its settings.
+pub fn App.newdev_need(mut s: App, id: str, on: bool) { s.pages.work.toasts.asks.need.insert(id.clone(), yes(on)); s.pages.work.toasts.asks.due = true }
+
+priv fn App.newdev_needs(s: App, id: str) -> bool {
+    let need: view Map<str, str> = s.pages.work.toasts.asks.need
+    // The machine in use may have told its settings before its name was known.
+    (need.get(id) ?? (if id == s.machine_id() { need.get("") ?? "" } else { "" })) == "true"
+}
+
+/// The machines whose callers this device may manage, those that are connected.
+priv fn App.newdev_hosts(s: App) -> Vec<str> {
+    let own = s.machine_id()
+    let out: Vec<str> = []
+    if own.is_empty() { return out }
+    if s.up_on(own) && s.may_manage(own) { out.push(own.clone()) }
+    for l in s.fleet.links { if l.id != own && s.up_on(l.id) && s.may_manage(l.id) { out.push(l.id.clone()) } }
+    out
+}
+
+priv fn App.may_manage(s: App, id: str) -> bool { if s.up_place(id) is .Some(p) { !p.env.is_empty() && p.may.contains(",access:write,") } else { false } }
+
+priv fn App.newdev_follows(s: App, id: str) -> bool {
+    let what = "up:ask:$id"
+    if id == s.machine_id() { for w in s.kit.asks.values() { if w == "fleet:$what" { return true } }; return false }
+    let k = s.link_of(id)
+    k != std.u64.MAX && s.far_asked(k, what)
+}
+
+/// Once a second: follows who may connect to each machine, and tells what there is to tell.
+pub fn App.newdev_tick(mut s: App) {
+    let hosts = s.newdev_hosts()
+    for id in hosts {
+        if s.newdev_follows(id) || (s.pages.work.toasts.asks.wait.get(id) ?? 0) > s.now { continue }
+        s.pages.work.toasts.asks.wait.insert(id.clone(), s.now + 30000)
+        let _ = s.up_ask(id, "ask:$id", "subscribeAuthAccess", "{}")
+    }
+    let at = joined(hosts, " ")
+    if at != s.pages.work.toasts.asks.at { s.pages.work.toasts.asks.at = at; s.pages.work.toasts.asks.raw.retain { k, _ => hosts.contains(k) } }
+    else if !s.pages.work.toasts.asks.due && s.pages.work.toasts.asks.told.is_empty() { return }
+    s.newdev_look(hosts)
+}
+
+/// A machine told who may connect, or what changed about it.
+pub fn App.newdev_heard(mut s: App, id: str, raw: str) {
+    let next = access_next(s.pages.work.toasts.asks.raw.get(id) ?? "", raw)
+    if next.starts_with("{") { s.pages.work.toasts.asks.raw.insert(id.clone(), next) }
+    s.newdev_look(s.newdev_hosts())
+}
+
+priv fn App.newdev_look(mut s: App, hosts: Vec<str>) {
+    s.pages.work.toasts.asks.due = false
+    s.newdev_requests(hosts)
+    s.newdev_news(hosts)
+}
+
+/// One toast for each device that waits, while it may still be let in.
+priv fn App.newdev_requests(mut s: App, hosts: Vec<str>) {
+    let live: Vec<str> = []
+    for id in hosts {
+        if !s.newdev_needs(id) { continue }
+        let raw = s.pages.work.toasts.asks.raw.get(id) ?? ""
+        for (_, l) in json_each(json_at(raw, "pairingLinks")) {
+            let ask = json_at(l, "connectDeviceRequest")
+            let left = iso_ms(json_text(l, "expiresAt")) - s.now
+            if !ask.starts_with("{") || left <= 0 { continue }
+            let key = "$id\t${json_text(l, "id")}"
+            live.push(key.clone())
+            let (device, code) = (device_said(ask), json_text(ask, "verificationCode"))
+            let now = "$code:$device"
+            if (s.pages.work.toasts.asks.told.get(key) ?? "") == now { continue }
+            s.pages.work.toasts.asks.told.insert(key.clone(), now)
+            let name = s.up_name(id)
+            s.toast_as("device:$key", "info", "A device wants to connect to $name", "$device. Approve only if it shows code $code.")
+            s.toast_lasts(left)
+            s.pages.work.toasts.tie.mute = true
+            s.toast_act("device-yes", key, "Approve", false)
+            s.toast_row("device:$key", "${v_button("outline:xs", "device-see", key, "", "Review")}${v_button("outline:xs", "device-no", key, "", "Deny")}")
+        }
+    }
+    for key in [k.clone() for k in s.pages.work.toasts.asks.told.keys()] {
+        if live.contains(key) { continue }
+        let _ = s.pages.work.toasts.asks.told.remove(key)
+        s.toast_end("device:$key")
+    }
+}
+
+/// The devices of one machine that came after `seen`, and when the newest came. A browser that never looked starts from the newest, so it does not tell of itself.
+pub fn devices_new(devices: str, seen: str) -> (Vec<str>, i64) {
+    let newest: i64 = 0
+    let out: Vec<str> = []
+    let till = seen.parse_i64() ?? 0
+    for (_, d) in json_each(devices) {
+        let at = iso_ms(json_text(d, "approvedAt"))
+        if at > newest { newest = at }
+        if !seen.is_empty() && at > till { out.push(d.clone()) }
+    }
+    (move out, if newest > till { newest } else { till })
+}
+
+/// Each device once, however many machines it came to. Its address is left out when they do not agree on it.
+pub fn devices_once(all: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in all {
+        let (key, client) = (json_text(d, "proofKeyThumbprint"), json_at(d, "client"))
+        let at = std.u64.MAX
+        for i in 0..out.len() { if out[i].0 == key { at = i } }
+        if at == std.u64.MAX { out.push((key, client)); continue }
+        if json_text(out[at].1, "ipAddress") != json_text(client, "ipAddress") { let less = json_put(out[at].1, "ipAddress", ""); out[at].1 = less }
+    }
+    out
+}
+
+/// One toast for every new device. Those of a machine that wants them approved are known already.
+priv fn App.newdev_news(mut s: App, hosts: Vec<str>) {
+    if !s.pages.work.toasts.asks.read { return }
+    let seen = s.pages.work.toasts.asks.seen.clone()
+    let (marks, quiet): (Vec<(str, i64)>, Vec<(str, i64)>) = ([], [])
+    let all: Vec<str> = []
+    for id in hosts {
+        // Older servers do not list them.
+        let devices = json_at(s.pages.work.toasts.asks.raw.get(id) ?? "", "connectDevices")
+        if !devices.starts_with("[") { continue }
+        let was = scope_json_key(seen, id)
+        let (fresh, newest) = devices_new(devices, was)
+        if !fresh.is_empty() && !s.newdev_needs(id) { marks.push((id.clone(), newest)); for d in fresh { all.push(d.clone()) } }
+        else if was != "$newest" { quiet.push((id.clone(), newest)) }
+    }
+    if !quiet.is_empty() { s.newdev_mark(quiet) }
+    let list = devices_once(all)
+    if list.is_empty() { s.newdev_news_end(); return }
+    let device = device_said("{\"client\":${if list[0].1.is_empty() { "{}" } else { list[0].1.clone() }}}")
+    let news = "${joined(["${m.0}:${m.1}" for m in marks], ",")},${joined([d.0.clone() for d in list], ",")},$device"
+    if s.pages.work.toasts.asks.news == news { return }
+    let place = if marks.len() == 1 { s.up_name(marks[0].0) } else { "${marks.len()} environments" }
+    s.toast_as("device:new", "warning", "New device signed in to $place", if list.len() == 1 { "$device connected through T3 Connect. Not you? Review it." } else { "${list.len()} devices connected through T3 Connect. Not you? Review them." })
+    s.toast_lasts(0)
+    s.pages.work.toasts.tie.mute = true
+    s.toast_act("device-new-see", marks[0].0, "Review", false)
+    s.pages.work.toasts.asks.news = news
+    s.pages.work.toasts.asks.marks = move marks
+}
+
+priv fn App.newdev_news_end(mut s: App) {
+    if s.pages.work.toasts.asks.news.is_empty() { return }
+    s.pages.work.toasts.asks.news = ""
+    s.pages.work.toasts.asks.marks = []
+    s.toast_end("device:new")
+}
+
+/// Remembers up to when the devices of these machines are known, in this browser.
+priv fn App.newdev_mark(mut s: App, marks: Vec<(str, i64)>) {
+    let all = s.pages.work.toasts.asks.seen.clone()
+    for (id, newest) in marks { if (scope_json_key(all, id).parse_i64() ?? 0) < newest || scope_json_key(all, id).is_empty() { all = json_put(all, id, "$newest") } }
+    s.pages.work.toasts.asks.seen = all.clone()
+    s.dom.tell('J', "device-seen", all)
+}
+
+/// The reader put one of these toasts away. A request stays where it can be answered: on the page of access.
+pub fn App.newdev_told_off(mut s: App, what: str) {
+    if what != "new" { return }
+    let marks = s.pages.work.toasts.asks.marks.clone()
+    s.pages.work.toasts.asks.news = ""
+    s.newdev_mark(marks)
+}
+
+/// What goes along to another machine: what was put away here is not said again there.
+pub fn App.devices_move(s: App, mut to: App) {
+    let from: view DeviceAsks = s.pages.work.toasts.asks
+    for (k, v) in from.told.entries() { if !s.toast_has("device:$k") { to.pages.work.toasts.asks.told.insert(k.clone(), v.clone()) } }
+    to.pages.work.toasts.asks.seen = from.seen.clone()
+    to.pages.work.toasts.asks.read = from.read
+}
+
+/// The machine answered. A request that was not settled is offered again.
+pub fn App.newdev_answered(mut s: App, id: str, good: bool, why: str) {
+    s.pages.settings.busy.retain { b => b != id }
+    let _ = s.pages.settings.wrong.remove(id)
+    if good { return }
+    s.pages.work.toasts.asks.due = true
+    let yes_ = id.starts_with("device:yes:")
+    let _ = s.pages.work.toasts.asks.told.remove(id[if yes_ { 11 } else { 10 }..id.len()].clone())
+    s.toast("error", "Could not ${if yes_ { "approve" } else { "deny" }} the device", if why.is_empty() { "An error occurred." } else { why.clone() })
+}
+
+pub fn App.newdev_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "device-seen" => { s.pages.work.toasts.asks.read = true; s.pages.work.toasts.asks.seen = if value.starts_with("{") { value.clone() } else { "{}" }; s.newdev_look(s.newdev_hosts()) },
+        "device-yes" | "device-no" => {
+            s.toast_end("device:$id")
+            let (spot, link) = (field_of(id, 0), field_of(id, 1))
+            let at = if spot == s.machine_id() { "" } else { spot }
+            if name == "device-yes" { s.set_http_at("device:yes:$id", "/api/auth/connect-devices/approve", "{\"pairingLinkId\":${quote(link)}}", at) }
+            else { s.set_http_at("device:no:$id", "/api/auth/pairing-links/revoke", "{\"id\":${quote(link)}}", at) }
+        },
+        "device-see" => s.page_to("settings/access&machine=${percent(field_of(id, 0))}"),
+        "device-new-see" => { s.newdev_told_off("new"); s.toast_end("device:new"); s.page_to("settings/access&machine=${percent(id)}") },
+        _ => return false,
+    }
+    true
+}

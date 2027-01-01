@@ -3,16 +3,16 @@ namespace blood_code
 
 /// A state the server can go back to: what stood after `turn` turns, 0 for the start.
 /// `files` are the ones that turn changed; `more` says the server left some out. `own` is one the run itself was kept as.
-pub struct Mark { id: str, scope: str, run: str, turn: i64, ready: bool, chat_only: bool, files: Vec<str>, more: bool, own: bool }
+pub struct Mark { id: str, scope: str, run: str, turn: i64, ready: bool, missing: bool, chat_only: bool, files: Vec<str>, more: bool, own: bool }
 
 /// A conversation as a provider holds it: the session it is open in, whose it is, and the number of its first run (0 for none).
 pub struct BackSeat { id: str, session: str, agent: str, first: i64 }
 
 /// What says how far the chat can go back: the agent the thread is set to, its provider conversations (`Kin.provider` is the one in use), the provider
-/// turn each try names, and the scopes that keep a repository beside the thread's own folder.
-pub struct BackIn { agent: str, seats: Vec<BackSeat>, turns: Map<str, str>, repos: Vec<str> }
+/// turn each try names, the scopes that keep a repository beside the thread's own folder, and whether the thread was `brought` over from an older version.
+pub struct BackIn { agent: str, seats: Vec<BackSeat>, turns: Map<str, str>, repos: Vec<str>, brought: bool }
 
-pub fn BackIn.new() -> BackIn { BackIn { agent: "", seats: [], turns: Map.new(), repos: [] } }
+pub fn BackIn.new() -> BackIn { BackIn { agent: "", seats: [], turns: Map.new(), repos: [], brought: false } }
 
 // What is heard
 
@@ -58,6 +58,8 @@ pub fn App.back_heard(mut s: App, what: str, e: std.json.Cursor) fails { std.jso
 priv fn back_has(x: std.json.Cursor, key: str) -> bool fails { std.json.Bad } { if x.opt_field(key)? is .Some(v) { !(v.kind()? is .Null) } else { false } }
 
 priv fn App.back_thread(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    s.rewind_told(x)?
+    if x.opt_field("historyOrigin")? is .Some(_) { let from = ""; text(x, "historyOrigin", mut from)?; s.talk.small.back.brought = from == "v1_import" }
     if x.opt_field("modelSelection")? is .Some(m) { if m.kind()? is .Object { s.talk.small.back.agent = m.str_or("instanceId", "")? } }
 }
 
@@ -106,7 +108,7 @@ pub fn App.hear_mark(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
     if turn < 0 && (within == 0 || chat_only) { turn = within }
     s.back_stale()
     if state == "stale" || turn < 0 { s.talk.marks.retain { m => m.id != id }; return }
-    let one = Mark { id, scope: c.str_or("scopeId", "")?, run, turn, ready: state == "ready", chat_only, files, more, own }
+    let one = Mark { id, scope: c.str_or("scopeId", "")?, run, turn, ready: state == "ready", missing: state == "missing", chat_only, files, more, own }
     // The newest counts where two are for one turn, so one that is told again keeps its place.
     for i in 0..s.talk.marks.len() { if s.talk.marks[i].id == one.id { s.talk.marks[i] = move one; return } }
     s.talk.marks.push(move one)
@@ -137,7 +139,7 @@ priv fn App.back_to(s: App, seat: BackSeat, r: RunLed) -> bool {
 }
 
 /// The state before the turn that message `i` started.
-priv fn App.mark_before(s: App, i: u64) -> u64 {
+pub fn App.mark_before(s: App, i: u64) -> u64 {
     let none = std.u64.MAX
     let run: view str = s.items[i].run
     if s.items[i].kind != "user_message" || s.items[i].order < 0 || s.is_steer(i) || !s.ended(run) || s.talk_waits(run) { return none }
@@ -147,6 +149,8 @@ priv fn App.mark_before(s: App, i: u64) -> u64 {
     let last = ""
     while j > 0 && last.is_empty() {
         j -= 1
+        // What was skipped may hold the turn before it.
+        if s.gap_parts(i, j) { return none }
         let it: view Item = s.items[j]
         if it.order < 0 || it.run.is_empty() || it.run == run || s.undone(it.run) || !one_of("user_message assistant_message notification", it.kind) { continue }
         last = s.own_turn(j)
@@ -157,13 +161,16 @@ priv fn App.mark_before(s: App, i: u64) -> u64 {
     none
 }
 
+/// It cannot be pressed while the thread works or goes back already.
+priv fn back_off(html: str, off: bool) -> str { if off { html.replace("<button ", "<button disabled=\"\" ") } else { html.clone() } }
+
 /// Adds the button under a message when there is a state to go back to.
 pub fn App.with_back(s: App, i: u64, html: str) -> str {
     let first = "<div class=\"flex items-center gap-0.5\"><button"
     let at = html.rfind(first) ?? html.len()
     if at == html.len() || s.mark_before(i) == std.u64.MAX { return html.clone() }
     let cut = at + first.len() - "<button".len()
-    "${html[0..cut]}${p_talk_rewind(s.items[i].id)}${html[cut..html.len()]}"
+    "${html[0..cut]}${back_off(p_talk_rewind(s.items[i].id), s.rewinding() || !s.running().is_empty())}${html[cut..html.len()]}"
 }
 
 pub fn App.v_back_layer(s: App) -> str {
@@ -171,19 +178,20 @@ pub fn App.v_back_layer(s: App) -> str {
         if s.items[i].id != s.kit.about { continue }
         let at = s.mark_before(i)
         if at == std.u64.MAX { return "" }
-        // The server puts files back only in a worktree of the thread's own.
-        let files = s.talk.marks[at].ready && !s.talk.marks[at].chat_only && !s.worktree_now().is_empty()
+        let what = s.back_files(at)
         let box = p_talk_back(s.items[i].id)
-        return "<div>${p_menus_back()}${if files { box.replace(" disabled=\"\"", "") } else { box }}</div>"
+        if what == "repositories" { box = box.replace("“Revert files too” also undoes your own edits.", "“Revert repositories too” also undoes your own edits in this thread’s repository worktrees. Files in the project folder itself stay as they are.").replace(">Revert files too<", ">Revert repositories too<") }
+        return "<div>${p_menus_back()}${if what.is_empty() { box } else { box.replace(" disabled=\"\"", "") }}</div>"
     }
     ""
 }
 
-priv fn App.worktree_now(s: App) -> str { for t in s.threads { if t.id == s.open { return t.worktree.clone() } }; "" }
+pub fn App.worktree_now(s: App) -> str { for t in s.threads { if t.id == s.open { return t.worktree.clone() } }; "" }
 
 pub fn App.back_event(mut s: App, name: str, id: str) -> bool {
     if name == "talk-back" {
-        if !s.running().is_empty() { s.say("Interrupt the current turn before reverting checkpoints.") } else { s.show_layer("talk:back", id) }
+        if s.rewinding() { return true }
+        if !s.running().is_empty() { s.comp_woe(s.open, "Interrupt the current turn before reverting checkpoints.") } else { s.show_layer("talk:back", id); s.back_folder(id) }
         return true
     }
     if name != "talk-back-chat" && name != "talk-back-files" { return false }
@@ -191,22 +199,10 @@ pub fn App.back_event(mut s: App, name: str, id: str) -> bool {
     for i in 0..s.items.len() {
         if s.items[i].id != id { continue }
         let at = s.mark_before(i)
-        if at == std.u64.MAX { break }
-        let once = "blood-code-${s.nonce}-${s.next}"
-        let m: view Mark = s.talk.marks[at]
-        let body = "{\"type\":\"checkpoint.rollback\",\"restoreFiles\":${name == "talk-back-files"},\"commandId\":\"$once\",\"threadId\":${quote(s.open)},\"scopeId\":${quote(m.scope)},\"checkpointId\":${quote(m.id)}}"
-        s.talk.words = s.items[i].text.clone()
-        s.talk.parcel = s.fact_raw(id)
-        let _ = s.ask("talk:back:${s.open}", "orchestration.dispatchCommand", body)
+        if at == std.u64.MAX || s.rewinding() { break }
+        if name == "talk-back-files" && s.back_files(at).is_empty() { break }
+        s.rewind_go(i, s.talk.marks[at].clone(), name == "talk-back-files")
         break
     }
     true
-}
-
-/// The chat went back: what was asked there can be changed and sent again.
-pub fn App.went_back(mut s: App, thread: str) {
-    let text = std.mem.replace(mut s.talk.words, "")
-    if s.open != thread { return }
-    let raw = std.mem.replace(mut s.talk.parcel, "")
-    s.take_back(text, raw)
 }

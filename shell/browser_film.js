@@ -1,5 +1,5 @@
 // Pictures and films of a page in the browser tab, and the marks a reader draws on it, as T3 Code makes them. What is said about them is decided in src/browser_film.blood.
-import { extra } from './main.js'
+import { extra } from './main.js'; import { voice } from './browser_voice.js'
 const app = window.bloodCode, bridge = window.desktopBridge?.preview, films = new Map(), taken = new Map(), wait = ms => new Promise(ok => setTimeout(ok, ms))
 export const filmed = id => films.has(id)
 let moved = () => { }
@@ -127,19 +127,19 @@ const attach = async id => {
 let pick = null
 const PNG = 'data:image/png;base64,'
 const cut = (url, name) => { if (!url.startsWith(PNG)) return null; try { const b = Uint8Array.from(atob(url.slice(PNG.length)), c => c.charCodeAt(0)); return b.length ? new File([b], name, { type: 'image/png' }) : null } catch { return null } }
-async function draw({ id, send }) {
+async function draw({ id, send, keys }) {
   const was = document.activeElement, mine = pick = { id }; let sent = false
   try {
     await bridge.setAnnotationSendEnabled?.(id, send); if (pick !== mine) return
     // Only the page's own element can take the keys away from this document.
     document.querySelector(`[data-preview-viewport="${CSS.escape(id)}"] webview`)?.focus()
-    const r = await bridge.pickElement(id); if (!r || pick !== mine) return
+    const r = await bridge.pickElement(id, voice(id, keys)); if (!r || pick !== mine) return
     sent = true; const { screenshot, ...note } = r.annotation, file = screenshot ? cut(screenshot.dataUrl, `preview-annotation-${note.id}.png`) : null
     app.event('web-picked', file ? 'shot' : '', JSON.stringify(note)); if (r.screenshotFailed || (screenshot && !file)) app.event('web-failed', 'pick', '')
     if (file) (await import('./menus.js')).take([file], note.id)
     if (r.submission === 'send') { await wait(60); app.event('web-pick-send') }
   } catch { } finally {
-    if (pick === mine) { pick = null; app.event('web-pick-end') } if ((sent || !pick) && was?.isConnected) try { was.focus({ preventScroll: true }) } catch { }
+    if (pick === mine) { pick = null; voice(''); app.event('web-pick-end') } if ((sent || !pick) && was?.isConnected) try { was.focus({ preventScroll: true }) } catch { }
   }
 }
 
@@ -150,6 +150,6 @@ if (bridge) {
     'web-shoot': id => { if (shift) return void film(id); bridge.captureScreenshot(id).then(good).then(a => kept('shot', a), e => failed('shot', e)) },
     'web-film-end': id => void stop(id), 'web-attach': id => void attach(id), 'web-show-file': path => { bridge.revealArtifact(path).catch(() => { }) },
     'web-copy-path': path => navigator.clipboard.writeText(path).then(() => { app.event('web-copied', '1'); setTimeout(() => app.event('web-copied', ''), 2000) }, e => failed('copy', e)),
-    'web-pick': v => void draw(JSON.parse(v)), 'web-pick-off': () => { const p = pick; pick = null; if (p) { bridge.cancelPickElement(p.id).catch(() => { }); setTimeout(() => app.event('web-pick-end')) } },
+    'web-pick': v => void draw(JSON.parse(v)), 'web-pick-off': () => { const p = pick; pick = null; voice(''); if (p) { bridge.cancelPickElement(p.id).catch(() => { }); setTimeout(() => app.event('web-pick-end')) } },
   })
 }

@@ -1,0 +1,239 @@
+/// The last read of each thread, kept on this device, so its messages are there after a reload while its machine is away, and at once while the live ones come.
+/// What is kept is what src/kept.blood holds: the whole thread as it came, and what came since. A thread that finishes while nobody reads it is fetched once and kept too.
+/// The device's part is shell/side_kept.js. Upstream: connection/storage.ts, state/environmentThreads.ts, state/idleThreadPages.ts
+namespace blood_code
+
+/// How the list showed a thread last.
+@derive(std.Eq)
+priv struct Ran { works: bool, run: str, done: bool }
+
+/// `known` once the device said which threads it has: `has`. `asked` is the thread whose copy was asked for last, and `wait` the same, since `since`, while following it waits for the copy. `due` while a quiet moment is waited for.
+/// `seen` is what the list said of each thread of the machines `hosts`, `news` the threads it named since, and `all` is true when it came whole.
+/// `wants` is the thread whose copy may still come: nothing once it was let go.
+/// `large` is a read thread that is too much to hold. Its last part is fetched instead, at `large_at`, when it has news.
+pub struct TalksKept { known: bool, has: Set<str>, asked: str, wait: str, since: i64, due: bool, seen: Map<str, Ran>, hosts: Vec<str>, news: Set<str>, all: bool, wants: str, large: str, large_at: i64, large_new: bool }
+
+pub fn TalksKept.new() -> TalksKept { TalksKept { known: false, has: Set.new(), asked: "", wait: "", since: 0, due: false, seen: Map.new(), hosts: [], news: Set.new(), all: false, wants: "", large: "", large_at: 0, large_new: false } }
+
+/// A thread that is read is written again after so long, and one that is left at once.
+priv const TALKS_REST: i64 = 120000
+/// How long following a thread waits for its copy.
+priv const TALKS_WAIT: i64 = 1000
+/// How many threads that finished at once are fetched: a machine that was away for long can name many.
+priv const TALKS_FETCH: u64 = 8
+/// Another number means another form: what was kept in it is let go.
+priv const TALKS_FORM: i64 = 1
+
+/// Whether a thread is one of a machine in the list. One that is read through another machine is never kept.
+priv fn App.talks_mine(s: App, key: str) -> bool {
+    let (home, _) = box_key_parts(key)
+    s.kept_mine(home)
+}
+
+priv fn App.talks_work(s: App) -> bool { s.runs.any { r => one_of("preparing starting running", r.status) } }
+
+/// Once a second. Nothing here reads a thread: how long one is says whether it has news.
+pub fn App.talks_tick(mut s: App) {
+    if s.fleet.kept.ready { s.talks_idle() }
+    if !s.fleet.kept.talks.wait.is_empty() && s.now - s.fleet.kept.talks.since >= TALKS_WAIT { let key = s.fleet.kept.talks.wait.clone(); s.talks_take(key, "") }
+    let _ = s.talks_seek()
+    if !s.fleet.kept.talks.known { return }
+    if s.fleet.kept.talks.large_new {
+        let key = s.fleet.kept.talks.large.clone()
+        if key != s.kept_key() { s.talks_fetch(key); s.fleet.kept.talks.large = "" }
+        else if !s.talks_work() && s.now - s.fleet.kept.talks.large_at >= TALKS_REST { s.talks_fetch(key); s.fleet.kept.talks.large_at = s.now; s.fleet.kept.talks.large_new = false }
+        if s.fleet.kept.talks.large.is_empty() { s.fleet.kept.talks.large_new = false }
+    }
+    if s.fleet.kept.talks.due || !(s.connect.kept.any { k => s.talks_rests(k) }) { return }
+    s.fleet.kept.talks.due = true
+    s.dom.tell('J', "kept-due", "")
+}
+
+/// Whether a thread has news that are not written and may be now: one with its older part opened is not, and one that is read only between two runs and not too often.
+priv fn App.talks_rests(s: App, k: KeptThread) -> bool {
+    if k.wrote == k.size || k.wide || !s.talks_mine(k.id) { return false }
+    k.id != s.kept_key() || (!s.talks_work() && (k.wrote_at == 0 || s.now - k.wrote_at >= TALKS_REST))
+}
+
+/// True when the event was about the threads of this device.
+pub fn App.talks_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menus-kept" => { s.fleet.kept.talks.known = true; s.fleet.kept.talks.has = Set.new(); for k in value.split("\n") { if !k.is_empty() { s.fleet.kept.talks.has.insert(k.clone()) } }; let _ = s.talks_seek() },
+        // One in each quiet moment.
+        "menus-kept-write" => { s.fleet.kept.talks.due = false; for i in 0..s.connect.kept.len() { if s.talks_rests(s.connect.kept[i]) { s.connect.kept[i].wrote = s.connect.kept[i].size; s.connect.kept[i].wrote_at = s.now; let k = s.connect.kept[i].clone(); s.talks_write(k, false); break } } },
+        "menus-kept-had" => s.talks_take(id, value),
+        "menus-kept-page" => s.talks_page(id, value),
+        _ => return false,
+    }
+    true
+}
+
+/// `newer` when a copy that was heard further stays instead.
+priv fn App.talks_write(mut s: App, k: KeptThread, newer: bool) {
+    s.fleet.kept.talks.has.insert(k.id.clone())
+    s.dom.tell('J', "kept-put", talks_said(k, newer))
+}
+
+/// A thread as it is written: its name, whether a newer copy stays, what it is, and then each thing that came on a line of its own.
+pub fn talks_said(k: KeptThread, newer: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(k.size + k.said.len() + 256)
+    b.push_str("${k.id}\n${if newer { "newer" } else { "" }}\n{\"v\":$TALKS_FORM,\"of\":${quote(k.id)},\"seq\":${k.seq},\"log\":${quote(k.log)}}")
+    for raw in k.said { b.push_str("\n"); b.push_str(raw) }
+    if !k.tail.is_empty() { b.push_str("\"}") }
+    b.to_str() ?? ""
+}
+
+/// Asks for the copy of the open thread when nothing of it is here. True when following it waits for the copy, so that only what is new has to be asked for.
+pub fn App.talks_seek(mut s: App) -> bool {
+    if s.open.is_empty() || !s.items.is_empty() { return false }
+    let key = s.kept_key()
+    if key == s.fleet.kept.talks.asked || !s.talks_mine(key) || s.kept_any(key) || s.warm_on() { return false }
+    let has = s.fleet.kept.talks.has.contains(key)
+    // Another tab may have kept it since.
+    if s.fleet.kept.talks.known && !has && !s.lost { return false }
+    s.fleet.kept.talks.asked = key.clone()
+    s.fleet.kept.talks.wants = key.clone()
+    s.dom.tell('J', "kept-read", key)
+    if !has || s.lost { return false }
+    s.fleet.kept.talks.wait = key
+    s.fleet.kept.talks.since = s.now
+    true
+}
+
+/// The copy of a thread was read, or there is none. It counts only for the thread that is open and only until anything of it came live.
+priv fn App.talks_take(mut s: App, key: str, value: str) {
+    let waits = s.fleet.kept.talks.wait == key
+    if waits { s.fleet.kept.talks.wait = "" }
+    // One that waited too long goes on without it, and takes it when it comes after all.
+    let wanted = s.fleet.kept.talks.wants == key
+    if !(waits && value.is_empty()) && wanted { s.fleet.kept.talks.wants = "" }
+    if s.kept_key() != key { return }
+    if wanted && !value.is_empty() && s.talks_mine(key) && s.items.is_empty() && !s.kept_any(key) && !s.warm_on() {
+        let got = try { talks_read(key, value)? } catch { std.json.Bad { .. } => .None }
+        if got is .Some(k) { s.kept_push(k); if s.kept_back() { s.kept_draw() } } else { s.talks_drop(key) }
+    }
+    if waits && s.sub == 0 && !s.lost { s.follow() }
+}
+
+/// Nothing when it is in another form or of another thread.
+priv fn talks_read(key: str, value: str) -> Option<KeptThread> fails { std.json.Bad } {
+    let said = [l.clone() for l in value.split("\n")]
+    let c = std.json.Cursor.new(said[0])
+    if said.len() < 2 || c.i64_or("v", 0)? != TALKS_FORM || c.str_or("of", "")? != key { return .None }
+    let (seq, log) = (c.i64_or("seq", 0)?, c.str_or("log", "")?)
+    let _ = said.remove(0) ?? ""
+    let first = std.json.Cursor.new(said[0])
+    if first.str_or("kind", "")? != "snapshot" || !talk_is(first, key)? { return .None }
+    // Without the log its numbers are from, they can be those of a server that began anew.
+    if log.is_empty() { seq = -1 }
+    // A question that waits without its card never gets one from what is new.
+    if first.field("projection")?.opt_field("runtimeRequests")? is .Some(all) { let all = all; while all.next_elem()? is .Some(r) {
+        if r.str_or("kind", "")? == "user_input" && r.str_or("status", "")? == "pending" && !value.contains("\"requestId\":${quote(r.str_or("id", "")?)}") { seq = -1 }
+    } }
+    let size: u64 = 0
+    for l in said { size += l.len() }
+    .Some(KeptThread { id: key.clone(), said: move said, size, seq, tail: "", log, wide: false, wrote: size, wrote_at: 0 })
+}
+
+/// Whether a thread told whole is the one of this name. Two machines can have the same.
+priv fn talk_is(v: std.json.Cursor, key: str) -> bool fails { std.json.Bad } { v.field("projection")?.field("thread")?.str_or("id", "")? == box_key_parts(key).1 }
+
+/// A thread was deleted.
+pub fn App.talks_gone(mut s: App, host: str, id: str) { let key = thread_box_key(if host.is_empty() { s.machine_id() } else { host.clone() }, id); s.talks_drop(key) }
+
+/// Nothing of a thread stays on this device.
+pub fn App.talks_drop(mut s: App, key: str) {
+    s.connect.kept.retain { k => k.id != key }
+    let _ = s.fleet.kept.talks.has.remove(key)
+    let _ = s.fleet.kept.talks.seen.remove(key)
+    if s.fleet.kept.talks.wants == key { s.fleet.kept.talks.wants = "" }
+    if s.fleet.kept.talks.large == key { s.fleet.kept.talks.large = ""; s.fleet.kept.talks.large_new = false }
+    s.dom.tell('J', "kept-drop", key)
+}
+
+/// A machine was removed.
+pub fn App.talks_forget(mut s: App, home: str) {
+    let lead = "$home\t"
+    s.connect.kept.retain { k => !k.id.starts_with(lead) }
+    s.fleet.kept.talks.has.retain { k => !k.starts_with(lead) }
+    s.fleet.kept.talks.seen.retain { k, _ => !k.starts_with(lead) }
+    s.fleet.kept.talks.hosts.retain { h => h != home }
+    if s.fleet.kept.talks.wants.starts_with(lead) { s.fleet.kept.talks.wants = "" }
+    if s.fleet.kept.talks.large.starts_with(lead) { s.fleet.kept.talks.large = ""; s.fleet.kept.talks.large_new = false }
+    s.dom.tell('J', "kept-forget", home)
+}
+
+/// The open thread has more to say than can be held. An older copy would show it as it was long ago.
+pub fn App.talks_large(mut s: App, key: str) {
+    if !s.talks_mine(key) { return }
+    s.talks_drop(key)
+    s.fleet.kept.talks.large = key.clone()
+    s.fleet.kept.talks.large_at = 0
+    s.fleet.kept.talks.large_new = true
+}
+
+/// It said something again.
+pub fn App.talks_more(mut s: App) { if !s.fleet.kept.talks.large.is_empty() && s.fleet.kept.talks.large == s.warm.key { s.fleet.kept.talks.large_new = true } }
+
+// Threads that finish while nobody reads them
+
+/// A machine told something about its list.
+pub fn App.talks_told(mut s: App, host: str, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
+    match kind {
+        "snapshot" => s.fleet.kept.talks.all = true,
+        "thread.removed" => if v.bool_or("deleted", false)? { s.talks_gone(host, v.str_or("threadId", "")?) },
+        "thread.updated" | "thread.patched" => { let id = if kind == "thread.patched" { v.str_or("threadId", "")? } else { v.field("thread")?.str_or("id", "")? }; let _ = s.fleet.kept.talks.news.insert(id) },
+        _ => {},
+    }
+}
+
+/// Finds the threads that stopped working since the last time, and fetches those that are not read here. What a machine lists first is never fetched: at the start that is every thread.
+priv fn App.talks_idle(mut s: App) {
+    let here = s.machine_id()
+    if here.is_empty() || (!s.fleet.kept.talks.all && s.fleet.kept.talks.news.is_empty()) { return }
+    let all = std.mem.replace(mut s.fleet.kept.talks.all, false)
+    let news = std.mem.replace(mut s.fleet.kept.talks.news, Set.new())
+    let hosts = s.fleet.kept.talks.hosts.clone()
+    let idle: Vec<(i64, str)> = []
+    for t in s.threads {
+        if !all && !news.contains(t.id) { continue }
+        let shelf = t.shelf(s.now)
+        if shelf is .Hidden { continue }
+        let home = if t.host.is_empty() { here.clone() } else { t.host.clone() }
+        let key = thread_box_key(home, t.id)
+        let now = Ran { works: t.run_works(), run: t.woe.latest.clone(), done: t.finished > 0 }
+        // A run can start and finish between two looks.
+        let same = match s.fleet.kept.talks.seen.lookup(key) { .Some(was) => !was.works && now == was, .None => !now.done || !hosts.contains(home) }
+        if !now.works && !same && !(shelf is .Settled || shelf is .Snoozed) { idle.push((t.finished, key.clone())) }
+        s.fleet.kept.talks.seen.insert(key, now)
+        if !s.fleet.kept.talks.hosts.contains(home) { s.fleet.kept.talks.hosts.push(home) }
+    }
+    idle.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..std.num.min(idle.len(), TALKS_FETCH) { if idle[i].1 != s.kept_key() { let key = idle[i].1.clone(); s.talks_fetch(key) } }
+}
+
+/// Asks for the last part of a thread without following it: a machine keeps the agent of a followed thread loaded.
+priv fn App.talks_fetch(mut s: App, key: str) { let (home, _) = box_key_parts(key); s.dom.tell('J', "kept-page", "$key\n${if home == s.machine_id() { "" } else { home }}") }
+
+/// It came. One that is read by now keeps itself, one that works again is fetched when it stops, and one that is not listed any more is gone.
+priv fn App.talks_page(mut s: App, key: str, raw: str) {
+    let (home, id) = box_key_parts(key)
+    let open = s.kept_key() == key
+    if raw.len() > KEPT_ROOM && s.fleet.kept.talks.large == key { s.fleet.kept.talks.large = "" }
+    if raw.len() > KEPT_ROOM || !s.talks_mine(key) || s.thread_at_in(home, id) == std.u64.MAX || (open && s.fleet.kept.talks.large != key) { return }
+    let got = try { talks_page_read(key, raw)? } catch { std.json.Bad { .. } => .None }
+    let .Some(k) = got else { return }
+    s.talks_write(k, true)
+    if !open { s.kept_newer(k) }
+}
+
+priv fn talks_page_read(key: str, raw: str) -> Option<KeptThread> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    // A server that does not say where the thread goes on may have sent all of it.
+    if c.opt_field("hasMoreHistory")? is .None || !talk_is(c, key)? { return .None }
+    let runs = c.field("projection")?.field("runs")?
+    while runs.next_elem()? is .Some(r) { if one_of("preparing starting running", r.str_or("status", "")?) { return .None } }
+    let whole = "{\"kind\":\"snapshot\",${after_prefix(raw, "{")}"
+    let size = whole.len()
+    .Some(KeptThread { id: key.clone(), said: [move whole], size, seq: c.i64_or("snapshotSequence", 0)?, tail: "", log: c.str_or("eventLogId", "")?, wide: false, wrote: size, wrote_at: 0 })
+}

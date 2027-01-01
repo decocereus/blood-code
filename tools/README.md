@@ -5,6 +5,7 @@
 | `build.sh` | builds `dist/` |
 | `kept.mjs` | names what the program is made of, so that `build.sh` compiles only when some of it changed. A source folder outside `src/` has to be added there |
 | `stamp.mjs` | gives all files of a build one version in their address, so that a page open during an update never mixes two builds |
+| `office_get.mjs`, `office_assets.txt` | bring the engines and fonts of Office files to a build: from `.out/.office`, or the folder `OFFICE_CACHE` names, and what is missing from npm, checked against the list |
 | `split.mjs`, `start.txt` | cut the program in two, so that a visit first downloads only what it needs. `start.txt` lists the functions of the first part. After larger changes, empty it and write it again: `node tools/split.mjs <a WHOLE=1 build> --record`, then `--add` for what a real server showed |
 | `check-all.sh` | every static check: JavaScript syntax, bridge, lint, icons, stylesheet, types, and nothing new that is dead or may crash |
 | `new.mjs`, `new/` | what a branch adds and should not: dead code, events nobody sends, risky cuts in texts, tests that check nothing, unused JavaScript, copies. It looks at the merge base too, and only what is new fails |
@@ -24,6 +25,7 @@ These write files from T3 Code's source, and need a checkout of it. The first li
 | --- | --- |
 | `rich.ts`, `rich.src.ts` | `shell/comp_pen.js` |
 | `clip.ts`, `browser_stream.ts`, `device_stream.ts`, `device_view.ts` | the file of the same name in `shell/` |
+| `office.ts`, `office.open.ts`, `office.kit.ts` | `shell/office_*.js`, `shell/OFFICE-LICENSES`, `tools/office_assets.txt` |
 | `diagram/build.sh` | `shell/diagram.js`, `shell/diagram_math.js` |
 | `panel_assets.ts`, `marks.ts`, `emoji.ts` | styles, editor marks and emoji names |
 | `parts.ts`, `parts.*.js` | `src/parts*.blood`, from captured screens in `.lab/` |

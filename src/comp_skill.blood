@@ -1,0 +1,99 @@
+/// A skill picked after a colon: its instructions are read from its file and take the place of the word in the draft.
+namespace blood_code
+
+/// The file that is read. `key` is the message box it was picked for, `draft` and `before` what was written there, all of it and up to
+/// the caret, `cut` the word that goes, and `text` what goes in once it is known where the caret is now. `ask` names the request, so the
+/// answer to one that was given up is not taken for the next.
+@derive(Default)
+pub struct SkillText { on: bool, ask: str, key: str, draft: str, before: str, cut: str, since: i64, got: bool, text: str }
+
+priv const SKILL_WAITS: i64 = 15000
+priv const SKILL_MOST: u64 = 120000
+
+/// An agent names a skill it keeps in memory with an address (`acp://`, OpenCode's `skill://`).
+pub fn skill_has_file(path: str) -> bool {
+    let end = path.find("://") ?? return true
+    let scheme = low_ascii(path[0..end].clone())
+    if scheme.is_empty() || scheme.byte(0) < 'a' || scheme.byte(0) > 'z' { return true }
+    for i in 1..scheme.len() { let c = scheme.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-') { return true } }
+    false
+}
+
+/// One line of a text from `at`: where it ends and where the next begins.
+priv fn skill_line(t: str, at: u64) -> (u64, u64) {
+    let end = at
+    while end < t.len() && t.byte(end) != '\n' && t.byte(end) != '\r' { end += 1 }
+    let next = end
+    if next < t.len() { next += if t.byte(next) == '\r' && next + 1 < t.len() && t.byte(next + 1) == '\n' { 2 } else { 1 } }
+    (end, next)
+}
+
+/// A Markdown file without the YAML block at its start. One that is not closed is text.
+pub fn past_matter(t: str) -> str {
+    let from: u64 = if t.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let (end, next) = skill_line(t, from)
+    if some_of(t, from, end).trim_end() != "---" || !t[from..t.len()].starts_with("---") || next == end { return t.clone() }
+    while next < t.len() {
+        let (stop, after) = skill_line(t, next)
+        let line = some_of(t, next, stop).trim_end()
+        if line == "---" || line == "..." { return some_of(t, stop, t.len()) }
+        if after == stop { break }
+        next = after
+    }
+    t.clone()
+}
+
+/// What the file of a skill tells the agent, or nothing when it is missing, cut short or empty.
+pub fn skill_says(contents: str, there: bool, short: bool) -> str { if !there || short { "" } else { past_matter(contents).trim().clone() } }
+
+/// What is said of a message that is longer than an agent takes, "" for any other.
+pub fn prompt_long(text: str) -> str {
+    let n = utf16_len(text.trim())
+    if n <= SKILL_MOST { return "" }
+    let over = n - SKILL_MOST
+    "Prompt is ${commas(over.to_i64())} character${if over == 1 { "" } else { "s" }} over the ${commas(SKILL_MOST.to_i64())}-character limit. Shorten or split it before sending."
+}
+
+/// Whether the word in the draft waits for a skill's instructions.
+pub fn App.skill_reads(s: App) -> bool { s.comp.skill.on && s.comp.skill.key == s.box_here() }
+
+/// Reads the skill that was picked. The list stays open until the words are there.
+pub fn App.skill_read(mut s: App, name: str) {
+    if s.comp.skill.on { return }
+    let root = s.root()
+    if root.is_empty() { return }
+    let path = ""
+    for k in s.menus.fill.skills { if k.name == name { path = k.path.clone() } }
+    if path.is_empty() { return }
+    let before = s.menus.fill.before.clone()
+    s.comp.skill = SkillText { on: true, ask: "comp:skill:${s.fresh()}", key: s.box_here(), draft: s.draft.clone(), before: before, cut: s.menus.fill.cue.cut.clone(), since: s.now, got: false, text: "" }
+    let _ = s.ask(s.comp.skill.ask.clone(), "projects.readFile", "{\"cwd\":${quote(root)},\"relativePath\":${quote(path)}}")
+}
+
+pub fn App.skill_asked(s: App, kind: str) -> bool { s.comp.skill.on && s.comp.skill.ask == kind }
+
+/// The file came, or it did not when `text` is empty. Where the caret is now is asked before anything changes.
+pub fn App.skill_came(mut s: App, text: str) {
+    if !s.comp.skill.on || s.comp.skill.got { return }
+    s.comp.skill.got = true
+    s.comp.skill.text = text.clone()
+    if s.comp.skill.key != s.box_here() { s.comp.skill = SkillText.default(); return }
+    s.dom.tell('J', "skill-where", "")
+}
+
+/// The page says where the caret is: `alone` when nothing is selected, and the draft up to it. A draft that changed meanwhile is left as it is.
+pub fn App.skill_put(mut s: App, alone: bool, before: str) {
+    let k = std.mem.replace(mut s.comp.skill, SkillText.default())
+    if !k.on || !k.got || k.key != s.box_here() || k.draft != s.draft || !alone || k.before != before { return }
+    if k.text.is_empty() { s.work_tell("Couldn't insert skill instructions. Choose a complete, readable local skill file.", "error"); return }
+    let lead = k.before.len() - k.cut.len()
+    if !s.asking() {
+        let long = prompt_long("${some_of(k.draft, 0, lead)}${k.text}\n${some_of(k.draft, k.before.len(), k.draft.len())}")
+        if !long.is_empty() { s.work_tell(long, "error"); return }
+    }
+    if s.kit.layer == "menus:fill" { s.close_layer() }
+    s.dom.tell('J', "put", "{\"cut\":${quote(k.cut)},\"text\":${quote("${k.text}\n")},\"chip\":\"\"}")
+}
+
+/// A file that takes longer than fifteen seconds is given up.
+pub fn App.skill_step(mut s: App) { if s.comp.skill.on && !s.comp.skill.got && s.now - s.comp.skill.since > SKILL_WAITS { s.skill_came("") } }

@@ -1,0 +1,256 @@
+/// Tests of the actions, repositories and worktree commands of a project that has checkouts on two machines.
+namespace blood_code
+
+priv const PA_DEV: str = "{\"id\":\"dev\",\"name\":\"Dev\",\"command\":\"bun dev\",\"icon\":\"play\",\"runOnWorktreeCreate\":true}"
+
+/// The project Boat on the machine in use as `a` and on Attic as `b`, with its page open.
+priv fn pa_two() -> App {
+    let s = App.new()
+    s.machine = "Studio"
+    s.shell = 1
+    s.kit.page = "settings/projects"
+    s.pages.settings.data.insert("config", "{}")
+    s.machines.list = [Machine { id: "lab", label: "Studio", about: "", on: true, ours: true, off: false, relay: false }, Machine { id: "far", label: "Attic", about: "", on: false, ours: true, off: false, relay: false }]
+    s.projects = [Project { id: "a", title: "Boat", root: "/lab/boat", key: "repo:boat", ..Project.default() }]
+    let l = Tether.new("far", "Attic")
+    l.tie = .Up
+    l.projects = [Project { id: "b", title: "Boat", root: "/attic/boat", key: "repo:boat", ..Project.default() }]
+    s.fleet.links = [l]
+    s.pages.settings.data.insert("far:sets@far", "{}")
+    s.menus.acts.keys = "[]"
+    s.pages.settings.data.insert("keys@far", "[]")
+    s.scope_pick("a\trepo:boat")
+    let _ = drain(mut s)
+    s
+}
+
+/// The name of the change that the machine in use has yet to answer, and that of Attic.
+priv fn pa_own(s: App) -> str { for (_, w) in s.kit.asks.entries() { if w.starts_with("settings:did:act:") { return after_prefix(w, "settings:did:") } }; "" }
+priv fn pa_far(s: App) -> str { for (_, w) in s.fleet.links[0].asks.entries() { if w.starts_with("set:act:") { return after_prefix(w, "set:") } }; "" }
+
+priv fn pa_own_says(mut s: App, ok: bool, raw: str) { let name = pa_own(s); s.kit.asks = Map.new(); s.act_told(name, "own", ok, raw) }
+priv fn pa_far_says(mut s: App, ok: bool, raw: str) { let what = pa_far(s); s.fleet.links[0].asks = Map.new(); if ok { s.set_far(what, raw) } else { s.set_far_not(what, raw) } }
+
+priv fn pa_typed(mut s: App, name: str, command: str, keys: str) {
+    s.event("menu-home-act", "", "")
+    s.event("menus-act-name", "", name)
+    s.event("menus-act-command", "", command)
+    s.event("menus-act-keys", "", keys)
+    s.event("menus-act-save", "", "")
+}
+
+test "an action is added to every checkout, one machine after the other, with its shortcut" {
+    let s = pa_two()
+    pa_typed(mut s, "Run tests", "bun test", "mod+r")
+    let first = drain(mut s)
+    assert first.contains("server.updateSettings") && first.contains("\"a\":{\"defaultProjectScripts\"") && !first.contains("\"b\":{\"defaultProjectScripts\"")
+    pa_own_says(mut s, true, "{\"projectSettingsOverrides\":{\"a\":{\"defaultProjectScripts\":[{\"id\":\"run-tests\",\"name\":\"Run tests\",\"command\":\"bun test\",\"icon\":\"play\",\"runOnWorktreeCreate\":false}]}}}")
+    assert drain(mut s).contains("server.upsertKeybinding")
+    pa_own_says(mut s, true, "{\"keybindings\":[]}")
+    let second = drain(mut s)
+    assert second.contains("fleetSend") && second.contains("\"b\":{\"defaultProjectScripts\":[{\"id\":\"run-tests\"") && !second.contains("\"a\":{")
+    assert s.kit.layer == "menus:act" && s.act_holds()
+    pa_far_says(mut s, true, "{\"projectSettingsOverrides\":{\"b\":{\"defaultProjectScripts\":[{\"id\":\"run-tests\",\"name\":\"Run tests\",\"command\":\"bun test\",\"icon\":\"play\",\"runOnWorktreeCreate\":false}]}}}")
+    assert drain(mut s).contains("server.upsertKeybinding")
+    pa_far_says(mut s, true, "{\"keybindings\":[]}")
+    assert s.kit.layer.is_empty() && !s.act_busy()
+    s.pages.settings.at = true
+    assert s.v_actions().contains("Run tests")
+}
+
+test "an action that one machine refused is tried again under the name the first one gave it" {
+    let s = pa_two()
+    pa_typed(mut s, "Run tests", "bun test", "")
+    pa_own_says(mut s, true, "{\"projectSettingsOverrides\":{\"a\":{\"defaultProjectScripts\":[{\"id\":\"run-tests\",\"name\":\"Run tests\",\"command\":\"bun test\",\"icon\":\"play\",\"runOnWorktreeCreate\":false}]}}}")
+    pa_far_says(mut s, false, "Disk full")
+    assert s.pages.work.said == "Failed to save project actions" && s.menus.acts.wrong == "Disk full" && s.kit.layer == "menus:act"
+    let _ = drain(mut s)
+    s.event("menus-act-save", "", "")
+    let again = drain(mut s)
+    assert again.contains("\"run-tests\"") && !again.contains("run-tests-2") && (again.split("\"run-tests\"")).len() == 2
+}
+
+test "checkouts with different actions are not shown as one list" {
+    let s = pa_two()
+    s.pages.settings.vals.insert("s:projectSettingsOverrides", "{\"a\":{\"defaultProjectScripts\":[$PA_DEV]}}")
+    assert s.v_actions().contains("Different actions across checkouts") && !s.v_actions().contains("bun dev")
+    s.pages.settings.data.insert("across:on", "own")
+    assert !s.v_actions().contains("Different actions") && s.v_actions().contains("bun dev")
+}
+
+test "only one action runs on a new worktree" {
+    let had: Vec<Act> = [Act { id: "dev", name: "Dev", command: "bun dev", setup: true, ..blank_act() }]
+    let r = ActRun { act: Act { id: "up", name: "Up", command: "bun i", setup: true, ..blank_act() }, how: "save", fresh: true, ..ActRun.new() }
+    let out = json_each(acts_with(had, r))
+    assert out.len() == 2 && json_text(out[0].1, "runOnWorktreeCreate") == "false" && json_text(out[1].1, "runOnWorktreeCreate") == "true"
+    let gone = ActRun { act: had[0].clone(), how: "gone", ..ActRun.new() }
+    assert acts_with(had, gone) == "[]"
+}
+
+fn pa_rule(key: str) -> str { "{\"command\":\"script.dev.run\",\"shortcut\":{\"key\":\"$key\",\"modKey\":true}}" }
+
+test "a shortcut takes the place of the one before it" {
+    let table = "[${pa_rule("a")},${pa_rule("b")}]"
+    assert key_steps("[]", "dev", "").is_empty()
+    let steps = key_steps(table, "dev", "mod+c")
+    assert steps.len() == 2 && steps[0].0 == "server.removeKeybinding" && json_text(steps[0].1, "key") == "mod+a"
+    assert steps[1].0 == "server.upsertKeybinding" && json_text(steps[1].1, "replace.key") == "mod+b"
+    assert key_steps(table, "dev", "").len() == 2
+}
+
+test "the repositories and worktree commands of another machine are read and changed there" {
+    let s = pa_two()
+    s.home_needs()
+    let asked = [w.clone() for (_, w) in s.fleet.links[0].asks.entries()]
+    assert asked.contains("set:part:got:repos:b\tfar") && asked.contains("set:part:got:layout:b\tfar")
+    s.fleet.links[0].asks = Map.new()
+    s.set_far("part:got:repos:b\tfar", "{\"folders\":[{\"path\":\"/attic/tools\",\"name\":\"Tools\"}]}")
+    s.set_far("part:got:layout:b\tfar", "{\"commands\":[{\"kind\":\"create\",\"command\":\"just make\",\"approved\":false}]}")
+    assert s.v_projects().contains("/attic/tools") && s.v_projects().contains("just make")
+    let _ = drain(mut s)
+    s.event("home-untrack", "far\tb\t/attic/tools", "")
+    let gone = drain(mut s)
+    assert gone.contains("fleetSend") && gone.contains("untrackFolders") && s.kit.asks.entries().all({ e => !e.1.contains("folder") })
+    s.set_far_not("part:did:folder:b\tfar", "Read only")
+    assert s.pages.work.said == "Failed to remove folder"
+    s.event("home-approve", "far\tb\tcreate\ttrue", "")
+    let yes = drain(mut s)
+    assert yes.contains("workspace.approveLayoutCommands") && yes.contains("just make") && yes.contains("fleetSend")
+    // The answer makes the page read it again.
+    s.set_far("part:did:approve:b\tfar", "null")
+    assert !s.pages.settings.asked.contains("layout@far:b")
+}
+
+test "what another machine told is let go with the page, and asked again when it is back" {
+    let s = pa_two()
+    s.part_need("far", "repos", "b", "workspace.listFolders", "{}")
+    s.set_far("part:got:repos:b\tfar", "{\"folders\":[]}")
+    s.part_forget("far", false)
+    assert !s.pages.settings.asked.contains("repos@far:b") && !s.set_data("repos@far:b").is_empty()
+    s.across_quiet()
+    assert s.set_data("repos@far:b").is_empty()
+}
+
+test "a folder whose name ends in a space is not added, one typed with a space after it is" {
+    assert !folder_blank("/lab/new ") && folder_blank("/lab/new /") && !folder_blank("/lab/new/") && !folder_blank("")
+}
+
+priv fn pa_pull() -> App fails { std.json.Bad } {
+    let s = pa_two()
+    s.kit.page = "pull-requests"
+    s.pages.work.one.project = "a"
+    s.pages.work.one.d = .Some(pw_detail("github")?)
+    s
+}
+
+test "a pull request offers every machine that has its repository, its own first" {
+    let s = pa_pull()?
+    assert [p.host.clone() for p in s.one_places()] == ["", "far"]
+    s.event("work-on", "far\tb", "")
+    let to = s.one_place() ?? Project.default()
+    assert to.id == "b" && to.root == "/attic/boat"
+    assert s.v_places(false).contains("Attic") && s.one_lets() == (true, true)
+}
+
+test "a checkout never starts on another machine than the chosen one" {
+    let s = pa_pull()?
+    s.event("work-on", "far\tb", "")
+    let _ = drain(mut s)
+    s.fleet.links[0].tie = .Off
+    assert s.one_place() is .None && s.one_lets() == (false, false)
+    for what in ["worktree", "local", "ask"] {
+        s.event("work-start", what, "")
+        let sent = drain(mut s)
+        assert !sent.contains("git.preparePullRequestThread") && s.pages.work.trip is .None && s.kit.page == "pull-requests"
+    }
+    assert s.pages.work.said.starts_with("Could not open a thread")
+    // It stays the chosen one, and the first can be taken instead, also when the project is gone from there.
+    assert [p.host.clone() for p in s.one_places()] == ["", "far"]
+    s.fleet.links[0].projects = []
+    assert s.one_place() is .None && [p.host.clone() for p in s.one_places()] == [""]
+    s.event("work-on", "\ta", "")
+    assert (s.one_place() ?? Project.default()).id == "a"
+    s.event("work-start", "local", "")
+    let own = drain(mut s)
+    assert own.contains("git.preparePullRequestThread") && own.contains("/lab/boat")
+}
+
+test "a picture is looked for in the checkout that gets it" {
+    let s = pa_two()
+    s.pages.settings.data.insert("across:on", "far")
+    s.event("menu-set-project-file", "", "")
+    s.pages.settings.at = true
+    assert (s.home_pick() ?? Project.default()).root == "/attic/boat"
+    s.home_needs()
+    let asked = [w.clone() for (_, w) in s.fleet.links[0].asks.entries()]
+    assert asked.contains("set:part:got:pics:b:\tfar") && s.kit.asks.entries().all({ e => !e.1.contains("pics:") })
+    let _ = drain(mut s)
+    s.event("home-pic", "logo.png", "")
+    let sent = drain(mut s)
+    assert sent.contains("fleetSend") && sent.contains("\"projectId\":\"b\"") && !sent.contains("\"projectId\":\"a\"")
+}
+
+/// How often `what` was sent to the machine in use and to Attic.
+priv fn pa_sent(s: App, what: str) -> (u64, u64) {
+    let (own, far) = (0u64, 0u64)
+    for (_, w) in s.kit.asks.entries() { if w.ends_with("project:$what") { own += 1 } }
+    for (_, w) in s.fleet.links[0].asks.entries() { if w == "home:$what" { far += 1 } }
+    (own, far)
+}
+
+test "a new name goes to the checkouts the page shows, compared with theirs" {
+    let s = pa_two()
+    s.projects[0].title = "Ship"
+    s.pages.settings.data.insert("across:on", "far")
+    s.event("set-text", "project:name", "Boat")
+    assert pa_sent(s, "name") == (0, 0)
+    // The name of the checkout that is not shown is a new one here.
+    s.event("set-text", "project:name", "Ship")
+    assert pa_sent(s, "name") == (0, 1)
+    // With both shown, one that has another name is enough.
+    let both = pa_two()
+    both.fleet.links[0].projects[0].title = "Ship"
+    both.event("set-text", "project:name", "Boat")
+    assert pa_sent(both, "name") == (1, 1)
+}
+
+test "pin and archive turn what the page shows, for every checkout" {
+    let s = pa_two()
+    s.projects[0].pinned = true
+    s.projects[0].archived = true
+    s.pages.settings.data.insert("across:on", "far")
+    s.pages.settings.at = true
+    assert s.v_projects().contains(">Archive<")
+    s.event("set-project-pin", "", "")
+    assert pa_sent(s, "pin") == (1, 1) && s.projects[0].pinned && s.fleet.links[0].projects[0].pinned
+    let _ = drain(mut s)
+    s.event("set-project-archive", "", "")
+    let sent = drain(mut s)
+    assert pa_sent(s, "archive") == (1, 1) && !sent.contains("archived\":false") && !sent.contains("archived\\\":false")
+}
+
+test "pin and archive send nothing while a checkout that is not shown cannot take them" {
+    for shut in [true, false] {
+        let s = pa_two()
+        s.pages.settings.data.insert("across:on", "own")
+        if shut { s.fleet.links[0].tie = .Off } else { s.update.places = [UpPlace { id: "far", agents: "[]", env: "{}", goes_on: false, denied: "", nightly: true, org: "", may: ",orchestration:read,", stage: "", aim: "", since: 0, why: "", back: 0, token: "", kept: false, wire: "", cwd: "", refused: "" }] }
+        s.pages.settings.at = true
+        assert !s.v_projects().contains("set-project-pin") && !s.v_projects().contains("set-project-archive") && s.v_projects().contains("project:name")
+        s.event("set-project-pin", "", "")
+        assert pa_sent(s, "pin") == (0, 0) && !s.projects[0].pinned && s.pages.work.said == "Failed to pin project"
+        s.event("set-project-archive", "", "")
+        assert pa_sent(s, "archive") == (0, 0) && s.pages.work.said == "Failed to archive project"
+    }
+}
+
+test "a change of a project that was refused says which one" {
+    let s = pa_two()
+    s.refused_say("project:name", "Nope.")
+    assert s.pages.work.said.contains("Failed to rename project") && s.pages.work.said_more == "Nope."
+    s.projects[0].pinned = true
+    s.fleet.links[0].projects[0].pinned = true
+    s.refused_say("project:pin", "Nope.")
+    assert s.pages.work.said.contains("Failed to unpin project")
+    s.refused_say("project:archive", "Nope.")
+    assert s.pages.work.said.contains("Failed to archive project")
+}

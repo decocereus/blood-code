@@ -23,7 +23,7 @@ const read = async () => { const n = kept, all = { ...await stored() }; if (brid
 // An answer waits until the paint that asked is over: the painter cannot be entered twice.
 const answer = (...all) => setTimeout(() => app.event(...all))
 export const write = change => { queued.push(change); const done = () => { const i = queued.indexOf(change); if (i >= 0) { queued.splice(i, 1); kept++ } }; const now = last.then(async () => { try { const all = { ...await bridge?.getClientSettings?.() ?? parse(localStorage.getItem(KEY)), ...change }; if (bridge?.setClientSettings) await bridge.setClientSettings(all); localStorage.setItem(KEY, JSON.stringify(all)); done(); app.event('menus-settings', '', JSON.stringify(fresh(all))); await dress() } finally { done() } }); last = now.catch(() => { }); return now }
-const unsaved = e => app.event('say', '', `That could not be saved on this device: ${e.message ?? e}`)
+const unsaved = e => app.event('say', 'error', `That could not be saved on this device\n${e.message ?? e}`)
 // A new look starts from a bare page, so nothing of the old one stays.
 const bare = () => { const d = document.documentElement; for (const k of [...d.style]) if (k.startsWith('--app-theme-')) d.style.removeProperty(k); d.style.removeProperty('background-color'); document.body.style.backgroundColor = ''; d.removeAttribute('data-theme-id'); d.removeAttribute('data-theme-selected'); document.adoptedStyleSheets[0]?.replaceSync('') }
 // Fonts, as T3's appearanceFonts.ts sets them.
@@ -63,7 +63,7 @@ Object.assign(extra, {
       return changeLook(() => dress(true))
     }
     if (Object.keys(all).some(k => /^@(look|bloodPalette|theme|mode|follow|halves|themes|published)$/.test(k))) bare()
-    if (Object.keys(rest).length) write(rest).catch(unsaved); else dress()
+    if (Object.keys(rest).length) write(rest).catch(e => app.event('set-unsaved', Object.keys(rest).join(' '), `${e.message ?? e}`)); else dress()
   },
   'set-clear': () => { const e = input(); if (e) { e.value = ''; e.focus() } },
   // Settings took the place of `from`: the focus goes in with the reader, or to the row of the page they come back from.
@@ -228,7 +228,6 @@ new MutationObserver(() => { const lead = find('[data-r=layer] [data-first]'), d
   if (!d) { const from = opener; if ((page() || led) && from && from !== document.body) setTimeout(() => { if (from.isConnected && (page() || led) && !layer()) from.focus({ preventScroll: true }) }) }
   if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('[data-first]'), ...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true })
 for (const [on, name] of [['focusin', 'set-key-hear'], ['focusout', 'set-key-quiet']]) document.addEventListener(on, e => { const id = e.target.dataset?.record; if (id !== undefined && (on === 'focusout' || !e.target.hasAttribute('data-set-record'))) answer(name, id) })
-const tellMac = () => app.event('set-mac', mac ? 'yes' : 'no', /linux/i.test(navigator.platform) ? 'linux' : '')
-read(); fonts(); tellMac(); hello.push(read, tellMac)
+read(); fonts(); hello.push(read)
 // Another tab, or T3 Code itself at this address, changed something.
 addEventListener('storage', e => { if (e.key === KEY || Object.values(OWN).includes(e.key)) { read(); dress() } })

@@ -1,0 +1,212 @@
+/// What a right click on threads that are picked in the sidebar offers, and how it is done to all of them: each on its machine, with one question
+/// and one notice for all. Which ones are picked is in src/menus_picks.blood. Upstream: handleMultiSelectContextMenu in Sidebar.tsx
+namespace blood_code
+
+/// Snoozes that were sent together. `waits` is how many have no answer yet.
+pub struct NapBatch { n: u64, waits: u64, worked: u64, bad: u64, why: str }
+
+/// `who` are the rows an open question is about, and `rest` those to be deleted after `now`, one after another: each with its machine, see `App.row_key`.
+/// `far` says that `now` is on another machine, `gone` are those of this one that were deleted, and `why` is the first refusal.
+pub struct Bulk { who: Vec<str>, batches: Vec<NapBatch>, made: u64, rest: Vec<str>, now: str, far: bool, gone: Vec<str>, why: str, failed: bool }
+
+pub fn Bulk.new() -> Bulk { Bulk { who: [], batches: [], made: 0, rest: [], now: "", far: false, gone: [], why: "", failed: false } }
+
+/// How an answer finds its way back, in place of the title of a notice.
+pub const SNOOZE_MANY: str = "many:snooze:"
+pub const DELETE_MANY: str = "many:delete:"
+
+priv fn App.bulk_of(s: App, who: Vec<str>) -> Vec<Thread> { let out: Vec<Thread> = []; for id in who { let i = s.thread_at(id); if i != std.u64.MAX { out.push(s.threads[i].clone()) } }; out }
+
+priv fn App.bulk_may(s: App, list: Vec<Thread>) -> bool { list.all { t => s.may_change(t.host) } }
+
+/// Groups of lines, each with a line above it but the first.
+priv fn in_parts(parts: Vec<Vec<Entry>>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for p in parts { for i in 0..p.len() { let e = p[i].clone(); if i == 0 && !out.is_empty() { e.line = true }; out.push(e) } }
+    out
+}
+
+pub fn App.picks_menu(s: App) -> Vec<Entry> {
+    let all = s.bulk_of(s.picks_there())
+    let n = all.len()
+    if n == 0 { return [] }
+    let may = s.bulk_may(all)
+    let first: Vec<Entry> = []
+    let pinned = [t.clone() for t in all if t.pinned]
+    if !pinned.is_empty() { let e = entry("picks-unpin", "Unpin (${pinned.len()})", ""); e.off = !s.bulk_may(pinned); first.push(e) }
+    if (all.all { t => t.can_nap(s.now) }) {
+        let nap = entry("picks-snooze", "Snooze ($n)", "")
+        for w in s.wakes_here(s.menus.naps) { nap.kids.push(entry("picks-snooze:${w.id}", w.label, w.when)) }
+        let own = entry("picks-snooze:custom", "Custom…", "")
+        own.line = !nap.kids.is_empty()
+        nap.kids.push(own)
+        if !may { nap.off = true; for e in mut nap.kids { e.off = true } }
+        first.push(nap)
+    }
+    let open = [t.clone() for t in all if !t.settled]
+    let settle = entry("picks-settle", "Settle (${open.len()})", "")
+    settle.off = open.is_empty() || !s.bulk_may(open)
+    first.push(settle)
+    let unread = [t.id.clone() for t in all if t.can_unread()].len()
+    if unread > 0 { first.push(entry("picks-unread", "Mark unread ($unread)", "")) }
+    let names = [t.clone() for t in all if !t.titling]
+    let again = entry("picks-retitle", if names.is_empty() { "Regenerating… ($n)" } else { "Regenerate titles (${names.len()})" }, "")
+    again.off = names.is_empty() || !s.bulk_may(names)
+    let second: Vec<Entry> = [again]
+    if s.menus.grouping {
+        let some = all.any { t => !t.group.is_empty() }
+        let groups = groups_for(s.threads, s.join_mine(s.picks_there()))
+        let to = if groups.is_empty() { entry("picks-group", if some { "Move to group…" } else { "Add to group…" }, "") } else {
+            let e = entry("picks-groups", if some { "Move to group" } else { "Add to group" }, "")
+            for k in groups { let g = entry("picks-group:${s.threads[k].group}", s.threads[k].group_name, ""); g.off = !may; e.kids.push(g) }
+            let new = entry("picks-group", "New group…", "")
+            new.line = true
+            new.off = !may
+            e.kids.push(new)
+            e
+        }
+        to.off = !may
+        second.push(to)
+        if some { let out = entry("picks-out", "Remove from group", ""); out.off = !may; second.push(out) }
+    }
+    let gone = entry("picks-delete", "Delete ($n)", "")
+    gone.danger = true
+    gone.off = !may
+    in_parts([first, second, [gone]])
+}
+
+/// True when it was one of these.
+pub fn App.picks_do(mut s: App, what: str, id: str) -> bool {
+    if !what.starts_with("picks-") { return false }
+    let who = s.picks_there()
+    let all = s.bulk_of(who)
+    let on = match what { "picks-unpin" => [t.clone() for t in all if t.pinned], "picks-retitle" => [t.clone() for t in all if !t.titling], "picks-settle" => [t.clone() for t in all if !t.settled], _ => all.clone() }
+    if on.is_empty() { return true }
+    if what != "picks-unread" && !s.bulk_checks(on) { return true }
+    let ids = [t.id.clone() for t in on]
+    if what.starts_with("picks-snooze:") {
+        let pick = what[13..what.len()].clone()
+        if pick == "custom" { s.menus.grp.many = [s.row_key(t) for t in ids]; s.open_custom(id); return true }
+        if pick == "indefinite" { s.bulk_nap(ids, FOREVER); return true }
+        for w in s.wakes_here(s.menus.naps) { if w.id == pick { s.bulk_nap(ids, iso(w.at)); return true } }
+        s.say("That snooze time has passed. Choose another time.")
+        return true
+    }
+    if what.starts_with("picks-group:") {
+        let to = s.group_now(what[12..what.len()], "")
+        s.picks_off()
+        if to.is_empty() { return true }
+        let moves: Vec<(str, str)> = []
+        for t in on { if t.group != what[12..what.len()] { moves.push((t.id.clone(), s.group_was(t.id))) } }
+        s.group_try(moves, to, "")
+        return true
+    }
+    match what {
+        "picks-unpin" => {
+            s.picks_off()
+            if ids.len() == 1 { if !s.live_unpin_asks(ids[0]) { s.command("thread.unpin", ids[0], "") } }
+            else if s.pages.settings.live.unpin_asks { s.menus.bulk.who = [s.row_key(t) for t in ids]; s.show_layer("menus:unpin-many", id); s.menus.focus = "@first" }
+            else { for t in ids { s.command("thread.unpin", t, "") } }
+        },
+        "picks-settle" => { s.picks_off(); for t in ids { s.command("thread.settle", t, "") } },
+        "picks-unread" => { s.picks_off(); for t in on { if t.can_unread() { s.command("thread.mark-unread", t.id, "") } } },
+        "picks-retitle" => { s.picks_off(); s.retitle(ids) },
+        "picks-group" => s.join_open(id, true),
+        "picks-out" => {
+            s.picks_off()
+            let moves: Vec<(str, str)> = []
+            for t in on { if !t.group.is_empty() { moves.push((t.id.clone(), s.group_was(t.id))) } }
+            if !moves.is_empty() { s.group_try(moves, "null", "") }
+        },
+        "picks-delete" => { let who = [s.row_key(t) for t in ids]; if s.menus.ask_delete { s.menus.bulk.who = who; s.show_layer("menus:delete-many", id); s.menus.focus = "@first" } else { s.bulk_delete(who) } },
+        _ => {},
+    }
+    true
+}
+
+/// Says so when the sign-in may not change one of them.
+priv fn App.bulk_checks(mut s: App, list: Vec<Thread>) -> bool {
+    if s.bulk_may(list) { return true }
+    s.work_tell("Thread action unavailable\nThis connection cannot change one or more selected threads.", "error")
+    false
+}
+
+/// The question that is open was answered with yes.
+pub fn App.bulk_sure(mut s: App, layer: str) {
+    let who = std.mem.replace(mut s.menus.bulk.who, [])
+    s.menus_close()
+    let there = s.rows_still(who)
+    if layer == "menus:delete-many" { if s.bulk_checks(s.bulk_of(there)) { s.bulk_delete(who) }; return }
+    for t in there { s.command("thread.unpin", t, "") }
+}
+
+pub fn App.v_bulk_ask(s: App, layer: str) -> str {
+    let n = s.menus.bulk.who.len()
+    if layer == "menus:unpin-many" { return v_ask("Unpin $n threads?", "This will move these threads out of your pinned section.", "Confirm", "menus-sure", "", false) }
+    "<div>${p_menus_back()}${p_menus_confirm("Delete ${plural(n, "thread")}?", "This permanently clears conversation history for these threads.")}</div>"
+}
+
+// Snoozing many
+
+/// Puts all of them to sleep, and says once how many could not.
+pub fn App.bulk_nap(mut s: App, who: Vec<str>, until: str) {
+    if who.is_empty() || !s.bulk_checks(s.bulk_of(who)) { return }
+    s.picks_off()
+    s.menus.bulk.made += 1
+    let n = s.menus.bulk.made
+    s.menus.bulk.batches.push(NapBatch { n, waits: who.len(), worked: 0, bad: 0, why: "" })
+    for t in who {
+        s.menus.undo.doing = "$SNOOZE_MANY$n"
+        s.command("thread.snooze", t, ",\"snoozedUntil\":${quote(until)}")
+        s.menus.undo.doing = ""
+    }
+}
+
+/// One of them was answered.
+pub fn App.bulk_napped(mut s: App, batch: str, ok: bool, why: str) {
+    let k = s.menus.bulk.batches.find_index({ b => "${b.n}" == batch }) ?? return
+    if ok { s.menus.bulk.batches[k].worked += 1 } else { s.menus.bulk.batches[k].bad += 1; if s.menus.bulk.batches[k].why.is_empty() { s.menus.bulk.batches[k].why = why.clone() } }
+    s.menus.bulk.batches[k].waits -= 1
+    if s.menus.bulk.batches[k].waits > 0 { return }
+    let b = s.menus.bulk.batches.remove(k) ?? return
+    if b.bad > 0 { s.work_tell("${if b.worked > 0 { "Failed to snooze ${plural(b.bad, "thread")}" } else { "Failed to snooze threads" }}\n${b.why}", "error") }
+}
+
+// Deleting many
+
+/// One after another: what is asked about the worktree of one depends on those that are gone already.
+pub fn App.bulk_delete(mut s: App, who: Vec<str>) {
+    let idle = s.menus.bulk.now.is_empty()
+    for t in who { if !s.menus.bulk.rest.contains(t) && (idle || s.row_key(s.menus.bulk.now) != t) { s.menus.bulk.rest.push(t.clone()) } }
+    if idle { s.menus.bulk.failed = false; s.menus.bulk.why = ""; s.bulk_next() }
+}
+
+priv fn App.bulk_next(mut s: App) {
+    s.menus.bulk.now = ""
+    while !s.menus.bulk.rest.is_empty() {
+        let key = s.menus.bulk.rest.remove(0) ?? break
+        let there = s.rows_still([key.clone()])
+        // It is gone, or its id is now a thread of another machine, which nobody asked to delete.
+        if there.is_empty() { let (_, id) = box_key_parts(key); if s.thread_at(id) == std.u64.MAX { s.pick_drop(id) }; continue }
+        let id = there[0].clone()
+        s.menus.bulk.now = id.clone()
+        s.menus.bulk.far = !s.host_of(id).is_empty()
+        s.tree_delete(id)
+        return
+    }
+    if s.menus.bulk.failed { s.work_tell("Failed to delete threads\n${if s.menus.bulk.why.is_empty() { "An error occurred." } else { s.menus.bulk.why.clone() }}", "error") }
+    s.menus.bulk.failed = false
+    s.menus.bulk.gone = []
+    s.menus.bulk.why = ""
+}
+
+/// The deletion of `id` ended, with why it did not work. False when it was none of these.
+pub fn App.bulk_gone(mut s: App, id: str, ok: bool, why: str) -> bool {
+    if id.is_empty() || s.menus.bulk.now != id { return false }
+    if ok { if !s.menus.bulk.far { s.menus.bulk.gone.push(id.clone()) }; s.pick_drop(id) } else if !s.menus.bulk.failed { s.menus.bulk.failed = true; s.menus.bulk.why = why.clone() }
+    s.bulk_next()
+    true
+}
+
+/// The reader left it: the others stay.
+pub fn App.bulk_stop(mut s: App, id: str) { if !id.is_empty() && s.menus.bulk.now == id { s.menus.bulk.rest = []; s.bulk_next() } }

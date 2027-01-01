@@ -7,15 +7,17 @@ if (bridge) app.event('desk-on')
 
 // The machine that is this computer: the app starts a server of its own, or knows the id of the one that runs here.
 let near = ''
-const seek = async () => { const env = await bridge.getHostEnvironmentId?.().catch(() => null) ?? '', all = await machines(), m = all.find(m => m.local) ?? all.find(m => m.id === env); near = m?.id ?? ''; app.event('desk-near', near, env) }
+const seek = async () => { const env = await bridge.getHostEnvironmentId?.().catch(() => null) ?? '', all = await machines(), m = all.find(m => m.local && m.primary !== false) ?? all.find(m => m.id === env); near = m?.id ?? ''; app.event('desk-near', near, env) }
 if (bridge) { hello.push(() => quiet(seek())); quiet(seek()); let n = 0; const wait = setInterval(() => { if (near || ++n > 24) clearInterval(wait); else quiet(seek()) }, 5000) }
 
 // The menu. A paste as text comes in as a paste right after; T3 Code takes only its words, whatever else was copied.
 let plain = 0
+/** Whether the paste that is under way was asked for as text. */
+export let asText = false
 on('onMenuAction', a => { if (a === 'paste-as-text') { plain = Date.now() + 1000; extra['paste-plain']?.(); quiet(bridge.pasteAsText?.()) } else app.event('desk-menu', a) })
 addEventListener('keydown', e => { if (e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey && e.code === 'KeyV') plain = Date.now() + 1000 }, true)
 addEventListener('paste', e => {
-  const armed = Date.now() <= plain; plain = 0; const t = e.clipboardData?.getData('text/plain'), box = e.target.closest?.('[data-input=draft]')
+  const armed = asText = e.asText ?? Date.now() <= plain; plain = 0; const t = e.clipboardData?.getData('text/plain'), box = e.target.closest?.('[data-input=draft]')
   if (!armed || !t || !box || !e.clipboardData.files.length) return; e.preventDefault(); e.stopPropagation(); if (box.pen) box.pen.paste(t); else document.execCommand('insertText', false, t)
 }, true)
 
@@ -73,8 +75,11 @@ if (/mac/i.test(navigator.platform)) {
 }
 
 // Folders held over the sidebar become projects; on the message box they become links to them. Files go on to menus.js.
-const has = e => e.dataTransfer?.types.includes('Files'), side = e => e.target.closest?.('[data-slot=sidebar-container]'), path = f => { try { return bridge?.getPathForFile?.(f) ?? '' } catch { return '' } }
-const sort = d => { const files = [], folders = []; for (const i of d.items) { if (i.kind !== 'file') continue; const f = i.getAsFile(); if (f) (i.webkitGetAsEntry?.()?.isDirectory ? folders : files).push(f) } return { files, folders } }
+const has = e => e.dataTransfer?.types.includes('Files'), side = e => e.target.closest?.('[data-slot=sidebar-container]')
+/** Where a file lies, as far as the app says so. */
+export const path = f => { try { return bridge?.getPathForFile?.(f) ?? '' } catch { return '' } }
+/** What is dropped or pasted. `late` counts pictures that are not there yet. */
+export const sort = d => { const files = [], folders = []; let late = 0; for (const i of d.items) { if (i.kind !== 'file') continue; const f = i.getAsFile(); if (f) (i.webkitGetAsEntry?.()?.isDirectory ? folders : files).push(f); else if (/^image\//i.test(i.type)) late++ } return { files, folders, late } }
 let over = false
 const mark = e => { const s = e && side(e); if (!!s === over) return; over = !!s; const r = s?.getBoundingClientRect(); app.event('desk-over', '', r ? [r.x, r.y, r.width, r.height].map(Math.round).join(' ') : '') }
 for (const k of ['dragenter', 'dragover']) addEventListener(k, e => { if (!has(e)) return; mark(e); if (side(e)) { e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = 'copy' } }, true)
@@ -120,9 +125,10 @@ const pick = async from => { try { return await bridge.pickFolder(from ? { initi
 Object.assign(extra, {
   'desk-ready': v => { quiet(bridge?.appActivation?.setReady?.(v.includes('folders'))); quiet(bridge?.webLinks?.setReady?.(v.includes('links'))) },
   'desk-answer': v => quiet(bridge?.appActivation?.complete?.(JSON.parse(v))),
+  'link-read': v => queueMicrotask(() => link(v)),
   'desk-wake': () => queueMicrotask(() => app.event('desk-wake')),
   'desk-pick': async v => { const p = await pick(v); if (p) app.event('desk-picked', '', p) },
-  'desk-pick-put': async v => { const p = await pick(v); if (p) app.event('desk-put', '', p + '\n') },
+  'desk-pick-put': async v => { const { key, from } = JSON.parse(v), p = await pick(from); if (p) app.event('desk-put', key, p + '\n'); app.event('comp-prep-off', key) },
   'desk-drag': v => { dragged = v },
 })
 

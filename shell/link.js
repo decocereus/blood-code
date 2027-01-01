@@ -167,7 +167,14 @@ async function renew(id, http, token) {
 const PAIRS = 'blood:pairs', native = () => window.webkit?.messageHandlers?.blood
 export const pairs = () => { try { return JSON.parse(localStorage.getItem(PAIRS)) ?? [] } catch { return [] } }, keepPairs = list => localStorage.setItem(PAIRS, JSON.stringify(list))
 // The list of machines T3 Code keeps on this device, or nothing outside its desktop app.
-export const catalog = async () => { try { return JSON.parse(await bridge()?.getConnectionCatalog?.() ?? 'null') } catch { return null } }, keepCatalog = c => bridge().setConnectionCatalog(JSON.stringify(c))
+// `listed` fails when the list could not be read, which is not the same as having none. Whoever writes it back starts from that one; what only shows it takes the last that was read.
+// The app also gives nothing while it cannot open its safe. So nothing where machines were before is a list that could not be read, also after a new start (`none`).
+const HELD = 'blood:listed'; let lastList = 'null'
+const heard = said => { lastList = said; if (JSON.parse(said)?.targets?.length) localStorage.setItem(HELD, '1'); else localStorage.removeItem(HELD) }
+export const listed = async () => { const said = await bridge()?.getConnectionCatalog?.(); if (said?.trim()) { heard(said); return JSON.parse(said) } if (localStorage.getItem(HELD)) throw Object.assign(Error('Desktop secure storage is unavailable in this system context.'), { none: true }); return null }
+// The same for a change of one machine: one that is only in Blood Code's own list does not need the app's.
+export const listedFor = id => listed().catch(e => { if (e.none && pairs().some(p => p.id === id)) return null; throw e })
+export const catalog = () => listed().catch(() => null), lastRead = () => listed().catch(() => JSON.parse(lastList)), keepCatalog = async c => { const said = JSON.stringify(c), ok = await bridge().setConnectionCatalog(said); if (ok !== false) heard(said); return ok }
 const origin = u => { try { return new URL(u).origin } catch { return '' } }
 // What an address is called in src/places.blood: T3 Code's own name for it.
 export const routeId = t => t._tag === 'RelayConnectionTarget' ? 'relay' : t.connectionId, pairId = p => `bearer:${p.id}:${origin(p.http)}`
@@ -237,12 +244,15 @@ const first = (id, list, none) => new Promise((ok, no) => {
     way.go().then(v => { refused.delete(key); clearTimeout(wait); n = ways.length; if (!done) { done = true; used.set(id, way.id) } ok(v) }, e => { if (e.why?.status === 401 || (e.why?.kind === 'authentication' && ways.length > 1)) refused.add(key); open--; last = e; if (e.why?.kind === 'session') unsigned.add(() => { if (done || !open) return; ways.splice(n, 0, way); next() }); next() }) }
   next()
 })
+// `part` when one of the places they are read from gave no answer, `read` when the app's list did.
 export async function machines() {
   const known = await theirs(), ids = new Set(known.map(m => m.id)), all = [...known, ...paired().filter(p => !ids.has(p.id))]
-  for (const m of all) { m.off ??= off().includes(m.id); const open = m.socket; m.socket = async () => { const to = await open(); homes.set(m.id, to); return to } } return all
+  for (const m of all) { m.off ??= off().includes(m.id); const open = m.socket; m.socket = async () => { const to = await open(); homes.set(m.id, to); return to } } all.part = !!known.part; all.read = !!known.read; return all
 }
+// Whether a machine that was here is gone: what it is read from was read, and does not name it. One that is only missing from a list that is not whole was not removed.
+export const lost = (all, m) => !all.some(x => x.id === m.id) && (m.ours ? true : m.ways ? !!all.read : !(all.part || all.early || coming()))
 // The T3 server that serves this page, signed in to with the browser's own session as T3 Code's page is: a cookie, so nothing is kept here.
-let serving
+let serving, unheard = false
 // The app keeps this token and renews it before it ends, so it is asked for every time. One that was taken back is told to the app, which then gets another.
 const localBearer = async http => {
   const b = bridge(); if (!b?.getLocalEnvironmentBearerToken) return null
@@ -253,31 +263,41 @@ const localBearer = async http => {
 export const served = () => serving ??= (async () => {
   if (bridge() || native() || !/^https?:$/.test(location.protocol)) return
   try {
-    const r = await fetch('/api/auth/session', { credentials: 'include' }), s = r.ok && r.headers.get('content-type')?.includes('json') && await r.json(); if (!s) return
-    if (!s.authenticated) { if (!/^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname)) location.replace('/pair'); return }
+    unheard = false; const r = await fetch('/api/auth/session', { credentials: 'include' }), s = r.ok && r.headers.get('content-type')?.includes('json') && await r.json(); if (r.status >= 500) throw r; if (!s) return
+    if (!s.authenticated) { unheard = true; if (!/^\/(pair|guest|approve-agent|connect-agent)\/?$/.test(location.pathname)) location.replace('/pair'); return }
     const d = await known(undefined, location.origin), to = new URL('/ws', location.origin.replace(/^http/, 'ws'))
     let freshAt = Date.now()
     to.searchParams.set('orchestrationProtocol', '2'); to.searchParams.set('clientCapabilities', 'settingsSecretReferences')
     return { id: d.environmentId, label: d.label, local: true, socket: async () => { if (!freshAt || Date.now() - freshAt >= 3000) await known(d.environmentId, location.origin); freshAt = 0; return seat(to.href, { http: location.origin, cookie: true }) } }
-  } catch { }
+  } catch { unheard = true; serving = undefined }
 })()
 // The desktop app opens its window while this computer's server still starts, and gives a token for that server only once it is ready.
 export const coming = () => { try { const b = bridge(); return !!b?.getLocalEnvironmentBootstraps && b.getLocalEnvironmentEnabled?.() !== false && !(b.getLocalEnvironmentBootstraps() ?? []).some(e => e.id === 'primary' && e.bootstrapToken) } catch { return false } }
+const lastAbout = new Map(), WSL = 'blood:wsl'
+// A server beside this computer's own can still start, or be missing because it could not: then the app names it without an address, or not at all.
+async function missing(b, back) {
+  const more = back.filter(e => e.id !== 'primary'); if (more.length) { localStorage.setItem(WSL, '1'); return more.some(e => !e.httpBaseUrl || !e.bootstrapToken) }
+  if (!localStorage.getItem(WSL)) return false
+  const w = await Promise.race([b.getWslState?.(), new Promise(ok => setTimeout(ok, 4000, { enabled: true }))]).catch(() => ({ enabled: true })); if (w?.enabled && !w.wslOnly) return true
+  localStorage.removeItem(WSL); return false
+}
 async function theirs() {
-  const out = [], b = bridge(), own = await served(); if (own) return [own]; if (!b) return native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? [] : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
-  const bootEntries = (b.getLocalEnvironmentBootstraps?.() ?? []).filter(e => e.httpBaseUrl && e.bootstrapToken)
+  const out = [], b = bridge(), own = await served(); if (own) return [own]; if (unheard) out.part = true; if (!b) return out.part || native() || pairs().length || !(await fetch('/lab-socket', { method: 'HEAD' }).catch(() => ({}))).ok ? out : [{ id: 'lab', label: 'Lab', socket: async () => (await fetch('/lab-socket')).text() }]
+  let back = []; try { back = b.getLocalEnvironmentBootstraps?.() ?? []; if (await missing(b, back)) out.part = true } catch { out.part = true }
+  const bootEntries = back.filter(e => e.httpBaseUrl && e.bootstrapToken)
   const probed = await Promise.all(bootEntries.map(async e => {
-    about.delete(e.id); bootstrapEnvs.delete(e.id)
+    const was = lastAbout.get(e.id); about.delete(e.id); bootstrapEnvs.delete(e.id)
     const desc = await known(undefined, e.httpBaseUrl, undefined, 4000).catch(() => null)
-    return desc ? { e, desc, at: Date.now() } : null
+    // One that gives no answer now is still the one it was.
+    if (!desc) out.part = true; return desc ?? was ? { e, desc: desc ?? was, at: desc ? Date.now() : 0 } : null
   }))
   for (const hit of probed) {
     if (!hit) continue
     const { e, desc } = hit
     let freshAt = hit.at
-    about.set(e.id, desc); bootstrapEnvs.set(e.id, desc.environmentId)
+    about.set(e.id, desc); bootstrapEnvs.set(e.id, desc.environmentId); lastAbout.set(e.id, desc)
     const envId = desc.environmentId
-    out.push({ id: envId, backendId: e.id, label: e.label ?? desc.label ?? 'This device', local: true, primary: e.id === 'primary', socket: async () => {
+    out.push({ id: envId, backendId: e.id, distro: e.runningDistro, label: e.label ?? desc.label ?? 'This device', local: true, primary: e.id === 'primary', socket: async () => {
       if (!freshAt || Date.now() - freshAt >= 3000 || about.get(e.id)?.environmentId !== envId) {
         about.delete(e.id); bootstrapEnvs.delete(e.id)
         const live = await known(envId, e.httpBaseUrl)
@@ -288,7 +308,7 @@ async function theirs() {
       return bearerSocket(e.httpBaseUrl, e.wsBaseUrl, tok)
     } })
   }
-  const c = await catalog(); if (!c) return out
+  const c = await listed().then(c => { out.read = true; return c }, () => { out.part = true; return JSON.parse(lastList) }); if (!c) return out
   const seen = new Map()
   for (const t of c.targets ?? []) {
     if (!seen.has(t.environmentId)) { seen.set(t.environmentId, { id: t.environmentId, label: t.label, ways: [], off: !!c.disabledEnvironmentIds?.includes(t.environmentId) }); out.push(seen.get(t.environmentId)) }
@@ -309,10 +329,13 @@ async function theirs() {
 const decSeg = s => { try { return decodeURIComponent(s ?? '') } catch { return s ?? '' } }
 export const place = () => { const at = hash(), [, machine, thread] = at.match(/^#\/(?:threads\/)?([^/?]+)(?:\/([^/?]+))?/) ?? []; const far = at.match(/^#\/linked\/([^/?]+)\/([^/?]+\/[^/?]+)/); return far ? { machine: decSeg(far[1]), thread: '', far: far[2] } : { machine: decSeg(machine), thread: decSeg(thread) } }
 
+// The app keeps a server and a tunnel for a machine over SSH. They end with its address and when it is switched off.
+export const endSsh = async (profiles, cut) => { const ids = new Set(cut.map(t => t.connectionId).filter(Boolean)); for (const p of profiles ?? []) if (ids.has(p.connectionId) && p.target) await window.desktopBridge?.disconnectSshEnvironment?.(p.target)?.catch(() => {}) }
+
 // Switching a machine off keeps it saved but leaves it alone. T3 Code's own list says so for its machines, a list of ours for the rest.
 const OFF = 'blood:off', off = () => { try { return JSON.parse(localStorage.getItem(OFF)) ?? [] } catch { return [] } }
 export async function enable(id, on) {
-  const c = await catalog()
-  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await keepCatalog(c) }
+  const c = await listedFor(id)
+  if (c?.targets?.some(t => t.environmentId === id)) { c.disabledEnvironmentIds = [...(c.disabledEnvironmentIds ?? []).filter(x => x !== id), ...(on ? [] : [id])]; await keepCatalog(c); if (!on) await endSsh(c.profiles, c.targets.filter(t => t.environmentId === id)) }
   else localStorage.setItem(OFF, JSON.stringify([...off().filter(x => x !== id), ...(on ? [] : [id])]))
 }

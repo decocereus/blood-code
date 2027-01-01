@@ -58,3 +58,93 @@ test "a thread that went to another machine says where it continues" {
     s.threads[0].woe.handoff = "{\"state\":\"departed\",\"label\":\"Studio\"}"
     assert s.send_blocked() == "Continues on Studio"
 }
+
+priv fn bare_app(how: str, model: str) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.menus.place = "e"
+    s.menus_config(std.json.Cursor.new("{\"environment\":{\"environmentId\":\"e\"},\"providers\":[{\"instanceId\":\"c\",\"driver\":\"claudeAgent\",\"enabled\":true,\"status\":\"$how\",\"installed\":false,\"setup\":{\"canInstall\":true},\"models\":[$model]}]}"))?
+    s
+}
+
+// A new installation: both providers are switched on, none is installed, and nothing was chosen.
+test "without a provider that is installed nothing is sent" {
+    let bare = bare_app("error", "")?
+    assert bare.no_agent() && bare.send_blocked() == "No provider available" && bare.v_no_agent().contains("Open provider settings") && bare.v_hint().contains("Enable a provider in Settings")
+    // One that only warns takes a message, with its own first model.
+    let warns = bare_app("warning", "{\"slug\":\"m\",\"name\":\"M\"}")?
+    assert !warns.no_agent() && warns.pick_now().agent == "c" && warns.pick_now().model == "m"
+}
+
+priv fn a_provider(id: str, driver: str, how: str, more: str) -> str { "{\"instanceId\":\"$id\",\"driver\":\"$driver\",\"enabled\":${how != "off"},\"status\":\"${if how == "off" { "disabled" } else { how }}\",\"installed\":true,\"models\":[{\"slug\":\"$driver-1\",\"name\":\"One\"}]$more}" }
+
+priv fn a_group(name: str) -> str { ",\"continuation\":{\"groupKey\":\"$name\"}" }
+
+priv fn told_providers(mut s: App, list: Vec<str>) fails { std.json.Bad } { s.menus_config(std.json.Cursor.new("{\"environment\":{\"environmentId\":\"e\"},\"providers\":[${std.text.join(list, ",")}]}"))? }
+
+/// A thread that ran with the agent `c`, whose session can be handed to another provider or not.
+priv fn ran_app(hands: bool, list: Vec<str>) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.start("test")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"1\",\"values\":[{\"kind\":\"snapshot\",\"snapshot\":{\"projects\":[{\"id\":\"p\",\"title\":\"boat\",\"workspaceRoot\":\"/boat\"}],\"threads\":[{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"T\",\"status\":\"idle\",\"modelSelection\":{\"instanceId\":\"c\",\"model\":\"claudeAgent-1\"}}]}}]}"))?
+    told_providers(mut s, list)?
+    s.event("open", "t", "")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Chunk\",\"requestId\":\"${s.sub}\",\"values\":[{\"kind\":\"snapshot\",\"projection\":{\"thread\":{\"id\":\"t\",\"activeProviderThreadId\":\"pt\",\"modelSelection\":{\"instanceId\":\"c\",\"model\":\"claudeAgent-1\"}},\"providerThreads\":[{\"id\":\"pt\",\"appThreadId\":\"t\",\"providerSessionId\":\"ps\",\"providerInstanceId\":\"c\"}],\"providerSessions\":[{\"id\":\"ps\",\"driver\":\"claudeAgent\",\"providerInstanceId\":\"c\",\"status\":\"ready\",\"capabilities\":{\"turns\":{},\"threads\":{},\"sessions\":{\"supportsProviderSwitchingViaHandoff\":$hands}}}],\"runs\":[{\"id\":\"r\",\"status\":\"completed\",\"startedAt\":\"2026-12-23T07:58:00.000Z\",\"completedAt\":\"2026-12-23T07:59:00.000Z\"}],\"turnItems\":[{\"id\":\"u\",\"runId\":\"r\",\"type\":\"user_message\",\"ordinal\":1,\"text\":\"Hi\"}]}}]}"))?
+    s
+}
+
+/// The agent and the model the message goes out with, empty when it stays.
+priv fn goes_to(mut s: App) -> str {
+    let _ = drain(mut s)
+    s.draft = "again"
+    s.event("send", "", "")
+    let out = drain(mut s)
+    let at = out.find("\"modelSelection\":") ?? return ""
+    let pick = some_of(out, at + 17, out.len())
+    "${json_text(pick, "instanceId")}/${json_text(pick, "model")}"
+}
+
+test "a provider that has nothing to do with the thread does not let its message go" {
+    let codex = a_provider("x", "codex", "ready", "")
+    let s = ran_app(false, [codex.clone(), a_provider("c", "claudeAgent", "off", "")])?
+    assert s.no_agent() && s.send_blocked() == "No provider available" && goes_to(mut s).is_empty() && s.v_no_agent().contains("data-id=\"c\"")
+    // It was switched on again.
+    told_providers(mut s, [codex, a_provider("c", "claudeAgent", "ready", "")])?
+    assert !s.no_agent() && goes_to(mut s) == "c/claudeAgent-1"
+}
+
+test "another account goes on with a thread only when it shares the conversation" {
+    let off = a_provider("c", "claudeAgent", "off", a_group("home"))
+    let s = ran_app(false, [off.clone(), a_provider("c2", "claudeAgent", "ready", a_group("home"))])?
+    assert s.send_blocked().is_empty() && goes_to(mut s) == "c2/claudeAgent-1"
+    let other = ran_app(false, [off, a_provider("c2", "claudeAgent", "ready", a_group("work"))])?
+    assert other.no_agent() && goes_to(mut other).is_empty()
+}
+
+test "a conversation that can be handed over goes to what is left, and is shown before it goes" {
+    let s = ran_app(true, [a_provider("x", "codex", "ready", ""), a_provider("c", "claudeAgent", "off", "")])?
+    assert !s.no_agent() && s.pick_now().agent == "x" && goes_to(mut s) == "x/codex-1"
+    // What was chosen stands as it is, also while it only warns.
+    let t = ran_app(true, [a_provider("x", "codex", "ready", ""), a_provider("c", "claudeAgent", "error", "")])?
+    assert goes_to(mut t) == "c/claudeAgent-1"
+}
+
+test "a thread that cannot be handed over says so when another provider is picked" {
+    let list: Vec<str> = [a_provider("x", "codex", "ready", ""), a_provider("c", "claudeAgent", "ready", "")]
+    let s = ran_app(false, list.clone())?
+    s.pick_model("x/codex-1")
+    assert s.pages.work.said == "Start a new chat to switch providers" && s.pick_now().agent == "c"
+    let free = ran_app(true, list)?
+    free.pick_model("x/codex-1")
+    assert free.pages.work.said.is_empty() && goes_to(mut free) == "x/codex-1"
+}
+
+test "a new thread whose default is off starts with the same kind before any other" {
+    let s = App.new()
+    s.menus.usual = .Some(Pick { agent: "c", model: "claudeAgent-1", ids: [], values: [] })
+    let off = a_provider("c", "claudeAgent", "off", "")
+    told_providers(mut s, [a_provider("x", "codex", "ready", ""), off.clone(), a_provider("c2", "claudeAgent", "warning", "")])?
+    assert s.pick_now().key() == "c2/claudeAgent-1" && s.pick_wanted().agent == "c" && !s.no_agent()
+    told_providers(mut s, [a_provider("x", "codex", "ready", ""), off, a_provider("c2", "claudeAgent", "error", "")])?
+    assert s.pick_now().key() == "x/codex-1"
+}

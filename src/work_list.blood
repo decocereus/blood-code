@@ -15,7 +15,7 @@ pub fn Prefs.new() -> Prefs { Prefs { involvement: "all", state: "open", project
 pub struct Batch { id: i64, total: i64, left: i64, closed: i64, bad: Vec<str> }
 
 pub struct Pulls {
-    prefs: Prefs, views: Vec<SavedView>
+    prefs: Prefs, views: Vec<SavedView>, shelf: ViewShelf
     /// The words last sent.
     sent: str
     asked: Vec<Asked>
@@ -26,7 +26,9 @@ pub struct Pulls {
     authors: Vec<Actor>, tags: Vec<Tag>
     /// The host is searched for authors or labels, or could not be.
     options_wait: bool, options_bad: bool, options_new: bool, options_left: i64
-    refreshing: bool, checks_left: i64, name: str
+    refreshing: bool, checks_left: i64
+    /// Those that are looked at before they are merged: the machine each was clicked for, and how it is named there.
+    looks: Map<str, (str, str)>
     condensed: bool, finding: bool, shift: bool, busy: Vec<str>, swept: Vec<str>, batches: Vec<Batch>
     /// Changes on their way that already show.
     edits: Vec<Edit>
@@ -35,7 +37,7 @@ pub struct Pulls {
 }
 
 pub fn Pulls.new() -> Pulls {
-    Pulls { prefs: Prefs.new(), views: [], sent: "", asked: [], more_of: "", more: [], more_from: Map.new(), loading: false, loads: 0, stats: Map.new(), stats_asked: [], viewers: Map.new(), authors: [], tags: [], options_wait: false, options_bad: false, options_new: false, options_left: 0, refreshing: false, checks_left: 0, name: "", condensed: false, finding: false, shift: false, busy: [], swept: [], batches: [], edits: [], late: [] }
+    Pulls { looks: Map.new(), prefs: Prefs.new(), views: [], shelf: ViewShelf.new(), sent: "", asked: [], more_of: "", more: [], more_from: Map.new(), loading: false, loads: 0, stats: Map.new(), stats_asked: [], viewers: Map.new(), authors: [], tags: [], options_wait: false, options_bad: false, options_new: false, options_left: 0, refreshing: false, checks_left: 0, condensed: false, finding: false, shift: false, busy: [], swept: [], batches: [], edits: [], late: [] }
 }
 
 pub fn Prefs.menu(p: Prefs) -> Narrow {
@@ -62,6 +64,12 @@ pub fn Pulls.request(p: Pulls, state: str, involvement: str, words: bool) -> str
     out
 }
 
+/// Whether the list has something to show: an answer, or what was there before it is read again.
+priv fn Asked.told(a: Asked) -> bool { !a.waiting || !a.page.providers.is_empty() || !a.page.entries.is_empty() }
+
+/// Whether the list on screen is being read again.
+pub fn Pulls.reading(p: Pulls) -> bool { if p.refreshing { return true }; let i = p.at(p.request(p.prefs.state, p.prefs.involvement, true)); i != std.u64.MAX && p.asked[i].waiting }
+
 pub fn Pulls.at(p: Pulls, what: str) -> u64 { for i in 0..p.asked.len() { if p.asked[i].what == what { return i } }; std.u64.MAX }
 
 /// True when nothing is typed: only then the reader's own and those waiting on them are asked for apart.
@@ -77,7 +85,7 @@ pub fn App.pulls_want(mut s: App) {
     if !settled { return }
     let main = p.request(p.prefs.state, p.prefs.involvement, true)
     let i = p.at(main)
-    let apart = p.apart() && i != std.u64.MAX && !p.asked[i].waiting && p.asked[i].error.is_empty() && !p.asked[i].page.entries.is_empty()
+    let apart = p.apart() && i != std.u64.MAX && p.asked[i].told() && p.asked[i].error.is_empty() && !p.asked[i].page.entries.is_empty()
     let own = p.request(p.prefs.state, "authored", false)
     let review = p.request(p.prefs.state, "reviewing", false)
     s.pulls_ask(main)
@@ -135,7 +143,7 @@ pub fn Pulls.groups(p: Pulls) -> Vec<(str, Vec<Pull>)> {
     let rest: Vec<Pull> = []
     let a = p.at(p.request(p.prefs.state, "authored", false))
     let b = p.at(p.request(p.prefs.state, "reviewing", false))
-    if p.apart() && a != std.u64.MAX && b != std.u64.MAX && !p.asked[a].waiting && !p.asked[b].waiting {
+    if p.apart() && a != std.u64.MAX && b != std.u64.MAX && p.asked[a].told() && p.asked[b].told() {
         let mine: Vec<str> = [e.url.clone() for e in p.asked[a].page.entries]
         let asks: Vec<str> = [e.url.clone() for e in p.asked[b].page.entries if !mine.contains(e.url)]
         let here: Vec<str> = [e.url.clone() for e in list]
@@ -178,7 +186,9 @@ pub fn App.pulls_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.j
         if v.opt_field("stats")? is .Some(list) { let list = list; while list.next_elem()? is .Some(e) {
             let key = "${e.str_or("host", "")?}:${e.str_or("repository", "")?}#${e.i64_or("number", 0)?}"
             let size = "${e.i64_or("additions", 0)?} ${e.i64_or("deletions", 0)?}"
-            s.pages.work.pulls.stats.insert(key, size)
+            s.pages.work.pulls.stats.insert(key.clone(), size)
+            let raw = std.text.from_utf8_lossy(e.raw()?)
+            s.answers_stats(key, raw)
         } }
     } else if kind == "work:pulls:authors" {
         if v.opt_field("authors")? is .Some(list) { if s.pages.work.pulls.options_new { s.pages.work.pulls.authors = [] }; for a in std.json.decode<Vec<Actor>>(std.text.from_utf8_lossy(list.raw()?))? { s.pages.work.pulls.authors.push(a.clone()) } }
@@ -204,9 +214,11 @@ pub fn App.pulls_sizes(mut s: App, i: u64) {
     let refs: Vec<(str, str)> = []
     let p: view Pulls = s.pages.work.pulls
     let keys: Vec<str> = []
-    for e in p.asked[i].page.entries { if e.size() == 0 && !p.stats_asked.contains(e.key()) { keys.push(e.key()); refs.push((e.projectId.clone(), "{${e.where()}}")) } }
+    // A machine that is away is asked once it is back.
+    for e in p.asked[i].page.entries { if e.size() == 0 && s.seat_up(e.seat.clone() ?? "") && !p.stats_asked.contains(e.key()) { keys.push(e.key()); refs.push((e.projectId.clone(), "{${e.where()}}")) } }
     if refs.is_empty() { return }
     for k in keys { s.pages.work.pulls.stats_asked.push(k.clone()) }
+    s.answers_sizes(keys)
     s.ask_rows("work:pulls:stats", "pullRequests.listStats", refs)
 }
 
@@ -262,7 +274,7 @@ pub fn Pulls.swap(mut p: Pulls, key: str, now: Moved) {
 // What the reader did
 
 /// Keeps the choices where T3 Code keeps them, and shows the list for them.
-priv fn App.pulls_keep(mut s: App) {
+pub fn App.pulls_keep(mut s: App) {
     s.dom.tell('J', "workKeep", "{\"key\":\"t3.pullRequests.preferences\",\"value\":${std.json.encode<Prefs>(s.pages.work.pulls.prefs)}}")
     s.pulls_all()
 }
@@ -295,11 +307,12 @@ priv fn App.pulls_scope(s: App) -> str {
 }
 
 pub fn App.pulls_event(mut s: App, name: str, id: str, value: str) -> bool {
+    s.views_hold("pulls")
     match name {
         "work-kept" => {
             // What T3 Code had stored for this list, read once when the page's script arrives.
             if id == "t3.pullRequests.preferences" { let _ = try { s.pages.work.pulls.prefs = std.json.decode<Prefs>(value)?; true } catch { std.json.Bad { .. } => false }; s.pages.work.pulls.sent = (s.pages.work.pulls.prefs.q.clone() ?? "").trim().clone() }
-            if id == "t3.pullRequests.savedViews" { let _ = try { s.pages.work.pulls.views = std.json.decode<Vec<SavedView>>(value)?; true } catch { std.json.Bad { .. } => false } }
+            if id == "t3.pullRequests.savedViews" { s.views_take("pulls", value) }
             if id.is_empty() { s.pages.work.kept = true }
         },
         "work-search" => { s.pages.work.pulls.prefs.q = some_text(value); s.dom.tell('J', "workSoon", "work-settled") },
@@ -320,7 +333,6 @@ pub fn App.pulls_event(mut s: App, name: str, id: str, value: str) -> bool {
             s.work_open("menu:work-filters", "")
             s.pulls_all()
         },
-        "menu-work-views" => s.work_open("menu:work-views", ""),
         "menu-work-hosts" => s.work_open("menu:work-hosts", ""),
         "work-sort" => { s.pages.work.pulls.prefs.sort = if id == "ready" { .None } else { some_text(id) }; s.pulls_keep() },
         "work-host" => { s.pages.work.pulls.prefs.host = some_text(id); s.pulls_keep() },
@@ -338,18 +350,6 @@ pub fn App.pulls_event(mut s: App, name: str, id: str, value: str) -> bool {
             s.pages.work.pulls.prefs.labels = if list.is_empty() { .None } else { .Some(list) }
             s.pulls_keep()
         },
-        "menu-work-save" => { s.pages.work.pulls.name = if s.pages.work.pulls.prefs.involvement == "reviewing" { "PRs Requesting My Review" } else { "" }; s.show_layer("menu:work-save", "pulls") },
-        "work-name" => { s.pages.work.pulls.name = value.clone() },
-        "work-save" => {
-            let n = s.pages.work.pulls.name.trim().clone()
-            if n.is_empty() { return true }
-            let v = SavedView { id: "view-${s.now}", name: n, preferences: s.pages.work.pulls.prefs.clone() }
-            s.pages.work.pulls.views.push(v)
-            s.close_layer()
-            s.views_keep()
-        },
-        "work-view" => { for v in s.pages.work.pulls.views.clone() { if v.id == id { s.pages.work.pulls.prefs = v.preferences.clone(); s.pages.work.pulls.sent = (v.preferences.q.clone() ?? "").trim().clone(); let q = quote(v.preferences.q.clone() ?? ""); s.dom.tell('J', "workValue", "{\"input\":\"work-search\",\"value\":$q}") } }; s.close_layer(); s.pulls_keep() },
-        "work-view-drop" => { s.pages.work.pulls.views.retain { v => v.id != id }; s.views_keep() },
         "work-marker" => { if id == "pulls" { s.pages.work.pulls.condensed = value != "1"; if value == "1" { s.pages.work.pulls.finding = false } } },
         "work-find-open" => { s.pages.work.pulls.finding = true; s.dom.tell('J', "workFocus", "[data-input=work-search]") },
         "work-find-shut" => { s.pages.work.pulls.finding = false },
@@ -362,8 +362,6 @@ pub fn App.pulls_event(mut s: App, name: str, id: str, value: str) -> bool {
     }
     true
 }
-
-priv fn App.views_keep(mut s: App) { s.dom.tell('J', "workKeep", "{\"key\":\"t3.pullRequests.savedViews\",\"value\":${std.json.encode<Vec<SavedView>>(s.pages.work.pulls.views)}}") }
 
 // The list
 
@@ -385,12 +383,10 @@ pub fn App.v_pulls(s: App) -> str {
     h.push_str(w_btn(look, "menu-work-sort", "", "Sort pull requests: ${sort_name(p.prefs.sort.clone() ?? "ready")}", opened(l == "menu:work-sort"), "${w_icon("arrow-down-up", "size-4")}<span>Sort</span>"))
     let n = p.count(s.work_many())
     h.push_str(w_btn(look, "menu-work-filters", "", "", opened(l == "menu:work-filters"), "${w_icon("list-filter", "size-4")}<span>Filters</span>${if n > 0 { "<span class=\"rounded-full bg-muted px-1.5 text-xs text-muted-foreground tabular-nums\">$n</span>" } else { "" }}"))
-    let named = ""
-    for v in p.views { if same_view(v.preferences, p.prefs) { named = v.name.clone() } }
-    h.push_str(w_btn(look, "menu-work-views", "", if named.is_empty() { "Saved pull request views" } else { "Saved pull request views: $named" }, opened(l == "menu:work-views"), "${w_icon("bookmark", "size-4")}<span class=\"max-w-40 truncate\">${if named.is_empty() { "Views" } else { esc(named) }}</span>${w_icon("chevron-down", "size-3 shrink-0")}"))
+    h.push_str(s.v_views_button("pulls"))
     h.push_str(s.v_host_button(l == "menu:work-hosts"))
     // It keeps its place while the bar on top has one, so nothing moves.
-    h.push_str("<div class=\"flex${if p.condensed { " invisible" } else { "" }}\">${w_btn(p_work_c_outline_icon(), "work-refresh", "", "Refresh pull requests", if p.refreshing { "disabled" } else { "" }, w_icon("refresh-cw", if p.refreshing { "size-4 animate-spin" } else { "size-4" }))}</div>")
+    h.push_str("<div class=\"flex${if p.condensed { " invisible" } else { "" }}\">${w_btn(p_work_c_outline_icon(), "work-refresh", "", "Refresh pull requests", if p.reading() { "disabled" } else { "" }, w_icon("refresh-cw", if p.reading() { "size-4 animate-spin" } else { "size-4" }))}</div>")
     h.push_str("</div></div><div aria-hidden=\"true\" data-work-marker=\"pulls\" class=\"-mt-3 h-px w-full\"></div></div>")
     s.v_pulls_body(mut h)
     h.push_str("</div></div></div>")
@@ -463,7 +459,7 @@ priv fn branch_mark() -> str { "<svg aria-hidden=\"true\" viewBox=\"0 0 120 72\"
 pub fn w_ghost(rows: i64, caption: str) -> str {
     let h = std.bytes.Bytes.new()
     h.push_str("<div role=\"status\" aria-label=\"${if caption.is_empty() { "Loading" } else { caption.clone() }}\" class=\"space-y-3\">")
-    if !caption.is_empty() { h.push_str("<p class=\"px-3 text-xs text-muted-foreground\">$caption</p>") }
+    if !caption.is_empty() { h.push_str("<p class=\"px-3 text-xs font-medium text-muted-foreground\">$caption</p>") }
     for i in 0..rows { h.push_str("<div class=\"flex items-center gap-2 px-3 py-2.5\"><span class=\"size-4 shrink-0 rounded-full bg-muted\"></span><span class=\"min-w-0 flex-1 space-y-2\"><span class=\"block h-3.5 rounded-sm bg-muted\" style=\"width: ${38 + i * 17 % 31}%\"></span><span class=\"block h-2.5 rounded-sm bg-muted/60\" style=\"width: ${22 + i * 11 % 17}%\"></span></span></div>") }
     h.push_str("</div>")
     h.to_str() ?? ""
@@ -479,7 +475,7 @@ priv fn App.v_pulls_body(s: App, mut h: std.bytes.Bytes) {
     for c in typed.chars() { if letters == 48 { short.push("…"); break }; short.push_char(c); letters += 1 }
     let settled = typed == p.sent
     let waiting = i == std.u64.MAX || (p.asked[i].waiting && p.asked[i].page.providers.is_empty())
-    if waiting { h.push_str(if typed.is_empty() { w_ghost(7, "") } else { w_ghost(5, "Searching every host for “${esc(short)}”") }); return }
+    if waiting { h.push_str(if typed.is_empty() { w_ghost(7, "Loading pull requests…") } else { w_ghost(5, "Searching every host for “${esc(short)}”") }); return }
     let groups = p.groups()
     let shown: u64 = 0
     for (_, g) in groups { shown += g.len() }
@@ -488,7 +484,7 @@ priv fn App.v_pulls_body(s: App, mut h: std.bytes.Bytes) {
     let more = p.asked[i].page.truncated && (if p.more_of == what { p.loading || p.more_from.len() > 0 } else { true })
     if shown == 0 {
         if !typed.is_empty() && !settled { h.push_str(w_ghost(5, "Searching every host for “${esc(short)}”")); return }
-        let again = w_btn(p_work_c_outline_small(), "work-refresh", "", "", if p.refreshing { "disabled" } else { "" }, "${w_icon("refresh-cw", if p.refreshing { "size-3.5 animate-spin" } else { "size-3.5" })}${if p.refreshing { "Checking..." } else { "Check again" }}")
+        let again = w_btn(p_work_c_outline_small(), "work-refresh", "", "", if p.reading() { "disabled" } else { "" }, "${w_icon("refresh-cw", if p.reading() { "size-3.5 animate-spin" } else { "size-3.5" })}${if p.reading() { "Checking..." } else { "Check again" }}")
         let (title, about, first) = if !typed.is_empty() && !p.asked[i].page.errors.is_empty() {
             let n = p.asked[i].page.errors.len() - 1
             ("Could not finish searching for “${esc(short)}”", "${esc(p.asked[i].page.errors[0].message)}${if n == 0 { "" } else { " $n more ${if n == 1 { "project" } else { "projects" }} could not be searched." }}", w_btn(p_work_c_outline_small(), "work-search-clear", "", "", "", "${w_icon("search", "size-3.5")}Clear search"))
@@ -561,15 +557,16 @@ pub fn App.v_quick(s: App, key: str, number: i64, list: Vec<str>) -> str {
     let out = p.busy.contains(key)
     let busy = out || p.swept.contains(key)
     if list.is_empty() || (!busy && !p.shift) { return "" }
+    let host = if p.find(key) is .Some(e) { e.provider.clone() } else { "github" }
     let h = ""
     for a in list {
         let (name, icon) = match a { "close" => ("Close", "git-pull-request-closed"), "merge" => ("Merge", "git-merge"), "ready" => ("Ready for review", "git-pull-request-arrow"), _ => ("Reopen", "git-pull-request-arrow") }
         let hint = if a == "close" { "Close immediately, or drag across rows to close several" } else { "$name immediately" }
         // A stack merges as one, from the pull request itself.
-        if a == "merge" && s.piled(key) { h.push(w_btn(p_work_c_outline_sm(), "work-none", key, "$name #$number", "data-work-tip=\"Open this pull request to merge its stack\" aria-disabled=\"true\"", "${w_icon(icon, "size-3")}$name")); continue }
+        if a == "merge" && s.piled(key) { h.push(w_btn(p_work_c_outline_sm(), "work-none", key, "$name #$number", "data-work-tip=\"${host_words("Open this pull request to merge its stack", host)}\" aria-disabled=\"true\"", "${w_icon(icon, "size-3")}$name")); continue }
         h.push(w_btn(if a == "close" { p_work_c_outline_bad() } else { p_work_c_outline_sm() }, "work-quick-$a", key, "$name #$number", "data-work-tip=\"$hint\"${if busy { " disabled" } else { "" }}", "${if busy { w_icon("loader-circle", "size-3 animate-spin") } else { w_icon(icon, "size-3") }}$name"))
     }
-    "<div class=\"flex shrink-0 items-center gap-1 pr-3\" role=\"group\" aria-label=\"Quick actions for pull request #$number\" data-pull-request-action-pending=\"$out\">$h</div>"
+    "<div class=\"flex shrink-0 items-center gap-1 pr-3\" role=\"group\" aria-label=\"${host_words("Quick actions for pull request", host)} #$number\" data-pull-request-action-pending=\"$out\">$h</div>"
 }
 
 pub fn Pull.where(e: Pull) -> str { "\"projectId\":${quote(e.projectId)},\"host\":${quote(e.host)},\"repository\":${quote(e.repository)},\"number\":${e.number}" }
@@ -580,7 +577,12 @@ pub fn App.quick_do(mut s: App, what: str, key: str) {
     let at = if s.pages.work.pulls.find(key) is .Some(e) { e.where() } else { s.tie_where(key) }
     if at.is_empty() { return }
     s.pages.work.pulls.busy.push(key.clone())
-    if what == "merge" { let _ = s.ask("work:pulls:quick:look:$key", "pullRequests.detail", "{$at,\"allowStale\":false}") }
+    if what == "merge" {
+        let (kind, ask) = ("work:pulls:quick:look:$key", "{$at,\"allowStale\":false}")
+        let seat = s.ask_seat(kind, "pullRequests.detail", ask)
+        s.pages.work.pulls.looks.insert(key.clone(), (seat.clone(), at))
+        let _ = s.ask_at(seat, kind, "pullRequests.detail", ask)
+    }
     else { if action_edit(what) is .Some(e) { s.edit_show(key, e.0, e.1, []) }; s.lane_send("work:pulls:quick:$what:$key", "pullRequests.runAction", "{$at,\"action\":${quote(what)},\"replyWithSummary\":true}") }
 }
 
@@ -628,8 +630,12 @@ pub fn App.quick_done(mut s: App, kind: str, raw: str, why: str) {
     let what = tail[0..mid].clone()
     let key = tail[mid + 1..tail.len()].clone()
     let e = s.pages.work.pulls.find(key)
+    let its = if e is .Some(r) { r.provider.clone() } else { "github" }
     if group == "quick" && what == "look" {
-        let at = if e is .Some(r) { r.where() } else { s.tie_where(key) }
+        // It is merged where it was clicked, also when its row is gone by now or another machine reads it.
+        let .Some(to) = s.pages.work.pulls.looks.lookup(key) else { s.pages.work.pulls.busy.retain { k => k != key }; return }
+        let (seat, at) = to
+        let _ = s.pages.work.pulls.looks.remove(key)
         if why.is_empty() {
             let bad = ""
             let d: Option<Detail> = try { .Some(std.json.decode<Detail>(raw)?) } catch { std.json.Bad { .. } => .None }
@@ -639,16 +645,16 @@ pub fn App.quick_done(mut s: App, kind: str, raw: str, why: str) {
                 else {
                     let way = s.way_for(x, "")
                     let sha = if x.headSha is .Some(h) { ",\"expectedHeadSha\":${quote(h)}" } else { "" }
-                    s.lane_send("work:pulls:quick:merge:$key", "pullRequests.runAction", "{$at,\"action\":\"merge\",\"mergeMethod\":${quote(way)}$sha,\"replyWithSummary\":true}")
+                    s.lane_to(seat, "work:pulls:quick:merge:$key", "pullRequests.runAction", "{$at,\"action\":\"merge\",\"mergeMethod\":${quote(way)}$sha,\"replyWithSummary\":true}")
                     return
                 }
             } else { bad = "The answer could not be read." }
             s.pages.work.pulls.busy.retain { k => k != key }
-            s.work_say("${action_failed("merge")}\n$bad", false)
+            s.work_say("${host_words(action_failed("merge"), its)}\n$bad", false)
             return
         }
         s.pages.work.pulls.busy.retain { k => k != key }
-        s.work_say("${action_failed("merge")}\n${refused(why, action_hint("merge"))}", false)
+        s.work_say("${host_words(action_failed("merge"), its)}\n${refused(why, action_hint("merge"))}", false)
         return
     }
     s.pages.work.pulls.busy.retain { k => k != key }
@@ -660,7 +666,7 @@ pub fn App.quick_done(mut s: App, kind: str, raw: str, why: str) {
     }
     // What a thread's details show is read again: the checks when it worked, everything when the host refused.
     if group == "quick" && !is_work(s.place()) { s.card_ask(key, !why.is_empty()) }
-    if group == "quick" { s.work_say(if why.is_empty() { action_done(what) } else { "${action_failed(what)}\n${refused(why, action_hint(what))}" }, why.is_empty()); return }
+    if group == "quick" { s.work_say(if why.is_empty() { host_words(action_done(what), its) } else { "${host_words(action_failed(what), its)}\n${refused(why, action_hint(what))}" }, why.is_empty()); return }
     let id = what.parse_i64() ?? 0
     for i in 0..s.pages.work.pulls.batches.len() {
         if s.pages.work.pulls.batches[i].id != id { continue }
@@ -700,7 +706,6 @@ const SORTS: [(str, str, str); 7] = [("ready", "Merge readiness", "list-checks")
 
 pub fn sort_name(id: str) -> str { for (k, name, _) in SORTS { if k == id { return name.clone() } }; "Merge readiness" }
 
-priv fn same_view(a: Prefs, b: Prefs) -> bool { std.json.encode<Prefs>(a) == std.json.encode<Prefs>(b) }
 
 /// The rows of one menu inside Filters: value, name and icon. An empty value is "any".
 priv fn choices(which: str) -> Vec<(str, str, str)> {
@@ -797,16 +802,11 @@ pub fn App.pulls_layer(s: App) -> str {
             let now = p.prefs.host.clone() ?? ""
             let rows = w_radio(true, "work-host", "", now.is_empty(), w_icon("plug-2", "size-3.5"), "All", "")
             let seen: Vec<str> = []
-            for a in p.asked { for f in a.page.providers { if !seen.contains(f.host) { seen.push(f.host.clone()); rows.push(w_radio(true, "work-host", f.host, now == f.host, w_forge(f.kind, "size-3.5"), forge_name(f.kind), "")) } } }
+            for a in p.asked { for f in a.page.providers { if !seen.contains(f.host) { seen.push(f.host.clone()); let row = w_radio(true, "work-host", f.host, now == f.host, w_forge(f.kind, "size-3.5"), forge_name(f.kind), ""); rows.push(if f.configured ?? true { row } else { row.replace("data-act=\"work-host\"", "data-disabled=\"\" aria-disabled=\"true\" data-work-side=\"right\" data-work-tip=\"${esc(f.detail.clone() ?? "This host could not be read.")}\"").replace("class=\"", "class=\"data-disabled:pointer-events-auto ") }) } } }
             w_menu(s.hang(w.spot, 66, true), "<div role=\"group\">$rows</div>")
         },
-        "menu:work-views" => {
-            let rows = ""
-            for v in p.views { rows.push("<div class=\"group/view flex items-center\"><div class=\"min-w-0 flex-1\">${w_radio(false, "work-view", v.id, same_view(v.preferences, p.prefs), w_icon("bookmark", "size-3.5"), v.name, "")}</div>${w_btn(p_work_c_icon_xs(), "work-view-drop", v.id, "Delete ${v.name}", "", w_icon("trash-2", "size-3.5"))}</div>") }
-            if !p.views.is_empty() { rows.push(w_menu_line()) }
-            w_menu(s.hang(w.spot, 38, false), "$rows${w_item("menu-work-save", "", "", "${w_icon("plus", "")}Save current view…")}")
-        },
-        "menu:work-save" => w_dialog("Save PR view", "Save your search, filters, and sort order on this device.", "<div class=\"flex flex-col gap-2\"><label class=\"inline-flex items-center gap-2 text-base/4.5 sm:text-sm/4 font-medium text-foreground\" for=\"work-name\">View name</label><span class=\"${p_work_c_line()}\" data-size=\"default\" data-slot=\"input-control\"><input id=\"work-name\" data-slot=\"input\" dir=\"auto\" maxlength=\"80\" placeholder=\"PRs Requesting My Review\" data-input=\"work-name\" data-work-focus=\"\" class=\"h-8.5 w-full min-w-0 rounded-[inherit] px-[calc(--spacing(3)-1px)] leading-8.5 outline-none placeholder:text-placeholder sm:h-7.5 sm:leading-7.5\" value=\"${esc(p.name)}\"></span></div>", "work-save", "Save", p.name.trim().is_empty()),
+        "menu:work-views" => s.v_views_menu(s.kit.about),
+        "menu:work-view" => s.v_view_form(s.kit.about),
         "menu:work-filters" => s.v_filters_menu(),
         _ => "",
     }

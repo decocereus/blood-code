@@ -12,10 +12,14 @@ Blood Code is under the [MIT License](LICENSE). It is an independent, unofficial
 | `shell/diagram.js` | [pele](https://pele.run), [DOMPurify](https://github.com/cure53/DOMPurify) 3.4.17 | MIT; Apache-2.0 or MPL-2.0 |
 | `shell/diagram_math.js` | [KaTeX](https://katex.org) | MIT |
 | `shell/device_view.js` | [three.js](https://threejs.org) | MIT |
-| `shell/panel_locks.js`, `shell/panel_pics.js`, `shell/panel_dmg.js` | noble, saxes, zip.js, tiff, Effect | in each file |
+| `shell/panel_locks.js`, `shell/panel_pics.js`, `shell/panel_dmg.js`, `shell/panel_epub.js`, `shell/panel_epub_page.js`, `shell/panel_find_read.js`, `shell/panel_legacy.js` | T3 Code, JSZip, noble, saxes, zip.js, tiff, entities, fast-xml-parser, parse5, Effect | in each file |
+| `shell/office_kit.js`, `shell/office_open.js`, `shell/office_word.js`, `shell/office_book.js`, `shell/office_deck.js`, and `office_engine_*.wasm` in a build | [BetterOffice](https://betteroffice.dev) 0.8.0, [T3 Code](https://t3.codes) with parts of [opencode](https://opencode.ai), Effect, JSZip, saxes, noble, zip.js | Apache-2.0, MIT, ISC and BSD-3-Clause, `shell/OFFICE-LICENSES` |
+| `office_font_*.zst` in a build | the fonts of BetterOffice 0.6.1: Carlito, Caladea, Liberation, Noto and others, unchanged | OFL-1.1 and others, `shell/OFFICE-LICENSES` |
 | `shell/emoji.txt` | [emojibase-data](https://emojibase.dev) | MIT |
 | Interface icons | [Blood Icons](https://github.com/decocereus/blood-icons), [Lucide](https://lucide.dev), Pierre | MIT, ISC, Apache-2.0 |
 | `md`, `syntax`, `ansi`, `verify` | [Blood](https://github.com/anomalyco/blood) | MIT |
+
+The Office engines and fonts are not in this repository. A build takes them unchanged from the npm packages in `tools/office_assets.txt`.
 
 `shell/heic.js` is loaded as a file of its own, only when a picture needs it, and can be replaced with another build of heic-to under the same name.
 

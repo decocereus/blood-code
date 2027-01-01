@@ -3,6 +3,8 @@
 import { extra, hello } from './main.js'; import { stow, drop } from './menus_keep.js'
 const app = window.bloodCode
 export const held = new Map()
+// The app's server in WSL has an address of its own, but the files here can be reached from there.
+const inside = () => (window.desktopBridge?.getLocalEnvironmentBootstraps?.() ?? []).some(b => b.runningDistro && b.httpBaseUrl && window.bloodCodeServer && new URL(b.httpBaseUrl).origin === new URL(window.bloodCodeServer).origin)
 // Whether a page names its encoding. What stands in a comment, a script, a title or the value of another attribute does not count.
 const VALUE = String.raw`"[^"]*"|'[^']*'|[^\s"'<>][^\s<>]*(?=[\s<>]|$)`, BODY = String.raw`(?:[^=<>]|=\s*(?:${VALUE}|(?=>)))*`
 const MARKUP = new RegExp([String.raw`<!--(?:-?>|[\s\S]*?(?:--!?>|$))`, String.raw`<(title|textarea|script|style|xmp|iframe|noembed|noframes|noscript)(?=[\s/>])${BODY}>[\s\S]*?(?:<\/\1(?=[\s/>])[^>]*(?:>|$)|$)`, String.raw`<(\?xml|[a-z][^\s"'<>/]*)(?=[\s/>]|$)(${BODY})`].join('|'), 'gi')
@@ -69,7 +71,8 @@ const twin = async f => { for (const h of held.values()) if (h.type === f.type &
 export const take = (list, id, source) => { const all = [...list].map(f => { const key = f.key ?? id ?? crypto.randomUUID(); held.set(key, f); stow(key, f); return { key, name: f.name || 'file', mime: f.type, size: f.size, url: /^image\//.test(f.type) ? URL.createObjectURL(f) : '', ...(source ? { source: JSON.stringify(source) } : {}) } }); if (all.length) app.event('menus-held', way(), JSON.stringify(all)) }
 // Pictures that are being made ready, and those of them that were taken out meanwhile.
 const making = new Set()
-export const hold = async list => {
+/** Takes files as they come, makes pictures ready and puts them into the message that is open now, or into the one that `of` keeps a place in. */
+export const hold = async (list, of) => {
   const files = [], shots = []; let no = ''
   for (const f of list) {
     const [k, type] = kind(f)
@@ -78,14 +81,14 @@ export const hold = async list => {
     const own = as(f, type); (k === 'image' ? shots : files).push(own)
   }
   // Told before anything is waited for: they belong to the message that is open now, in the order they were added.
-  const prep = shots.map(f => ({ f, key: crypto.randomUUID() }))
-  if (prep.length) {
-    for (const p of prep) making.add(p.key)
-    app.event('comp-prep', '', JSON.stringify(prep.map(p => ({ key: p.key, name: p.f.name, url: p.f.type === 'image/heic' ? '' : URL.createObjectURL(p.f) }))))
+  const row = f => ({ f, key: crypto.randomUUID() }), prep = shots.map(row), docs = files.map(row), fresh = []
+  if (prep.length || docs.length) {
+    for (const p of [...prep, ...docs]) making.add(p.key)
+    app.event('comp-prep', '', JSON.stringify([...prep.map(p => ({ key: p.key, for: of, name: p.f.name, url: p.f.type === 'image/heic' ? '' : URL.createObjectURL(p.f) })), ...docs.map(p => ({ key: p.key, for: of, file: true }))]))
   }
-  const fresh = []
+  if (of) app.event('comp-prep-off', of)
   // A chip put into a word the input method still writes would repeat that word.
-  if (files.length) { app.event('menus-busy', '', '1'); try { await extra.pen?.()?.composed(); for (const f of files) if (!await twin(f)) fresh.push(f); take(fresh) } finally { app.event('menus-busy', '', '-1') } }
+  if (docs.length) try { await extra.pen?.()?.composed(); for (const { f, key } of docs) if (!await twin(f) && making.has(key)) { f.key = key; fresh.push(f) } take(fresh) } finally { for (const p of docs) { making.delete(p.key); app.event('comp-prep-off', p.key) } }
   if (prep.length) {
     // One after another, in the order they came, so they also stand in it.
     const done = prep.map(p => shrink(p.f).catch(e => e))
@@ -95,9 +98,11 @@ export const hold = async list => {
       app.event('comp-prep-off', key)
     }
   }
-  if (no) app.event('say', '', no)
+  if (no) app.event('say', 'error', no)
 }
 extra.hold = hold
+/** Keeps a place in the message that is open now for what is only asked for. `hold` takes it, or 'comp-prep-off' gives it back. */
+export const spot = extra.spot = () => { const key = crypto.randomUUID(); app.event('comp-prep', '', JSON.stringify([{ key, file: true }])); return key }
 extra['unprep'] = k => making.delete(k)
 
 const going = new Map(), states = new Map()
@@ -137,6 +142,6 @@ Object.assign(extra, {
   rekey: v => { const [from, to] = v.split(' '), f = held.get(from); held.delete(from); drop([from]); if (f) { held.set(to, f); stow(to, f) } },
   'peek-url': async k => { const f = held.get(k), url = f ? await urlOf(f) : ''; setTimeout(() => app.event('comp-peek-url', k, url)) },
   // A file the machine does not take is named by where it lies, if this computer is that machine.
-  'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && /^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('talk-note-pill-wrong', no.join('\n'), '')) },
+  'file-no': v => { const [k, ...no] = v.split('\n'), f = held.get(k); held.delete(k); drop([k]); let p = ''; try { p = f && window.desktopBridge?.getPathForFile?.(f) || '' } catch { } setTimeout(() => p && way() === 'direct' && (/^(localhost|127\.|\[?::1)/.test(new URL(window.bloodCodeServer ?? location.origin).hostname) || inside()) ? app.event('desk-put', '', p + '\n' + f.name) : app.event('talk-note-pill-wrong', no.join('\n'), '')) },
 })
 const chips = k => [...document.querySelectorAll('[data-input=draft] [data-raw]')].filter(x => x.dataset.raw.includes(`_${k})`))

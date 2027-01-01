@@ -4,9 +4,12 @@ import { hash } from './address.js'
 import { lay } from './panel_pen.js'
 import { drawn } from './panel_note.js'
 import './panel_look.js'
+import './panel_tree.js'
+import './panel_pinch.js'
+import './panel_page_find.js'
 import './panel_tabs.js'
 import { redraw } from './panel_review.js'
-import './panel_given.js'; import { popped, main } from './popped.js'
+import './panel_given.js'; import { covered } from './paste.js'; import { letter as latin } from './letter.js'; import { popped, main } from './popped.js'
 // One chat in a frame of the panel: files and menus belong to the page around it.
 const alone = parent !== window && new URLSearchParams(location.search).get('one'); if (alone) window.bloodCode.event('panel-one', '', alone)
 // It is narrow, but it is part of a wide window: rules about the window's width go by the page around it.
@@ -161,6 +164,8 @@ Object.assign(extra, {
     if (!watched.has(w)) { watched.add(w); sizes.observe(w); w.closest('[data-term]')?.addEventListener('wheel', termWheel, { passive: false }) } if (v[0] === '+') { w.pin = true; w.scrollTop = w.scrollHeight } },
   'panel-term-later': v => { const [ms, about, id] = v.split(' '); setTimeout(() => app.event('panel-term-waited', id, about), +ms) },
   'panel-term-next': () => requestAnimationFrame(() => app.event('panel-term-tick')),
+  // After a step to another folder the deepest crumb comes into view, and then the one it is at.
+  'panel-crumb-here': () => { const all = [...document.querySelectorAll('[data-file-crumb]')]; for (const e of [all.at(-1), all.find(e => e.dataset.currentFileCrumb === 'true')]) e?.scrollIntoView({ block: 'nearest', inline: 'nearest' }) },
   'panel-top': v => { const [name, y] = v.split(' '), w = deep(`[data-watch="${name}"]`); if (w) w.scrollTop = +y },
 })
 // How big a picture in the changes is, so its row can be as tall.
@@ -169,7 +174,7 @@ document.addEventListener('load', e => { const n = e.target, b = n.localName ===
 document.addEventListener('click', e => {
   const path = e.composedPath(); if (!(path[0]?.getRootNode?.() instanceof ShadowRoot)) return
   const b = path.find(n => n.dataset?.act || n instanceof ShadowRoot); if (!b?.dataset) return
-  e.preventDefault(); e.stopImmediatePropagation(); app.event(b.dataset.act, b.dataset.id ?? '')
+  e.preventDefault(); e.stopImmediatePropagation(); app.event(b.dataset.act, b.dataset.id ?? '', b.dataset.act === 'panel-node' ? (e.shiftKey ? 's' : '') + (e.metaKey || e.ctrlKey ? 'm' : '') + (e.detail > 1 ? '2' : '') : '')
 }, true)
 // A link in a message that names a file of the project opens it here, not in a new page.
 document.addEventListener('click', e => {
@@ -178,11 +183,15 @@ document.addEventListener('click', e => {
 }, true)
 // Terminals. Letters go through a hidden field so accents and other input methods work; every other key is named.
 const field = e => e.target?.dataset?.termInput
+// Words are found with ⌘F on a Mac. Elsewhere it is Ctrl+Shift+F, as Ctrl+F belongs to the shell. Split, new and close are in the table of src/menus_keys.blood.
+const MAC = /mac|iphone|ipad|ipod/i.test(navigator.platform), seeks = e => !e.altKey && (e.key.toLowerCase() === 'f' || (e.code === 'KeyF' && /[^\x00-\x7f]/.test(e.key))) && (MAC ? e.metaKey && !e.ctrlKey && !e.shiftKey : e.ctrlKey && e.shiftKey && !e.metaKey)
 document.addEventListener('keydown', e => {
   const id = field(e); if (!id || e.isComposing || e.key === 'Dead') return
   if (id.startsWith('sign-in/') && (e.key === 'Tab' || e.metaKey)) return
-  const m = +e.shiftKey + 2 * e.altKey + 4 * e.ctrlKey + 8 * e.metaKey, own = (a, v = '') => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id.slice(id.indexOf('/') + 1), v) }
-  if (e.metaKey && !e.ctrlKey && !e.altKey) { const k = e.key.toLowerCase(), say = (a, v = '') => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id, v) }; if (k === 'f' && !e.shiftKey) return say('panel-term-seek'); if (k === 'k' && !e.shiftKey) return say('panel-term-type', '\f'); if (k === 'd') return own(e.shiftKey ? 'panel-term-down' : 'panel-term-right'); if (k === 'n' && !e.shiftKey) return own('panel-term-new'); if (k === 'w' && !e.shiftKey) return own('panel-term-close'); if (!/^Arrow(Left|Right)$|^Backspace$/.test(e.key)) return }
+  const say = (a, v = '') => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id, v) }
+  if (seeks(e)) return say('panel-term-seek')
+  const m = +e.shiftKey + 2 * e.altKey + 4 * e.ctrlKey + 8 * e.metaKey
+  if (e.metaKey && !e.ctrlKey && !e.altKey) { const k = e.key.toLowerCase(); if (k === 'k' && !e.shiftKey) return say('panel-term-type', '\f'); if (!/^Arrow(Left|Right)$|^Backspace$/.test(e.key)) return }
   if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) { e.stopImmediatePropagation(); return }
   if (/^(Shift|Control|Alt|Meta|CapsLock)$/.test(e.key)) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-term-key', id, `${m} ${e.key}`)
@@ -208,7 +217,7 @@ document.addEventListener('input', e => { const id = bar(e); if (id) { e.stopImm
 document.addEventListener('keydown', e => {
   const box = e.target.closest?.('[data-term-bar]'), id = box?.dataset.termBar; if (!id || e.isComposing) return
   const say = a => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id) }
-  if (e.key === 'Escape') say('panel-term-shut'); else if (e.key === 'Enter' && e.target.localName === 'input') { if (!e.metaKey && !e.ctrlKey && !e.altKey) say(e.shiftKey ? 'panel-term-back' : 'panel-term-ahead') } else if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') say('panel-term-seek')
+  if (e.key === 'Escape') say('panel-term-shut'); else if (e.key === 'Enter' && e.target.localName === 'input') { if (!e.metaKey && !e.ctrlKey && !e.altKey) say(e.shiftKey ? 'panel-term-back' : 'panel-term-ahead') } else if (seeks(e)) say('panel-term-seek')
 }, true)
 Object.assign(extra, {
   'panel-term-bar': id => requestAnimationFrame(() => { const n = find(`[data-term-bar="${id}"] input`); n?.focus(); n?.select() }),
@@ -264,8 +273,10 @@ document.addEventListener('pointerdown', e => {
   e.target.addEventListener('pointermove', move); e.target.addEventListener('pointerup', done, { once: true }); e.target.addEventListener('pointercancel', done, { once: true })
 }, true)
 document.addEventListener('keydown', e => {
-  const cmd = /Mac/.test(navigator.platform) ? e.metaKey : e.ctrlKey, go = (a, id = '') => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id) }
-  if (e.target.closest?.('[data-surface-launcher-keys]') && !cmd && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) go('panel-key', e.key)
+  // Its letters work wherever the focus is, except where something is written.
+  const list = find('[data-surface-launcher-keys]'), k = latin(e); if (!list || !k || e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || !list.dataset.surfaceLauncherKeys.toLowerCase().includes(k)) return
+  if (!list.checkVisibility({ visibilityProperty: true }) || e.composedPath()[0]?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable=false])') || covered()) return
+  e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-key', k)
 }, true)
 // The arrow keys go through what the empty panel can open, round at both ends. A menu inside keeps its own keys.
 document.addEventListener('keydown', e => {

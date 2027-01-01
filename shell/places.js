@@ -1,11 +1,11 @@
 // The machines saved on this device with every address each is reached at. T3 Code's list and Blood Code's own are read and changed here;
 // what an address is called, where it goes in the order and what goes with it is decided in src/places*.blood.
-import { extra } from './main.js'; import { about, apiAt, bootstrapEnvs, catalog, forget, keepCatalog, keepPairs, pair, pairId, pairs, refused, routeId, served, used } from './link.js'
+import { extra } from './main.js'; import { about, bootstrapEnvs, catalog, endSsh, forget, keepCatalog, keepPairs, lastRead, listedFor, pair, pairId, pairs, pinned, refused, routeId, served, used } from './link.js'
 const app = window.bloodCode, find = s => document.querySelector(s), say = (...a) => app.event(...a)
 const text = e => e.why ? JSON.stringify(e.why) : e.message ?? String(e)
 
 export async function places() {
-  const c = await catalog(), out = new Map(), at = (id, label) => out.get(id) ?? out.set(id, { id, label, routes: [] }).get(id)
+  const c = await lastRead(), out = new Map(), at = (id, label) => out.get(id) ?? out.set(id, { id, label, routes: [] }).get(id)
   for (const t of c?.targets ?? []) {
     const p = c.profiles?.find(p => p.connectionId === t.connectionId), id = routeId(t), ssh = p?.target
     at(t.environmentId, t.label).routes.push({ id, kind: t._tag === 'RelayConnectionTarget' ? 'relay' : t._tag === 'SshConnectionTarget' ? 'ssh' : 'direct', url: p?.httpBaseUrl ?? '', ssh: ssh ? { alias: ssh.alias, host: ssh.hostname, user: ssh.username ?? '', port: ssh.port ?? 0 } : undefined, learned: !!p?.learned, connect: p?.authorization === 't3-connect', tailscale: p?.network === 'tailscale', direct: p?.pairedOver === 't3-connect' })
@@ -86,21 +86,21 @@ const again = async () => { await extra.repick?.(); await tell() }
 
 // Leaves a machine with these addresses in this order. What an address needed goes with it, and nothing left means the machine is forgotten.
 async function keep(id, ways, gone = !ways.length) {
-  const c = await catalog(), mine = c?.targets?.filter(t => t.environmentId === id) ?? []
+  const c = await listedFor(id), mine = c?.targets?.filter(t => t.environmentId === id) ?? []
   if (!mine.length) { const own = pairs(), kept = ways.map(w => own.find(p => p.id === id && pairId(p) === w)).filter(Boolean); keepPairs([...own.filter(p => p.id !== id), ...kept]) } else {
     const left = ways.map(w => mine.find(t => routeId(t) === w)).filter(Boolean), cut = mine.filter(t => !left.includes(t)), ids = new Set(cut.map(t => t.connectionId).filter(Boolean)), i = c.targets.indexOf(mine[0])
-    const ssh = c.profiles.filter(p => ids.has(p.connectionId) && p.target), others = c.targets.filter(t => t.environmentId !== id), before = c.targets.slice(0, i).filter(t => t.environmentId !== id).length, not = list => list?.filter(x => (x.environmentId ?? x) !== id)
+    const profiles = c.profiles, others = c.targets.filter(t => t.environmentId !== id), before = c.targets.slice(0, i).filter(t => t.environmentId !== id).length, not = list => list?.filter(x => (x.environmentId ?? x) !== id)
     c.targets = [...others.slice(0, before), ...left, ...others.slice(before)]; c.profiles = c.profiles.filter(p => !ids.has(p.connectionId)); c.credentials = c.credentials.filter(x => !ids.has(x.connectionId))
     if (gone || cut.some(t => t._tag === 'RelayConnectionTarget')) c.remoteDpopTokens = not(c.remoteDpopTokens)
     if (c.lastConnectedRoutes) c.lastConnectedRoutes = not(c.lastConnectedRoutes)
     if (gone) { c.disabledEnvironmentIds = not(c.disabledEnvironmentIds ?? []); c.pinnedEnvironmentIds = not(c.pinnedEnvironmentIds ?? []); if (c.githubRoutingPermissions) c.githubRoutingPermissions = not(c.githubRoutingPermissions); c.removedEnvironmentIds = [...not(c.removedEnvironmentIds ?? []), id] }
-    await keepCatalog(c); for (const p of ssh) await window.desktopBridge?.disconnectSshEnvironment?.(p.target).catch(() => {})
+    await keepCatalog(c); await endSsh(profiles, cut)
   }
   for (const k of [...refused]) if (k.startsWith(id + '\n')) refused.delete(k)
   if (gone) forget(id)
 }
 const ask = async (id, path, body) => {
-  const r = await apiAt(id, path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) })
+  const r = await pinned(id)(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) })
   if (!r.ok) throw Object.assign(Error('' + r.status), { code: r.status === 403 ? 'denied' : 'unavailable' }); return r.json()
 }
 Object.assign(extra, {
@@ -141,6 +141,14 @@ addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT' || find('[data-ssh-list] [data-highlighted]')) return; const go = e.target.closest('[data-r=layer]')?.querySelector('[data-place-go]'); if (!go) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('set-text', e.target.dataset.set, e.target.value); find('[data-r=layer] [data-place-go]:not([disabled])')?.click()
 }, true)
+// A choice in one of these windows is made like with any radio button: Space takes it, the arrow keys take the next one.
+document.addEventListener('keydown', e => {
+  const t = e.target.closest?.('[role=radio],[role=checkbox]'), group = t?.closest('[data-r=layer] [role=radiogroup]'), go = r => (r.closest('[data-act]') ?? r).click()
+  if (!t || t.closest('[data-git-dialog]') || !(group || t.closest('[data-no-machine]'))) return
+  if (e.key === ' ') { e.preventDefault(); return go(t) } if (!group || !e.key.startsWith('Arrow')) return
+  e.preventDefault(); const all = [...group.querySelectorAll('[role=radio]:not([data-disabled])')], i = (all.indexOf(t) + (/Down|Right/.test(e.key) ? 1 : -1) + all.length) % all.length
+  go(all[i]); requestAnimationFrame(() => group.querySelectorAll('[role=radio]:not([data-disabled])')[i]?.focus())
+})
 // An address is moved by its handle: with the pointer, or with Space, the arrow keys and Space again.
 let drag, lifted
 const rows = list => [...list.children], move = (list, li, to) => { app.event('place-move', list.dataset.routes, li.dataset.route + '\t' + to) }

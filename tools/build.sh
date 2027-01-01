@@ -18,6 +18,8 @@ opt="${OPT:-z}"
 lto="${LTO:-thin}"
 # Nothing of a build that broke off stays.
 rm -rf "$out/.new"; mkdir -p "$out/.new"
+# The engines and fonts of Office files are not in Git. First, so that a build without a network says so at once.
+node tools/office_get.mjs "$out/.new"
 # With Binaryen's wasm-split the program is cut in two, by the names of its functions. Without it, it stays one file.
 if command -v wasm-split >/dev/null 2>&1; then export BLOOD_CODE_NAMES=1; fi
 # When nothing it is made of has changed, the program of an earlier build is used again, with its packed copies. FRESH=1 builds it anyway.

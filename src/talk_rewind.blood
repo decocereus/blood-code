@@ -1,0 +1,143 @@
+/// What a rewind puts back on disk, and a rewind on its way: the words come back to the message box once the thread is where it was.
+namespace blood_code
+
+/// A state of a repository beside the thread's folder: after its turn `at`, or before the next one when no `run` is named.
+pub struct RepoShot { id: str, scope: str, at: i64, run: bool, state: str }
+
+/// A rewind that was asked for in the thread of the message box `box`, which has the machine in its name. `run` is the turn that goes,
+/// `taken` that the server took the command and `over` that it came to an end. Which repositories it left as they were can be said
+/// after that, and is `told` once.
+pub struct Unwind { box: str, command: str, run: str, text: str, raw: str, since: i64, taken: bool, over: bool, told: bool }
+
+/// The last rewind of each thread, and what the open one kept of its repositories.
+@derive(Default)
+pub struct Rewind { unwinds: Vec<Unwind>, shots: Vec<RepoShot>, folder_at: str, apart: bool }
+
+priv const REWIND_WAITS: i64 = 120000
+
+// What can be put back. After `rewindFileRestore` and `repositoryRewindCheckpoint` of T3 Code (MIT, T3 Tools Inc.).
+
+/// Whether a repository can go back to what it was after turn `turn`, by what was kept of it. The records are sparse: the first one at or
+/// after the turn is its own, or was made before the first later turn that changed the repository.
+pub fn repo_goes_back(shots: Vec<RepoShot>, scope: str, turn: i64) -> bool {
+    let first = std.u64.MAX
+    for i in 0..shots.len() {
+        let x: view RepoShot = shots[i]
+        if x.scope == scope && x.state == "ready" && x.at >= turn && (first == std.u64.MAX || x.at < shots[first].at) { first = i }
+    }
+    if first == std.u64.MAX { return false }
+    // What a later turn left behind holds its changes, not what was there before it.
+    if shots[first].at != turn && shots[first].run { return false }
+    // A turn in between whose state was not kept may have changed it.
+    !shots.any({ x => x.scope == scope && x.run && one_of("error missing", x.state) && x.at > turn && x.at < shots[first].at })
+}
+
+/// What a rewind to the state `at` can put back: "files", "repositories" when the project's own folder was not kept, or "".
+pub fn App.back_files(s: App, at: u64) -> str {
+    let m: view Mark = s.talk.marks[at]
+    // The server puts files back only in a worktree of the thread's own.
+    if m.chat_only || s.worktree_now().is_empty() { return "" }
+    if m.ready { return "files" }
+    let w: view Rewind = s.comp.rewind
+    if !m.missing || !w.apart || w.folder_at != "${s.open} ${s.worktree_now()}" { return "" }
+    for scope in s.talk.small.back.repos { if repo_goes_back(w.shots, scope, m.turn) { return "repositories" } }
+    ""
+}
+
+/// The dialog opened. Only a state that was not kept depends on the folder of the task: its repositories may still go back.
+pub fn App.back_folder(mut s: App, id: str) {
+    let tree = s.worktree_now()
+    for i in 0..s.items.len() {
+        if s.items[i].id != id { continue }
+        let at = s.mark_before(i)
+        if at == std.u64.MAX || !s.talk.marks[at].missing || tree.is_empty() { return }
+        s.comp.rewind.folder_at = "${s.open} $tree"
+        s.comp.rewind.apart = false
+        let _ = s.ask("comp:back-folder:${s.open} $tree", "workspace.taskFolder", "{\"worktreePath\":${quote(tree)}}")
+        return
+    }
+}
+
+pub fn App.back_folder_is(mut s: App, at: str, v: std.json.Cursor) fails { std.json.Bad } {
+    if at != s.comp.rewind.folder_at { return }
+    if v.opt_field("taskFolder")? is .Some(t) { if t.kind()? is .Object { s.comp.rewind.apart = !t.bool_or("projectIsWorktree", true)? } }
+}
+
+/// One thing the server kept. Those of a repository are told apart by their scope, which may be told later.
+pub fn App.rewind_shot(mut s: App, c: std.json.Cursor) fails { std.json.Bad } {
+    let run = ""
+    text(c, "runId", mut run)?
+    let one = RepoShot { id: c.str_or("id", "")?, scope: c.str_or("scopeId", "")?, at: c.i64_or("ordinalWithinScope", -1)?, run: !run.is_empty(), state: c.str_or("status", "")? }
+    for i in 0..s.comp.rewind.shots.len() { if s.comp.rewind.shots[i].id == one.id { s.comp.rewind.shots[i] = move one; return } }
+    s.comp.rewind.shots.push(move one)
+}
+
+// A rewind on its way
+
+/// The rewind under way in the open thread of the machine in use.
+priv fn App.unwind_here(s: App) -> u64 {
+    if s.comp.rewind.unwinds.is_empty() { return std.u64.MAX }
+    let box = s.open_box_key()
+    for i in 0..s.comp.rewind.unwinds.len() { if s.comp.rewind.unwinds[i].box == box && !s.comp.rewind.unwinds[i].over { return i } }
+    std.u64.MAX
+}
+
+priv fn App.unwind_by(s: App, command: str) -> u64 { for i in 0..s.comp.rewind.unwinds.len() { if s.comp.rewind.unwinds[i].command == command { return i } }; std.u64.MAX }
+
+pub fn App.rewinding(s: App) -> bool { s.unwind_here() != std.u64.MAX }
+
+pub fn App.rewind_go(mut s: App, i: u64, m: Mark, files: bool) {
+    if s.lost { s.comp_woe(s.open, "Reconnect ${s.machine_name("")} before reverting checkpoints."); return }
+    if s.prep_here() { s.comp_woe(s.open, "Wait for attachments to finish preparing before rewinding."); return }
+    let raw = s.fact_raw(s.items[i].id)
+    if s.menus.held.len() + members(inner(raw, "attachments")).len() > HELD_MOST { s.comp_woe(s.open, "Make room for this message's attachments in the composer before rewinding."); return }
+    s.woe_off()
+    let once = s.fresh()
+    let box = s.open_box_key()
+    s.comp.rewind.unwinds.retain { u => u.box != box }
+    s.comp.rewind.unwinds.push(Unwind { box, command: once.clone(), run: s.items[i].run.clone(), text: s.items[i].text.clone(), raw, since: s.now, taken: false, over: false, told: false })
+    s.back_stale()
+    let _ = s.ask("comp:back:$once", "orchestration.dispatchCommand", "{\"type\":\"checkpoint.rollback\",\"restoreFiles\":$files,\"commandId\":${quote(once)},\"threadId\":${quote(s.open)},\"scopeId\":${quote(m.scope)},\"checkpointId\":${quote(m.id)}}")
+}
+
+/// The server took the command; the thread itself says when it is done.
+pub fn App.went_back(mut s: App, command: str) { let i = s.unwind_by(command); if i != std.u64.MAX { s.comp.rewind.unwinds[i].taken = true; s.rewind_step() } }
+
+pub fn App.rewind_fails(mut s: App, command: str, why: str) {
+    let i = s.unwind_by(command)
+    if i == std.u64.MAX || s.comp.rewind.unwinds[i].over { return }
+    let (env, thread) = box_key_parts(s.comp.rewind.unwinds[i].box)
+    s.unwind_over(i)
+    let said = if why.trim().is_empty() { "Failed to revert thread state." } else { why.clone() }
+    // A thread of another machine may have the same id.
+    if env.is_empty() || env == s.box_env_here() { s.comp_woe(thread, said) } else { s.work_tell(said, "error") }
+}
+
+priv fn App.unwind_over(mut s: App, i: u64) { s.comp.rewind.unwinds[i].over = true; s.comp.rewind.unwinds[i].text = ""; s.comp.rewind.unwinds[i].raw = ""; s.back_stale() }
+
+/// Ends the rewind once the turn is undone in the thread. Until the reader is there again nothing is known of it.
+pub fn App.rewind_step(mut s: App) {
+    let i = s.unwind_here()
+    if i == std.u64.MAX { return }
+    let u = s.comp.rewind.unwinds[i].clone()
+    let loads = s.items.is_empty() && s.runs.is_empty()
+    if !loads && (s.undone(u.run) || (u.taken && s.run_at(u.run) == std.u64.MAX)) {
+        s.unwind_over(i)
+        s.take_back(u.box, u.text, u.raw)
+    } else if !loads && s.now - u.since > REWIND_WAITS { s.rewind_fails(u.command, "Timed out waiting for the thread to rewind.") }
+}
+
+/// The thread's record says what became of a rewind: why it failed, or what it left as it was.
+pub fn App.rewind_told(mut s: App, x: std.json.Cursor) fails { std.json.Bad } {
+    if x.opt_field("rollbackFailure")? is .Some(f) { if f.kind()? is .Object { let of = f.str_or("requestId", "")?; if !of.is_empty() { s.rewind_fails(of, f.str_or("message", "")?) } } }
+    if x.opt_field("rollbackUnrestored")? is .Some(u) { if u.kind()? is .Object {
+        let of = s.unwind_by(u.str_or("requestId", "")?)
+        if of == std.u64.MAX || s.comp.rewind.unwinds[of].told { return }
+        // However often the record is told again.
+        s.comp.rewind.unwinds[of].told = true
+        let names: Vec<str> = []
+        if u.opt_field("repositories")? is .Some(all) { let all = all; while all.next_elem()? is .Some(r) { names.push(r.as_str()?) } }
+        if names.is_empty() { return }
+        s.work_tell("Some repositories were not rewound\n${std.text.join(names, ", ")} had no snapshot from before these turns, so ${if names.len() == 1 { "it keeps" } else { "they keep" }} the changes. Check the uncommitted changes there.", "warning")
+    } }
+}

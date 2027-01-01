@@ -36,12 +36,12 @@ pub fn TicketPrefs.new() -> TicketPrefs { TicketPrefs { who: "all", status: "ope
 pub struct TicketAsked { what: str, id: u64, waiting: bool, error: str, page: Option<TicketPage>, loading: str, failed: str, aim: str, parts: Vec<TicketPart>, bad_at: str }
 
 pub struct Tickets {
-    prefs: TicketPrefs, views: Vec<SavedTicketView>, sent: str, asked: Vec<TicketAsked>, refreshing: bool, name: str
+    prefs: TicketPrefs, views: Vec<SavedTicketView>, shelf: ViewShelf, sent: str, asked: Vec<TicketAsked>, refreshing: bool
     /// Labels and people a filter offers, by the scopes they were read from.
     tags: Vec<Tag>, people: Vec<Assignable>, options_for: Vec<str>, options_wait: i64
 }
 
-pub fn Tickets.new() -> Tickets { Tickets { prefs: TicketPrefs.new(), views: [], sent: "", asked: [], refreshing: false, name: "", tags: [], people: [], options_for: [], options_wait: 0 } }
+pub fn Tickets.new() -> Tickets { Tickets { prefs: TicketPrefs.new(), views: [], shelf: ViewShelf.new(), sent: "", asked: [], refreshing: false, tags: [], people: [], options_for: [], options_wait: 0 } }
 
 pub fn Ticket.id(t: Ticket) -> str { "i:${t.tracker}|${t.host}|${t.scope}|${t.key}" }
 
@@ -125,8 +125,6 @@ pub fn App.tickets_ended(mut s: App, kind: str, why: str) {
 
 pub fn App.tickets_keep(mut s: App) { s.dom.tell('J', "workKeep", "{\"key\":\"t3.issues.preferences\",\"value\":${std.json.encode<TicketPrefs>(s.pages.work.tickets.prefs)}}") }
 
-pub fn App.ticket_views_keep(mut s: App) { s.dom.tell('J', "workKeep", "{\"key\":\"t3.issues.savedViews\",\"value\":${std.json.encode<Vec<SavedTicketView>>(s.pages.work.tickets.views)}}") }
-
 pub fn some_text(v: str) -> Option<str> { if v.is_empty() { .None } else { .Some(v.clone()) } }
 
 /// The labels and people the filters offer are read once a menu asks for them, from each scope the list covers.
@@ -134,18 +132,22 @@ pub fn App.tickets_sub(mut s: App, sub: str) {
     if s.kit.layer != "menu:work-i-filters" || (sub != "labels" && sub != "assignee") { return }
     let i = s.pages.work.tickets.at(s.pages.work.tickets.request())
     if i == std.u64.MAX { return }
-    let asks: Vec<str> = []
-    if s.pages.work.tickets.asked[i].page is .Some(p) {
+    let asks: Vec<(str, str)> = []
+    for part in s.pages.work.tickets.asked[i].parts {
+        // One that is away cannot say.
+        if !s.seat_up(part.seat) { continue }
+        let .Some(p) = part.page else { continue }
         for x in p.scopes.clone() ?? [] {
             if s.pages.work.tickets.prefs.hides(x.projectId) { continue }
             let ask = "{\"projectId\":${quote(x.projectId)},\"tracker\":${quote(x.tracker)}${if x.host is .Some(h) { ",\"host\":${quote(h)}" } else { "" }},\"scope\":${quote(x.scope)}}"
-            if !s.pages.work.tickets.options_for.contains(ask) { asks.push(ask) }
+            if !s.pages.work.tickets.options_for.contains(ask) { asks.push((part.seat.clone(), ask)) }
         }
     }
-    for a in asks { s.pages.work.tickets.options_for.push(a.clone()); s.pages.work.tickets.options_wait += 1; let _ = s.ask("work:tickets:options:$a", "issues.candidates", a) }
+    for (seat, a) in asks { s.pages.work.tickets.options_for.push(a.clone()); s.pages.work.tickets.options_wait += 1; let _ = s.ask_at(seat, "work:tickets:options:$a", "issues.candidates", a) }
 }
 
 pub fn App.tickets_event(mut s: App, name: str, id: str, value: str) -> bool {
+    s.views_hold("issues")
     match name {
         "work-isearch" => { s.pages.work.tickets.prefs.q = some_text(value); s.dom.tell('J', "workLater", "work-i-settled 300") },
         "work-i-settled" => { s.pages.work.tickets.sent = (s.pages.work.tickets.prefs.q.clone() ?? "").trim().clone(); s.tickets_keep() },
@@ -159,7 +161,6 @@ pub fn App.tickets_event(mut s: App, name: str, id: str, value: str) -> bool {
         "work-i-more" => s.tickets_onward(id),
         "menu-work-i-sort" => s.work_open("menu:work-i-sort", ""),
         "menu-work-i-filters" => s.work_open("menu:work-i-filters", ""),
-        "menu-work-i-views" => s.work_open("menu:work-i-views", ""),
         "menu-work-i-hosts" => s.work_open("menu:work-i-hosts", ""),
         "work-i-sort" => { s.pages.work.tickets.prefs.order = if id == "created" { .Some("created") } else { .None }; s.close_layer(); s.tickets_keep() },
         "work-i-host" => { s.pages.work.tickets.prefs.host = some_text(id); s.close_layer(); s.tickets_keep() },
@@ -189,18 +190,6 @@ pub fn App.tickets_event(mut s: App, name: str, id: str, value: str) -> bool {
             s.pages.work.tickets.prefs.hideProjects = if list.is_empty() { .None } else { .Some(list) }
             s.tickets_keep()
         },
-        "menu-work-i-save" => { s.pages.work.tickets.name = if s.pages.work.tickets.prefs.who == "assigned" { "Issues Assigned to Me" } else { "" }; s.show_layer("menu:work-i-save", "issues") },
-        "work-i-name" => { s.pages.work.tickets.name = value.clone() },
-        "work-i-save-view" => {
-            let n = s.pages.work.tickets.name.trim().clone()
-            if n.is_empty() { return true }
-            let v = SavedTicketView { id: "view-${s.now}", name: n, preferences: s.pages.work.tickets.prefs.clone() }
-            s.pages.work.tickets.views.push(v)
-            s.close_layer()
-            s.ticket_views_keep()
-        },
-        "work-i-view" => { for v in s.pages.work.tickets.views.clone() { if v.id == id { s.pages.work.tickets.prefs = v.preferences.clone(); s.pages.work.tickets.sent = (v.preferences.q.clone() ?? "").trim().clone(); let q = quote(v.preferences.q.clone() ?? ""); s.dom.tell('J', "workValue", "{\"input\":\"work-isearch\",\"value\":$q}") } }; s.close_layer(); s.tickets_keep() },
-        "work-i-view-drop" => { s.pages.work.tickets.views.retain { v => v.id != id }; s.ticket_views_keep() },
         _ => { return false },
     }
     true
@@ -210,7 +199,6 @@ pub fn App.tickets_event(mut s: App, name: str, id: str, value: str) -> bool {
 
 const W_OPTIONS: [(str, str, str, str); 7] = [("status", "open", "Open", "circle-dot"), ("status", "closed", "Closed", "circle-check"), ("status", "all", "All", "layers"), ("who", "all", "Everyone", "users"), ("who", "assigned", "Assigned to me", "user-check"), ("who", "authored", "Opened by me", "pen-line"), ("who", "mentioned", "Mentioning me", "at-sign")]
 
-pub fn same_tickets(a: TicketPrefs, b: TicketPrefs) -> bool { std.json.encode<TicketPrefs>(a) == std.json.encode<TicketPrefs>(b) }
 
 pub fn App.v_tickets(s: App) -> str {
     let t: view Tickets = s.pages.work.tickets
@@ -224,9 +212,7 @@ pub fn App.v_tickets(s: App) -> str {
     let n: u64 = (p.label.clone() ?? []).len()
     for on in [p.status != "open", p.who != "all", p.hideProjects is .Some(_), p.assignee is .Some(_)] { if on { n += 1 } }
     h.push_str(w_btn(look, "menu-work-i-filters", "", "", opened(l == "menu:work-i-filters"), "${w_icon("list-filter", "size-4")}<span>Filters</span>${if n > 0 { "<span class=\"rounded-full bg-muted px-1.5 text-xs text-muted-foreground tabular-nums\">$n</span>" } else { "" }}"))
-    let named = ""
-    for v in t.views { if same_tickets(v.preferences, p) { named = v.name.clone() } }
-    h.push_str(w_btn(look, "menu-work-i-views", "", if named.is_empty() { "Saved issue views" } else { "Saved issue views: $named" }, opened(l == "menu:work-i-views"), "${w_icon("bookmark", "size-4")}<span class=\"max-w-40 truncate\">${if named.is_empty() { "Views" } else { esc(named) }}</span>${w_icon("chevron-down", "size-3 shrink-0")}"))
+    h.push_str(s.v_views_button("issues"))
     let hosts = s.ticket_hosts()
     if !hosts.is_empty() {
         let now = p.host.clone() ?? ""
@@ -260,6 +246,7 @@ pub fn w_nothing(title: str, about: str, more: str) -> str {
 
 pub fn App.v_tickets_body(s: App, mut h: std.bytes.Bytes) {
     let t: view Tickets = s.pages.work.tickets
+    if s.no_issues() { h.push_str(v_no_issues()); return }
     if s.tickets_hidden() { h.push_str(w_nothing("Every project is hidden", "", w_btn(p_work_c_outline(), "work-i-project", "", "", "", "Show all projects"))); return }
     let i = t.at(t.request())
     if i == std.u64.MAX || (t.asked[i].waiting && t.asked[i].page is .None) { h.push_str(w_ghost(7, "").replace("Loading", "Loading issues")); return }
@@ -341,13 +328,6 @@ pub fn App.tickets_layer(s: App) -> str {
             for (host, name, kind) in s.ticket_hosts() { rows.push(w_plain_radio("work-i-host", host, now == host, w_forge(kind, "size-3.5"), name)) }
             w_menu(s.hang(w.spot, 66, true), "<div role=\"group\">$rows</div>")
         },
-        "menu:work-i-views" => {
-            let rows = ""
-            for v in t.views { rows.push("<div class=\"group/view flex items-center\"><div class=\"min-w-0 flex-1\">${w_radio(false, "work-i-view", v.id, same_tickets(v.preferences, t.prefs), w_icon("bookmark", "size-3.5"), v.name, "")}</div>${w_btn(p_work_c_icon_xs(), "work-i-view-drop", v.id, "Delete ${v.name}", "", w_icon("trash-2", "size-3.5"))}</div>") }
-            if !t.views.is_empty() { rows.push(w_menu_line()) }
-            w_menu(s.hang(w.spot, 38, false), "$rows${w_item("menu-work-i-save", "", "", "${w_icon("plus", "")}Save current view…")}")
-        },
-        "menu:work-i-save" => w_dialog("Save issue view", "Save your search, filters, and sort order on this device.", "<div class=\"flex flex-col gap-2\"><label class=\"inline-flex items-center gap-2 text-base/4.5 sm:text-sm/4 font-medium text-foreground\" for=\"work-i-name\">View name</label><span class=\"${p_work_c_line()}\" data-size=\"default\" data-slot=\"input-control\"><input id=\"work-i-name\" data-slot=\"input\" dir=\"auto\" maxlength=\"80\" placeholder=\"Issues Assigned to Me\" data-input=\"work-i-name\" data-work-focus=\"\" class=\"h-8.5 w-full min-w-0 rounded-[inherit] px-[calc(--spacing(3)-1px)] leading-8.5 outline-none placeholder:text-placeholder sm:h-7.5 sm:leading-7.5\" value=\"${esc(t.name)}\"></span></div>", "work-i-save-view", "Save", t.name.trim().is_empty()),
         "menu:work-i-filters" => s.v_ticket_filters(),
         _ => "",
     }

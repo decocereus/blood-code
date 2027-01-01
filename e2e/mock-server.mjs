@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { inScene, SCENES } from './scenes.mjs'
+import { PAPERS, TEXTS } from './papers.mjs'
 import { chunk, failExit, okExit, sendJson, serveDist } from './serve.mjs'
 
 const args = process.argv.slice(2)
@@ -13,6 +14,8 @@ const distDir = resolve(arg('--dist', join(import.meta.dir, '..', 'dist')))
 const reqPort = Number(arg('--port', '0'))
 const envId = arg('--env-id', 'env-e2e-local')
 const label = arg('--label', 'E2E Local')
+// Shortcuts beside the few every suite has, as JSON.
+const moreKeys = JSON.parse(arg('--keys', '[]'))
 // A machine beside the one that serves the page: it has one project of its own and no threads, and pages of other addresses may ask it.
 const second = args.includes('--second')
 const CORS = second ? { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' } : {}
@@ -22,6 +25,8 @@ if (!existsSync(join(distDir, 'blood-code.wasm'))) {
   process.exit(1)
 }
 let rest = ''; const kept = []
+// What the t3.json of every project says, once a test gave it a text.
+let t3json = ''
 const wasmSize = statSync(join(distDir, 'blood-code.wasm')).size
 
 let rpcLog = []
@@ -103,8 +108,22 @@ function sayList(ws, id, ask) {
 let mute = [], reads = false, writes = false
 // While the list is held back, nothing behind it on that socket arrives either, as on a slow line.
 let hold = false
+// The pull requests of this machine, and the answers that wait while its host is slow.
+let pulls = { entries: [], slow: false }, pullsWait = []
 // Whether Codex is signed in here with a ChatGPT plan that is shared.
 let plan = false
+// Whether the server looks into problems with T3 Code itself, has a skill in a file, and takes files that are no pictures.
+let helps = false
+// Whether the project has files: the ones of papers.mjs, and a folder.
+let shelf = false
+// For the suite `folderTabs`: what the folders of the machine hold, in the project and outside of it. Any other path in one of them is a file.
+const FOLDERS = { '/tmp/e2e/one': ['src/', 'notes.txt'], '/tmp/e2e/one/src': ['tide/', 'main.txt'], '/tmp/e2e/one/src/tide': ['low.txt'], '/srv': ['charts/'], '/srv/charts': ['north/', 'key.txt'], '/srv/charts/north': ['fjord.txt'] }
+let folders = false, listed = []
+const folderAt = (cwd, path) => [path?.startsWith('/') ? '' : cwd, path].filter(Boolean).join('/').replace(/\/+$/, '')
+// The first message of the thread while its worktree is made, "running" until the page cancels it: then "cancelled", and told a moment after the answer, as a real server does.
+let setup = ''
+const setupSaid = () => ({ threadId: THREAD_MAIN, phase: setup, startedAt: NOW, endedAt: setup === 'running' ? null : new Date().toISOString(), sequence: setup === 'running' ? 1 : 2, stages: [{ id: 'checkout', status: setup, startedAt: NOW, endedAt: null, tail: [] }] })
+const setupThread = () => ({ ...THREADS[0], status: setup === 'running' ? 'preparing' : 'idle', activeRunId: setup === 'running' ? 'run-1' : null, latestRunId: 'run-1' })
 const crowdThreads = () => Array.from({ length: crowd }, (_, i) => ({ ...THREADS[0], id: `e2e-crowd-${i}`, title: `Crowd thread ${i}`, updatedAt: '2026-12-23T04:00:00.000Z', createdAt: '2026-12-23T04:00:00.000Z', ...(busy ? { status: 'running', activeRunId: `run-crowd-${i}`, latestRunStartedAt: new Date(Date.now() - 90000 * (i + 1)).toISOString() } : {}) }))
 // Threads that a first message made: the turn runs until /e2e/finish.
 const launched = new Map()
@@ -131,6 +150,7 @@ let activity = ''
 let lock = '', locked = false
 function activitySnapshot() {
   const projection = scene ? inScene(scene, makeMainProjection()) : makeMainProjection()
+  if (setup) return Object.assign(projection, { thread: setupThread(), subagents: [], providerSessions: [], turnItems: projection.turnItems.slice(0, 1), runs: [{ ...projection.runs[0], status: setup === 'running' ? 'preparing' : 'cancelled', startedAt: null, completedAt: null, workspacePreparation: { type: 'worktree' } }] })
   if (files.length) projection.turnItems[0].attachments = files.map((name, i) => ({ type: 'file', id: `file-${i}`, name, mimeType: 'application/octet-stream', sizeBytes: 2048 }))
   if (fault) {
     Object.assign(projection.runs[0], { id: fault.run, status: 'failed' })
@@ -162,6 +182,9 @@ function activitySnapshot() {
   projection.turnItems.push({...item,...request})
   return projection
 }
+
+/** The same conversation as thread `id`: a page takes no answer that names another one. */
+const named = (projection, id) => ({ ...projection, thread: { ...projection.thread, id } })
 
 function makeMainProjection() {
   return {
@@ -217,6 +240,7 @@ const server = Bun.serve({
     const u = new URL(req.url)
     if (second && req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS })
     if (second && u.pathname === '/api/auth/pairing-token') return Response.json({ id: 'link-e2e', credential: 'E2ECODE', expiresAt: LINK.expiresAt }, { headers: CORS })
+    if (second && u.pathname === '/oauth/token' && req.method === 'POST') return Response.json({ access_token: 'e2e', token_type: 'Bearer', expires_in: 3600 }, { headers: CORS })
     if (second && u.pathname === '/api/auth/websocket-ticket') return Response.json({ ticket: 'e2e' }, { headers: CORS })
     if (u.pathname === '/ws' || u.pathname === '/rpc') {
       if (srv.upgrade(req, { data: {} })) return undefined
@@ -246,11 +270,19 @@ const server = Bun.serve({
     if (u.pathname === '/e2e/tell' && req.method === 'POST') return req.json().then(changes => { for (const ws of sockets) if (ws.data.shellId) sendJson(ws, chunk(ws.data.shellId, changes)); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/mute' && req.method === 'POST') { mute = (u.searchParams.get('tags') ?? '').split(',').filter(Boolean); return Response.json({ ok: true }) }
     // The sockets that are open now stay open and nothing answers on them any more, as when the line died.
+    if (u.pathname === '/e2e/pulls' && req.method === 'POST') return req.json().then(o => { pulls = { entries: [], slow: false, ...o }; if (!pulls.slow) for (const go of pullsWait.splice(0)) go(); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/hold' && req.method === 'POST') { hold = u.searchParams.get('is') === '1'; if (!hold) for (const ws of sockets) { const had = ws.data.held ?? []; ws.data.held = null; for (const o of had) sendJson(ws, o) } return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/deaf' && req.method === 'POST') { for (const ws of sockets) ws.data.deaf = true; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/reads' && req.method === 'POST') { reads = u.searchParams.get('is') === '1'; writes = reads && u.searchParams.get('write') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/setup' && req.method === 'POST') { setup = u.searchParams.get('is') ?? ''; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/plan' && req.method === 'POST') { plan = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/helps' && req.method === 'POST') { helps = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/drop' && req.method === 'POST') { for (const ws of sockets) ws.close(); return Response.json({ ok: true }) }
+    if (u.pathname === '/e2e/folders') { if (req.method === 'POST') { folders = u.searchParams.get('is') === '1'; listed = [] } return Response.json(listed) }
+    if (u.pathname === '/e2e/shelf' && req.method === 'POST') { shelf = u.searchParams.get('is') === '1'; return Response.json({ ok: true }) }
+    if (TEXTS[decodeURIComponent(u.pathname.slice(12))] && u.pathname.startsWith('/e2e/papers/')) return new Response(TEXTS[decodeURIComponent(u.pathname.slice(12))])
+    if (PAPERS[u.pathname.slice(12)] && u.pathname.startsWith('/e2e/papers/')) return new Response(PAPERS[u.pathname.slice(12)]())
+    if (u.pathname === '/e2e/t3json' && req.method === 'POST') return req.json().then(said => { t3json = JSON.stringify(said); return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/files' && req.method === 'POST') return req.json().then(names => { files = names; return Response.json({ ok: true }) })
     if (u.pathname === '/e2e/scene' && req.method === 'POST') { const is = u.searchParams.get('is') ?? ''; if (is && !SCENES[is]) return new Response(null, { status: 400 }); scene = is; return Response.json({ ok: true }) }
     if (u.pathname === '/e2e/fault' && req.method === 'POST') return req.json().then(one => { fault = one; tellThread(THREAD_MAIN); return Response.json({ ok: true }) })
@@ -277,6 +309,8 @@ const server = Bun.serve({
         capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true, serverVersion: '0.0.0-e2e' },
       }, { headers: CORS })
     }
+    // The last part of a thread for a page that does not follow it. It is newer than what the stream says.
+    if (/^\/api\/orchestration\/threads\/[^/]+\/bounded$/.test(u.pathname)) return Response.json({ snapshotSequence: 2, historyCursor: null, hasMoreHistory: false, latestLocalTurnOrdinal: 1, projection: named(makeMainProjection(), decodeURIComponent(u.pathname.split('/')[4])) }, { headers: CORS })
     if (u.pathname === '/e2e/lock' && req.method === 'POST') { lock = u.searchParams.get('code') ?? ''; locked = !!lock; return Response.json({ ok: true }) }
     if (u.pathname === '/api/auth/browser-session' && req.method === 'POST') return req.json().then(o => {
       if (!lock || o.credential !== lock) return Response.json({ _tag: 'EnvironmentAuthInvalidError', code: 'auth_invalid', reason: 'invalid_credential' }, { status: 401 })
@@ -338,7 +372,7 @@ const server = Bun.serve({
             return
           }
           ;(ws.data.threads ??= new Map()).set(tid, id)
-          const proj = launched.has(tid) ? launchedProjection(launched.get(tid)) : tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : activitySnapshot()
+          const proj = launched.has(tid) ? launchedProjection(launched.get(tid)) : tid === THREAD_SUB ? makeSubagentProjection(payload?.acceptCompactItemBodies === true) : named(activitySnapshot(), tid)
           sendJson(ws, chunk(id, [{ kind: 'snapshot', snapshotSequence: 1, projection: proj }]))
           return
         }
@@ -401,12 +435,14 @@ const server = Bun.serve({
         case 'subscribeServerConfig': {
           const cfg = {
             version: '0.0.0-e2e',
+            threadFind: true,
             environmentId: envId,
             ...(second ? { cwd: '/home/e2e', directEndpoints: [{ kind: 'lan', httpBaseUrl: 'http://192.168.7.7:3773/' }] } : {}),
             label,
-            environment: { environmentId: envId, label, capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true } },
+            environment: { environmentId: envId, label, capabilities: { issues: true, vcsBranchStatus: true, storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true, ...(helps ? { triage: true, fileAttachments: { maxUploadBytes: 52428800 } } : {}) } },
+            ...(helps ? { scratchWorkspaceRoot: '/home/e2e/scratch' } : {}),
             providers: [
-              { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, installed:true, auth:{}, status: 'ready',
+              { id: 'claudeAgent', instanceId: 'claudeAgent', driver: 'claudeAgent', name: 'Claude', enabled: true, installed:true, auth:{}, status: 'ready', ...(helps ? { skills: [{ name: 'tide-check', path: '/home/e2e/skills/tide-check/SKILL.md', enabled: true, displayName: 'Tide Check' }] } : {}),
                 usageLimits:{checkedAt:new Date().toISOString(),windows:[
                   {id:'five_hour',kind:'session',label:'Session',usedPercent:23,windowDurationMins:300,resetsAt:new Date(Date.now()+7200000).toISOString()},
                   {id:'seven_day',kind:'weekly',label:'Weekly',usedPercent:100,windowDurationMins:10080,resetsAt:new Date(Date.now()+172800000).toISOString()},
@@ -414,7 +450,7 @@ const server = Bun.serve({
               ...(plan ? [{ instanceId: 'codex', driver: 'codex', displayName: 'Codex', enabled: true, installed: true, status: 'ready', auth: { status: 'authenticated', type: 'chatgpt', email: 'reader@example.com', subscriptionSharing: true }, models: [] }] : []),
             ],
             settings: serverSettings,
-            keybindings: [['sidebar.toggle', 'b'], ['chat.find', 'f']].map(([command, key]) => ({ command, shortcut: { key, modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } })),
+            keybindings: [{ command: 'sidebar.toggle', shortcut: { key: 'b', modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } }, { command: 'chat.find', shortcut: { key: 'f', modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } }, ...(shelf ? [{ command: 'preview.find', shortcut: { key: 'f', modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false }, whenAst: { type: 'identifier', name: 'previewFocus' } }] : []), { command: 'view.reopenClosed', shortcut: { key: 't', modKey: true, metaKey: false, ctrlKey: false, shiftKey: true, altKey: false } }, ...moreKeys],
             capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true },
           }
           sendJson(ws, tag === 'server.getConfig' ? okExit(id, cfg) : chunk(id, [{ type: 'snapshot', config: cfg }]))
@@ -422,7 +458,7 @@ const server = Bun.serve({
         }
         case 'server.updateSettings':
           serverSettings = { ...serverSettings, ...(payload?.patch ?? payload ?? {}) }
-          sendJson(ws, okExit(id, { settings: serverSettings }))
+          sendJson(ws, okExit(id, { ...serverSettings, settings: serverSettings }))
           return
         case 'server.getStorageCleanupReport':
           sendJson(ws, chunk(id, [{
@@ -455,6 +491,16 @@ const server = Bun.serve({
         case 'homeWidgets.subscribe':
           sendJson(ws, chunk(id, [{ kind: 'snapshot', widgets }]))
           return
+        // One project has another branch checked out than its threads began on.
+        case 'subscribeVcsBranch':
+          sendJson(ws, chunk(id, [{ isRepo: true, refName: String(payload?.cwd).endsWith('/tidepool') ? 'low-tide' : 'main' }]))
+          return
+        case 'orchestration.searchThreads':
+          sendJson(ws, okExit(id, { matches: [] }))
+          return
+        case 'vcs.refreshBranch':
+          sendJson(ws, okExit(id, null))
+          return
         case 'subscribeVcsStatus':
           sendJson(ws, chunk(id, [{ local: { isRepo: true, refName: 'main', workingTree: { insertions: 12, deletions: 3, files: [] } } }]))
           return
@@ -462,7 +508,7 @@ const server = Bun.serve({
           sendJson(ws, chunk(id, [[]]))
           return
         case 'pullRequests.list':
-          sendJson(ws, okExit(id, { viewers: {}, providers: [], entries: [], errors: [], truncated: false, nextCursors: {} }))
+          { const go = () => sendJson(ws, okExit(id, { viewers: {}, providers: pulls.entries.length ? [{ host: 'github.com', kind: 'github', searchesOnHost: true, configured: true, projectCount: 1 }] : [], entries: payload.involvement === 'all' ? pulls.entries : [], errors: [], truncated: false, nextCursors: {} })); if (pulls.slow) pullsWait.push(go); else go() }
           return
         case 'issues.list':
           sendJson(ws, okExit(id, { viewers: {}, trackers: [], entries: [], errors: [], truncated: false, nextCursors: {} }))
@@ -470,15 +516,52 @@ const server = Bun.serve({
         case 'issues.templates':
           sendJson(ws, okExit(id, { templates: [], externalTemplates: [], blankIssuesEnabled: true }))
           return
+        case 'subscribeWorktreeSetup':
+          ws.data.setupId = id
+          if (setup && payload.threadId === THREAD_MAIN) sendJson(ws, chunk(id, [setupSaid()])); else sendJson(ws, okExit(id, {}))
+          return
+        case 'worktreeSetup.cancel':
+          if (setup !== 'running') return sendJson(ws, okExit(id, { cancelled: false }))
+          setup = 'cancelled'
+          sendJson(ws, okExit(id, { cancelled: true }))
+          setTimeout(() => { for (const w of sockets) { if (w.data.setupId) sendJson(w, chunk(w.data.setupId, [setupSaid()])); if (w.data.shellId) sendJson(w, chunk(w.data.shellId, [{ kind: 'thread.updated', thread: setupThread() }])) } tellThread(THREAD_MAIN) }, 150)
+          return
+        case 'server.prepareTriage':
+          sendJson(ws, okExit(id, { prompt: '[triage-playbook.md](/home/e2e/triage/triage-playbook.md) ' }))
+          return
+        case 'projects.ensureScratch':
+          if (helps) sendJson(ws, chunk(ws.data.shellId, [{ kind: 'project.updated', project: { ...PROJECTS[0], id: 'proj-scratch', title: 'No project', workspaceRoot: '/home/e2e/scratch' } }]))
+          sendJson(ws, okExit(id, helps ? { projectId: 'proj-scratch' } : {}))
+          return
+        case 'projects.listEntries':
+          if (folders) {
+            const names = FOLDERS[folderAt(payload.cwd, payload.directoryPath)], under = payload.directoryPath ? payload.directoryPath + '/' : ''; listed.push(`${payload.cwd} ${payload.directoryPath}`)
+            sendJson(ws, names ? okExit(id, { entries: names.map(n => ({ path: under + n.replace('/', ''), kind: n.endsWith('/') ? 'directory' : 'file' })), truncated: false }) : failExit(id, 'No such folder')); return
+          }
+          sendJson(ws, okExit(id, shelf ? { entries: payload.path || payload.directory ? [] : [{ path: 'docs', kind: 'directory' }, ...Object.keys({ ...TEXTS, ...PAPERS }).map(path => ({ path, kind: 'file' }))], truncated: false } : {}))
+          return
         case 'projects.readFile':
-          sendJson(ws, okExit(id, { relativePath: payload.relativePath, contents: EIGHT, byteLength: EIGHT.length, truncated: false }))
+          if (folders && FOLDERS[folderAt(payload.cwd, payload.relativePath)]) { sendJson(ws, { _tag: 'Exit', requestId: id, exit: { _tag: 'Failure', cause: [{ _tag: 'Fail', error: { _tag: 'ProjectReadFileError', failure: 'path_not_file', message: 'Not a file' } }] } }); return }
+          if (shelf && TEXTS[payload.relativePath]) { const contents = TEXTS[payload.relativePath]; sendJson(ws, okExit(id, { relativePath: payload.relativePath, contents, byteLength: contents.length, truncated: false })); return }
+          if (String(payload.relativePath).endsWith('/SKILL.md')) { const contents = '---\nname: tide-check\n---\nLook at the tide first.\n'; sendJson(ws, okExit(id, { relativePath: payload.relativePath, contents, byteLength: contents.length, truncated: false })); return }
+        {
+          const contents = t3json && payload.relativePath === 't3.json' ? t3json : EIGHT
+          sendJson(ws, okExit(id, { relativePath: payload.relativePath, contents, byteLength: contents.length, truncated: false }))
+          return
+        }
+        // The second machine has a folder beside its project, and a command for new worktrees that nobody allowed yet.
+        case 'workspace.listFolders':
+          sendJson(ws, okExit(id, { folders: second ? [{ path: '/srv/tools', name: 'Tools', state: 'git' }] : [] }))
+          return
+        case 'workspace.layoutCommands':
+          sendJson(ws, okExit(id, { commands: second ? [{ kind: 'create', command: 'just make', approved: false }] : [] }))
           return
         case 'projects.writeFile':
           sendJson(ws, okExit(id, { relativePath: payload.relativePath }))
           return
         // A picture of the project is one that the page itself carries.
         case 'assets.createUrl':
-          sendJson(ws, okExit(id, payload.resource?.path === 'picture.png' ? { relativeUrl: '/mcp-claude.png' } : {}))
+          sendJson(ws, okExit(id, payload.resource?.path === 'picture.png' ? { relativeUrl: '/mcp-claude.png' } : PAPERS[payload.resource?.path?.split('/').pop()] || shelf && TEXTS[payload.resource?.path?.split('/').pop()] ? { relativeUrl: '/e2e/papers/' + encodeURIComponent(payload.resource.path.split('/').pop()) } : {}))
           return
         default:
           sendJson(ws, okExit(id, {}))

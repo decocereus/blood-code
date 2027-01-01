@@ -1,5 +1,5 @@
 // What the message box needs from the browser: ⌘ held or not, the stash in localStorage, the arrows at the edge of the draft, long pastes. Decisions are in src/comp*.blood.
-import { extra, hello, beyond, aside } from './main.js'; import { held } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, page, pen } from './comp_rich.js'; import { link } from './desktop.js'; import './comp_drop.js'
+import { extra, hello, beyond, aside } from './main.js'; import { held } from './menus.js'; import { stow } from './menus_keep.js'; import { carries, page, pen } from './comp_rich.js'; import './desktop.js'; import './comp_drop.js'; import './paste.js'
 const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]'), mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), key = mac ? 'metaKey' : 'ctrlKey'
 // Send shows what a click would do while ⌘ is held, over it or on the keyboard.
 let other = false; const mod = on => { if (on !== other) { other = on; app.event('comp-other', '', on ? '1' : '') } }
@@ -85,21 +85,19 @@ extra['comp-opening'] = id => { const all = (find(`[data-r="text:${CSS.escape(id
 let rest = null
 const KEYS = /(?:^|[\s"'=])(?:sk-|gh[pousr]_|github_pat_|AIza|gsk_|xai-|hf_|pplx-|r8_|[sr]k_(?:live|test)_|npm_|lin_api_|SG\.|xox[bp]-)[\w-]{16}/
 extra['comp-keys-rest'] = v => { rest = v }
-// The menu of the app pastes without a key.
-extra['paste-plain'] = () => { plain = Date.now() }
 extra['comp-keys-put'] = v => { pen()?.end(); extra['put-all'](v) }
 extra['comp-keys-cut'] = v => { const p = pen(), at = p?.said().indexOf(v) ?? -1; if (at >= 0) p.edit(at, at + v.length, '') }
 addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.target.dataset?.input === 'comp-key-name') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-key-rename', e.target.dataset.id) } }, true)
 document.addEventListener('paste', e => {
-  if (!e.target.closest?.('[data-input=draft]') || e.clipboardData.files.length || carries(e.clipboardData)) return
+  if (!e.target.closest?.('[data-input=draft]') || carries(e.clipboardData)) return
   const t = e.clipboardData.getData('text/plain'); if (!t) return
   // A line that may be an API key: Blood takes the keys out and says what is left. ⇧ pastes everything as it is.
   if (!page.bare() && KEYS.test(t)) { rest = null; app.event('comp-keys-paste', '', t); if (rest !== null) { e.preventDefault(); e.stopImmediatePropagation(); const { start, end } = pen().range(); if (rest) pen().paste(rest); else if (end > start) pen().edit(start, end, ''); return } }
   const ask = () => { paste = ''; app.event('comp-paste', `${t.length} ${(({ start, end }) => end - start)(pen().range())} ${page.bare() ? 1 : 0}`, String(t.length < 8000 ? t.length : new Blob([t]).size)) }; ask(); if (!paste) return
   e.preventDefault(); e.stopImmediatePropagation(); if (paste === 'no') return
   // While the input method writes a word the file waits, and another long paste may take its name meanwhile.
-  const first = paste, go = () => { if (!/^file /.test(paste)) { if (paste === 'no') return; paste = first } const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); return extra.hold([f]).then(() => app.event('comp-pasted', f.name, f.size + (mac ? ' isMac' : ''))) }, waits = pen().composed()
-  if (waits) waits.then(() => { ask(); go() }); else go()
+  const first = paste, go = at => { if (!/^file /.test(paste)) { if (paste === 'no') return at && app.event('comp-prep-off', at); paste = first } const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); return extra.hold([f], at).then(() => app.event('comp-pasted', f.name, f.size + (mac ? ' isMac' : ''))) }, waits = pen().composed()
+  if (waits) { const at = extra.spot(); waits.then(() => { ask(); go(at) }) } else go()
 }, true)
 // Enter in the search for a group's icon leaves the group as it is.
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset?.input === 'menus-grp-find') { e.preventDefault(); e.stopImmediatePropagation() } }, true)
@@ -113,8 +111,3 @@ document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.shiftKey 
 const cuts = () => { const list = document.querySelectorAll('[data-r=stack] [data-cut]'); if (!list.length) return; for (const e of list) { const b = e.nextElementSibling, no = e.scrollWidth <= e.clientWidth || e.clientWidth < 2; if (b?.dataset.act === 'comp-more' && b.hidden !== no) b.hidden = no } }
 let due = 0; const soon = () => { due ||= requestAnimationFrame(() => { due = 0; cuts() }) }
 new MutationObserver(l => { if (beyond(l)) soon() }).observe(document.getElementById('root'), { childList: true, subtree: true }); addEventListener('resize', soon)
-// The address `/new?prompt=…` opens a new thread with these words, as T3 Code's own page does.
-if (/\/new\/?$/.test(location.pathname)) {
-  const to = 'https://app.t3.codes/new' + location.search; history.replaceState(null, '', location.pathname.replace(/new\/?$/, '') + location.hash)
-  let first = setInterval(() => { if (!window.ready) return; clearInterval(first); setTimeout(() => link(to), 400) }, 100)
-}

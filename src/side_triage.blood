@@ -1,0 +1,302 @@
+/// Settling and snoozing while a thread's machine is away. The change is kept on this device, shown at once, and sent when that machine's list is
+/// here again. A thread that moved on meanwhile keeps what the machine says. Everything else needs the machine. Upstream: threadTriageOutbox.ts
+namespace blood_code
+
+/// What the row says in place of what its thread does.
+pub const LATER_WORD: str = "<span title=\"Waiting to sync with its environment\">Pending</span>"
+
+/// One change that waits. `nap` is when a snooze ends, empty for settling. `seen` is the thread as the reader saw it, `tried` that it left once.
+/// `goes` while its answer is on the way.
+pub struct Waiter { id: str, host: str, thread: str, nap: str, at: i64, seen: str, tried: bool, goes: bool }
+
+/// `live` are the machines whose whole list is here. `cut` is the thread whose change was taken back before it ever left.
+/// A change that is being written on this device. `word` names it should that fail, and `past` is the one it takes the place of.
+pub struct Unsure { id: str, word: str, past: Vec<Waiter> }
+
+/// `read` once what this device kept was heard.
+pub struct Triage { unsure: Vec<Unsure>, list: Vec<Waiter>, live: Vec<str>, cut: str, made: u64, read: bool }
+
+pub fn Triage.new() -> Triage { Triage { unsure: [], list: [], live: [], cut: "", made: 0, read: false } }
+
+/// What a thread was before the change that waits was shown on it.
+@derive(Default, Eq)
+pub struct Before {
+    request: str, ask: str, asked: i64, settled: bool, settled_at: i64, unsettled: i64, active_key: str, moved: i64
+    pinned: bool, pin_key: str, snoozed_until: i64, snoozed_at: i64
+}
+
+/// The thread's work and each decision about it, with its time. A new name or a look at it is left out, so that does not drop the change.
+pub fn triage_seen(t: Thread) -> str {
+    "${t.woe.latest}\t${t.status}\t${t.word.count}\t${t.word.ask}\t${t.facts.ruled}\t${t.settled_at}\t${t.unsettled}\t${t.snoozed_until}\t${t.facts.snoozed_at}\t${t.facts.pinned_at}\t${t.pin_key}\t${t.active_key}"
+}
+
+/// Whether the change would do something. One with work or a question in progress stays: the machine may refuse it.
+pub fn triage_fits(t: Thread, nap: str, now: i64) -> bool {
+    if nap.is_empty() { return t.request.is_empty() && !one_of("preparing queued starting running waiting", t.status) }
+    (t.request.is_empty() || t.request == "user_input") && !one_of("preparing queued starting", t.status) && iso_ms(nap) > now
+}
+
+/// Shows the change on the thread, and remembers what it was.
+pub fn Thread.triage_lay(mut t: Thread, nap: str, at: i64) {
+    t.triage_lift()
+    if !triage_fits(t, nap, at) { return }
+    t.facts.before = [Before {
+        request: t.request.clone(), ask: t.word.ask.clone(), asked: t.word.asked, settled: t.settled, settled_at: t.settled_at, unsettled: t.unsettled, active_key: t.active_key.clone(), moved: t.moved,
+        pinned: t.pinned, pin_key: t.pin_key.clone(), snoozed_until: t.snoozed_until, snoozed_at: t.facts.snoozed_at,
+    }]
+    if !nap.is_empty() { t.snoozed_until = iso_ms(nap); t.facts.snoozed_at = at; return }
+    if !t.settled || t.settled_at == 0 { t.settled_at = at }
+    t.settled = true
+    if !t.active_key.is_empty() { t.unsettled = 0 }
+    t.active_key = ""
+    t.moved = 0
+    t.pinned = false
+    t.pin_key = ""
+    t.snoozed_until = 0
+    t.facts.snoozed_at = 0
+}
+
+/// The thread as its machine said it last.
+pub fn Thread.triage_lift(mut t: Thread) {
+    let b = t.facts.before.pop() ?? return
+    t.request = b.request
+    t.word.ask = b.ask
+    t.word.asked = b.asked
+    t.settled = b.settled
+    t.settled_at = b.settled_at
+    t.unsettled = b.unsettled
+    t.active_key = b.active_key
+    t.moved = b.moved
+    t.pinned = b.pinned
+    t.pin_key = b.pin_key
+    t.snoozed_until = b.snoozed_until
+    t.facts.snoozed_at = b.snoozed_at
+}
+
+priv fn App.triage_home(s: App, host: str) -> str { if host.is_empty() { s.machine_id() } else { host.clone() } }
+
+priv fn App.triage_at(s: App, home: str, thread: str) -> u64 {
+    for i in 0..s.fleet.triage.list.len() { let l: view Waiter = s.fleet.triage.list[i]; if l.thread == thread && l.host == home { return i } }
+    std.u64.MAX
+}
+
+/// Whether nothing can be sent to a machine now.
+pub fn App.triage_away(s: App, host: str) -> bool {
+    if host.is_empty() { return s.lost }
+    let k = s.link_of(host)
+    k == std.u64.MAX || s.fleet.links[k].tie != .Up
+}
+
+/// The list of a machine brought this thread: what waits for it is shown on top of it again.
+pub fn App.triage_show(mut s: App, id: str) {
+    if s.fleet.triage.list.is_empty() { return }
+    let i = s.thread_at(id)
+    if i == std.u64.MAX { return }
+    let k = s.triage_at(s.triage_home(s.threads[i].host), id)
+    if k == std.u64.MAX { return }
+    let (nap, at) = (s.fleet.triage.list[k].nap.clone(), s.fleet.triage.list[k].at)
+    s.threads[i].triage_lay(nap, at)
+    s.threads[i].facts.later = true
+}
+
+/// Shows all of them anew, after the threads came whole or changed places between the machines.
+pub fn App.triage_all(mut s: App) { for l in s.fleet.triage.list.clone() { s.triage_show(l.thread) } }
+
+/// Takes what is shown off all threads, so they are what their machines said.
+pub fn App.triage_bare(mut s: App) { if s.fleet.triage.list.is_empty() { return }; for t in mut s.threads { t.triage_lift(); t.facts.later = false } }
+
+priv fn later_json(l: Waiter) -> str { "{\"id\":${quote(l.id)},\"host\":${quote(l.host)},\"thread\":${quote(l.thread)},\"nap\":${quote(l.nap)},\"at\":${l.at},\"seen\":${quote(l.seen)},\"tried\":${yes(l.tried)}}" }
+
+priv fn App.triage_keep(mut s: App, l: Waiter) { s.dom.tell('J', "triage-put", "${l.id}\n${later_json(l)}") }
+
+/// Forgets one, wherever it is kept, and shows the thread as it is.
+priv fn App.triage_drop(mut s: App, k: u64, lift: bool) {
+    let l = s.fleet.triage.list.remove(k) ?? return
+    s.dom.tell('J', "triage-drop", l.id)
+    let i = s.thread_at(l.thread)
+    if i == std.u64.MAX || s.triage_home(s.threads[i].host) != l.host { return }
+    if lift { s.threads[i].triage_lift() } else { s.threads[i].facts.before = [] }
+    s.threads[i].facts.later = false
+    s.list_old = true
+}
+
+/// Called before a command about a thread is sent. True when it waits here instead, or took back one that did.
+pub fn App.triage_takes(mut s: App, kind: str, thread: str, more: str) -> bool {
+    s.fleet.triage.cut = ""
+    if !one_of("thread.settle thread.snooze thread.unsettle thread.unsnooze", kind) { return false }
+    let i = s.thread_at(thread)
+    if i == std.u64.MAX { return false }
+    let host = s.threads[i].host.clone()
+    let home = s.triage_home(host)
+    let k = s.triage_at(home, thread)
+    let away = s.triage_away(host)
+    if kind == "thread.unsettle" || kind == "thread.unsnooze" {
+        if k == std.u64.MAX { return false }
+        let same = s.fleet.triage.list[k].nap.is_empty() == (kind == "thread.unsettle")
+        let tried = s.fleet.triage.list[k].tried
+        // The machine gets a newer word than the one that waits.
+        if same || !away { s.triage_drop(k, true) }
+        if !same || tried || !away { return false }
+        s.fleet.triage.cut = thread.clone()
+        return true
+    }
+    if !away { if k != std.u64.MAX { s.triage_drop(k, true) }; return false }
+    let nap = if kind == "thread.snooze" { field("{${after_prefix(more, ",")}}", "snoozedUntil") } else { "" }
+    // A snooze does not take the place of settling.
+    if k != std.u64.MAX && !nap.is_empty() && s.fleet.triage.list[k].nap.is_empty() { return false }
+    let bare = s.threads[i].clone()
+    bare.triage_lift()
+    if home.is_empty() || !triage_fits(bare, nap, s.now) { return false }
+    let tried = k != std.u64.MAX && s.fleet.triage.list[k].tried && s.fleet.triage.list[k].nap.is_empty() == nap.is_empty()
+    // The earlier one stays on the device until this one is there.
+    let past: Vec<Waiter> = []
+    if k != std.u64.MAX { s.threads[i].triage_lift(); past.push(s.fleet.triage.list.remove(k) ?? return false) }
+    s.fleet.triage.made += 1
+    let l = Waiter { id: "blood-code-${s.nonce}-later-${s.now}-${s.fleet.triage.made}", host: home, thread: thread.clone(), nap, at: s.now, seen: triage_seen(bare), tried, goes: false }
+    s.fleet.triage.unsure.push(Unsure { id: l.id.clone(), word: if s.menus.undo.doing.is_empty() { act_about(kind, more) } else { s.menus.undo.doing.clone() }, past })
+    s.triage_keep(l)
+    s.fleet.triage.list.push(move l)
+    s.triage_show(thread)
+    s.list_old = true
+    true
+}
+
+/// The device wrote change `id`, or could not. One that is not there is not waited for: it ends as any other that finds its machine away, and the one before it counts again.
+pub fn App.triage_wrote(mut s: App, id: str, ok: bool) {
+    let n = s.fleet.triage.unsure.find_index({ u => u.id == id }) ?? return
+    let u = s.fleet.triage.unsure.remove(n) ?? return
+    let many = u.word.starts_with(SNOOZE_MANY)
+    if ok {
+        for l in u.past { s.dom.tell('J', "triage-drop", l.id) }
+        if many { s.bulk_napped(after_prefix(u.word, SNOOZE_MANY), true, "") }
+        return
+    }
+    let k = s.triage_named(id)
+    if k == std.u64.MAX { return }
+    let (host, thread) = (s.fleet.triage.list[k].host.clone(), s.fleet.triage.list[k].thread.clone())
+    s.triage_drop(k, true)
+    for l in u.past { s.fleet.triage.list.push(Waiter { id: l.id.clone(), host: l.host.clone(), thread: l.thread.clone(), nap: l.nap.clone(), at: l.at, seen: l.seen.clone(), tried: l.tried, goes: false }) }
+    s.triage_show(thread)
+    let name = s.machine_name(if host == s.machine_id() { "" } else { host })
+    s.act_failed(u.word, "$name is not connected.")
+}
+
+/// A machine was removed: nothing is sent to it any more, not even when it is added again.
+pub fn App.triage_forget(mut s: App, home: str) {
+    let k = s.fleet.triage.list.len()
+    while k > 0 { k -= 1; if s.fleet.triage.list[k].host == home { s.triage_drop(k, true) } }
+}
+
+/// What is kept on this device, as the page found it or as another tab changed it: each one on a line.
+pub fn App.triage_kept(mut s: App, value: str) {
+    s.triage_bare()
+    let old = std.mem.replace(mut s.fleet.triage.list, [])
+    for line in value.split("\n") {
+        if !line.starts_with("{") { continue }
+        let l = Waiter { id: field(line, "id"), host: field(line, "host"), thread: field(line, "thread"), nap: field(line, "nap"), at: number(line, "at"), seen: field(line, "seen"), tried: json_at(line, "tried") == "true", goes: false }
+        if l.id.is_empty() || l.thread.is_empty() || l.host.is_empty() { continue }
+        for o in old { if o.id == l.id { l.goes = o.goes } }
+        // One for each thread: the last one counts.
+        let k = s.triage_at(l.host, l.thread)
+        if k == std.u64.MAX { s.fleet.triage.list.push(move l) } else if s.fleet.triage.list[k].at <= l.at { s.fleet.triage.list[k] = move l }
+    }
+    // What another tab keeps later can be for a machine this one has not heard of.
+    if !s.fleet.triage.read { s.fleet.triage.read = true; if s.fleet.kept.named { s.triage_machines(true) } }
+    if old.is_empty() && s.fleet.triage.list.is_empty() { return }
+    s.triage_all()
+    s.list_old = true
+    for home in s.fleet.triage.live.clone() { s.triage_send(home) }
+}
+
+/// A new connection to a machine: its list may be old until it was told anew.
+pub fn App.triage_line(mut s: App, home: str) {
+    s.fleet.triage.live.retain { h => h != home }
+    for l in mut s.fleet.triage.list { if l.host == home { l.goes = false } }
+}
+
+/// The whole list of a machine is here. `host` is empty for the one in use.
+pub fn App.triage_live(mut s: App, host: str) {
+    let home = s.triage_home(host)
+    if !s.fleet.triage.live.contains(home) { s.fleet.triage.live.push(home.clone()) }
+    s.triage_send(home)
+}
+
+/// The machines changed. When these are all, nothing waits any more for another: it was removed, here or elsewhere.
+pub fn App.triage_machines(mut s: App, all: bool) {
+    if all { for l in s.fleet.triage.list.clone() { if !(s.machines.list.any { m => m.id == l.host }) { s.triage_forget(l.host) } } }
+    // Its list may have come before its name.
+    if !s.fleet.triage.live.contains("") || s.machine_id().is_empty() { return }
+    s.fleet.triage.live.retain { h => !h.is_empty() }
+    s.triage_all()
+    s.triage_live("")
+}
+
+/// Whether the snooze in `more` ends at another time than the thread's own.
+pub fn App.naps_else(s: App, thread: str, more: str) -> bool { let i = s.thread_at(thread); i != std.u64.MAX && iso_ms(field("{${after_prefix(more, ",")}}", "snoozedUntil")) != s.threads[i].snoozed_until }
+
+/// Sends what waits for a machine. Its list wins over a change made on top of an older one.
+priv fn App.triage_send(mut s: App, home: str) {
+    let host = if home == s.machine_id() { "" } else { home.clone() }
+    if s.triage_away(host) { return }
+    for l in s.fleet.triage.list.clone() {
+        if l.host != home || l.goes { continue }
+        let i = s.thread_at(l.thread)
+        if i != std.u64.MAX && s.threads[i].host == host { let t = s.threads[i].clone(); t.triage_lift(); s.triage_judge(l.id, t); continue }
+        // The machine in use has a thread of the same id, and that one is listed for both. This machine's own list decides.
+        let at = s.link_of(host)
+        let j = if at == std.u64.MAX { at } else { s.fleet.links[at].thread_at(l.thread) }
+        if j != std.u64.MAX { let t = s.fleet.links[at].threads[j].clone(); s.triage_judge(l.id, t); continue }
+        let more = if host.is_empty() { s.window.cut > 0 } else { let k = s.link_of(host); k != std.u64.MAX && s.fleet.links[k].window.cut > 0 }
+        // One of those settled long ago is not in the list, so the machine is asked for it.
+        if !more { let k = s.triage_at(home, l.thread); s.triage_drop(k, true); continue }
+        s.triage_goes(l.id)
+        s.fleet_ask(s.link_of(host), "triage-of:${l.id}", "orchestration.getThreadFamily", "{\"threadId\":${quote(l.thread)}}")
+    }
+}
+
+priv fn App.triage_named(s: App, id: str) -> u64 { s.fleet.triage.list.find_index({ l => l.id == id }) ?? std.u64.MAX }
+
+priv fn App.triage_goes(mut s: App, id: str) { let k = s.triage_named(id); if k != std.u64.MAX { s.fleet.triage.list[k].goes = true } }
+
+/// `t` is the thread as its machine has it now.
+priv fn App.triage_judge(mut s: App, id: str, t: Thread) {
+    let k = s.triage_named(id)
+    if k == std.u64.MAX { return }
+    let l = s.fleet.triage.list[k].clone()
+    if triage_seen(t) != l.seen || !triage_fits(t, l.nap, s.now) { s.triage_drop(k, true); return }
+    s.fleet.triage.list[k].tried = true
+    s.fleet.triage.list[k].goes = true
+    if !l.tried { let now = s.fleet.triage.list[k].clone(); s.triage_keep(now) }
+    let (kind, more) = if l.nap.is_empty() { ("thread.settle", "") } else { ("thread.snooze", ",\"snoozedUntil\":${quote(l.nap)}") }
+    s.fleet_ask(s.link_of(if l.host == s.machine_id() { "" } else { l.host }), "triage:$id", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":${quote(id)},\"threadId\":${quote(l.thread)}$more}")
+}
+
+/// An answer about one of them. True when it was one.
+pub fn App.triage_told(mut s: App, what: str, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if what.starts_with("triage:") { s.triage_done(what[7..what.len()].clone()); return true }
+    if !what.starts_with("triage-of:") { return false }
+    let id: str = what[10..what.len()].clone()
+    let k = s.triage_named(id)
+    if k == std.u64.MAX { return true }
+    let thread = s.fleet.triage.list[k].thread.clone()
+    if v.opt_field("threads")? is .Some(all) { let all = all; while all.next_elem()? is .Some(c) { if c.str_or("id", "")? == thread { let t = Thread { id: thread.clone(), ..Thread.default() }; t.read(c)?; s.triage_judge(id, t); return true } } }
+    s.triage_drop(k, true)
+    true
+}
+
+/// The machine has it. The row stays as it is until the list says the same.
+pub fn App.triage_done(mut s: App, id: str) {
+    let k = s.triage_named(id)
+    if k == std.u64.MAX { return }
+    let l = s.fleet.triage.list[k].clone()
+    let i = s.thread_at(l.thread)
+    let there = i != std.u64.MAX && (s.threads[i].facts.before.any { b => if l.nap.is_empty() { b.settled } else { b.snoozed_until == iso_ms(l.nap) } })
+    s.triage_drop(k, there)
+}
+
+/// It was refused: the thread is what the machine says. One whose thread could not be read is judged again with the next list.
+pub fn App.triage_not(mut s: App, what: str) -> bool {
+    if what.starts_with("triage:") { let k = s.triage_named(what[7..what.len()]); if k != std.u64.MAX { s.triage_drop(k, true) }; return true }
+    if what.starts_with("triage-of:") { let k = s.triage_named(what[10..what.len()]); if k != std.u64.MAX { s.fleet.triage.list[k].goes = false }; return true }
+    false
+}

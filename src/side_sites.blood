@@ -1,0 +1,185 @@
+/// The checkouts of the rows in view: each tells which branch it is on, as long as its row shows. It is read again when the reader comes back to
+/// the window. From it a row learns that its checkout is gone, and its card that another branch is checked out. The machines also tell
+/// which terminals have a program at work. Upstream: SidebarThreadRow.tsx, state/vcs.ts and state/terminalSessions.ts
+namespace blood_code
+
+/// One folder on one machine. `heard` says that `branch` and `gone` are known, `gone` that it is no repository any more. After a refusal it rests until `rest`.
+pub struct Checkout { home: str, cwd: str, heard: bool, branch: str, gone: bool, rest: i64 }
+
+/// `back` is set when the reader came back. `runs` are the terminals at work on the other machines: the machine, the thread and the terminal.
+/// `deaf` are the machines that refused to tell them; they are asked again when the reader comes back.
+pub struct Sites { list: Vec<Checkout>, back: bool, runs: Vec<str>, deaf: Vec<str> }
+
+pub fn Sites.new() -> Sites { Sites { list: [], back: false, runs: [], deaf: [] } }
+
+/// How long a folder is left alone after its machine refused.
+priv const SITES_REST: i64 = 60000
+
+priv fn App.site_home(s: App, t: Thread) -> str { if t.host.is_empty() { s.machine_id() } else { t.host.clone() } }
+
+priv fn App.site_cwd(s: App, t: Thread) -> str {
+    let tree: str = t.worktree.trim()
+    if !tree.is_empty() { tree } else if t.branch.is_empty() { "" } else { s.site_root(t.host, t.project) }
+}
+
+/// The folder of a project on its own machine. Another machine may have a project of the same id somewhere else, and its folder is never asked for here.
+priv fn App.site_root(s: App, host: str, project: str) -> str {
+    for p in s.projects { if p.id == project && p.host == host { return p.root.clone() } }
+    let k = s.link_of(host)
+    if k != std.u64.MAX { for p in s.fleet.links[k].projects { if p.id == project { return p.root.clone() } } }
+    ""
+}
+
+/// Where the thread of a row is in the list: where it was when the row was drawn, and looked for only when it moved since.
+pub fn App.row_at(s: App, id: str) -> u64 {
+    if s.side_slots.get_view(id) is .Some(slot) { if slot.0 < s.threads.len() && s.threads[slot.0].id == id { return slot.0 } }
+    s.thread_at(id)
+}
+
+priv fn App.site_at(s: App, home: str, cwd: str) -> u64 { s.fleet.sites.list.find_index({ x => x.cwd == cwd && x.home == home }) ?? std.u64.MAX }
+
+/// What is known of the folder of a thread.
+pub fn App.site_of(s: App, t: Thread) -> Option<Checkout> {
+    if s.fleet.sites.list.is_empty() { return .None }
+    let cwd = s.site_cwd(t)
+    if cwd.is_empty() { return .None }
+    let i = s.site_at(s.site_home(t), cwd)
+    if i == std.u64.MAX || !s.fleet.sites.list[i].heard { .None } else { .Some(s.fleet.sites.list[i].clone()) }
+}
+
+/// The branch and the worktree a row shows, and the words for its branch. A checkout that is gone has neither,
+/// unless the worktree is a folder with repositories of its own inside.
+pub fn App.site_row(s: App, t: Thread) -> (str, str, str) {
+    let (branch, tree): (str, str) = (t.branch.clone(), t.worktree.trim())
+    let gone = if s.site_of(t) is .Some(x) { x.gone } else { false }
+    if gone && (tree.is_empty() || !s.tracks_folders(t.project)) { return ("", "", "") }
+    let word = if !branch.is_empty() || tree.is_empty() { branch.clone() } else if gone { tree_name(tree) } else { "Detached HEAD" }
+    (branch, tree, word)
+}
+
+/// Whether its folder is on another branch than the thread. A worktree belongs to its thread, so there it says nothing.
+pub fn App.site_strays(s: App, t: Thread) -> bool {
+    if !t.worktree.trim().is_empty() || t.branch.is_empty() { return false }
+    if s.site_of(t) is .Some(x) { !x.branch.is_empty() && x.branch != t.branch } else { false }
+}
+
+/// What the machine says it can do, or nothing while it has not said anything.
+priv fn App.site_can(s: App, home: str) -> Option<bool> {
+    let p = s.up_place(home) ?? return .None
+    if p.env.is_empty() { .None } else { .Some(json_at(p.env, "capabilities.vcsBranchStatus") == "true") }
+}
+
+priv fn App.site_may(s: App, home: str, scope: str) -> bool { if s.up_place(home) is .Some(p) { p.may.is_empty() || p.can(scope) } else { true } }
+
+/// Called each second: follows the folders of the rows in view and lets go of the others.
+pub fn App.sites_tick(mut s: App) {
+    let back = std.mem.replace(mut s.fleet.sites.back, false)
+    let want: Vec<(str, str)> = []
+    let ids: Vec<str> = []
+    let n = s.sight.order.len()
+    for i in s.sight.from..(if s.sight.to < n { s.sight.to + 1 } else { n }) { ids.push(s.sight.order[i].clone()) }
+    // A search shows other rows. The one the pointer rests on is followed for its card.
+    if s.pages.work.peek.starts_with("row ") { ids.push(after_prefix(s.pages.work.peek, "row ")) }
+    let roots: Map<str, str> = Map.new()
+    for id in ids {
+        let i = s.row_at(id)
+        if i == std.u64.MAX { continue }
+        let t: view Thread = s.threads[i]
+        let cwd: str = t.worktree.trim()
+        if cwd.is_empty() && !t.branch.is_empty() {
+            let of = "${t.host}\t${t.project}"
+            if !roots.contains(of) { roots.insert(of.clone(), s.site_root(t.host, t.project)) }
+            cwd = roots.lookup(of) ?? ""
+        }
+        let home = s.site_home(s.threads[i])
+        if !cwd.is_empty() && !home.is_empty() && !(want.any { w => w.1 == cwd && w.0 == home }) { want.push((home, cwd)) }
+    }
+    for x in s.fleet.sites.list.clone() { if !(want.any { w => w.1 == x.cwd && w.0 == x.home }) { s.site_quit("site:${x.home}\t${x.cwd}", x.home) } }
+    s.fleet.sites.list.retain { x => want.any { w => w.1 == x.cwd && w.0 == x.home } }
+    for (home, cwd) in want { if s.site_at(home, cwd) == std.u64.MAX { s.fleet.sites.list.push(Checkout { home: home.clone(), cwd: cwd.clone(), heard: false, branch: "", gone: false, rest: 0 }) } }
+    let own = Set.new()
+    for w in s.kit.asks.values() { if w.starts_with("fleet:site:") { own.insert(w.clone()) } }
+    for x in s.fleet.sites.list.clone() {
+        let host = if x.home == s.machine_id() { "" } else { x.home.clone() }
+        if s.triage_away(host) || !s.site_may(x.home, "orchestration:read") { continue }
+        let .Some(can) = s.site_can(x.home) else { continue }
+        let link = s.link_of(host)
+        let what = "site:${x.home}\t${x.cwd}"
+        let cwd = "{\"cwd\":${quote(x.cwd)}"
+        if if host.is_empty() { own.contains("fleet:$what") } else { s.far_asked(link, what) } { if back && can { s.fleet_ask(link, "site-again", "vcs.refreshBranch", "$cwd}") }; continue }
+        if x.rest > s.now { continue }
+        // One that ends at once is not asked for again each second.
+        let i = s.site_at(x.home, x.cwd)
+        s.fleet.sites.list[i].rest = s.now + 5000
+        if can { s.fleet_ask(link, what, "subscribeVcsBranch", "$cwd}") } else { s.fleet_ask(link, what, "subscribeVcsStatus", "$cwd,\"includeRemote\":false}") }
+    }
+    for k in 0..s.fleet.links.len() {
+        let id = s.fleet.links[k].id.clone()
+        if s.fleet.links[k].tie != .Up || s.site_can(id) is .None || !s.site_may(id, "terminal:read") || s.fleet.sites.deaf.contains(id) || s.far_asked(k, "site-runs:$id") { continue }
+        s.fleet_ask(k, "site-runs:$id", "subscribeTerminalMetadata", "{}")
+    }
+}
+
+priv fn App.site_quit(mut s: App, what: str, home: str) {
+    if home != s.machine_id() { s.far_quit(s.link_of(home), [what.clone()]); return }
+    for (n, w) in s.kit.asks.entries() { if w == "fleet:$what" { s.hang_up(n.parse_u64() ?? 0) } }
+}
+
+/// An answer about one of them. True when it was one.
+pub fn App.site_told(mut s: App, what: str, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if what == "site-again" { return true }
+    if what.starts_with("site-runs:") { s.runs_told(after_prefix(what, "site-runs:"), v)?; return true }
+    if !what.starts_with("site:") { return false }
+    let (home, cwd) = split_first(after_prefix(what, "site:"), "\t")
+    let i = s.site_at(home, cwd)
+    // An older machine tells the whole state of the folder, and what is new on the server of its repository apart.
+    if i == std.u64.MAX || v.str_or("_tag", "")? == "remoteUpdated" { return true }
+    let now = if v.opt_field("local")? is .Some(l) { l } else { v }
+    let was = s.fleet.sites.list[i].clone()
+    s.fleet.sites.list[i].heard = true
+    s.fleet.sites.list[i].branch = now.str_or("refName", "") catch { std.json.Bad { .. } => "" }
+    s.fleet.sites.list[i].gone = !now.bool_or("isRepo", true)?
+    if was.gone != s.fleet.sites.list[i].gone {
+        for k in 0..s.threads.len() { let t: view Thread = s.threads[k]; if s.site_home(t) == home && s.site_cwd(t) == cwd { let id = t.id.clone(); s.side_dirty_row(id) } }
+    }
+    if s.pages.work.peek.starts_with("row ") { s.peek_tell() }
+    true
+}
+
+/// It was refused or ended: it is asked for again after a while.
+pub fn App.site_not(mut s: App, what: str) -> bool {
+    if what == "site-again" { return true }
+    if what.starts_with("site-runs:") { s.fleet.sites.deaf.push(after_prefix(what, "site-runs:")); return true }
+    if !what.starts_with("site:") { return false }
+    let (home, cwd) = split_first(after_prefix(what, "site:"), "\t")
+    let i = s.site_at(home, cwd)
+    if i != std.u64.MAX { s.fleet.sites.list[i].rest = s.now + SITES_REST }
+    true
+}
+
+/// The reader came back to the window.
+pub fn App.sites_back(mut s: App) { s.fleet.sites.back = true; s.fleet.sites.deaf = [] }
+
+// Programs at work in the terminals of other machines
+
+priv fn App.runs_told(mut s: App, home: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let lead = "$home\t"
+    let what = v.str_or("type", "")?
+    if what == "snapshot" {
+        s.fleet.sites.runs.retain { r => !r.starts_with(lead) }
+        if v.opt_field("terminals")? is .Some(all) { let all = all; while all.next_elem()? is .Some(t) { if t.bool_or("hasRunningSubprocess", false)? { s.fleet.sites.runs.push("$lead${t.str_or("threadId", "")?}/${t.str_or("terminalId", "")?}") } } }
+        return
+    }
+    let t = if what == "upsert" { v.field("terminal")? } else { v }
+    let key = "$lead${t.str_or("threadId", "")?}/${t.str_or("terminalId", "")?}"
+    s.fleet.sites.runs.retain { r => r != key }
+    if what == "upsert" && t.bool_or("hasRunningSubprocess", false)? { s.fleet.sites.runs.push(key) }
+}
+
+/// How many terminals of a thread have a program at work.
+pub fn App.runs_of(s: App, t: Thread) -> u64 {
+    let n: u64 = 0
+    if t.host.is_empty() { let lead = "${t.id}/"; for k in s.panel.terms.busy { if k.starts_with(lead) { n += 1 } } }
+    else { let lead = "${t.host}\t${t.id}/"; for k in s.fleet.sites.runs { if k.starts_with(lead) { n += 1 } } }
+    n
+}

@@ -1,0 +1,114 @@
+/// Closed tabs, so the key for it brings them back, after a reload too. Each one knows its machine and its thread. Rules are T3 Code's (MIT, T3 Tools Inc.).
+namespace blood_code
+
+/// `thread` is empty for a new one, or "page:issues" and the like for a tab beside a list. `more` is how a browser page was, the project of such a tab, or the crumbs of a folder.
+@derive(std.Json)
+pub struct Shut { at: str, thread: str, tab: str, more: str }
+
+/// How a page of the browser was when it closed.
+@derive(std.Json)
+priv struct ShutPage { url: str, who: str, port: str, look: str, zoom: str, server: bool }
+
+priv const SHUT_MOST: u64 = 20
+
+/// What comes back on the next load: no page of the incognito profile, and nothing of a new thread that was never sent.
+pub fn shut_keeps(x: Shut) -> bool { !x.thread.is_empty() && !(x.tab.starts_with("web:") && json_text(x.more, "who") == "incognito") }
+
+priv fn App.shut_write(mut s: App) {
+    let list: Vec<Shut> = [x.clone() for x in s.menus.keys.closed if shut_keeps(x)]
+    s.dom.tell('J', "keep-closed", std.json.encode(list))
+}
+
+priv fn App.shut_put(mut s: App, x: Shut) {
+    s.menus.keys.closed.retain { c => c.at != x.at || c.thread != x.thread || c.tab != x.tab }
+    s.menus.keys.closed.push(x.clone())
+    if s.menus.keys.closed.len() > SHUT_MOST { let _ = s.menus.keys.closed.remove(0) ?? return }
+    s.shut_write()
+}
+
+/// Keeps a closed tab beside the open thread. A terminal ends with its tab, and so does a side chat nothing was asked in.
+pub fn App.key_closed(mut s: App, tab: str) {
+    if tab.starts_with("term:") { return }
+    let more = ""
+    if tab.starts_with("chat:") {
+        let id = after_prefix(tab, "chat:")
+        let t = s.thread_at(id)
+        if t != std.u64.MAX && s.threads[t].relation == "side" && s.threads[t].asked == 0 && !s.panel.unsent.contains(id) { return }
+    }
+    if tab == "files" || tab.starts_with("file:") { more = s.trail_of(tab) }
+    let i = s.page_of(tab)
+    if i != std.u64.MAX {
+        let p: view Page = s.panel.net.pages[i]
+        more = std.json.encode(ShutPage { url: p.now().url.clone(), who: p.who.clone(), port: p.port.json(), look: p.look.clone(), zoom: zoom_raw(p.zoom), server: p.server })
+    }
+    s.shut_put(Shut { at: s.machine_id(), thread: s.open.clone(), tab: tab.clone(), more })
+}
+
+/// The same for a tab beside the list of pull requests or issues.
+pub fn App.key_closed_work(mut s: App, key: str, project: str) { s.shut_put(Shut { at: s.machine_id(), thread: "page:${s.place()}", tab: key.clone(), more: project.clone() }) }
+
+/// What was deleted does not come back.
+pub fn App.key_forget(mut s: App, tab: str) {
+    let had = s.menus.keys.closed.len()
+    let at = s.machine_id()
+    s.menus.keys.closed.retain { c => c.tab != tab || c.at != at }
+    if s.menus.keys.closed.len() != had { s.shut_write() }
+}
+
+/// What the page kept. It says so again after a move to another machine, where the list came along.
+pub fn App.closed_event(mut s: App, name: str, value: str) -> bool {
+    if name != "menus-closed-had" { return false }
+    if s.menus.keys.closed.is_empty() { s.menus.keys.closed = std.json.decode<Vec<Shut>>(value) catch { _ => [] } }
+    true
+}
+
+/// The machine in use, also before it said its name.
+priv fn App.shut_here(s: App, at: str) -> bool { at == s.machine_id() || s.is_here(at) }
+
+enum ShutWay { Go, Stay, Drop, Wait }
+
+/// What to do with one of them: a machine that is not listed any more takes its tabs along, one that does not answer holds up the rest.
+priv fn App.shut_way(s: App, x: Shut) -> ShutWay {
+    let here = s.shut_here(x.at)
+    if !here && !s.machines.list.any({ m => m.id == x.at }) { return if s.machines.list.is_empty() { .Wait } else { .Drop } }
+    if x.thread.starts_with("page:") { return if here { .Go } else { .Stay } }
+    if x.thread.is_empty() { return if here { .Go } else { .Drop } }
+    if here {
+        if s.thread_at(x.thread) == std.u64.MAX { return if s.lost || s.threads.is_empty() || s.list_kept("") { .Wait } else { .Stay } }
+        for d in s.panel.sides { if d.thread == x.thread && d.open && d.tabs.contains(x.tab) { return .Drop } }
+        return .Go
+    }
+    if !s.reached(x.at) { .Wait } else if s.thread_known_in(x.at, x.thread) { .Go } else { .Stay }
+}
+
+/// Brings back the tab that closed last and still has its place.
+pub fn App.key_reopen(mut s: App) {
+    let i = s.menus.keys.closed.len()
+    let had = i
+    while i > 0 {
+        i -= 1
+        let x = s.menus.keys.closed[i].clone()
+        match s.shut_way(x) {
+            .Wait => { break },
+            .Stay => { continue },
+            .Drop => { let _ = s.menus.keys.closed.remove(i) ?? break },
+            .Go => { let _ = s.menus.keys.closed.remove(i) ?? break; s.shut_write(); s.shut_open(x); return },
+        }
+    }
+    if s.menus.keys.closed.len() != had { s.shut_write() }
+}
+
+priv fn App.shut_open(mut s: App, x: Shut) {
+    if x.thread.starts_with("page:") {
+        let page = after_prefix(x.thread, "page:")
+        if s.place() != page { s.page_to(page) }
+        s.work_bring(x.tab, x.more)
+        return
+    }
+    s.page_off()
+    if !s.shut_here(x.at) { let was = s.lk_on(); s.select_remote(x.at, x.thread, was) } else if s.open != x.thread { if x.thread.is_empty() { s.event("new", "", "") } else { s.select_local(x.thread) } }
+    if x.tab == "files" || x.tab.starts_with("file:") { s.trail_put(x.tab, x.more) }
+    if !x.tab.starts_with("web:") { s.panel_show(x.tab); return }
+    let p = std.json.decode<ShutPage>(x.more) catch { _ => ShutPage { url: "", who: "", port: "", look: "", zoom: "", server: false } }
+    s.web_again(p.url, p.who, p.port, p.look, p.zoom, p.server)
+}

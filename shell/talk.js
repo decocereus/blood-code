@@ -1,6 +1,6 @@
 // What questions, files and long threads need from the browser. Decisions are in src/talk*.blood.
 import { extra, hello, beyond, under, aside, scroller, cut, save } from './main.js'
-const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]')
+const app = window.bloodCode, find = s => document.querySelector(s), box = () => aside('[data-input=draft]'), apple = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 const rows = () => app.place('rows')
 let later, stay
 const keep = () => { const s = scroller(); if (s && stay !== undefined) s.scrollTop = s.scrollHeight - stay; stay = undefined }
@@ -25,10 +25,18 @@ const boxed = () => app.event('talk-box', '', document.activeElement === box() ?
 document.addEventListener('focusin', boxed); document.addEventListener('focusout', () => setTimeout(boxed)); boxed()
 document.addEventListener('keydown', e => {
   if (e.isComposing) return
-  const n = /^Digit([1-9])$/.exec(e.code)?.[1]; if (!n || !find('[data-pending-user-input-options]') || e.metaKey || e.shiftKey) return
-  const typing = e.target.closest?.('input,textarea,[contenteditable]'); if (typing ? !(e.target === box() && (e.altKey || e.ctrlKey)) : e.altKey || e.ctrlKey) return
+  const n = /^Digit([1-9])$/.exec(e.code)?.[1]; if (!(+n <= +find('[data-pending-user-input-options]')?.dataset.pendingUserInputOptions) || e.metaKey || e.shiftKey) return
+  // In the message box it takes Option, or Control on a Mac alone, where a digit that Option turns into a sign of its own is typed.
+  const typing = e.target.closest?.('input,textarea,[contenteditable]'), held = e.altKey ? !e.ctrlKey && !(apple && /^[!-/:-~]$/.test(e.key)) : e.ctrlKey && apple
+  if (typing ? e.target !== box() || !held : e.altKey || e.ctrlKey) return
   if (covered()) return
   e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) app.event('talk-digit', '', n)
+}, true)
+// Text that is marked from the conversation downwards ends there, before the message box. After T3 Code's timelineSelectionDragLock.ts.
+document.addEventListener('pointerdown', e => {
+  const lane = e.isPrimary && !e.button && e.target.closest?.('[data-workspace-area=conversation]') && aside('[data-chat-composer-overlay]'); if (!lane) return
+  const over = new AbortController(), free = () => { lane.removeAttribute('data-timeline-selection-drag'); over.abort() }; lane.setAttribute('data-timeline-selection-drag', '')
+  for (const n of ['pointerup', 'pointercancel', 'dragstart', 'blur']) addEventListener(n, x => { if (n !== 'blur' || x.target === window) free() }, { capture: true, signal: over.signal })
 }, true)
 // Enter and space press a row that is not a button.
 document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role=button][data-act]') && !(e.target.closest('[data-slot=sidebar]') && (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey))) { e.preventDefault(); e.target.click() } })
@@ -36,13 +44,16 @@ document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === 
 let told = '', due = 0, moved = false
 // Older turns are drawn between two frames, well before the reader gets to the top.
 // One turn at a time fits in a frame. A reader who is almost there gets two.
-let olderDue = 0, filled = ''; const older = () => { olderDue = 0; app.event('talk-older', '', (scroller()?.scrollTop ?? 0) > 500 ? '1' : '') }
+let went = 0, olderDue = 0, filled = ''; const older = () => { olderDue = 0; app.event('talk-older', '', (scroller()?.scrollTop ?? 0) > 500 ? '1' : '') }
 let base = ''
 const look = () => {
   due = 0; if (base !== extra.base()) app.event('talk-base', '', base = extra.base()); const s = scroller(), list = rows(); if (!s || !list) return
   const top = s.getBoundingClientRect(), turns = Array.from(list.querySelectorAll('[data-message-role=user]'), e => e.getBoundingClientRect()), last = list.getBoundingClientRect().bottom
   let a = -1, b = -1, now = -1; turns.forEach((r, i) => { if (r.top >= top.bottom - 140) return; if ((turns[i + 1]?.top ?? last) > top.top + 52) { if (a < 0) a = i; b = i } if (now < 0 || turns[now].bottom <= top.top + 52) now = i })
   const lane = list.querySelector('.chat-content-lane'), left = lane ? Math.round(lane.getBoundingClientRect().left + parseFloat(getComputedStyle(lane).paddingLeft) - top.left) : 0
+  // What was skipped in the middle of a long turn is asked for shortly before the reader who scrolls gets there.
+  const gap = list.querySelector('[data-gap]')?.getBoundingClientRect(), down = s.scrollTop - went; went = s.scrollTop
+  if (gap && moved && (down < 0 ? gap.top <= top.top && top.top - gap.top < 1200 : down > 0 && gap.top >= top.bottom && gap.top - top.bottom < 1200)) setTimeout(() => app.event('talk-gap', '', 'near'))
   const high = s.scrollTop, gone = s.scrollHeight - high - s.clientHeight, said = [a, b, moved && gone > 40 ? 1 : 0, left, Math.round(app.place('map')?.querySelector('[data-map-rail]')?.offsetHeight ?? 0), now, gone <= 40 ? 1 : 0].join(' ')
   if (gone <= 40) moved = false
   if (said !== told) app.event('talk-seen', '', told = said)
@@ -105,3 +116,11 @@ folds(); hello.push(folds)
 const CLI = 't3code:codex-cli-notice-dismissals', cliHad = () => app.event('talk-note-cli-had', '', localStorage.getItem(CLI) ?? '')
 extra['cli-off'] = v => { try { localStorage.setItem(CLI, v) } catch { } }
 addEventListener('storage', e => { if (e.key === CLI) cliHad() }); cliHad(); hello.push(cliHad)
+
+// A row, a card or a chip that opens a subagent, a side chat or a linked thread: the modifier and the middle button ask for the other place. Which that is, is in src/talk_side.blood.
+const sided = e => { const b = e.target.closest?.('button,a,[role=button],[data-act=talk-side]'); return b?.matches('[data-act=talk-side]:not(:disabled)') ? b : undefined }
+const elsewhere = (e, b) => { e.preventDefault(); e.stopImmediatePropagation(); app.event('talk-side', b.dataset.id, 'alternate') }
+document.addEventListener('click', e => { const b = (apple ? e.metaKey : e.ctrlKey) && sided(e); if (b) elsewhere(e, b) }, true)
+document.addEventListener('keydown', e => { const b = e.key === 'Enter' && (apple ? e.metaKey : e.ctrlKey) && sided(e); if (b) elsewhere(e, b) }, true)
+document.addEventListener('mousedown', e => { if (e.button === 1 && sided(e)?.dataset.side === '') e.preventDefault() })
+document.addEventListener('auxclick', e => { if (e.button !== 1) return; const b = sided(e); if (b?.dataset.side === '') elsewhere(e, b) })

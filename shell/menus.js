@@ -1,6 +1,6 @@
 // What the menus and the composer need from the browser. Decisions are in src/menus*.blood.
-import { extra, hello, within, aside } from './main.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import './menus_focus.js'; import './side_frame.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { carries, pen } from './comp_rich.js'
-const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }
+import { extra, hello, within, aside } from './main.js'; import { pinned } from './link.js'; import { art, worn } from './icon_art.js'; import './menus_keys.js'; import './recent.js'; import './ref_pick.js'; import './calendar.js'; import './copy.js'; import './menus_drag.js'; import './menus_focus.js'; import './side_frame.js'; import { stow, drop } from './menus_keep.js'; import { held, hold, shrink, take } from './comp_files.js'; import { pen } from './comp_rich.js'
+const app = window.bloodCode, find = s => document.querySelector(s), get = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } }, mac = /mac|iphone|ipad|ipod/i.test(navigator.platform)
 let plays = 0
 Object.assign(extra, {
   // Plays the motion of the icon in the picker once more, also while it is pointed at. The class goes when it ends, so pointing at it plays it again.
@@ -25,8 +25,8 @@ Object.assign(extra, {
   'drop-files': () => { sent = { text: pen()?.said() ?? '', files: [...held] }; drop([...held.keys()]); held.clear() },
   'keep-file': async k => { const f = await stow(k); if (f) held.set(k, f); app.event('menus-keep-file', k, f ? URL.createObjectURL(f) : '') },
   'caret-end': () => pen()?.end(),
-  // Files of a message that came back to the draft are read again, so they can leave with it once more.
-  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return { key: f.key, name: f.name, lost: true } } })); app.event('menus-held-back', '', JSON.stringify(all)) },
+  // Files of a message that came back to the draft are read again, so they can leave with it once more. Each is asked of its own machine, or of none.
+  again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, pinned(f.from).http), { signal: AbortSignal.timeout(60000) }); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return { key: f.key, name: f.name, lost: true } } })); app.event('menus-held-back', '', JSON.stringify(all)) },
   // The draft with its links drawn as chips.
   'draft-chips': h => { const p = pen(); if (!p) return; const t = p.known(h), had = p.said() === t; if (!had) p.set(t); extra['chips-again'](); p.tell(); if (had) draft().focus({ preventScroll: true }); else p.end() }, // a draft that is there already keeps its caret
   // A message that waits elsewhere now: its files are kept for it.
@@ -50,7 +50,6 @@ Object.assign(extra, {
 // What was picked, pasted or dropped for the next message.
 let sent
 export { held, shrink, take }
-document.addEventListener('paste', e => { if (e.target.closest?.('[data-input=draft]') && e.clipboardData.files.length && !carries(e.clipboardData)) { e.preventDefault(); hold(e.clipboardData.files) } }, true)
 const files = e => e.dataTransfer?.types.includes('Files'), over_ = on => find('[data-chat-composer-surface]')?.classList[on ? 'add' : 'remove']('bg-accent/45', 'ring-1', 'ring-inset', 'ring-primary/70')
 // Files over the message box light it up; anywhere else over the conversation a frame says where they go.
 const veil = on => { const box = find('[data-chat-canvas]'), had = find('[data-chat-workspace-drop-overlay]'); if (!on) return had?.remove(); if (box && !had) { const e = document.createElement('div'); e.innerHTML = dropVeil(); box.append(e.firstElementChild) } }
@@ -132,7 +131,7 @@ let ran = localStorage.getItem('blood:acts') ?? ''; if (ran) app.event('menus-ac
 extra['act-last'] = v => { const id = v.split(' ')[0]; ran = [v, ...ran.split('\n').filter(l => l && !l.startsWith(id + ' '))].join('\n'); localStorage.setItem('blood:acts', ran) }
 const pressed = e => {
   const c = e.code, k = /^Key/.test(c) ? c.slice(3).toLowerCase() : /^Digit/.test(c) ? c.slice(5) : e.key === ' ' ? 'space' : e.key === 'Escape' ? 'esc' : e.key.toLowerCase()
-  return /^(meta|control|shift|alt|capslock|dead)$/.test(k) ? '' : [e.metaKey && 'mod', e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', k].filter(Boolean).join('+')
+  return /^(meta|control|shift|alt|capslock|dead)$/.test(k) ? '' : [(mac ? e.metaKey : e.ctrlKey) && 'mod', (mac ? e.ctrlKey && 'ctrl' : e.metaKey && 'meta'), e.altKey && 'alt', e.shiftKey && 'shift', k].filter(Boolean).join('+')
 }
 window.addEventListener('keydown', e => {
   if (e.isComposing) return
@@ -153,7 +152,7 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Enter') { if (e.target.closest?.('button')) return e.stopImmediatePropagation(); stop(); return app.event('menus-pal-key', cmd ? 'Go' : 'Enter') }
   if (e.key === 'Backspace') { if (e.target.value === '') { stop(); app.event('menus-pal-key', 'Backspace') } return }
   // The copy key takes the thread that is lit, unless text in the field is selected.
-  if (!e.repeat && !e.altKey && !e.shiftKey && (/mac|iphone|ipad|ipod/i.test(navigator.platform) ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && (e.key.toLowerCase() === 'c' || (e.code === 'KeyC' && /[^\x00-\x7f]/.test(e.key)))) {
+  if (!e.repeat && !e.altKey && !e.shiftKey && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && (e.key.toLowerCase() === 'c' || (e.code === 'KeyC' && /[^\x00-\x7f]/.test(e.key)))) {
     const t = e.target; if (t.dataset?.input !== 'menus-pal' || t.selectionStart !== t.selectionEnd) return
     copied = false; app.event('menus-pal-key', 'Copy'); if (copied) stop(); return
   }
@@ -168,7 +167,7 @@ document.addEventListener('keydown', e => {
   if (fill()) {
     const some = layer.querySelector('[role=option]'), stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
     if (e.isComposing) return e.stopImmediatePropagation()
-    if (e.key === 'Escape') { stop(); app.event('menus-fill-stop') } else if (e.key === 'Enter' && !e.shiftKey && (!some || e.metaKey || e.ctrlKey)) { stop(); app.event('send') }
+    if (e.key === 'Escape') { stop(); app.event('menus-fill-stop') } else if (e.key === 'Enter' && !some && extra.holds?.(e)) return; else if (e.key === 'Enter' && !e.shiftKey && (!some || e.metaKey || e.ctrlKey)) { stop(); app.event('send') }
     else if (/^(Arrow(Up|Down)|Enter|Tab)$/.test(e.key) && (e.shiftKey || !some)) e.stopImmediatePropagation()
     return
   }

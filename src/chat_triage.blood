@@ -1,0 +1,174 @@
+/// A thread about a problem with T3 Code. The server writes the session's files, and a thread without a project opens with its playbook
+/// in the message. Those files are on the machine that wrote them, so another machine prepares its own before the message moves there.
+namespace blood_code
+
+pub const TRIAGE_COMMAND: str = "npx t3 triage"
+priv const PLAYBOOK: str = "[triage-playbook.md]("
+const TRIAGE_TOAST: str = "triage"
+priv const TRIAGE_WAITS: i64 = 60000
+
+@derive(Default)
+pub struct TriageDraft {
+    /// "", "start" while a machine prepares a new draft, "home" while it makes room for it, "move" while another one prepares this draft.
+    step: str
+    /// The number of the request: an answer to one before it is not heard. The machine that was asked, what it wrote, since when, and
+    /// whether the reader was told to wait.
+    n: u64, id: str, prompt: str, since: i64, told: bool
+    /// Where the reader was when it began. Somewhere else, nothing opens over what they read.
+    at: str
+    /// The button says "Copied".
+    copied: bool
+}
+
+/// A draft is about a problem as long as its message links the playbook.
+pub fn is_triage(prompt: str) -> bool { prompt.contains(PLAYBOOK) }
+
+/// The draft with the playbook of another machine. Everything else in it stays; without a link in either nothing changes.
+pub fn triage_moved(prompt: str, fresh: str) -> str {
+    let a = fresh.find(PLAYBOOK) ?? return prompt.clone()
+    let b = fresh.find_from(")", a + PLAYBOOK.len()) ?? return prompt.clone()
+    let link = fresh[a..b + 1].clone()
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let from = prompt.find_from(PLAYBOOK, at) ?? break
+        let to = prompt.find_from(")", from + PLAYBOOK.len()) ?? break
+        out.push("${prompt[at..from]}$link")
+        at = to + 1
+    }
+    "$out${prompt[at..prompt.len()]}"
+}
+
+priv fn App.triage_can(s: App, id: str) -> bool {
+    let .Some(p) = s.up_place(id) else { return false }
+    s.up_on(id) && json_at(p.env, "capabilities.triage") == "true" && (p.may.is_empty() || p.may.contains(",orchestration:operate,"))
+}
+
+/// The machine it would run on, "" when none can: the one in use, or with nothing on the screen yet any other that can.
+pub fn App.triage_on(s: App) -> str {
+    let here = s.machine_id()
+    if s.triage_can(here) { return here }
+    if !s.open.is_empty() || !s.home.is_empty() { return "" }
+    for (id, _) in s.host_spots() { if s.triage_can(id) { return id.clone() } }
+    ""
+}
+
+/// The draft in front, on its machine.
+priv fn App.triage_page(s: App) -> str { "${s.machine_id()}\t${s.open}\t${s.home}\t${s.menus.unsent.open}" }
+
+/// A new thread opens only for a reader who still looks at the same thing. A draft moves as long as it is in front, whatever lies over it.
+priv fn App.triage_spot(s: App, step: str) -> str { if step == "move" { s.triage_page() } else { "${s.triage_page()}\t${s.kit.page}" } }
+
+/// The draft in front waits for the machine it moves to.
+pub fn App.triage_moving(s: App) -> bool { s.comp.triage.step == "move" && s.comp.triage.at == s.triage_page() }
+
+priv fn App.triage_ask(mut s: App, id: str, step: str) -> bool {
+    s.triage_over()
+    let n = s.comp.triage.n + 1
+    s.comp.triage = TriageDraft { step: step.clone(), n, id: id.clone(), since: s.now, at: s.triage_spot(step), copied: s.comp.triage.copied, ..TriageDraft.default() }
+    s.up_ask(id, "bug:$step:$n", "server.prepareTriage", "{\"client\":{\"label\":\"Blood Code\",\"deviceType\":\"desktop\"}}")
+}
+
+pub fn App.triage(mut s: App) {
+    let id = s.triage_on()
+    if id.is_empty() || !s.comp.triage.step.is_empty() { return }
+    if id == s.machine_id() && s.menus.mv.loose.is_empty() { s.triage_fails("This machine cannot start threads without a project."); return }
+    if !s.triage_ask(id, "start") { s.triage_fails("The connection was lost.") }
+}
+
+priv fn App.triage_fails(mut s: App, why: str) {
+    s.triage_over()
+    s.work_offer("Could not start triage\n$why Run $TRIAGE_COMMAND in a terminal on that machine instead.", "error", "comp-triage-copy", "toast", "Copy command", true)
+}
+
+priv fn App.triage_over(mut s: App) {
+    if s.comp.triage.told { s.toast_end(TRIAGE_TOAST) }
+    s.comp.triage = TriageDraft { copied: s.comp.triage.copied, n: s.comp.triage.n, ..TriageDraft.default() }
+}
+
+/// Whether this is the request under way. `what` is its step and its number.
+priv fn App.triage_is(s: App, what: str) -> bool { !s.comp.triage.step.is_empty() && what == "${s.comp.triage.step}:${s.comp.triage.n}" }
+
+/// A machine answered. `what` begins after "up:bug:".
+pub fn App.bug_told(mut s: App, what: str, raw: str) {
+    if !s.triage_is(what) { return }
+    let t = s.comp.triage.clone()
+    match t.step {
+        "start" => {
+            s.comp.triage.prompt = json_text(raw, "prompt")
+            s.comp.triage.step = "home"
+            if !s.up_ask(t.id, "bug:home:${t.n}", "projects.ensureScratch", "{}") { s.triage_fails("The connection was lost.") }
+        },
+        "home" => {
+            let stays = t.at == s.triage_spot("home")
+            s.triage_over()
+            if !stays { return }
+            if t.id != s.machine_id() { s.run_on(t.id) }
+            s.event("new", "", "")
+            s.home = json_text(raw, "projectId")
+            s.list_old = true
+            s.watch_branch()
+            s.type_in(t.prompt)
+        },
+        "move" => {
+            let stays = s.triage_moving() && is_triage(s.draft)
+            s.triage_over()
+            if !stays { return }
+            // Read now, so what was typed while the machine worked is kept.
+            let text = triage_moved(s.draft, json_text(raw, "prompt"))
+            if text != s.draft { s.type_in(text) }
+            s.run_on(t.id)
+        },
+        _ => {},
+    }
+}
+
+pub fn App.bug_not(mut s: App, what: str, why: str) {
+    if !s.triage_is(what) { return }
+    let said = if why.is_empty() { "An error occurred." } else { why.clone() }
+    if s.comp.triage.step != "move" { s.triage_fails(said); return }
+    s.triage_over()
+    s.work_tell("Could not switch machine\n$said", "error")
+}
+
+/// The reader chose a machine for the new thread. True while that one prepares the draft first. The one chosen before is not waited for.
+pub fn App.triage_moves(mut s: App, id: str) -> bool {
+    if s.comp.triage.step == "move" { s.triage_over() }
+    if !s.open.is_empty() || id == s.machine_id() || !is_triage(s.draft) { return false }
+    if !s.triage_ask(id, "move") { s.bug_not("move:${s.comp.triage.n}", "The connection was lost.") }
+    true
+}
+
+/// Called on every render. A draft that is left stays where it is, a machine that went or never answers holds nothing up, and only a
+/// start that takes long is worth a word.
+pub fn App.triage_step(mut s: App) {
+    if s.comp.triage.step.is_empty() { return }
+    if s.comp.triage.step == "move" && !s.triage_moving() { s.triage_over(); return }
+    let what = "${s.comp.triage.step}:${s.comp.triage.n}"
+    if !s.up_on(s.comp.triage.id) { s.bug_not(what, "The connection was lost."); return }
+    if s.now - s.comp.triage.since > TRIAGE_WAITS { s.bug_not(what, ""); return }
+    let t: view TriageDraft = s.comp.triage
+    if (t.step == "start" || t.step == "home") && !t.told && s.now - t.since >= 400 { s.comp.triage.told = true; s.toast_as(TRIAGE_TOAST, "loading", "Starting triage…", "") }
+}
+
+pub fn App.triage_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "comp-triage-copy" => s.dom.tell('J', "triage-copy", "$id\t$TRIAGE_COMMAND"),
+        // sent by: shell/comp_rich.js
+        "comp-triage-copied" => { if id == "hero" { s.comp.triage.copied = value == "1" } else if value != "1" { s.work_tell("Could not copy. Type $TRIAGE_COMMAND instead.", "error") } },
+        _ => return false,
+    }
+    true
+}
+
+/// What stands above the message of such a draft, "" for every other one.
+pub fn App.v_triage(s: App) -> str {
+    let p = s.project(s.home)
+    if p == std.u64.MAX || !s.kin_loose(s.projects[p]) || !is_triage(s.draft) { return "" }
+    let id = s.machine_id()
+    let name = s.machine_name(id)
+    let version = if s.up_place(id) is .Some(up) { up.version() } else { "" }
+    let on = if version.is_empty() { "" } else { "<span class=\"ml-1.5 font-normal text-muted-foreground\">${if s.lost { "Last known host version ${esc(version)}" } else { "v${esc(version)}" }}</span>" }
+    let run = if s.comp.triage.copied { "Copied" } else { "or run<code class=\"ml-1 font-mono text-xs\">$TRIAGE_COMMAND</code>" }
+    "<div class=\"pb-4 group-has-data-[composer-shoulder-tab]/composer-stack:pb-0 group-has-data-[chat-composer-dictation-pill]/composer-stack:pb-14\" style=\"view-transition-name: t3-mobile-draft-headline;\"><div data-triage-hero=\"\" class=\"mx-auto flex w-full max-w-5xl flex-col items-center\"><h1 class=\"w-full text-center font-normal text-2xl text-foreground tracking-tight sm:text-3xl\">What went wrong?</h1><p class=\"mt-2 flex h-6 w-full items-center justify-center gap-1.5 text-sm\"><span tabindex=\"0\" class=\"pointer-events-auto min-w-0 truncate font-medium text-foreground\" title=\"The agent reads T3 Code's logs and source here, and asks before it applies a fix or posts anything.\">${if name.is_empty() { "This machine" } else { esc(name) }}$on</span><span aria-hidden=\"true\" class=\"text-muted-foreground\">·</span><button type=\"button\" data-act=\"comp-triage-copy\" data-id=\"hero\" title=\"Copy command, for a terminal\" class=\"inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 [text-align:var(--inline-button-text-align,center)] [white-space:var(--inline-button-white-space,nowrap)] hover:underline focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-64 text-muted-foreground hover:text-foreground pointer-events-auto\">$run</button></p></div></div>"
+}

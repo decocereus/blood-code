@@ -1,0 +1,372 @@
+/// Saving the actions of projects: one change for every checkout the page is about, one machine after the other, each with its shortcut.
+/// After T3 Code (MIT, T3 Tools Inc.).
+namespace blood_code
+
+/// A change of actions on its way. A page saves for all its checkouts, a thread for its own project.
+pub struct ActRun {
+    act: Act, was: str, targets: Vec<Aim>, at: u64, page: bool
+    /// What it does: "save", "gone" or "reset". `fresh` makes a new action, `keyed` sets its shortcut too, `import` was no window's.
+    how: str, fresh: bool, keyed: bool, import: bool
+    /// The window it came from, its own number, whether it still goes on, and whether a machine has the new action already.
+    turn: u64, number: u64, live: bool, made: bool
+    /// Shortcuts still to change where it is now.
+    todo: Vec<(str, str)>
+}
+
+pub fn ActRun.new() -> ActRun { ActRun { act: blank_act(), was: "", targets: [], at: 0, page: false, how: "", fresh: false, keyed: false, import: false, turn: 0, number: 0, live: false, made: false, todo: [] } }
+
+priv const SCRIPTS: str = "defaultProjectScripts"
+
+// What a place has
+
+/// The actions of a machine or of one checkout on it, as JSON. An older machine keeps those of a project elsewhere until it moved them.
+pub fn App.acts_raw(s: App, a: Aim) -> str {
+    let shared = s.aim_base(a, SCRIPTS)
+    if !shared.starts_with("[") { shared = "[]" }
+    if a.project.is_empty() { return shared }
+    let own = scope_json_key(scope_json_key(s.aim_base(a, "projectSettingsOverrides"), a.project), SCRIPTS)
+    if own.starts_with("[") { return own }
+    if s.spot_said(a.spot, "projectSettingsFolded") != "false" { return shared }
+    let old = scope_json_key(s.aim_base(a, "projectScriptOverrides"), a.project)
+    if old.starts_with("[") { return old }
+    if old.is_empty() { if s.scope_member_full(if a.spot == "own" { "" } else { a.spot.clone() }, a.project) is .Some(p) { let list = json_at(p.raw, "scripts"); if !json_each(list).is_empty() { return list } } }
+    shared
+}
+
+/// The shortcuts of a machine, as it writes them.
+pub fn App.acts_table(s: App, spot: str) -> str { if spot == "own" { s.menus.acts.keys.clone() } else { s.set_data("keys@$spot") } }
+
+pub fn App.acts_at(s: App, a: Aim) -> Vec<Act> {
+    let table = s.acts_table(a.spot)
+    let out: Vec<Act> = []
+    for (_, raw) in json_each(s.acts_raw(a)) { let x = read_act(raw); x.keys = keys_for(table, "script.${x.id}.run"); out.push(move x) }
+    out
+}
+
+/// A place on the machine in use: one of its projects, or the machine itself.
+pub fn App.acts_own(s: App, project: str) -> Aim { Aim { spot: "own", label: s.machine.clone(), link: std.u64.MAX, up: !s.lost, project: project.clone() } }
+
+/// Every id in use where the change goes, and of every project: shortcuts are told apart by it.
+priv fn App.acts_taken(s: App, targets: Vec<Aim>) -> Vec<str> {
+    let out: Vec<str> = []
+    let lists: Vec<str> = [json_at(p.raw, "scripts") for p in s.projects]
+    for a in targets {
+        lists.push(s.acts_raw(a))
+        lists.push(s.aim_base(a, SCRIPTS))
+        for (_, own) in json_each(s.aim_base(a, "projectSettingsOverrides")) { lists.push(json_at(own, SCRIPTS)) }
+    }
+    for l in lists { for (_, x) in json_each(l) { let id = json_text(x, "id"); if !id.is_empty() && !out.contains(id) { out.push(id) } } }
+    out
+}
+
+priv fn act_in(list: str, id: str) -> bool { list.contains("\"$id\"") && json_each(list).any({ x => json_text(x.1, "id") == id }) }
+
+/// Whether another project there, or the machine for all of them, still has the action: then its shortcut stays.
+priv fn App.act_kept(s: App, a: Aim, id: str) -> bool {
+    if !a.project.is_empty() && act_in(s.aim_base(a, SCRIPTS), id) { return true }
+    for (project, own) in json_each(s.aim_base(a, "projectSettingsOverrides")) { if project != a.project && act_in(json_at(own, SCRIPTS), id) { return true } }
+    if s.spot_said(a.spot, "projectSettingsFolded") != "false" { return false }
+    let host = if a.spot == "own" { "" } else { a.spot.clone() }
+    for p in s.scope_projects() { if p.host == host && p.id != a.project && act_in(s.acts_raw(Aim { project: p.id.clone(), ..a.clone() }), id) { return true } }
+    false
+}
+
+// Starting
+
+/// True while a change of actions is on its way.
+pub fn App.act_busy(s: App) -> bool {
+    let r: view ActRun = s.menus.acts.run
+    if !r.live || r.at >= r.targets.len() { return false }
+    let spot: view str = r.targets[r.at].spot
+    for step in ["save", "key"] {
+        let name = "act:$step:${r.number}"
+        if spot == "own" { for (_, w) in s.kit.asks.entries() { if w == "settings:did:$name" { return true } } } else { let k = s.link_of(spot); if k != std.u64.MAX && s.far_asked(k, "set:$name\t$spot") { return true } }
+    }
+    false
+}
+
+/// Whether the window waits for what it saved.
+pub fn App.act_holds(s: App) -> bool { let a: view Acts = s.menus.acts; a.run.live && a.run.turn == a.turn && !a.run.import && s.act_busy() || a.next.any({ r => r.turn == a.turn && !r.import }) }
+
+/// Whether the window may change what it shows, and its shortcut.
+pub fn App.act_may(s: App, keys: bool) -> bool {
+    let a: view Acts = s.menus.acts
+    let scope = if keys || a.page { "settings:write" } else { "orchestration:operate" }
+    a.aims.all({ x => s.host_may(x.spot, scope) })
+}
+
+/// Saves the action of the window, or an action of a t3.json, where `aims` says.
+pub fn App.act_save(mut s: App, act: Act, import: bool) {
+    let a: view Acts = s.menus.acts
+    let fresh = import || a.was.id.is_empty()
+    let r = ActRun { act: act.clone(), was: if import { "" } else { a.was.keys.clone() }, targets: a.aims.clone(), page: a.page, how: "save", fresh, import, turn: a.turn, ..ActRun.new() }
+    r.keyed = fresh || r.act.keys != r.was
+    // A save that failed half-way goes on with the action it made.
+    r.made = fresh && !r.act.id.is_empty()
+    if s.act_ready(mut r) { s.act_go(r) }
+}
+
+pub fn App.act_drop(mut s: App) {
+    let a: view Acts = s.menus.acts
+    let r = ActRun { act: a.was.clone(), was: a.was.keys.clone(), targets: a.aims.clone(), page: a.page, how: "gone", keyed: true, turn: a.turn, ..ActRun.new() }
+    if s.act_ready(mut r) { s.act_go(r) }
+}
+
+/// The page's own list goes: what the machine or nothing has counts again.
+pub fn App.act_reset(mut s: App) {
+    let r = ActRun { targets: s.aims_up(), page: true, how: "reset", keyed: true, turn: 0, ..ActRun.new() }
+    if s.act_ready(mut r) { s.act_go(r) }
+}
+
+/// Keeps the machines that answer, and says why nothing can be saved.
+priv fn App.act_ready(mut s: App, mut r: ActRun) -> bool {
+    r.targets.retain { t => s.act_there(t.spot) }
+    if r.targets.is_empty() || (r.page && s.act_busy()) {
+        let why = "No available machine, or another action change is saving."
+        s.work_tell("Actions not saved\n$why", "error")
+        if r.how == "save" && !r.import { s.menus.acts.wrong = why }
+        return false
+    }
+    if r.page && r.targets.any({ t => !s.host_may(t.spot, "settings:write") }) { s.act_wrong(r, "This connection cannot change environment settings."); return false }
+    true
+}
+
+priv fn App.act_there(s: App, spot: str) -> bool { if spot == "own" { return !s.lost }; let k = s.link_of(spot); k != std.u64.MAX && s.fleet.links[k].tie == .Up }
+
+/// Starts a change, or puts it behind the one that is on its way: each begins from what the last one saved.
+priv fn App.act_go(mut s: App, r: ActRun) {
+    if s.act_window(r) { s.menus.acts.wrong = "" }
+    if s.act_busy() { s.menus.acts.next.push(r.clone()); return }
+    let r = ActRun { live: true, at: 0, number: s.menus.acts.run.number + 1, ..r.clone() }
+    if r.fresh && !r.made { let taken = s.acts_taken(r.targets); r.act.id = act_id(r.act.name, taken) }
+    s.menus.acts.run = r.clone()
+    if r.how == "save" && !r.fresh { for t in r.targets { if !s.acts_at(t).any({ x => x.id == r.act.id }) { s.menus.acts.run.live = false; s.act_wrong(r, "Script not found."); s.act_next(); return } } }
+    s.act_step()
+}
+
+priv fn App.act_next(mut s: App) { if s.menus.acts.next.is_empty() { return }; let r = s.menus.acts.next.remove(0) ?? return; s.act_go(r) }
+
+// Going on
+
+priv fn act_list(list: Vec<str>) -> str { "[${std.text.join(list, ",")}]" }
+
+/// The list of a place as it is to be. Of each role there is one action.
+pub fn acts_with(have: Vec<Act>, r: ActRun) -> str {
+    let out: Vec<str> = []
+    let there = false
+    for x in have {
+        if x.id == r.act.id { there = true; if r.how == "save" { out.push(r.act.json()) }; continue }
+        let one = x.clone()
+        if r.how == "save" { if r.act.setup { one.setup = false }; if r.act.settle { one.settle = false } }
+        out.push(one.json())
+    }
+    if r.how == "save" && r.fresh && !there { out.push(r.act.json()) }
+    act_list(out)
+}
+
+priv fn App.act_ask(mut s: App, spot: str, step: str, method: str, load: str) {
+    let name = "act:$step:${s.menus.acts.run.number}"
+    if spot == "own" { let _ = s.ask("settings:did:$name", method, load); return }
+    let k = s.link_of(spot)
+    if k == std.u64.MAX || s.fleet.links[k].tie != .Up { s.act_told(name, spot, false, "Environment disconnected"); return }
+    s.fleet_ask(k, "set:$name\t$spot", method, load)
+}
+
+/// Sends the change to the next place.
+priv fn App.act_step(mut s: App) {
+    let r = s.menus.acts.run.clone()
+    if r.at >= r.targets.len() { s.act_over(); return }
+    let t = r.targets[r.at].clone()
+    let next = if r.how == "reset" { "" } else { acts_with(s.acts_at(t), r) }
+    let patch = ""
+    if t.project.is_empty() { patch = "{${quote(SCRIPTS)}:${if next.is_empty() { "[]" } else { next }}}" } else {
+        let own = json_put(s.aim_entry(t), SCRIPTS, next)
+        patch = "{\"projectSettingsOverrides\":{${quote(t.project)}:${if own == "{}" { "null" } else { own }}}}"
+    }
+    // Shortcuts to take away when the list goes: of what was in it and is not in what counts after it.
+    s.menus.acts.run.todo = if r.how == "reset" {
+        let after = if t.project.is_empty() { "[]" } else { s.aim_base(t, SCRIPTS) }
+        let left: Vec<str> = [json_text(x, "id") for (_, x) in json_each(after)]
+        [("", x.id.clone()) for x in s.acts_at(t) if !left.contains(x.id)]
+    } else if r.keyed { [("", r.act.id.clone())] } else { [] }
+    s.act_ask(t.spot, "save", "server.updateSettings", "{\"patch\":$patch}")
+}
+
+/// The shortcuts without a condition of a command, oldest first.
+pub fn keys_all(table: str, command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, raw) in json_each(table) { if json_text(raw, "command") == command && json_at(raw, "whenAst").is_empty() { let k = keys_for("[$raw]", command); if !k.is_empty() { out.push(k) } } }
+    out
+}
+
+priv fn key_rule(key: str, command: str) -> str { "{\"key\":${quote(key)},\"command\":$command}" }
+
+/// What makes the shortcut of an action `next`, or none: each request with its method.
+pub fn key_steps(table: str, id: str, next: str) -> Vec<(str, str)> {
+    let command = quote("script.$id.run")
+    let had = keys_all(table, "script.$id.run")
+    let out: Vec<(str, str)> = []
+    let keep = if next.is_empty() || had.is_empty() { had.len() } else { had.len() - 1 }
+    for i in 0..keep { out.push(("server.removeKeybinding", key_rule(had[i], command))) }
+    if next.is_empty() { return out }
+    let last = if had.is_empty() { "" } else { had[had.len() - 1].clone() }
+    let load = key_rule(next, command)
+    out.push(("server.upsertKeybinding", if last.is_empty() || last == next { load } else { json_put(load, "replace", key_rule(last, command)) }))
+    out
+}
+
+/// An answer of a machine. `name` is the step and the number of the change.
+pub fn App.act_told(mut s: App, name: str, spot: str, ok: bool, raw: str) {
+    let r = s.menus.acts.run.clone()
+    if !r.live || !name.ends_with(":${r.number}") || r.at >= r.targets.len() || r.targets[r.at].spot != spot { return }
+    if !ok { s.menus.acts.run.live = false; s.act_wrong(r, raw); s.act_next(); return }
+    let t = r.targets[r.at].clone()
+    if name.starts_with("act:save:") {
+        for top in [SCRIPTS, "projectSettingsOverrides"] { let v = json_at(raw, top); if !v.is_empty() { s.one_kept(spot, top, v) } }
+        if r.fresh { s.menus.acts.run.made = true; if s.act_window(r) { s.menus.acts.now.id = r.act.id.clone() } }
+        let table = s.acts_table(spot)
+        let todo: Vec<(str, str)> = []
+        for (_, id) in r.todo {
+            let next = if r.how == "save" { r.act.keys.clone() } else { "" }
+            // A new action of a thread's project without a shortcut leaves the table as it is.
+            if next.is_empty() && ((r.fresh && !r.page) || (!s.acts_at(t).any({ x => x.id == id }) && s.act_kept(t, id))) { continue }
+            for step in key_steps(table, id, next) { todo.push(step.clone()) }
+        }
+        s.menus.acts.run.todo = todo
+    } else {
+        let table = json_at(raw, "keybindings")
+        if !table.is_empty() { if spot == "own" { s.acts_keys(table) } else { s.pages.settings.data.insert("keys@$spot", table) } }
+    }
+    if s.menus.acts.run.todo.is_empty() { s.menus.acts.run.at += 1; s.act_step(); return }
+    let (method, load) = s.menus.acts.run.todo.remove(0) ?? return
+    s.act_ask(spot, "key", method, load)
+}
+
+/// The window the change came from is still open.
+priv fn App.act_window(s: App, r: ActRun) -> bool { !r.import && s.kit.layer == "menus:act" && s.menus.acts.turn == r.turn }
+
+priv fn App.act_over(mut s: App) {
+    let r = s.menus.acts.run.clone()
+    s.menus.acts.run.live = false
+    if r.how == "gone" && !r.page { s.work_tell("Deleted action \"${r.act.name}\"", "success") }
+    if r.how == "save" && s.act_window(r) { s.menus_close() }
+    s.act_next()
+}
+
+/// Nothing was saved, or not everywhere. An action of a t3.json that could not be taken opens in the window, to try again.
+priv fn App.act_wrong(mut s: App, r: ActRun, told: str) {
+    let why = if !told.is_empty() { told.clone() } else if r.import { "Failed to import action." } else { "Failed to save action." }
+    let more = if told.is_empty() { "An error occurred." } else { told.clone() }
+    if r.page { s.work_tell("Failed to save project actions\n$more", "error") }
+    if r.how == "gone" { if !r.page { s.work_tell("Could not delete action\n${if told.is_empty() { "An unexpected error occurred." } else { told }}", "error") }; return }
+    if r.how == "reset" { return }
+    if r.import {
+        // Another window was opened since: that one stays.
+        if s.menus.acts.turn != r.turn { if !r.page { s.work_tell("Failed to import ${r.act.name}.${if told.is_empty() { "" } else { "\n$told" }}", "error") }; return }
+        s.act_show(r.page, r.targets, Act { id: "", keys: "", ..r.act.clone() })
+        s.menus.acts.was = blank_act()
+        if r.made && r.page { s.menus.acts.now.id = r.act.id.clone() }
+        s.menus.acts.wrong = why
+    } else if s.act_window(r) { s.menus.acts.wrong = why }
+}
+
+// The window
+
+/// Opens the window with an action, for the places it is to be saved in.
+pub fn App.act_show(mut s: App, page: bool, aims: Vec<Aim>, act: Act) {
+    s.menus.acts.turn += 1
+    s.menus.acts.page = page
+    s.menus.acts.aims = aims.clone()
+    s.menus.acts.was = act.clone()
+    s.menus.acts.now = act.clone()
+    s.menus.acts.wrong = ""
+    s.menus.acts.picks = false
+    s.menus.acts.sure = false
+    s.show_layer("menus:act", "")
+    s.menus.focus = "menus-act-name"
+}
+
+// The part of the settings
+
+/// Whether the chosen checkouts have different actions.
+priv fn App.acts_differ(s: App) -> bool {
+    let all = s.aims_up()
+    for i in 1..all.len() { if !json_same(s.acts_raw(all[0]), s.acts_raw(all[i])) { return true } }
+    false
+}
+
+/// What the t3.json of a checkout holds, as far as it came.
+priv fn App.acts_file(s: App, a: Aim) -> str { if a.project.is_empty() { return "" }; let raw = s.set_data(t3file_slot(a.spot, a.project)); if raw.is_empty() || json_at(raw, "truncated") == "true" { "" } else { json_text(raw, "contents") } }
+
+/// Asks for the shortcuts of the chosen machines and for the t3.json of the checkout shown.
+pub fn App.acts_needs(mut s: App) {
+    for a in s.aims_up() { s.keys_ask(a) }
+    let a = s.aim()
+    if a.project.is_empty() || !a.up { return }
+    let host = if a.spot == "own" { "" } else { a.spot.clone() }
+    let .Some(p) = s.scope_member_full(host, a.project) else { return }
+    if s.kin_loose(p) || !s.reads_at(host) { return }
+    s.part_need(host, "t3file", p.id, "projects.readFile", "{\"cwd\":${quote(p.root)},\"relativePath\":\"t3.json\"}")
+}
+
+pub fn App.v_actions(s: App) -> str {
+    let own = !s.pages.settings.scope.is_empty()
+    let key = "s:$SCRIPTS"
+    let a = s.aim()
+    let list = if a.up { s.acts_at(a) } else { [] }
+    let mixed = s.acts_differ()
+    let lock = s.set_lock(key)
+    let off = if lock.is_empty() && a.up && !s.act_busy() { "" } else { " disabled=\"\"" }
+    let rows = ""
+    if mixed { rows = v_line("", "Different actions across checkouts", "", "Narrow the selection above to one checkout to edit its list. Adding an action here adds it to every selected checkout.", "", "", false) } else {
+        for x in list {
+            let marks = ""
+            for (on, word, more) in [(x.setup, "setup", ""), (x.settle, "on settle", ""), (!x.url.is_empty(), "preview · desktop only", " max-sm:hidden")] { if on { marks.push("<span class=\"shrink-0 rounded-sm border border-border/60 px-1.5 py-px text-2xs font-normal text-muted-foreground$more\">$word</span>") } }
+            let title = "<span class=\"flex min-w-0 items-center gap-2\">${act_icon(x.icon, "size-4 shrink-0 text-muted-foreground")}<span dir=\"auto\" class=\"min-w-0 truncate\">${esc(x.name)}</span>$marks</span>"
+            let tools = "${if x.keys.is_empty() { "" } else { "<span class=\"text-xs text-muted-foreground\">${esc(s.keys_here(x.keys))}</span>" }}<span class=\"flex shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100\">${v_button("ghost-muted:icon-xs", "menu-home-act", x.id, "aria-label=\"Edit ${esc(x.name)}\"$off", icon("settings", "size-3.5"))}</span>"
+            rows.push("<div class=\"group\">${v_line("action-${x.id}", title, "", "<code class=\"block max-w-full truncate font-mono\">${esc(x.command)}</code>", tools, "", false)}</div>")
+        }
+        if list.is_empty() { rows = "<p class=\"px-3 py-2 text-base text-muted-foreground sm:px-4 sm:text-sm\">No actions configured.</p>" }
+    }
+    let add = v_line("add-action", "<span class=\"inline-flex items-center gap-2\">${icon("plus", "size-3.5 text-muted-foreground")}Add action</span>", s.v_marks(key, "Add action"), if own { "Runs in this checkout or its worktree, with an optional shortcut." } else { "Runs in each project's checkout or worktree, with an optional shortcut." }, v_inert(lock, "Add action", v_button("outline:sm", "menu-home-act", "", off, "${icon("plus", "size-3.5")}Add")), "", false)
+    let (tools, bad) = ("", "")
+    match scripts_of(s.acts_file(a), list) {
+        .Some(more) => if !more.is_empty() { tools = v_inert(lock, "Import scripts", v_button("ghost:xs", "menu-set-scripts", "", "id=\"import-scripts\" aria-haspopup=\"menu\"$off", "Import scripts${icon("chevron-down", "size-3.5")}")) },
+        .None => { bad = v_line("", "t3.json is invalid", "", "A t3.json exists in this checkout but fails to parse, so every action and icon it declares is ignored. Check the JSON syntax and icon values.", "", "", false).replace("class=\"group/settings-row", "class=\"text-warning group/settings-row") },
+    }
+    if !own { tools.push("\tInherited by every project on this environment unless overridden.") }
+    v_part("project-actions", if own { "Actions" } else { "Default actions" }, tools, "$rows$add$bad", false)
+}
+
+pub fn App.v_import_menu(s: App) -> str {
+    let a = s.aim()
+    let rows = "<div class=\"px-2 py-1.5 text-xs font-medium text-muted-foreground\">Import from t3.json</div><p class=\"px-2 pb-2 text-pretty text-sm text-muted-foreground\">Add actions declared by this checkout without editing them first.</p><div class=\"mx-2 my-1 h-px bg-border\"></div>"
+    let n: i64 = 0
+    if scripts_of(s.acts_file(a), s.acts_at(a)) is .Some(more) {
+        for x in more { rows.push("<div role=\"menuitem\" tabindex=\"-1\" data-act=\"home-import\" data-id=\"$n\" class=\"flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none data-highlighted:bg-accent hover:bg-accent\">${act_icon(x.icon, "size-4 shrink-0")}<div class=\"min-w-0 flex-1\"><div dir=\"auto\" class=\"w-fit max-w-full truncate font-medium\">${esc(x.name)}</div><div class=\"truncate font-mono text-muted-foreground\">${esc(x.command)}</div></div></div>"); n += 1 }
+    }
+    s.v_menu_end("<div data-set-menu=\"\" style=\"width:300px\">$rows</div>", 110 + n * 48)
+}
+
+pub fn App.acts_page_event(mut s: App, name: str, id: str) -> bool {
+    match name {
+        "menu-home-act" => {
+            let act = blank_act()
+            for x in s.acts_at(s.aim()) { if !id.is_empty() && x.id == id { act = x.clone() } }
+            s.act_show(true, s.aims_up(), act)
+        },
+        "menu-set-scripts" => s.show_layer("menu:set-scripts", ""),
+        "home-import" => {
+            s.close_layer()
+            let n = id.parse_u64() ?? 0
+            let a = s.aim()
+            let .Some(more) = scripts_of(s.acts_file(a), s.acts_at(a)) else { return true }
+            if n >= more.len() { return true }
+            s.menus.acts.page = true
+            s.menus.acts.aims = s.aims_up()
+            s.act_save(more[n].clone(), true)
+        },
+        _ => return false,
+    }
+    true
+}

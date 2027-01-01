@@ -2,10 +2,16 @@
 namespace blood_code
 
 /// `raw` is the last state the server told, kept after it forgot. `on` is the thread it is asked for.
+/// `local` is the message that goes again without a worktree once its setup has stopped.
+/// `ahead` is the worktree that is being made while the first message is typed.
 /// `runs` holds each turn's kind of preparation and whether it started, `busy` the turns tried again right now.
-pub struct Setup { on: str, ask: u64, raw: str, free: bool, runs: Map<str, (str, bool)>, busy: Vec<str>, open: bool }
+pub struct Setup { on: str, ask: u64, raw: str, free: bool, runs: Map<str, (str, bool)>, busy: Vec<str>, open: bool, local: SetupAgain, ahead: str }
 
-pub fn Setup.new() -> Setup { Setup { on: "", ask: 0, raw: "", free: false, runs: Map.new(), busy: [], open: false } }
+/// The message as it was when the reader clicked, and the box of its thread. `ask` names the request, so an answer to one before it is not heard. `off` is set once the server stopped the setup, at `since`.
+@derive(Default)
+pub struct SetupAgain { box: str, ask: str, text: str, raw: str, off: bool, since: i64 }
+
+pub fn Setup.new() -> Setup { Setup { on: "", ask: 0, raw: "", free: false, runs: Map.new(), busy: [], open: false, local: SetupAgain.default(), ahead: "" } }
 
 pub struct Stage { id: str, status: str, from: i64, to: i64, percent: str, detail: str, tail: Vec<str> }
 
@@ -51,6 +57,7 @@ pub fn App.fact_raw(s: App, id: str) -> str { if s.talk.facts.get_view(id) is .S
 pub fn App.setup_again(mut s: App) { s.talk.setup.ask = 0; s.talk.setup.on = "" }
 
 pub fn App.setup_paint(mut s: App) {
+    s.setup_step()
     if s.talk.setup.on != s.open && !s.talk.setup.raw.is_empty() && field(s.talk.setup.raw, "threadId") != s.open { s.talk.setup.raw = ""; s.talk.setup.free = false; s.talk.setup.open = false }
     let at = s.thread_at(s.open)
     let need = !s.open.is_empty() && at != std.u64.MAX && (!s.threads[at].worktree.is_empty() || field(s.talk.setup.raw, "phase") == "running")
@@ -76,6 +83,48 @@ priv fn App.setup_redraw(mut s: App) { s.stale.push("setup:"); for r in s.runs {
 pub fn App.setup_ended(mut s: App, kind: str, why: str) {
     if kind == "cancel" { if !why.is_empty() { s.work_tell("Could not cancel worktree setup\n$why", "error") }; return }
     if kind.starts_with("retry:") { let run: str = kind[6..kind.len()].clone(); s.talk.setup.busy.retain { b => b != run }; if !why.is_empty() { s.work_tell("Could not retry\n$why", "error") } }
+}
+
+/// Whether this thread has only its first message, which can go without the worktree that is being made for it.
+priv fn App.setup_localizes(s: App) -> bool { s.setup_sent().len() == 1 && s.may_here("orchestration:operate") }
+
+priv fn App.setup_local(mut s: App) {
+    let first = s.items.find({ i => i.kind == "user_message" }) ?? return
+    s.talk.setup.local = SetupAgain { box: s.open_box_key(), ask: s.fresh(), text: first.text.clone(), raw: s.fact_raw(first.id), off: false, since: 0 }
+    let _ = s.ask("talk:setup-local:${s.talk.setup.local.ask}", "worktreeSetup.cancel", "{\"threadId\":${quote(s.open)}}")
+}
+
+/// The answer to that request: the server stopped the setup, had no more to stop, or refused. `gave` is what it said, `why` the refusal.
+pub fn App.setup_stopped(mut s: App, ask: str, why: str, gave: str) {
+    if !why.is_empty() { s.work_tell("Could not cancel worktree setup\n$why", "error") }
+    let g: view SetupAgain = s.talk.setup.local
+    if g.box.is_empty() || g.ask != ask || g.box != s.open_box_key() { return }
+    if !why.is_empty() || json_at(gave, "cancelled") != "true" { s.talk.setup.local = SetupAgain.default(); return }
+    s.talk.setup.local.off = true
+    s.talk.setup.local.since = s.now
+}
+
+/// Once the worktree is gone again the message is sent to the same thread, which then works in the project's own folder. A reader who
+/// went to another thread meanwhile finds it there as it was sent.
+priv fn App.setup_step(mut s: App) {
+    if s.talk.setup.local.box.is_empty() { return }
+    if s.talk.setup.local.box != s.open_box_key() { s.talk.setup.local = SetupAgain.default(); return }
+    if !s.talk.setup.local.off { return }
+    let at = s.thread_at(s.open)
+    let late = s.now - s.talk.setup.local.since > 30000
+    if at == std.u64.MAX || s.lost { if late { s.talk.setup.local = SetupAgain.default() }; return }
+    if !late && (!s.threads[at].worktree.is_empty() || !s.threads[at].run.is_empty() || field(s.talk.setup.raw, "phase") == "running") { return }
+    let g = std.mem.replace(mut s.talk.setup.local, SetupAgain.default())
+    // A folder that could not be removed still holds the thread, and without a provider nothing can go, so the reader decides.
+    if late || s.no_agent() { if s.nothing() { s.take_back(g.box, g.text, g.raw) }; return }
+    let context = inner(g.raw, "context")
+    let files = inner(g.raw, "attachments")
+    let held = std.mem.replace(mut s.menus.held, [])
+    let refs = std.mem.replace(mut s.menus.fill.refs, [])
+    let id = s.fresh()
+    s.comp_send(id, g.text, "${if context.is_empty() { "" } else { ",\"context\":$context" }},\"attachments\":${if files.is_empty() { "[]" } else { files }}")
+    s.menus.held = held
+    s.menus.fill.refs = refs
 }
 
 // Where it stands
@@ -204,6 +253,7 @@ pub fn App.v_setup(s: App, raw: str, set: bool) -> str {
     let open = s.talk.setup.open
     h.push("<div class=\"mt-0.5 ml-[calc(--spacing(6)+2px-(--spacing(2)-1px))] flex flex-wrap items-center gap-0.5\">${v_button("ghost-muted:xs", "talk-setup-more", "", "aria-expanded=\"${yes(open)}\"", "${icon(if open { "chevron-down" } else { "chevron-right" }, "")}Details")}")
     if own is .Some(x) { if x.status != "pending" && !field(script, "terminalId").is_empty() { h.push(v_button("ghost-muted:xs", "talk-setup-term", field(script, "terminalId"), "", "${icon("terminal", "")}Open terminal")) } }
+    if running && !set && !checks && s.setup_localizes() { h.push(v_button("ghost-muted:xs", "talk-setup-local", "", "", "${icon("laptop", "")}Work locally")) }
     if running && !set && !checks { h.push(v_button("ghost-muted:xs", "talk-setup-cancel", "", "", "${icon("x", "")}Cancel")) }
     h.push("</div>")
     if open {
@@ -242,6 +292,25 @@ pub fn App.v_setup_retry(s: App, run: str, mark: bool) -> str {
     v_button("outline:xs", "talk-setup-retry", run, if s.talk.setup.busy.contains(run) { "disabled=\"\"" } else { "" }, "${if mark { icon("rotate-ccw", "") } else { "" }}Retry")
 }
 
+// Before the first message
+
+/// Each change of a message that will start in a new worktree has the server make one, so it is ready when the message goes.
+/// The server keeps one for each base, and what goes wrong here is said when the message is sent.
+pub fn App.tree_ahead(mut s: App) {
+    let p: view Spot = s.menus.spot
+    if !s.open.is_empty() || !p.fresh || !p.tree.is_empty() || s.lost || s.set_raw("s:fastWorktreeCheckout") != "true" || !s.may_here("source-control:write") { return }
+    let .Some(here) = s.up_place(s.machine_id()) else { return }
+    let (root, base) = (s.root(), s.base_ref())
+    if json_at(here.env, "capabilities.createWorktreeAhead") != "true" || root.is_empty() || base.is_empty() { return }
+    let want = "{\"cwd\":${quote(root)},\"refName\":${quote(base)},\"startFromOrigin\":${yes(p.origin && !s.base_away())},\"path\":null,\"ahead\":true}"
+    if s.talk.setup.ahead == want { return }
+    s.talk.setup.ahead = want.clone()
+    let _ = s.ask("comp:ahead:$want", "vcs.createWorktree", want)
+}
+
+/// It is there, or could not be made: the next change may ask again.
+pub fn App.tree_ahead_over(mut s: App, want: str) { if s.talk.setup.ahead == want { s.talk.setup.ahead = "" } }
+
 // What the reader did
 
 /// True when the event was one of these.
@@ -250,6 +319,7 @@ pub fn App.setup_event(mut s: App, name: str, id: str) -> bool {
         "talk-setup-more" => { s.talk.setup.open = !s.talk.setup.open; s.setup_redraw() },
         "menus-setup" => { s.menus_open("menus:setup", ""); s.menus.focus = ""; s.setup_redraw() },
         "talk-setup-cancel" => { let _ = s.ask("talk:setup-cancel", "worktreeSetup.cancel", "{\"threadId\":${quote(s.open)}}") },
+        "talk-setup-local" => s.setup_local(),
         "talk-setup-term" => { if s.kit.layer == "menus:setup" { s.menus_close(); s.menus.focus = "" }; s.term_show(id) },
         "talk-setup-retry" => {
             if s.talk.setup.busy.contains(id) { return true }
