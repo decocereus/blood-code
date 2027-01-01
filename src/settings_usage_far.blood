@@ -4,9 +4,9 @@
 namespace blood_code
 
 /// One machine. `raws` are its last answers by the stretch asked for. `stage` is what it was asked last:
-/// 0 nothing open, 1 what it knows, 2 a fresh reading, 3 new prices, which a fresh reading follows.
+/// 0 nothing open, 1 what it knows, 2 a fresh reading, 3 new prices, which a fresh reading follows. `own` is the machine in use: another one without a connection has no `link` either.
 pub struct UsePlace {
-    id: str, label: str, link: u64, up: bool, gone: bool
+    id: str, label: str, own: bool, link: u64, up: bool, gone: bool
     raws: Vec<(str, str)>, key: str, stage: i64, wrong: str
     agents: str, hubs: str, sets: str, maps: bool, known: bool, asked: bool
     limits_at: i64, limits_busy: bool
@@ -49,8 +49,8 @@ priv fn App.use_places(mut s: App) {
         all.push((m.id.clone(), m.label.clone(), k, tie == .Up, tie == .Off))
     }
     for (id, label, link, up, gone) in all {
-        let p = UsePlace { id: id.clone(), label: label.clone(), link, up, gone, raws: [], key: "", stage: 0, wrong: "", agents: "", hubs: "", sets: "", maps: false, known: false, asked: false, limits_at: 0, limits_busy: false }
-        for old in s.pages.settings.use.places { if old.id == id { p = old.clone(); p.label = label.clone(); p.link = link; p.up = up; p.gone = gone } }
+        let p = UsePlace { id: id.clone(), label: label.clone(), own: id == mine, link, up, gone, raws: [], key: "", stage: 0, wrong: "", agents: "", hubs: "", sets: "", maps: false, known: false, asked: false, limits_at: 0, limits_busy: false }
+        for old in s.pages.settings.use.places { if old.id == id { p = old.clone(); if up && !old.up { p.key = "" }; p.label = label.clone(); p.own = id == mine; p.link = link; p.up = up; p.gone = gone } }
         // What was asked over a connection that broke is asked again.
         if !up { if p.stage != 0 { p.stage = 0; p.key = "" }; p.limits_busy = false; if !p.known { p.asked = false } }
         list.push(move p)
@@ -88,7 +88,7 @@ priv fn App.use_payload(s: App, w: UseSpan, sets: str, more: str) -> str {
 /// Asks machine `i`. The machine in use answers through the settings, the others through their light connection.
 pub fn App.use_send(mut s: App, i: u64, what: str, method: str, payload: str) {
     let link = s.pages.settings.use.places[i].link
-    if link == std.u64.MAX { s.set_do("use:$what", method, payload); return }
+    if s.pages.settings.use.places[i].own { s.set_do("use:$what", method, payload); return }
     let id = s.pages.settings.use.places[i].id.clone()
     s.fleet_ask(link, "set:$what\t$id", method, payload)
 }
@@ -100,15 +100,42 @@ priv fn App.use_call(mut s: App, i: u64, stage: i64) {
     s.pages.settings.use.places[i].stage = stage
     s.pages.settings.use.places[i].wrong = ""
     if stage == 3 { s.use_send(i, "rates/${w.key}", "server.refreshUsageRates", "{}"); return }
-    let sets = if s.pages.settings.use.places[i].link == std.u64.MAX { "{\"usageModelFilter\":${null_or(s.set_raw("s:usageModelFilter"))}}" } else { s.pages.settings.use.places[i].sets.clone() }
+    let sets = if s.pages.settings.use.places[i].own { "{\"usageModelFilter\":${null_or(s.set_raw("s:usageModelFilter"))}}" } else { s.pages.settings.use.places[i].sets.clone() }
     let more = if stage == 1 { ",\"provisional\":true" } else if s.pages.settings.use.fresh { ",\"awaitRefresh\":true" } else { ",\"awaitRefresh\":true,\"maxStaleMs\":60000" }
     let payload = s.use_payload(w, sets, more)
     s.use_send(i, "$stage/${w.key}", "server.getUsageSummary", payload)
+    if w.days > 1 { let (own, id) = (s.pages.settings.use.places[i].own, s.pages.settings.use.places[i].id.clone()); let ask = s.use_payload(w, sets, ""); s.answer_asked(if own { "" } else { id }, "use:$id/${w.key}", "server.getUsageSummary", ask) }
+}
+
+/// A machine that is away answers with the copy this device has for these days, whatever models were left out of it.
+priv fn App.use_away(mut s: App, i: u64) {
+    let w = s.pages.settings.use.next.clone()
+    let p = s.pages.settings.use.places[i].clone()
+    // What this device has is not known yet: it is looked at again.
+    if !p.own && !s.fleet.kept.answers.known { return }
+    s.pages.settings.use.places[i].key = w.key.clone()
+    if w.days <= 1 { return }
+    if p.own { let own = s.use_payload(w, "{\"usageModelFilter\":${null_or(s.set_raw("s:usageModelFilter"))}}", ""); s.answer_asked("", "use:${p.id}/${w.key}", "server.getUsageSummary", own); return }
+    let ask = s.use_payload(w, "", "")
+    for (id, had) in s.answers_lists("server.getUsageSummary", ask, "modelFilter") { if id == p.id { let _ = s.answer_away(id, "use:$id/${w.key}", "server.getUsageSummary", had) } }
+}
+
+/// Whether nothing is known of what a copy is for: the machine, a slash and the stretch.
+pub fn App.use_blank(s: App, what: str) -> bool { let i = s.use_at(what[0..what.find("/") ?? 0].clone()); let key = what[(what.find("/") ?? 0)..what.len()].clone(); i != std.u64.MAX && "/${s.pages.settings.use.places[i].key}" == key && s.pages.settings.use.places[i].answer(after_prefix(key, "/")).is_empty() }
+
+/// Counts with a copy while the machine reads. False when it is in another form.
+pub fn App.use_old(mut s: App, what: str, raw: str) -> bool {
+    let i = s.use_at(what[0..what.find("/") ?? 0].clone())
+    if i == std.u64.MAX || json_at(raw, "contractVersion") != USE_FORM || json_at(raw, "notModified") == "true" { return false }
+    let key = s.pages.settings.use.places[i].key.clone()
+    s.pages.settings.use.places[i].keep(key, raw)
+    s.use_count()
+    true
 }
 
 /// What the page needs from all machines.
 pub fn App.usage_needs(mut s: App) {
-    if s.set_raw("d:@zone") == "null" || s.set_data("config").is_empty() { return }
+    if s.set_raw("d:@zone") == "null" || (s.set_data("config").is_empty() && !s.conf_old()) { return }
     let folded = s.kit.page == FLEET_PAGE && s.fleet.fold.shut(USAGE)
     s.use_places()
     let days = s.use_days()
@@ -124,8 +151,8 @@ pub fn App.usage_needs(mut s: App) {
     let limits = s.use_metric() == "limits"
     for i in 0..s.pages.settings.use.places.len() {
         let p = s.pages.settings.use.places[i].clone()
-        if !p.up { continue }
-        if p.link != std.u64.MAX && !p.known {
+        if !p.up { if !folded && p.key != s.pages.settings.use.next.key { s.use_away(i) }; continue }
+        if !p.own && !p.known {
             if !p.asked { s.pages.settings.use.places[i].asked = true; s.fleet_ask(p.link, "set:config\t${p.id}", "subscribeServerConfig", CONFIG_SLIM) }
             continue
         }
@@ -175,14 +202,14 @@ pub fn App.use_heard(mut s: App, what: str, id: str, raw: str) {
         s.pages.settings.use.places[i].maps = json_at(all, "environment.capabilities.usageModelAliases") == "true"
         return
     }
-    if what == "price" { if s.pages.settings.use.places[i].link != std.u64.MAX { let v = json_at(raw, "settings"); s.pages.settings.use.places[i].sets = if v.starts_with("{") { v } else { raw.clone() } }; s.price_told(id, true); return }
+    if what == "price" { if !s.pages.settings.use.places[i].own { let v = json_at(raw, "settings"); s.pages.settings.use.places[i].sets = if v.starts_with("{") { v } else { raw.clone() } }; s.price_told(id, true); return }
     if what == "saved" { let v = json_at(raw, "settings"); s.pages.settings.use.places[i].sets = if v.starts_with("{") { v } else { raw.clone() }; return }
     if what.starts_with("credit:") { s.use_credited(what[7..what.len()].clone(), raw); return }
     if what == "limits" {
         // A machine answers this without its agents, and what it read comes with its configuration.
         let agents = json_at(raw, "providers")
         if agents == "[]" { agents = "" }
-        if s.pages.settings.use.places[i].link != std.u64.MAX { if agents.starts_with("[") { s.pages.settings.use.places[i].agents = agents } }
+        if !s.pages.settings.use.places[i].own { if agents.starts_with("[") { s.pages.settings.use.places[i].agents = agents } }
         else if agents.starts_with("[") { s.pages.settings.data.insert("config.providers", agents) }
         s.limits_over(i)
         return
@@ -192,6 +219,8 @@ pub fn App.use_heard(mut s: App, what: str, id: str, raw: str) {
     if key != s.pages.settings.use.places[i].key { return }
     if what.starts_with("rates") { s.use_call(i, 2); return }
     s.pages.settings.use.places[i].keep(key, raw)
+    // One that is still being counted is no answer to keep.
+    if use_reading(raw).is_empty() { s.answer_live("use:$id/$key", raw) }
     if what.starts_with("1") && !use_reading(raw).is_empty() { s.use_call(i, 2) } else { s.pages.settings.use.places[i].stage = 0 }
     s.use_settle()
 }
@@ -201,7 +230,7 @@ pub fn App.use_not(mut s: App, what: str, id: str, why: str) {
     if i == std.u64.MAX { return }
     if what == "config" { s.pages.settings.use.places[i].wrong = "This environment could not report usage."; return }
     if what == "price" { s.price_told(id, false); return }
-    if what == "saved" { s.say("Could not save usage access"); return }
+    if what == "saved" { s.say_as("error", "Could not save usage access"); return }
     if what == "limits" { s.limits_over(i); return }
     if what.starts_with("credit:") { s.use_credit_not(what[7..what.len()].clone(), why); return }
     let cut = what.find("/") ?? return
@@ -209,6 +238,7 @@ pub fn App.use_not(mut s: App, what: str, id: str, why: str) {
     if key != s.pages.settings.use.places[i].key { return }
     // Without what it knows, or new prices, it is still asked to read.
     if what.starts_with("1") || what.starts_with("rates") { s.use_call(i, 2); return }
+    s.answer_ended("use:$id/$key", true)
     s.pages.settings.use.places[i].stage = 0
     if s.pages.settings.use.places[i].answer(key).is_empty() { s.pages.settings.use.places[i].wrong = if why.contains("sign-in") { "This connection does not have access to diagnostics and usage." } else { "This environment could not report usage." } }
     s.use_settle()
@@ -302,7 +332,7 @@ pub fn App.use_status(s: App, i: u64) -> str {
 pub fn App.use_shut(s: App) -> bool { for i in s.use_picked() { let p: view UsePlace = s.pages.settings.use.places[i]; if p.up && !p.wrong.contains("access") { return false } }; true }
 
 /// The settings and agents of a machine, wherever it is.
-pub fn App.use_agents(s: App, i: u64) -> str { if s.pages.settings.use.places[i].link == std.u64.MAX { s.set_data("config.providers") } else { s.pages.settings.use.places[i].agents.clone() } }
+pub fn App.use_agents(s: App, i: u64) -> str { if s.pages.settings.use.places[i].own { s.set_data("config.providers") } else { s.pages.settings.use.places[i].agents.clone() } }
 
 /// Agents that wait for a yes or no before they are read: machine, instance id and driver.
 pub fn App.use_asks(s: App) -> Vec<(u64, str, str)> {
@@ -310,7 +340,7 @@ pub fn App.use_asks(s: App) -> Vec<(u64, str, str)> {
     let key = s.pages.settings.use.next.key.clone()
     for i in s.use_picked() {
         let raw = s.pages.settings.use.places[i].answer(key)
-        let own = s.pages.settings.use.places[i].link == std.u64.MAX
+        let own = s.pages.settings.use.places[i].own
         for (_, r) in json_each(json_at(raw, "accessRequests")) {
             let id = json_text(r, "instanceId")
             // One answered since, taken away or turned off is not asked about.
@@ -327,7 +357,7 @@ pub fn App.use_asks(s: App) -> Vec<(u64, str, str)> {
 /// Saves the reader's answer for every agent on its machine.
 pub fn App.use_allow(mut s: App, ok: bool) {
     for (i, who, driver) in s.use_asks() {
-        let own = s.pages.settings.use.places[i].link == std.u64.MAX
+        let own = s.pages.settings.use.places[i].own
         let place = s.pages.settings.use.places[i].id.clone()
         let word = if ok && !s.pages.settings.use.off.contains("$place\t$who") { "allowed" } else { "denied" }
         let base = if own { json_under(s.set_raw("s:providerInstances"), who) } else { scope_json_key(json_at(s.pages.settings.use.places[i].sets, "providerInstances"), who) }
@@ -347,7 +377,7 @@ pub fn App.limit_places_except(s: App, hidden: Vec<str>) -> Vec<LimPlace> {
     let out: Vec<LimPlace> = []
     for i in s.use_picked() {
         let p: view UsePlace = s.pages.settings.use.places[i]
-        let hubs = if p.link == std.u64.MAX { s.set_data("config.usageLimitSources") } else { p.hubs.clone() }
+        let hubs = if p.own { s.set_data("config.usageLimitSources") } else { p.hubs.clone() }
         out.push(LimPlace { id: p.id.clone(), label: p.label.clone(), agents: s.use_agents(i), hubs }.without(hidden))
     }
     out

@@ -1,0 +1,441 @@
+/// The page of a link that starts a new thread: `/new?prompt=…`, with a repository or a pull request, in the browser and from the desktop app.
+/// It finds the thread or the project the link means, and asks before it clones or checks anything out. After T3 Code's NewThreadLinkView (MIT, T3 Tools Inc.).
+namespace blood_code
+
+pub const LEAD_PAGE: str = "new"
+
+/// `state` is opening, asking, failed, missing, checkout, cloning, landing, loose or opened; empty when there is no link.
+pub struct Lead {
+    /// How many links were opened, this one too. Answers carry it, so those for the link before are known.
+    turn: i64
+    state: str, raw: str, search: str, title: str, about: str
+    /// The repository, or nothing: its host, its path there and where it is cloned from.
+    host: str, path: str, url: str
+    /// The pull request's number and its address. 0 for a link without one.
+    number: i64, pull: str
+    /// The project that holds the repository here, and the machine it is on.
+    project: str, seat: str
+    /// What each machine said about threads of the pull request: its thread, "-" for none, empty while it is asked.
+    told: Vec<(str, str)>
+    /// A clone that began, by its project.
+    fresh: str, since: i64, woken: bool
+    /// A kept new thread the address named, until it can be opened.
+    sheet: str, sheet_at: i64
+}
+
+pub fn Lead.new() -> Lead { Lead { turn: 0, state: "", raw: "", search: "", title: "", about: "", host: "", path: "", url: "", number: 0, pull: "", project: "", seat: "", told: [], fresh: "", since: 0, woken: false, sheet: "", sheet_at: 0 } }
+
+/// How long a machine that does not answer holds the others up.
+const LEAD_WAIT: i64 = 10000
+/// How long the project of a clone may take to come.
+const LEAD_LAND: i64 = 5000
+
+/// A host T3 Code can read. A link may only clone from one of these.
+pub fn lead_host_known(host: str) -> bool {
+    if host.ends_with(".ghe.com") || host.ends_with(".visualstudio.com") || host.ends_with(".bitbucket.org") { return true }
+    if one_of("git.cafe staging.git.cafe origin.cursor.com source.tanstack.com codeberg.org gitea.com dev.azure.com ssh.dev.azure.com", host) { return true }
+    for part in host.split(".") { if one_of("github gitlab bitbucket forgejo gitea", part) { return true } }
+    false
+}
+
+priv fn short_ok(w: str, most: u64) -> bool {
+    if w.is_empty() || w.len() > most || w.replace(".", "").is_empty() { return false }
+    for i in 0..w.len() { let c = w.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') { return false } }
+    true
+}
+
+priv fn short_url(owner: str, name: str) -> str {
+    let bare = if lower(name).ends_with(".git") { some_of(name, 0, name.len().wrapping_sub(4)) } else { name.clone() }
+    if short_ok(owner, 39) && !owner.contains(".") && short_ok(bare, 100) { "https://github.com/$owner/$bare" } else { "" }
+}
+
+/// The repository a link names: its host, its path there and its address. `owner/name` is short for GitHub. Empty when it cannot be read.
+pub fn repo_at(t: str) -> (str, str, str) {
+    let none: (str, str, str) = ("", "", "")
+    let w: str = t.trim().clone()
+    if !w.contains("://") {
+        let parts = w.split("/")
+        if parts.len() != 2 || w.contains(":") { return none }
+        w = short_url(parts[0], parts[1])
+        if w.is_empty() { return none }
+    }
+    if data_center(w) is .Some(d) { return (d.host(), d.name(), d.clone_url()) }
+    let page = paste_known(w, "")
+    if !page.is_empty() { w = page }
+    while w.ends_with("/") { w = w[0..w.len() - 1].clone() }
+    let low = lower(w)
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return none }
+    let rest: str = w[from..w.len()].clone()
+    for mark in ["?", "#"] { rest = rest[0..rest.find(mark) ?? rest.len()].clone() }
+    let cut = rest.find("/") ?? return none
+    let front = lower(rest[0..cut])
+    if front.contains("@") { return none }
+    let host = front[0..front.find(":") ?? front.len()].clone()
+    if host == "www.github.com" { host = "github.com"; front = "github.com" }
+    let path: str = rest[cut + 1..rest.len()].clone()
+    if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    let parts = path.split("/")
+    if parts.len() < 2 || !lead_host_known(host) { return none }
+    for p in parts { if p.replace(".", "").is_empty() { return none } }
+    // Only GitLab nests repositories; elsewhere more is a page below one.
+    if parts.len() > 2 && (host == "github.com" || host == "bitbucket.org" || host == "git.cafe" || host == "origin.cursor.com" || host == "codeberg.org" || host == "gitea.com") { return none }
+    (host, path, "https://$front/$path")
+}
+
+/// The pull request a link names, as its address. `owner/name/12` and `owner/name#12` are short for GitHub.
+pub fn lead_pull(t: str) -> str {
+    let w = t.trim()
+    if w.contains("://") { return if pull_place(w).number > 0 { w.clone() } else { "" } }
+    let parts = w.replace("#", "/").split("/")
+    if parts.len() != 3 || w.contains(":") || parts[2].is_empty() || !all_digits(parts[2]) { return "" }
+    let home = short_url(parts[0], parts[1])
+    if home.is_empty() { "" } else { "$home/pull/${parts[2]}" }
+}
+
+/// How the page calls a repository: with its host too, unless that is GitHub.
+pub fn lead_repo_name(host: str, path: str) -> str { if host == "github.com" { path.clone() } else { "$host/$path" } }
+
+// Finding what it means
+
+/// The projects that hold this repository, the one used last first.
+pub fn App.lead_projects(s: App, host: str, path: str) -> Vec<(str, str)> {
+    let hosts: Vec<str> = [host.clone()]
+    if host == "github.com" { hosts.push("git.cafe"); hosts.push("staging.git.cafe") }
+    let found: Vec<(i64, str, str)> = []
+    for p in s.projects {
+        if p.archived { continue }
+        let home = s.pages.work.homes.get(p.id) ?? continue
+        if !hosts.any({ h => home_is(home, h, path) }) { continue }
+        let last: i64 = 0
+        for t in s.threads { if t.project == p.id && t.host == p.host && t.active_at() > last { last = t.active_at() } }
+        found.push((last, p.host.clone(), p.id.clone()))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    [(f.1.clone(), f.2.clone()) for f in found]
+}
+
+/// The latest thread that works on a pull request: its machine and its id.
+pub fn App.lead_thread(s: App, key: str) -> (str, str) {
+    let best: i64 = -1
+    let out: (str, str) = ("", "")
+    for t in s.threads {
+        if t.archived || t.relation == "side" || t.updated <= best { continue }
+        for p in s.ties_of(t.id).pulls { if lower(p.key()) == lower(key) { best = t.updated; out = (t.host.clone(), t.id.clone()) } }
+    }
+    out
+}
+
+/// True once every machine that can be reached told its list.
+priv fn App.lead_settled(s: App) -> bool {
+    if !s.desk.listed || s.lost { return false }
+    if s.now - s.desk.lead.since > LEAD_WAIT { return true }
+    for l in s.fleet.links { if !l.known && l.tries == 0 { return false } }
+    true
+}
+
+/// Where the reader was active last, empty for the machine in use.
+priv fn App.lead_last(s: App) -> str {
+    let best: i64 = 0
+    let host = ""
+    for t in s.threads { if t.updated > best { best = t.updated; host = t.host.clone() } }
+    host
+}
+
+// The link
+
+/// Opens the page for a link, as shell/desktop.js reads it.
+pub fn App.lead_open(mut s: App, raw: str) {
+    let url = json_text(raw, "url")
+    let l = Lead { turn: s.desk.lead.turn + 1, state: "opening", raw: raw.clone(), search: url[url.find("?") ?? url.len()..url.len()].clone(), since: s.now, ..Lead.new() }
+    s.desk.lead = move l
+    s.menus_close()
+    s.page_to(LEAD_PAGE)
+    let wrong = json_text(raw, "prompt.wrong")
+    if !wrong.is_empty() { s.lead_fail(wrong); return }
+    if json_at(raw, "query.pr") != "" {
+        let pull = lead_pull(json_text(raw, "query.pr"))
+        let p = pull_place(pull)
+        let (host, path, home) = if p.number > 0 { repo_at("https://${p.page}") } else { ("", "", "") }
+        if p.number < 1 || host.is_empty() { s.lead_fail("This link names a pull request T3 Code cannot read."); return }
+        s.desk.lead.number = p.number; s.desk.lead.pull = pull; s.desk.lead.host = host; s.desk.lead.path = path; s.desk.lead.url = home
+    } else {
+        if json_text(raw, "prompt.text").is_empty() { s.lead_fail("This link has no prompt."); return }
+        if json_at(raw, "query.repo") != "" {
+            let (host, path, home) = repo_at(json_text(raw, "query.repo"))
+            if host.is_empty() { s.lead_fail("This link names a repository T3 Code cannot read."); return }
+            s.desk.lead.host = host; s.desk.lead.path = path; s.desk.lead.url = home
+        }
+    }
+    s.lead_step()
+}
+
+priv fn App.lead_fail(mut s: App, why: str) { s.desk.lead.state = "failed"; s.desk.lead.title = "Could not open the link"; s.desk.lead.about = why.clone() }
+
+/// Goes on with what is known by now. Called from an event, never while painting: it may move to another machine.
+pub fn App.lead_step(mut s: App) {
+    s.desk.lead.woken = false
+    if !s.desk.lead.sheet.is_empty() { s.sheet_step() }
+    s.named_step()
+    match s.desk.lead.state {
+        "opening" => { if s.lead_settled() { s.lead_decide() } },
+        "asking" => s.lead_heard(),
+        "landing" => s.lead_land(),
+        "loose" => {
+            if s.scratch > 0 { return }
+            if s.home.is_empty() { s.page_to(LEAD_PAGE); s.lead_fail("None of your machines can start a thread without a project right now."); return }
+            let more = s.desk.lead.pull.clone()
+            s.lead_written(more)
+        },
+        _ => {},
+    }
+}
+
+/// Whether the page waits for something that is there by now.
+pub fn App.lead_due(s: App) -> bool {
+    let l: view Lead = s.desk.lead
+    if l.woken { return false }
+    if s.named_due() { return true }
+    if !l.sheet.is_empty() && s.sheet_known(l.sheet) { return true }
+    match l.state { "opening" => s.lead_settled(), "asking" => s.now - l.since > LEAD_WAIT, "landing" => s.project(l.fresh) != std.u64.MAX || s.now - l.since > LEAD_LAND, "loose" => s.scratch == 0, _ => false }
+}
+
+/// Whether it can be said what became of a kept new thread: its text was read, and its machine told what it has.
+priv fn App.sheet_known(s: App, id: str) -> bool {
+    if s.now - s.desk.lead.sheet_at > LEAD_WAIT { return true }
+    if !s.menus.keep.ready || !s.desk.listed || s.lost { return false }
+    let i = s.unsent_at(id)
+    i == std.u64.MAX || s.unsent_off(s.menus.unsent.list[i]).is_empty()
+}
+
+priv fn App.sheet_step(mut s: App) {
+    let id = s.desk.lead.sheet.clone()
+    if !s.sheet_known(id) { return }
+    s.desk.lead.sheet = ""
+    // One that is gone leads home, as the address of a thread that was sent does.
+    if s.unsent_at(id) == std.u64.MAX { s.page_off(); return }
+    s.unsent_open(id)
+}
+
+priv fn App.lead_decide(mut s: App) {
+    let l: view Lead = s.desk.lead
+    if l.host.is_empty() { s.lead_loose(); return }
+    let (host, path, number) = (l.host.clone(), l.path.clone(), l.number)
+    let all = s.lead_projects(host, path)
+    if number > 0 {
+        let (at, id) = s.lead_thread("$host:$path#$number")
+        if !id.is_empty() { s.lead_go_to(at, id); return }
+        if !all.is_empty() {
+            // Its thread may be one that settled long ago, which no list holds.
+            s.desk.lead.state = "asking"
+            s.desk.lead.since = s.now
+            s.desk.lead.told = [(s.lead_seat(p.0), "") for p in all]
+            let turn = s.desk.lead.turn
+            for i in 0..all.len() { let _ = s.ask_at(all[i].0, "work:lead:$turn:$i", "pullRequests.linkedThreads", "{\"projectId\":${quote(all[i].1)},\"repository\":${quote(path)},\"number\":$number}") }
+            return
+        }
+    }
+    s.lead_with(all)
+}
+
+priv fn App.lead_with(mut s: App, all: Vec<(str, str)>) {
+    if all.is_empty() {
+        s.desk.lead.state = "missing"
+        // Where each of the others puts new projects is asked now, so it is known when the reader says Clone.
+        for id in [x.id.clone() for x in s.fleet.links] { s.pj_learn(id) }
+        return
+    }
+    let (at, id) = all[0]
+    s.desk.lead.seat = s.lead_seat(at)
+    s.desk.lead.project = id.clone()
+    if s.desk.lead.number > 0 { s.desk.lead.state = "checkout"; let raw = s.desk.lead.raw.clone(); s.desk_warn(raw); return }
+    s.start_on(at, id)
+    s.lead_written("")
+}
+
+/// A machine said which threads work on the pull request, or nothing.
+pub fn App.lead_told(mut s: App, kind: str, raw: str) {
+    if s.desk.lead.state != "asking" { return }
+    let (turn, at) = split_first(after_prefix(kind, "work:lead:"), ":")
+    // It is about a link the reader left for this one.
+    if turn != "${s.desk.lead.turn}" { return }
+    let i = at.parse_i64() ?? return
+    if i < 0 || i.to_u64() >= s.desk.lead.told.len() { return }
+    let id = "-"
+    for (_, t) in json_each(json_at(raw, "threads")) { if id == "-" && json_text(t, "archivedAt").is_empty() { id = json_text(t, "id") } }
+    s.desk.lead.told[i.to_u64()].1 = id
+    s.lead_heard()
+}
+
+priv fn App.lead_heard(mut s: App) {
+    let late = s.now - s.desk.lead.since > LEAD_WAIT
+    for (at, id) in s.desk.lead.told.clone() {
+        if id.is_empty() && !late { return }
+        if !id.is_empty() && id != "-" { s.lead_go_to(at, id); return }
+    }
+    let all = s.lead_projects(s.desk.lead.host.clone(), s.desk.lead.path.clone())
+    s.lead_with(all)
+}
+
+/// A machine by its name in the list, so it is still the same one after the reader went to another.
+priv fn App.lead_seat(s: App, host: str) -> str { if host.is_empty() { s.machine_id() } else { host.clone() } }
+
+priv fn App.lead_go_to(mut s: App, at: str, id: str) {
+    let here = at.is_empty() || at == s.machine_id()
+    if !here && s.link_of(at) == std.u64.MAX { s.lead_fail("This device is not connected to that machine."); return }
+    s.desk.lead.state = "opened"
+    s.page_off()
+    if here { s.select_local(id) } else { s.select_remote(at, id, s.lk_on()) }
+    let raw = s.desk.lead.raw.clone()
+    s.desk_prompt(raw, "")
+}
+
+/// The new thread is on the page: what the link brought goes into it.
+priv fn App.lead_written(mut s: App, more: str) {
+    s.desk.lead.state = "opened"
+    s.page_off()
+    let raw = s.desk.lead.raw.clone()
+    s.desk_prompt(raw, more)
+}
+
+/// A new thread without a project: on this computer when it can, else where the reader was last.
+priv fn App.lead_loose(mut s: App) {
+    let own = s.machine_id()
+    let can: Vec<str> = []
+    if !s.menus.mv.loose.is_empty() { can.push("") }
+    for l in s.fleet.links { if l.tie == .Up && !(s.menus.adding.ways.lookup(l.id) ?? AddWay.default()).loose.is_empty() { can.push(l.id.clone()) } }
+    let first = s.places.primary_id.clone()
+    let last = s.lead_last()
+    let to = if can.contains(if first == own { "" } else { first }) && !first.is_empty() { if first == own { "" } else { first } } else if can.contains(last) { last } else { "" }
+    s.menus_close()
+    s.event("new", "", "")
+    if !to.is_empty() { s.sit(to) }
+    s.home = ""
+    s.desk.lead.state = "loose"
+    s.event("no-project", "", "")
+}
+
+// Cloning
+
+/// The machine a clone goes to: where the reader was last, else the only one that can.
+priv fn App.lead_cloner(s: App) -> Option<(str, AddWay)> {
+    let all: Vec<(str, AddWay)> = []
+    if !s.lost && !s.menus.pal.root.is_empty() && s.may_here("source-control:write") { all.push(("", s.pj_way_of(""))) }
+    for l in s.fleet.links { if l.tie == .Up { let w = s.pj_way_of(l.id); if !w.root.is_empty() { all.push((l.id.clone(), w)) } } }
+    let last = s.lead_last()
+    for a in all { if a.0 == last { return .Some((a.0.clone(), a.1.clone())) } }
+    if all.len() == 1 { .Some((all[0].0.clone(), all[0].1.clone())) } else { .None }
+}
+
+/// The folder new clones go below, as the settings of the machine say it.
+pub fn lead_base(way: AddWay) -> str { clone_base(if way.deep { way.base } else { way.root }) }
+
+priv fn App.lead_clone(mut s: App) {
+    let .Some(to) = s.lead_cloner() else { s.lead_fail("This machine cannot clone from a link. Update T3 Code on it, or clone the repository from the command palette."); return }
+    let (host, way) = (to.0.clone(), to.1.clone())
+    let url = s.desk.lead.url.clone()
+    let base = lead_base(way)
+    let folder = clone_folder(url, way.deep)
+    if base.ends_with("\\") { folder = folder.replace("/", "\\") }
+    let id = s.new_id("project")
+    s.desk.lead.state = "cloning"
+    s.desk.lead.seat = host.clone()
+    s.desk.lead.fresh = id.clone()
+    s.menus.adding.host = host
+    s.app_after("lead:$id", s.desk.lead.seat.clone(), url)
+    if !s.pj_ask("lead:$id", "projectClone.start", "{\"projectId\":${quote(id)},\"title\":${quote(base_of(clone_folder(url, false)))},\"createdAt\":${quote(iso(s.now))},\"remoteUrl\":${quote(url)},\"destinationPath\":${quote("$base$folder")}}") { s.desk.lead.state = "missing" }
+}
+
+/// The clone began, or `why` says that it did not.
+pub fn App.lead_cloned(mut s: App, asked: str, id: str, why: str) {
+    if s.desk.lead.state != "cloning" || s.desk.lead.fresh != asked { return }
+    if !why.is_empty() { s.work_tell("Clone failed\n$why", "error"); s.desk.lead.state = "missing"; return }
+    if !id.is_empty() { s.desk.lead.fresh = id.clone() }
+    s.desk.lead.state = "landing"
+    s.desk.lead.since = s.now
+    s.lead_land()
+}
+
+priv fn App.lead_land(mut s: App) {
+    let i = s.project(s.desk.lead.fresh)
+    if i == std.u64.MAX { if s.now - s.desk.lead.since > LEAD_LAND { s.lead_fail("The clone started, but its project did not appear.") }; return }
+    if s.desk.lead.number > 0 {
+        s.desk.lead.state = "failed"
+        s.desk.lead.title = "Cloning ${lead_repo_name(s.desk.lead.host, s.desk.lead.path)}"
+        s.desk.lead.about = "Open this link again when the clone finishes."
+        return
+    }
+    let (at, id) = (s.projects[i].host.clone(), s.projects[i].id.clone())
+    s.start_on(at, id)
+    s.lead_written("")
+}
+
+// Checking out
+
+/// A checkout runs the setup of the pull request's own code, so only the reader's click starts it.
+priv fn App.lead_checkout(mut s: App) {
+    if s.pages.work.trip is .Some(_) { return }
+    let (at, id) = (if s.desk.lead.seat == s.machine_id() { "" } else { s.desk.lead.seat.clone() }, s.desk.lead.project.clone())
+    let root = ""
+    for p in s.projects { if p.id == id && p.host == at { root = p.root.clone() } }
+    if root.is_empty() { s.work_say("Could not open a thread for the checkout\nTry again from the project, or open a thread first.", false); return }
+    let (raw, pull) = (s.desk.lead.raw.clone(), s.desk.lead.pull.clone())
+    let key = "${s.desk.lead.host}:${s.desk.lead.path}#${s.desk.lead.number}"
+    // The thread comes first: the checkout's setup runs in it. The page stays in front until it is ready.
+    s.page_off()
+    s.start_on(at, id)
+    let _ = s.desk_model(json_text(raw, "query.provider"), json_text(raw, "query.model"))
+    s.page_to(LEAD_PAGE)
+    if s.menus.aid.born.is_empty() { s.menus.aid.born = "blood-code-${s.nonce}-new-${s.next}" }
+    let born = s.menus.aid.born.clone()
+    s.pages.work.trip = .Some(Trip { born: born.clone(), project: id, load: Carry { words: json_text(raw, "prompt.text"), bits: [] }, tree: "", branch: "", url: pull.clone() })
+    s.toast_as("trip", "loading", "Preparing the ${ask_long(pull_place(pull).kind)} checkout...", "")
+    let _ = s.ask("work:one:go:tree:$key", "git.preparePullRequestThread", "{\"cwd\":${quote(root)},\"reference\":${quote(pull)},\"mode\":\"worktree\",\"threadId\":${quote(born)}}")
+}
+
+/// The checkout is ready: the page makes room for its thread.
+pub fn App.lead_landed(mut s: App, url: str) {
+    if s.desk.lead.pull != url || s.desk.lead.state != "checkout" { return }
+    s.desk.lead.state = "opened"
+    if s.kit.page == LEAD_PAGE { s.page_off() }
+}
+
+// The page
+
+/// True when the event was one of these.
+pub fn App.lead_event(mut s: App, name: str) -> bool {
+    match name {
+        "lead-clone" => s.lead_clone(),
+        "lead-bare" => s.lead_loose(),
+        "lead-out" => s.lead_checkout(),
+        "lead-again" => { let raw = s.desk.lead.raw.clone(); s.lead_open(raw) },
+        _ => return false,
+    }
+    true
+}
+
+/// The address of the page, with what the link said.
+pub fn App.lead_said(s: App) -> str { "$LEAD_PAGE${s.desk.lead.search}" }
+
+/// The reader came back to it: a link that was opened does not open again by itself.
+pub fn App.lead_back(mut s: App, page: str) -> bool {
+    if s.desk.lead.state.is_empty() || page != s.lead_said() { return false }
+    s.page_to(LEAD_PAGE)
+    true
+}
+
+pub fn v_empty_page(title: str, about: str, more: str) -> str {
+    "<main class=\"relative flex min-w-0 w-full flex-1 flex-col bg-background surface-grain h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh\" data-slot=\"sidebar-inset\"><div class=\"flex min-w-0 flex-col items-center justify-center text-balance text-center gap-6 p-6 md:p-12 flex-1\" data-slot=\"empty\"><div class=\"flex flex-col items-center text-center max-w-md\" data-slot=\"empty-header\"><div class=\"font-semibold text-xl\" data-slot=\"empty-title\">${esc(title)}</div>${if about.is_empty() { "" } else { "<div class=\"text-muted-foreground text-sm [[data-slot=empty-title]+&]:mt-1\" data-slot=\"empty-description\">${esc(about)}</div>" }}${if more.is_empty() { "" } else { "<div class=\"mt-5 flex justify-center gap-2\">$more</div>" }}</div></div></main>"
+}
+
+pub fn App.v_lead_page(s: App) -> str {
+    let l: view Lead = s.desk.lead
+    let name = lead_repo_name(l.host, l.path)
+    match l.state {
+        "" => v_empty_page("Could not open the link", "This link has no prompt.", ""),
+        "failed" => v_empty_page(l.title, l.about, ""),
+        "opened" => v_empty_page("This link is open", "", v_button("outline:sm", "lead-again", "", "", "Open it again")),
+        "missing" => v_empty_page("You don't have $name", "Clone it to work on it here, or start without a project.", "${v_button("default:sm", "lead-clone", "", "", esc("Clone $name"))}${v_button("outline:sm", "lead-bare", "", "", "Use without project")}"),
+        "checkout" => { let busy = s.pages.work.trip is .Some(_); v_empty_page("Check out $name#${l.number}?", "This puts the pull request's code in a new worktree and runs your project's setup script on it.", v_button("default:sm", "lead-out", "", if busy { "disabled" } else { "" }, if busy { "Checking out..." } else { "Check out" })) },
+        _ => v_empty_page("Opening the link...", "", ""),
+    }
+}

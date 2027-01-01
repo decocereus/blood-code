@@ -1,0 +1,228 @@
+/// The answer to an agent that asked for a link to another machine: which machine, what agents may do there, and the code it takes.
+/// After T3 Code's `LinkRequestCard.tsx` and `linkRequest.ts` (MIT, T3 Tools Inc.). The code goes from the field into the request and is never kept.
+namespace blood_code
+
+/// `pick` is the machine chosen by hand, "@" for an address; empty until then, so the best match stands. `step` is machine or access.
+pub struct LinkAsk { item: str, pick: str, step: str, busy: bool, wrong: str, sent: Option<AskSent> }
+
+/// What the reader agreed to while its code is made: `key` marks the code that is for it, on this machine, in this thread. What is found meanwhile changes nothing of it.
+pub struct AskSent { key: str, seat: str, thread: str, access: str, plan: AskPlan }
+
+pub fn LinkAsk.new() -> LinkAsk { LinkAsk { item: "", pick: "", step: "machine", busy: false, wrong: "", sent: .None } }
+
+// Which machine
+
+/// The words of a name, with a blank before and after each.
+priv fn hint_words(t: str) -> str {
+    let out = " "
+    let low = lower(t)
+    for c in low.chars() { if c >= '\u{80}' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } else if !out.ends_with(" ") { out.push(" ") } }
+    if out.ends_with(" ") { out } else { "$out " }
+}
+
+/// How well a machine's name fits what the agent wrote, often the reader's own words: 0 is the same name, 3 names it among other words, 4 is no match.
+pub fn hint_rank(label: str, hint: str) -> i64 {
+    let name = lower(label.trim())
+    let want = lower(hint.trim())
+    for w in ["my", "our", "the"] { if want.starts_with("$w ") { want = after_prefix(want, "$w ").trim().clone(); break } }
+    if name == want { 0 } else if name.starts_with(want) { 1 } else if name.contains(want) { 2 } else if hint_words(want).contains(hint_words(name)) { 3 } else { 4 }
+}
+
+/// The best match first, each rank in the order of the list.
+pub fn hint_sorted(all: Vec<Linkable>, hint: str) -> Vec<Linkable> {
+    if hint.trim().is_empty() { return all.clone() }
+    let out: Vec<Linkable> = []
+    for rank in 0i64..5 { for l in all { if hint_rank(l.label, hint) == rank { out.push(l.clone()) } } }
+    out
+}
+
+/// What the form would answer as it stands. `kind` is "none", "machine" or "address", and `key` says what a pasted code is for.
+pub struct AskPlan { kind: str, to: Option<Linkable>, env: str, name: str, unnamed: bool, linked: bool, address: bool, way: str, key: str, url: str, code: str, steps: bool, ready: bool, go: bool }
+
+/// The machines to choose from, as this device knows them.
+priv fn App.ask_linkables(s: App) -> Vec<Linkable> { hint_sorted(s.linkables(s.peers.from), field(s.fact_raw(s.peers.ask.item), "hint")) }
+
+pub fn App.ask_plan(s: App) -> AskPlan {
+    let raw = s.fact_raw(s.peers.ask.item)
+    let (given, named) = (field(raw, "url").trim().clone(), field(raw, "environmentId"))
+    let all = s.ask_linkables()
+    let chosen = ""
+    if !given.is_empty() {
+        // Anything can answer at an address as any machine: it is one of the reader's only where this app reaches exactly one there.
+        let at = link_leads(given)
+        let there: Vec<str> = [l.env.clone() for l in all if l.urls.any({ u => link_leads(u) == at })]
+        chosen = if there.len() == 1 { there[0].clone() } else { "@" }
+    } else if !named.is_empty() { chosen = named.clone() }
+    else if !s.peers.ask.pick.is_empty() { chosen = s.peers.ask.pick.clone() }
+    else if !all.is_empty() && !field(raw, "hint").trim().is_empty() && hint_rank(all[0].label, field(raw, "hint")) < 4 { chosen = all[0].env.clone() }
+    let to: Option<Linkable> = .None
+    for l in all { if l.env == chosen { to = .Some(l.clone()) } }
+    let kind = if chosen.is_empty() { "none" } else if chosen == "@" { "address" } else { "machine" }
+    let known = if to is .Some(_) { true } else { false }
+    let name = if to is .Some(l) { l.label.clone() } else if given.is_empty() { "a machine" } else { link_leads(given) }
+    // A card that names a machine is there because its link is gone or allows too little, so that one is linked again.
+    let linked = named.is_empty() && (if to is .Some(l) { l.linked } else { false })
+    let address = kind == "address" || (kind == "machine" && (if to is .Some(l) { l.urls.is_empty() } else { true }))
+    let url = if given.is_empty() { s.typed("peer:address", "").trim().clone() } else { given.clone() }
+    let key = "$chosen\n${if address { url } else { "" }}"
+    let code = if s.peers.code_for == key { s.typed("peer:code", "").trim().clone() } else { "" }
+    let way = if to is .Some(l) { peer_way(l.way, address, s.peer_may(l.id), s.peers.unminted.contains(l.id), !code.is_empty(), s.peers.by_hand == key) } else { "paste" }
+    let go = kind != "none" && (linked || !address || !url.is_empty())
+    AskPlan { kind, env: chosen, name, unnamed: given.is_empty() && !known, linked, address, way: way.clone(), key, url, steps: given.is_empty() && (named.is_empty() || address), ready: go && (linked || way == "mint" || !code.is_empty()), go, code, to }
+}
+
+/// "access" when there is nothing to choose before it.
+priv fn App.ask_step(s: App, p: AskPlan) -> str { if p.steps && s.peers.ask.step == "machine" { "machine" } else { "access" } }
+
+// What is drawn
+
+priv fn ask_radio(on: bool, id: str, off: bool, body: str) -> str {
+    let dot = if on { "<span data-checked=\"\" data-slot=\"radio-indicator\" class=\"-inset-px absolute flex size-4.5 items-center justify-center rounded-full before:size-2 before:rounded-full before:bg-primary-foreground data-checked:bg-primary sm:size-4 sm:before:size-1.5\"></span>" } else { "" }
+    "<div data-k=\"ask:${esc(id)}\" class=\"flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-sm\" ${if off { "" } else { "data-act=\"peer-ask-to\" data-id=\"${esc(id)}\"" }}><span ${if on { "data-checked=\"\"" } else { "data-unchecked=\"\"" }}${if off { " data-disabled=\"\" aria-disabled=\"true\"" } else { "" }} role=\"radio\" tabindex=\"${if off { "-1" } else { "0" }}\" aria-checked=\"${yes(on)}\" aria-labelledby=\"ask-to-${esc(id)}\" data-slot=\"radio\" class=\"relative inline-flex size-4.5 shrink-0 items-center justify-center rounded-full border border-foreground/55 bg-background not-dark:bg-clip-padding shadow-xs/5 outline-none transition-shadow focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring data-disabled:opacity-64 sm:size-4 dark:not-data-checked:bg-input/32\">$dot</span>$body</div>"
+}
+
+pub fn App.v_link_ask(s: App) -> str {
+    let p = s.ask_plan()
+    let raw = s.fact_raw(s.peers.ask.item)
+    let picks = field(raw, "url").trim().is_empty() && field(raw, "environmentId").is_empty()
+    let (busy, step) = (s.peers.ask.busy, s.ask_step(p))
+    let off = if busy { "disabled=\"\"" } else { "" }
+    let ends = step == "access" || p.linked
+    let body = ""
+    if step == "machine" {
+        if picks {
+            let rows = ""
+            for l in s.ask_linkables() { rows.push(ask_radio(l.env == p.env, l.env, busy, "${machine_mark(l.kind, "size-4 shrink-0 text-muted-foreground")}<span id=\"ask-to-${esc(l.env)}\" dir=\"auto\" class=\"min-w-0 flex-1 truncate font-medium\">${esc(l.label)}</span>${peer_badge(l)}")) }
+            rows.push(ask_radio(p.env == "@", "@", busy, "<span id=\"ask-to-@\" class=\"min-w-0 flex-1 font-medium\">Another address…</span>"))
+            body.push("<div class=\"space-y-2\"><span id=\"ask-machine\" class=\"block text-xs font-medium\">Machine</span><div role=\"radiogroup\" aria-labelledby=\"ask-machine\" data-slot=\"radio-group\" class=\"flex flex-col gap-3\">$rows</div></div>")
+        }
+        if p.address && !p.linked {
+            let more = if p.kind != "machine" { "" } else { "<span class=\"block text-xs text-muted-foreground\">This app has no address for ${if p.unnamed { "a machine" } else { esc(p.name) }} that another machine can reach. Enter its https or Tailscale address.</span>" }
+            body.push("<label class=\"block space-y-1.5\">${peer_head("Address")}${s.v_peer_input("peer:address", "https://machine.tailnet.ts.net", busy, true)}$more</label>")
+            if !p.go { if p.to is .Some(l) { if p.way != "mint" && p.way != "paste" && p.way != "denied" { body.push(peer_wait(l, p.way, off, "")) } } }
+        }
+    } else {
+        if p.kind == "machine" && !field(raw, "url").is_empty() { body.push("<p class=\"truncate text-xs text-muted-foreground\">${esc(field(raw, "url"))}</p>") }
+        if !p.linked {
+            if p.address { body.push(peer_note("Check this address", "This app cannot confirm it is one of your machines. The pairing code you paste is sent there.<span class=\"block break-all\">${esc(link_leads(p.url))}</span>", "", "triangle-alert")) }
+            let waits = p.way != "paste" && p.way != "denied"
+            if p.way == "mint" {} else if waits { if p.to is .Some(l) { body.push(peer_wait(l, p.way, off, "peer-ask-hand")) } }
+            else { body.push("<label class=\"block space-y-1.5\">${peer_head("Pairing code")}${s.v_peer_input("peer:code", "Paste the code", busy, true).replace("autocomplete=\"off\"", "autocomplete=\"one-time-code\"")}${if p.way == "denied" { "<span class=\"block text-xs text-muted-foreground\">Your session on ${esc(p.name)} cannot create pairing codes.</span>" } else { "" }}<span class=\"block text-xs text-muted-foreground\">Create a link on ${if p.unnamed { "a machine" } else { esc(p.name) }}: Settings → Sharing &amp; access → Clients → Create link, then paste its code here.</span></label>") }
+            body.push(s.v_peer_access(busy))
+        }
+    }
+    if p.linked { body.push(peer_line("This environment is already linked to ${esc(p.name)}. The agent can use that link as it is; change its access in Settings → Environments.")) }
+    if !s.peers.ask.wrong.is_empty() { body.push("<p role=\"alert\" class=\"text-xs text-destructive\">${esc(s.peers.ask.wrong)}</p>") }
+    let now: i64 = if step == "access" { 1 } else { 0 }
+    let steps = if p.steps && !p.linked { "${wizard_step(0, now, "Machine", if p.kind == "none" { "" } else { p.name.clone() }, busy)}${wizard_step(1, now, "Access", "", busy || !p.go)}".replace("data-act=\"new-step\"", "data-act=\"peer-ask-step\"") } else { "" }
+    let back = if step == "access" && p.steps { v_button("outline:default", "peer-ask-step", "0", off, "Back") } else { v_button("outline:default", "layer-close", "", off, "Cancel") }
+    let go = v_button("default:default", "peer-ask-go", "", "data-place-go=\"\"${if busy || !(if ends { p.ready } else { p.go }) { " disabled=\"\"" } else { "" }}", if busy { "Linking…" } else if p.linked { "Use this link" } else if ends { "Link" } else { "Continue" })
+    let html = v_wizard(if picks || p.unnamed { "Link a machine" } else { "Link ${p.name}" }, "Agents here can then launch, message and wait on threads there. Revoke it in that machine's Sharing & access.", steps, "<div class=\"space-y-4\">$body</div>", false, "$back$go")
+    "${if steps.is_empty() { html.replace("aria-label=\"Setup progress\"", "aria-label=\"Setup progress\" hidden=\"\"") } else { html }}${s.v_peer_open()}"
+}
+
+// What happens
+
+/// Opens the form for an agent's request, with the access it asked for.
+pub fn App.link_ask_open(mut s: App, item: str) {
+    s.peers_clear()
+    let raw = s.fact_raw(item)
+    s.peers.from = s.machine_id()
+    s.peers.ask.item = item.clone()
+    let want = field(raw, "requestedAccess")
+    if one_of(USE_LEVELS, want) && !want.is_empty() { s.peers.access = want }
+    let from = s.peers.from.clone()
+    s.show_layer("up:peer-ask", item)
+    // What is linked already, and the machines only the account knows.
+    s.peers_list(from)
+    s.acct_want("envs")
+    s.dom.tell('J', "placeFocus", "")
+}
+
+pub fn App.link_ask_event(mut s: App, name: str, id: str) {
+    if s.peers.ask.busy || s.kit.layer != "up:peer-ask" { return }
+    match name {
+        "peer-ask-to" => { s.peers.ask.pick = id.clone(); s.peers.ask.wrong = "" },
+        "peer-ask-step" => { if id == "0" || s.ask_plan().go { s.peers.ask.step = if id == "0" { "machine" } else { "access" }; s.peers.ask.wrong = ""; s.dom.tell('J', "placeFocus", "") } },
+        "peer-ask-hand" => { s.peers.by_hand = s.ask_plan().key; s.dom.tell('J', "placeFocus", "") },
+        _ => s.ask_go(),
+    }
+}
+
+priv fn App.ask_go(mut s: App) {
+    let p = s.ask_plan()
+    if s.ask_step(p) == "machine" && !p.linked { if p.go { s.peers.ask.step = "access"; s.peers.ask.wrong = ""; s.dom.tell('J', "placeFocus", "") }; return }
+    if !p.ready || s.lost { return }
+    s.peers.ask.busy = true
+    s.peers.ask.wrong = ""
+    if p.linked { s.ask_answer_link("{\"type\":\"use-existing\",\"environmentId\":${quote(p.env)}}"); return }
+    let access = s.peers.access.clone()
+    if p.way == "mint" {
+        if p.to is .Some(l) {
+            let key = s.comp2_new()
+            s.dom.tell('J', "placeCode", "{\"id\":${quote(l.id)},\"access\":${quote(access)},\"what\":${quote("ask\t$key")}}")
+            // The machine on the button stays the one the form is about.
+            s.peers.ask.pick = p.env.clone()
+            s.peers.ask.sent = .Some(AskSent { key, seat: s.peers.from.clone(), thread: s.open.clone(), access, plan: p })
+        }
+        return
+    }
+    s.ask_link_with(p, p.code, access)
+}
+
+/// The code came from that machine for this request alone.
+pub fn App.ask_coded(mut s: App, key: str, code: str) {
+    let .Some(a) = s.ask_sent(key) else { return }
+    if a.seat != s.machine_id() || a.thread != s.open { s.peers.ask.busy = false; s.peers.ask.wrong = "Could not answer the request. Try again."; return }
+    s.ask_link_with(a.plan, code, a.access)
+}
+
+/// What the code with this key was asked for, once.
+priv fn App.ask_sent(mut s: App, key: str) -> Option<AskSent> {
+    if s.peers.ask.sent is .Some(a) { if a.key != key { return .None } } else { return .None }
+    std.mem.replace(mut s.peers.ask.sent, .None)
+}
+
+pub fn codeless_said(denied: bool) -> str { if denied { "Your session there cannot create pairing codes. Paste a code from there instead." } else { "Could not get a pairing code from there. Paste a code from there instead." } }
+
+/// No code could be made there: the form asks for one.
+pub fn App.ask_codeless(mut s: App, key: str, denied: bool) {
+    let .Some(a) = s.ask_sent(key) else { return }
+    s.peers.ask.busy = false
+    if a.plan.to is .Some(l) { s.peers.unminted.push(l.id.clone()) }
+    s.peers.ask.wrong = codeless_said(denied)
+}
+
+priv fn App.ask_link_with(mut s: App, p: AskPlan, code: str, access: str) {
+    let urls: Vec<str> = []
+    let who = ""
+    if p.to is .Some(l) { if !l.urls.is_empty() { urls = l.urls.clone(); who = "\"environmentId\":${quote(l.env)},\"label\":${quote(l.label)}," } }
+    if urls.is_empty() { urls = [p.url.clone()] }
+    s.ask_answer_link("{\"type\":\"link\",$who\"urls\":[${joined([quote(u) for u in urls], ",")}],\"access\":${quote(access)},\"pairingCode\":${quote(code.trim())}}")
+}
+
+priv fn App.ask_answer_link(mut s: App, answer: str) {
+    let item = s.peers.ask.item.clone()
+    s.ask_send(item, answer)
+    // It could not go out.
+    if !s.talk.asks.busy.contains(item) { s.peers.ask.busy = false; s.peers.ask.wrong = "Could not answer the request. Try again." }
+}
+
+/// The server answered: the form goes, or says why not. The reason stands there and not on the card below it.
+pub fn App.link_ask_ended(mut s: App, item: str) {
+    if s.peers.ask.item != item || !s.peers.ask.busy { return }
+    s.peers.ask.busy = false
+    s.peers.ask.wrong = s.talk.asks.wrong.remove(item) ?? ""
+    if s.peers.ask.wrong.is_empty() && s.kit.layer == "up:peer-ask" { s.peers_clear(); s.close_layer() }
+}
+
+/// A machine that went away takes back what was decided because of it: a code is tried again once it is there, and a choice to paste ends once one can be made.
+pub fn App.link_ask_tick(mut s: App) {
+    if s.kit.layer != "up:peer-ask" { return }
+    let p = s.ask_plan()
+    if p.to is .Some(l) {
+        let id = l.id.clone()
+        if l.way != "up" && s.peers.unminted.contains(id) { s.peers.unminted.retain { u => u != id }; s.peers.ask.wrong = "" }
+        if l.way == "up" && s.peers.by_hand == p.key && !p.address && s.peer_may(id).contains(",access:write,") && !s.peers.unminted.contains(id) { s.peers.by_hand = "" }
+    }
+}

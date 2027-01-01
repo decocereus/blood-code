@@ -1,0 +1,260 @@
+/// The Linux a Windows computer can run beside itself (WSL), which the desktop app starts a server of its own in: its rows in settings, its questions,
+/// and what a folder of this computer is called there. shell/wsl.js asks and tells the app, on Windows only. Wording is T3 Code's.
+namespace blood_code
+
+/// A machine whose server the app runs in WSL. `back` is the app's name for that server, "primary" when Windows runs none, and `distro` the Linux it runs in.
+pub struct WslSeat { id: str, back: str, distro: str }
+
+pub struct Wsl {
+    /// The app's words about it, as they came, and why they did not come.
+    state: str, unread: str
+    /// What went wrong with the last change, and whether the app is being asked or is changing something.
+    wrong: str, reading: bool, busy: bool
+    /// WSL is being turned off, which also brings Windows back when it ran alone.
+    leaving: bool
+    at: Vec<WslSeat>
+    /// Where a folder window opens that waits for the app's words.
+    pick: str
+}
+
+pub fn Wsl.new() -> Wsl { Wsl { state: "", unread: "", wrong: "", reading: false, busy: false, leaving: false, at: [], pick: "" } }
+
+/// Colons are not allowed in the name of a distro, so these two are never one.
+const WSL_OFF: str = ":off"
+const WSL_USUAL: str = ":default"
+
+// Machines
+
+/// Hears which machines run in WSL. `raw` is the list of machines as it came.
+pub fn App.wsl_heard(mut s: App, raw: str) {
+    let was = s.desk.own.wsl.at.len()
+    let at: Vec<WslSeat> = []
+    if raw.contains("\"back\":") {
+        for (_, m) in json_each(raw) {
+            let (back, distro) = (json_text(m, "back"), json_text(m, "distro"))
+            if back.starts_with("wsl:") || (back == "primary" && !distro.is_empty()) { at.push(WslSeat { id: json_text(m, "id"), back, distro }) }
+        }
+    }
+    let now = at.len()
+    s.desk.own.wsl.at = at
+    if was + now > 0 { s.edit_settle() }
+}
+
+/// The app's name for the server of a machine in WSL, or "".
+pub fn App.wsl_back(s: App, id: str) -> str { for w in s.desk.own.wsl.at { if w.id == id { return w.back.clone() } }; "" }
+
+/// Whether the app runs this machine's server itself: on this computer or in its WSL.
+pub fn App.desk_runs(s: App, id: str) -> bool { s.desk.on && !id.is_empty() && (id == s.desk.near || !s.wsl_back(id).is_empty()) }
+
+/// The same for the machine in use.
+pub fn App.desk_local(s: App) -> bool { s.desk_runs(s.machine_id()) }
+
+/// How a machine is reached, in the words of the list it came in.
+pub fn App.way_word(s: App, m: Machine) -> str { if s.wsl_back(m.id).starts_with("wsl:") { "WSL" } else { m.about.clone() } }
+
+// Paths
+
+/// The distro and the path in it of a folder Windows shows as `\\wsl.localhost\Ubuntu\home`. Both are empty for any other. A blank at its end is part of its name.
+pub fn wsl_unc(path: str) -> (str, str) {
+    let p = path.trim_start().replace("/", "\\")
+    let low = low_ascii(p)
+    let cut: u64 = if low.starts_with("\\\\wsl.localhost\\") { 16 } else if low.starts_with("\\\\wsl$$\\") { 7 } else { return ("", "") }
+    let parts: Vec<str> = []
+    // cut: the prefix is plain letters.
+    let rest: str = p[cut..p.len()].clone()
+    for x in rest.split("\\") { if !x.is_empty() { parts.push(x.clone()) } }
+    let distro = parts.remove(0) ?? return ("", "")
+    if distro == "." || distro == ".." || distro.trim() != distro { return ("", "") }
+    for i in 0..distro.len() { let c = distro.byte(i); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == ' ') { return ("", "") } }
+    (distro, "/${joined(parts, "/")}")
+}
+
+/// The machine that runs in this distro, or "".
+priv fn App.wsl_seat(s: App, distro: str) -> str {
+    for w in s.desk.own.wsl.at {
+        let runs = if !w.distro.is_empty() { w.distro.clone() } else { after_prefix(w.back, "wsl:") }
+        if w.distro.is_empty() && low_ascii(runs) == "default" { continue }
+        if low_ascii(runs) == low_ascii(distro) { return w.id.clone() }
+    }
+    ""
+}
+
+// The folder window
+
+/// What the system calls its program for files.
+pub fn App.files_app(s: App) -> str { match s.desk.more.platform { "" | "darwin" => "Finder", "win32" => "File Explorer", _ => "Files" } }
+
+/// Opens the folder window for a server in WSL. The app has to say first which Linux it takes when Windows runs no server.
+pub fn App.wsl_choose(mut s: App, back: str, from: str) {
+    if back == "primary" { s.desk.own.wsl.pick = from.clone(); s.dom.tell('J', "wsl-read", "pick"); return }
+    s.dom.tell('J', "wsl-pick", "{\"from\":${quote(from)},\"to\":${quote(back)}}")
+}
+
+/// The server the app starts when only WSL runs, by what the reader chose. Empty while Windows runs too.
+priv fn wsl_alone(state: str) -> str {
+    if json_at(state, "enabled") != "true" || json_at(state, "wslOnly") != "true" { return "" }
+    if json_at(state, "distro") == "null" { return "wsl:default" }
+    let want: str = json_text(state, "distro").trim()
+    if want.is_empty() { return "" }
+    for (_, d) in json_each(json_at(state, "distros")) { let name = json_text(d, "name"); if low_ascii(name) == low_ascii(want) { return "wsl:$name" } }
+    "wsl:$want"
+}
+
+/// A folder of a distro was chosen while folders are listed: it is taken on the machine that runs there.
+pub fn App.wsl_picked(mut s: App, distro: str, path: str) {
+    let to = s.wsl_seat(distro)
+    let here = if to == s.machine_id() { "" } else { to.clone() }
+    if s.menus.pal.mode == "folder" {
+        if to.is_empty() || !here.is_empty() { s.menus.pal.wrong = "Choose a folder on the thread's machine."; return }
+    } else if to.is_empty() { s.work_say("Could not add WSL project\nStart the matching WSL backend, then choose the folder again.", false); return }
+    else if here != s.menus.adding.host {
+        if s.menus.pal.view() == "clone" { s.work_say("Clone failed\nChoose a folder in the environment the repository is cloned into.", false); return }
+        s.pj_choose(here)
+    }
+    s.desk_take(path)
+}
+
+/// The machine in WSL that can take a project, as the palette offers it: its id and its name.
+pub fn App.wsl_open(s: App) -> Option<Machine> { for m in s.pj_hosts() { if s.wsl_back(m.id).starts_with("wsl:") { return .Some(m.clone()) } }; .None }
+
+/// "Open WSL folder": the folders of that machine.
+pub fn App.wsl_browse(mut s: App) {
+    let .Some(m) = s.wsl_open() else { return }
+    s.pj_choose(if m.on { "" } else { m.id.clone() })
+    s.pal_enter("local")
+}
+
+// The rows in Sharing & access
+
+priv fn wsl_usual(state: str) -> str { for (_, d) in json_each(json_at(state, "distros")) { if json_at(d, "isDefault") == "true" { return json_text(d, "name") } }; "" }
+
+/// Whether there is anything to say about WSL on this computer.
+pub fn App.wsl_shows(s: App) -> bool {
+    let w: view Wsl = s.desk.own.wsl
+    if !s.desk.own.has("wsl") { return false }
+    if w.state.is_empty() { return !w.wrong.is_empty() || !w.unread.is_empty() }
+    json_at(w.state, "available") == "true" || json_at(w.state, "enabled") == "true" || json_at(w.state, "wslOnly") == "true"
+}
+
+priv fn v_wsl_row(about: str, told: str, control: str) -> str { v_line_told("WSL backend", about, told, control, "").replace("data-k=\"row:WSL backend\"", "id=\"wsl-backend\" data-k=\"row:wsl-backend\"") }
+
+/// The rows, for the machine that is this computer.
+pub fn App.v_wsl(s: App) -> str {
+    if !s.wsl_shows() || !s.share_mine() { return "" }
+    let w: view Wsl = s.desk.own.wsl
+    let bad = if w.wrong.is_empty() { w.unread.clone() } else { w.wrong.clone() }
+    let red = if bad.is_empty() { "" } else { "<span class=\"block text-destructive\">${esc(bad)}</span>" }
+    let off = if w.busy { "disabled=\"\"" } else { "" }
+    if w.state.is_empty() { return v_wsl_row("Couldn't load the WSL backend state.", red, v_button("outline:sm", "mac-wsl-retry", "", if w.reading { "disabled=\"\"" } else { "" }, if w.reading { "Retrying…" } else { "Retry" })) }
+    if json_at(w.state, "available") != "true" { return v_wsl_row("WSL is unavailable, so Windows is running instead. Turn WSL off to clear this preference.", red, v_button("outline:sm", "mac-wsl-pick", WSL_OFF, off, "Switch to Windows")) }
+    let failed = json_text(w.state, "preflightError")
+    if red.is_empty() && !failed.is_empty() { red = "<span class=\"block text-destructive\">WSL backend couldn't start: ${esc(failed)}</span>" }
+    let now = wsl_now(w.state)
+    let label = if now == WSL_OFF { "Off" } else if now == WSL_USUAL { "Default distro" } else { esc(now) }
+    let out = v_wsl_row("Run the selected WSL distro alongside Windows. Projects remain on their current filesystem.", red, v_select("WSL backend", label, "w-full sm:w-56", "", w.busy, s.kit.layer == "desk:wsl").replace("menu-set-pick", "menu-mac-wsl"))
+    if json_at(w.state, "enabled") == "true" {
+        let only = json_at(w.state, "wslOnly") == "true"
+        out.push(v_line("", "WSL only", "", "Run only the WSL backend. T3 Code restarts when this changes.", v_switch(only, "Run WSL only", "menu-mac-wsl-only", yes(!only), w.busy), "", false).replace("rounded-xl px-3 sm:px-4 ", "rounded-xl px-3 sm:px-4 bg-muted/20 pl-7 sm:pl-8 "))
+    }
+    out
+}
+
+/// What the select has chosen.
+priv fn wsl_now(state: str) -> str {
+    if json_at(state, "enabled") != "true" { return WSL_OFF }
+    let set = json_text(state, "distro")
+    if set.is_empty() { set = wsl_usual(state) }
+    if set.is_empty() { WSL_USUAL } else { set }
+}
+
+pub fn App.wsl_layer(s: App) -> str {
+    let on = s.kit.about == "true"
+    match s.kit.layer {
+        "desk:wsl" => {
+            let now = wsl_now(s.desk.own.wsl.state)
+            let rows = w_radio(true, "mac-wsl-pick", WSL_OFF, now == WSL_OFF, "", "Off", "")
+            let all = json_each(json_at(s.desk.own.wsl.state, "distros"))
+            if all.is_empty() { rows.push(w_radio(true, "mac-wsl-pick", WSL_USUAL, now == WSL_USUAL, "", "Default distro", "")) }
+            for (_, d) in all { let name = json_text(d, "name"); rows.push(w_radio(true, "mac-wsl-pick", name, now == name, "", "$name${if json_at(d, "isDefault") == "true" { " (default)" } else { "" }}", "")) }
+            w_menu(s.beside(224, 40 + 32 * all.len().to_i64(), true), rows)
+        },
+        "desk:wsl-off" => if on { v_ask("Turn off WSL and switch back to Windows?", "T3 Code will restart on the Windows backend. Threads and projects opened against WSL stay safe inside the distro and become available again when you re-enable WSL.", "Switch to Windows", "mac-wsl-go", "off", true) } else { v_ask("Disable WSL backend?", "The WSL backend will stop. Threads and projects opened against WSL stay safe inside the distro, but they'll be unavailable in T3 Code until you re-enable WSL.", "Disable WSL", "mac-wsl-go", "off", true) },
+        "desk:wsl-distro" => v_ask("Switch WSL distro?", "T3 Code will restart the WSL backend on the new distro. Sessions still running on the current distro will be interrupted.", "Switch distro", "mac-wsl-go", "distro", false),
+        "desk:wsl-on" => v_ask("Start the WSL backend", "Run the WSL backend alongside the Windows one, or stop the Windows backend and use only WSL? You can change this later from Settings.", "Run both backends", "mac-wsl-go", "both", false).replace("<button type=\"button\" class=\"${esc(css("default:default"))}\"", "${v_button("outline:default", "mac-wsl-go", "alone", "", "Use only WSL")}<button type=\"button\" class=\"${esc(css("default:default"))}\""),
+        "desk:wsl-only" => if on { v_ask("Run only the WSL backend?", "T3 Code will restart and start only the WSL backend. Your Windows-side projects won't be accessible until you turn this off again.", "Restart and enable", "mac-wsl-go", "only", true) } else { v_ask("Re-enable the Windows backend?", "T3 Code will restart and bring the Windows backend back up alongside WSL.", "Restart and disable", "mac-wsl-go", "only", false) },
+        _ => "",
+    }
+}
+
+// What the reader does
+
+/// Asks the app how WSL is.
+pub fn App.wsl_read(mut s: App) { if !s.desk.own.wsl.reading { s.desk.own.wsl.reading = true; s.dom.tell('J', "wsl-read", "") } }
+
+/// Has the app make these changes, one after another. `steps` is JSON: `["setWslOnly",true]` and so on.
+priv fn App.wsl_do(mut s: App, steps: str) { s.desk.own.wsl.busy = true; s.desk.own.wsl.wrong = ""; s.dom.tell('J', "wsl-do", "[$steps]") }
+
+priv fn wsl_word(distro: str) -> str { if distro.is_empty() { "null" } else { quote(distro) } }
+
+/// A choice in the select. What stops a server with work in it, or the app itself, is asked about first.
+priv fn App.wsl_choice(mut s: App, to: str) {
+    s.close_layer()
+    let state = s.desk.own.wsl.state.clone()
+    if s.desk.own.wsl.busy || state.is_empty() { return }
+    let (on, only) = (json_at(state, "enabled") == "true", json_at(state, "wslOnly") == "true")
+    let loses = only || (s.desk.own.wsl.at.any { w => w.back.starts_with("wsl:") })
+    if to == WSL_OFF {
+        if !on && !only { return }
+        if loses { s.show_layer("desk:wsl-off", yes(only)) } else { s.desk.own.wsl.leaving = true; s.wsl_do("[\"setWslBackendEnabled\",false]") }
+        return
+    }
+    let next = if to == WSL_USUAL { "" } else { to.clone() }
+    if !on { s.show_layer("desk:wsl-on", next); return }
+    let (usual, set) = (wsl_usual(state), json_text(state, "distro"))
+    if (if next.is_empty() { usual.clone() } else { next.clone() }) == (if set.is_empty() { usual } else { set }) { return }
+    if loses { s.show_layer("desk:wsl-distro", next) } else { s.wsl_do("[\"setWslDistro\",${wsl_word(next)}]") }
+}
+
+/// True when the event was one of these.
+pub fn App.wsl_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "mac-wsl-now" => {
+            s.desk.own.wsl.state = value.clone()
+            s.desk.own.wsl.unread = ""
+            if id == "pick" { let from = std.mem.replace(mut s.desk.own.wsl.pick, ""); if s.desk_chooses() { s.dom.tell('J', "wsl-pick", "{\"from\":${quote(from)},\"to\":${quote(wsl_alone(value))}}") }; return true }
+            if id == "read" { s.desk.own.wsl.reading = false; return true }
+            let leaving = std.mem.replace(mut s.desk.own.wsl.leaving, false)
+            if leaving && json_at(value, "wslOnly") == "true" { s.wsl_do("[\"setWslOnly\",false]") } else { s.desk.own.wsl.busy = false }
+        },
+        "mac-wsl-not" => match id {
+            "pick" => { let from = std.mem.replace(mut s.desk.own.wsl.pick, ""); if s.desk_chooses() { s.dom.tell('J', "wsl-pick", "{\"from\":${quote(from)},\"to\":\"\"}") } },
+            "read" => { s.desk.own.wsl.reading = false; s.desk.own.wsl.unread = "Failed to load WSL state." },
+            _ => {
+                let why = if value.is_empty() { "Failed to update WSL backend." } else { value.clone() }
+                s.desk.own.wsl.busy = false
+                s.desk.own.wsl.leaving = false
+                s.work_say("Could not change WSL backend\n$why", false)
+                s.desk.own.wsl.wrong = why
+                s.wsl_read()
+            },
+        },
+        "mac-wsl-retry" => { s.desk.own.wsl.wrong = ""; s.wsl_read() },
+        "menu-mac-wsl" => s.show_layer("desk:wsl", ""),
+        "menu-mac-wsl-only" => if !s.desk.own.wsl.busy { s.show_layer("desk:wsl-only", id) },
+        "mac-wsl-pick" => s.wsl_choice(id),
+        "mac-wsl-go" => {
+            let (layer, about) = (s.kit.layer.clone(), s.kit.about.clone())
+            if !layer.starts_with("desk:wsl-") || s.desk.own.wsl.busy { return true }
+            s.close_layer()
+            match id {
+                "off" => { s.desk.own.wsl.leaving = true; s.wsl_do("[\"setWslBackendEnabled\",false]") },
+                "distro" => s.wsl_do("[\"setWslDistro\",${wsl_word(about)}]"),
+                "only" => s.wsl_do("[\"setWslOnly\",$about]"),
+                // Nothing starts before the last of them, so WSL starts once and with the whole choice.
+                _ => { let same = json_text(s.desk.own.wsl.state, "distro") == about; s.wsl_do("[\"setWslOnly\",${id == "alone"}]${if same { "" } else { ",[\"setWslDistro\",${wsl_word(about)}]" }},[\"setWslBackendEnabled\",true]") },
+            }
+        },
+        _ => return false,
+    }
+    true
+}

@@ -16,13 +16,15 @@ pub struct Window {
     wrong: str
     /// An older part while it is read: its items, how far, what was made of them, the cursor after it, and how many facts there were before.
     part: Vec<str>, part_at: u64, news: Vec<Item>, next: str, facts: u64
+    /// What is missing in the middle of a long turn, and whether the part on its way was asked for from there.
+    gap: Gap, gapped: bool
 }
 
-pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, env: "", thread: "", gen: 0, cursor: "", loading: false, hold: 0, wrong: "", part: [], part_at: 0, news: [], next: "", facts: 0 } }
+pub fn Window.new() -> Window { Window { cut: 0, cut_text: "", counts: Map.new(), from: "", from_id: "", last: true, busy: false, bad: false, env: "", thread: "", gen: 0, cursor: "", loading: false, hold: 0, wrong: "", part: [], part_at: 0, news: [], next: "", facts: 0, gap: Gap.default(), gapped: false } }
 
 pub const LIST_ASK: str = "{\"omitIdleSubagents\":true,\"omitOlderSettled\":true,\"acceptShellDeltas\":true}"
 /// What this client can do with a long thread, sent with every request to follow one.
-pub const THREAD_ASK: str = ",\"acceptTextDeltas\":true,\"acceptBoundedSnapshot\":true,\"acceptPrunedOffWindowMessages\":true,\"acceptCompactItemBodies\":true,\"acceptCompactTurnItems\":true"
+pub const THREAD_ASK: str = ",\"acceptTextDeltas\":true,\"acceptBoundedSnapshot\":true,\"acceptPrunedOffWindowMessages\":true,\"acceptCompactItemBodies\":true,\"acceptCompactTurnItems\":true,\"acceptHistoryGap\":true"
 
 /// The same snapshot with every item of the thread in `turnItems`, when the server sent those that have a row only with their row.
 /// Of the rows it keeps the ones a fork took over: nothing else is read of them. Empty when the server left nothing out.
@@ -68,7 +70,10 @@ priv fn field_onto(mut out: std.bytes.Bytes, name: str, raw: [u8]) { out.push_st
 /// Reads what the list left out.
 pub fn App.window_list(mut s: App, snap: std.json.Cursor) fails { std.json.Bad } {
     let (env, thread, gen, cursor) = (s.window.env.clone(), s.window.thread.clone(), s.window.gen, s.window.cursor.clone())
+    let (gap, gapped) = (s.window.gap.clone(), s.window.gapped)
     s.window = Window.new()
+    s.window.gap = gap
+    s.window.gapped = gapped
     s.window.env = env
     s.window.thread = thread
     s.window.gen = gen
@@ -170,7 +175,7 @@ priv fn App.window_open(s: App) -> bool { if s.window.waits() { return true }; f
 pub fn App.window_tick(mut s: App) { if s.window_open() && (!s.search.trim().is_empty() || s.kit.layer == "menus:palette") { s.window_more() } }
 
 /// A thread that was left out of the list, like a subagent's: asks for it and those around it.
-pub fn App.window_find(mut s: App, id: str) { if !id.is_empty() && s.thread_at(id) == std.u64.MAX && !s.threads.is_empty() { let _ = s.ask("window:family", "orchestration.getThreadFamily", "{\"threadId\":${quote(id)}}") } }
+pub fn App.window_find(mut s: App, id: str) { if !id.is_empty() && s.thread_at(id) == std.u64.MAX && !s.threads.is_empty() && !s.list_kept("") { let _ = s.ask("window:family", "orchestration.getThreadFamily", "{\"threadId\":${quote(id)}}") } }
 
 pub fn App.window_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.json.Bad } {
     if kind.starts_with("window:count:") { s.window.count(after_prefix(kind, "window:count:"), v)?; s.list_old = true; return }
@@ -190,6 +195,7 @@ pub fn App.window_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.
 /// A page did not come. The list says so, and asks again when the reader wants it to.
 pub fn App.window_ended(mut s: App, kind: str) {
     if kind == "window:more" { s.window.busy = false; s.window.bad = true; s.list_old = true }
+    if kind == "window:family:own" { s.talk.kin.bad = true }
     if kind.starts_with("fleet:window:") { let k = s.link_of(kind[13..kind.len()]); if k != std.u64.MAX { s.fleet.links[k].window.busy = false; s.fleet.links[k].window.bad = true; s.list_old = true } }
 }
 
@@ -215,18 +221,27 @@ pub fn App.window_back(mut s: App) { s.window_back_to("") }
 
 /// The same, as far back as the message `to`, so that a place far up takes one answer and not many.
 pub fn App.window_back_to(mut s: App, to: str) {
-    if !s.window_past() || s.window.loading || s.now < s.window.hold { return }
+    if to.is_empty() && !s.window_past() { return }
+    if !s.window_lacks() || s.window.loading { return }
+    let from = s.window_from(to)
+    s.window_load(from, to)
+}
+
+/// Asks for the part before `from`, which is where the thread begins here or the end of a gap in it.
+pub fn App.window_load(mut s: App, from: str, to: str) {
+    if s.now < s.window.hold { return }
+    s.window.gapped = s.window_gapped() && from == s.window.gap.cursor
     s.window.loading = true
     s.window.wrong = ""
     s.window.gen += 1
     let gen = s.window.gen
-    if s.lk_past(gen) { return }
-    s.dom.tell('J', "past", "${s.open}\n${s.window.cursor}\n${s.box_env_here()}\n$gen${if to.is_empty() { "" } else { "\n$to" }}")
+    if s.lk_past(gen, from) { return }
+    s.dom.tell('J', "past", "${s.open}\n$from\n${s.box_env_here()}\n$gen${if to.is_empty() { "" } else { "\n$to" }}")
 }
 
 /// The line over a thread that began before what is here. A press or the wheel at the top brings the rest.
 pub fn App.v_past(s: App) -> str {
-    if !s.window_past() { return "" }
+    if !s.window_past() { return if s.window_gapped() && !s.window.wrong.is_empty() { "<div class=\"messages-timeline-row-frame\"><div class=\"chat-content-lane flex flex-col gap-1.5 pb-2\"><p role=\"status\" class=\"wrap-anywhere text-center text-muted-foreground text-xs\">${esc(s.window.wrong)}</p></div></div>" } else { "" } }
     let rule = "<span aria-hidden=\"true\" class=\"h-px flex-1 bg-border/70\"></span>"
     let wrong = if s.window.wrong.is_empty() { "" } else { "<p role=\"status\" class=\"wrap-anywhere text-center text-muted-foreground text-xs\">${esc(s.window.wrong)}</p>" }
     "<div class=\"messages-timeline-row-frame\"><div class=\"chat-content-lane flex flex-col gap-1.5 pb-2\"><button type=\"button\" aria-label=\"Load earlier turns\" data-act=\"talk-older\" class=\"flex w-full cursor-pointer items-center gap-3 py-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default\"${if s.window.loading { " disabled=\"\"" } else { "" }}>$rule<span class=\"shrink-0\">${if s.window.loading { "Loading earlier turns…" } else { "Load earlier turns" }}</span>$rule</button>$wrong</div></div>"
@@ -301,6 +316,12 @@ pub fn App.window_read(mut s: App) fails { std.json.Bad } {
 /// The older part is here whole, also when nothing was in it.
 priv fn App.window_joined(mut s: App) {
     s.window.loading = false
+    s.kept_wide()
+    if s.window_gapped() {
+        let (gap, top) = gap_left(s.window.gap, s.window.cursor, if s.window.gapped { s.window.gap.cursor } else { s.window.cursor }, s.window.news, s.window.next)
+        // A part from above all leaves the gap as it is, unless it is the whole of what was missing.
+        if s.window.gapped { let at = s.window.gap.at; s.window.gap = gap; s.window.cursor = top; s.window_filled(at); return }
+    }
     s.window.cursor = s.window.next.clone()
     let shown: u64 = 0
     for i in s.turn_item()..s.items.len() { if s.items[i].kind == "user_message" { shown += 1 } }
@@ -310,6 +331,24 @@ priv fn App.window_joined(mut s: App) {
     s.talk.turns = shown + TURNS_STEP
     s.cut_joined(first)
     // The places of the items moved, and work that goes on is found by its place.
+    s.talk.kin.dirty = true
+    s.dom.tell('J', "talk-stay", "")
+}
+
+/// The part from the middle of a turn is here. What stood under it stays where it is, with a little more above it.
+priv fn App.window_filled(mut s: App, at: i64) {
+    let none = s.items.is_empty()
+    let (first, turn) = if none { ("", "") } else { (s.items[s.first_item()].id.clone(), s.items[s.turn_item()].id.clone()) }
+    let was = first
+    for i in s.items { if i.order >= at && !s.window.news.any({ n => n.id == i.id }) { was = i.id.clone(); break } }
+    let news = std.mem.replace(mut s.window.news, [])
+    let grew = !news.is_empty()
+    s.gap_join(move news)
+    let shown: u64 = 0
+    let on = none
+    for i in s.items { if i.id == turn { on = true }; if on && i.kind == "user_message" { shown += 1 } }
+    s.talk.turns = if shown == 0 { 1 } else { shown }
+    if grew && !was.is_empty() { s.cut_joined(was) }
     s.talk.kin.dirty = true
     s.dom.tell('J', "talk-stay", "")
 }

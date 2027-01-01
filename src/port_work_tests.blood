@@ -230,7 +230,7 @@ test "a pull request on Bitbucket Data Center is checked out by its ref and take
     let d = pw_detail("bitbucket-data-center")?
     d.url = "$PW_CENTER/pull-requests/7"
     assert d.checkout() == "git fetch 'https://bitbucket.example.com/git/scm/ABC/app.git' refs/pull-requests/${d.number}/from && git checkout -B pr/${d.number} FETCH_HEAD"
-    assert copy_lost(d.checkout()) == "Could not copy checkout command"
+    assert copy_lost(d.checkout()).starts_with("Could not copy checkout command\n")
     d.url = "https://bitbucket.example.com/it's/projects/abc/repos/app/pull-requests/7"
     assert d.checkout().is_empty()
     let review = std.json.decode<Remark>(pw_remark("1", PW_ANN, "APPROVED", "1", ""))?
@@ -289,12 +289,12 @@ test "two servers on one host are told apart by their port" {
 test "the number of a merge request is copied as GitLab writes it" {
     let s = pw_one("gitlab", "", "")?
     s.pages.work.one.number = 7
-    s.event("work-copy-it", "k", "")
-    assert s.pages.work.copied == "!7" && copy_lost("!7") == "Failed to copy MR number"
+    s.event("work-copy-number", "", "")
+    assert s.pages.work.copied == "!7" && copy_lost("!7") == "Failed to copy MR number\nFailed to copy merge request reference to the clipboard."
     let g = pw_one("github", "", "")?
     g.pages.work.one.number = 7
-    g.event("work-copy-it", "k", "")
-    assert g.pages.work.copied == "#7" && copy_lost("#7") == "Failed to copy PR number"
+    g.event("work-copy-number", "", "")
+    assert g.pages.work.copied == "#7" && copy_lost("#7", true) == "Failed to copy PR number\nClipboard API is unavailable while copying pull request reference."
 }
 
 test "a field stays while its preview is shown" {
@@ -367,4 +367,75 @@ test "what is wrong with a pull request that was typed belongs to its field" {
     s.show_layer("menu:work-tie-new", "")
     let bad = s.ties_layer()
     assert bad.contains("aria-invalid=\"true\" aria-describedby=\"work-tie-bad\"") && bad.contains("id=\"work-tie-bad\"")
+}
+
+priv fn pw_row(at: str, seen: f64, state: str) -> Pull {
+    Pull { provider: "github", host: "github.com", projectId: "p", projectTitle: "P", repository: "a/b", number: 7, title: "T", url: "https://github.com/a/b/pull/7", author: .None, headBranch: "h", baseBranch: "main", state: "open", isDraft: false, mergeability: "mergeable", additions: 1, deletions: 1, createdAt: "2026-12-01T10:00:00.000Z", updatedAt: at.clone(), viewerReviewRequested: false, labels: [], reviewDecision: .None, checksState: .Some(state.clone()), visibility: .None, stack: .None, seat: .None, observedAt: .Some(seen) }
+}
+
+/// The open pull request with these checks, seen at 100, and the same one in the list.
+priv fn pw_listed(checks: str, row: Pull) -> App fails { std.json.Bad } {
+    let s = pw_one("github", "", "")?
+    let d = pw_detail("github")?
+    d.checks = std.json.decode<Vec<Check>>(checks)?
+    d.observedAt = .Some(100.0)
+    s.pages.work.one.d = .Some(d)
+    s.pages.work.pulls.asked.push(Asked { what: "w", id: 1, waiting: false, error: "", page: PullPage { providers: [Forge { host: "github.com", kind: "github", searchesOnHost: .None, actions: .None, configured: .None, detail: .None }, Forge { host: "git.example.com", kind: "gitlab", searchesOnHost: .None, actions: .None, configured: .Some(false), detail: .Some("Sign in <first>") }], entries: [row.clone()], errors: [], truncated: false }, cursors: Map.new(), aim: "", parts: [], bad_at: "" })
+    s
+}
+
+test "checks that the list knows better are said to be out of date" {
+    let same = "2026-12-01T10:00:00.000Z"
+    let good = "[{\"name\":\"build\",\"status\":\"success\"}]"
+    let bad = "[{\"name\":\"build\",\"status\":\"failure\"}]"
+    let asks = "[{\"name\":\"build\",\"status\":\"action-required\"}]"
+    // Checks here, when the list was read, what the list says: how they stand, and whether these here are old.
+    let cases: Vec<(str, str, f64, str, str, bool)> = [
+        (good.clone(), same.clone(), 200.0, "failing", "failing", true), (good.clone(), same.clone(), 50.0, "failing", "passing", false), (good.clone(), same.clone(), 200.0, "passing", "passing", false),
+        (good.clone(), "2026-12-02T10:00:00.000Z", 50.0, "failing", "failing", true), (good.clone(), "2026-11-30T10:00:00.000Z", 200.0, "failing", "passing", false),
+        (asks.clone(), same.clone(), 200.0, "passing", "pending", false), (bad.clone(), same.clone(), 200.0, "passing", "passing", true)
+    ]
+    for (own, at, seen, says, state, old) in cases {
+        let s = pw_listed(own, pw_row(at, seen, says))?
+        let .Some(d) = s.pages.work.one.d else { assert false; return }
+        let key = s.pages.work.one.key.clone()
+        let (now, late) = s.checks_now(key, d)
+        assert now == state && late == old
+        s.pages.work.one.flipped.push("checks")
+        assert s.v_summary(false).contains("Check details are out of date.") == old
+        s.kit.layer = "menu:work-checks"
+        let pop = s.checks_layer()
+        assert pop.contains("Refresh the pull request to update them.") == old && pop.contains(checks_say(state))
+    }
+}
+
+test "an older answer about checks changes nothing" {
+    let d = pw_detail("github")?
+    d.observedAt = .Some(100.0)
+    let old = d.checked(std.json.Cursor.new("{\"observedAt\":50,\"checks\":[{\"name\":\"a\",\"status\":\"failure\"}]}"))?
+    assert old.checks.is_empty() && (old.observedAt ?? 0.0) == 100.0
+    let new = d.checked(std.json.Cursor.new("{\"observedAt\":150,\"checks\":[{\"name\":\"a\",\"status\":\"failure\"}]}"))?
+    assert new.checks.len() == 1 && (new.observedAt ?? 0.0) == 150.0
+    // Servers that do not say when are believed.
+    assert d.checked(std.json.Cursor.new("{\"checks\":[{\"name\":\"a\",\"status\":\"failure\"}]}"))?.checks.len() == 1
+}
+
+test "a merge request is called by its name" {
+    assert host_words("Close pull request", "gitlab") == "Close merge request" && host_words("Pull request", "unknown") == "Change request" && host_words("Pull request", "forgejo") == "Pull request"
+    let s = pw_one("gitlab", "", "")?
+    let d = pw_detail("gitlab")?
+    d.url = "https://gitlab.com/a/b/-/merge_requests/7"
+    s.pages.work.one.d = .Some(d)
+    let html = "${s.v_summary(false)}${s.v_pull_head(false)}"
+    // T3 Code names the row of tabs the same everywhere.
+    assert html.contains("erge request") && !html.replace("Pull request tabs", "").contains("ull request")
+}
+
+test "a host that is not set up cannot be chosen, and says why" {
+    let s = pw_listed("[]", pw_row("2026-12-01T10:00:00.000Z", 1.0, "passing"))?
+    s.kit.page = "pull-requests"
+    s.kit.layer = "menu:work-hosts"
+    let menu = s.work_layer()
+    assert menu.contains("data-id=\"github.com\"") && menu.contains("data-work-tip=\"Sign in &lt;first&gt;\"") && menu.contains("aria-disabled=\"true\"")
+    assert menu.split("data-act=\"work-host\"").len() == 3
 }

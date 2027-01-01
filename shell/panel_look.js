@@ -1,10 +1,14 @@
 // The bytes of files that are more than text: fetches them, opens archives and databases, and hands texts and pictures to Blood (src/panel_look*.blood), which reads and draws them.
+import { told } from './panel_text.js'
 import { extra } from './main.js'
 const app = window.bloodCode, open = new Map(), say = (key, what, text = '') => app.event('panel-look', key, what + '\n' + text)
-const wrong = (code, size = 0) => Object.assign(Error(code), { code, size }), PICTURE = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', svg: 'image/svg+xml' }
+const wrong = (code, size = 0) => Object.assign(Error(code), { code, size }), PICTURE = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', svg: 'image/svg+xml', apng: 'image/apng', jfif: 'image/jpeg', heic: 'image/heic', heif: 'image/heif', tif: 'image/tiff', tiff: 'image/tiff' }
 const ending = n => n.slice(n.lastIndexOf('.') + 1).toLowerCase()
-async function bytes(url, limit, signal) {
-  const r = await fetch(url, { signal }); if (!r.ok) throw wrong(r.status === 404 ? 'document-unavailable' : 'read-failed'); const said = +r.headers.get('content-length')
+// A download that broke is tried once more after a moment, unless the host refused the file.
+const bytes = (url, limit, signal) => fetched(url, limit, signal).catch(async e => { if (signal?.aborted || e.refused || url.startsWith('blob:') || e.code && e.code !== 'document-unavailable') throw e; await new Promise(ok => setTimeout(ok, 2000)); signal?.throwIfAborted(); return fetched(url, limit, signal, 'reload') })
+async function fetched(url, limit, signal, cache = 'default') {
+  const r = await fetch(url, { signal, cache }).catch(() => { signal?.throwIfAborted(); throw wrong('document-unavailable') }), said = +r.headers.get('content-length')
+  if (!r.ok) { r.body?.cancel(); throw Object.assign(wrong(r.status === 413 ? 'document-too-large' : 'document-unavailable'), { refused: r.status >= 400 && r.status < 500, gone: r.status === 404 }) }
   if (limit && said > limit) { r.body?.cancel(); throw wrong('document-too-large', said) }
   const parts = [], from = r.body.getReader(); let n = 0
   for (;;) { const { done, value } = await from.read(); if (done) break; n += value.length; if (limit && n > limit) { from.cancel(); throw wrong('document-too-large', said || n) } parts.push(value) }
@@ -60,13 +64,13 @@ async function archive(o) {
   }
   listed(o)
 }
-const plain = b => { if (b.subarray(0, 512).includes(0)) return null; try { return new TextDecoder('utf-8', { fatal: true }).decode(b.subarray(0, 2 ** 20), { stream: b.length > 2 ** 20 }) } catch { return null } }
+const plain = async b => { try { return await told(b.subarray(0, 2 ** 20), b.length > 2 ** 20) } catch (e) { if (e.code === 'text-binary') return null; throw e } }
 const blob = (o, b, type) => { const u = URL.createObjectURL(new Blob([b], { type })); o.urls.push(u); return u }
 // Databases
 let sql; const engine = () => sql ??= new Promise((ok, no) => { const s = document.createElement('script'); s.src = new URL('./panel_sql.js', import.meta.url); s.onload = () => ok(window.initSqlJs({ locateFile: () => new URL('./panel_sql.wasm', import.meta.url).href })); s.onerror = () => { sql = undefined; no(wrong('preview-failed')) }; document.head.append(s) })
 const named = n => '"' + n.replaceAll('"', '""') + '"'
 async function base(o) {
-  const S = await engine(); if (!open.has(o.key)) return
+  const S = await engine(); if (open.get(o.key) !== o) return
   try { o.db = new S.Database(o.bytes); const names = o.db.exec("select name from sqlite_master where type in ('table','view') and name not like 'sqlite_%' order by type, name")[0]?.values.map(r => r[0]) ?? []; if (names.length > 100) throw wrong('database-too-many-tables')
     say(o.key, 'tables', JSON.stringify(names.map(name => { let count = 0; try { count = o.db.exec(`select count(*) from ${named(name)}`)[0].values[0][0] } catch { } return { name, count } }))) } catch (e) { throw e.code ? e : wrong('read-failed') }
 }
@@ -74,44 +78,36 @@ function rows(o, { table, page }) {
   let q; try { q = o.db.prepare(`select * from ${named(table)} limit 50 offset ${page * 50}`); const columns = q.getColumnNames().slice(0, 50), out = []; while (q.step()) out.push(q.get().slice(0, 50).map(c => c === null ? 'NULL' : c instanceof Uint8Array ? `[blob: ${c.length} byte${c.length === 1 ? '' : 's'}]` : String(c).slice(0, 1024))); say(o.key, 'rows', JSON.stringify({ table, page, columns, rows: out })) } catch { say(o.key, 'fail', 'table-unavailable 0') } finally { q?.free() }
 }
 // Documents made of XML in a zip. Only the parts that carry text or pictures are handed over.
-const PARTS = /(\.rels|\.css|\.opf|\.ncx|\.x?html?|^META-INF\/(container|manifest)\.xml|^mimetype|^content\.xml|^styles\.xml|^word\/(document|numbering|styles|footnotes)\.xml|^xl\/(workbook|sharedStrings|styles|worksheets\/[^/]+)\.xml|^ppt\/(presentation|slides\/[^/]+|notesSlides\/[^/]+|slideLayouts\/[^/]+|slideMasters\/[^/]+)\.xml)\s*$/i
+const PARTS = /^(META-INF\/manifest\.xml|mimetype|content\.xml|styles\.xml)$/
 async function office(o) {
-  let b = o.bytes; if (b[0] === 0xd0 && b[1] === 0xcf) b = (await locks()).office(b, o.word)
-  let list; try { list = zip(b) } catch (e) { throw wrong(e.code === 'zip-unreadable' ? 'office-invalid' : e.code === 'archive-too-many-entries' ? 'office-too-many-entries' : e.code) }
+  const b = o.bytes; let list; try { list = zip(b) } catch (e) { throw wrong(e.code === 'zip-unreadable' ? 'office-invalid' : e.code === 'archive-too-many-entries' ? 'office-too-many-entries' : e.code) }
   const take = await unlocked(o, b, list), parts = {}, pics = {}, odf = list.find(e => e.path === 'META-INF/manifest.xml'), locked = odf && new TextDecoder().decode(await take(odf)).includes('encryption-data') ? new Map() : null; let all = 0
   if (locked) { for (const e of list) { all += e.size; if (all > MOST) throw wrong('office-too-large-expanded'); if (!e.dir) locked.set(e.path, (await take(e)).slice()) } await (await locks()).odf(locked, o.word); all = 0 }
   for (const e of list) { if (e.dir) continue; const pic = PICTURE[ending(e.path)]; if (!pic && !PARTS.test(e.path)) continue; all += e.size; if (all > MOST) throw wrong('office-too-large-expanded'); const t = locked?.get(e.path) ?? await take(e); if (pic) pics[e.path] = blob(o, t, pic); else parts[e.path] = new TextDecoder(t[0] === 0xff ? 'utf-16le' : t[0] === 0xfe ? 'utf-16be' : 'utf-8').decode(t) }
   if (open.has(o.key)) say(o.key, 'parts', JSON.stringify({ parts, pics }))
 }
-const words = o => { const b = o.part && o.bytes.length > o.part ? o.bytes.subarray(0, o.part) : o.bytes, code = b[0] === 0xff && b[1] === 0xfe ? 'utf-16le' : b[0] === 0xfe && b[1] === 0xff ? 'utf-16be' : 'utf-8'; return new TextDecoder(code).decode(b, { stream: b !== o.bytes }) }
-const KINDS = { archive, sqlite: base, office, text: async o => { const t = words(o); if (t.includes('\0')) throw wrong('text-binary'); say(o.key, o.part && o.bytes.length > o.part ? 'part' : 'text', t) }, latin: async o => { let t = ''; for (let i = 0; i < o.bytes.length; i += 32768) t += String.fromCharCode(...o.bytes.subarray(i, i + 32768)); say(o.key, 'text', t) }, font: async o => { const f = await new Promise((ok, no) => { const r = new FileReader; r.onload = () => ok(r.result); r.onerror = () => no(wrong('read-failed')); r.readAsDataURL(new Blob([o.bytes], { type: 'font/' + ending(o.name) })) }); try { await new FontFace('look', o.bytes.slice().buffer).load() } catch { throw wrong('font-damaged') } say(o.key, 'font', f) } }
+const words = o => { const cut = o.part && o.bytes.length > o.part; return told(cut ? o.bytes.subarray(0, o.part) : o.bytes, cut) }
+// A file that was closed while its viewer loaded gets none: nobody would end its worker.
+const viewer = async (o, came) => { const m = await came; if (open.get(o.key) !== o) return; o.say = say; await m.open(o) }
+const KINDS = { archive, sqlite: base, office, openxml: o => viewer(o, import('./panel_office.js')), epub: o => viewer(o, import('./panel_book.js')), text: async o => { const t = await words(o); if (open.get(o.key) === o) say(o.key, o.part && o.bytes.length > o.part ? 'part' : 'text', t) }, latin: async o => { let t = ''; for (let i = 0; i < o.bytes.length; i += 32768) t += String.fromCharCode(...o.bytes.subarray(i, i + 32768)); say(o.key, 'text', t) }, font: async o => { const f = await new Promise((ok, no) => { const r = new FileReader; r.onload = () => ok(r.result); r.onerror = () => no(wrong('read-failed')); r.readAsDataURL(new Blob([o.bytes], { type: 'font/' + ending(o.name) })) }); try { await new FontFace('look', o.bytes.slice().buffer).load() } catch { throw wrong('font-damaged') } say(o.key, 'font', f) } }
 const run = async o => {
   const slow = o.limit ? setTimeout(() => { if (open.get(o.key) === o) { say(o.key, 'fail', 'slow 0'); drop(o.key) } }, 30000) : 0
-  try { if (!o.bytes && !(o.how === 'archive' && /\.dmg$/i.test(o.name))) { o.bytes = await bytes(o.url, o.limit, o.stop.signal); if (open.get(o.key) !== o) return; say(o.key, 'size', String(o.bytes.length)) } await KINDS[o.how](o) } catch (e) { if (open.get(o.key) !== o || e.name === 'AbortError') return; if (/^password-/.test(e.code)) say(o.key, 'password', e.code === 'password-incorrect' ? '1' : ''); else say(o.key, 'fail', `${e.code ?? (e instanceof TypeError ? 'read-failed' : 'preview-failed')} ${e.size ?? 0}`) } finally { clearTimeout(slow) }
+  try { if (!o.bytes && !(o.how === 'archive' && /\.dmg$/i.test(o.name))) { o.bytes = await bytes(o.url, o.limit, o.stop.signal); if (open.get(o.key) !== o) return; say(o.key, 'size', String(o.bytes.length)) } await KINDS[o.how](o) } catch (e) { if (open.get(o.key) !== o || e.name === 'AbortError') return; if (/^password-/.test(e.code)) say(o.key, 'password', e.code === 'password-incorrect' ? '1' : ''); else say(o.key, 'fail', `${e.code === 'document-unavailable' && o.how === 'text' && !e.gone ? 'read-failed' : e.code ?? (e instanceof TypeError ? 'read-failed' : 'preview-failed')} ${e.size ?? 0}`) } finally { clearTimeout(slow) }
 }
-const drop = key => { const o = open.get(key); if (!o) return; open.delete(key); o.stop.abort(); o.db?.close(); for (const u of o.urls) URL.revokeObjectURL(u) }
+const drop = key => { const o = open.get(key); if (!o) return; open.delete(key); o.stop.abort(); o.shut?.(); o.db?.close(); for (const u of o.urls) URL.revokeObjectURL(u) }
 Object.assign(extra, {
   'look-open': v => { const o = { ...JSON.parse(v), urls: [], stop: new AbortController() }; drop(o.key); open.set(o.key, o); run(o) },
   // The password for a file that asked for one. The spinner is drawn before the work starts.
   'look-word': v => { const { key, text } = JSON.parse(v), o = open.get(key); if (o) { o.word = text; setTimeout(() => run(o), 50) } },
   'look-ask': async v => {
     const q = JSON.parse(v), o = open.get(q.key); if (!o) return; if (q.what === 'rows') { queueMicrotask(() => rows(o, q)); return }
-    const e = o.list[q.at]; try { const b = await o.take(e), pic = PICTURE[ending(e.path)], t = pic ? null : plain(b); say(o.key, 'entry', `${q.at} ${pic ? 'picture' : t === null ? 'no' : b.length > 2 ** 20 ? 'cut' : 'text'}\n${pic ? blob(o, b, pic) : t ?? ''}`) } catch (x) { say(o.key, 'entry', `${q.at} bad\n${x.code ?? 'archive-entry-damaged'}`) }
+    const e = o.list[q.at]; try { const b = await o.take(e), pic = PICTURE[ending(e.path)], t = pic ? null : await plain(b); if (open.get(o.key) !== o) return; say(o.key, 'entry', `${q.at} ${pic ? 'picture' : t === null ? 'no' : b.length > 2 ** 20 ? 'cut' : 'text'}\n${pic ? blob(o, b, pic) : t ?? ''}`) } catch (x) { say(o.key, 'entry', `${q.at} bad\n${x.code ?? 'archive-entry-damaged'}`) }
   },
   'look-drop': drop,
 })
 // A page or a sample in a frame that can never reach this app: it has no origin of its own.
 customElements.define('x-box', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.f) return; const f = this.f = document.createElement('iframe'), d = this.dataset; if (d.pdf === undefined) f.setAttribute('sandbox', d.may ?? ''); else f.referrerPolicy = 'no-referrer'; if (d.src) { if (!/^(https?|blob):/.test(d.src)) return; f.src = d.src } else f.srcdoc = d.html ?? ''; f.title = this.title; f.style.cssText = 'flex:1;min-width:0;width:100%;border:0'; this.append(f) }) }
-})
-// A drawing in a book with pictures of the book in it. A picture may load nothing, so they are put into it first.
-customElements.define('x-art', class extends HTMLElement {
-  connectedCallback() { queueMicrotask(async () => {
-    if (this.f) return; const f = this.f = new Image(), d = this.dataset; f.alt = d.alt ?? ''; f.className = d.class ?? ''; this.append(f)
-    let t = decodeURIComponent(d.src.slice(d.src.indexOf(',') + 1))
-    for (const u of new Set(t.match(/blob:[^"]+/g))) { try { const b = await (await fetch(u)).blob(); t = t.replaceAll(u, await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(b) })) } catch { } }
-    f.src = 'data:image/svg+xml,' + encodeURIComponent(t)
-  }) }
 })
 customElements.define('x-sound', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.a) return; const a = this.a = document.createElement('audio'); a.controls = true; a.preload = 'metadata'; a.title = this.title; a.style.width = '100%'; a.onerror = () => say(this.dataset.key, 'fail', 'read-failed 0'); a.src = this.dataset.src; this.append(a) }) }
@@ -121,17 +117,10 @@ app.event('panel-look-native', '', navigator.pdfViewerEnabled ? '1' : '')
 const pdf = () => import('./panel_pdf.js')
 customElements.define('x-pdf', class extends HTMLElement { connectedCallback() { queueMicrotask(() => { if (this.on || !this.isConnected) return; this.on = true; pdf().then(m => m.show(this)) }) } disconnectedCallback() { queueMicrotask(() => { if (!this.isConnected) { this.end?.(); this.on = false } }) } })
 extra['look-pdf'] = v => pdf().then(m => m.tell(JSON.parse(v)))
-// Slides stand under one another; the one at the top of the view is the one the bar names. A jump of ours is not the reader's.
-document.addEventListener('scroll', e => {
-  const w = e.target; if (w.dataset?.deck === undefined) return; if (w.sent !== undefined) { const at = w.sent; w.sent = undefined; if (Math.abs(w.scrollTop - at) <= 1) return }
-  const all = [...w.querySelectorAll('[data-slide-row]')], end = w.scrollHeight > w.clientHeight && w.scrollTop + w.clientHeight >= w.scrollHeight - 1, n = end ? all.length - 1 : all.findIndex(r => r.offsetTop + r.firstElementChild.offsetHeight > w.scrollTop + 24)
-  if (n >= 0 && n !== w.at) { w.at = n; app.event('panel-look-at', String(n)) }
-}, true)
-extra['look-slide'] = n => requestAnimationFrame(() => { const w = document.querySelector('[data-deck]'), r = w?.querySelector(`[data-slide-row="${n}"]`); if (!r) return; const was = w.scrollTop; w.at = +n; w.scrollTo({ top: r.offsetTop - 24 }); if (w.scrollTop !== was) w.sent = w.scrollTop })
-// A place in a book: the start of the chapter, or the element a link names.
-extra['look-spot'] = id => requestAnimationFrame(() => { const w = document.querySelector('[data-watch="panel-look-list"]'); if (!w) return; const n = id && w.querySelector(`[data-spot="${CSS.escape(id)}"]`); if (n) w.scrollTop += (n.parentElement.closest('h1,h2,h3,h4,h5,h6,p,li') ?? n).getBoundingClientRect().top - w.getBoundingClientRect().top - 8; else w.scrollTop = 0 })
+extra['look-book'] = v => import('./panel_book.js').then(m => m.tell(JSON.parse(v)))
+extra['look-office'] = v => import('./panel_office.js').then(m => m.tell(JSON.parse(v)))
 // Pictures the browser cannot read itself, HEIC and TIFF, are decoded with T3's own reader once it has given up on one. What came out is kept for the next time the same picture is drawn.
-const made = new Map(), odd = n => { const src = n.getAttribute('src') ?? '', name = /^(blob|data):/.test(src) ? n.dataset.panelSize || n.alt : decodeURIComponent(src.split(/[?#]/)[0]); return src && /\.(hei[cf]|tiff?)$/i.test(name) ? name : '' }
+const made = new Map(), odd = n => { const src = n.getAttribute('src') ?? '', name = /^(blob|data):/.test(src) ? [n.dataset.panelSize, n.alt].find(t => /\.(hei[cf]|tiff?)$/i.test(t ?? '')) ?? '' : decodeURIComponent(src.split(/[?#]/)[0]); return src && /\.(hei[cf]|tiff?)$/i.test(name) ? name : '' }
 const decode = async (src, name) => {
   const b = await bytes(src, 50 * 2 ** 20), w = new Worker(new URL('./panel_pics.js', import.meta.url), { type: 'module' }); let late
   try { return await new Promise((ok, no) => { late = setTimeout(() => no(wrong('image-slow')), 30000); w.onerror = () => no(wrong('image-decoder')); w.onmessage = ({ data }) => data.blob ? ok(URL.createObjectURL(data.blob)) : no(wrong(data.failure?.code ?? 'image-decode-failed')); w.postMessage({ bytes: b.buffer, heif: /\.hei[cf]$/i.test(name) }, [b.buffer]) }) } finally { clearTimeout(late); w.terminate() }

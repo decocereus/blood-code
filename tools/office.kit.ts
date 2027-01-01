@@ -1,0 +1,11 @@
+// What the page itself needs of T3 Code's Office previews: the line to the engines, the geometry of a sheet and how it is painted.
+export { cellAtPoint, extendTo, normalizeRange, parseHyperlinkLocation, safeExternalHyperlink, selectionKeyReducer } from "@betteroffice/xlsx/headless"
+export { createWorkerClient, SupersededError } from "@files/office/worker-rpc"
+export { columnName, contains, coverMerges, extendSelection, hiddenSpan, lastCell, selectCell } from "@files/office/sheet-cells"
+export { headerHeight, paintCells, paintHeaders, paintSelection, shiftGrid } from "@files/office/sheet-paint"
+export { bufferedViewport, cachedViewport, retainCachedViewport } from "@files/office/sheet-viewport"
+export { externalUrl } from "@files/office/links"
+export { rasterize } from "@files/office/vector-pictures"
+export { layerFont, lineHeight } from "@files/office/word-protocol"
+export { isPressMove } from "@lib/pressPointer"
+export { resolveEventKeys } from "@t3tools/shared/keybindingMatching"

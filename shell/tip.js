@@ -13,7 +13,7 @@ const show = e => {
   clearTimeout(timer); if (box && on !== e) tie(on, false); box?.remove(); const text = e.isConnected && e.dataset.say; if (!text) return hide()
   on = e; box = document.createElement('div'); box.className = 'pointer-events-none fixed z-[140]'; box.dataset.tipFor = ''; box.setAttribute('aria-hidden', 'true')
   box.innerHTML = `<div id="${ID}" role="tooltip" data-slot="tooltip-popup" class="relative flex rounded-md text-popover-foreground text-xs border bg-popover not-dark:bg-clip-padding shadow-md/5 max-w-80 wrap-anywhere whitespace-normal leading-snug"><div class="min-w-0 px-2 py-1 [unicode-bidi:plaintext]"></div></div>`
-  box.querySelector('[class*=px-2]').textContent = text; document.body.append(box); tie(e, true)
+  box.querySelector('[class*=px-2]').textContent = text; box.firstElementChild.style.whiteSpace = 'pre-line'; document.body.append(box); tie(e, true)
   const r = e.getBoundingClientRect(), b = box.getBoundingClientRect(), top = r.top - GAP - b.height
   box.style.top = (top >= EDGE ? top : r.bottom + GAP) + 'px'; box.style.left = Math.min(Math.max(EDGE, r.left + r.width / 2 - b.width / 2), innerWidth - EDGE - b.width) + 'px'
 }

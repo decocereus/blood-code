@@ -136,8 +136,11 @@ Object.assign(extra, {
 })
 
 // The picture a published theme brings, as T3 gives it to theme CSS. It is copied, so its address may run out.
-let art = null, art_ = null
+let art = null, art_ = null, asked = ''
+// One that could not be had is tried again when the network is back.
+addEventListener('online', () => { if (asked && !art_) extra['theme-art'](asked) })
 extra['theme-art'] = path => {
+  asked = path
   art?.abort(); art = null; document.documentElement.style.removeProperty('--theme-background-image'); if (art_) URL.revokeObjectURL(art_); art_ = null; if (!path) return
   const mine = art = new AbortController(), signal = mine.signal, waits = [1000, 2000, 4000, 8000]
   const load = async () => { try { const r = await fetch(new URL(path, base() || location.href), { signal }), b = r.ok && await r.blob(); if (!b || !b.type.startsWith('image/')) throw 0; if (signal.aborted) return; art_ = URL.createObjectURL(b); document.documentElement.style.setProperty('--theme-background-image', `url("${art_}")`) } catch { const n = waits.shift(); if (n && !signal.aborted) setTimeout(load, n) } }

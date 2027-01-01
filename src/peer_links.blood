@@ -20,9 +20,11 @@ pub struct Peers {
     picked: Vec<str>, runs: Vec<PeerRun>
     /// How many pages of each machine's list are shown beyond the first.
     pages: Map<str, i64>
+    /// The answer to an agent that asked for a link.
+    ask: LinkAsk
 }
 
-pub fn Peers.new() -> Peers { Peers { lists: Map.new(), bad: Map.new(), asking: [], forgetting: [], from: "", to: "", access: "approval-required", back: false, pick: "", unminted: [], unled: [], by_hand: "", code_for: "", only: false, preset: [], picked: [], runs: [], pages: Map.new() } }
+pub fn Peers.new() -> Peers { Peers { lists: Map.new(), bad: Map.new(), asking: [], forgetting: [], from: "", to: "", access: "approval-required", back: false, pick: "", unminted: [], unled: [], by_hand: "", code_for: "", only: false, preset: [], picked: [], runs: [], pages: Map.new(), ask: LinkAsk.new() } }
 
 pub fn Peers.busy(p: Peers) -> bool { for r in p.runs { if r.step != "done" { return true } }; false }
 
@@ -181,6 +183,7 @@ pub fn App.peers_needs(mut s: App) { s.peers.bad = Map.new(); let ids = s.peer_h
 
 /// A machine that connects while the page is open tells its links too.
 pub fn App.peers_tick(mut s: App) {
+    s.link_ask_tick()
     if s.kit.page == "settings/connections" {
         let ids: Vec<str> = [id.clone() for id in s.peer_hosts() if (s.peers.lists.get(id) ?? "").is_empty() && s.peers.bad.lookup(id) is .None]
         for id in ids { s.peers_list(id) }
@@ -246,6 +249,8 @@ pub fn peer_load(urls: Vec<str>, env: str, label: str, code: str, access: str) -
 /// A code came from the shell.
 pub fn App.peer_coded(mut s: App, what: str, code: str) {
     let (kind, id) = place_key(what)
+    if kind == "ask" { s.ask_coded(id, code); return }
+    if kind == "move" { s.mv_coded(id, code, ""); return }
     let i = s.peer_at(id)
     if i == std.u64.MAX { return }
     if kind == "go" && s.peers.runs[i].step == "code" { s.peers.runs[i].step = "link"; s.peers.runs[i].since = s.now; let urls = s.peers.runs[i].urls.clone(); s.peer_link(id, urls, id, code) }
@@ -278,6 +283,7 @@ pub fn App.peer_told(mut s: App, what: str, raw: str) {
     let (kind, id) = place_key(what)
     let i = s.peer_at(id)
     match kind {
+        "tie" => s.mv_tied(id, true, ""),
         "list" => { s.peers.asking.retain { a => a != id }; let _ = s.peers.bad.remove(id); s.peers.lists.insert(id.clone(), json_at(raw, "links")) },
         "forget" => {
             let (host, env) = split_first(id, ">")
@@ -285,7 +291,7 @@ pub fn App.peer_told(mut s: App, what: str, raw: str) {
             let name = ""
             for (_, l) in json_each(s.peers.lists.get(host) ?? "[]") { if json_text(l, "environmentId") == env { name = json_text(l, "label") } }
             s.peers.lists.insert(host.clone(), json_swap(s.peers.lists.get(host) ?? "[]", "environmentId", env, ""))
-            if json_at(raw, "removed") == "true" && json_at(raw, "endedThere") != "true" { s.say("$name did not answer. Revoke \"T3 Code · …\" in $name's Sharing & access to end the session there too.") }
+            if json_at(raw, "removed") == "true" && json_at(raw, "endedThere") != "true" { s.toast("warning", "$name did not answer", "Revoke \"T3 Code · …\" in $name's Sharing & access to end the session there too.") }
             s.peers_list(host)
         },
         "through" => {
@@ -323,8 +329,9 @@ pub fn App.peer_refused(mut s: App, kind: str, raw: str) {
     let (name, id) = place_key(what)
     let (fault, why) = link_failure(raw)
     match name {
+        "tie" => s.mv_tied(id, false, why),
         "list" => { s.peers.asking.retain { a => a != id }; s.peers.bad.insert(id.clone(), if why.is_empty() { "The machine refused that." } else { why }) },
-        "forget" => { s.peers.forgetting.retain { f => f != id }; s.say("Could not forget the link. $why") },
+        "forget" => { s.peers.forgetting.retain { f => f != id }; s.toast("error", "Could not forget the link", why) },
         "through" => s.peer_broke(id, "no_code", ""),
         _ => s.peer_broke(id, fault, why),
     }
@@ -348,7 +355,7 @@ priv fn App.peer_done(mut s: App) {
     let r = s.peers.runs[0].clone()
     let (a, b) = (s.machine_name(from), if r.got.is_empty() { r.label.clone() } else { r.got.clone() })
     if r.end == "linked" {
-        s.say(if r.back_end == "linked" { "Linked $a and $b both ways" } else if r.back_end == "failed" { "Linked $b. Could not link $b back to $a: ${if r.back_why.is_empty() { link_fail_word(r.back_fault) } else { r.back_why }}" } else { "Linked $b" })
+        s.say_as(if r.back_end == "failed" { "warning" } else { "success" }, if r.back_end == "linked" { "Linked $a and $b both ways" } else if r.back_end == "failed" { "Linked $b\nCould not link $b back to $a: ${if r.back_why.is_empty() { link_fail_word(r.back_fault) } else { r.back_why }}" } else { "Linked $b" })
         s.peers.runs = []
         s.type_off("peer:")
         if s.kit.layer == "up:peer" { s.close_layer() }
@@ -356,5 +363,5 @@ priv fn App.peer_done(mut s: App) {
     }
     let via = r.via.clone()
     s.peers.runs = []
-    s.say(if !via.is_empty() && s.peers.unled.contains(r.id) { "${s.machine_name(via)} could not get a pairing code from $b. Enter its address and a pairing code from it instead." } else { "Could not link the environment. ${if r.why.is_empty() { link_fail_word(r.fault) } else { r.why }}" })
+    s.say_as("error", if !via.is_empty() && s.peers.unled.contains(r.id) { "${s.machine_name(via)} could not get a pairing code from $b. Enter its address and a pairing code from it instead." } else { "Could not link the environment. ${if r.why.is_empty() { link_fail_word(r.fault) } else { r.why }}" })
 }

@@ -1,0 +1,121 @@
+/// Speaking into the words of a mark on a page. The box lies inside the page, in the desktop app's own hands: it tells which of its buttons
+/// and keys were pressed, and is told what the microphone does. The microphone is the one of the message box, as for every other box.
+/// After T3 Code's PreviewAnnotationSpeech.tsx.
+namespace blood_code
+
+/// The name of that box for the microphone.
+pub const MARK_BOX: str = "web-mark"
+
+/// The dictation shortcuts that hold while a page has the keyboard. The page learns only these, never the whole list of keys.
+pub fn mark_keys(rules: str) -> str {
+    let out: Vec<str> = []
+    for (_, b) in json_each(rules) {
+        if json_text(b, "command") != "composer.dictation" || out.len() == 16 { continue }
+        if key_holds(json_at(b, "whenAst"), " previewFocus previewOpen editableFocus isDesktop ") { out.push(json_at(b, "shortcut")) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// How far the microphone is, as T3 Code's desktop app calls it.
+pub fn mark_phase(state: str, wrong: str) -> str {
+    if !wrong.is_empty() { return "error" }
+    match state { "open" => "preparing", "on" => "recording", "write" => "transcribing", "clean" => "post-processing", "bad" => "error", _ => "idle" }
+}
+
+priv fn mark_words(phase: str, wrong: str) -> str {
+    match phase {
+        "preparing" => "\"Starting…\"", "recording" => "\"Recording\"", "transcribing" => "\"Transcribing…\"", "post-processing" => "\"Cleaning up…\"",
+        "error" => quote(if wrong == "-" { "No speech was detected." } else if wrong.is_empty() { "Voice input failed" } else { wrong.clone() }), _ => "null",
+    }
+}
+
+/// What the page is told about the microphone. The shell adds which mark it is, how loud it is and the words.
+pub fn App.mark_state(s: App) -> str {
+    let ear: view Ear = s.pages.work.ear
+    let mine = ear.field == MARK_BOX
+    let wrong = if mine { ear.wrong.clone() } else { "" }
+    let phase = if mine { mark_phase(s.menus.mic.state, wrong) } else { "idle" }
+    let busy = phase != "idle" && phase != "error"
+    let act = if phase != "error" { "null" } else if s.menus.mic.act.is_empty() && wrong != "-" { "null" } else if s.menus.mic.act == "settings" { "\"settings\"" } else { "\"retry\"" }
+    let key = s.key_said("composer.dictation")
+    "{\"available\":${s.mic_writes() && (mine || !s.mic_busy())},\"phase\":\"$phase\",\"status\":${mark_words(phase, wrong)},\"errorAction\":$act,\"preview\":null,\"shortcutLabel\":${if key.is_empty() { "null" } else { quote(key) }},\"freezesEditor\":$busy,\"blocksSubmission\":$busy}"
+}
+
+/// Called on every paint: says what changed since the page was told last.
+pub fn App.mark_paint(mut s: App) {
+    if s.panel.net.film.picks.is_empty() {
+        s.panel.net.film.voice = ""
+        if s.pages.work.ear.field == MARK_BOX { s.mark_drop() }
+        return
+    }
+    let now = s.mark_state()
+    if now == s.panel.net.film.voice { return }
+    s.dom.tell('J', "web-voice-state", now)
+    s.panel.net.film.voice = move now
+}
+
+/// Throws away what is being recorded for the page.
+priv fn App.mark_drop(mut s: App) {
+    if s.pages.work.ear.field != MARK_BOX { return }
+    if !s.menus.mic.state.is_empty() { s.mic_clear(); s.dom.tell('J', "mic-drop", "") }
+    s.pages.work.ear = Ear.new()
+}
+
+priv fn App.mark_start(mut s: App) {
+    if !s.mic_writes() || s.mic_busy() { return }
+    let e = Ear.new()
+    e.field = MARK_BOX
+    e.of = s.front()
+    s.mic_clear()
+    s.pages.work.ear = e
+    s.mic_start()
+    if s.menus.mic.state.is_empty() { s.pages.work.ear = Ear.new() }
+}
+
+pub fn App.mark_event(mut s: App, name: str, id: str, value: str) -> bool {
+    if name != "web-voice" && name != "web-voice-lost" { return false }
+    if s.panel.net.film.picks.is_empty() { return true }
+    let mine = s.pages.work.ear.field == MARK_BOX
+    if name == "web-voice-lost" {
+        s.mark_drop()
+        s.work_tell("Could not update annotation voice input\n$value", "error")
+        return true
+    }
+    match id {
+        // The page was just made, or the reader came back to it: it is told everything again.
+        "focus" | "sync" => { s.panel.net.film.voice = "" },
+        "start" => s.mark_start(),
+        "stop" => { if mine && s.menus.mic.state == "on" { s.mic_stop() } },
+        "cancel" => s.mark_drop(),
+        "skip" => { if mine { s.dom.tell('J', "mic-skip", "") } },
+        "settings" => { s.mark_drop(); let _ = s.kit_event("page", "settings/voice", "") },
+        "key" => {
+            if mine && s.menus.mic.state == "on" { s.mic_stop(); return true }
+            if !s.mic_writes() || s.mic_busy() { return true }
+            let mode = s.set_text("d:voiceShortcutMode")
+            s.dom.tell('J', "mic-held", if mode.is_empty() { "auto" } else { mode })
+            s.mark_start()
+        },
+        _ => {},
+    }
+    true
+}
+
+/// What the microphone tells while it listens for a page. False when it is the same for every box.
+pub fn App.mark_told(mut s: App, name: str, value: str) -> bool {
+    match name {
+        "menus-mic-bad" => { s.menus.mic.state = ""; s.pages.work.ear.wrong = if value.is_empty() { "Voice input failed" } else { value.clone() }; true },
+        "menus-mic-none" | "menus-mic-off" => { s.pages.work.ear = Ear.new(); false },
+        "menus-mic-text" => {
+            s.menus.mic.state = ""
+            let said = value.trim().clone()
+            if said.is_empty() { s.pages.work.ear.wrong = "-"; return true }
+            s.pages.work.ear = Ear.new()
+            // The words come with the news that nothing is going on any more: what waits for them may then be sent.
+            s.panel.net.film.voice = s.mark_state()
+            s.dom.tell('J', "web-voice-put", "${s.panel.net.film.voice}\n$said")
+            true
+        },
+        _ => false,
+    }
+}

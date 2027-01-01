@@ -1,0 +1,252 @@
+/// What the sidebar does with many threads at once, and what a row learns about its checkout and says in its card.
+namespace blood_code
+
+priv fn menu_says(id: str, label: str, s: App) -> bool { s.picks_menu().any { e => e.id == id && e.name == label } }
+
+test "the menu of picked threads counts for each line those it is about" {
+    let s = client("${thread("a", "50", "")},${thread("b", "51", ",\"settledOverride\":\"settled\",\"settledAt\":\"2026-12-23T07:55:00.000Z\"")},${thread("c", "52", "")}")?
+    let i = s.thread_at("a")
+    s.threads[i].pinned = true
+    s.menus.picks.list = ["a", "b", "c"]
+    s.unfolded.push("shelf:settled")
+    s.list_old = true
+    s.render()
+    assert menu_says("picks-unpin", "Unpin (1)", s) && menu_says("picks-settle", "Settle (2)", s) && menu_says("picks-delete", "Delete (3)", s) && menu_says("picks-retitle", "Regenerate titles (3)", s)
+}
+
+test "picked threads settle together, and the pick ends" {
+    let s = client("${thread("a", "50", "")},${thread("b", "51", "")},${thread("c", "52", "")}")?
+    s.render()
+    s.menus.picks.list = ["a", "c"]
+    let _ = drain(mut s)
+    assert s.picks_do("picks-settle", "a")
+    assert drain(mut s).split("thread.settle").len() == 3 && s.picks_there().is_empty()
+}
+
+test "picked threads are deleted one after another, after one question" {
+    let s = client("${thread("a", "50", "")},${thread("b", "51", "")},${thread("c", "52", "")}")?
+    s.render()
+    s.menus.ask_delete = true
+    s.menus.picks.list = ["a", "c"]
+    let _ = drain(mut s)
+    assert s.picks_do("picks-delete", "a") && s.menus_layer().contains("Delete 2 threads?")
+    assert !drain(mut s).contains("thread.delete")
+    s.event("menus-sure", "", "")
+    assert drain(mut s).split("thread.delete").len() == 2 && s.menus.bulk.now == "c"
+    assert s.bulk_gone("c", false, "It is busy.") && s.menus.bulk.now == "a"
+    assert drain(mut s).contains("thread.delete")
+    assert s.bulk_gone("a", true, "") && s.menus.bulk.now.is_empty()
+    s.render()
+    let said = drain(mut s)
+    assert said.contains("Failed to delete threads") && said.contains("It is busy.")
+}
+
+test "a snooze of many speaks once, with the number that failed" {
+    let s = client("${thread("a", "50", "")},${thread("b", "51", "")},${thread("c", "52", "")}")?
+    s.bulk_nap(["a", "b", "c"], "2026-12-24T08:00:00.000Z")
+    let _ = drain(mut s)
+    s.bulk_napped("1", true, "")
+    s.bulk_napped("1", false, "Asleep already.")
+    s.render()
+    assert !drain(mut s).contains("Failed to snooze")
+    s.bulk_napped("1", false, "Other.")
+    s.render()
+    let said = drain(mut s)
+    assert said.contains("Failed to snooze 2 threads") && said.contains("Asleep already.")
+}
+
+test "threads in project folders are picked by their order there" {
+    let s = two_seats()?
+    s.pages.settings.live.folders = true
+    s.list_old = true
+    s.render()
+    let order = s.sight.order.clone()
+    assert order.len() == 4
+    s.event("open", order[0], "pick")
+    s.event("open", order[2], "to")
+    assert s.picks_there() == [order[0].clone(), order[1].clone(), order[2].clone()]
+}
+
+test "a guest link for a thread elsewhere is made by its machine" {
+    let s = two_seats()?
+    assert !s.guest_can("m2")
+    s.guest_told("m2", "{\"config\":{\"settings\":{\"guestSharingEnabled\":true}}}")
+    assert s.guest_can("m2") && !s.guest_can("")
+    let _ = drain(mut s)
+    s.guest_open("c")
+    s.event("guest-create", "", "")
+    let of = ask_far(s, "up:guest:")
+    assert drain(mut s).contains("guestShare.create") && !of.is_empty() && ask_of(s, "conn:guest-link").is_empty()
+    s.far(std.bytes.of_str("m2\n${done_of(of, "{\"url\":\"https://x/guest#c\"}")}"))?
+    assert s.v_guest_share().contains("https://x/guest#c")
+    s.guest_told("m2", "{\"payload\":{\"settings\":{\"guestSharingEnabled\":false}}}")
+    assert !s.guest_can("m2")
+}
+
+/// Machine m1 lists a thread c of its own now, beside the one of m2.
+priv fn take_c(mut s: App) fails { std.json.Bad } { s.frame(std.bytes.of_str(list_of("${s.shell}", "p1", "Copper", ["a", "b", "c"])))?; assert s.host_of("c").is_empty() }
+
+test "what was chosen for a thread is not done to one of another machine that took its id" {
+    let s = two_seats()?
+    s.menus.picks.list = ["a", "c"]
+    s.bulk_delete([s.row_key("a"), s.row_key("c")])
+    assert s.menus.bulk.now == "a"
+    take_c(mut s)?
+    let _ = drain(mut s)
+    assert s.bulk_gone("a", true, "") && s.menus.bulk.now.is_empty() && !drain(mut s).contains("thread.delete") && !s.picked("c")
+    // The same for a question, a group and a time that were open meanwhile.
+    for what in ["picks-delete", "picks-group", "picks-snooze:custom"] {
+        let s = two_seats()?
+        s.list_old = true
+        s.render()
+        s.menus.ask_delete = true
+        s.menus.grouping = true
+        s.menus.picks.list = ["c"]
+        assert s.picks_do(what, "c")
+        take_c(mut s)?
+        if what == "picks-group" { s.event("menus-name", "", "Orchard") }
+        let _ = drain(mut s)
+        s.event("menus-sure", "", "")
+        assert !drain(mut s).contains("dispatchCommand")
+    }
+}
+
+test "a guest link is never made for, or shown with, another thread than the dialog was opened on" {
+    let s = two_seats()?
+    s.guest_open("c")
+    take_c(mut s)?
+    let _ = drain(mut s)
+    s.event("guest-create", "", "")
+    assert !drain(mut s).contains("guestShare.create") && s.v_guest_share().contains("Could not create a guest link.")
+    // The first answer comes after the dialog was closed and asked again. That link ended the first one.
+    let s = two_seats()?
+    s.guest_open("c")
+    s.event("guest-create", "", "")
+    let first = ask_far(s, "up:guest:")
+    s.event("layer-close", "", "")
+    s.guest_open("c")
+    s.event("guest-create", "", "")
+    let second = ask_far(s, "up:guest:")
+    s.far(std.bytes.of_str("m2\n${done_of(first, "{\"url\":\"https://x/guest#old\"}")}"))?
+    assert !s.v_guest_share().contains("#old") && s.connect.guest.step == "creating"
+    s.far(std.bytes.of_str("m2\n${done_of(second, "{\"url\":\"https://x/guest#new\"}")}"))?
+    assert s.v_guest_share().contains("#new")
+}
+
+/// The list of two machines. The first one can tell a branch by itself, the second one only the whole state of a folder.
+priv fn site_seats() -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    s.up_heard("m1", std.json.Cursor.new("{\"type\":\"snapshot\",\"config\":{\"environment\":{\"serverVersion\":\"1.0.0\",\"capabilities\":{\"vcsBranchStatus\":true}},\"settings\":{}}}"))?
+    s.up_heard("m2", std.json.Cursor.new("{\"type\":\"snapshot\",\"config\":{\"environment\":{\"serverVersion\":\"1.0.0\",\"capabilities\":{}},\"settings\":{}}}"))?
+    for (id, branch, tree) in [("a", "main", ""), ("b", "", "/t/oak"), ("c", "far", "/t/elm")] { let i = s.thread_at(id); s.threads[i].branch = branch.clone(); s.threads[i].worktree = tree.clone() }
+    s.list_old = true
+    s.render()
+    let _ = drain(mut s)
+    s
+}
+
+priv fn told_of(of: str, v: str) -> str { "{\"_tag\":\"Chunk\",\"requestId\":\"$of\",\"values\":[$v]}" }
+
+test "a device that may read conversations follows the checkouts, and one that may not asks for none" {
+    for (may, asks) in [("orchestration:read,terminal:read", true), ("terminal:read", false)] {
+        let s = site_seats()?
+        for id in ["m1", "m2"] { s.event("up-may", "$id\t${s.shell}", may) }
+        let _ = drain(mut s)
+        s.tick(s.now + 1000, 0)
+        let said = drain(mut s)
+        assert (said.contains("subscribeVcsBranch") || said.contains("\"includeRemote\":false")) == asks
+    }
+}
+
+test "the folder of a project is asked for on its own machine only, though another has a project of the same id" {
+    let s = site_seats()?
+    s.fleet.links[0].projects.push(Project { id: "p1", root: "/far/copper", ..Project.default() })
+    for (id, project) in [("c", "p1"), ("d", "nowhere")] { let i = s.thread_at(id); s.threads[i].project = project.clone(); s.threads[i].branch = "far"; s.threads[i].worktree = "" }
+    let _ = drain(mut s)
+    s.tick(s.now + 1000, 0)
+    assert !ask_far(s, "site:m2\t/far/copper").is_empty() && ask_far(s, "site:m2\t/w/p1").is_empty() && s.fleet.sites.list.len() == 3
+    assert s.fleet.sites.list.any { x => x.home == "m1" && x.cwd == "/w/p1" }
+}
+
+test "a row finds its thread after the list moved" {
+    let s = two_seats()?
+    s.list_old = true
+    s.render()
+    assert s.row_at("c") == 2
+    s.threads.retain { t => t.id != "a" }
+    assert s.row_at("c") == 1 && s.threads[s.row_at("d")].id == "d" && s.row_at("a") == std.u64.MAX
+}
+
+test "each checkout in view is followed once on its machine, and read again when the reader is back" {
+    let s = site_seats()?
+    s.tick(s.now + 1000, 0)
+    let said = drain(mut s)
+    assert said.split("subscribeVcsBranch").len() == 3 && said.contains("\"includeRemote\":false")
+    s.tick(s.now + 1000, 0)
+    assert !drain(mut s).contains("subscribeVcs")
+    s.sites_back()
+    s.tick(s.now + 1000, 0)
+    assert drain(mut s).split("vcs.refreshBranch").len() == 3
+    // A thread that left its checkout is not followed any more.
+    let i = s.thread_at("c")
+    s.threads[i].branch = ""
+    s.threads[i].worktree = ""
+    s.tick(s.now + 1000, 0)
+    assert drain(mut s).contains("Interrupt") && ask_far(s, "site:m2").is_empty()
+}
+
+test "a checkout that is gone takes branch and worktree off the row, and a refusal is tried again later" {
+    let s = site_seats()?
+    s.tick(s.now + 1000, 0)
+    assert s.site_row(s.threads[s.thread_at("b")]) == ("", "/t/oak", "Detached HEAD")
+    s.far(std.bytes.of_str("m2\n${told_of(ask_far(s, "site:m2"), "{\"_tag\":\"snapshot\",\"local\":{\"isRepo\":false,\"refName\":null},\"remote\":null}")}"))?
+    assert s.site_row(s.threads[s.thread_at("c")]) == ("", "", "")
+    let of = ask_of(s, "fleet:site:m1\t/w/p1")
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"$of\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"no\"}}]}}"))?
+    s.tick(s.now + 1000, 0)
+    assert ask_of(s, "fleet:site:m1\t/w/p1").is_empty()
+    s.tick(s.now + 60000, 0)
+    assert !ask_of(s, "fleet:site:m1\t/w/p1").is_empty()
+}
+
+/// Only the words of the card: a long name is cut in two halves.
+priv fn card_words(s: App, id: str) -> str {
+    let out = ""
+    for p in s.peek_html("row $id").split("<") { out.push(split_first(p, ">").1) }
+    out
+}
+
+test "the card of a row says where the thread is, and that another branch is checked out" {
+    let s = site_seats()?
+    s.machine = "One"
+    s.tick(s.now + 1000, 0)
+    assert guide_row(s, "a").contains("data-work-peek=\"row a\"")
+    let card = card_words(s, "a")
+    assert card.contains("Thread a") && card.contains("Copper") && card.contains("One") && card.contains("main") && !card.contains("another branch")
+    s.frame(std.bytes.of_str(told_of(ask_of(s, "fleet:site:m1\t/w/p1"), "{\"isRepo\":true,\"refName\":\"other\"}")))?
+    assert card_words(s, "a").contains("You're currently checked out on another branch.")
+    let i = s.thread_at("c")
+    s.threads[i].woe.error = "x"
+    s.threads[i].woe.class = "usage_limit"
+    let card = card_words(s, "c")
+    assert card.contains("elm") && card.contains("Two") && card.contains("Usage limit reached") && !card.contains("another branch")
+    s.threads[i].woe.class = ""
+    assert card_words(s, "c").contains("Error occurred") && s.peek_html("row nobody").is_empty()
+}
+
+test "the card counts programs at work in a far machine's terminals" {
+    let s = site_seats()?
+    s.tick(s.now + 1000, 0)
+    let of = ask_far(s, "site-runs:m2")
+    let one = "{\"threadId\":\"c\",\"terminalId\":\"default\",\"hasRunningSubprocess\":true}"
+    s.far(std.bytes.of_str("m2\n${told_of(of, "{\"type\":\"snapshot\",\"terminals\":[$one]}")}"))?
+    assert s.peek_html("row c").contains("1 terminal process running")
+    s.far(std.bytes.of_str("m2\n${told_of(of, "{\"type\":\"upsert\",\"terminal\":${one.replace("default", "two")}}")}"))?
+    assert s.peek_html("row c").contains("2 terminal processes running") && !s.peek_html("row a").contains("terminal")
+    s.far(std.bytes.of_str("m2\n${told_of(of, "{\"type\":\"remove\",\"threadId\":\"c\",\"terminalId\":\"two\"}")}"))?
+    assert s.runs_of(s.threads[s.thread_at("c")]) == 1
+}
+
+test "a model without a name of its own is named by its id" {
+    for (id, name) in [("gpt-5.6-sol", "GPT-5.6-Sol"), ("claude-opus-4-1", "Claude Opus 4.1"), ("claude-sonnet-4-20250514", "Claude Sonnet 4 20250514"), ("claude-opus-4-8[1m]", "Claude Opus 4.8[1m]"), ("x/gemini-3-pro", "x/Gemini 3 Pro"), ("composer-2", "Composer 2"), ("my-own-model", "my-own-model"), ("claude-next", "claude-next"), ("", "")] { assert slug_said(id) == name }
+}

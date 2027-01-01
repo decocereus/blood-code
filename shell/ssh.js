@@ -1,5 +1,5 @@
 // Machines reached over SSH. The desktop app makes the tunnel and speaks through it; here are its calls in T3 Code's order, and T3 Code's own list of machines, where such a machine is kept.
-import { extra } from './main.js'; import { bearerSocket, catalog, keepCatalog, known, wrong } from './link.js'
+import { extra } from './main.js'; import { bearerSocket, catalog, keepCatalog, known, listed, wrong } from './link.js'
 const app = window.bloodCode, bridge = window.desktopBridge, SCOPES = 'orchestration:read orchestration:operate settings:write providers:manage environment:maintain preview:operate diagnostics:read terminal:read terminal:operate source-control:write filesystem:read filesystem:write relay:read access:read access:write relay:write'.split(' ')
 export const canSsh = ['ensureSshEnvironment', 'fetchSshEnvironmentDescriptor', 'bootstrapSshBearerSession', 'fetchSshSessionState'].every(n => typeof bridge?.[n] === 'function')
 const words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^\w*Error:\s*/, '').trim() || 'Failed to connect SSH host.'
@@ -39,7 +39,7 @@ export async function sshSocket(t, p, cred) {
 async function add(target, want) {
   const boot = await ready(target, { issuePairingToken: true, claimTunnel: true }), claim = boot.tunnelClaim; let kept = false
   try {
-    const { d, token } = await sign(boot, want), id = d.environmentId, c = await catalog() ?? { schemaVersion: 1, targets: [], profiles: [], credentials: [], remoteDpopTokens: [] }, mine = (c.targets ??= []).filter(t => t.environmentId === id)
+    const { d, token } = await sign(boot, want), id = d.environmentId, c = await listed().catch(e => { if (!e.none) throw e }) ?? { schemaVersion: 1, targets: [], profiles: [], credentials: [], remoteDpopTokens: [] }, mine = (c.targets ??= []).filter(t => t.environmentId === id)
     const connectionId = `ssh:${id}:${key(boot.target)}`, label = d.label || boot.target.alias, base = { connectionId, environmentId: id, label }, not = l => (l ?? []).filter(x => x.connectionId !== connectionId)
     if (!want && mine.length && !mine.some(t => t.connectionId === connectionId)) throw Error(`That address claims to be ${mine[0].label}, which is already saved. Add it as a route from that environment's settings instead.`)
     const i = c.targets.findIndex(t => t.environmentId === id), n = i < 0 ? c.targets.length : c.targets.slice(0, i).length, rest = not(c.targets)

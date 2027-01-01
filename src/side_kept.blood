@@ -1,0 +1,222 @@
+/// The list of each machine, kept on this device, so its threads and projects stand in the sidebar after a reload while it is away. Only a list that
+/// came live is kept, by the id of its machine; a live list takes the place of the kept one. A machine that is switched off keeps its copy, one that was
+/// removed does not. The device's part is shell/side_kept.js. Upstream: connection/storage.ts, state/environmentShells.ts
+namespace blood_code
+
+/// `ready` once the device can be read, since `since`, and `named` once all machines are known. All others name machines: `fresh` have news that is not kept yet, `wrote` says when each was written,
+/// `had` are those that were listed since all were known, and `gone` those that were removed by hand while the list still names them: nothing of them is written any more.
+/// `live` are those whose own list came, `asked` those whose copy was asked for, and `shown` those whose copy is in the list. `due` while a quiet moment is waited for.
+pub struct ListsKept { ready: bool, named: bool, since: i64, fresh: Vec<str>, wrote: Map<str, i64>, live: Vec<str>, asked: Vec<str>, shown: Vec<str>, due: bool, had: Vec<str>, gone: Vec<str>, talks: TalksKept, answers: AnswersKept, conf: ConfKept }
+
+pub fn ListsKept.new() -> ListsKept { ListsKept { ready: false, named: false, since: 0, fresh: [], wrote: Map.new(), live: [], asked: [], shown: [], due: false, had: [], gone: [], talks: TalksKept.new(), answers: AnswersKept.new(), conf: ConfKept.new() } }
+
+/// T3 Code waits so long after its start before it first writes, and then between two times.
+priv const LISTS_FIRST: i64 = 4000
+priv const LISTS_REST: i64 = 10000
+/// Another number means another form: what was kept in it is let go.
+priv const LISTS_FORM: i64 = 1
+
+/// Whether what is listed of a machine is the copy of this device. `host` is empty for the one in use.
+pub fn App.list_kept(s: App, host: str) -> bool { !s.fleet.kept.shown.is_empty() && s.fleet.kept.shown.contains(if host.is_empty() { s.machine_id() } else { host.clone() }) }
+
+/// A machine told something about its list, or `whole` of it.
+pub fn App.lists_heard(mut s: App, host: str, whole: bool) {
+    let home = if host.is_empty() { s.machine_id() } else { host.clone() }
+    if whole {
+        if !s.fleet.kept.live.contains(home) { s.fleet.kept.live.push(home.clone()) }
+        s.fleet.kept.shown.retain { h => h != home }
+    }
+    if !s.fleet.kept.fresh.contains(home) { s.fleet.kept.fresh.push(move home) }
+}
+
+/// The same, read from what it told.
+pub fn App.lists_told(mut s: App, host: str, v: std.json.Cursor) fails { std.json.Bad } {
+    let kind = v.str_or("kind", "")?
+    if one_of("cursor synchronized", kind) { return }
+    s.talks_told(host, kind, v)?
+    // A second snapshot only adds which repository each project is.
+    s.lists_heard(host, kind == "snapshot" && v.opt_field("resolvedRepositoryIdentityRoots")? is .None)
+}
+
+/// The machines changed: nothing stays of those that are not listed any more, and the copies of new ones are asked for.
+/// `all` is false while one of them may still be missing from the list: then nothing is let go.
+pub fn App.lists_machines(mut s: App, all: bool) {
+    s.fleet.kept.named = all
+    let ids = [m.id.clone() for m in s.machines.list]
+    s.fleet.kept.gone.retain { h => ids.contains(h) }
+    if all { for id in std.mem.replace(mut s.fleet.kept.had, []) { if !ids.contains(id) { s.machine_gone(id) } } }
+    for id in ids { if !s.fleet.kept.had.contains(id) { s.fleet.kept.had.push(id.clone()) } }
+    let here = s.machine_id()
+    // The list of the one in use may have come before its name.
+    if !here.is_empty() {
+        for h in mut s.fleet.kept.live { if h.is_empty() { h = here.clone() } }
+        for h in mut s.fleet.kept.fresh { if h.is_empty() { h = here.clone() } }
+    }
+    // One that was just switched off still has its news.
+    let off = [m.id.clone() for m in s.machines.list if m.off]
+    for id in off { if s.fleet.kept.fresh.contains(id) { s.list_write(id) } }
+    let on = [m.id.clone() for m in s.machines.list if !m.off]
+    s.fleet.kept.live.retain { h => h.is_empty() || on.contains(h) }
+    s.fleet.kept.fresh.retain { h => h.is_empty() || on.contains(h) }
+    s.fleet.kept.asked.retain { h => on.contains(h) }
+    s.fleet.kept.shown.retain { h => on.contains(h) }
+    s.conf_seek()
+    s.answers_machines(all)
+    if !s.fleet.kept.ready { return }
+    if all { s.dom.tell('J', "lists-only", std.text.join(ids, "\n")) }
+    for id in on {
+        if s.fleet.kept.live.contains(id) || s.fleet.kept.asked.contains(id) { continue }
+        s.fleet.kept.asked.push(id.clone())
+        s.dom.tell('J', "list-read", id)
+    }
+}
+
+/// A machine was removed: nothing of its list, threads and answers stays.
+pub fn App.list_forget(mut s: App, home: str) {
+    s.fleet.kept.live.retain { h => h != home }
+    s.fleet.kept.fresh.retain { h => h != home }
+    s.fleet.kept.shown.retain { h => h != home }
+    s.fleet.kept.asked.retain { h => h != home }
+    s.dom.tell('J', "list-drop", home)
+    s.talks_forget(home)
+    s.answers_forget(home)
+}
+
+/// Once a second. Writing waits for a moment in which the page does nothing.
+pub fn App.lists_tick(mut s: App) {
+    s.talks_tick()
+    if s.fleet.kept.ready { s.conf_tick() }
+    if !s.fleet.kept.ready || s.fleet.kept.due || s.fleet.kept.fresh.is_empty() || s.now - s.fleet.kept.since < LISTS_FIRST { return }
+    if !(s.fleet.kept.fresh.any { h => s.list_rests(h) }) { return }
+    s.fleet.kept.due = true
+    s.dom.tell('J', "lists-due", "")
+}
+
+priv fn App.list_rests(s: App, home: str) -> bool { !home.is_empty() && s.now - (s.fleet.kept.wrote.lookup(home) ?? 0) >= LISTS_REST }
+
+/// True when the event was about the copies.
+pub fn App.lists_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menus-lists" => { s.fleet.kept.ready = true; s.fleet.kept.since = s.now; let all = s.fleet.kept.named; s.lists_machines(all) },
+        // `all` when the page goes away.
+        "menus-lists-write" => { s.fleet.kept.due = false; for home in s.fleet.kept.fresh.clone() { if id == "all" || s.list_rests(home) { s.list_write(home) } } },
+        "menus-list-had" => s.list_take(id, value),
+        _ => return s.talks_event(name, id, value) || s.answers_event(name, id, value),
+    }
+    true
+}
+
+priv fn App.list_write(mut s: App, home: str) {
+    if s.fleet.kept.gone.contains(home) { return }
+    let said = s.list_said(home)
+    if said.is_empty() { return }
+    s.fleet.kept.fresh.retain { h => h != home }
+    s.fleet.kept.wrote.insert(home.clone(), s.now)
+    s.dom.tell('J', "list-put", "$home\n$said")
+}
+
+/// The list of a machine as it said it last, without what waits for it. Empty for one that is not listed or said nothing.
+pub fn App.list_said(s: App, home: str) -> str {
+    if !s.fleet.kept.live.contains(home) || !(s.machines.list.any { m => m.id == home }) { return "" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"v\":$LISTS_FORM,\"host\":${quote(home)},\"projects\":[")
+    let n = 0u64
+    if home == s.machine_id() {
+        for p in s.projects { if p.host.is_empty() { kept_next(mut b, mut n); b.push_str(p.raw) } }
+        b.push_str("],\"threads\":[")
+        n = 0
+        for t in s.threads { if t.host.is_empty() { kept_next(mut b, mut n); if t.facts.before.is_empty() { kept_thread(mut b, t) } else { let bare = t.clone(); bare.triage_lift(); kept_thread(mut b, bare) } } }
+    } else {
+        let k = s.link_of(home)
+        if k == std.u64.MAX { return "" }
+        for p in s.fleet.links[k].projects { kept_next(mut b, mut n); b.push_str(p.raw) }
+        b.push_str("],\"threads\":[")
+        n = 0
+        for t in s.fleet.links[k].threads { kept_next(mut b, mut n); kept_thread(mut b, t) }
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+/// A comma before each row but the first.
+priv fn kept_next(mut b: std.bytes.Bytes, mut n: u64) { if n > 0 { b.push_str(",") }; n += 1 }
+priv fn kept_text(mut b: std.bytes.Bytes, name: str, v: str) { if !v.is_empty() { b.push_str(",\"$name\":${quote(v)}") } }
+priv fn kept_raw(mut b: std.bytes.Bytes, name: str, v: str) { if !v.is_empty() { b.push_str(",\"$name\":$v") } }
+priv fn kept_time(mut b: std.bytes.Bytes, name: str, at: i64) { if at != 0 { b.push_str(",\"$name\":\"${iso(at)}\"") } }
+priv fn kept_yes(mut b: std.bytes.Bytes, name: str, on: bool) { if on { b.push_str(",\"$name\":true") } }
+/// Where a thread came from, as its machine and its id.
+priv fn kept_far(place: str) -> str { let i = place.find("\t") ?? return ""; "{\"environmentId\":${quote(place[0..i])},\"threadId\":${quote(place[i + 1..place.len()])}}" }
+
+/// A thread with the names its machine uses, and only what `Thread.read` takes from them.
+pub fn kept_thread(mut b: std.bytes.Bytes, t: Thread) {
+    b.push_str("{\"id\":${quote(t.id)}")
+    for (name, v) in [("projectId", t.project.clone()), ("title", t.title.clone()), ("creationSource", t.maker.clone()), ("providerInstanceId", t.agent.clone()), ("runtimeMode", t.access.clone()), ("interactionMode", if t.facts.planning { "plan" } else { "" }), ("branch", t.branch.clone()), ("worktreePath", t.worktree.clone()), ("status", t.status.clone()), ("pinOrderKey", t.pin_key.clone()), ("activeOrderKey", t.active_key.clone()), ("settledOverride", if t.settled { "settled" } else if t.facts.ruled == "settled" { "" } else { t.facts.ruled.clone() }), ("activeRunId", t.run.clone()), ("latestRunId", t.woe.latest.clone()), ("lastError", t.woe.error.clone()), ("lastErrorClass", t.woe.class.clone()), ("lastErrorCode", t.woe.code.clone()), ("usageLimitResetAt", t.woe.reset.clone())] { kept_text(mut b, name, v) }
+    let some = if t.updated > 0 { t.updated } else { 1 }
+    for (name, at) in [("createdAt", t.created), ("updatedAt", t.updated), ("unsettledAt", t.unsettled), ("activeOrderAt", t.moved), ("settledAt", t.settled_at), ("snoozedUntil", t.snoozed_until), ("snoozedAt", t.facts.snoozed_at), ("lastResultAt", t.facts.result_at), ("lastVisitedAt", t.visited), ("pinnedAt", if !t.pinned { 0 } else if t.facts.pinned_at != 0 { t.facts.pinned_at } else { some }), ("archivedAt", if t.archived { some } else { 0 }), ("autoSettleDisabledAt", if t.stays { some } else { 0 }), ("latestRunRequestedAt", t.asked), ("latestRunStartedAt", t.started), ("latestRunCompletedAt", t.finished), ("latestUserMessageAt", t.said)] { kept_time(mut b, name, at) }
+    for (name, on) in [("latestRunQuiet", t.facts.quiet), ("latestRunPermissionDenied", t.facts.denied), ("blockedOnThreadWait", t.waits), ("hasActionableProposedPlan", t.plan)] { kept_yes(mut b, name, on) }
+    for (name, raw) in [("delegatedFrom", t.woe.from.clone()), ("linkOrigin", t.woe.origin.clone()), ("handoff", t.woe.handoff.clone()), ("limitRecovery", t.woe.recovery.clone()), ("providerInstanceHistory", t.woe.agents.clone()), ("pendingBackgroundTasks", t.pending.clone()), ("goal", t.goal.clone()), ("movedFrom", kept_far(t.facts.moved)), ("titleRegeneration", if t.titling { "{}" } else { "" })] { kept_raw(mut b, name, raw) }
+    kept_raw(mut b, "modelSelection", if !t.selection.is_empty() || t.model.is_empty() { t.selection.clone() } else { "{\"instanceId\":${quote(t.agent)},\"model\":${quote(t.model)}}" })
+    if !t.relation.is_empty() || !t.parent.is_empty() { b.push_str(",\"lineage\":{\"relationshipToParent\":${quote(t.relation)},\"parentThreadId\":${quote(t.parent)},\"sideChat\":${yes(t.relation == "side")}}") }
+    // No run at work is something else than a server that does not say.
+    if t.facts.ran == "-" { b.push_str(",\"activityRunStatus\":null") } else { kept_text(mut b, "activityRunStatus", t.facts.ran) }
+    if t.facts.dated { b.push_str(",\"activityRunStartedAt\":${if t.facts.ran_at == 0 { "null" } else { quote(iso(t.facts.ran_at)) }}") }
+    if t.wrote < 0 { b.push_str(",\"latestUserAuthoredMessageAt\":null") } else { kept_time(mut b, "latestUserAuthoredMessageAt", t.wrote) }
+    if !t.request.is_empty() { b.push_str(",\"pendingRuntimeRequest\":{\"id\":${quote(t.word.ask)},\"kind\":${quote(t.request)},\"createdAt\":${quote(if t.word.asked == 0 { "" } else { iso(t.word.asked) })},\"userOnly\":${yes(t.facts.only)}}") }
+    if t.guests != 0 { b.push_str(",\"pendingGuestMessageCount\":${t.guests}") }
+    if t.word.count != 0 { b.push_str(",\"itemCount\":${t.word.count}") }
+    if !t.word.said.is_empty() { b.push_str(",\"latestVisibleMessage\":{\"text\":${quote(t.word.said)}}") }
+    let again = t.retitled.split("\t")
+    if again.len() >= 3 { b.push_str(",\"lastTitleRegeneration\":{\"requestId\":${quote(again[0])},\"status\":${quote(again[1])},\"message\":${quote(after_prefix(t.retitled, "${again[0]}\t${again[1]}\t"))}}") }
+    if t.looked != 0 || t.opened != 0 || !t.picks.is_empty() {
+        let picks = std.text.join(["{\"query\":${quote(p.query)},\"at\":${p.at}}" for p in t.picks], ",")
+        b.push_str(",\"opens\":{\"openedAt\":${t.looked},\"score\":${t.opens},\"scoredAt\":${t.opened},\"picks\":[$picks]}")
+    }
+    if !t.group.is_empty() {
+        let i: view Icon = t.group_icon
+        let icon = if i.kind.is_empty() { "null" } else { "{\"kind\":${quote(i.kind)},\"${if i.kind == "emoji" { "emoji" } else if i.kind == "monogram" { "text" } else { "name" }}\":${quote(i.name)},\"color\":${quote(i.color)}}" }
+        b.push_str(",\"group\":{\"id\":${quote(t.group)},\"name\":${quote(t.group_name)},\"icon\":$icon}")
+    }
+    b.push_str("}")
+}
+
+/// What was kept of machine `home`. Nothing when it is in another form or of another machine.
+priv fn kept_read(home: str, raw: str) -> Option<(Vec<Project>, Vec<Thread>)> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    if c.i64_or("v", 0)? != LISTS_FORM || c.str_or("host", "")? != home { return .None }
+    let projects: Vec<Project> = []
+    let threads: Vec<Thread> = []
+    let all = c.field("projects")?
+    while all.next_elem()? is .Some(p) { projects.push(read_project(p)?) }
+    let rows = c.field("threads")?
+    while rows.next_elem()? is .Some(r) { let t = Thread { id: r.str_or("id", "")?, ..Thread.default() }; t.read(r)?; threads.push(move t) }
+    .Some((projects, threads))
+}
+
+/// The copy of a machine was read. It counts only until the machine said its list itself, and what waits for the machine is shown on top of it.
+priv fn App.list_take(mut s: App, home: str, raw: str) {
+    if s.fleet.kept.live.contains(home) || s.list_kept(home) || !(s.machines.list.any { m => m.id == home && !m.off }) { return }
+    let got = try { kept_read(home, raw)? } catch { std.json.Bad { .. } => .None }
+    let .Some(both) = got else { s.dom.tell('J', "list-drop", home); return }
+    let (projects, threads) = both
+    s.fleet.kept.shown.push(home.clone())
+    s.list_old = true
+    s.fleet.kept.talks.all = true
+    if home != s.machine_id() {
+        // It may not have been tried yet.
+        if s.link_of(home) == std.u64.MAX { let name = s.machine_name(home); s.fleet.links.push(Tether.new(home, name)) }
+        let k = s.link_of(home)
+        s.fleet.links[k].projects = move projects
+        s.fleet.links[k].threads = move threads
+        s.far_shown(k)
+        return
+    }
+    // The threads of the machine in use stand for those of the same id elsewhere.
+    let ids: Set<str> = Set.new()
+    for p in projects { ids.insert(p.id.clone()) }
+    for t in threads { ids.insert(t.id.clone()) }
+    s.projects.retain { p => !ids.contains(p.id) }
+    s.threads.retain { t => !ids.contains(t.id) }
+    for p in projects { s.work_home_of(p); s.projects.push(p.clone()) }
+    for t in threads { s.threads.push(t.clone()) }
+    s.triage_all()
+}

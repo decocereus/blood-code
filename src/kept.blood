@@ -5,7 +5,8 @@ namespace blood_code
 
 /// `id` is what `kept_key` says. `seq` is the server's number of the last thing in it: 0 when the server gives none, -1 when it cannot be gone on from.
 /// `tail` names the message whose text is still growing at the end of `said`: that entry has no end yet.
-pub struct KeptThread { id: str, said: Vec<str>, size: u64, seq: i64, tail: str, log: str }
+/// `wrote` is how long it was when this device wrote it down, at `wrote_at`, and `wide` says that its older part was opened: src/side_talks.blood.
+pub struct KeptThread { id: str, said: Vec<str>, size: u64, seq: i64, tail: str, log: str, wide: bool, wrote: u64, wrote_at: i64 }
 
 /// What the page holds of the open thread. It counts only while `sub` is the stream the page follows.
 /// `base` is what it began from, and `seq` how far it was heard, numbered as in `KeptThread`.
@@ -21,7 +22,8 @@ pub struct Warm {
 }
 
 const KEPT_MOST: u64 = 8
-const KEPT_ROOM: u64 = 3000000
+/// T3 Code keeps no thread that is longer.
+pub const KEPT_ROOM: u64 = 4194304
 /// How long a server may take to say what was missed before the whole thread is asked for.
 const WARM_WAIT: i64 = 10000
 /// How long a place in the thread is waited for while the thread catches up.
@@ -31,7 +33,7 @@ priv const KEPT_LINKED: str = "linked\t"
 
 /// What the open thread is kept under: its machine and its id. Empty when the machine has not said which one it is and there are others:
 /// two of them can use the same id.
-priv fn App.kept_key(s: App) -> str {
+pub fn App.kept_key(s: App) -> str {
     if s.open.is_empty() || (s.box_env_here().is_empty() && (s.machines.list.len() > 1 || !s.fleet.links.is_empty())) { return "" }
     if s.lk_on() { "$KEPT_LINKED${s.open_box_key()}" } else { s.open_box_key() }
 }
@@ -43,7 +45,7 @@ priv fn App.kept_at(s: App, key: str) -> u64 {
 }
 
 /// Whether `warm` is about what the page shows now. A machine can say late which one it is; its stream goes on, so what is kept gets the new name.
-priv fn App.warm_on(mut s: App) -> bool {
+pub fn App.warm_on(mut s: App) -> bool {
     if s.warm.key.is_empty() || s.warm.sub != s.sub || s.warm.open != s.open { return false }
     let key = s.kept_key()
     if key == s.warm.key { return true }
@@ -71,12 +73,12 @@ pub fn App.kept_hear(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     if (kind != "event" && kind != "text-delta") || (kind == "event" && starts_over(v.field("event")?)?) { s.warm.seq = -1 }
     else if s.warm.seq > 0 { s.warm.seq = if n <= 0 { -1 } else if n > s.warm.seq { n } else { s.warm.seq } }
     let at = s.kept_at(s.warm.key)
-    if at == std.u64.MAX { return }
+    if at == std.u64.MAX { s.talks_more(); return }
     let seq = s.warm.seq
     s.connect.kept[at].seq = seq
     if kind == "text-delta" { s.connect.kept[at].grow(v)? } else { s.connect.kept[at].add(std.text.from_utf8_lossy(v.raw()?)) }
     // Too much to hold: better none of it than half.
-    if s.connect.kept[at].size > KEPT_ROOM { let key = s.warm.key.clone(); s.connect.kept.retain { k => k.id != key } }
+    if s.connect.kept[at].size > KEPT_ROOM { let key = s.warm.key.clone(); s.connect.kept.retain { k => k.id != key }; s.talks_large(key) }
 }
 
 /// The thread told whole takes the place of all that was kept of it.
@@ -84,13 +86,34 @@ priv fn App.kept_new(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
     let key = s.kept_key()
     let seq = v.i64_or("snapshotSequence", 0)?
     s.warm = Warm { key: key.clone(), open: s.open.clone(), sub: s.sub, base: seq, seq, missed: false, since: s.now, live: true, log: v.str_or("eventLogId", "")?, whole: true }
+    let was = s.kept_at(key)
+    let wrote_at: i64 = if was == std.u64.MAX { 0 } else { s.connect.kept[was].wrote_at }
     s.connect.kept.retain { k => k.id != key }
     let raw: str = std.text.from_utf8_lossy(v.raw()?)
-    if key.is_empty() || raw.len() > KEPT_ROOM { return }
-    if s.connect.kept.len() >= KEPT_MOST { let first = s.connect.kept[0].id.clone(); s.connect.kept.retain { k => k.id != first } }
+    if key.is_empty() { return }
+    if raw.len() > KEPT_ROOM { s.talks_drop(key); return }
     let size = raw.len()
-    s.connect.kept.push(KeptThread { id: key, said: [raw], size, seq, tail: "", log: s.warm.log.clone() })
+    s.kept_push(KeptThread { id: key, said: [raw], size, seq, tail: "", log: s.warm.log.clone(), wide: false, wrote: 0, wrote_at })
 }
+
+pub fn App.kept_push(mut s: App, k: KeptThread) {
+    if s.connect.kept.len() >= KEPT_MOST { let first = s.connect.kept[0].id.clone(); s.connect.kept.retain { k => k.id != first } }
+    s.connect.kept.push(k.clone())
+}
+
+pub fn App.kept_any(s: App, key: str) -> bool { s.kept_at(key) != std.u64.MAX }
+
+/// A newer read of a thread that is not open takes the place of what is kept of it, except when its older part was opened.
+pub fn App.kept_newer(mut s: App, k: KeptThread) {
+    let at = s.kept_at(k.id)
+    if at == std.u64.MAX || s.connect.kept[at].wide { return }
+    let was: view KeptThread = s.connect.kept[at]
+    if was.seq >= k.seq && (was.log.is_empty() || k.log.is_empty() || was.log == k.log) { return }
+    s.connect.kept[at] = k.clone()
+}
+
+/// The older part of the open thread is here.
+pub fn App.kept_wide(mut s: App) { let at = s.kept_at(s.warm.key); if at != std.u64.MAX { s.connect.kept[at].wide = true } }
 
 /// Events after which only the whole thread says what is left of it.
 priv fn starts_over(e: std.json.Cursor) -> bool fails { std.json.Bad } {
@@ -144,7 +167,9 @@ pub fn App.kept_back(mut s: App) -> bool {
     let whole = true
     for raw in k.said { if !(try { s.on_thread(std.json.Cursor.new(raw))?; true } catch { std.json.Bad { .. } => false }) { whole = false } }
     s.connect.replays = false
-    if !whole { k.seq = -1 }
+    // A helper can end without a word about it in what was missed, so then the whole thread is asked for.
+    if !whole || s.panel.helpers.all.any({ h => agent_busy(h.status) }) { k.seq = -1 }
+    k.wide = false
     s.warm = Warm { key, open: s.open.clone(), sub: s.sub, base: k.seq, seq: k.seq, missed: false, since: s.now, live: false, log: k.log.clone(), whole: false }
     s.connect.kept.push(move k)
     // Its messages are here: from now on they catch up. One without any still loads, as far as the reader can tell.
@@ -158,14 +183,17 @@ pub fn App.kept_draw(mut s: App) { s.render(); s.dom.tell('B', "", "") }
 /// Shows the open thread as it was read last, when its machine is away and nothing of it is here.
 pub fn App.kept_show(mut s: App) { if s.lost && s.kept_back() { s.kept_draw() } }
 
+/// The server says when all of it is here, and which log its numbers are from: what is kept is gone on from only with that.
+priv const WARM_END: str = ",\"requestCompletionMarker\":true"
+
 /// The open thread is about to be followed anew. What asks for no more than was missed since, when the page holds the rest.
 pub fn App.warm_ask(mut s: App) -> str {
-    if !s.warm_on() || s.talk.thread != s.open { s.warm = Warm.default(); return "" }
+    if !s.warm_on() || s.talk.thread != s.open { s.warm = Warm.default(); return WARM_END }
     s.warm.live = false
     s.warm.whole = false
     s.warm.missed = false
     s.warm.since = s.now
-    if s.warm.seq <= 0 { return "" }
+    if s.warm.seq <= 0 { return WARM_END }
     s.warm.base = s.warm.seq
     if s.lk_on() { return "" }
     s.warm.missed = true
@@ -195,7 +223,7 @@ pub fn App.warm_tick(mut s: App) {
 pub fn App.warm_told(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
     if s.connect.replays { return false }
     let kind = v.str_or("kind", "")?
-    if kind == "synchronized" { s.warm.live = true; s.warm.whole = true; let log = v.str_or("eventLogId", "")?; if !log.is_empty() { s.warm.log = log.clone(); let at = s.kept_at(s.warm.key); if at != std.u64.MAX { s.connect.kept[at].log = log } }; s.warm_sent()?; return true }
+    if kind == "synchronized" { s.warm.live = true; s.warm.whole = true; let log = v.str_or("eventLogId", "")?; if !log.is_empty() { s.warm.log = log.clone(); let at = s.kept_at(s.warm.key); if at != std.u64.MAX && s.connect.kept[at].log != log { s.connect.kept[at].log = log; s.connect.kept[at].wrote = 0 } }; s.warm_sent()?; return true }
     if !s.warm_on() { return false }
     s.warm.live = true
     // A stream can begin with something the page began from.
@@ -209,6 +237,8 @@ pub fn App.warm_told(mut s: App, v: std.json.Cursor) -> bool fails { std.json.Ba
 
 /// Whether a thread told whole is the one the page holds: heard just as far, or word for word the same where nothing is numbered.
 priv fn App.warm_same(s: App, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    // The server did not go on from there, so the number is not its own, whatever it is.
+    if s.warm.missed { return false }
     let n = v.i64_or("snapshotSequence", 0)?
     if n > 0 || s.warm.seq != 0 { return n > 0 && n == s.warm.seq }
     let at = s.kept_at(s.warm.key)

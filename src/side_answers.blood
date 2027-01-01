@@ -1,0 +1,372 @@
+/// The last answers about pull requests, issues and usage, kept on this device, so they stand on the page at once after a reload and while their machine is away.
+/// A kept answer only fills what is empty: the question stays open, the page says that it is being read, and the live answer takes its place. Nothing that waits for
+/// a live answer, such as the merge of one layer, takes a kept one for it. The device's part is shell/side_kept.js.
+/// Upstream: connection/storage.ts, state/queryPersistence.ts, state/runtime.ts, state/pullRequests.ts, state/issues.ts, state/server.ts
+namespace blood_code
+
+/// A question that is on its way: the machine, empty for the one in use, and what it is asked, empty once two that differ go by one name.
+/// `seeks` while its copy is looked for, `away` when its machine cannot be asked, and `over` once it was refused.
+priv struct AnswerAsk { host: str, what: str, seeks: bool, away: bool, over: bool }
+
+/// `has` is what is kept: when it was written and its size, by machine and question. `open` are the questions on their way, by the name their answer comes with,
+/// `old` those of them whose copy is on the page, and `far` the machines that are away and have a list on it, and `left` those a pull request was read from while they were. `wrote` counts the rows and bytes of a machine since it was last tidied.
+pub struct AnswersKept { known: bool, has: Map<str, (i64, u64)>, open: Map<str, AnswerAsk>, old: Set<str>, far: Vec<str>, left: Vec<str>, wrote: Map<str, (u64, u64)> }
+
+pub fn AnswersKept.new() -> AnswersKept { AnswersKept { known: false, has: Map.new(), open: Map.new(), old: Set.new(), far: [], left: [], wrote: Map.new() } }
+
+// T3 Code's limits for each machine. It tidies once so much was written, and then makes room for as much.
+priv const ANSWERS_ROWS: u64 = 256
+priv const ANSWERS_ROOM: u64 = 33554432
+priv const ANSWERS_MORE_ROWS: u64 = 32
+priv const ANSWERS_MORE: u64 = 1048576
+priv const ANSWER_ROOM: u64 = 4194304
+priv const ANSWERS_AGE: i64 = 2592000000
+/// Another number means another form: what was kept in it is let go.
+priv const ANSWERS_FORM: i64 = 1
+/// The form of a usage summary that is understood here.
+pub const USE_FORM: str = "6"
+
+/// What may be kept, by the name its answer comes with. Not the details of an issue, what a filter offers, files and comments, and nothing an action waits for.
+priv const ANSWER_KINDS: str = "work:pulls:list: work:tickets:list: work:one:detail: work:one:doings: work:one:checks: work:one:linked: work:one:parts: work:one:guide: work:one:viewed: work:one:early: work:one:early-checks: work:stack:look: work:follow:card: work:look: menus:branched: use: diff:"
+
+priv fn answer_kind(kind: str) -> str { for k in ANSWER_KINDS.split(" ") { if kind.starts_with(k) { return k.clone() } }; "" }
+
+/// What a question is kept under. One about a single pull request goes by its name, so that it is the same wherever it was asked.
+priv fn answer_what(kind: str, method: str, payload: str) -> str {
+    let k = answer_kind(kind)
+    if k.starts_with("work:one:") { return "$method\t${far_name(payload, "projectId")} ${after_prefix(kind, k)}" }
+    "$method\t${payload.replace(",\"refresh\":true", "")}"
+}
+
+priv fn App.answers_home(s: App, host: str) -> str { if host.is_empty() { s.machine_id() } else { host.clone() } }
+
+/// Whether something of this machine may be kept: it is listed and on.
+pub fn App.kept_mine(s: App, home: str) -> bool { !home.is_empty() && !s.fleet.kept.gone.contains(home) && s.machines.list.any { m => m.id == home && !m.off } }
+
+priv fn App.answer_far(s: App, host: str) -> bool { if host.is_empty() { s.lost || s.shell == 0 } else { !s.seat_up(host) } }
+
+// Asking
+
+/// Something was asked. With nothing of it on the page, its copy is looked for.
+pub fn App.answer_asked(mut s: App, host: str, kind: str, method: str, payload: str) {
+    if answer_kind(kind).is_empty() { return }
+    let a = AnswerAsk { host: host.clone(), what: answer_what(kind, method, payload), seeks: false, away: false, over: false }
+    if s.fleet.kept.answers.open.lookup(kind) is .Some(was) { if was.what != a.what || was.host != a.host { a.what = "" } else { a.seeks = was.seeks } }
+    s.fleet.kept.answers.open.insert(kind.clone(), a)
+    s.answer_seek(kind)
+}
+
+priv fn App.answer_seek(mut s: App, kind: str) {
+    let .Some(a) = s.fleet.kept.answers.open.lookup(kind) else { return }
+    let key = "${s.answers_home(a.host)}\t${a.what}"
+    if a.what.is_empty() || a.seeks || !s.kept_mine(s.answers_home(a.host)) || (s.fleet.kept.answers.known && !s.fleet.kept.answers.has.contains(key)) || !s.answer_blank(kind) { return }
+    a.seeks = true
+    s.fleet.kept.answers.open.insert(kind.clone(), a)
+    s.dom.tell('J', "rows-read", "answers\n$key")
+}
+
+/// The same for a machine that is away. True when it has a copy, which is then all there is to say.
+pub fn App.answer_away(mut s: App, host: str, kind: str, method: str, payload: str) -> bool {
+    if answer_kind(kind).is_empty() || !s.fleet.kept.answers.has.contains("$host\t${answer_what(kind, method, payload)}") { return false }
+    s.answer_asked(host, kind, method, payload)
+    let .Some(a) = s.fleet.kept.answers.open.lookup(kind) else { return false }
+    if !a.seeks { let _ = s.fleet.kept.answers.open.remove(kind); return !s.answer_blank(kind) }
+    a.away = true
+    s.fleet.kept.answers.open.insert(kind.clone(), a)
+    true
+}
+
+/// The lists that machines which are away have a copy of, as the machine and what it was asked. Which of its projects it was asked for, under `names`, is no part of `what`.
+pub fn App.answers_lists(s: App, method: str, what: str, names: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lead = some_of(what, 0, what.len().wrapping_sub(1))
+    for m in s.machines.list {
+        if m.off || m.on || s.seat_up(m.id) { continue }
+        let newest: i64 = -1
+        let found = ""
+        for (key, row) in s.fleet.kept.answers.has.entries() {
+            let rest = after_prefix(key, "${m.id}\t$method\t$lead")
+            if row.0 > newest && (rest == "}" || (rest.starts_with(",\"$names\":") && !rest.contains("\"cursors\":"))) { newest = row.0; found = "$lead$rest" }
+        }
+        if !found.is_empty() { out.push((m.id.clone(), found)) }
+    }
+    out
+}
+
+/// Lists of machines that are away are put on the page: the rows say whose they are, until the machine is back.
+pub fn App.answers_far(mut s: App, lists: Vec<(str, str)>) { for (host, _) in lists { if !s.fleet.kept.answers.far.contains(host) { s.fleet.kept.answers.far.push(host.clone()) } } }
+
+// Keeping
+
+/// A live answer came. What was asked under another name meanwhile is not kept: nobody can say which of the two it answers.
+pub fn App.answer_live(mut s: App, kind: str, raw: str) {
+    let .Some(a) = s.fleet.kept.answers.open.lookup(kind) else { return }
+    let _ = s.fleet.kept.answers.open.remove(kind)
+    if s.fleet.kept.answers.old.contains(kind) {
+        let _ = s.fleet.kept.answers.old.remove(kind)
+        // The way to merge that an old answer named is asked for again, unless another was chosen.
+        if kind.starts_with("work:one:detail:") && s.one_mine(kind) { if s.pages.work.one.d is .Some(d) { if s.pages.work.one.method == s.way_for(d, "") { s.pages.work.one.method = "" } } }
+    }
+    if a.what.is_empty() { return }
+    let home = s.answers_home(a.host)
+    // A list that was cut short where a host failed is whole again with the next answer, and is never read on from an old place.
+    s.answer_keep(home, a.what, if kind.starts_with("work:tickets:") { json_put(json_put(raw, "errors", "[]"), "nextCursors", "{}") } else { raw.clone() })
+}
+
+pub fn App.answer_keep(mut s: App, home: str, what: str, raw: str) {
+    if !s.kept_mine(home) { return }
+    let key = "$home\t$what"
+    if raw.len() > ANSWER_ROOM { s.answer_drop(key); return }
+    s.fleet.kept.answers.has.insert(key.clone(), (s.now, raw.len()))
+    s.dom.tell('J', "row-put", "answers\n$key\n$ANSWERS_FORM ${s.now} ${raw.len()}\n$raw")
+    let (rows, size) = s.fleet.kept.answers.wrote.lookup(home) ?? (0, 0)
+    rows += 1
+    size += raw.len()
+    if rows >= ANSWERS_MORE_ROWS || size >= ANSWERS_MORE { s.answers_tidy(home); rows = 0; size = 0 }
+    s.fleet.kept.answers.wrote.insert(home.clone(), (rows, size))
+}
+
+priv fn App.answer_drop(mut s: App, key: str) { let _ = s.fleet.kept.answers.has.remove(key); s.dom.tell('J', "row-drop", "answers\n$key") }
+
+/// The oldest go first, with room for what is written until the next time.
+pub fn App.answers_tidy(mut s: App, home: str) {
+    let rows: Vec<(i64, str, u64)> = [(row.0, key.clone(), row.1) for (key, row) in s.fleet.kept.answers.has.entries() if key.starts_with("$home\t")]
+    rows.sort_by { a, b => b.0.cmp(a.0) }
+    let size: u64 = 0
+    for i in 0..rows.len() {
+        size += rows[i].2
+        if i >= ANSWERS_ROWS - ANSWERS_MORE_ROWS || size > ANSWERS_ROOM - ANSWERS_MORE || rows[i].0 < s.now - ANSWERS_AGE { let key = rows[i].1.clone(); s.answer_drop(key) }
+    }
+}
+
+/// A question ended without a value: with nothing to say, or refused.
+pub fn App.answer_ended(mut s: App, kind: str, failed: bool) {
+    if !failed { s.answer_live(kind, "null"); return }
+    let .Some(a) = s.fleet.kept.answers.open.lookup(kind) else { return }
+    if !a.seeks { let _ = s.fleet.kept.answers.open.remove(kind); return }
+    a.over = true
+    s.fleet.kept.answers.open.insert(kind.clone(), a)
+}
+
+/// The lines of changes of pull requests, each on its own.
+pub fn App.answers_stats(mut s: App, key: str, raw: str) {
+    let .Some(e) = s.pages.work.pulls.find(key) else { return }
+    let home = s.answers_home(e.seat.clone() ?? "")
+    s.answer_keep(home, "pullRequests.listStats\t${e.projectId} $key", raw)
+}
+
+/// Looks for those of rows whose host left them out.
+pub fn App.answers_sizes(mut s: App, keys: Vec<str>) {
+    let out = ""
+    for k in keys {
+        let .Some(e) = s.pages.work.pulls.find(k) else { continue }
+        let key = "${s.answers_home(e.seat.clone() ?? "")}\tpullRequests.listStats\t${e.projectId} $k"
+        if s.fleet.kept.answers.has.contains(key) { out.push("\n$key") }
+    }
+    if !out.is_empty() { s.dom.tell('J', "rows-read", "answers$out") }
+}
+
+// Copies
+
+/// True when the event was about the rows of this device.
+pub fn App.answers_event(mut s: App, name: str, id: str, value: str) -> bool {
+    match name {
+        "menus-rows" => s.answers_known(value),
+        "menus-rows-had" => { for (_, row) in json_each(value) { let (key, about, raw) = (json_text(row, "key"), json_text(row, "about"), json_text(row, "raw")); if id == "confs" { s.conf_had(key, about, raw) } else { s.answer_had(key, about, raw) } }; if id == "confs" { s.conf_back() } },
+        _ => return false,
+    }
+    true
+}
+
+/// What the device has: a row for each, with its form, time, size and name.
+priv fn App.answers_known(mut s: App, value: str) {
+    s.fleet.kept.answers.known = true
+    let homes: Vec<str> = []
+    for l in value.split("\n") {
+        let cut = l.find("\t") ?? continue
+        let key = l[cut + 1..l.len()].clone()
+        let head = l[0..cut].clone()
+        let about = [n.parse_i64() ?? 0 for n in head.split(" ")]
+        if about.len() != 3 || about[0] != ANSWERS_FORM { s.answer_drop(key); continue }
+        if !s.fleet.kept.answers.has.contains(key) { s.fleet.kept.answers.has.insert(key.clone(), (about[1], std.num.max(about[2], 0).to_u64())) }
+        let home = key[0..key.find("\t") ?? 0].clone()
+        if !homes.contains(home) { homes.push(home) }
+    }
+    for h in homes { s.answers_tidy(h) }
+    s.pages.work.dirty = true
+}
+
+/// A copy was read, or there is none. It counts only while nothing of it is on the page and its answer is still to come.
+priv fn App.answer_had(mut s: App, key: str, about: str, raw: str) {
+    let at = [n.parse_i64() ?? 0 for n in about.split(" ")]
+    let good = at.len() == 3 && at[0] == ANSWERS_FORM && at[1] >= s.now - ANSWERS_AGE && json_whole(raw)
+    if about.is_empty() { let _ = s.fleet.kept.answers.has.remove(key) } else if !good { s.answer_drop(key) }
+    let what = key[(key.find("\t") ?? 0)..key.len()].clone()
+    if what.starts_with("\tpullRequests.listStats\t") {
+        let row = what[(what.find(" ") ?? what.len())..what.len()].trim().clone()
+        if good && !s.pages.work.pulls.stats.contains(row) && json_at(raw, "additions") != "" { s.pages.work.pulls.stats.insert(row, "${json_at(raw, "additions")} ${json_at(raw, "deletions")}"); s.pages.work.dirty = true }
+        return
+    }
+    for (kind, was) in s.fleet.kept.answers.open.entries() {
+        let a = was.clone()
+        if !a.seeks || "${s.answers_home(a.host)}\t${a.what}" != key { continue }
+        a.seeks = false
+        if a.over || a.away { let _ = s.fleet.kept.answers.open.remove(kind) } else { s.fleet.kept.answers.open.insert(kind.clone(), a.clone()) }
+        let shown = false
+        if good && raw != "null" && s.answer_blank(kind) {
+            shown = try { s.answer_show(kind, raw)? } catch { std.json.Bad { .. } => false }
+            if shown { s.fleet.kept.answers.old.insert(kind.clone()) } else { s.answer_drop(key) }
+        }
+        if a.away && !shown { s.pages.work.losses.push(FarLoss { kind: kind.clone(), seat: a.host.clone() }) }
+        else if shown && (a.away || s.answer_far(a.host)) { s.answer_rest(kind) }
+        if a.away && (kind.starts_with("work:one:") || kind.starts_with("diff:")) { s.answers_later(a.host) }
+        s.pages.work.dirty = true
+    }
+}
+
+/// Whether the page has nothing of what this asks for.
+priv fn App.answer_blank(s: App, kind: str) -> bool {
+    let k = answer_kind(kind)
+    let what: str = after_prefix(kind, k)
+    let w: view Work = s.pages.work
+    let here = w.one.key == what
+    match k {
+        "work:pulls:list:" => { let (seat, ask) = seat_split(what); let i = w.pulls.at(ask); if i != std.u64.MAX { for p in w.pulls.asked[i].parts { if p.seat == seat { return p.page.providers.is_empty() && p.page.entries.is_empty() } } }; true },
+        "work:tickets:list:" => { let (seat, ask) = seat_split(what); let i = w.tickets.at(ask); if i != std.u64.MAX { for p in w.tickets.asked[i].parts { if p.seat == seat { return p.page is .None } } }; true },
+        "work:one:detail:" => here && w.one.d is .None,
+        "work:one:doings:" => here && w.one.a is .None,
+        // They belong to the answer they came with: an old one never goes onto a live one.
+        "work:one:checks:" => here && (w.one.d is .None || s.fleet.kept.answers.old.contains("work:one:detail:$what")),
+        "work:one:linked:" => here && !w.one.linked_known,
+        "work:one:viewed:" => here && w.one.code.seen.is_empty(),
+        "work:one:parts:" => !w.parts.contains(what),
+        "work:one:guide:" => { let i = s.tour_find(what); i != std.u64.MAX && !w.tours.all[i].heard && w.tours.all[i].doc is .None },
+        "work:stack:look:" => if s.stacked(what) is .Some(t) { !t.known && t.stack is .None } else { true },
+        "work:follow:card:" => !w.follow.cards.contains(what),
+        "work:look:" => !w.tie_seen.contains(what),
+        "menus:branched:" => !s.menus.branched.looks.contains(what),
+        "use:" => s.use_blank(what),
+        "diff:" => w.one.code.asked == what && w.one.code.files.is_empty() && w.one.code.raw.is_empty(),
+        _ => false,
+    }
+}
+
+/// Puts a copy on the page and leaves the question open. False when it cannot be used.
+priv fn App.answer_show(mut s: App, kind: str, raw: str) -> bool fails { std.json.Bad } {
+    let k = answer_kind(kind)
+    let what: str = after_prefix(kind, k)
+    let v = std.json.Cursor.new(raw)
+    match k {
+        "work:pulls:list:" => {
+            let page = std.json.decode<PullPage>(raw)?
+            let (seat, ask) = seat_split(what)
+            let i = s.pages.work.pulls.at(ask)
+            if i == std.u64.MAX { return true }
+            for e in mut page.entries { e.seat = .Some(seat.clone()) }
+            let cursors = if v.opt_field("nextCursors")? is .Some(c) { std.text.from_utf8_lossy(c.raw()?) } else { "{}" }
+            for p in mut s.pages.work.pulls.asked[i].parts { if p.seat == seat { p.page = page.clone(); p.cursors = cursors.clone() } }
+            s.pages.work.pulls.asked[i].join()
+            for (host, name) in json_each(json_at(raw, "viewers")) { let at = if seat.is_empty() { host.clone() } else { "$seat $host" }; if !s.pages.work.pulls.viewers.contains(at) { s.pages.work.pulls.viewers.insert(at, unquoted(name)) } }
+            // How many lines changed is asked with the live rows.
+            let bare = [e.key() for e in s.pages.work.pulls.asked[i].page.entries if e.size() == 0]
+            s.answers_sizes(bare)
+        },
+        "work:tickets:list:" => {
+            let page = std.json.decode<TicketPage>(raw)?
+            let (seat, ask) = seat_split(what)
+            let i = s.pages.work.tickets.at(ask)
+            if i == std.u64.MAX { return true }
+            // Hidden since.
+            let prefs = s.pages.work.tickets.prefs.clone()
+            page.entries.retain { e => !prefs.hides(e.projectId) }
+            for e in mut page.entries { e.seat = .Some(seat.clone()) }
+            for p in mut s.pages.work.tickets.asked[i].parts { if p.seat == seat { p.page = .Some(page.clone()) } }
+            s.pages.work.tickets.asked[i].join()
+        },
+        "work:one:detail:" => {
+            let d = s.edits_on(what, std.json.decode<Detail>(raw)?)
+            if s.pages.work.one.method.is_empty() { s.pages.work.one.method = s.way_for(d, "") }
+            if d.stacks() && s.stacked(what) is .None { let at = s.pages.work.one.where(); s.stack_ask(what, at) }
+            // Which commit was shown first is for the live answer to say.
+            s.pages.work.one.d = .Some(d)
+        },
+        "work:one:doings:" => s.pages.work.one.a = .Some(std.json.decode<Doings>(raw)?),
+        "work:one:checks:" => if s.pages.work.one.d is .Some(d) { s.pages.work.one.d = .Some(d.checked(v)?) },
+        "work:one:linked:" => s.one_links(v)?,
+        "work:one:viewed:" => s.code_viewed(v)?,
+        "work:one:parts:" => { s.pages.work.parts.insert(what.clone(), raw.clone()); if s.pages.work.peek == "stat $what" || s.pages.work.peek == "pull $what" { s.peek_tell() } },
+        "work:one:guide:" => { let i = s.tour_find(what); let doc = json_at(raw, "guide"); if i != std.u64.MAX && doc.starts_with("{") { s.pages.work.tours.all[i].doc = .Some(std.json.decode<TourDoc>(doc)?) } },
+        // It is not `known`, so nothing merges by it.
+        "work:stack:look:" => { let k = std.json.decode<Stack>(raw)?; for t in mut s.pages.work.stacks { if t.key == what { t.stack = .Some(k.clone()) } } },
+        "work:follow:card:" => { s.pages.work.follow.cards.insert(what.clone(), raw.clone()); if s.pages.work.peek == "link $what" { s.peek_tell() } },
+        "work:look:" => s.pages.work.tie_seen.insert(what.clone(), raw.clone()),
+        "menus:branched:" => s.branch_pull_answer(kind, v)?,
+        "use:" => return s.use_old(what, raw),
+        "diff:" => {
+            let _ = v.opt_field("patch")?
+            s.code_came(what, raw)
+            // While the machine is still asked it is as when it is read again behind what is on the page.
+            let open = s.fleet.kept.answers.open.contains(kind)
+            s.pages.work.one.code.soft = open
+            s.pages.work.one.code.waiting = open
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Nobody can be asked for more than the copy now, so nothing on the page waits.
+priv fn App.answer_rest(mut s: App, kind: str) {
+    let k = answer_kind(kind)
+    let (seat, ask) = seat_split(after_prefix(kind, k))
+    match k {
+        "work:pulls:list:" => { let i = s.pages.work.pulls.at(ask); if i != std.u64.MAX { for p in mut s.pages.work.pulls.asked[i].parts { if p.seat == seat { p.waiting = false } }; s.pages.work.pulls.asked[i].join() } },
+        "work:tickets:list:" => { let i = s.pages.work.tickets.at(ask); if i != std.u64.MAX { for p in mut s.pages.work.tickets.asked[i].parts { if p.seat == seat { p.waiting = false } }; s.pages.work.tickets.asked[i].join() } },
+        "work:one:detail:" => s.pages.work.one.d_busy = false,
+        "work:one:doings:" => s.pages.work.one.a_busy = false,
+        _ => {},
+    }
+}
+
+// Machines
+
+/// The names of the machines are known or changed: what was asked before they were is looked for now, and nothing stays of one that is not listed.
+pub fn App.answers_machines(mut s: App, all: bool) {
+    let ids = [m.id.clone() for m in s.machines.list]
+    if all { s.fleet.kept.answers.has.retain { key, _ => ids.contains(key[0..key.find("\t") ?? 0].clone()) } }
+    for kind in s.fleet.kept.answers.open.keys() { s.answer_seek(kind) }
+}
+
+/// What is in front is read again once this machine is back.
+pub fn App.answers_later(mut s: App, host: str) { if !s.fleet.kept.answers.left.contains(host) { s.fleet.kept.answers.left.push(host.clone()) } }
+
+/// A machine that was away can be asked again: what is in front is read from it. Lists see by themselves that it is back.
+pub fn App.answers_back(mut s: App, host: str) {
+    s.fleet.kept.answers.far.retain { h => h != host }
+    if !s.fleet.kept.answers.left.contains(host) { return }
+    s.fleet.kept.answers.left.retain { h => h != host }
+    if !s.pages.work.one.key.is_empty() && s.one_seat(s.pages.work.one) == host {
+        for t in mut s.pages.work.tours.all { if t.key == s.pages.work.one.key { t.read_bad = "" } }
+        s.one_ask()
+        s.code_soft()
+    }
+}
+
+/// A machine was removed. What it was asked before is not answered any more, here or by it.
+pub fn App.answers_forget(mut s: App, home: str) {
+    let lead = "$home\t"
+    let here = s.machine_id()
+    for (kind, a) in s.fleet.kept.answers.open.entries() { if (if a.host.is_empty() { here == home } else { a.host == home }) { let _ = s.fleet.kept.answers.open.remove(kind); let _ = s.fleet.kept.answers.old.remove(kind) } }
+    s.fleet.kept.answers.left.retain { h => h != home }
+    s.fleet.kept.answers.has.retain { key, _ => !key.starts_with(lead) }
+    s.fleet.kept.answers.far.retain { h => h != home }
+    let _ = s.fleet.kept.answers.wrote.remove(home)
+    s.dom.tell('J', "rows-forget", home)
+}
+
+/// Another machine is the one in use now. Nobody waits any more for what was asked of the one before.
+pub fn App.answers_sit(mut s: App) {
+    // A connection that goes on would bring its answers to a page that reads the same elsewhere by now.
+    for k in 0..s.fleet.links.len() { s.far_quit(k, ANSWER_KINDS.split(" ")) }
+    s.fleet.kept.answers.open = Map.new(); s.fleet.kept.answers.old = Set.new(); s.fleet.kept.answers.far = []; s.fleet.kept.answers.left = []
+}

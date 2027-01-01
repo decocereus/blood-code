@@ -2,7 +2,7 @@
 namespace blood_code
 
 /// A skill or a command of an agent. `scope` is empty for a command.
-pub struct Skill { name: str, label: str, short: str, about: str, scope: str }
+pub struct Skill { name: str, label: str, short: str, about: str, scope: str, path: str }
 
 pub struct Found { path: str, folder: bool }
 
@@ -14,13 +14,16 @@ pub struct Cue { kind: str, find: str, at: u64, cut: str }
 
 pub struct Fill {
     cue: Cue, first: bool, last: bool
+    /// The draft up to the caret when the list last looked.
+    before: str
     /// The word Escape closed the list for.
     off_kind: str, off_at: u64
     /// Where the list stands: the composer's left, top and width, and the window's height, in pixels.
     x: f64, y: f64, w: f64, tall: f64
     /// What agents offer as the server sent it, by "agent" and "agent\nfolder", and what is read of it.
     raw: Map<str, str>, asked: Vec<str>, key: str, skills: Vec<Skill>, orders: Vec<Skill>, scanning: bool, shown: bool
-    files: Vec<Found>, waits: str
+    /// `hunt` is the search that goes on, and `waits` its name.
+    files: Vec<Found>, waits: str, hunt: u64
     /// Records of the threads the draft names, and whether the next message starts without the earlier ones.
     refs: Vec<str>, fresh: bool
     far: Onward
@@ -33,7 +36,7 @@ pub struct Fill {
 pub struct Onward { lead: str, thread: str, split: bool, seek: str, hid: bool }
 
 pub fn Fill.new() -> Fill {
-    Fill { cue: no_cue(), first: false, last: false, off_kind: "", off_at: 0, x: 0.0, y: 0.0, w: 0.0, tall: 0.0, raw: Map.new(), asked: [], key: "", skills: [], orders: [], scanning: false, shown: true, files: [], waits: "", refs: [], fresh: false, far: Onward.default() }
+    Fill { cue: no_cue(), before: "", first: false, last: false, off_kind: "", off_at: 0, x: 0.0, y: 0.0, w: 0.0, tall: 0.0, raw: Map.new(), asked: [], key: "", skills: [], orders: [], scanning: false, shown: true, files: [], waits: "", hunt: 0, refs: [], fresh: false, far: Onward.default() }
 }
 
 pub fn no_cue() -> Cue { Cue { kind: "", find: "", at: 0, cut: "" } }
@@ -73,15 +76,47 @@ priv fn names_price(find: str) -> bool {
     false
 }
 
+/// Punctuation of Chinese, Japanese and Arabic script, after which a word may begin without a space.
+priv fn script_mark(n: u32) -> bool {
+    (n >= 0x3001 && n <= 0x3004) || (n >= 0x3008 && n <= 0x3020) || n == 0x3030 || n == 0x3036 || n == 0x3037 || (n >= 0x303D && n <= 0x303F) || (n >= 0xFF01 && n <= 0xFF0F) || (n >= 0xFF1A && n <= 0xFF20) || (n >= 0xFF3B && n <= 0xFF40) || (n >= 0xFF5B && n <= 0xFF65) || (n >= 0xFFE0 && n <= 0xFFEE) || n == 0x60C || n == 0x61B || n == 0x61F || n == 0x6D4
+}
+
+/// Where the part of a word starts that a list is for: after its last such mark when a sign follows it. A file's name may hold the marks themselves.
+priv fn script_cut(word: str) -> u64 {
+    let at: u64 = 0
+    let file: u64 = 0
+    let skill = std.u64.MAX
+    for c in word.chars() {
+        let n: u32 = c + 0
+        at += if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 }
+        if !script_mark(n) { continue }
+        let next = if at < word.len() { word.byte(at) } else { ' ' }
+        if next == '@' { file = at }
+        skill = if next == '$' || next == ':' { at } else { std.u64.MAX }
+    }
+    if skill != std.u64.MAX { skill } else { file }
+}
+
+/// The name of a skill ends at such a mark.
+priv fn has_mark(t: str) -> bool { for c in t.chars() { if script_mark(c + 0) { return true } }; false }
+
+/// A letter or a digit of any script, `_` or `-`.
+priv fn name_starts(t: str) -> bool {
+    for c in t.chars() { let n: u32 = c + 0; return if n < 0x80 { is_word(t.byte(0)) || n == '-' } else { !script_mark(n) && !(n >= 0x2000 && n <= 0x2BFF) } }
+    false
+}
+
 /// What the word before the caret asks for. `rest` is what follows the caret up to the next space.
 pub fn cue_of(before: str, rest: str) -> Cue {
     let at = before.len()
     while at > 0 && !blank(before.byte(at - 1)) { at -= 1 }
     if at == before.len() { return no_cue() }
     let word = before[at..before.len()].clone()
+    if hash_cue(before) is .Some(c) { return c }
+    // A chip also starts right after a full-width mark, as in `请用，$$review`.
+    if word.byte(0) != '/' { let from = script_cut(word); at += from; word = word[from..word.len()].clone(); if word.is_empty() { return no_cue() } }
     let find = word[whole_at(word, 0).len()..word.len()].clone()
     let mark = word.byte(0)
-    if hash_cue(before) is .Some(c) { return c }
     if mark == '/' {
         let whole = "$find$rest"
         // A second slash makes the word a path.
@@ -90,9 +125,11 @@ pub fn cue_of(before: str, rest: str) -> Cue {
     }
     if mark == '$' {
         // "$$5" and "$$.50" are money.
-        if names_price(find) { return no_cue() }
+        if names_price(find) || has_mark(find) { return no_cue() }
         return Cue { kind: "skill", find: find, at: at, cut: word }
     }
+    // `:review` puts the skill's own words in. A time, a face and `:...` are none: a name follows, or nothing yet.
+    if mark == ':' { return if !has_mark(find) && (find.is_empty() || name_starts(find)) { Cue { kind: "skill", find: find, at: at, cut: word } } else { no_cue() } }
     let open = word.starts_with("(@")
     if mark != '@' && !open { return no_cue() }
     if open { find = word[2..word.len()].clone() }
@@ -238,7 +275,7 @@ priv fn read_offers(raw: str, mut skills: Vec<Skill>, mut orders: Vec<Skill>) fa
             text(k, "scope", mut scope)?
             let path = k.str_or("path", "")?
             if path.contains("/.codex/plugins/") || path.contains("/.agents/plugins/") { scope = "app" }
-            skills.push(Skill { name: name.clone(), label: if label.is_empty() { name } else { label }, short: short, about: about, scope: if scope.is_empty() { "other" } else { scope } })
+            skills.push(Skill { name: name.clone(), label: if label.is_empty() { name } else { label }, short: short, about: about, scope: if scope.is_empty() { "other" } else { scope }, path: path })
         }
     }
     if c.opt_field("orders")? is .Some(list) { let list = list;
@@ -248,7 +285,7 @@ priv fn read_offers(raw: str, mut skills: Vec<Skill>, mut orders: Vec<Skill>) fa
             let about = ""
             text(k, "description", mut about)?
             if about.is_empty() { if k.opt_field("input")? is .Some(i) { if i.kind()? is .Object { text(i, "hint", mut about)? } } }
-            orders.push(Skill { name: name.clone(), label: name, short: "", about: if about.is_empty() { "Run provider command" } else { about }, scope: "" })
+            orders.push(Skill { name: name.clone(), label: name, short: "", about: if about.is_empty() { "Run provider command" } else { about }, scope: "", path: "" })
         }
     }
 }
@@ -300,6 +337,7 @@ priv fn App.fill_caret(mut s: App, id: str, before: str) {
     if s.menus.fill.off_kind == cue.kind && s.menus.fill.off_at == cue.at { return }
     if !s.kit.layer.is_empty() && s.kit.layer != "menus:fill" { return }
     s.menus.fill.off_kind = ""
+    s.menus.fill.before = before.clone()
     s.menus.fill.x = (n[2].parse_i64() ?? 0).to_f64() / 100.0
     s.menus.fill.y = (n[3].parse_i64() ?? 0).to_f64() / 100.0
     s.menus.fill.w = (n[4].parse_i64() ?? 0).to_f64() / 100.0
@@ -333,9 +371,10 @@ priv fn App.fill_seek(mut s: App, typed: str) {
     let root = s.root()
     let find = typed.trim()
     s.menus.fill.waits = ""
+    s.hang_up(s.menus.fill.hunt)
     if root.is_empty() { return }
     s.menus.fill.waits = "menus:files:$find"
-    let _ = s.ask("menus:files:$find", "projects.searchEntries", "{\"cwd\":${quote(root)},\"query\":${quote(find)},\"limit\":80}")
+    s.menus.fill.hunt = s.ask("menus:files:$find", "projects.searchEntries", "{\"cwd\":${quote(root)},\"query\":${quote(find)},\"limit\":80}")
 }
 
 /// Whether a search goes on with no list. The page then says when the caret leaves it.
@@ -425,7 +464,7 @@ pub fn own_path(path: str) -> str { if path == "~" || path.starts_with("~/") || 
 /// A path as a link in a message, the way T3 Code writes one.
 pub fn file_link(path: str) -> str {
     let label = ""
-    for c in base_of(path).chars() { let t = std.text.from_scalar(c); if t == "[" { label.push("&#91;") } else if t == "]" { label.push("&#93;") } else { if "\\*_~&`<".contains(t) { label.push("\\") }; label.push(t) } }
+    for c in path_last(path).chars() { let t = std.text.from_scalar(c); if t == "[" { label.push("&#91;") } else if t == "]" { label.push("&#93;") } else { if "\\*_~&`<".contains(t) { label.push("\\") }; label.push(t) } }
     let to = std.bytes.Bytes.with_capacity(path.len() + 16)
     for i in 0..path.len() {
         let c = path.byte(i)
@@ -438,12 +477,18 @@ pub fn file_link(path: str) -> str {
     "[$label](${if bare { "./" } else { "" }}$dest)"
 }
 
-/// A file at the end of the draft, as a chip.
-pub fn App.fill_file(mut s: App, path: str) {
-    let raw = file_link(own_path(path))
-    let chip = p_menus_token(raw, "Preview $path", "", file_look(path), base_of(path))
-    s.dom.tell('J', "put-all", "[{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(chip)}}]")
+/// A path as a chip, the way the draft takes it.
+pub fn fill_one(path: str) -> str { fill_link(own_path(path), path) }
+
+/// The same for a path that is written as the link needs it. `path` is what the chip says.
+pub fn fill_link(link: str, path: str) -> str {
+    let raw = file_link(link)
+    let chip = p_menus_token(raw, "Preview $path", "", file_look(path), path_name(path))
+    "{\"cut\":\"\",\"text\":${quote(raw)},\"chip\":${quote(chip)}}"
 }
+
+/// A file at the end of the draft, as a chip.
+pub fn App.fill_file(mut s: App, path: str) { s.dom.tell('J', "put-all", "[${fill_one(path)}]") }
 
 /// Puts `raw` in the draft in place of the word at the caret, drawn as a chip when `chip` is given.
 priv fn App.fill_put(mut s: App, raw: str, chip: str) {
@@ -477,8 +522,9 @@ priv fn App.fill_take(mut s: App, id: str) {
     let kind = id[0..cut].clone()
     let what = id[cut + 1..id.len()].clone()
     match kind {
-        "file" => { let raw = file_link(own_path(what)); s.fill_put(raw.clone(), p_menus_token(raw, "Preview $what", "", file_look(what), base_of(what))) },
-        "folder" => { let raw = file_link(own_path(what)); s.fill_put(raw.clone(), p_menus_token(raw, "Preview $what", "", icon("folder", "size-4 text-icon-muted"), base_of(what))) },
+        "file" => { let raw = file_link(own_path(what)); s.fill_put(raw.clone(), p_menus_token(raw, "Preview $what", "", file_look(what), path_name(what))) },
+        "folder" => { let raw = file_link(own_path(what)); s.fill_put(raw.clone(), p_menus_token(raw, "Preview $what", "", icon("folder", "size-4 text-icon-muted"), path_name(what))) },
+        "skill" if s.menus.fill.cue.cut.starts_with(":") => s.skill_read(what),
         "skill" => { let chip = s.skill_chip(what); s.fill_put("$$$what", chip) },
         "pull" => { let (raw, record, chip) = s.hash_token(what, s.menus.fill.cue.find); if !raw.is_empty() { s.menus.fill.refs.push(record); s.fill_put(raw, chip) } },
         "command" => s.fill_put("/$what ", ""),
@@ -507,7 +553,7 @@ priv fn badge(scope: str, long: bool) -> str {
     p_menus_fill_badge("${icon(mark, "text-current")}$kind${if long { " Skill" } else { "" }}")
 }
 
-priv fn said_of(k: Skill) -> str { if !k.short.is_empty() { k.short.clone() } else { k.about.clone() } }
+priv fn said_of(k: Skill) -> str { if !k.short.is_empty() { k.short.clone() } else if !k.about.is_empty() { k.about.clone() } else if k.scope.is_empty() || k.scope == "other" { "Run provider skill" } else { "${k.scope} skill" } }
 
 /// How well a title answers one typed word, as T3 Code counts it: 1 for a whole word, 1.5 for the whole title, less for a word's start by how much of it was typed, 0.3 inside a word, 0 for no match.
 pub fn title_rank(title: str, find: str) -> f64 {
@@ -570,7 +616,7 @@ priv fn App.path_tips(s: App, find: str) -> Vec<Tip> {
         for exact in [true, false] {
             for p in s.projects {
                 let title = fill_plain(p.title)
-                let folder = fill_plain(base_of(p.root))
+                let folder = fill_plain(path_name(p.root))
                 let same = title == want || folder == want
                 if same == exact && (title.contains(want) || folder.contains(want)) { out.push(Tip { id: "folder:${p.root}", icon: icon("folder", "size-4 text-icon-muted"), name: esc(p.title), about: p.root.clone(), badge: "" }) }
             }
@@ -632,9 +678,9 @@ priv fn App.slash_tips(s: App, find: str) -> Vec<Tip> {
     let place: i64 = 0
     let t = s.thread_at(s.open)
     let talked = t != std.u64.MAX && s.threads[t].asked > 0
-    let mine: Vec<Skill> = [Skill { name: "model", label: "", short: "", about: "Switch response model for this thread", scope: "" }, Skill { name: "secret", label: "", short: "", about: "Add a key or password, kept out of chat", scope: "" }]
-    if f.first && talked { mine.push(Skill { name: "side", label: "", short: "", about: "Ask a side question in a new side chat", scope: "" }); mine.push(Skill { name: "btw", label: "", short: "", about: "Same as /side", scope: "" }); if s.fork_may() { mine.push(Skill { name: "fork", label: "", short: "", about: "Fork from the last response", scope: "" }) } }
-    if f.first && talked { mine.push(Skill { name: "clear", label: "", short: "", about: "Start a fresh session; earlier messages stay visible", scope: "" }) }
+    let mine: Vec<Skill> = [Skill { name: "model", label: "", short: "", about: "Switch response model for this thread", scope: "", path: "" }, Skill { name: "secret", label: "", short: "", about: "Add a key or password, kept out of chat", scope: "", path: "" }]
+    if f.first && talked { mine.push(Skill { name: "side", label: "", short: "", about: "Ask a side question in a new side chat", scope: "", path: "" }); mine.push(Skill { name: "btw", label: "", short: "", about: "Same as /side", scope: "", path: "" }); if s.fork_may() { mine.push(Skill { name: "fork", label: "", short: "", about: "Fork from the last response", scope: "", path: "" }) } }
+    if f.first && talked { mine.push(Skill { name: "clear", label: "", short: "", about: "Start a fresh session; earlier messages stay visible", scope: "", path: "" }) }
     for k in mine { let n = if find.is_empty() { place } else { rank_order(k.name, k.about, find) }; place += 1; if n >= 0 { hits.push(Placed { score: n, tie: "0 ${k.name}", tip: order_tip(k.name, "do:${k.name}", k.about) }) } }
     if f.first {
         for k in f.orders {
@@ -676,7 +722,10 @@ pub fn App.fill_tips(s: App) -> Vec<Tip> {
         "slash" => s.slash_tips(find),
         "skill" => {
             let hits: Vec<Placed> = []
+            // After a colon the skill's file is read, so it must have one.
+            let reads = f.cue.cut.starts_with(":")
             for k in f.skills {
+                if reads && !skill_has_file(k.path) { continue }
                 let n = if find.is_empty() { hits.len().to_i64() } else { rank_skill(k, find) }
                 if n >= 0 { hits.push(Placed { score: n, tie: lower(k.label), tip: Tip { id: "skill:${k.name}", icon: "", name: esc(k.label), about: said_of(k), badge: badge(k.scope, true) } }) }
             }

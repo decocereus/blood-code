@@ -1,0 +1,122 @@
+/// Word, Excel and PowerPoint files as T3 Code shows them. An engine in the shell (shell/panel_office.js) lays them out and paints them; the frame, the tabs and every word are here.
+namespace blood_code
+
+/// A page or a slide: its size, what is behind it, whether the show skips it, and its notes.
+pub struct FolioPage { wide: str, tall: str, back: str, hidden: bool, said: str }
+/// What is open. `more` while pages are still laid out, `cut` when the file holds more than is shown, `slip` when a sheet would not open.
+pub struct Folio { cut: bool, more: bool, leaves: Vec<FolioPage>, tabs: Vec<(i64, str)>, sheet: i64, slip: bool, undrawn: Vec<i64> }
+pub fn Folio.new() -> Folio { Folio { cut: false, more: false, leaves: [], tabs: [], sheet: -1, slip: false, undrawn: [] } }
+
+priv fn is_on(raw: str, key: str) -> bool { try { std.json.Cursor.new(raw).bool_or(key, false)? } catch { std.json.Bad { .. } => false } }
+
+/// The engine a file needs, or nothing when it is of another kind.
+pub fn folio_kind(path: str) -> str {
+    match lang_of(path) { "docx" | "docm" | "dotx" => "docx", "xlsx" | "xlsm" | "xltx" => "xlsx", "pptx" | "pptm" | "ppsx" | "potx" => "pptx", _ => "" }
+}
+
+/// What an engine says. False when it was not about a document.
+pub fn Look.folio_hear(mut l: Look, what: str, rest: str) -> bool {
+    match what {
+        "leaves" => {
+            l.folio.cut = is_on(rest, "cut")
+            l.folio.more = is_on(rest, "more")
+            l.folio.leaves = [FolioPage { wide: field(p, "wide"), tall: field(p, "tall"), back: field(p, "back"), hidden: is_on(p, "hidden"), said: field(p, "said") } for p in members(inner(rest, "pages"))]
+            l.stage = "ready"
+        },
+        "tabs" => { l.folio.cut = is_on(rest, "cut"); l.folio.tabs = [(number(t, "at"), field(t, "name")) for t in members(inner(rest, "tabs"))] },
+        "sheet" => { let n = rest.split(" "); l.folio.sheet = n[0].parse_i64() ?? 0; l.folio.slip = n.len() > 1 && !n[1].is_empty(); l.stage = "ready" },
+        "note" => { l.note = rest.clone() },
+        "undrawn" => { let n = rest.split(" "); let at = n[0].parse_i64() ?? -1; l.folio.undrawn = [i for i in l.folio.undrawn if i != at]; if n.len() > 1 && n[1] == "1" { l.folio.undrawn.push(at) } },
+        "at" => { l.page = rest.parse_i64() ?? 0 },
+        "broke" => { l.stage = "failed"; l.code = "office-said"; l.note = rest.clone() },
+        _ => { return false },
+    }
+    true
+}
+
+/// The slide the reader steps to and the sheet they pick.
+pub fn Look.folio_press(mut l: Look, name: str, id: str) {
+    let n = id.parse_i64() ?? 0
+    if name == "panel-look-sheet" { l.tell_folio("sheet", n); return }
+    let to = l.page + n
+    if name != "panel-look-step" || to < 0 || to.to_u64() >= l.folio.leaves.len() { return }
+    l.page = to
+    l.tell_folio("go", to)
+}
+
+priv fn Look.tell_folio(mut l: Look, what: str, n: i64) { l.tells.push(("look-office", "{\"key\":${quote(l.key)},\"do\":\"$what\",\"n\":$n}")) }
+
+/// A document that has an address. When it cannot be shown, the only way on is another app.
+pub fn Look.is_paper(l: Look) -> bool { !l.url.is_empty() && one_of("office epub rtf notebook", l.kind) }
+
+/// Why a document is not shown. An engine may say it itself.
+pub fn Look.folio_why(l: Look) -> str {
+    if l.code != "office-said" { return look_why(l.code) }
+    if l.note.is_empty() { "Could not render this Office document." } else { l.note.clone() }
+}
+
+/// What the cells say of themselves, over their lower edge.
+pub fn cells_note(code: str) -> str {
+    match code {
+        "cells-undrawn-here" => "These cells could not be drawn. Try scrolling to another area.",
+        "cells-undrawn" => "These cells could not be drawn.",
+        "resizing" => "Resizing preview...",
+        "resize-failed" => "This row or column could not be resized.",
+        "copy-too-many" => "Select fewer than 200,000 cells to copy.",
+        "copy-failed" => "The selected cells could not be copied.",
+        _ => "",
+    }
+}
+
+priv const SUBHEAD: str = "flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-background px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent"
+
+pub fn Look.v_folio(l: Look) -> str {
+    let kind = folio_kind(l.path)
+    let n = l.folio.leaves.len().to_i64()
+    let about = match kind { "xlsx" => folio_count(l.folio.tabs.len().to_i64(), "sheet"), "pptx" => "${folio_count(n, "slide")} · Fit to width", _ => "${if l.folio.more { "$n+ pages" } else { folio_count(n, "page") }} · Fit to width" }
+    let notice = if l.folio.cut { look_notice("Preview limited. Save it or open it in another app to read the full document.") } else { "" }
+    let body = if kind == "xlsx" { l.v_cells_of() } else { l.v_leaves(kind == "pptx") }
+    "<div data-k=\"folio:${esc(l.key)}\" class=\"flex min-h-0 flex-1 flex-col\"><div class=\"$SUBHEAD\"><span class=\"text-xs text-muted-foreground\" aria-live=\"polite\">$about</span></div>$notice$body</div>"
+}
+
+priv fn folio_count(n: i64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+/// Pages or slides under one another. The shell paints those near the view into their `x-leaf`.
+priv fn Look.v_leaves(l: Look, deck: bool) -> str {
+    let n = l.folio.leaves.len().to_i64()
+    let name = if deck { "Slide" } else { "Page" }
+    let key = esc(l.key)
+    let h = std.bytes.Bytes.with_capacity(16384)
+    if deck { h.push_str("<div class=\"$SUBHEAD\">${given_act("Previous slide", "panel-look-step", "-1", "chevron-left", l.page <= 0)}<span class=\"flex-1 text-center text-xs tabular-nums\" aria-live=\"polite\">Slide ${l.page + 1} of $n</span>${given_act("Next slide", "panel-look-step", "1", "chevron-right", l.page + 1 >= n)}</div>") }
+    h.push_str("<div tabindex=\"-1\" class=\"flex min-h-0 flex-1 flex-col outline-none\" data-office-all=\"\"><div tabindex=\"0\" aria-keyshortcuts=\"Space Shift+Space\" class=\"relative min-h-0 flex-1 overflow-auto bg-muted/60 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\" data-office-pages=\"\"><div class=\"flex flex-col items-center gap-4 py-6\">")
+    for i in 0..l.folio.leaves.len() {
+        let p: view FolioPage = l.folio.leaves[i]
+        let (wide, tall) = (esc(p.wide), esc(p.tall))
+        h.push_str("<div data-k=\"$i\" class=\"flex shrink-0 flex-col gap-3\" style=\"width:min(calc(100% - 48px),${wide}px)\"><div role=\"group\" aria-label=\"$name ${i + 1}\" class=\"relative shrink-0 shadow-md\" style=\"aspect-ratio:$wide/$tall;background:${if p.back.is_empty() { "#fff" } else { esc(p.back) }}\"><x-leaf data-key=\"$key\" data-at=\"$i\"></x-leaf>")
+        if p.hidden { h.push_str("<div class=\"pointer-events-none absolute inset-0 bg-white/50\"></div>") }
+        if l.folio.undrawn.contains(i.to_i64()) { h.push_str("<p role=\"status\" class=\"absolute inset-0 flex items-center justify-center bg-background/80 p-4 text-xs text-foreground\">This slide could not be drawn.</p>") }
+        h.push_str("</div>${leaf_foot(p)}</div>")
+    }
+    h.push_str("</div></div></div>")
+    h.to_str() ?? ""
+}
+
+priv fn leaf_foot(p: FolioPage) -> str {
+    if p.said.is_empty() && !p.hidden { return "" }
+    "<div class=\"space-y-1 text-xs text-muted-foreground\">${if p.hidden { "<p>Hidden slide</p>" } else { "" }}${if p.said.is_empty() { "" } else { "<p role=\"note\" aria-label=\"Speaker notes\" class=\"select-text whitespace-pre-wrap break-words\">${esc(p.said)}</p>" }}</div>"
+}
+
+/// The sheet in front and the tabs of all. The shell paints the cells into `x-sheet`.
+priv fn Look.v_cells_of(l: Look) -> str {
+    let (name, tabs) = ("", "")
+    for (at, t) in l.folio.tabs {
+        let on = at == l.folio.sheet
+        if on { name = t.clone() }
+        tabs.push("<button type=\"button\" role=\"tab\" data-k=\"$at\" aria-selected=\"$on\" tabindex=\"${if on { "0" } else { "-1" }}\" dir=\"auto\" data-act=\"panel-look-sheet\" data-id=\"$at\" class=\"h-7 shrink-0 rounded-md px-2.5 text-xs text-muted-foreground hover:bg-accent aria-selected:bg-accent aria-selected:text-foreground forced-colors:aria-selected:outline-2 forced-colors:aria-selected:outline-solid forced-colors:aria-selected:-outline-offset-2 forced-colors:aria-selected:focus-visible:outline-4 forced-colors:aria-selected:focus-visible:-outline-offset-4\">${esc(t)}</button>")
+    }
+    let slip = if l.folio.slip { look_notice("This sheet could not be opened.") } else { "" }
+    let note = cells_note(l.note)
+    let over = if note.is_empty() { "" } else { "<div role=\"status\" class=\"absolute inset-x-3 bottom-3 rounded-md bg-background p-2 text-xs text-foreground shadow-md\">$note</div>" }
+    let sheet = "<x-sheet data-k=\"sheet:${l.folio.sheet}\" data-key=\"${esc(l.key)}\" data-sheet=\"${l.folio.sheet}\" dir=\"ltr\" tabindex=\"0\" aria-keyshortcuts=\"Space Shift+Space\" role=\"grid\" aria-label=\"${esc(name)}\" aria-readonly=\"true\" aria-multiselectable=\"true\" aria-rowcount=\"1048576\" aria-colcount=\"16384\" class=\"relative block min-h-0 min-w-0 flex-1 select-none overflow-auto bg-white scheme-light outline-none [--app-scrollbar-thumb-hover:rgb(191_191_191)] [--app-scrollbar-thumb:rgb(217_217_217)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring\"></x-sheet>"
+    "$slip<div class=\"relative flex min-h-0 flex-1\">$sheet$over</div><div role=\"tablist\" aria-label=\"Sheets\" data-office-tabs=\"\" class=\"flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-t border-border px-2\">$tabs</div>"
+}

@@ -27,6 +27,7 @@ priv fn App.diff_load(mut s: App) {
     let same = d.about.starts_with(list)
     let was = d.list.clone()
     s.panel.diff.about = about
+    s.panel.diff.more.reads = DiffReads.new()
     if !same { s.diff_leave(was, list); s.panel.diff.list = list }
     if !same { s.panel.diff.files = []; s.panel.diff.top = 0; s.panel.diff.base_now = ""; s.panel.diff.head = ""; s.panel.diff.more.subject = ""; s.panel.diff.more.parts = []; s.panel.diff.more.said = []; s.panel.diff.more.told = 0; s.panel.diff.more.got = false; s.panel.diff.more.part = false; s.panel.diff.more.cut = false }
     s.panel.diff.error = ""
@@ -56,40 +57,52 @@ priv fn App.diff_lend(mut s: App, cwd: str) {
     s.panel.diff.more.lent = true
 }
 
-/// Asks for the lines of every open file that has none, up to 32 in one question.
+/// Asks for the lines of every open file that has none, several in one question where the server can, and four questions at a time.
 priv fn App.diff_fill(mut s: App) {
-    let pictures: Vec<str> = []
-    loop {
-        let list = std.bytes.Bytes.new()
-        let n: u64 = 0
-        let kind = s.panel.diff.source()
-        for f in mut s.panel.diff.files {
-            if !f.open || f.asked || n == 32 { continue }
-            f.asked = true
-            f.bad = false
-            f.batch = s.panel.diff.more.batch + 1
-            if is_picture(f.path) && f.change != "deleted" { pictures.push(f.path.clone()); continue }
-            if n > 0 { list.push_str(",") }
-            list.push_str("{\"path\":${quote(f.path)},\"previousPath\":${if f.was.is_empty() { "null" } else { quote(f.was) }},\"sourceKind\":\"$kind\",\"changeType\":\"${f.change}\"}")
-            n += 1
-        }
-        if n == 0 { break }
-        let merge = if s.panel.diff.merge.is_empty() || kind != "branch-range" { "" } else { ",\"mergeBase\":\"${s.panel.diff.merge}\"" }
+    let pictures: Vec<(str, u64)> = []
+    for f in mut s.panel.diff.files {
+        if !f.open || f.asked || !is_picture(f.path) || f.change == "deleted" { continue }
+        f.asked = true
+        f.bad = false
         s.panel.diff.more.batch += 1
-        let _ = s.ask("panel:diff-files:${s.panel.diff.about} #${s.panel.diff.more.batch}", "review.getDiffPreview", "{${s.diff_ask()}$merge,\"files\":[${list.to_str() ?? ""}]}")
+        f.batch = s.panel.diff.more.batch
+        pictures.push((f.path.clone(), f.batch))
     }
-    for p in pictures { s.asset("panel:diff-image:$p", p) }
+    let groups = json_at(s.set_data("config.environment"), "capabilities.reviewFileGroups") == "true"
+    let kind = s.panel.diff.source()
+    let merge = if s.panel.diff.merge.is_empty() || kind != "branch-range" { "" } else { ",\"mergeBase\":\"${s.panel.diff.merge}\"" }
+    while !s.reads_full() {
+        let picks = s.reads_next(groups)
+        if picks.is_empty() { break }
+        s.panel.diff.more.batch += 1
+        let n = s.panel.diff.more.batch
+        let list: Vec<str> = []
+        for i in picks {
+            s.panel.diff.files[i].asked = true
+            s.panel.diff.files[i].bad = false
+            s.panel.diff.files[i].batch = n
+            let f: view Changed = s.panel.diff.files[i]
+            list.push("{\"path\":${quote(f.path)},\"previousPath\":${if f.was.is_empty() { "null" } else { quote(f.was) }},\"sourceKind\":\"$kind\",\"changeType\":\"${f.change}\"}")
+        }
+        s.panel.diff.more.reads.open.push(n)
+        let what = if list.len() == 1 { "\"file\":${list[0]}" } else { "\"files\":[${std.text.join(list, ",")}]" }
+        let _ = s.ask("panel:diff-files:${s.panel.diff.about} #$n", "review.getDiffPreview", "{${s.diff_ask()}$merge,$what}")
+    }
+    for (p, n) in pictures { s.asset("panel:diff-image:$p #$n", p) }
 }
+
+/// A file the thread's folder does not hold, which the server gives no `workspace-file` address for.
+pub fn App.is_outside(s: App, path: str) -> bool { path_host(path) && s.within(path).is_empty() }
 
 /// Asks where a file of the thread's folder can be loaded from.
 pub fn App.asset(mut s: App, kind: str, path: str) {
-    let away = if kind.starts_with("panel:diff-image:") { s.rev_full(path) } else { "" }
-    let what = if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(s.root())},\"path\":${quote(path)}}" } else if !away.is_empty() && away != "${s.root()}/$path" { "{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote(away)}}" } else { "{\"_tag\":\"workspace-file\",\"threadId\":${quote(s.open)},\"path\":${quote(path)}}" }
+    let away = if kind.starts_with("panel:diff-image:") { s.rev_full(path) } else if s.is_outside(path) { path.clone() } else { "" }
+    let what = if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(s.root())},\"path\":${quote(if away.is_empty() { path.clone() } else { away.clone() })}}" } else if !away.is_empty() && away != path_at(s.root(), path) { "{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote(away)}}" } else { "{\"_tag\":\"workspace-file\",\"threadId\":${quote(s.open)},\"path\":${quote(path)}}" }
     let _ = s.ask(kind, "assets.createUrl", "{\"resource\":$what}")
 }
 
 /// What a file of the project is asked for by when all of it is wanted, whatever kind it is.
-pub fn App.whole_file(s: App, path: str) -> str { let cwd = s.root(); if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(cwd)},\"path\":${quote(path)},\"disposition\":\"attachment\"}" } else { "{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote("$cwd/$path")},\"disposition\":\"attachment\"}" } }
+pub fn App.whole_file(s: App, path: str) -> str { let cwd = s.root(); if s.open.is_empty() { "{\"_tag\":\"draft-workspace-file\",\"cwd\":${quote(cwd)},\"path\":${quote(path)},\"disposition\":\"attachment\"}" } else { "{\"_tag\":\"media-file\",\"threadId\":${quote(s.open)},\"path\":${quote(path_full(cwd, path))},\"disposition\":\"attachment\"}" } }
 
 /// Saves a file of the project as it is on disk.
 pub fn App.save_file(mut s: App, path: str) { let cwd = s.root(); s.ask_file("save", cwd, path) }
@@ -127,11 +140,12 @@ pub fn App.diff_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
     if kind == "diff-list" { s.diff_list(v)? }
     else if kind.starts_with("diff-files:") {
         let at = kind.rfind(" #") ?? kind.len()
-        if kind[11..at] == s.panel.diff.about { s.diff_patches(v)?; for f in mut s.panel.diff.files { if !f.here && " #${f.batch}" == kind[at..kind.len()] { f.bad = true } } }
+        let batch = read_batch(kind)
+        if kind[11..at] == s.panel.diff.about { s.diff_patches(v)?; s.reads_done(batch) } else { s.panel.diff.more.reads.open.retain { n => n != batch } }
     }
     else if kind.starts_with("diff-image:") {
         let url = v.str_or("relativeUrl", "")?
-        for f in mut s.panel.diff.files { if f.path == kind[11..kind.len()] { f.picture = url.clone(); f.here = true; if f.picture_tall == 0u32 { f.picture_tall = 224u32 } } }
+        for f in mut s.panel.diff.files { if "diff-image:${f.path} #${f.batch}" == kind { f.picture = url.clone(); f.here = true; if f.picture_tall == 0u32 { f.picture_tall = 224u32 } } }
     }
     else if kind.starts_with("diff-whole:") {
         let (text, was) = (v.str_or("newContents", "")?, v.str_or("oldContents", "")?)
@@ -387,7 +401,7 @@ priv fn App.v_changed_tree(s: App) -> str {
         marks.insert(f.path.clone(), if f.change == "new" { "added" } else if f.change == "deleted" { "deleted" } else if f.change.starts_with("rename") { "renamed" } else { "modified" })
     }
     let rows = changed_tree(paths, s.panel.diff.shut)
-    tree_html(rows, 0, rows.len().to_i64(), "Changes files", "panel-changes", "panel-goto", s.panel.diff.tree_top, s.panel.diff.high, "", marks, true)
+    tree_html(rows, 0, rows.len().to_i64(), "Changes files", "panel-changes", "panel-goto", s.panel.diff.tree_top, s.panel.diff.high, [], marks, true)
 }
 
 /// The part of the list within reach of the screen.

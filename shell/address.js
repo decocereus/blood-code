@@ -9,11 +9,23 @@ if (came) { let back = ''; try { back = JSON.parse(decodeURIComponent(came)).ret
 const framed = parent !== window && /[?&](one|pop)=/.test(location.search)
 export const usePaths = () => { paths = !framed }
 const PAGE = /^\/(settings|usage|pull-requests|issues|workflows|agents)(?=\/|$)/
+// Addresses of T3 Code that are no thread, though some have two parts as one has. What none of these knows is for Blood to say.
+const OWN = /^\/(welcome|projects|draft|new)(?=\/|$)/, THREAD = /^\/(?:threads\/|linked\/[^/]+\/)?[^/]+\/[^/]+\/?$/
+// The desktop app of T3 Code keeps its own addresses after the #.
+if (!framed && /^#\/(settings|usage|pull-requests|issues|workflows|welcome|projects|draft|new)(?=[/?]|$)/.test(location.hash)) history.replaceState(history.state, '', location.pathname + location.search + '#?' + location.hash.slice(2))
 export const hash = () => {
   if (!paths) return location.hash
   const p = location.pathname, under = history.state?.under ?? ''
-  if (PAGE.test(p)) return '#' + under + '?' + p.slice(1).replace(/\/$/, '') + location.search + location.hash
-  return p === '/' || /^\/(new|draft)(\/|$)/.test(p) ? '' : '#' + p
+  if (p === '/' || p === '/index.html') return ''
+  return THREAD.test(p) && !PAGE.test(p) && !OWN.test(p) ? '#' + p : '#' + under + '?' + p.slice(1).replace(/\/$/, '') + location.search + location.hash
+}
+// The page that the address asks for when it is opened. Words for a thread, and a link for a new one, leave the address: a reload does not bring them again.
+export const arrived = () => {
+  const p = location.pathname
+  if (!framed && /\/new\/?$/.test(p) && !paths) { const to = 'new' + location.search; history.replaceState(null, '', p.replace(/new\/?$/, '') + location.hash); return to }
+  const at = hash(), cut = at.indexOf('?'), ask = paths ? location.search : cut < 0 ? '' : at.slice(cut), thread = (cut < 0 || !paths ? at.split('?')[0] : '').split('/').slice(1)
+  if (thread.length > 1 && /^\?(.*&)?prompt=/.test(ask)) { const to = 'threads/' + thread.slice(-2).join('/') + ask; history.replaceState(history.state, '', paths ? p : location.pathname + location.search + at.slice(0, cut)); return to }
+  return cut < 0 ? '' : at.slice(cut + 1)
 }
 // The address for `#…` as above, and what the history has to remember with it.
 export const write = to => {

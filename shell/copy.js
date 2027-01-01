@@ -1,10 +1,12 @@
 // Copies text, a thread also as the chip T3 Code pastes, and tells Blood how it went. src/copy_ref.blood decides what.
 import { extra } from './main.js'
 const safe = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+/** A fragment of a message as HTML, which every clipboard takes. */
+export const framed = (text, part) => `<pre data-t3-context-fragment="${encodeURIComponent(part)}">${safe(text)}</pre>`
 const kinds = (text, c) => {
   if (!c) return { 'text/plain': text }
   const part = JSON.stringify({ version: 1, source: { environmentId: c.environmentId }, records: [{ version: 1, kind: 'thread', contextId: c.contextId, label: c.title, environmentId: c.environmentId, threadId: c.threadId, title: c.title }] })
-  return { 'text/plain': text, 'web application/x-t3-context-fragment+json': part, 'text/html': `<pre data-t3-context-fragment="${encodeURIComponent(part)}">${safe(text)}</pre>` }
+  return { 'text/plain': text, 'web application/x-t3-context-fragment+json': part, 'text/html': framed(text, part) }
 }
 // A page without a secure address has no clipboard of its own, only the one of a copy event.
 const old = all => {
@@ -13,7 +15,7 @@ const old = all => {
   document.body.append(box); addEventListener('copy', fill, true)
   try { box.focus({ preventScroll: true }); box.select(); return document.execCommand('copy') } catch { return false } finally { removeEventListener('copy', fill, true); box.remove(); was?.focus?.({ preventScroll: true }) }
 }
-const write = async all => {
+export const write = async all => {
   const c = navigator.clipboard
   if (!c?.writeText) { if (old(all)) return ''; return 'gone' }
   if (all['text/html'] && c.write && window.ClipboardItem) for (const skip of ['', 'web ']) {

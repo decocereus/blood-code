@@ -1,0 +1,170 @@
+/// What each machine last said of itself, kept on this device: its agents and models, settings and shortcuts, so their names are right while it is away and until it
+/// says them again. What a machine says live always takes the place of the copy, and with only the copy no setting can be changed.
+/// The device's part is shell/side_kept.js. Upstream: state/environmentServers.ts, platform/serverConfigDecoding.ts
+namespace blood_code
+
+/// `live` once the machine in use said it itself, `shown` while its copy stands in for that, and `asked` is the machine whose copy was asked for.
+/// `parts` are those of it that came and are not written yet, `wrote` when it was last written, and `agents` a print of the agents as they were written at `agents_at`.
+/// `rows` collects the copy while it is read, and `far` are the other machines that were asked since they were reached.
+pub struct ConfKept { live: bool, shown: bool, asked: str, parts: Map<str, str>, wrote: i64, agents: u64, agents_at: i64, rows: Map<str, str>, far: Vec<str> }
+
+pub fn ConfKept.new() -> ConfKept { ConfKept { live: false, shown: false, asked: "", parts: Map.new(), wrote: 0, agents: 0, agents_at: 0, rows: Map.new(), far: [] } }
+
+/// Between two writes, and between two that only say when each agent was looked at.
+priv const CONF_REST: i64 = 10000
+priv const CONF_STAMPS: i64 = 300000
+/// Another number means another form: what was kept in it is let go.
+priv const CONF_FORM: i64 = 1
+/// What holds only at the moment it is said.
+priv const CONF_LIVE: str = "environmentThemes usageLimitSources lastEventLoopStall hostPressure serverTime"
+
+/// Whether what is known of the machine in use is only the copy of this device.
+pub fn App.conf_old(s: App) -> bool { s.fleet.kept.conf.shown }
+
+/// Whether the settings of the machine in use can be changed.
+pub fn App.conf_up(s: App) -> bool { !s.lost && !s.fleet.kept.conf.shown }
+
+/// Looks for the copy of the machine in use until it says itself what it is.
+pub fn App.conf_seek(mut s: App) {
+    let home = s.machine_id()
+    if s.fleet.kept.conf.live || s.fleet.kept.conf.asked == home || !s.kept_mine(home) { return }
+    s.fleet.kept.conf.asked = home.clone()
+    s.dom.tell('J', "rows-read", "confs\n$home\n$home\tsettings\n$home\tkeybindings\n$home\tproviders")
+}
+
+/// Another machine is the one in use now.
+pub fn App.conf_sit(mut s: App) {
+    let far = std.mem.replace(mut s.fleet.kept.conf.far, [])
+    s.fleet.kept.conf = ConfKept.new()
+    s.fleet.kept.conf.far = far
+    s.conf_seek()
+}
+
+/// One part of the copy was read, or there is none.
+pub fn App.conf_had(mut s: App, key: str, about: str, raw: str) {
+    // The agents and the shortcuts are lists, the settings and the whole are not.
+    let list = key.ends_with("\tproviders") || key.ends_with("\tkeybindings")
+    if about == "$CONF_FORM" && raw.starts_with(if list { "[" } else { "{" }) && json_whole(raw) { s.fleet.kept.conf.rows.insert(key.clone(), raw.clone()) } else if !about.is_empty() { s.dom.tell('J', "row-drop", "confs\n$key") }
+}
+
+/// All parts were read.
+pub fn App.conf_back(mut s: App) {
+    let rows = std.mem.replace(mut s.fleet.kept.conf.rows, Map.new())
+    let home = s.machine_id()
+    if s.fleet.kept.conf.live || s.fleet.kept.conf.asked != home { return }
+    let .Some(all) = rows.lookup(home) else { return }
+    for part in ["settings", "keybindings", "providers"] { if rows.lookup("$home\t$part") is .Some(v) { all = json_put(all, part, v) } }
+    let ok = try { s.acts_old(all)?; true } catch { std.json.Bad { .. } => false }
+    if ok { s.fleet.kept.conf.shown = true } else { s.dom.tell('J', "row-drop", "confs\n$home") }
+    s.list_old = true
+    s.aside_dirty = true
+}
+
+/// The machine in use told something about itself.
+pub fn App.conf_told(mut s: App, raw: str) {
+    let load = json_at(raw, "payload")
+    match json_text(raw, "type") {
+        "snapshot" => {
+            s.fleet.kept.conf.live = true
+            s.fleet.kept.conf.shown = false
+            s.fleet.kept.conf.parts = Map.new()
+            let all = json_at(raw, "config")
+            s.fleet.kept.conf.agents = conf_print(json_at(all, "providers"))
+            s.fleet.kept.conf.agents_at = s.now
+            s.fleet.kept.conf.wrote = s.now
+            let home = s.machine_id()
+            s.conf_whole(home, all)
+        },
+        // Settings are written as they are by then, so a change of one of them needs no more.
+        "settingsUpdated" | "settingsPatched" => s.fleet.kept.conf.parts.insert("settings", ""),
+        "keybindingsUpdated" => s.fleet.kept.conf.parts.insert("keybindings", json_at(load, "keybindings")),
+        "providerStatuses" => { let p = json_at(load, "providers"); if p.starts_with("[") { s.fleet.kept.conf.parts.insert("providers", p) } },
+        _ => {},
+    }
+}
+
+/// Without what only holds at the moment.
+pub fn conf_lasting(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str("{")
+    let n: u64 = 0
+    let ok = try {
+        let c = std.json.Cursor.new(raw)
+        while c.next_field()? is .Some(e) {
+            let name = std.text.from_utf8_lossy(e.key_raw)
+            if one_of(CONF_LIVE, name) { continue }
+            b.push_str(if n > 0 { ",\"$name\":" } else { "\"$name\":" })
+            b.push_str(std.text.from_utf8_lossy(e.value.raw()?))
+            n += 1
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    b.push_str("}")
+    if ok && n > 0 { b.to_str() ?? "" } else { "" }
+}
+
+priv fn App.conf_whole(mut s: App, home: str, raw: str) {
+    let all = conf_lasting(raw)
+    if all.is_empty() || !s.kept_mine(home) { return }
+    for part in ["settings", "keybindings", "providers"] { s.dom.tell('J', "row-drop", "confs\n$home\t$part") }
+    s.dom.tell('J', "row-put", "confs\n$home\n$CONF_FORM\n$all")
+}
+
+/// A short print of the agents, without when each was looked at.
+pub fn conf_print(agents: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let mark = "\"checkedAt\":\""
+    let from: u64 = 0
+    while from < agents.len() {
+        let at = agents.find_from(mark, from) ?? agents.len()
+        for i in from..at { h = (h ^ agents.byte(i).to_u64()).wrapping_mul(1099511628211) }
+        from = if at == agents.len() { at } else { (agents.find_from("\"", at + mark.len()) ?? (agents.len() - 1)) + 1 }
+    }
+    h
+}
+
+/// Once a second: writes what changed, and asks one other machine that was reached what it is, so that its copy is there when it is away.
+pub fn App.conf_tick(mut s: App) {
+    s.conf_far()
+    if !s.fleet.kept.conf.live || s.fleet.kept.conf.parts.is_empty() || s.now - s.fleet.kept.conf.wrote < CONF_REST { return }
+    let home = s.machine_id()
+    let parts = std.mem.replace(mut s.fleet.kept.conf.parts, Map.new())
+    if !s.kept_mine(home) { return }
+    s.fleet.kept.conf.wrote = s.now
+    for (part, raw) in parts.entries() {
+        let now = raw.clone()
+        if part == "settings" { now = "{${std.text.join(["${quote(after_prefix(k, "s:"))}:$v" for (k, v) in s.pages.settings.vals.entries() if k.starts_with("s:") && !v.is_empty()], ",")}}" }
+        if part == "providers" {
+            let print = conf_print(raw)
+            if print == s.fleet.kept.conf.agents && s.now - s.fleet.kept.conf.agents_at < CONF_STAMPS { continue }
+            s.fleet.kept.conf.agents = print
+            s.fleet.kept.conf.agents_at = s.now
+        }
+        if !now.is_empty() { s.dom.tell('J', "row-put", "confs\n$home\t$part\n$CONF_FORM\n$now") }
+    }
+}
+
+// Other machines
+
+/// How long after the start the other machines are asked.
+priv const CONF_FIRST: i64 = 15000
+
+priv fn App.conf_far(mut s: App) {
+    if s.now - s.fleet.kept.since < CONF_FIRST { return }
+    let up = [l.id.clone() for l in s.fleet.links if l.tie == .Up]
+    s.fleet.kept.conf.far.retain { id => up.contains(id) }
+    for id in up {
+        if s.fleet.kept.conf.far.contains(id) || !s.kept_mine(id) { continue }
+        s.fleet.kept.conf.far.push(id.clone())
+        let k = s.link_of(id)
+        s.fleet_ask(k, "conf:$id", "subscribeServerConfig", CONFIG_SLIM)
+        return
+    }
+}
+
+/// Another machine said what it is. Once is enough: when it is the one in use it says every change.
+pub fn App.conf_far_told(mut s: App, id: str, raw: str) {
+    let k = s.link_of(id)
+    s.far_quit(k, ["conf:$id"])
+    if json_text(raw, "type") == "snapshot" { s.conf_whole(id, json_at(raw, "config")) }
+}

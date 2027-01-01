@@ -13,7 +13,6 @@ for (const k of ['click', 'auxclick']) addEventListener(k, e => {
   const b = e.target.closest?.('[data-act=work-git-host-visit]'); if (!b || !(k === 'click' ? e.metaKey || e.ctrlKey || e.shiftKey || e.altKey : e.button === 1)) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('work-git-host-visit', b.dataset.id, 'out')
 }, true)
-let toastEnd
 const levels = [], bars = c => {
   const w = c.clientWidth, h = c.clientHeight, k = devicePixelRatio || 1, g = c.getContext('2d'), pill = c.dataset.workLevel === 'pill', still = matchMedia('(prefers-reduced-motion: reduce)').matches, lift = v => Math.min(1, Math.max(0, v ?? 0)) ** .75, last = lift(levels.at(-1)), wide = k < 2 ? 2 : 2.15
   c.width = Math.round(w * k); c.height = Math.round(h * k); g.setTransform(k, 0, 0, k, 0, 0); g.fillStyle = getComputedStyle(c).color
@@ -37,6 +36,8 @@ let soon, over
 Object.assign(extra, {
   // Choices stay where T3 Code keeps them, so both frontends open the same list.
   workKeep: v => { const { key, value } = JSON.parse(v); localStorage.setItem(key, JSON.stringify(value)) },
+  // Saved views count only once the browser kept them: it says so, or that it would not.
+  workViews: v => { const { key, value } = JSON.parse(v), raw = JSON.stringify(value); let ok = false; try { localStorage.setItem(key, raw); ok = localStorage.getItem(key) === raw } catch {} app.event('work-views-kept', key, ok ? '1' : '') },
   workValue: v => { const { input, value } = JSON.parse(v), e = find(`[data-input="${input}"]`); if (!e) return; if (e.pen) { e.pen.set(value); e.pen.tell(); return e.pen.end() } if ('value' in e) e.value = value; else e.textContent = value; e.dispatchEvent(new Event('input', { bubbles: true })); e.focus({ preventScroll: true }); if (!('value' in e)) getSelection()?.collapse(e, e.childNodes.length) },
   // Puts words and chips after what is in the composer already. Words and chips that are there stay as they are.
   workCarry: v => {
@@ -65,24 +66,17 @@ Object.assign(extra, {
   workCaret: q => requestAnimationFrame(() => find(q)?.focus()),
   workBack: q => requestAnimationFrame(() => { if (document.activeElement === document.body) find(q)?.focus({ preventScroll: true }) }),
   workFocus: q => requestAnimationFrame(() => { const e = find(q); e?.focus({ preventScroll: true }); e?.select?.() }),
-  workCopy: async v => { try { await navigator.clipboard.writeText(v) } catch { app.event('work-copy-bad', '', v) } },
+  workCopy: async v => { try { await navigator.clipboard.writeText(v) } catch { app.event('work-copy-bad', navigator.clipboard ? '' : 'none', v) } },
   // Says something once the time after its name is over; a second call starts the wait again.
   workLater: v => { const [name, ms] = v.split(' '); if (name === 'work-unsure') sureOf = pressedAct; clearTimeout(later[name]); waits[name] = +ms; if (+ms) later[name] = setTimeout(() => { if (name === 'work-unsure') sureOf = ''; app.event(name) }, +ms) },
   workLeap: y => requestAnimationFrame(() => { const e = find('[data-watch=work-diff]'); if (e) e.scrollTop = +y }),
   // Words over the page come in from the right and leave the same way, or are dragged off.
-  workToast: html => {
-    let e = find('#work-toast'); const old = e?.querySelector('[data-work-toast]:not([data-ending-style])')
-    if (!html) { if (old) { old.setAttribute('data-ending-style', ''); toastEnd = setTimeout(() => { e.innerHTML = '' }, 500) } return }
-    if (!e) { e = document.createElement('div'); e.id = 'work-toast'; e.className = 'contents'; document.body.append(e) }
-    clearTimeout(toastEnd); e.innerHTML = html
-    if (!old) { const box = e.querySelector('[data-work-toast]'); box.setAttribute('data-starting-style', ''); requestAnimationFrame(() => requestAnimationFrame(() => box.removeAttribute('data-starting-style'))) }
-  },
   workOpen: url => window.open(url, '_blank', 'noopener'),
   workPeek: v => { const { id, html } = JSON.parse(v); if (peekFor?.isConnected && peekId(peekFor) === id) html ? peekShow(html) : peekHide() },
   // The changes of a pull request are too big for the socket, so T3 Code reads them over HTTP.
   workDiff: async v => {
     const { key, seat, body } = JSON.parse(v)
-    try { const { api, apiAt } = await import('./link.js'), r = await (seat ? (p, o) => apiAt(seat, p, o) : api)('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
+    try { const { pinned } = await import('./link.js'), r = await pinned(seat)('/api/pull-requests/diff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); if (!r.ok) throw Error(`The server answered ${r.status}.`); app.event('work-diff', key, await r.text()) } catch (e) { app.event('work-diff-bad', key, e.message) }
   },
 })
 document.addEventListener('mouseover', e => {
@@ -139,7 +133,8 @@ const named = /^(Linked from|Link to thread|Unlink from thread|Check(ing)? out|P
 const PEEKS = '[data-work-peek],[data-work-tip],[aria-label],[title],.chat-markdown a[href]'
 let peek, peekFor, peekDue, peekEnd, peekShut = 0, pressed
 const peekId = e => { if (e.dataset.workPeek) return e.dataset.workPeek; const link = extra.linkPeek?.(e); if (link) return link; if (e.dataset.workTip) return 'say ' + e.dataset.workTip; if (!e.closest(ours)) return ''; if (e.title) { e.dataset.workTip = e.title; e.removeAttribute('title'); return peekId(e) } const l = e.getAttribute('aria-label') ?? '', t = (e.getAttribute('role') === 'img' || (e.localName === 'button' && named.test(l)) ? l : ''); return t && 'say ' + t }
-const peekOf = t => { let e = t.closest?.(PEEKS); while (e && !peekId(e)) e = e.parentElement?.closest(PEEKS); return e }
+// A part of a row that says something itself keeps the row's card away.
+const peekOf = t => { let e = t.closest?.(PEEKS); while (e && !peekId(e)) e = e.parentElement?.closest(PEEKS); const own = e?.dataset.workPeek?.startsWith('row ') && t.closest('[title],[data-say]'); return own && own !== e && e.contains(own) ? null : e }
 const peekHide = () => { clearTimeout(peekDue); clearTimeout(peekEnd); peekFor = undefined; if (!peek) return; const p = peek; peek = undefined; peekShut = performance.now(); p.firstElementChild?.setAttribute('data-ending-style', ''); p.style.pointerEvents = 'none'; setTimeout(() => p.remove(), 150) }
 const peekShow = html => {
   const e = peekFor, a = e.getBoundingClientRect(), fresh = !peek, side = e.dataset.workSide ?? 'top', pad = 5
@@ -148,7 +143,7 @@ const peekShow = html => {
   const box = peek.firstElementChild, w = box.offsetWidth, h = box.offsetHeight
   let x = a.left + (a.width - w) / 2, y
   if (side === 'left') { x = a.left - (+e.dataset.workGap || 4) - w; y = a.top + (a.height - h) / 2 }
-  else if (side === 'right') { x = a.right; y = a.top + h > innerHeight - pad ? a.bottom - h : a.top }
+  else if (side === 'right') { x = a.right + (+e.dataset.workGap || 0); y = a.top + h > innerHeight - pad ? a.bottom - h : a.top }
   else {
     if (side.endsWith('-start')) x = a.left + w > innerWidth - pad ? a.right - w : a.left
     const up = a.top - 4 - h, down = a.bottom + 4; y = side.startsWith('bottom') ? (down + h > innerHeight - pad && up >= pad ? up : down) : up < pad && innerHeight - down > a.top ? down : up
@@ -180,17 +175,6 @@ document.addEventListener('click', e => {
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) { const a = e.target.closest?.('a[href]:is([data-act^=work-tie],[data-act^=work-i-],[data-act=work-open-url])'); if (a) { e.stopImmediatePropagation(); if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); extra.workOpen(a.href) } } }
   if (peek?.contains(e.target)) setTimeout(peekHide)
 }, true)
-// Words over the page wait while the pointer is on them, and go when dragged to the right or up.
-// A real move over it, not words that appear under a resting pointer.
-document.addEventListener('pointermove', e => { if (later['work-unsaid'] && e.target.closest?.('[data-work-toast]')) { clearTimeout(later['work-unsaid']); later['work-unsaid'] = 0 } })
-document.addEventListener('pointerout', e => { const t = e.target.closest?.('[data-work-toast]'); if (t && !t.contains(e.relatedTarget) && waits['work-unsaid'] && later['work-unsaid'] === 0) { clearTimeout(later['work-unsaid']); later['work-unsaid'] = setTimeout(() => app.event('work-unsaid'), waits['work-unsaid']) } })
-document.addEventListener('pointerdown', e => {
-  const t = e.target.closest?.('[data-work-toast]'); if (!t || e.button || e.target.closest('button,.select-text')) return
-  const stop = new AbortController(), on = (n, f) => addEventListener(n, f, { signal: stop.signal }); let x = 0, y = 0
-  on('pointermove', m => { x = Math.max(0, m.clientX - e.clientX); y = Math.min(0, m.clientY - e.clientY); if (x > -y) y = 0; else x = 0; t.style.transition = 'none'; t.style.setProperty('--toast-swipe-movement-x', x + 'px'); t.style.setProperty('--toast-swipe-movement-y', y + 'px') })
-  const end = () => { stop.abort(); t.style.transition = ''; if (x > 40 || y < -40) { t.setAttribute('data-swipe-direction', x ? 'right' : 'up'); app.event('work-unsaid') } else { t.style.setProperty('--toast-swipe-movement-x', '0px'); t.style.setProperty('--toast-swipe-movement-y', '0px') } }
-  on('pointerup', end); on('pointercancel', end)
-})
 // Some small windows open when the pointer rests on what they belong to, and close when it leaves both.
 let hoverDue, hoverOff, hovered = false
 document.addEventListener('pointerover', e => {
@@ -272,7 +256,6 @@ document.addEventListener('click', e => { const t = e.target.closest?.('[data-vi
 const send = { 'work-note-text': 'work-note-add', 'work-comment': 'work-comment-send', 'work-review-text': 'work-review-send', 'work-i-comment': 'work-i-send', 'work-i-text': 'work-i-save', 'work-i-title': 'work-i-title-save' }, leave = { 'work-note-text': 'work-note-off', 'work-text': 'work-edit-off', 'work-comment': 'work-pen', 'work-review-text': 'work-pen', 'work-i-text': 'work-i-off', 'work-i-title': 'work-i-title-off', 'work-i-comment': '' }
 document.addEventListener('keydown', e => {
   const n = e.target.dataset?.input; if (e.isComposing || e.keyCode === 229) return
-  if ((e.metaKey || e.ctrlKey) && e.shiftKey && /^[ck]$/i.test(e.key) && find('[data-r=work-side] [data-workspace-area]')) { e.preventDefault(); return app.event('work-copy-it', e.key.toLowerCase()) }
   if (!(n in leave) || app.place('layer')?.firstElementChild) return
   const held = e.shiftKey || e.altKey
   if (e.key === 'Enter' && ((e.metaKey || e.ctrlKey) && !held || e.target.dataset.workSave)) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) app.event(send[n] ?? (e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]') ? 'work-reply' : 'work-edit-save'), e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]')?.dataset.id ?? '') }
@@ -324,3 +307,5 @@ extra.workStarIdle = ms => {
   arm()
 }
 const recall = () => { for (const key of ['t3.pullRequests.preferences', 't3.pullRequests.savedViews', 't3.issues.preferences', 't3.issues.savedViews', 't3code:issue-panel-width', 't3code.linkedPullRequestsSort', 't3code:pull-request-comment-filter:v1', 't3code:pull-request-comment-order:v1', 't3code:pull-request-panel-width', 't3code.pullRequestFileTreeOpen', 't3code.diffHideTestFiles', 't3code:diff-file-tree-width', 't3code:pull-request-merge-method', 't3code:github-star-prompt:sent', 't3code:github-star-prompt:dismissed']) { const v = localStorage.getItem(key); if (v) app.event('work-kept', key, v) }; app.event('work-kept') }; recall(); hello.push(recall)
+// Views another tab saved are there at once.
+addEventListener('storage', e => { for (const key of ['t3.pullRequests.savedViews', 't3.issues.savedViews']) if (e.key === key || e.key === null) app.event('work-kept', key, localStorage.getItem(key) ?? '[]') })

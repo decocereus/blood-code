@@ -1,6 +1,6 @@
 // T3 Connect: the sign-in the desktop app already keeps, the machines it opens, and Clerk's own windows.
 // What is shown of it, and in which words, is decided in src/account*.blood.
-import { ask, lender, proof, signedIn, thumb, wrong } from './link.js'
+import { ask, keepCatalog, lender, listed, proof, signedIn, thumb, wrong } from './link.js'
 const late = (p, ms, no) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(no()), ms))]), wait = ms => new Promise(r => setTimeout(r, ms))
 const secure = v => { try { const u = new URL(String(v).trim()); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash && /^\/+$/.test(u.pathname) ? u.origin : undefined } catch { } }
 // Only the desktop app says where T3 Connect is. Without it there is nothing to sign in to.
@@ -60,8 +60,10 @@ function seen({ user }) {
 // What a sign-out leaves of the saved machines: nothing opened through T3 Connect, so the next account inherits none.
 async function forget() {
   localStorage.removeItem('blood:relay')
-  const b = window.desktopBridge; let c; try { c = JSON.parse(await b.getConnectionCatalog() ?? 'null') } catch { } if (!c) return
-  await b.setConnectionCatalog(JSON.stringify(signedOut(c))); await recount?.()
+  if (!window.desktopBridge) return; let c
+  for (let n = 0; ; n++) try { c = await listed(); break } catch (e) { if (n > 1) { if (e.none) break; throw e } await wait(500) }
+  if (!c) return
+  await keepCatalog(signedOut(c)); await recount?.()
 }
 // A route a machine told of itself borrows the sign-in of the one it was learned over.
 export function signedOut(c) {

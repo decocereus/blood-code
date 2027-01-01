@@ -1,7 +1,7 @@
 // Device settings that act in the browser: what the page wears, when Enter sends, the window's title, and sounds and notes about threads. Decisions are in src/settings_live.blood.
-import { extra } from './main.js'; import { warm, want } from './aloud.js'; import { broadcast } from './broadcast.js'
+import { extra } from './main.js'; import { warm, want } from './aloud.js'; import { broadcast } from './broadcast.js'; import { soft } from './soft.js'; import { popped } from './popped.js'
 const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge
-let now = {}
+let now = {}, worn = false, listed = false, told = false
 const pace = document.head.appendChild(document.createElement('style'))
 // How this reader's clock writes the 24 hours and a date. "47", "02", "03" and "2001" stand where the numbers go.
 const tag = (() => { try { const t = bridge?.getSystemLocale?.()?.trim(); return t && Intl.DateTimeFormat.supportedLocalesOf([t]) ? t : undefined } catch { } })()
@@ -13,13 +13,13 @@ export const wear = all => {
   broadcast(all.broadcastMode === true)
   now = all; want.set = all.readAloud ?? null; warm()
   doc.dataset.diffColorScheme = all.diffColorScheme ?? 'red-green'; doc.dataset.htmlPreviewWidth = all.htmlPreviewWidth ?? 'chat'
-  modes()
+  modes(); worn = true; ready()
   // How long panels take to slide, or that they do not.
   const ms = matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : all.panelAnimationDurationMs ?? 0; pace.textContent = `:root{--panel-animation-duration:${ms}ms}[style*="--panel-animation-duration"]{--panel-animation-duration:${ms}ms!important}`
   if (ms) doc.dataset.panelAnimations = 'true'; else delete doc.dataset.panelAnimations
 }
 // Enter makes a new line where the reader sends with ⌘Enter: always, or once the text has more than one line.
-extra.holds = e => e.altKey || (!(e.metaKey || e.ctrlKey) && (now.sendShortcut === 'mod-enter' || (now.sendShortcut === 'mod-enter-multiline' && (e.target.closest?.('[data-input=draft]')?.pen?.said() ?? e.target.innerText ?? '').replace(/\n$/, '').includes('\n'))))
+extra.holds = e => e.altKey || soft(e) || (!(e.metaKey || e.ctrlKey) && (now.sendShortcut === 'mod-enter' || (now.sendShortcut === 'mod-enter-multiline' && (e.target.closest?.('[data-input=draft]')?.pen?.said() ?? e.target.innerText ?? '').replace(/\n$/, '').includes('\n'))))
 extra.title = t => { document.title = t }
 // Sounds. A browser plays them only after the reader touched the page once.
 let ear, playing = {}; const sounds = {}
@@ -49,36 +49,60 @@ const modes = () => {
 // Notes of the system, one for each thread, gone once the reader is back. macOS may give the window its focus before the note is
 // on the screen. Taken back then it stays as an empty note that opens nothing, so there only its count goes and the note stays.
 const out = new Map(), counted = new Set(), mac = (() => { try { return bridge?.getClientPlatform?.() === 'darwin' } catch { return false } })(); let nth = 0
-const badge = () => bridge?.setNotificationBadge?.({ count: counted.size, image: null })?.catch?.(() => { })
+// How many wait, as a picture: on the icon of a browser's tab, and on the app's in the taskbar of Windows.
+const counting = n => {
+  const c = document.createElement('canvas'), g = c.getContext('2d'); c.width = c.height = 64; if (!g) return null
+  g.fillStyle = '#e5484d'; g.beginPath(); g.arc(32, 32, 28, 0, Math.PI * 2); g.fill()
+  g.fillStyle = 'white'; g.font = `600 ${n > 9 ? 30 : 40}px "Segoe UI", sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(n > 9 ? '9+' : String(n), 32, 34)
+  return c.toDataURL('image/png')
+}
+let usual, dotted
+const badge = () => {
+  const count = counted.size, image = count && (!bridge || bridge.getClientPlatform?.() === 'win32') ? counting(count) : null
+  if (bridge) return bridge.setNotificationBadge?.({ count, image })?.catch?.(() => { })
+  if (image) { if (!dotted) { usual = find('link[rel=icon]'); dotted = Object.assign(document.createElement('link'), { rel: 'icon', type: 'image/png' }); dotted.sizes.value = '64x64'; usual?.remove(); document.head.append(dotted) } dotted.href = image }
+  else if (dotted) { dotted.remove(); dotted = undefined; if (usual) document.head.append(usual) }
+}
 const forget = (key, n) => { if (out.get(key) !== n) return; out.delete(key); if (counted.delete(key)) badge() }
 const clear = () => { if (!mac) { for (const n of out.values()) n.close(); out.clear() } if (counted.size) { counted.clear(); badge() } }
 const retire = key => { const n = out.get(key); if (n) { n.close(); forget(key, n) } }
 addEventListener('focus', clear); bridge?.onNotificationBadgeClear?.(clear)
-const go = n => { n.go ? app.event(n.go, n.goId || n.id) : n.act && n.act[0] !== '<' ? app.event(n.act, n.id) : n.place ? app.event('fleet-open', `${n.place}/${n.id}`) : app.event('open', n.id) }
-// Notes in the page: the newest in front, the others behind it, all of them side by side while the pointer is on them.
-let notes = [], wide = false
-const box = () => { let b = find('[data-slot=toast-viewport]'); if (!b) { b = document.createElement('div'); b.dataset.slot = 'toast-viewport'; b.setAttribute('role', 'region'); b.setAttribute('aria-label', 'Notifications'); b.className = 'fixed z-100 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-header-offset:var(--workspace-topbar-height)] [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(8)]'; b.style.cssText = 'top:calc(var(--toast-inset) + var(--toast-header-offset));right:var(--toast-inset)'; b.onmouseenter = () => { wide = true; lay() }; b.onmouseleave = () => { wide = false; lay() }; (find('[data-app-root]') ?? find('#root')?.firstElementChild ?? document.body).append(b) } return b }
-const lay = () => { let y = 0; const front = notes[0]?.el.offsetHeight ?? 0; notes.forEach((n, i) => { const s = 1 - i * .1, e = n.el, h = e.offsetHeight; e.style.zIndex = 100 - i; e.style.transform = wide ? `translateY(${y}px)` : `translateY(${i * 12 + (1 - s) * front}px) scale(${s})`; e.style.opacity = !wide && i > 2 ? 0 : 1; y += h + 12 }) }
-const drop = n => { if (!notes.includes(n)) return; notes = notes.filter(x => x !== n); clearInterval(n.timer); n.el.style.opacity = 0; n.el.style.transform += ' translateX(calc(100% + 32px))'; setTimeout(() => n.el.remove(), 500); lay() }
-const show = v => {
-  const el = document.createElement('div'), n = { ...v, el, left: 5000 }
-  el.className = 'dropdown-glass absolute w-full overflow-visible select-none rounded-lg text-popover-foreground shadow-xl shadow-black/25 motion-reduce:transition-none'; el.setAttribute('role', 'dialog'); el.dataset.note = v.id
-  el.style.cssText = 'top:0;right:0;transform-origin:top;transition:transform .5s cubic-bezier(.22,1,.36,1),opacity .5s;transform:translateX(calc(100% + 32px))'
-  el.innerHTML = `<div class="absolute z-20 -top-1.5 -right-1.5"><button type="button" data-slot="toast-close" data-act="live-drop" aria-label="Dismiss notification" class="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full border border-border/60 bg-popover/92 text-muted-foreground shadow-sm outline-none backdrop-blur-sm transition-[color,background-color,box-shadow] hover:bg-popover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">${v.close}</button></div><div class="pointer-events-auto min-h-0 overflow-y-visible pl-3.5 text-sm py-3 flex items-center justify-between gap-1.5 pr-6">${v.body}<div class="flex shrink-0 items-center gap-1.5">${v.act}</div></div>`
-  el.addEventListener('click', e => { const a = e.target.closest('[data-act]'); if (!a) return; e.stopPropagation(); e.preventDefault(); drop(n); if (a.dataset.act === 'live-open') go(n) })
-  box().append(el); notes.unshift(n); requestAnimationFrame(() => requestAnimationFrame(lay))
-  // It stays five seconds in which the page is looked at.
-  n.timer = setInterval(() => { if (!wide && document.visibilityState === 'visible' && document.hasFocus() && (n.left -= 250) <= 0) drop(n) }, 250)
+const go = n => { n.env ? app.event('note-open', `${n.env}\t${n.id}`, n.up ?? '') : n.act && n.act[0] !== '<' ? app.event(n.act, n.id) : n.place ? app.event('fleet-open', `${n.place}/${n.id}`) : app.event('open', n.id) }
+// On Windows the app shows the notes itself: Electron drops the click on one of the page's that timed out. Those keep their place over a reload, and a click on one can start the app.
+const desk = bridge?.getClientPlatform?.() === 'win32', given = desk && !popped && parent === window && bridge.threadNotifications, own = given && ['show', 'close', 'setReady', 'onEvent'].every(k => typeof given[k] === 'function') ? given : null
+const handle = id => ({ native: id, close: () => { own.close(id).catch(() => { }) } }), native = id => [...out].find(([, o]) => o.native === id)
+// T3 Code's name for the notes of a thread, by which the app knows that a new one takes the place of the last.
+const named = key => { let h = 0xcbf29ce484222325n; for (let i = 0; i < key.length; i++) h = (h ^ BigInt(key.charCodeAt(i))) * 0x100000001b3n & 0xffffffffffffffffn; return h.toString(16).padStart(16, '0') }
+const hold = (key, o) => { out.get(key)?.close(); out.set(key, o); counted.add(key); badge() }
+const web = (n, key) => {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return
+  try { const tag = mac || /win/i.test(navigator.platform) ? `${key}-${nth += 1}` : key, o = new Notification(n.title, { body: n.text, tag, silent: true, requireInteraction: desk && n.kind === 'completion' }); hold(key, o); if (mac) o.addEventListener('close', () => forget(key, o)); o.addEventListener('click', () => { o.close(); forget(key, o); window.focus(); bridge?.revealWindow?.()?.catch?.(() => { }); go(n) }) } catch { }
 }
+// One that the app could not show is shown by the page, unless it was taken back meanwhile.
+const instead = (id, n) => { const [key, o] = native(id) ?? []; if (!o) return; web(n, key); forget(key, o) }
+const show = (n, key) => {
+  const id = crypto.randomUUID(), failed = () => instead(id, n); hold(key, handle(id))
+  own.show({ id, tag: named(`${n.env}:${n.id}`), environmentId: n.env, threadId: n.id, sideChatParentId: n.up || null, title: n.title, body: n.text.slice(0, 1024), visitedAtMs: n.visited || null, completion: n.kind === 'completion' }).then(ok => ok || failed(), failed)
+}
+own?.onEvent(e => {
+  if (e.type === 'failed') { const t = e.notification; return instead(t.id, { title: t.title, text: t.body, kind: t.completion ? 'completion' : '', env: t.environmentId, id: t.threadId, up: t.sideChatParentId }) }
+  if (e.type === 'restore') { for (const t of e.notifications) seen(now.notificationMode) ? app.event('note-back', `${t.environmentId}\t${t.threadId}`, `${t.id} ${t.visitedAtMs ?? 0}`) : own.close(t.id).catch(() => { }); return }
+  const t = e.target, [key, o] = native(t.id) ?? []; if (o) forget(key, o); app.event('note-open', `${t.environmentId}\t${t.threadId}`, t.sideChatParentId ?? '')
+})
+// The app sends what it kept, and the click it was started with, once the settings and the list of threads are here.
+const ready = () => { if (own && worn && listed && !told) { told = true; own.setReady(true).catch(() => { }) } }
+extra['note-ready'] = () => { listed = true; ready() }
+extra['note-kept'] = v => { const [key, id] = v.split('\n'); if (!out.has(key)) hold(key, handle(id)) }
 extra.note = v => {
   const n = JSON.parse(v), here = document.visibilityState === 'visible' && document.hasFocus()
   if (loud(n.mode)) ring(n.kind === 'completion' ? 'done' : 'input')
-  if (here) { if (n.in && !n.here) show(n); return }
-  if (!seen(n.mode) || typeof Notification === 'undefined' || Notification.permission !== 'granted') return
-  try { const key = `${n.place}/${n.id}`, tag = mac || /win/i.test(navigator.platform) ? `${key}-${nth += 1}` : key, o = new Notification(n.title, { body: n.text, tag, silent: true }); out.get(key)?.close(); out.set(key, o); counted.add(key); badge(); if (mac) o.addEventListener('close', () => forget(key, o)); o.addEventListener('click', () => { o.close(); forget(key, o); window.focus(); bridge?.revealWindow?.()?.catch?.(() => { }); go(n) }) } catch { }
+  if (here) { if (n.in && !n.here) app.event('toast-note', `${n.place}/${n.id}`, n.toast); return }
+  if (!seen(n.mode)) return
+  const key = `${n.env || n.place}/${n.id}`; if (own && n.env) show(n, key); else web(n, key)
 }
 // The note of a thread goes once that thread is open, or was read somewhere else.
-const here = extra.here; extra.here = id => { here(id); if (!id) return; for (const n of notes) if (!n.place && n.id === id) drop(n); for (const key of [...out.keys()]) if (!counted.has(key) && key.endsWith('/' + id)) retire(key) }
+const here = extra.here; extra.here = id => { here(id); if (!id) return; const at = extra.hereNow?.(); for (const key of [...out.keys()]) if (!counted.has(key) && (at ? key === `${at}/${id}` : key.endsWith('/' + id))) retire(key) }
+extra['note-gone'] = home => { for (const key of [...out.keys()]) if (key.startsWith(home + '/')) retire(key) }
 extra['note-read'] = v => { const cut = v.indexOf('\n'); if (v.slice(0, cut) && document.hasFocus()) return; retire(v.slice(cut + 1)) }
 // What a screen reader hears: one place for the state of the thread, one for messages and steps. A step waits until what came before it was read.
 const spot = () => { const e = document.createElement('div'); e.className = 'sr-only'; e.setAttribute('aria-live', 'polite'); document.body.append(e); return e }

@@ -48,7 +48,9 @@ class Page extends CDP {
     const [base, hashPart] = url.split('#')
     const sep = base.includes('?') ? '&' : '?'
     const freshUrl = `${base}${sep}_e2e=${++this.navSeq}${hashPart !== undefined ? '#' + hashPart : ''}`
-    await this.send('Page.navigate', { url: freshUrl })
+    // Chrome now and then drops a load that follows right on another one, and never answers.
+    const load = () => this.send('Page.navigate', { url: freshUrl }).then(() => true)
+    if (!await Promise.race([load(), pause(10000)])) { await this.send('Page.stopLoading'); await load() }
     for (let i = 0; i < 100; i++) {
       const ok = await this.eval(`!!(window.bloodCode && document.getElementById('root')?.children.length > 0)`).catch(() => false)
       if (ok) break
@@ -105,8 +107,8 @@ function controls(cdp) {
     const at = performance.getEntriesByType('resource').find(e => new URL(e.name).pathname.endsWith('/${file}'))?.name; if (at) return !!await import(at) } return false })()`)
   // Real keys, so a button is pressed by Enter and Tab moves the focus as they do for a person.
   const press = async (key, modifiers = 0) => {
-    const [code, text] = {Enter:[13, '\r'], ' ':[32, ' '], Tab:[9], Escape:[27], ArrowUp:[38], ArrowDown:[40], ArrowRight:[39], ArrowLeft:[37], b:[66]}[key]
-    const all = {key, code:key === ' ' ? 'Space' : key === 'b' ? 'KeyB' : key, windowsVirtualKeyCode:code, modifiers}
+    const [code, text] = {Enter:[13, '\r'], ' ':[32, ' '], Tab:[9], Escape:[27], ArrowUp:[38], ArrowDown:[40], ArrowRight:[39], ArrowLeft:[37], b:[66], c:[67], k:[75], o:[79]}[key]
+    const all = {key, code:key === ' ' ? 'Space' : /^[a-z]$/.test(key) ? 'Key' + key.toUpperCase() : key, windowsVirtualKeyCode:code, modifiers}
     await cdp.send('Input.dispatchKeyEvent', {type:text ? 'keyDown' : 'rawKeyDown', ...all, ...(text ? {text} : {})})
     await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', ...all})
     await new Promise(resolve => setTimeout(resolve, 40))
@@ -135,6 +137,15 @@ function controls(cdp) {
 async function listen(cdp, more = '') {
   const {identifier} = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `{ let app; const said = window.e2eSaid = []; Object.defineProperty(window, 'bloodCode', { get: () => app, set: v => { app = v; const event = v.event; v.event = (...a) => { said.push(a); return event.apply(v, a) } } }) } ${more}` })
   return () => cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+}
+// Two servers of a test alone, `own` with the page and `far` paired with it, both with every permission. What it kept is gone with them: their address is no other's.
+async function ownPair(cdp, test) {
+  const bad = [], [own, far] = await Promise.all([['env-e2e-own', 'Own'], ['env-e2e-two', 'Second', '--second']].map(([id, label, ...more]) => startServer('mock-server.mjs', ['--dist', distDir, '--env-id', id, '--label', label, ...more])))
+  const may = ['orchestration:read', 'orchestration:operate', 'settings:write', 'filesystem:read', 'filesystem:write', 'source-control:write', 'terminal:operate']
+  const deaf = await listen(cdp, `localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:far.url, until:Date.now() + 1e9, token:'e2e'}]))})
+    const real = window.fetch; window.fetch = async (to, o) => new URL(to?.url ?? to, location.href).pathname === '/api/auth/session' ? new Response(JSON.stringify({authenticated:true, permissions:${JSON.stringify(may)}, scopes:${JSON.stringify(may)}}), {headers:{'content-type':'application/json'}}) : real(to, o)`)
+  try { await test({own, far, bad, ...controls(cdp)}); return {ok: !bad.length && !cdp.pageErrors.length, bad} }
+  catch (e) { await cdp.screenshot('own-pair-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await deaf(); own.proc.kill(); far.proc.kill() }
 }
 const post = (url, body) => fetch(url, {method:'POST', ...(body === undefined ? {} : {body:JSON.stringify(body)})})
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -395,6 +406,7 @@ const SUITES = {
   async 'prompt-link'(cdp, baseUrl) {
     const {waitFor, click} = controls(cdp), said = "document.querySelector('[data-input=draft]')?.pen?.said()"
     // The address of a shared link opens a new thread with its words, without the hidden character, and says so.
+    await post(baseUrl + '/e2e/helps?is=1') // only then can a thread start without a project
     await cdp.goto(`${baseUrl}/new?prompt=Hello%E2%80%8Bworld`)
     const cleaned = await waitFor(`${said} === 'Helloworld'`)
     const hasWarning = await waitFor(`document.body.textContent.includes('This prompt had hidden characters, it may be malicious')`)
@@ -408,7 +420,7 @@ const SUITES = {
     })()`)
     const asked = await waitFor(`!!document.querySelector('[data-act=desk-prompt]') && ${said} === 'Existing user work'`)
     if (asked) await click('[data-act=desk-prompt]')
-    const replaced = asked && await waitFor(`${said} === 'Secondprompt'`), errors = await cdp.eval('window.bloodCodeErrors')
+    const replaced = asked && await waitFor(`${said} === 'Secondprompt' && !document.querySelector('[data-act=desk-prompt]')`), errors = await cdp.eval('window.bloodCodeErrors'); await post(baseUrl + '/e2e/helps?is=0')
     return {ok:cleaned && hasWarning && replaced && !errors.length, cleaned, hasWarning, asked, replaced, errors}
   },
 
@@ -966,6 +978,148 @@ const SUITES = {
     } catch (e) { await cdp.screenshot('link-here-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); far.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("['blood:pairs', 'blood:machine'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
 
+  // In the desktop app on Windows, a server runs in WSL beside this one: its row in Sharing & access, its question, the palette's entry, and the path of a folder there.
+  async wslRow(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], [own, linux] = await Promise.all([['env-e2e-two', 'Windows'], ['env-e2e-wsl', 'Ubuntu box']].map(([id, label]) => startServer('mock-server.mjs', ['--dist', distDir, '--env-id', id, '--label', label, '--second'])))
+    const deaf = await listen(cdp, `Object.defineProperty(navigator, 'platform', { get: () => 'Win32' })
+      const wsl = { enabled:true, distro:null, available:true, wslOnly:false, preflightError:null, distros:[{ name:'Ubuntu', isDefault:true, version:2 }, { name:'Debian', isDefault:false, version:2 }] }, set = k => async v => { wslSaid.push([k, v]); wsl[k] = v; return { ...wsl } }
+      window.wslSaid = []
+      window.desktopBridge = { getClientPlatform: () => 'win32', getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getHostEnvironmentId: async () => 'env-e2e-two',
+        getLocalEnvironmentBootstraps: () => [{ id:'primary', label:'Windows', httpBaseUrl:'${own.url}', wsBaseUrl:'${own.url.replace('http', 'ws')}', bootstrapToken:'e2e' }, { id:'wsl:Ubuntu', label:'Ubuntu box', runningDistro:'Ubuntu', httpBaseUrl:'${linux.url}', wsBaseUrl:'${linux.url.replace('http', 'ws')}', bootstrapToken:'e2e' }],
+        getWslState: async () => ({ ...wsl }), setWslBackendEnabled: set('enabled'), setWslDistro: set('distro'), setWslOnly: set('wslOnly'), pickFolder: async o => { wslSaid.push(['pick', JSON.stringify(o)]); return null } }`)
+    try {
+      await cdp.goto(baseUrl + '/'); if (!await waitFor(`e2eSaid.some(s => s[0] === 'desk-near' && s[1] === 'env-e2e-two') && e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-wsl')`)) throw Error('The two servers of this computer did not connect')
+      await cdp.eval(`bloodCode.event('page', 'settings/access', '')`); await click('[data-act=menu-share-at]'); await click('[data-act=share-at][data-id="env-e2e-two"]')
+      if (!await waitFor(`document.querySelector('#wsl-backend')?.innerText.includes('Ubuntu')`)) throw Error('no row')
+      await click('#wsl-backend [role=combobox]'); await cdp.screenshot('wsl-list'); await click('[data-act=mac-wsl-pick][data-id="Debian"]')
+      if (!await waitFor(`document.querySelector('[data-r=layer]').innerText.includes('Switch WSL distro?')`)) bad.push('no question')
+      await cdp.screenshot('wsl-ask'); await click('[data-r=layer] [data-act=mac-wsl-go]')
+      if (!await waitFor(`wslSaid.some(s => s[0] === 'distro' && s[1] === 'Debian') && document.querySelector('#wsl-backend').innerText.includes('Debian')`)) bad.push(['not changed', await cdp.eval('JSON.stringify(wslSaid)')])
+      await cdp.screenshot('wsl-row')
+      await cdp.goto(baseUrl + '/'); await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-wsl')`)
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`); await cdp.eval(`bloodCode.event('menus-pal', '', 'wsl')`); await click('[data-act=menus-pal-pick][data-id="wsl-folder"]'); await click('[data-act=desk-pick]')
+      if (!await waitFor(`wslSaid.some(s => s[0] === 'pick' && s[1].includes('"targetEnvironmentId":"wsl:Ubuntu"'))`)) bad.push(['the window is not for WSL', await cdp.eval('JSON.stringify(wslSaid)')])
+      await cdp.screenshot('wsl-folder')
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('wsl-row-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]], said: await cdp.eval('e2eSaid.map(s => s.join(" ").slice(0, 90)).slice(-25)').catch(() => 0)} } finally { await deaf(); own.proc.kill(); linux.proc.kill(); await cdp.goto(baseUrl + '/'); await cdp.eval("localStorage.removeItem('blood:machine')").catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
+  },
+
+  // Off a Mac every shortcut is written with words and Ctrl stands for mod: a tooltip, the palette, the settings, and the key itself. A line of the table for a Mac does not count there.
+  async otherSystem(cdp, baseUrl) {
+    const {press, waitFor} = controls(cdp), bad = [], mac = {type:'identifier', name:'isMac'}, rule = (command, key, more) => ({command, shortcut:{key, modKey:true, metaKey:false, ctrlKey:false, shiftKey:false, altKey:false, ...more?.keys}, ...(more?.when ? {whenAst:more.when} : {})})
+    const own = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-own', '--label', 'Own', '--keys', JSON.stringify([rule('commandPalette.toggle', 'k'), rule('chat.new', 'o', {keys:{shiftKey:true}, when:{type:'not', node:mac}}), rule('chat.new', 'j', {when:mac})])])
+    const deaf = await listen(cdp, "Object.defineProperty(navigator, 'platform', { get: () => 'Win32' })"), SIGNS = /[⌘⇧⌥⌃]/, want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }
+    try {
+      await cdp.goto(own.url + '/'); await want('the system is told before the first thread', `e2eSaid.some(s => s[0] === 'set-mac' && s[1] === 'no') && !!document.querySelector('[data-r=list] [data-act=open]')`)
+      const tips = `[...document.querySelectorAll('[aria-label="Toggle main sidebar"],[aria-label="New thread"]')].flatMap(e => [...e.attributes].map(a => a.value)).join(' ')`
+      await want('the tooltip of the sidebar', `${tips}.includes('Toggle main sidebar (Ctrl+B)')`); await want('the rule for this system', `${tips}.includes('New thread (Ctrl+Shift+O)')`)
+      // The Windows key opens nothing, Ctrl does.
+      await press('k', 4); if (await cdp.eval("!!document.querySelector('[data-input=menus-pal]')")) bad.push('Meta+K opened the palette')
+      await press('k', 2); await want('Ctrl+K opens the palette', "!!document.querySelector('[data-input=menus-pal]')")
+      await want('the palette', "[...document.querySelectorAll('[data-r=layer] [data-slot=command-item],[data-r=layer] [data-act=menus-pal-pick]')].some(e => /All agents/.test(e.innerText) && /Ctrl\\s*E/.test(e.innerText))")
+      const list = await cdp.eval("document.querySelector('[data-r=layer]').innerText"); if (SIGNS.test(list)) bad.push(['a Mac sign in the palette', list.split('\n').filter(l => SIGNS.test(l))]); await cdp.screenshot('other-system-palette')
+      await press('Escape'); await cdp.eval(`void bloodCode.event('page', 'settings/keybindings', '')`)
+      await want('the row in the settings', "[...document.querySelectorAll('[data-set-pane] *')].some(e => e.children.length === 0 && e.textContent.trim() === 'Ctrl')")
+      const keys = await cdp.eval("document.querySelector('[data-set-pane]').innerText"); if (SIGNS.test(keys)) bad.push(['a Mac sign in the shortcuts', keys.split('\n').filter(l => SIGNS.test(l))]); await cdp.screenshot('other-system-keys')
+      await cdp.eval(`void bloodCode.event('page', 'settings/chat', '')`); await want('the settings of the chat', "document.querySelector('[data-set-pane]')?.innerText.includes('Ctrl-click or middle-click')")
+      const chat = await cdp.eval("document.querySelector('[data-set-pane]').innerText"); if (SIGNS.test(chat)) bad.push(['a Mac sign in the chat settings', chat.split('\n').filter(l => SIGNS.test(l))])
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('other-system-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await deaf(); own.proc.kill(); await cdp.goto(baseUrl + '/') }
+  },
+
+  // A paste with nothing focused goes to the end of the message: words, and a picture as a picture. Not while a field or a button has the focus, or something lies over the conversation.
+  async pasteAnywhere(cdp, baseUrl) {
+    const {click, press, waitFor} = controls(cdp), bad = [], PEN = `document.querySelector('[data-input=draft]')?.pen`, want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, deaf = await listen(cdp)
+    // `what` fills the clipboard `d`; the paste is made on `at`.
+    const paste = (what, at = 'document.body') => cdp.eval(`(() => { const d = new DataTransfer(), png = (name, size) => d.items.add(new File([new Uint8Array(size)], name, {type:'image/png'})); ${what}; ${at}.dispatchEvent(new ClipboardEvent('paste', {clipboardData:d, bubbles:true, cancelable:true})) })()`)
+    const words = t => `d.setData('text/plain', ${JSON.stringify(t)})`, away = () => cdp.eval('document.activeElement.blur()'), taken = `e2eSaid.filter(s => s[0] === 'comp-prep').length`
+    const nothing = async (name, act) => { const was = await cdp.eval(`${PEN}.said() + ${taken}`); await act(); await pause(150); if (await cdp.eval(`${PEN}.said() + ${taken}`) !== was) bad.push(name) }
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); if (!await waitFor(`!!${PEN} && !!window.e2eSaid`)) throw Error('No message box')
+      await cdp.eval(`import('./paste.js')`); await cdp.eval(`${PEN}.set('before '); ${PEN}.edit(0, 0, '', 0, 0)`); await away()
+      await paste(words('from nowhere')); await want('words go to the end', `${PEN}.said() === 'before from nowhere' && document.activeElement?.dataset.input === 'draft'`)
+      await away(); await paste(`${words('from a document')}; d.setData('text/html', '<p>from a document</p>'); png('words.png', 9)`); await want('a picture of the words is left out', `${PEN}.said().endsWith('nowherefrom a document') && ${taken} === 0`)
+      await away(); await paste(`png('late.png', 0)`); await want('a picture on its way is said', `document.body.innerText.includes('The pasted image has not finished copying')`)
+      await cdp.eval(`${PEN}.set('')`); await away()
+      await cdp.eval(`(async () => { const c = Object.assign(document.createElement('canvas'), {width:200, height:120}); c.getContext('2d').fillRect(0, 0, 200, 120); window.e2eShot = new File([await new Promise(r => c.toBlob(r))], 'shot.png', {type:'image/png'}) })()`)
+      await paste('d.items.add(e2eShot)'); await want('a picture is attached', `${taken} === 1 && !!document.querySelector('[aria-label="Preview shot.png"]') && document.activeElement?.dataset.input === 'draft'`); await cdp.screenshot('paste-anywhere')
+      await nothing('a button with the focus keeps its paste', () => paste(words('no'), `(b => (b.focus(), b))(document.querySelector('[data-right-panel-toggle]'))`)); await away()
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`); await want('the search is open', `document.activeElement?.dataset.input === 'menus-pal'`)
+      await nothing('a search field keeps its paste', () => paste(words('no'), 'document.activeElement')); await nothing('what lies under the palette gets nothing', () => paste(words('no')))
+      await press('Escape'); await want('the search is closed', `!document.querySelector('[data-command-palette]')`); await away(); await paste(words('after')); await want('and words come in again', `${PEN}.said().endsWith('after')`)
+      // Real presses. A letter that no one else has goes there as well, and so do the next ones.
+      const type = async (key, modifiers = 0) => { const all = {key, code:key === ' ' ? 'Space' : /\d/.test(key) ? 'Digit' + key : 'Key' + key.toUpperCase(), windowsVirtualKeyCode:key.toUpperCase().charCodeAt(0), modifiers}; await cdp.send('Input.dispatchKeyEvent', {type:modifiers ? 'rawKeyDown' : 'keyDown', ...all, ...(modifiers ? {} : {text:key})}); await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', ...all}) }
+      const quiet = (name, key, modifiers) => nothing(name, () => type(key, modifiers)), here = `document.activeElement?.dataset.input === 'draft'`, mine = (to, attrs) => cdp.eval(`(() => { const b = Object.assign(document.createElement('div'), {id:'e2e-own', tabIndex:0}); for (const [k, v] of Object.entries(${JSON.stringify(attrs)})) b.setAttribute(k, v); document.querySelector('[data-workspace-area=${to}]').append(b); b.focus() })()`), gone = () => cdp.eval(`document.getElementById('e2e-own').remove()`)
+      await cdp.eval(`${PEN}.set('so '); ${PEN}.edit(0, 0, '', 0, 0)`); await away(); for (const k of 'it is') await type(k); await want('letters go to the end', `${PEN}.said() === 'so it is' && ${here}`)
+      await away(); await type(' '); await want('a space too', `${PEN}.said() === 'so it is ' && ${here}`); await cdp.screenshot('type-anywhere')
+      await away(); await quiet('a letter with ⌘ or Ctrl stays a shortcut', 'y', 4); await quiet('with Alt as well', 'y', 1)
+      await nothing('a letter that is still being composed stays out', () => cdp.eval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'a', code:'KeyA', isComposing:true, bubbles:true}))`)); if (await cdp.eval(here)) bad.push('a composed letter moved the focus')
+      await cdp.eval(`document.querySelector('[data-right-panel-toggle]').focus()`); await quiet('a button with the focus keeps its letter', 'a')
+      await mine('conversation', {'aria-keyshortcuts':'J Shift+Space'}); await quiet('what has the focus keeps a key it names', 'j'); await type('k'); await want('and gives the others', `${PEN}.said() === 'so it is k' && ${here}`); await gone()
+      await mine('conversation', {'data-pending-user-input-options':'2'}); await quiet('the number of an answer is no text', '2'); await type('3'); await want('a number without one is', `${PEN}.said() === 'so it is k3'`); await gone(); await away()
+      await cdp.eval(`document.querySelector('[data-input=draft]').parentElement.inert = true`); await quiet('a box that takes no words gets none', 'a'); await cdp.eval(`document.querySelector('[data-input=draft]').parentElement.inert = false`)
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`); await want('the search is open again', `document.activeElement?.dataset.input === 'menus-pal'`); await quiet('a letter typed there stays there', 'z'); await want('and searches', `document.activeElement.value === 'z'`); await away(); await quiet('under the palette nothing is typed', 'z'); await press('Escape'); await want('it is closed again', `!document.querySelector('[data-command-palette]')`)
+      await click('[data-act=menus-model], [data-act=menu-model]'); await want('a menu is open', `!!document.querySelector('[data-r=layer] [data-slot$=-popup]')`); await quiet('a letter in an open menu stays there', 'z'); await away(); await quiet('and does not get past it', 'z'); await press('Escape'); await want('the menu is closed', `!document.querySelector('[data-r=layer] [data-slot$=-popup]')`)
+      // The letters of the empty panel open its parts, also with the focus elsewhere; the others are text.
+      await click('[data-right-panel-toggle]'); await want('the panel offers its parts', `!!document.querySelector('[data-surface-launcher-keys]')?.checkVisibility()`); await away(); await type('x'); await want('a letter it does not know is text', `${PEN}.said() === 'so it is k3x'`)
+      await away(); const key = (await cdp.eval(`document.querySelector('[data-surface-launcher-keys]').dataset.surfaceLauncherKeys.match(/[FDT]/)?.[0]`) ?? 'F').toLowerCase(); await quiet('one it knows is not', key); await want('and opens that part', `!document.querySelector('[data-surface-launcher-keys]')`); await click('[data-right-panel-toggle]')
+      // On a list of its own a letter does what it did.
+      await cdp.eval(`bloodCode.event('page', 'issues', '')`); await want('the issues are open', `!!document.querySelector('[data-r=work-list]')?.firstElementChild`); await away(); await quiet('on a page without the box nothing is typed', 'j'); await cdp.eval(`bloodCode.event('page-close', '', '')`); await want('the thread is back', `document.querySelector('[data-input=draft]')?.checkVisibility()`)
+      // Back in the window the box has the focus again, unless something was marked or the focus was put elsewhere.
+      const back = async () => { await cdp.eval(`dispatchEvent(new Event('blur')); dispatchEvent(new Event('focus'))`); await pause(120) }
+      await away(); await back(); await want('coming back gives the box the focus', here)
+      await away(); await cdp.eval(`getSelection().selectAllChildren(document.querySelector('[data-r=rows]'))`); await back(); if (await cdp.eval(here)) bad.push('coming back lost what was marked'); await cdp.eval('getSelection().removeAllRanges()')
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`); await want('the search is open once more', `document.activeElement?.dataset.input === 'menus-pal'`); await back(); if (await cdp.eval(here)) bad.push('coming back left the search'); await press('Escape')
+      // Marking text from the conversation down does not run into the box.
+      const held = `document.querySelector('[data-chat-composer-overlay]').hasAttribute('data-timeline-selection-drag')`, at = await cdp.eval(`(r => ({x:r.x + r.width / 2, y:r.y + 80}))(document.querySelector('[data-workspace-area=conversation]').getBoundingClientRect())`), mouse = type => cdp.send('Input.dispatchMouseEvent', {type, ...at, button:'left', clickCount:1})
+      await mouse('mousePressed'); if (!await cdp.eval(`${held} && getComputedStyle(document.querySelector('[data-input=draft]')).userSelect === 'none'`)) bad.push('the box can be marked from above'); await mouse('mouseReleased'); if (await cdp.eval(held)) bad.push('the box stays shut for marking')
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('paste-anywhere-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await cdp.eval(`document.querySelector('[data-input=draft]')?.pen?.set('')`).catch(() => {}); await pause(700); await deaf() }
+  },
+
+  // A start that fails and a crash say so, and name the command that helps with what the app says about its own `t3`. Copying it is seen, also when the browser refuses.
+  async startFails(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, page = baseUrl + '/env-e2e-local/e2e-thread-main', line = `"'/Applications/a b/t3' triage"`
+    const deaf = await listen(cdp, `window.wrote = []; window.mayCopy = true; navigator.clipboard.writeText = async t => { if (!mayCopy) throw Error('no'); wrote.push(t) }; document.execCommand = () => false
+      window.desktopBridge = { cliCommand: { getState: async () => ({ launcherPath:'/Applications/a b/t3', onPath:false }) }, isCustomFrontend: () => true }`)
+    try {
+      for (const [name, url] of [['the program', '*blood-code*.wasm*'], ['its script', '*/main.js*']]) {
+        await cdp.send('Network.enable'); await cdp.send('Network.setBlockedURLs', {urls:[url]}); await cdp.send('Page.navigate', {url: page + '?' + name.length})
+        await want(name + ': said', `document.querySelector('#boot-error h1')?.textContent === 'Blood Code failed to start' && document.querySelector('#boot-error-command code').textContent === ${line}`)
+        if (name === 'the program') await cdp.screenshot('start-fails')
+        if (await cdp.eval(`!document.querySelector('#boot-error details').open`)) await click('#boot-error summary'); await click('#boot-error-command button')
+        await want(name + ': copied', `wrote[0] === ${line} && !!document.querySelector('#boot-error-command [aria-label=Copied]')`)
+        await cdp.eval('mayCopy = false'); await click('#boot-error-command button'); await want(name + ': the keys are said', `/^Press .*C to copy$/.test(document.querySelector('#boot-error-command button').textContent) && getSelection().toString() === ${line}`)
+        if (name === 'the program') await cdp.screenshot('start-fails-more')
+        if (await cdp.eval(`document.querySelector('#boot-error-details').textContent.includes(location.host)`)) bad.push(name + ': the address is in the report')
+      }
+      await cdp.send('Network.setBlockedURLs', {urls:[]}); await cdp.goto(page)
+      await cdp.eval(`(() => { const x = bloodCode.exports; for (const k in x) if (k === 'blood_code_event') x[k](...Array(x[k].length || 7).fill(0xfffffff0)) })()`)
+      await want('the crash is said', `document.body.innerText.includes('Something went wrong.')`); await want('with the command', `document.querySelector('[data-broken-line]')?.textContent === ${line}`); await cdp.screenshot('crash')
+      await click('[data-act=broken-line-copy]'); await want('which is copied', `wrote[0] === ${line} && !!document.querySelector('[data-act=broken-line-copy][aria-label=Copied]')`)
+      return {ok: !bad.length, bad}
+    } catch (e) { await cdp.screenshot('start-fails-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await cdp.send('Network.setBlockedURLs', {urls:[]}).catch(() => {}); await deaf() }
+  },
+
+  // An address of a machine that is switched off, with words for its thread: this one has a thread of the same id, and neither it nor its box is touched. Back to such an address says the same.
+  async linkOff(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], far = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
+    const own = baseUrl + '/env-e2e-local/e2e-thread-main', away = `document.body.innerText.includes('This thread is on an environment this app is not connected to.')`, box = `document.querySelector('[data-input=draft]')?.pen`
+    try {
+      await cdp.goto(own); await cdp.eval(`localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:far.url, until:Date.now() + 1e9, token:'e2e'}]))}); localStorage.setItem('blood:off', '["env-e2e-two"]')`)
+      await cdp.goto(baseUrl + '/env-e2e-two/e2e-thread-main?prompt=For%20the%20other')
+      if (!await waitFor(away)) bad.push('the thread is not said to be away')
+      if (!await waitFor(`document.body.innerText.includes('This device is not connected to that machine.')`)) bad.push('the link is not said to be for another machine')
+      await cdp.screenshot('link-off')
+      if (await cdp.eval(`location.search.includes('prompt') || document.body.innerText.includes('Replace draft') || (${box}?.said() ?? '').includes('For the other')`)) bad.push('the words went somewhere')
+      await cdp.goto(own); if (!await waitFor(`!!${box}`)) bad.push('no box'); if (await cdp.eval(`(${box}?.said() ?? '').includes('For the other')`)) bad.push('the words are in the box of this machine')
+      await cdp.eval(`history.pushState(null, '', '/env-e2e-two/e2e-thread-main'); history.pushState(null, '', '/env-e2e-local/e2e-thread-main'); history.back()`)
+      if (!await waitFor(away)) bad.push('back: not said to be away')
+      await cdp.eval('history.forward()'); if (!await waitFor(`!(${away})`)) bad.push('forward: still away')
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { await cdp.screenshot('link-off-stop'); return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { far.proc.kill(); await cdp.eval("['blood:pairs', 'blood:off'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await cdp.goto(own); cdp.pageErrors.length = 0 }
+  },
+
   // Sharing & access of a machine that is not in use: the switches of T3 Connect are there and change that machine, no thread opens, and a reload shows the same machine.
   async accessFar(cdp, baseUrl) {
     const {click, waitFor} = controls(cdp), bad = [], far = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second'])
@@ -1196,10 +1350,141 @@ const SUITES = {
       if (sets !== 't7:gf t8:gf t9:gf') bad.push('sent ' + sets)
       await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want('after a reload', `${order} === '${moved}'`)
       await hit('t2', 0); await want('a plain click opens', `(${open}).endsWith('t2')`)
-      // In T3's look a key changes nothing: the thread opens.
-      await cdp.eval(`localStorage.setItem('blood:look', 't3')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`!!${q(row('t2'))}`); await hit('t2', 4); await want("T3's look opens it", `(${open}).endsWith('t2') && ${picked} === ''`)
+      // In T3's look a key picks as well.
+      await cdp.eval(`localStorage.setItem('blood:look', 't3')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor(`!!${q(row('t2'))}`); await hit('t2', 4); await want("T3's look picks it", `!(${open}).endsWith('t2') && ${picked}.includes('t2')`)
       return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
     } finally { await groupsOff(cdp, baseUrl) }
+  },
+
+  // The menu of threads that are picked, the question before they are deleted, and the card beside a row, with the real mouse.
+  async sideMany(cdp, baseUrl) {
+    const {waitFor, press, click} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`
+    const row = id => `ul[data-r=list] [data-act=open][data-id="${id}"]`, at = s => cdp.eval(`(r => [r.x + 60, r.y + r.height / 2])(${q(s)}.getBoundingClientRect())`), layer = `${q('[data-r=layer]')}.innerText`, card = `${q('[data-slot=tooltip-popup]')}`
+    const hit = async (id, modifiers, button = 'left') => { await pause(560); const [x, y] = await at(row(id)); for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, x, y, button, clickCount:1, modifiers}) }
+    const log = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog, before = (await log()).length
+    try {
+      // The look is kept by the page of this address.
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      for (const look of ['', 't3']) {
+        await groupList(baseUrl); await cdp.eval(look ? `localStorage.setItem('blood:look', '${look}')` : `localStorage.removeItem('blood:look')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await want(look + ' list', `!!${q(row('t9'))}`)
+        // The pointer rests on a row: its card stands beside it, with the branch that is checked out there instead.
+        const [x, y] = await at(row('t2')); await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:x + 1, y})
+        await want(look + ' card', `(t => t.includes('Fix the tide chart labels') && t.includes('tidepool') && t.includes("You're currently checked out on another branch."))(${card}.innerText)`)
+        await want(look + ' card beside the row', `${card}.getBoundingClientRect().left >= ${q(row('t2'))}.getBoundingClientRect().right`); await cdp.screenshot('side-card' + look)
+        await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:900, y:20}); await want(look + ' card goes', `!${card}`)
+        await hit('t7', 4); await hit('t8', 4); await hit('t8', 0, 'right')
+        await want(look + ' menu of many', `/Settle \\(\\d\\)/.test(${layer}) && /Delete \\(\\d\\)/.test(${layer})`); await cdp.screenshot('side-many' + look)
+        await click('[data-r=layer] [data-id=picks-delete]'); await want(look + ' asks once', `/Delete \\d threads\\?/.test(${layer})`); await press('Escape'); await want(look + ' asks no more', `!${layer}.includes('Delete')`)
+      }
+      const rpcLog = (await log()).slice(before); if (rpcLog.some(r => r.payload?.type === 'thread.delete')) bad.push('deleted without a yes')
+      if (!rpcLog.some(r => r.tag === 'subscribeVcsBranch')) bad.push('no branch was followed')
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await groupsOff(cdp, baseUrl) }
+  },
+
+  // A machine that is away after a reload: its rows come from the copy on this device and say so, and nothing of it stays once it is removed.
+  async sideKept(cdp, baseUrl) {
+    const {waitFor, click, move} = controls(cdp), bad = [], at = '2026-12-24T04:00:00.000Z', second = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), url = baseUrl + '/env-e2e-local/e2e-thread-main'
+    const want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, row = `document.querySelector('ul[data-r=list] [data-act=open][data-id="k1"]')`, ready = `!!document.querySelector('[data-input=draft]')?.pen`
+    // Looks without making the store, and answers the machines that are kept.
+    const kept = `indexedDB.databases().then(all => !all.some(d => d.name === 'blood-lists') ? '' : new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, k = db.transaction('lists').objectStore('lists').getAllKeys(); k.onsuccess = () => { db.close(); ok(k.result.join(' ')) } } }))`
+    const keeps = async (name, is) => { for (const end = Date.now() + 15000; Date.now() < end; await pause(100)) if ((await cdp.eval(kept)).split(' ').includes('env-e2e-two') === is) return; bad.push(name) }
+    try {
+      await post(second.url + '/e2e/list', {changes:[{kind:'project.updated', project:{id:'proj-kept', title:'harbor', workspaceRoot:'/tmp/e2e/harbor', createdAt:at, updatedAt:at, isScratch:false, archivedAt:null}},
+        {kind:'thread.updated', thread:{id:'k1', projectId:'proj-kept', title:'Mend the far pier', providerInstanceId:'claudeAgent', modelSelection:{instanceId:'claudeAgent', model:'claude-opus-5-6'}, runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:at, updatedAt:at, lineage:{relationshipToParent:null, parentThreadId:null}}}]})
+      await cdp.goto(url); await cdp.eval(`localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}]))})`)
+      await cdp.goto(url); await want('the second machine is listed', `!!${row}`); await keeps('its list is kept', true)
+      second.proc.kill(); await cdp.goto(url); await want('its row is there after a reload', `!!${row}`)
+      await cdp.screenshot('side-kept')
+      if (!await cdp.eval(`${row}?.innerText.includes('Mend the far pier') && document.querySelector('ul[data-r=list]').innerText.includes('Second')`)) bad.push('its row is not whole')
+      // With a full storage a change is refused, and with room it waits. By mouse, on the row's own button.
+      const settle = '[data-act=settle][data-id="k1"]', full = is => cdp.eval(is ? `void (window.e2eSet = Storage.prototype.setItem, Storage.prototype.setItem = function (k, v) { if (k.startsWith('blood:triage:')) throw new DOMException('full', 'QuotaExceededError'); return window.e2eSet.call(this, k, v) })` : `void (Storage.prototype.setItem = window.e2eSet)`)
+      await full(true); await move('[data-act=open][data-id="k1"]'); await click(settle); await want('a full storage is told', `document.body.innerText.includes('Failed to settle thread')`)
+      if (await cdp.eval(`/Pending/.test(${row}?.closest('li').innerText ?? '')`)) bad.push('a change that is not kept says Pending')
+      await full(false); await move('[data-act=open][data-id="k1"]'); await click(settle); await want('a change is kept', `Object.keys(localStorage).some(k => k.startsWith('blood:triage:'))`)
+      await cdp.eval(`localStorage.removeItem('blood:pairs')`); await cdp.goto(url); await want('the page is there', ready); await keeps('nothing of a removed machine stays', false)
+      if (await cdp.eval(`!!${row}`)) bad.push('the row of a removed machine is there')
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await cdp.eval(`Object.keys(localStorage).filter(k => k === 'blood:pairs' || k.startsWith('blood:triage:')).forEach(k => localStorage.removeItem(k))`).catch(() => {}); await cdp.goto(baseUrl + '/'); second.proc.kill(); cdp.pageErrors.length = 0 }
+  },
+
+  // The messages of a machine that is away after a reload come from this device: of a thread that was read, and of one that finished while nobody read it. Nothing of them stays once the machine is removed.
+  async sideTalks(cdp, baseUrl) {
+    const {waitFor, click} = controls(cdp), bad = [], at = '2026-12-24T04:00:00.000Z', second = await startServer('mock-server.mjs', ['--dist', distDir, '--env-id', 'env-e2e-two', '--label', 'Second', '--second']), url = baseUrl + '/env-e2e-local/e2e-thread-main', read = 'e2e-crowd-k1', left = 'e2e-crowd-k2'
+    const want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, row = id => `ul[data-r=list] [data-act=open][data-id="${id}"]`, ready = `!!document.querySelector('[data-input=draft]')?.pen`
+    const shows = id => `location.pathname.endsWith('/env-e2e-two/${id}') && !!document.querySelector('[data-r=rows]')?.innerText.includes('Here are the three next steps')`
+    const thread = (id, more) => ({kind:'thread.updated', thread:{id, projectId:'proj-talks', title:id === read ? 'Chart the shoals' : 'Count the gulls', providerInstanceId:'claudeAgent', modelSelection:{instanceId:'claudeAgent', model:'claude-opus-5-6'}, runtimeMode:'auto-accept-edits', interactionMode:'default', branch:'main', worktreePath:null, status:'completed', createdAt:at, updatedAt:at, latestRunId:'run-1', lineage:{relationshipToParent:null, parentThreadId:null}, ...more}})
+    // Looks without making the store, and answers the threads that are kept.
+    const kept = `indexedDB.databases().then(all => !all.some(d => d.name === 'blood-talks') ? '' : new Promise(ok => { const r = indexedDB.open('blood-talks'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, k = db.transaction('talks').objectStore('talks').getAllKeys(); k.onsuccess = () => { db.close(); ok(k.result.join('\\n')) } } }))`
+    const keeps = async (name, key, is) => { for (const end = Date.now() + 15000; Date.now() < end; await pause(100)) if ((await cdp.eval(kept)).includes(key) === is) return; bad.push(name) }
+    try {
+      const harbor = more => post(second.url + '/e2e/list', {changes:[{kind:'project.updated', project:{id:'proj-talks', title:'harbor', workspaceRoot:'/tmp/e2e/harbor', createdAt:at, updatedAt:at, isScratch:false, archivedAt:null}}, thread(read, {latestRunCompletedAt:at}), thread(left, more)]})
+      await harbor({status:'running', activeRunId:'run-1'})
+      await cdp.goto(url); await cdp.eval(`localStorage.setItem('blood:pairs', ${JSON.stringify(JSON.stringify([{id:'env-e2e-two', label:'Second', http:second.url, until:Date.now() + 1e9, token:'e2e'}]))})`)
+      await cdp.goto(url); await want('the second machine is listed', `!!document.querySelector('${row(read)}')`); await pause(3500)
+      await harbor({latestRunCompletedAt:at}); await post(second.url + '/e2e/tell', [thread(left, {latestRunCompletedAt:at})]); await keeps('a thread that finished unread is kept', 'env-e2e-two\t' + left, true)
+      await click(row(read)); await want('its messages are there', shows(read)); await keeps('a thread that was read is kept', 'env-e2e-two\t' + read, true)
+      // The list is written every 10 seconds at most. Until then it says that the other one is still at work.
+      const list = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, v = db.transaction('lists').objectStore('lists').get('env-e2e-two'); v.onsuccess = () => { db.close(); ok(v.result ?? 'running') } } })`; for (const end = Date.now() + 15000; Date.now() < end && (await cdp.eval(list)).includes('running'); await pause(100));
+      second.proc.kill(); await cdp.goto(url); await want('its row is there after a reload', `!!document.querySelector('${row(read)}')`)
+      await click(row(read)); await want('what was read shows while its machine is away', shows(read)); await cdp.screenshot('side-talks')
+      await click(row(left)); await want('what finished unread shows too', shows(left))
+      await cdp.eval(`localStorage.removeItem('blood:pairs')`); await cdp.goto(url); await want('the page is there', ready); await keeps('nothing of a removed machine stays', 'env-e2e-two', false)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await cdp.eval(`localStorage.removeItem('blood:pairs')`).catch(() => {}); await cdp.goto(baseUrl + '/'); second.proc.kill(); cdp.pageErrors.length = 0 }
+  },
+
+  // The desktop app cannot read its list of machines for a moment: nothing of a saved machine goes, and the list is read again. Once it is read and names the machine no more, all of it goes.
+  async sideGone(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, url = baseUrl + '/env-e2e-local/e2e-thread-main', here = JSON.stringify([{id:'env-e2e-local', label:'E2E', http:baseUrl, until:Date.now() + 1e9, token:'e2e'}])
+    const list = names => JSON.stringify({targets:names.map(id => ({_tag:'BearerConnectionTarget', connectionId:'bearer:' + id, environmentId:id, label:id})), profiles:names.map(id => ({_tag:'BearerConnectionProfile', connectionId:'bearer:' + id, environmentId:id, label:id, httpBaseUrl:'http://127.0.0.1:9/', wsBaseUrl:'ws://127.0.0.1:9/'})), credentials:[]})
+    const lists = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, k = db.transaction('lists').objectStore('lists').getAllKeys(); k.onsuccess = () => { db.close(); ok(k.result.join(' ')) } } })`
+    // A copy of a machine that is not listed. The app lets it go once it reads it, as it holds nothing, so it is put there anew for each case.
+    const seed = `new Promise(ok => { const r = indexedDB.open('blood-lists'); r.onsuccess = () => { const db = r.result, s = db.transaction('lists', 'readwrite').objectStore('lists'); s.put('{"v":1}', 'env-e2e-gone').onsuccess = () => { db.close(); ok() } } })`
+    const waits = `Object.keys(localStorage).some(k => k === 'blood:triage:e2e-gone')`, told = of => `e2eSaid.filter(s => s[0] === 'machines' && ${of}).length`
+    await cdp.goto(url); await want('the page is there', `!!document.querySelector('[data-input=draft]')?.pen`)
+    for (const end = Date.now() + 15000; Date.now() < end && !(await cdp.eval(lists)).includes('env-e2e-local'); await pause(100));
+    await cdp.eval(seed)
+    await cdp.eval(`localStorage.setItem('blood:pairs', ${JSON.stringify(here)}); localStorage.setItem('e2e:catalog', 'no'); localStorage.setItem('blood:triage:e2e-gone', JSON.stringify({id:'e2e-gone', host:'env-e2e-gone', thread:'g1', nap:'', at:Date.now(), seen:'', tried:false}))`)
+    const deaf = await listen(cdp, `window.desktopBridge = { getConnectionCatalog: async () => { const c = localStorage.getItem('e2e:catalog'); if (c === 'no') throw Error('busy'); return c || null }, getLocalEnvironmentBootstraps: () => JSON.parse(localStorage.getItem('e2e:wsl') ?? '[]'), getLocalEnvironmentEnabled: () => !!localStorage.getItem('e2e:starts') }`)
+    try {
+      // This computer's server never starts, and the list cannot be read: after a while the machine paired here takes over.
+      await cdp.eval(`localStorage.setItem('e2e:starts', '1')`); await cdp.goto(url); for (const end = Date.now() + 25000; Date.now() < end && !await cdp.eval(told(`s[2].includes('"on":true')`)); await pause(200));
+      if (!await cdp.eval(told(`s[2].includes('"on":true')`))) bad.push('the page waits for good for a server that never starts'); await cdp.eval(`localStorage.removeItem('e2e:starts')`)
+      await cdp.goto(url); await want('it is read again and again', `${told(`s[1] === 'part'`)} > 1`)
+      if (await cdp.eval(told(`s[1] !== 'part'`))) bad.push('a list that was not read counts as whole')
+      if (!(await cdp.eval(lists)).includes('env-e2e-gone') || !await cdp.eval(waits)) bad.push('something went while the list could not be read')
+      await cdp.eval(`localStorage.setItem('e2e:catalog', ${JSON.stringify(list(['env-e2e-gone']))})`); for (const end = Date.now() + 35000; Date.now() < end && !await cdp.eval(told(`s[1] !== 'part' && s[2].includes('env-e2e-gone')`)); await pause(200));
+      if (!await cdp.eval(told(`s[1] !== 'part' && s[2].includes('env-e2e-gone')`))) bad.push('it is not found again'); if (!await cdp.eval(waits)) bad.push('what waits for it went')
+      // The app gives nothing while its safe is shut, and names a server that still starts without an address. Neither says that a machine was removed.
+      for (const [name, catalog, wsl] of [['a shut safe', '', '[]'], ['a server that starts', list([]), '[{"id":"wsl:e2e","label":"WSL","httpBaseUrl":null,"wsBaseUrl":null}]']]) {
+        await cdp.eval(`localStorage.setItem('e2e:catalog', ${JSON.stringify(catalog)}); localStorage.setItem('e2e:wsl', ${JSON.stringify(wsl)})`); await cdp.eval(seed); await cdp.goto(url); await want(name + ' leaves a part', `${told(`s[1] === 'part'`)} > 0`)
+        if (await cdp.eval(told(`s[1] !== 'part'`)) || await cdp.eval(`e2eSaid.some(s => s[0] === 'machine-forget')`) || !(await cdp.eval(lists)).includes('env-e2e-gone') || !await cdp.eval(waits)) bad.push(name + ' counts as a removal')
+      }
+      await cdp.eval(`['e2e:wsl', 'blood:wsl'].forEach(k => localStorage.removeItem(k))`)
+      await cdp.eval(`localStorage.setItem('e2e:catalog', ${JSON.stringify(list([]))})`); await cdp.eval(seed); await cdp.goto(url); await want('what waited for it goes', `!(${waits})`)
+      for (const end = Date.now() + 15000; Date.now() < end && (await cdp.eval(lists)).includes('env-e2e-gone'); await pause(100)); if ((await cdp.eval(lists)).includes('env-e2e-gone')) bad.push('its list stays')
+      return {ok:!bad.length, bad}
+    } finally { await deaf(); await cdp.eval(`['blood:pairs', 'e2e:catalog', 'e2e:wsl', 'e2e:starts', 'blood:listed', 'blood:wsl', 'blood:triage:e2e-gone'].forEach(k => localStorage.removeItem(k))`).catch(() => {}); await cdp.goto(baseUrl + '/'); cdp.pageErrors.length = 0 }
+  },
+
+  // Pull requests that were read stand on the page at once after a reload, which says that they are being read again. The host's answer then takes their place.
+  async sideAnswers(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, at = '2026-12-24T04:00:00.000Z'
+    const pull = (number, title) => ({provider:'github', host:'github.com', projectId:'proj-alpha', projectTitle:'alpha', repository:'decocereus/blood-code', number, title, url:'https://github.com/decocereus/blood-code/pull/' + number, author:{login:'mira'}, headBranch:'b' + number, baseBranch:'main', state:'open', isDraft:false, mergeability:'mergeable', additions:3, deletions:1, createdAt:at, updatedAt:at, viewerReviewRequested:false, labels:[]})
+    const text = `(document.querySelector('[data-r=work-list]') ?? document.body).innerText`, busy = `document.querySelector('[data-act=work-refresh][aria-label="Refresh pull requests"]')`
+    const kept = `indexedDB.databases().then(all => !all.some(d => d.name === 'blood-answers') ? '' : new Promise(ok => { const r = indexedDB.open('blood-answers'); r.onerror = () => ok(''); r.onsuccess = () => { const db = r.result, k = db.transaction('answers').objectStore('answers').getAllKeys(); k.onsuccess = () => { db.close(); ok(k.result.join('\\n')) } } }))`
+    try {
+      await post(baseUrl + '/e2e/pulls', {entries:[pull(7, 'Chart the shoals'), pull(8, 'Count the gulls')]})
+      await cdp.goto(baseUrl + '/pull-requests'); await want('the pull requests are listed', `${text}.includes('Chart the shoals') && ${text}.includes('Count the gulls')`)
+      let there = false; for (const end = Date.now() + 15000; !there && Date.now() < end; await pause(100)) there = (await cdp.eval(kept)).includes('pullRequests.list\t'); if (!there) bad.push('they are kept')
+      await post(baseUrl + '/e2e/pulls', {entries:[pull(9, 'Mend the nets')], slow:true}); await cdp.goto(baseUrl + '/pull-requests')
+      await want('they are there before the host answers', `${text}.includes('Chart the shoals') && ${text}.includes('Count the gulls') && !${text}.includes('Mend the nets')`)
+      await want('the page says that it reads them', `!!${busy}?.disabled && !!${busy}.querySelector('.animate-spin')`); await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', x:5, y:5}); await cdp.screenshot('side-answers')
+      await post(baseUrl + '/e2e/pulls', {entries:[pull(9, 'Mend the nets')]})
+      await want('the live ones take their place', `${text}.includes('Mend the nets') && !${text}.includes('Chart the shoals') && !${busy}?.disabled`)
+      return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
+    } finally { await post(baseUrl + '/e2e/pulls', {}); await cdp.goto(baseUrl + '/') }
   },
 
   // Rows of groups: title first, the way to the open thread, and the stack of a closed group. T3's look has none of it.
@@ -1368,6 +1653,25 @@ const SUITES = {
   },
 
   // A first message leaves the sidebar where it is; a thread that is looked for still comes into view.
+  // A first message whose worktree is not waited for goes again by itself, once, with its own words, and what is typed meanwhile stays in the box.
+  async workLocally(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), thread = baseUrl + '/env-e2e-local/e2e-thread-main', log = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag)
+    const sent = async () => (await log('orchestration.dispatchCommand')).filter(r => r.payload.type === 'message.dispatch').map(r => r.payload)
+    try {
+      await post(baseUrl + '/e2e/setup?is=running'); await post(baseUrl + '/e2e/reset')
+      await cdp.goto(thread)
+      if (!await waitFor("!!document.querySelector('[data-act=talk-setup-local]') && !!document.querySelector('[data-input=draft]')?.pen")) return {ok:false, reason:'No Work locally'}
+      await click('[data-input=draft]'); await cdp.send('Input.insertText', {text:'and then a crane'})
+      await click('[data-act=talk-setup-local]')
+      for (let i = 0; i < 50 && !(await sent()).length; i++) await pause(100)
+      // Nothing may follow it.
+      await pause(1500)
+      const all = await sent(), asked = (await log('worktreeSetup.cancel')).length, left = await cdp.eval("document.querySelector('[data-input=draft]').pen.said()")
+      const mine = all.length === 1 && all[0].threadId === 'e2e-thread-main' && all[0].text.startsWith('Summarize the three next steps') && all[0].modelSelection?.instanceId === 'claudeAgent'
+      return {ok: mine && asked === 1 && left === 'and then a crane' && !cdp.pageErrors.length, sent: all.length, asked, left}
+    } finally { await post(baseUrl + '/e2e/setup'); await cdp.goto(thread) }
+  },
+
   async firstSend(cdp, baseUrl) {
     const {click, waitFor, press} = controls(cdp)
     const list = `document.querySelector('ul[data-r=list]').closest('[data-slot=scroll-area-viewport]')`
@@ -2280,6 +2584,103 @@ const SUITES = {
     } finally { await post(baseUrl + '/e2e/reads') }
   },
 
+  // Office files as T3 Code shows them: cells that are chosen, copied and followed, sheets by their tabs, and a letter whose link goes to its last page. Nothing of the engines comes before the first file.
+  async office(cdp, baseUrl) {
+    const {click, waitFor, press, loaded} = controls(cdp), GRID = 'x-sheet[role=grid]', bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }
+    const engines = `performance.getEntriesByType('resource').filter(r => /office_|panel_office/.test(r.name)).length`, tap = async (x, y) => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, x, y, button:type === 'mouseMoved' ? 'none' : 'left', clickCount:1}) }
+    const cell = (x, y) => cdp.eval(`(() => { const r = document.querySelector('${GRID}').getBoundingClientRect(); return [r.x + ${x}, r.y + ${y}] })()`), on = name => `document.querySelector('${GRID}')?.getAttribute('aria-activedescendant') === 'office-cell-${name}'`
+    await post(baseUrl + '/e2e/reads?is=1')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen") || !await loaded('panel.js')) return {ok:false, reason:'No page'}
+      if (await cdp.eval(engines)) bad.push('an engine came before a file was opened')
+      await cdp.eval(`bloodCode.event('panel-tab', 'file:boat.xlsx', '')`); await want('the cells are there', `document.querySelector('#office-cell-0-0')?.textContent === 'Sail' && document.querySelector('${GRID} canvas').width > 0`); await want('the sheets are counted', `[...document.querySelectorAll('[aria-live=polite]')].some(n => n.textContent === '2 sheets')`)
+      await pause(300); await tap(...await cell(70, 30)); await want('a press chooses a cell', on('0-0')); await press('ArrowDown'); await want('an arrow goes on', on('1-0')); await cdp.screenshot('office-cells')
+      await cdp.eval(`window.e2eCopied = ''; navigator.clipboard.writeText = async t => { e2eCopied = t }`); await press('c', await modKey(cdp)); await want('a cell is copied', `e2eCopied === 'Rope'`)
+      await tap(...await cell(70, 70)); await want('a link goes to its cell on the other sheet', `${on('1-1')} && document.querySelector('[data-office-tabs] [aria-selected=true]')?.textContent === 'Notes' && document.activeElement?.matches('${GRID}')`)
+      await click('[data-office-tabs] [role=tab]'); await want('a tab brings its sheet', `document.querySelector('${GRID}')?.ariaLabel === 'Costs'`)
+      await cdp.eval(`bloodCode.event('panel-tab', 'file:letter.docx', '')`); await want('the letter has three pages', `[...document.querySelectorAll('[aria-live=polite]')].some(n => n.textContent === '3 pages · Fit to width') && document.querySelectorAll('x-leaf').length === 3`)
+      await want('its words can be marked', `document.querySelector('x-leaf')?.textContent.includes('Dear reader')`); await cdp.screenshot('office-letter'); await click('x-leaf [role=link]'); await want('its link goes to the last page', `document.querySelector('x-leaf[data-at="2"]')?.getBoundingClientRect().top < innerHeight && document.querySelector('[data-office-pages]').scrollTop > 200`)
+      return {ok:!bad.length && !cdp.pageErrors.length, bad, errors:cdp.pageErrors}
+    } finally { await post(baseUrl + '/e2e/reads') }
+  },
+
+  // The project's files: several chosen in the tree, one dragged into the message, words found in drawn Markdown, a table with its size, and a book read aloud.
+  async panelFiles(cdp, baseUrl) {
+    const {click, waitFor, press, loaded} = controls(cdp), bad = [], want = async (name, condition) => { if (!await waitFor(condition)) bad.push(name) }, mod = await modKey(cdp)
+    const TREE = `document.querySelector('file-tree-container')?.shadowRoot`, row = id => `${TREE}?.querySelector('[data-act=panel-node][data-id="${id}"]')`, key = async (k, code) => { for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', {type, key:k, code:'Key' + k.toUpperCase(), windowsVirtualKeyCode:code, modifiers:mod}); await pause(60) }
+    const hit = async (id, modifiers) => { const p = await cdp.eval(`(() => { const r = ${row(id)}.getBoundingClientRect(); return {x:r.x + 60, y:r.y + r.height / 2} })()`); for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, ...p, button:'left', clickCount:1, modifiers}); await pause(150) }
+    const show = name => cdp.eval(`bloodCode.event('panel-tab', ${JSON.stringify('file:' + name)}, '')`), book = `document.querySelector('x-book iframe')?.contentDocument`
+    await post(baseUrl + '/e2e/reads?is=1'); await post(baseUrl + '/e2e/shelf?is=1')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen") || !await loaded('panel_tree.js')) return {ok:false, reason:'No page'}
+      await show('plain.txt'); await want('the tree has its files', `!!${row('ropes.csv')}`); if (bad.length) return {ok:false, bad, errors:cdp.pageErrors}
+      await pause(300); await hit('plain.txt', 0); await hit('tide notes.md', mod); await want('two files are chosen', `!!document.querySelector('[aria-label="Save 2 files"]')`); await cdp.screenshot('panel-files-chosen')
+      await hit('ropes.csv', 0); await want('a plain press chooses one', `!document.querySelector('[aria-label^="Save 2"]')`)
+      await cdp.eval(`(() => { const d = new DataTransfer(), say = (n, type) => { const r = n.getBoundingClientRect(); n.dispatchEvent(new DragEvent(type, {bubbles:true, composed:true, cancelable:true, dataTransfer:d, clientX:r.x + 20, clientY:r.y + 10})) }, to = document.querySelector('[data-chat-composer-surface]'); say(${row('ropes.csv')}, 'dragstart'); say(to, 'dragover'); say(to, 'drop') })()`)
+      await want('a dragged file is mentioned', `document.querySelector('[data-input=draft]').textContent.includes('ropes.csv')`)
+      await want('the table says its size', `[...document.querySelectorAll('[role=status]')].some(n => n.textContent.startsWith('2 rows · 2 columns · '))`)
+      await cdp.eval(`(() => { const t = document.querySelector('[data-watch=panel-look] table, [data-watch=panel-look-list] table'), s = getSelection(), rows = [...t.rows].slice(-2); s.setBaseAndExtent(rows[0].cells[rows[0].cells.length - 2], 0, rows[1].cells[rows[1].cells.length - 1], 1); addEventListener('copy', e => { window.e2eCopied = e.clipboardData.getData('text/plain') }, {once:true}); document.execCommand('copy') })()`)
+      await want('cells are copied with a tab between them', `window.e2eCopied === 'sheet\\t12\\r\\nhalyard\\t20'`)
+      // A Markdown file opens as its source: the eye over it draws it.
+      await show('tide notes.md'); await click('[data-act=panel-file-page]'); await want('the notes are drawn', `!!document.querySelector('[data-page-find] h1')`); await click('[data-page-find] h1'); await key('f', 70)
+      await want('the find bar has the keyboard', `document.activeElement?.dataset.input === 'panel-page-find'`); await cdp.send('Input.insertText', {text:'boat'})
+      const at = n => `document.querySelector('[data-page-find-bar] [role=status]')?.textContent === '${n}/3'`; await want('the places are counted', at(1)); await press('Enter'); await want('Enter goes on and opens what hides the place', `${at(2)} && document.querySelector('[data-page-find] details')?.open`)
+      await press('Enter', 8); await press('Enter', 8); await want('back goes round', at(3)); await cdp.screenshot('panel-files-find'); await press('Escape'); await want('Escape puts it away', `!document.querySelector('[data-page-find-bar]')`)
+      await show('tide.epub'); await want('the book has its own styles', `${book}?.querySelector('h1')?.textContent === 'Low water' && ${book}.defaultView.getComputedStyle(${book}.querySelector('h1')).color === 'rgb(1, 2, 3)'`)
+      await click('[data-act=panel-look-voice]'); await want('the spoken passage is marked', `${book}?.querySelector('#b')?.classList.contains('t3-epub-narration-active')`); await cdp.screenshot('panel-files-book')
+      await show('picture.png'); await want('the picture is there', `document.querySelector('[data-watch=panel-image] img')?.naturalWidth > 0`); await pause(200)
+      const wide = `document.querySelector('[data-watch=panel-image] img').getBoundingClientRect().width`, was = await cdp.eval(wide), p = await cdp.eval(`(() => { const r = document.querySelector('[data-watch=panel-image]').getBoundingClientRect(); return {x:r.x + r.width / 2, y:r.y + r.height / 2} })()`)
+      await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...p}); for (let i = 0; i < 4; i++) await cdp.send('Input.dispatchMouseEvent', {type:'mouseWheel', ...p, deltaX:0, deltaY:-25, modifiers:2}); await want('a pinch makes the picture larger', `${wide} > ${was} * 1.5`)
+      return {ok:!bad.length && !cdp.pageErrors.length, bad, errors:cdp.pageErrors}
+    } finally { await post(baseUrl + '/e2e/reads'); await post(baseUrl + '/e2e/shelf') }
+  },
+
+  // A folder among the crumbs comes into the tab and the crumbs below it stay, also after a reload and after the tab was closed. One outside the project is listed from itself.
+  async folderTabs(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, TREE = `document.querySelector('file-tree-container')?.shadowRoot`, row = id => `${TREE}?.querySelector('[data-act=panel-node][data-id="${id}"]')`
+    const tab = name => `document.querySelector('[data-r=panel-tabs] [data-active-tab=true]')?.closest('[data-panel-tab]')?.dataset.panelTab === '${name}'`, crumbs = text => `[...document.querySelectorAll('[data-file-crumb]')].map(e => (e.dataset.currentFileCrumb === 'true' ? '*' : '') + e.textContent.trim()).join(' ') === '${text}'`
+    const crumb = id => `[data-file-crumb] [data-act=panel-crumb][data-id="${id}"]`, hit = async id => { await want('a row ' + id, `!!${row(id)}`); const p = await cdp.eval(`(() => { const r = ${row(id)}?.getBoundingClientRect(); return r && {x:r.x + 60, y:r.y + r.height / 2} })()`); if (p) for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, ...p, button:'left', clickCount:1}) }
+    const page = async () => { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); return await waitFor("!!document.querySelector('[data-input=draft]')?.pen") }
+    await post(baseUrl + '/e2e/reads?is=1'); await post(baseUrl + '/e2e/folders?is=1')
+    try {
+      if (!await page()) return {ok:false, reason:'No page'}
+      await cdp.eval(`bloodCode.event('media-link', '/tmp/e2e/one/src/tide/low.txt', '')`); await want('the file is there', `${tab('file:src/tide/low.txt')} && ${crumbs('alpha src tide *low.txt')}`); if (bad.length) return {ok:false, bad, errors:cdp.pageErrors}
+      await click(crumb('src')); await want('its folder comes beside the file', `${tab('file:src')} && ${crumbs('alpha *src tide low.txt')} && document.querySelectorAll('[data-panel-tab]').length === 2`)
+      await want('the tree fills the tab', `!!${row('src/main.txt')} && !document.querySelector('[aria-label="Resize file explorer"]') && !document.querySelector('[data-act=panel-file-wrap]') && ${row('src/')}?.getAttribute('aria-selected') === 'true'`); await cdp.screenshot('folder-tabs-project')
+      await click('[data-file-crumb] [data-act=menu-panel-crumb][data-id="src"]'); await want('the arrow still lists what a folder holds', `!!document.querySelector('[data-act=panel-crumb-file][data-id="src/main.txt"]')`); await cdp.eval(`bloodCode.event('layer-close', '', '')`)
+      if (!await page()) return {ok:false, reason:'No page after the reload'}
+      await want('it is there after a reload', `${tab('file:src')} && ${crumbs('alpha *src tide low.txt')}`)
+      await cdp.eval(`bloodCode.event('panel-close', 'file:src', '')`); await want('it closes', `!(${tab('file:src')})`); for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', {type, key:'T', code:'KeyT', windowsVirtualKeyCode:84, modifiers:8 + await modKey(cdp)}); await want('and comes back with its crumbs', `${tab('file:src')} && ${crumbs('alpha *src tide low.txt')}`)
+      await click(crumb('')); await want('the project shows the crumbs too', `${tab('files')} && ${crumbs('*alpha src tide low.txt')}`)
+      await click(crumb('src/tide/low.txt')); await want('the last crumb leads back', `${tab('file:src/tide/low.txt')} && document.querySelectorAll('[data-panel-tab]').length === 1`)
+      // Outside the project.
+      await cdp.eval(`bloodCode.event('media-link', '/srv/charts/', '')`); await want('a link opens a folder of the machine', `${tab('file:/srv/charts')} && ${crumbs('srv *charts')} && !!${row('key.txt')} && !document.querySelector('[data-act=menu-panel-crumb]') && !document.querySelector('[aria-label="Expand all folders"]')`); await cdp.screenshot('folder-tabs-machine')
+      await hit('north/'); await hit('north/fjord.txt'); await want('its files open whole and alone', `${tab('file:/srv/charts/north/fjord.txt')} && ${crumbs('srv charts north *fjord.txt')} && !document.querySelector('file-tree-container')`)
+      await click(crumb('/srv')); await want('above it the next folder is chosen', `${tab('file:/srv')} && ${crumbs('*srv charts north fjord.txt')} && ${row('charts/')}?.getAttribute('aria-selected') === 'true'`)
+      const asked = await (await fetch(baseUrl + '/e2e/folders')).json(); for (const one of ['/srv/charts ', '/srv/charts north', '/srv ']) if (!asked.includes(one)) bad.push('not asked: ' + one)
+      return {ok:!bad.length && !cdp.pageErrors.length, bad, errors:cdp.pageErrors}
+    } finally { await cdp.eval("['blood:closed', 'blood:panel'].forEach(k => localStorage.removeItem(k))").catch(() => {}); await post(baseUrl + '/e2e/reads'); await post(baseUrl + '/e2e/folders') }
+  },
+
+  // A book and a letter closed while their viewer still loads leave no worker behind.
+  async viewerGone(cdp, baseUrl) {
+    const {waitFor, loaded} = controls(cdp), left = {}
+    await post(baseUrl + '/e2e/reads?is=1')
+    try {
+      for (const [name, file] of [['tide.epub', 'panel_book.js'], ['letter.docx', 'panel_office.js']]) {
+        await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+        if (!await waitFor("!!document.querySelector('[data-input=draft]')?.pen") || !await loaded('panel_look.js')) return {ok:false, reason:'No page'}
+        await cdp.eval(`(() => { const W = Worker, app = bloodCode, event = app.event, tab = 'file:${name}'; window.e2eWorkers = []; window.Worker = class extends W { constructor(u, o) { super(u, o); e2eWorkers.push(String(u)) } }
+          app.event = (...a) => { const r = event(...a); if (a[0] === 'panel-look' && a[2].startsWith('size')) queueMicrotask(() => { window.e2eShut = true; event('panel-close', tab, '') }); return r }; event('panel-tab', tab, '') })()`)
+        if (!await waitFor(`window.e2eShut && performance.getEntriesByType('resource').some(r => r.name.includes('/${file}') && r.responseEnd)`)) return {ok:false, reason:'Never closed: ' + name}
+        await pause(500); left[name] = await cdp.eval('e2eWorkers')
+      }
+      return {ok:Object.values(left).every(l => !l.length) && !cdp.pageErrors.length, left, errors:cdp.pageErrors}
+    } finally { await post(baseUrl + '/e2e/reads') }
+  },
+
   async paletteNames(cdp, baseUrl) {
     const {waitFor, press} = controls(cdp)
     await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
@@ -2319,9 +2720,9 @@ const SUITES = {
     const visit = async (ms, far) => {
       const deaf = await listen(cdp, `localStorage.removeItem('blood:machine'); localStorage.setItem('blood:pairs', '${far ? JSON.stringify([{id:'env-e2e-far', label:'Far', http:'http://127.0.0.1:9', until:Date.now() + 1e9, token:'e2e'}]) : '[]'}'); window.desktopBridge = { getLocalEnvironmentEnabled: () => true, getLocalEnvironmentBearerToken: async () => 'e2e', getLocalEnvironmentBootstraps: () => [{ id: 'primary', label: 'Second', httpBaseUrl: '${two.url}', wsBaseUrl: '${two.url.replace('http', 'ws')}', ...(${typeof ms === 'string' ? ms : `performance.now() >= ${ms}`} ? { bootstrapToken: 'e2e' } : {}) }] }`)
       try {
-        await cdp.goto(baseUrl + '/'); const said = n => `e2eSaid.some(s => s[0] === '${n}')`, box = "!!document.querySelector('[data-machines]')", asks = ms > 15000 && await waitFor(box, 20000)
+        await cdp.goto(baseUrl + '/'); const said = n => `e2eSaid.some(s => s[0] === '${n}')`, box = "!!document.querySelector('[data-no-machine]')", asks = ms > 15000 && await waitFor(box, 20000)
         const up = await waitFor(`e2eSaid.some(s => s[0] === 'conn-up' && s[1] === 'env-e2e-two')`, 10000); await pause(300)
-        return {asks, up, asked:await cdp.eval(said('machine')), box:await cdp.eval(box), elsewhere:await cdp.eval("e2eSaid.some(s => s[0] === 'conn-try' && s[1] !== 'env-e2e-two')")}
+        return {asks, up, asked:await cdp.eval(said('machine-none')), box:await cdp.eval(box), elsewhere:await cdp.eval("e2eSaid.some(s => s[0] === 'conn-try' && s[1] !== 'env-e2e-two')")}
       } finally { await deaf() }
     }
     try {
@@ -2348,6 +2749,75 @@ const SUITES = {
       return {ok:Object.values(got).every(Boolean), ...got}
     } finally { two.proc.kill(); await deaf(); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); cdp.pageErrors.length = 0 }
   },
+
+  // Addresses typed in the browser: a page that is nowhere says so, and a link with a prompt fills the message box, also over a thread, without sending.
+  async linkAddresses(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, text = 'document.body.innerText', draft = "document.querySelector('[data-input=draft]').innerText"
+    const sent = async () => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => /launchThread|dispatchCommand/.test(r.tag) && JSON.stringify(r.payload).includes('from a link')).length
+    try {
+      await cdp.goto(baseUrl + '/nowhere/at/all'); await want('not found', `${text}.includes('Page not found')`); await cdp.screenshot('address-lost')
+      await click('[data-act=page-home]'); await want('goes home', `!${text}.includes('Page not found') && location.pathname === '/'`)
+      await cdp.goto(baseUrl + '/new'); await want('no prompt', `${text}.includes('This link has no prompt.')`)
+      await cdp.goto(baseUrl + '/new?repo=someone/nowhere&prompt=Hi'); await want('no project', `${text}.includes("You don't have someone/nowhere") && ${text}.includes('Use without project')`); await cdp.screenshot('address-missing')
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main?prompt=Words%20from%20a%20link'); await want('words', `${draft}.includes('Words from a link') && !location.search`)
+      if (await sent()) bad.push('was sent by itself')
+      return {ok: !bad.length, bad}
+    } finally { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor("!!document.querySelector('[data-input=draft]')?.pen"); await cdp.eval("bloodCode.event('draft', '', '')").catch(() => {}); cdp.pageErrors.length = 0 }
+  },
+
+  // The app for phones: each store's button opens a code beside it, Escape closes it, and the link in it leads to the store.
+  async storeCodes(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, pop = "document.querySelector('[data-r=layer] [data-slot=popover-popup]')"
+    try {
+      await cdp.goto(baseUrl + '/settings/about'); await want('loads', "!!document.querySelector('[data-act=menu-set-store][data-id=ios]')")
+      for (const [id, name, place] of [['ios', 'App Store', 'apps.apple.com'], ['android', 'Google Play', 'play.google.com']]) {
+        const button = `[data-act=menu-set-store][data-id=${id}]`; await cdp.eval(`document.querySelector('${button}').scrollIntoView({block:'center'})`); await click(button)
+        await want(name, `${pop}.innerText.includes('Scan with your phone camera.') && !!${pop}.querySelector('svg[aria-label="${name} link"] path') && ${pop}.querySelector('a').host === '${place}'`)
+        await want(name + ' is on the page', `(r => r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight)(${pop}.getBoundingClientRect())`)
+        await cdp.screenshot('store-' + id); await press('Escape'); await want(name + ' closes', `!${pop}`)
+      }
+      return {ok: !bad.length, bad}
+    } finally { await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main') }
+  },
+
+  // A project on two machines: the thread's menu takes an action over from the t3.json, and the page changes actions, repositories and worktree commands where they are.
+  async projectsFar(cdp) { return ownPair(cdp, async ({own, far, click, waitFor, bad}) => {
+    const sent = async (of, tag) => (await (await fetch(of.url + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag).map(r => r.payload)
+    const until = async (name, test) => { for (const end = Date.now() + 8000; Date.now() < end; await pause(50)) if (await test()) return; bad.push(name) }
+    const acts = async of => (await sent(of, 'server.updateSettings')).flatMap(p => p.patch.projectSettingsOverrides?.['proj-alpha']?.defaultProjectScripts ?? []).map(a => a.id)
+    const type = async (input, text) => { await click(`[data-input=${input}]`); await cdp.send('Input.insertText', {text}) }
+    const at = '2026-12-24T04:00:00.000Z', project = workspaceRoot => ({kind:'project.updated', project:{id:'proj-alpha', title:'alpha', workspaceRoot, createdAt:at, updatedAt:at, isScratch:false, repositoryIdentity:{canonicalKey:'github.com/e2e/alpha'}}})
+    for (const [of, root] of [[own, '/tmp/e2e/one'], [far, '/srv/alpha']]) { await post(of.url + '/e2e/list', {changes:[project(root)]}); await post(of.url + '/e2e/t3json', {scripts:[{name:'Dev', command:'bun dev'}]}) }
+    await cdp.goto(own.url + '/env-e2e-own/e2e-thread-main'); await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-two')`)
+    await click('[aria-label="Choose project action"]'); await cdp.screenshot('actions-offered'); await click('[data-act=menus-act-import]')
+    await until('the offered action was not taken over', async () => (await acts(own)).join() === 'dev'); if ((await acts(far)).length) bad.push('the other machine was changed too')
+    if (!await waitFor(`!!document.querySelector('[aria-label="Run Dev"]')`)) bad.push('the action has no button')
+    await cdp.goto(own.url + '/settings/projects'); await waitFor(`e2eSaid.some(s => s[0] === 'fleet-up' && s[1] === 'env-e2e-two')`)
+    await click('[data-act=menu-set-scope]'); await click('[data-act=set-scope][data-id*="github.com/e2e/alpha"]')
+    if (!await waitFor(`document.body.innerText.includes('Different actions across checkouts')`)) bad.push('different actions are not told')
+    await cdp.screenshot('projects-far'); await click('[data-act=menu-home-act]'); await type('menus-act-name', 'Run tests'); await type('menus-act-command', 'bun test'); await click('[data-act=menus-act-save]')
+    for (const of of [own, far]) await until('no new action on ' + (of === own ? 'this' : 'the other') + ' machine', async () => (await acts(of)).includes('run-tests'))
+    if (!await waitFor(`!document.querySelector('[data-input=menus-act-name]')`)) bad.push('the window stays')
+    await click('[data-act=home-untrack][data-id$="/srv/tools"]'); await until('the folder stays', async () => (await sent(far, 'projects.mutate')).some(p => p.untrackFolders?.[0] === '/srv/tools'))
+    await click('[data-act=home-approve]'); await until('the command is not allowed', async () => (await sent(far, 'workspace.approveLayoutCommands')).length === 1)
+    if ((await sent(own, 'projects.mutate')).length || (await sent(own, 'workspace.approveLayoutCommands')).length) bad.push('this machine was asked instead')
+    await type('settings-find', 'translate to'); if (!await waitFor(`document.body.innerText.includes('Translate to English')`)) bad.push('the search does not find Translate to English')
+    await cdp.screenshot('settings-find-translate')
+  }) },
+
+  // A saved view of both lists: chosen it has a star once the list is another, takes that over, and gets another name.
+  async savedViews(cdp) { return ownPair(cdp, async ({own, click, waitFor, bad}) => {
+    for (const [page, kind, search] of [['pull-requests', 'pullRequests', 'work-search'], ['issues', 'issues', 'work-isearch']]) {
+      const want = async (name, condition) => { if (!await waitFor(condition)) bad.push(page + ': ' + name) }, VIEWS = '[data-act=menu-work-views]', star = `!!document.querySelector('${VIEWS} [aria-label="Modified view"]')`
+      const type = async (input, text) => { await click(`[data-input=${input}]`); await cdp.send('Input.insertText', {text}) }
+      await cdp.goto(own.url + '/' + page); await click(VIEWS); await click('[data-act=menu-work-view-save]'); await type('work-view-name', 'Mine'); await click('[data-r=layer] form button[type=submit]')
+      await want('not chosen after it was saved', `document.querySelector('${VIEWS}')?.innerText.trim() === 'Mine' && !(${star})`)
+      await type(search, 'boat'); await want('no star', star); await cdp.screenshot('saved-view-' + kind)
+      await click(VIEWS); await click('[data-act=work-view-set]'); await want('the star stays', `!(${star}) && localStorage.getItem('t3.${kind}.savedViews')?.includes('boat')`)
+      await click(VIEWS); await click('[data-act=menu-work-view-name]'); await type('work-view-name', ' too'); await click('[data-r=layer] form button[type=submit]')
+      await want('the old name', `document.querySelector('${VIEWS}')?.innerText.trim() === 'Mine too' && localStorage.getItem('t3.${kind}.savedViews')?.includes('Mine too')`)
+    }
+  }) },
 
   // What the desktop app saved about other machines reaches Blood with its addresses as the browser writes them, and one that is no address as it is.
   async savedWays(cdp, baseUrl) {
@@ -2407,6 +2877,196 @@ const SUITES = {
     } finally { await cdp.eval(KEYS).catch(() => {}) }
   },
 
+  // The ways to another thread beside a plain click, a closed tab after a reload, and what waits on the icon of the tab.
+  async sideWays(cdp, baseUrl) {
+    const {click, waitFor} = controls(cdp), got = {}, at = id => baseUrl + '/env-e2e-local/' + encodeURIComponent(id), main = at('e2e-thread-main')
+    const ready = () => waitFor("!!document.querySelector('[data-input=draft]')?.pen"), up = '[data-r=crumb] [data-act=talk-up]', side = `[data-act=talk-side][data-side=""]`, tab = `document.querySelector('[data-side-chat-pane] iframe')`
+    const mouse = async (selector, button) => { const {x, y} = await cdp.eval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return {x:r.x + r.width / 2, y:r.y + r.height / 2} })()`); for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type, x, y, button, buttons:type === 'mousePressed' ? (button === 'right' ? 2 : 4) : 0, clickCount:1}) }
+    const shows = (...words) => waitFor(`(() => { const t = document.querySelector('[data-r=layer]')?.innerText ?? ''; return ${JSON.stringify(words)}.every(w => t.includes(w)) })()`)
+    try {
+      await cdp.goto(at(THREAD_SUB)); if (!await ready() || !await waitFor(`!!document.querySelector('${up}')?.offsetWidth`)) return {ok:false, reason:'No parent above the conversation'}
+      got.named = await cdp.eval(`document.querySelector('${up}').ariaLabel.startsWith('Open parent thread: ')`)
+      await mouse(up, 'right'); got.parentMenu = await shows('Archive thread') && await cdp.eval("!document.querySelector('[data-r=layer]').innerText.includes('Find in thread')"); await cdp.screenshot('side-ways-parent')
+      await cdp.eval("void bloodCode.event('layer-close')"); await click(up); got.parentOpens = await waitFor("location.pathname.endsWith('e2e-thread-main')")
+      const open = async () => { await waitFor("!!document.querySelector('[data-act=talk-kin-prev]')?.offsetWidth"); if (!await cdp.eval(`!!document.querySelector('${side}')?.offsetWidth`)) await click('[data-act=talk-kin-prev]'); return waitFor(`!!document.querySelector('${side}')?.offsetWidth`) }
+      if (!await open()) return {ok:false, reason:'No subagent to open', ...got}
+      await mouse(side, 'right'); got.sideMenu = await shows('Open in side panel', 'Open in main view'); await cdp.screenshot('side-ways-menu')
+      await click('[data-r=layer] [role=menuitem]'); got.beside = await waitFor(`!!${tab}`) && await cdp.eval("location.pathname.endsWith('e2e-thread-main')")
+      await cdp.eval(`void bloodCode.event('panel-close', 'chat:' + ${JSON.stringify(THREAD_SUB)}, '')`); got.closed = await waitFor(`!${tab} && (localStorage.getItem('blood:closed') ?? '').includes('chat:')`)
+      await cdp.goto(main); await ready(); await open()
+      const mac = await cdp.eval("/mac/i.test(navigator.platform)")
+      for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', {type, key:'T', code:'KeyT', windowsVirtualKeyCode:84, modifiers:8 + (mac ? 4 : 2)})
+      got.reopened = await waitFor(`!!${tab}`); await cdp.screenshot('side-ways-reopened')
+      const icon = "document.querySelector('link[rel=icon]')?.sizes.value === '64x64'"
+      await cdp.eval(`(async () => { window.Notification = Object.assign(class extends EventTarget { close() {} }, { permission: 'granted' }); Object.defineProperty(document, 'hasFocus', { value: () => false, configurable: true })
+        const { extra } = await import(performance.getEntriesByType('resource').find(r => r.name.includes('/main.js')).name); extra.note(JSON.stringify({ mode: 'notifications', kind: 'completion', place: 'x', id: 'y', title: 'Done', text: '' })) })()`)
+      got.counted = await cdp.eval(icon); await cdp.eval("void dispatchEvent(new Event('focus'))"); got.plain = !await cdp.eval(icon)
+      got.errors = await cdp.eval('(window.bloodCodeErrors ?? []).length') === 0
+      return {ok:Object.values(got).every(Boolean), ...got}
+    } finally { await cdp.eval("['blood:closed', 'blood:panel'].forEach(k => localStorage.removeItem(k))").catch(() => {}) }
+  },
+
+  // On Windows the app shows the notes of threads, with a stand-in for it here: what it is given, a click that opens the thread, what it cannot show, and what it kept over a reload.
+  async appNotes(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, KEY = 't3code:client-settings:v1', env = 'env-e2e-local', main = 'e2e-thread-main', soon = Date.now() + 1e9
+    await cdp.goto(`${baseUrl}/${env}/${main}`); const was = await cdp.eval(`localStorage.getItem('${KEY}')`), deaf = await listen(cdp, `if (parent === window) {
+      localStorage.setItem('${KEY}', JSON.stringify({...JSON.parse(localStorage.getItem('${KEY}') || '{}'), notificationMode:'notifications'}))
+      const app = window.e2eApp = {shown:[], closed:[], ready:0, takes:true}, web = window.e2eWeb = []
+      const bridge = {getClientPlatform:() => 'win32', setNotificationBadge:async b => { app.badge = b.count }, revealWindow:async () => {}, threadNotifications:{show:async n => { app.shown.push(n); return app.takes }, close:async id => { app.closed.push(id) }, setReady:async on => { app.ready += on ? 1 : 0 }, onEvent:f => { app.tell = f; return () => {} }}}
+      Object.defineProperty(window, 'desktopBridge', {configurable:true, get:() => Error().stack.includes('/prefs.js') ? bridge : undefined}); document.hasFocus = () => false
+      window.Notification = Object.assign(class extends EventTarget { constructor(title) { super(); web.push(title) } close() {} }, {permission:'granted'}) }`)
+    const note = (id, title) => cdp.eval(`import('./main.js').then(({extra}) => extra.note(${JSON.stringify(JSON.stringify({mode:'notifications', kind:'completion', env, place:'', id, up:'', visited:5, title, text:'A thread'}))}))`), last = 'e2eApp.shown.at(-1)'
+    try {
+      await cdp.goto(`${baseUrl}/${env}/${encodeURIComponent(THREAD_SUB)}`); await want('the app is told once that the page listens', '!!window.e2eApp && e2eApp.ready === 1')
+      await note(main, 'Done'); await want('the app shows it', `e2eApp.shown.length === 1 && /^[a-f0-9]{16}$/.test(${last}.tag) && ${last}.id.length === 36 && ${last}.environmentId === '${env}' && ${last}.threadId === '${main}' && ${last}.sideChatParentId === null && ${last}.completion && ${last}.visitedAtMs === 5 && !e2eWeb.length && e2eApp.badge === 1`)
+      await note(main, 'Again'); await want('a new one takes the place of the last', `e2eApp.shown.length === 2 && e2eApp.closed[0] === e2eApp.shown[0].id && e2eApp.shown[0].tag === ${last}.tag && e2eApp.badge === 1`)
+      await cdp.eval(`e2eApp.tell({type:'activated', target:{id:${last}.id, environmentId:'${env}', threadId:'${main}', sideChatParentId:null}})`); await want('a click opens the thread', `location.pathname.endsWith('/${main}') && e2eApp.badge === 0`)
+      await cdp.eval('e2eApp.takes = false'); await note(main, 'Refused'); await want('one the app does not take is shown by the page', `e2eWeb.join() === 'Refused' && e2eApp.badge === 1`)
+      await cdp.eval('e2eApp.takes = true'); await note('e2e-other', 'Late'); await cdp.eval(`e2eApp.tell({type:'failed', notification:${last}})`); await want('and one that failed later', `e2eWeb.join() === 'Refused,Late' && e2eApp.badge === 2`)
+      await cdp.eval(`dispatchEvent(new Event('focus'))`); await want('all go when the reader is back', 'e2eApp.badge === 0')
+      await cdp.eval(`e2eApp.tell({type:'restore', notifications:[{id:'kept', tag:'a', environmentId:'${env}', threadId:'${main}', visitedAtMs:${soon}}, {id:'gone', tag:'b', environmentId:'${env}', threadId:'no-such-thread', visitedAtMs:null}]})`); await want('what the app kept is known again, and goes when its thread is gone', `e2eApp.closed.includes('gone') && !e2eApp.closed.includes('kept') && e2eApp.badge === 1`)
+      await cdp.eval(`dispatchEvent(new Event('focus'))`); await want('the kept one goes too', `e2eApp.closed.includes('kept') && e2eApp.badge === 0`)
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await deaf(); await cdp.eval(was === null ? `localStorage.removeItem('${KEY}')` : `localStorage.setItem('${KEY}', ${JSON.stringify(was)})`).catch(() => {}) }
+  },
+
+  // What comes back late belongs to the message it was asked for. The app's answers are given here, by a stand-in for it.
+  async lateAnswers(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, main = 'e2e-thread-main', PEN = `document.querySelector('[data-input=draft]')?.pen`, shot = `document.querySelector('[aria-label="Preview image.png"]')`
+    const deaf = await listen(cdp, `{ const asked = window.e2eAsked = [], bridge = {takeWslImagePaste:() => new Promise(ok => asked.push(ok)), getPathForFile:() => '/w/a.bin', getLocalEnvironmentBootstraps:() => [{id:'wsl', runningDistro:'Ubuntu', httpBaseUrl:null, bootstrapToken:null}]}
+      Object.defineProperty(window, 'desktopBridge', {configurable:true, get:() => /\\/(wsl|comp_files)\\.js/.test(Error().stack) ? bridge : undefined}) }`)
+    const open = async id => { await cdp.eval(`bloodCode.event('open', '${id}', '')`); await want('the thread ' + id, `decodeURIComponent(location.pathname).endsWith('/${id}') && !!${PEN}`) }
+    const paste = () => cdp.eval(`document.querySelector('[data-input=draft]').dispatchEvent(Object.assign(new ClipboardEvent('paste', {clipboardData:new DataTransfer(), bubbles:true, cancelable:true}), {real:true}))`)
+    const png = `(async () => { const c = new OffscreenCanvas(20, 20); c.getContext('2d').fillRect(0, 0, 20, 20); return new Uint8Array(await (await c.convertToBlob()).arrayBuffer()) })()`, off = `e2eSaid.filter(s => s[0] === 'comp-prep-off').length`
+    try {
+      await cdp.goto(`${baseUrl}/env-e2e-local/${main}`); if (!await waitFor(`!!${PEN} && !!window.e2eAsked`)) throw Error('No message box')
+      await paste(); await want('the app is asked for the picture', 'e2eAsked.length === 1'); await open(THREAD_SUB)
+      await cdp.eval(`${png}.then(e2eAsked[0])`); await want('the picture came', `${off} === 2`); await pause(150); if (await cdp.eval(`!!${shot}`)) bad.push('the thread that is open now got it')
+      await open(main); await want('the one it was pasted in has it', `!!${shot}`); await cdp.screenshot('late-picture')
+      await paste(); await cdp.eval('e2eAsked[1](null)'); await want('an empty clipboard holds nothing back', `${off} === 3`)
+      // A server of WSL that only starts has no address yet.
+      await cdp.eval(`import('./comp_files.js').then(({held}) => import('./main.js').then(({extra}) => { const was = window.bloodCodeServer; window.bloodCodeServer = 'http://10.0.0.9:1'; held.set('e2e-no', new File(['x'], 'a.bin')); extra['file-no']('e2e-no\\nNo room for it'); setTimeout(() => { window.bloodCodeServer = was }, 50) }))`)
+      await want('a file that is not taken says so', `e2eSaid.some(s => s[0] === 'talk-note-pill-wrong' && s[1] === 'No room for it')`)
+      return {ok: !bad.length && !cdp.pageErrors.length, bad, errors: cdp.pageErrors}
+    } catch (e) { return {ok:false, bad: [...bad, e.message.split('\n')[0]]} } finally { await deaf() }
+  },
+
+  // Every button and handle that carries no `data-act` of its own must be heard by something: it is pressed with the mouse, and a press that neither a
+  // script takes, nor Blood hears, nor the page shows twice is one that does nothing.
+  async bareButtons(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), dead = [], seen = new Set(), ask = (path, body) => post(baseUrl + '/e2e/' + path, body); let pressed = 0
+    const watch = `{ window.e2eTook = 0; window.open = () => null
+      for (const [of, name] of [[Event.prototype, 'preventDefault'], [Event.prototype, 'stopPropagation'], [Event.prototype, 'stopImmediatePropagation'], [Element.prototype, 'setPointerCapture']]) { const was = of[name]; of[name] = function (...a) { if (!(this instanceof Event) || /^(click|pointerdown|mousedown|pointerup)$/.test(this.type)) window.e2eTook++; return was.apply(this, a) } }
+      window.e2eBare = () => [...document.querySelectorAll('button,[role=button],[data-card-grip],[data-layout-key]')].filter(e => !e.closest('[data-act]') && e.type !== 'submit' && !e.matches(':disabled,[aria-disabled=true]') && !e.closest('[inert]') && e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && e.getBoundingClientRect().width > 1)
+      window.e2eSign = e => [e.localName, e.getAttribute('aria-label') ?? e.textContent.trim().slice(0, 40), [...e.attributes].map(a => a.name).filter(a => a.startsWith('data-')).join(' '), e.className].join('|').replace(/\\d+/g, '#') }`
+    const stop = await listen(cdp, watch)
+    // Presses the button with this sign. "" when it is gone or covered, "dead" when nothing came of it, and what came of it otherwise.
+    const once = async sign => {
+      const at = await cdp.eval(`(async () => { const e = e2eBare().find(e => e2eSign(e) === ${JSON.stringify(sign)}); if (!e) return null; e.scrollIntoView({ block: 'nearest', behavior: 'instant' }); await new Promise(r => setTimeout(r, 30))
+        const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2; return e.contains(document.elementFromPoint(x, y)) ? { x, y } : null })()`)
+      if (!at) return ''
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at }); await pause(60)
+      await cdp.eval(`window.e2eTook = 0; e2eSaid.length = 0; window.e2eMoved = 0; window.e2eEye?.disconnect(); (window.e2eEye = new MutationObserver(l => { e2eMoved += l.filter(m => !m.target.closest?.('[data-tip],[role=tooltip]')).length })).observe(document.getElementById('root'), { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-expanded', 'aria-pressed', 'aria-selected', 'data-open', 'open', 'hidden'] })`)
+      for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 })
+      await pause(90)
+      return cdp.eval("e2eTook ? 'taken' : e2eSaid.some(s => !/^(at|now|tick)$/.test(s[0])) ? 'told' : e2eMoved ? 'shown' : 'dead'")
+    }
+    const look = async (name, url, ready, page = '') => {
+      const open = async () => { await cdp.goto(baseUrl + url); await waitFor(ready); if (page) await cdp.eval(`void bloodCode.event('page', ${JSON.stringify(page)}, '')`); await pause(350) }
+      await open()
+      for (const sign of await cdp.eval('e2eBare().map(e2eSign)')) {
+        if (seen.has(sign)) continue
+        seen.add(sign)
+        let got = await once(sign); if (!got) { seen.delete(sign); continue }
+        // What moved may have moved by itself: then it has to do so again.
+        if (got === 'shown') got = await once(sign) || got
+        pressed++; if (got === 'dead') dead.push(name + ': ' + sign.split('|').slice(0, 3).join('|'))
+        await open()
+      }
+    }
+    const thread = '/env-e2e-local/e2e-thread-main', pen = "!!document.querySelector('[data-input=draft]')?.pen", any = "document.getElementById('root').textContent.length > 40"
+    try {
+      for (const name of ['talk', 'work', 'list']) { await ask('scene?is=' + name); await look(name, thread, `document.querySelector('[data-r=rows]')?.textContent.includes('${SCENES[name].end}') && ${pen}`) }
+      await ask('scene')
+      await look('start', '/', any); await look('agents', '/agents', any)
+      for (const page of ['usage', 'pull-requests', 'issues', ...['', '/general', '/appearance', '/chat', '/diffs', '/keybindings', '/voice', '/snap-shot', '/providers', '/tools', '/threads', '/browser', '/devices', '/scheduled-tasks', '/projects', '/source-control', '/worktrees', '/connections', '/access', '/secrets', '/maintenance', '/labs', '/blood-code', '/about', '/archived', '/diagnostics', '/open-source-licenses'].map(p => 'settings' + p)]) await look(page, thread, pen, page)
+      return { ok: !dead.length && pressed > 0 && !cdp.pageErrors.length, pressed, dead }
+    } finally { await stop(); await ask('scene'); await cdp.goto(baseUrl + thread) }
+  },
+
+  // The notices at the top right, with a real mouse and real keys.
+  async toastStack(cdp, baseUrl) {
+    const {click, waitFor, loaded, press} = controls(cdp), got = {}, say = (kind, what) => cdp.eval(`void bloodCode.event('say', ${JSON.stringify(kind)}, ${JSON.stringify(what)})`)
+    const all = '[data-slot=toast-viewport] > [data-toast]:not([data-ending-style])', away = () => cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 400, y: 600 })
+    const place = (n, more = '') => cdp.eval(`(() => { const e = document.querySelectorAll('${all}')[${n}]${more}, r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, top: r.top, right: innerWidth - r.right } })()`)
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main'); await waitFor("!!document.querySelector('[data-input=draft]')?.pen"); await loaded('toasts.js'); await away()
+    for (const n of [1, 2, 3, 4]) await say('error', `Boat ${n} leaks\nWater in hull ${n}.`)
+    got.four = await waitFor(`document.querySelectorAll('${all}').length === 4`); await pause(600)
+    got.front = await cdp.eval(`(() => { const f = document.querySelectorAll('${all}'), shown = [...f].filter(e => +getComputedStyle(e).opacity > 0); return f[0].textContent.includes('Boat 4') && shown.length === 3 })()`)
+    const corner = await place(0); got.corner = corner.top < 120 && corner.right > 0 && corner.right < 60
+    got.noWayBack = await cdp.eval("!document.querySelector('[data-r=notice]').textContent.includes('Back to T3 Code')")
+    // Over them they open, and their time stands still.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: corner.x, y: corner.y }); await pause(700)
+    got.open = await cdp.eval(`(() => { const r = [...document.querySelectorAll('${all}')].map(e => e.getBoundingClientRect()); return r[1].top >= r[0].bottom - 1 && r[2].top >= r[1].bottom - 1 })()`)
+    await pause(5200); got.waits = await cdp.eval(`document.querySelectorAll('${all}').length === 4`)
+    await cdp.eval("navigator.clipboard.writeText = async v => { window.e2eCopied = v }")
+    await click(`${all} [aria-label="Copy error"]`); got.copy = await waitFor("window.e2eCopied === 'Water in hull 4.' && !!document.querySelector('[aria-label=\"Copied error\"]')")
+    // A swipe to the right puts the first away.
+    const at = await place(0, ".querySelector('[data-slot=toast-icon]')"); await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y }); await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 })
+    for (let i = 1; i <= 6; i++) await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x + i * 12, y: at.y, button: 'left', buttons: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x + 72, y: at.y, button: 'left', clickCount: 1 })
+    got.swipe = await waitFor(`document.querySelectorAll('${all}').length === 3 && !document.querySelector('${all}').textContent.includes('Boat 4')`)
+    await click(`${all} [data-act=toast-off]`); got.close = await waitFor(`document.querySelectorAll('${all}').length === 2`)
+    // F6 goes there from the message, Tab to the first, Escape puts it away.
+    await away(); await click('[data-input=draft]')
+    for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: 'F6', code: 'F6', windowsVirtualKeyCode: 117 })
+    got.f6 = await cdp.eval("document.activeElement?.dataset.slot === 'toast-viewport'")
+    await press('Tab'); await press('Escape'); got.escape = await waitFor(`document.querySelectorAll('${all}').length === 1`)
+    await press('Escape'); got.none = await waitFor(`!document.querySelector('${all}')`)
+    await say('success', 'Boat is dry'); got.comes = await waitFor(`!!document.querySelector('${all}[data-type=success]')`); got.goes = await waitFor(`!document.querySelector('${all}')`)
+    return { ok: Object.values(got).every(Boolean) && !cdp.pageErrors.length, ...got }
+  },
+
+  // A skill after a colon goes in as its words, a recording is a player in the message box, and a problem with T3 Code opens a thread with its playbook.
+  async chatHelps(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), got = {}, draft = `document.querySelector('[data-input=draft]')`
+    const asked = async tag => (await (await fetch(baseUrl + '/e2e/log')).json()).rpcLog.filter(r => r.tag === tag)
+    const sent = async () => (await asked('orchestration.dispatchCommand')).filter(r => r.payload?.type === 'message.dispatch').length, before = await sent()
+    await post(baseUrl + '/e2e/helps?is=1'); await post(baseUrl + '/e2e/mute?tags=attachments.createUploadUrl')
+    try {
+      await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor(`!!${draft}?.pen`)) return {ok:false, reason:'Missing composer'}
+      await click('[data-input=draft]'); await cdp.send('Input.insertText', {text:'First at 12:30'}); await pause(150)
+      got.time = await cdp.eval(`!document.body.textContent.includes('Tide Check')`)
+      await cdp.send('Input.insertText', {text:' :tide'}); got.list = await waitFor(`document.body.textContent.includes('Tide Check')`)
+      await cdp.screenshot('chat-helps-skill'); await press('Enter')
+      got.words = await waitFor(`${draft}.innerText.includes('First at 12:30 Look at the tide first.') && !${draft}.innerText.includes(':tide') && !${draft}.innerText.includes('name: tide-check')`)
+      got.unsent = await sent() === before
+
+      await cdp.eval(`${draft}.pen.set(''), 0`)
+      await cdp.eval(`(() => { const n = 32000, b = new DataView(new ArrayBuffer(44 + n * 2)), at = (o, t) => [...t].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)))
+        at(0, 'RIFF'); b.setUint32(4, 36 + n * 2, true); at(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, 16000, true); b.setUint32(28, 32000, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); at(36, 'data'); b.setUint32(40, n * 2, true)
+        for (let i = 0; i < n; i++) b.setInt16(44 + i * 2, Math.sin(i / 9) * 9000 * i / n, true)
+        const d = new DataTransfer(); d.items.add(new File([b], 'recording-1766476800000.wav', { type: 'audio/wav' })); ${draft}.dispatchEvent(new DragEvent('drop', { dataTransfer: d, bubbles: true, cancelable: true })) })()`)
+      const chip = `[data-input=draft] [data-voice]`, play = chip + ' [data-voice-play]', slider = `document.querySelector('${chip} [data-voice-at]')`
+      got.player = await waitFor(`document.querySelector('${play}')?.ariaLabel === 'Play recording' && !document.querySelector('${play}').disabled && document.querySelector('${chip} [data-voice-time]').textContent === '0:02'`)
+      got.bars = await waitFor(`(() => { const b = [...document.querySelectorAll('${chip} [data-voice-bars-of] > span')].map(e => e.getBoundingClientRect().height); return b.length === 36 && b[35] > b[2] + 8 })()`)
+      await cdp.screenshot('chat-helps-voice'); await click(play); got.plays = await waitFor(`document.querySelector('${play}')?.ariaLabel === 'Pause recording' && ${slider}.value > 0`)
+      await click(play); got.pauses = await waitFor(`document.querySelector('${play}')?.ariaLabel === 'Play recording'`)
+      await cdp.eval(`${slider}.focus()`); await press('ArrowLeft'); got.back = await cdp.eval(`+${slider}.value === 0`)
+      await click(`${chip} [aria-label="Discard recording"]`); got.gone = await waitFor(`!document.querySelector('${chip}')`)
+
+      await cdp.eval(`bloodCode.event('menu-palette', '', '')`)
+      if (!await waitFor(`document.activeElement?.dataset.input === 'menus-pal'`)) return {ok:false, reason:'No palette', ...got}
+      await cdp.send('Input.insertText', {text:'Triage'}); await waitFor(`document.querySelector('[data-command-palette] [role=option][aria-selected=true]')?.textContent.includes('Triage an issue')`); await press('Enter')
+      got.triage = await waitFor(`document.querySelector('[data-triage-hero]')?.textContent.includes('What went wrong?') && ${draft}.innerText.includes('triage-playbook.md')`)
+      got.once = (await asked('server.prepareTriage')).length === 1; await cdp.screenshot('chat-helps-triage')
+      await cdp.eval(`${draft}.pen.set(''), bloodCode.event('draft', '', ''), 0`); got.plain = await waitFor(`!document.querySelector('[data-triage-hero]')`)
+      const errors = await cdp.eval('window.bloodCodeErrors')
+      return {ok:Object.values(got).every(v => v === true) && !errors.length, ...got, errors}
+    } finally { await post(baseUrl + '/e2e/helps?is=0'); await post(baseUrl + '/e2e/mute?tags=') }
+  },
+
   async auth(cdp, baseUrl) {
     await cdp.goto(`${baseUrl}/connect-agent?client_id=e2e-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&response_type=code&scope=read&state=s1`)
     const res = await cdp.eval(`(async () => {
@@ -2422,7 +3082,7 @@ const SUITES = {
 const wanted = suiteFilter === 'all' ? Object.keys(SUITES) : suiteFilter.split(',').map(s => s.trim())
 for (const name of wanted) if (!SUITES[name]) throw new Error(`Unknown suite: ${name}`)
 // The longest first, so that none of them is left to run alone at the end.
-const LONG = ['scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'farRows', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
+const LONG = ['bareButtons', 'scenes', 'groupIconControls', 'lostSeat', 'mobileSidebar', 'panelResize', 'settingsKeys', 'lostWork', 'narrowDetails', 'firstSend', 'farRows', 'cite', 'usage', 'activity', 'appearance', 'groups', 'menuKeys']
 const rank = name => { const i = LONG.indexOf(name); return i < 0 ? LONG.length : i }
 // These look at the very first frame, which comes too early on a busy machine: they run after all others, with nothing beside them.
 const ALONE = new Set(['bootDrop', 'bootPicture'])
@@ -2450,6 +3110,8 @@ async function worker(others) {
     await cdp.connect()
 
     const run = async ([name, at]) => {
+      // What the one before kept in the browser is not for this one. A server or browser that was given keeps what it has.
+      if (!externalUrl && !externalCdp) { await cdp.send('Page.navigate', { url: 'about:blank' }); await cdp.send('Storage.clearDataForOrigin', { origin: new URL(baseUrl).origin, storageTypes: 'all' }); await pause(250) }
       const t0 = performance.now()
       const result = await SUITES[name](cdp, baseUrl).catch(e => { throw new Error(`[${name}] broke off: ${e?.message ?? e}`, { cause: e }) })
       const ms = Math.round(performance.now() - t0)

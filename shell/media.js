@@ -1,7 +1,7 @@
 // What pictures, video and sound need from the browser: whether they loaded, playing, zoom, saving and copying.
 // What is shown and what may load is decided in src/media*.blood.
 import { drawing } from './draw.js'
-import { extra, hello, aside, scroller as pane, cut, save } from './main.js'; import { art } from './icon_art.js'; import { pinned } from './link.js'
+import { extra, hello, aside, scroller as pane, cut, save } from './main.js'; import { art } from './icon_art.js'; import { framed } from './copy.js'; import { pinned } from './link.js'
 const app = window.bloodCode, find = s => document.querySelector(s), bridge = window.desktopBridge
 const key = e => e.dataset?.media, tell = (name, e, v = '') => app.event(name, key(e), String(v))
 const tenths = n => Number.isFinite(n) ? Math.floor(n * 10) : 0
@@ -164,7 +164,7 @@ const inline = u => {
   } catch { throw Error('inline') }
 }
 // Another site may not let a page read its picture. The desktop app can.
-const read = async u => {
+export const read = async u => {
   if (/^data:/i.test(u)) return inline(u)
   const r = await fetch(u).catch(() => null); let b
   if (r?.ok) b = await r.blob()
@@ -185,6 +185,14 @@ const clipped = make => {
 }
 const deeds = {
   copy: u => clipped(() => read(u).then(png)),
+  // A captured window goes with what a message box reads to make it one again. HTML carries the same where the browser takes no formats of ours.
+  snap: async (u, rest) => {
+    if (!navigator.clipboard?.write || !window.ClipboardItem) throw Error('clipboard')
+    const [text, part] = cut(rest), image = read(u).then(png), as = type => s => new Blob([s], { type }); image.catch(() => { })
+    const all = { 'image/png': image, 'text/plain': as('text/plain')(text), 'text/html': as('text/html')(framed(text, part)) }, MIME = 'web application/x-t3-context-fragment+json'
+    try { await navigator.clipboard.write([new ClipboardItem({ ...all, [MIME]: as(MIME)(part) })]) } catch { await image; await navigator.clipboard.write([new ClipboardItem(all)]) }
+    const b = document.querySelector('[data-act=media-snap]'); if (b) ticked(b)
+  },
   frame: () => clipped(() => { if (!still(film)) throw Error('gone'); return painted(film, film.videoWidth, film.videoHeight) }),
   add: async (u, name) => { const b = await read(u), d = new DataTransfer(), to = app.place('draft', 'data-input'); if (!to) throw Error("The chat isn't ready to accept input right now."); d.items.add(new File([b], name, { type: b.type })); to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) },
 }

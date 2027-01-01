@@ -1,0 +1,130 @@
+/// A turn too long to send whole: the server sends its prompt and its latest rows, and the line between them brings what was skipped.
+namespace blood_code
+
+/// What is skipped: everything after the item numbered `after` and before `seam`, which is numbered `at`. It is loaded from `cursor`, the
+/// newest first. `run` is set when both ends are in one turn, so its fold stands for the gap while it is closed.
+@derive(Default)
+pub struct Gap { cursor: str, seam: str, at: i64, after: i64, run: str }
+
+/// Reads from a snapshot what it skipped. The window leads with the prompt, and the row after it is where the rest begins.
+pub fn App.window_gap(mut s: App, v: std.json.Cursor) fails { std.json.Bad } {
+    s.window.gap = Gap.default()
+    s.window.gapped = false
+    let cursor = ""
+    text(v, "historyGapCursor", mut cursor)?
+    if cursor.is_empty() { return }
+    let .Some(all) = v.field("projection")?.opt_field("visibleTurnItems")? else { return }
+    let after: i64 = -1
+    let run = ""
+    while all.next_elem()? is .Some(r) {
+        let item = r.field("item")?
+        let (order, of) = (item.i64_or("ordinal", 0)?, "")
+        text(item, "runId", mut of)?
+        if after < 0 { after = order; run = of; continue }
+        if item.str_or("type", "")? == "run_interrupt_request" { continue }
+        s.window.gap = Gap { cursor: cursor, seam: r.str_or("sourceItemId", item.str_or("id", "")?)?, at: order, after: after, run: if of == run { run } else { "" } }
+        return
+    }
+}
+
+/// True while rows are missing in the middle of what is here.
+pub fn App.window_gapped(s: App) -> bool { s.window.thread == s.open && s.window.env == s.box_env_here() && !s.window.gap.cursor.is_empty() }
+
+/// True when something the thread had is not here, above it or in the middle.
+pub fn App.window_lacks(s: App) -> bool { s.window_past() || s.window_gapped() }
+
+/// Where the next part is loaded from. All that is missing is older than the gap's end, so a way to one message starts there.
+pub fn App.window_from(s: App, to: str) -> str { if s.window_gapped() && (!to.is_empty() || !s.window_past()) { s.window.gap.cursor.clone() } else { s.window.cursor.clone() } }
+
+/// Loads the newest of what was skipped. `near` came from scrolling there and waits a moment after one that failed.
+pub fn App.window_gap_go(mut s: App, near: bool) {
+    if !s.window_gapped() || s.window.loading { return }
+    if !near { s.window.hold = 0 }
+    let from = s.window.gap.cursor.clone()
+    s.window_load(from, "")
+}
+
+/// Whether item `i` comes after the gap and item `j` before it, so that nothing is known of what stood between them.
+pub fn App.gap_parts(s: App, i: u64, j: u64) -> bool { s.window_gapped() && s.items[i].order >= s.window.gap.at && s.items[j].order < s.window.gap.at }
+
+/// What is still missing after a part that was asked for from `asked` came: the new cursor for what is above all, and the gap that is left.
+/// After `applyHistoryRangeMeta` of T3 Code (MIT, T3 Tools Inc.).
+pub fn gap_left(g: Gap, top: str, asked: str, items: Vec<Item>, next: str) -> (Gap, str) {
+    let range: Vec<u64> = [i for i in 0..items.len() if items[i].kind != "run_interrupt_request"]
+    let begins = next.is_empty()
+    let (first, above, covers) = (std.u64.MAX, false, begins)
+    for i in range {
+        let n = items[i].order
+        if n <= g.after { covers = true }
+        // The prompt is the first row that is here, so what comes before it is above all.
+        if n < g.after { above = true }
+        if n > g.after && n < g.at && (first == std.u64.MAX || n < items[first].order) { first = i }
+    }
+    let over = if begins { "" } else if above { next.clone() } else { top.clone() }
+    if covers { return (Gap.default(), over) }
+    if first == std.u64.MAX { return (Gap { cursor: if asked == g.cursor { next.clone() } else { g.cursor.clone() }, seam: g.seam.clone(), at: g.at, after: g.after, run: g.run.clone() }, over) }
+    (Gap { cursor: next.clone(), seam: items[first].id.clone(), at: items[first].order, after: g.after, run: g.run.clone() }, over)
+}
+
+/// Puts a part where its numbers say, also between rows that are here.
+pub fn App.gap_join(mut s: App, move news: Vec<Item>) {
+    let known: Set<str> = Set.new()
+    for i in s.items { let _ = known.insert(i.id.clone()) }
+    let fresh: Vec<Item> = []
+    let again: Vec<Item> = []
+    for i in move news { if known.insert(i.id.clone()) { fresh.push(move i) } else { again.push(move i) } }
+    fresh.sort_by { a, b => a.order.cmp(b.order) }
+    let all: Vec<Item> = Vec.with_capacity(fresh.len() + s.items.len())
+    let k: u64 = 0
+    for i in move std.mem.replace(mut s.items, []) {
+        // The rows on both sides may belong to one group with what comes between them.
+        let met = k
+        while k < fresh.len() && fresh[k].order < i.order { if k == met && !all.is_empty() { s.stale.push(all[all.len() - 1].id.clone()) }; all.push(fresh[k].clone()); k += 1 }
+        if k > met { s.stale.push(i.id.clone()) }
+        all.push(move i)
+    }
+    while k < fresh.len() { all.push(fresh[k].clone()); k += 1 }
+    s.items = move all
+    for i in again { s.put_item(i) }
+}
+
+// Drawing
+
+/// The row the line stands over: the first that shows something from the gap's end on. Nothing for the end of the conversation, and
+/// `.None` when the line is not drawn: its place is above what is drawn, or in a turn that is folded.
+pub fn App.gap_row(s: App, rows: Vec<Row>) -> Option<str> {
+    if !s.window_gapped() { return .None }
+    let g: view Gap = s.window.gap
+    let at = s.items.len()
+    for i in 0..s.items.len() { if s.items[i].order >= g.at { at = i; break } }
+    // Without an item there are still rows below, like the queue.
+    if s.items.is_empty() { return .Some("") }
+    if at < s.first_item() { return .None }
+    if !g.run.is_empty() && at < s.items.len() { let fold = s.fold_of(at); if !s.unfolded.contains(fold) && rows.any({ r => r.id == fold }) { return .None } }
+    // A group of tools goes on to where the next row begins.
+    for k in 0..rows.len() {
+        if rows[k].kind is .Fold || rows[k].kind is .Working || rows[k].id == "step:" { continue }
+        let end = rows[k].at
+        if rows[k].kind is .Tool {
+            end = s.items.len() - 1
+            for j in k + 1..rows.len() { if !(rows[j].kind is .Fold) && !(rows[j].kind is .Working) && rows[j].at > rows[k].at { end = rows[j].at - 1; break } }
+        }
+        if end >= at { return .Some(rows[k].id.clone()) }
+    }
+    .Some("")
+}
+
+priv fn App.v_gap(s: App) -> str {
+    let rule = "<span aria-hidden=\"true\" class=\"h-px flex-1 border-border/70 border-t border-dashed\"></span>"
+    "<div class=\"messages-timeline-row-frame\" data-k=\"gap:\" data-gap=\"\"><div class=\"chat-content-lane pb-4\"><button type=\"button\" data-act=\"talk-gap\" class=\"flex w-full cursor-pointer items-center gap-3 py-1.5 text-muted-foreground text-xs hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default\"${if s.window.loading { " disabled=\"\"" } else { "" }}>$rule<span class=\"shrink-0\">${if s.window.loading { "Loading skipped items…" } else { "Load skipped items" }}</span>$rule</button></div></div>"
+}
+
+/// The frames of the rows, with the line between the prompt and the rest of a long turn.
+pub fn App.v_gap_frames(s: App, rows: Vec<Row>) -> str {
+    let plain = v_row_frames(rows)
+    let .Some(id) = s.gap_row(rows) else { return plain }
+    let mark = if id.is_empty() { "<div aria-hidden=\"true\" style=\"height:var(--chat-tail" } else { "<div class=\"messages-timeline-row-frame\" data-k=\"${esc(id)}\">" }
+    let (head, tail) = split_first(plain, mark)
+    if head.len() == plain.len() { return plain }
+    "$head${s.v_gap()}$mark$tail"
+}

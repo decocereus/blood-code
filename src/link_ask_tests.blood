@@ -1,0 +1,173 @@
+/// An agent asks for a link to another machine, or for its thread to move to one, and the reader answers.
+namespace blood_code
+
+const LINK_MAY: str = ",access:read,access:write,orchestration:read,orchestration:operate,"
+
+/// On m1, which links to others; m2 is connected and can make codes. Thread a asks with this item.
+priv fn linked_page(item: str) -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    let place = a_place("m1", "0.1.18", "", "")
+    s.update.places = [UpPlace { id: "m1", env: "{\"environmentId\":\"m1\",\"capabilities\":{\"peerLinks\":true}}", may: LINK_MAY, ..place.clone() }, UpPlace { id: "m2", env: "{\"environmentId\":\"m2\",\"capabilities\":{\"peerLinks\":true}}", may: LINK_MAY, ..place }]
+    for id in ["m1", "m2"] { s.peers.lists.insert(id.clone(), "[]"); s.places.ends.insert(id.clone(), "[{\"httpBaseUrl\":\"https://$id.example.net\"}]") }
+    s.event("open", "a", "")
+    s.frame(std.bytes.of_str(chunk("${s.sub}", "{\"kind\":\"snapshot\",\"projection\":{\"runs\":[{\"id\":\"r\",\"status\":\"running\",\"startedAt\":\"2026-12-23T07:59:58.000Z\"}],\"turnItems\":[$item]}}")))?
+    let _ = drain(mut s)
+    s
+}
+
+priv fn link_item(more: str) -> str { "{\"id\":\"lk\",\"runId\":\"r\",\"type\":\"link_request\",\"ordinal\":4,\"linkStatus\":\"pending\"$more}" }
+
+test "the machine an agent means is found by the words it used" {
+    assert hint_rank("Studio", "my studio") == 0 && hint_rank("Studio Mac", "studio") == 1 && hint_rank("Big Studio", "studio") == 2 && hint_rank("Studio", "the studio under the desk") == 3 && hint_rank("Studio", "garden") == 4
+    let all: Vec<Linkable> = [Linkable { label: "Attic", ..a_far("up") }, a_far("up")]
+    assert [l.label.clone() for l in hint_sorted(all, "garden")] == ["Garden", "Attic"] && [l.label.clone() for l in hint_sorted(all, "")] == ["Attic", "Garden"]
+}
+
+/// The code that is waited for.
+priv fn ask_code(s: App) -> str { if s.peers.ask.sent is .Some(a) { "ask\t${a.key}" } else { "ask\t" } }
+priv fn mv_code(s: App) -> str { if s.menus.mv.sent is .Some(m) { m.key.clone() } else { "" } }
+
+test "the best match is chosen, the code is made there, and the answer names the machine" {
+    let s = linked_page(link_item(",\"hint\":\"two\",\"requestedAccess\":\"auto\""))?
+    s.link_ask_open("lk")
+    assert s.ask_plan().env == "m2" && s.v_link_ask().contains("Link a machine") && s.v_link_ask().contains("Continue")
+    s.event("peer-ask-go", "", "")
+    assert s.v_link_ask().contains("What agents here may do there") && s.peers.access == "auto"
+    let _ = drain(mut s)
+    s.event("peer-ask-go", "", "")
+    let asked = drain(mut s)
+    assert asked.contains("placeCode") && asked.contains("\"access\":\"auto\"") && !asked.contains("respondToLinkRequest")
+    // A better match turns up while the code is made, and the code is not for it.
+    s.machines.list.push(Machine { id: "m3", label: "two", ..s.machines.list[1].clone() })
+    s.places.ends.insert("m3", "[{\"httpBaseUrl\":\"https://m3.example.net\"}]")
+    s.peers.access = "full-access"
+    let what = ask_code(s)
+    s.event("link-code", what, "CODE")
+    let said = drain(mut s)
+    assert said.contains("\"pairingCode\":\"CODE\"") && said.contains("\"environmentId\":\"m2\"") && said.contains("https://m2.example.net") && said.contains("\"access\":\"auto\"") && !said.contains("m3.example")
+    // It is good once.
+    s.event("link-code", what, "OLD")
+    assert !drain(mut s).contains("OLD")
+}
+
+test "a code for a form that was closed is not used by the next one" {
+    let s = linked_page(link_item(",\"environmentId\":\"m2\",\"label\":\"Two\""))?
+    let codes: Vec<str> = []
+    for _ in 0..2 { s.link_ask_open("lk"); s.event("peer-ask-go", "", ""); codes.push(ask_code(s)) }
+    let _ = drain(mut s)
+    s.event("link-code", codes[0], "OLD")
+    s.event("link-codeless", codes[0], "denied")
+    assert !drain(mut s).contains("OLD") && s.peers.ask.busy && s.peers.ask.wrong.is_empty()
+    s.event("link-code", codes[1], "NEW")
+    assert drain(mut s).contains("\"pairingCode\":\"NEW\"")
+}
+
+test "a machine's name is only words in the heading" {
+    let s = linked_page(link_item(",\"environmentId\":\"m2\",\"label\":\"Two\""))?
+    for m in mut s.machines.list { if m.id == "m2" { m.label = "<b data-act=\"x\">Two</b>" } }
+    s.link_ask_open("lk")
+    let html = s.v_link_ask()
+    assert !html.contains("<b data-act") && html.split("Link &lt;b data-act=").len() == 3
+    assert v_wizard("A & <i>B</i>", "", "", "", false, "").split("A &amp; &lt;i&gt;B&lt;/i&gt;").len() == 3
+}
+
+test "a machine that is linked already is answered with its link" {
+    let s = linked_page(link_item(",\"hint\":\"two\""))?
+    s.peers.lists.insert("m1", "[{\"environmentId\":\"m2\",\"label\":\"Two\",\"status\":\"active\",\"access\":\"auto\"}]")
+    s.link_ask_open("lk")
+    s.peers.lists.insert("m1", "[{\"environmentId\":\"m2\",\"label\":\"Two\",\"status\":\"active\",\"access\":\"auto\"}]")
+    assert s.v_link_ask().contains("Use this link")
+    s.event("peer-ask-go", "", "")
+    assert drain(mut s).contains("use-existing")
+}
+
+test "an address nobody here knows takes a pasted code, and a code is for one address only" {
+    let s = linked_page(link_item(",\"url\":\"https://elsewhere.example.net\""))?
+    s.link_ask_open("lk")
+    assert s.ask_plan().kind == "address" && !s.ask_plan().ready && s.v_link_ask().contains("Check this address")
+    s.event("set-text", "peer:code", "PASTED")
+    assert s.ask_plan().ready
+    s.event("peer-ask-go", "", "")
+    let said = drain(mut s)
+    assert said.contains("\"pairingCode\":\"PASTED\"") && said.contains("\"urls\":[\"https://elsewhere.example.net\"]") && !said.contains("\"environmentId\":\"")
+}
+
+test "where no code can be made the form asks for one" {
+    let s = linked_page(link_item(",\"environmentId\":\"m2\",\"label\":\"Two\""))?
+    s.link_ask_open("lk")
+    s.event("peer-ask-go", "", "")
+    let what = ask_code(s)
+    s.event("link-codeless", what, "denied")
+    let html = s.v_link_ask()
+    assert html.contains("Your session there cannot create pairing codes. Paste a code from there instead.") && html.contains("Paste the code") && !s.peers.ask.busy
+}
+
+// The card of a move
+
+priv fn move_page(list: str) -> App fails { std.json.Bad } {
+    let s = linked_page(CARD_ASK)?
+    s.dom.paint("root", "<div data-r=\"comp-pill\"></div>")
+    s.render()
+    card_ok(mut s, "menus:mv-list:a", list)?
+    s.peers.lists.insert("m1", "[]")
+    // Both hold the same repository.
+    for i in 0..s.projects.len() { s.projects[i].key = "github.com/someone/thing" }
+    s
+}
+
+test "a machine without a link is linked first, with the access the reader gives, and then the thread goes" {
+    let s = move_page("{\"options\":[],\"scratch\":false}")?
+    let card = s.v_move_card("mv")
+    assert card.contains("Link and move") && card.contains("This machine is not linked to Two yet.") && card.contains("Supervised") 
+    s.event("menus-mv-way", "full-access", "")
+    let _ = drain(mut s)
+    s.event("menus-mv-start", "", "")
+    let asked = drain(mut s)
+    assert asked.contains("placeCode") && asked.contains("full-access") && !asked.contains("threadHandoff.start")
+    // What is chosen while the code is made is for the next time.
+    s.menus.mv.access = "auto"
+    s.menus.mv.machine = "m9"
+    let key = mv_code(s)
+    s.event("link-code", "move\tother", "OLD")
+    s.event("link-code", "move\t$key", "CODE")
+    let linked = drain(mut s)
+    assert linked.contains("peerLinks.link") && linked.contains("\"pairingCode\":\"CODE\"") && linked.contains("full-access") && !linked.contains("OLD") && !linked.contains("threadHandoff.start")
+    ask_ends(mut s, "fleet:up:peer:tie\t$key", ask_good("{\"environmentId\":\"m2\",\"label\":\"Two\"}"))?
+    let said = drain(mut s)
+    assert said.contains("threadHandoff.start") && said.contains("\"environmentId\":\"m2\"") && said.contains("\"turnItemId\":\"mv\"") && said.contains("\"projectId\":\"p2\"")
+}
+
+test "a thread for a machine that is off is not offered the projects of this one" {
+    let s = move_page("{\"options\":[{\"environmentId\":\"m2\",\"label\":\"Two\",\"projectId\":null,\"projectSelectionRequired\":true,\"reason\":\"\",\"projectChoices\":[]}],\"scratch\":false}")?
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"\",\"on\":true},{\"id\":\"m2\",\"label\":\"Two\",\"about\":\"\",\"on\":false,\"off\":true}]")
+    assert s.v_move_card("mv").contains("Two")
+    let _ = drain(mut s)
+    s.event("menus-mv-start", "", "")
+    assert !drain(mut s).contains("\"projectId\":\"p1\"")
+}
+
+test "a link that fails leaves the thread where it is and says why" {
+    let s = move_page("{\"options\":[],\"scratch\":false}")?
+    s.event("menus-mv-start", "", "")
+    let none = mv_code(s)
+    s.event("link-codeless", "move\t$none", "unavailable")
+    assert s.v_move_card("mv").contains("Could not get a pairing code from there.") && !s.menus.mv.busy
+    s.event("menus-mv-start", "", "")
+    let key = mv_code(s)
+    s.event("link-code", "move\t$key", "CODE")
+    let _ = drain(mut s)
+    ask_ends(mut s, "fleet:up:peer:tie\t$key", "{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":\"CODE\"}]}")?
+    let out = drain(mut s)
+    assert s.v_move_card("mv").contains("Could not answer the request. Try again.") && !out.contains("threadHandoff.start") && !out.contains("CODE")
+}
+
+test "a session that may not run agents sees the card and cannot use it" {
+    let s = move_page(card_machine("m2", "Two"))?
+    assert !s.v_move_card("mv").contains("Only someone who can run agents")
+    for p in mut s.update.places { if p.id == "m1" { p.may = ",access:read,orchestration:read," } }
+    assert s.v_move_card("mv").contains("Only someone who can run agents on this machine can move it or decline.")
+    let _ = drain(mut s)
+    s.event("menus-mv-start", "", "")
+    s.event("menus-mv-cancel", "mv", "")
+    assert !drain(mut s).contains("threadHandoff")
+}

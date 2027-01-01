@@ -80,7 +80,7 @@ Chrome’s overall memory use was similar after navigating. With ten times as ma
 
 ## Build from source
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.30 with `./tools/blood-install.sh`, which leaves other versions alone, and install `clang` 19 or later and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.30 with `./tools/blood-install.sh`, which leaves other versions alone, and install `clang` 19 or later and `wasm-ld` (`brew install llvm lld` on macOS). With [Binaryen](https://github.com/WebAssembly/binaryen) installed (`brew install binaryen`), the build splits the WebAssembly module in two so the first visit downloads less. Use Node.js 24.6 or later for the tools and [Bun](https://bun.sh) for browser tests. The build also generates compressed files if `brotli` is installed. The first build downloads the engines and fonts for Office files from npm (90 MB) and keeps them in `.out/.office`.
 
 ```sh
 git clone https://github.com/decocereus/blood-code.git

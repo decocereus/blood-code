@@ -1,4 +1,4 @@
-import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { lights, reveal } from './reveal.js'; import { wear } from './side_width.js'
+import './press.js'; import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, lost, machines, pair, place, request, served, sit, unpair } from './link.js'; import { arrived, hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { lights, reveal } from './reveal.js'; import { wear } from './side_width.js'
 // A reader who shares the screen is covered before anything is drawn.
 try { if (localStorage.getItem('blood:broadcast')) import('./broadcast.js') } catch { }
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
@@ -46,7 +46,7 @@ Object.assign(extra, {
   // Machines: Blood draws the list, the sign-in happens in link.js.
   pair: async link => { try { await pair(link); app.event('machine-added'); if (at) await pick(); else connect() } catch (e) { app.event('machine-wrong', '', e.why ? JSON.stringify(e.why) : e.message ?? String(e)) } },
   repick: () => at ? pick().catch(() => { }) : connect(), hereNow: () => at?.id,
-  unpair: id => { unpair(id); if (at?.id === id) leave(); else pick().catch(() => { }) },
+  unpair: id => { unpair(id); app.event('machine-forget', id); if (at?.id === id) leave(); else pick().catch(() => { }) },
   // When the next attempt is due, in milliseconds. src/connect.blood decides it.
   redial: ms => { clearTimeout(timer); timer = setTimeout(connect, +ms) },
   machineOff: id => switchTo(id, false), machineOn: id => switchTo(id, true),
@@ -83,10 +83,12 @@ const guestPromise = front === 'guest' ? import('./guest.js') : Promise.resolve(
 const hintSeat = place()
 let preConnect = null
 // How long this computer's server may take to start before the page goes on without it. A server that updates its database says so, and may take longer.
-const PATIENCE = 15000; let until = 0, again = 0, gaveUp = 0
+const PATIENCE = 15000; let until = 0, again = 0, gaveUp = 0, tries = 0, partly = false
 const waits = () => { if (!coming()) { until = 0; return false } until ||= performance.now() + PATIENCE; return performance.now() < until }
 // The machines there are. A list read while this computer's server was still coming is behind once it is there: it is read again before a machine is chosen.
-const found = async () => { const early = coming(); return Object.assign(await machines(), { early }) }, behind = l => l.early && !coming()
+const found = async () => { const early = coming(); return Object.assign(await machines(), { early }) }
+// One of which a part could not be read is read again, later each time; the one that is wanted is waited for only at first.
+const behind = l => (l.early && !coming()) || (l.part && tries < 4 && !gaveUp)
 if (!front) {
   preConnect = (async () => {
     const discovered = await found()
@@ -109,7 +111,8 @@ if (!front) {
 
 // The picture of the last page (boot_ghost.js), once the program and the connection are on their way, at the latest right before the program runs.
 const showPicture = () => window.__bloodGhostShow?.(); preConnect?.then(showPicture); setTimeout(showPicture, 40)
-const [wasm, ownServed, guest] = await Promise.all([wasmPromise, servedPromise, guestPromise]); showPicture()
+const fails = e => { window.__bloodFailed?.(e); throw e }
+const [wasm, ownServed, guest] = await Promise.all([wasmPromise, servedPromise, guestPromise]).catch(fails); showPicture()
 const isServed = !!ownServed
 if (isServed) usePaths()
 const root = document.getElementById('root')
@@ -121,12 +124,14 @@ on.dead = e => {
   const bridge = window.desktopBridge, report = ['Blood Code', `Path: ${hash() || location.pathname}`, `Time: ${new Date().toISOString()}`, '', e.stack ?? String(e)].join('\n')
   setTimeout(async () => {
     root.replaceChildren(); extra['front-reload'] = () => location.reload()
-    app = window.bloodCode = await boot(wasm, { root, send: () => { }, on: { ...on, dead: undefined } }); app.event('front', 'broken', JSON.stringify({ why: 'Blood Code stopped because of an error.', report, usual: String(bridge?.isCustomFrontend?.() === true), kept: String(!!(text && id)) }))
+    app = window.bloodCode = await boot(wasm, { root, send: () => { }, on: { ...on, dead: undefined } }).catch(fails); app.event('front', 'broken', JSON.stringify({ why: 'Blood Code stopped because of an error.', report, usual: String(bridge?.isCustomFrontend?.() === true), kept: String(!!(text && id)) }))
+    const { command, copy } = await import('./failed.js'); app.event('broken-line', '', await command())
+    extra['broken-line-copy'] = () => copy(find('[data-broken-line]'), () => app.event('broken-line-copied', '', '1'), keys => app.event('broken-line-copied', '', keys))
   })
 }
 // The server has another build than this page began with.
 on.stale = () => { const k = 'blood:again'; try { if (sessionStorage.getItem(k) > Date.now() - 6e4) return false; sessionStorage.setItem(k, Date.now()) } catch { return false } location.reload(); return true }
-app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on })
+app = window.bloodCode = await boot(wasm, { root, send: s => guest ? guest.send(s) : ws?.readyState === 1 && ws.send(s), on }).catch(fails)
 // Most of what comes in, and every tick, leaves the conversation alone. Going to its end then would lay out the whole page for nothing.
 const timeline = new MutationObserver(() => {})
 // The end is found together with everything else the next frame lays out, unless the reader has gone up by then.
@@ -153,7 +158,9 @@ async function look({ clientSettings } = {}) {
   for (const e of [doc, document.body]) if (e.style.backgroundColor.includes('--boot-paper')) e.style.backgroundColor = ''
   window.__bloodWorn?.(chosen)
 }
-if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac') }
+if (window.desktopBridge || window.webkit?.messageHandlers?.blood) { doc.classList.add('electron'); if (/Mac/.test(navigator.platform)) doc.classList.add('mac'); if (/^win/i.test(navigator.platform)) doc.classList.add('electron-windows') }
+// On Windows and Linux the buttons of the window lie over the page, which leaves them their corner.
+const caption = navigator.windowControlsOverlay, corner = () => { const on = !!caption?.visible; doc.classList.toggle('wco', on); if (on) doc.style.setProperty('--titlebar', `${caption.getTitlebarAreaRect().bottom}px`); else if (!doc.matches('.mac')) doc.style.removeProperty('--titlebar') }; corner(); caption?.addEventListener('geometrychange', corner)
 extra.look = look; matchMedia('(prefers-color-scheme: dark)').addEventListener('change', look)
 if (front) app.event('front', front, JSON.stringify(await page.about(extra)))
 if (isServed) app.event('talk-paths', '1', '')
@@ -216,7 +223,8 @@ document.addEventListener('contextmenu', e => { const b = e.target.closest('[dat
 const held = (e, b) => !b.closest('ul[data-r=list]') ? '' : e.shiftKey ? 'to' : e.metaKey || e.ctrlKey ? 'pick' : ''
 document.addEventListener('click', e => {
   const any = e.target.closest('button,[role=button],[data-act]'), b = e.target.closest('[data-act]'); if (!any || any.type === 'submit') return
-  if (!b || (any !== b && b.contains(any))) return app.event('missing', (any.getAttribute('aria-label') ?? any.textContent).trim().slice(0, 40))
+  // A handle that is dragged and a button that its own script hears do nothing here.
+  if (!b || (any !== b && b.contains(any))) return
   const a = b.dataset.act, box = b.closest('[data-code-block], .chat-markdown-codeblock') ?? b.parentElement?.parentElement
   if (a === 'copy-code') navigator.clipboard.writeText(box.querySelector('pre').textContent); else if (a === 'wrap-code') box.querySelector('pre').style.whiteSpace = box.querySelector('pre').style.whiteSpace ? '' : 'pre-wrap'
   else if (a === 'look') { e.preventDefault(); app.event('toggle-look') }
@@ -234,7 +242,7 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'n') { e.preventDefault(); app.event('new') }
 })
 // One machine is in use at a time; shell/fleet.js watches the others. It starts with the one T3 Code had open, then the one chosen here, then this device.
-let list = [], at, seat = place(), timer, first = hash().slice(1).split('?').slice(1).join('?')
+let list = [], at, seat = place(), timer, first = arrived()
 function starts(all, seat, now) {
   const live = all.filter(m => !m.off), want = [now, seat.thread && seat.machine, localStorage.getItem('blood:machine'), seat.machine]
   // The one that is wanted may be the one that still starts.
@@ -247,31 +255,41 @@ async function lookAgain() {
   if (over) return
   const late = performance.now() >= until; again = coming() ? setTimeout(lookAgain, late ? 2000 : 250) : 0
   if (!again) return at ? pick() : connect()
-  // Once: what else is there takes over, or the page asks for a machine.
-  if (late && !at && gaveUp !== until) { gaveUp = until; connect() }
+  // What else is there takes over, or the page asks for a machine: once, and again while a part of the list could not be read.
+  if (late && (partly || (!at && gaveUp !== until))) { gaveUp = until; await (at ? pick() : connect()) }
 }
 function applyPicked(discovered) {
-  if (coming() || behind(discovered)) again ||= setTimeout(lookAgain, coming() ? 250 : 0)
+  partly = !!discovered.part
+  if (!discovered.part) tries = 0
+  // What is only missing from a list that is not whole stays as it was, and above all the one in use: its socket is open.
+  for (const m of list) if (!discovered.some(x => x.id === m.id) && !lost(discovered, m)) discovered.push(m)
+  if (coming() || behind(discovered) || discovered.part) again ||= setTimeout(lookAgain, coming() ? 250 : discovered.part ? Math.min(500 * 2 ** tries++, 30000) : 0)
   const next = starts(discovered, seat, at?.id); if (!next && (waits() || behind(discovered))) return
   list = discovered; at = next; window.__bloodGhostAt?.(at?.id)
   const primary = list.find(m => m.primary) ?? list.find(m => m.local)
   if (primary) app.event('place-primary', primary.id)
-  app.event('machines', '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine')
+  // While this computer's server is still coming, or a part could not be read, the list may be without one.
+  app.event('machines', coming() || discovered.early || discovered.part ? 'part' : '', JSON.stringify(list.map(m => ({ id: m.id, label: m.label, about: m.about ?? (m.local ? 'This device' : 'From T3 Code'), on: m === at, back: m.backendId, distro: m.distro, ours: !!m.ours, off: !!m.off, relay: !!m.relay })))); if (!at) app.event('machine-none', window.desktopBridge?.getLocalEnvironmentEnabled?.() === false ? 'off' : '')
 }
 // The picture of the sidebar for the next start (boot_ghost.js), only of a machine that is still in use.
 function picture() { window.__bloodGhostSave?.(ws?.up ? at?.id : '') }
-// The page starts over without the machine it had, and without a picture of it.
-function leave() { at = undefined; location.reload() }
+// The page starts over without the machine it had, and without a picture of it, once what goes with that machine is gone from this device.
+async function leave() { at = undefined; over = true; await Promise.race([extra.keptRest?.(), new Promise(ok => setTimeout(ok, 3000))]); location.reload() }
 async function pick() {
   if (over) return
-  applyPicked(await found())
+  const l = await found()
+  // One is known to be gone also while another part of the list could not be read.
+  for (const m of list) if (lost(l, m)) app.event('machine-forget', m.id)
+  // The one in use is not among them any more: no other takes its place on this page.
+  if (at && (lost(l, at) || l.some(m => m.id === at.id && m.off))) return leave()
+  applyPicked(l)
 }
 function onSocketReady(s, mine) {
   s.up = true; if (ws !== s) return
   app.event('place-failed-url', mine.id, ''); app.event('conn-up', mine.id); app.start(nonce); window.ready = mine.label
   if (seat.far) { app.event('lk-open', seat.far); seat = { machine: seat.machine, thread: '' } }
-  if (seat.thread) { app.event(seat.machine && seat.machine !== at.id && !list.some(m => m.id === seat.machine && !m.off) ? 'astray' : 'open', seat.thread); seat = { machine: seat.machine, thread: '' } }
-  if (first) app.event('page', first); first = ''
+  if (seat.thread) { if (!seat.machine || seat.machine === at.id) app.event('open', seat.thread); else if (list.some(m => m.id === seat.machine && !m.off)) app.event('menus-walk', `${encodeURIComponent(seat.machine)}/${encodeURIComponent(seat.thread)}`); else app.event('astray', seat.thread); seat = { machine: seat.machine, thread: '' } }
+  if (first) app.event('address', '', first); first = ''
   setTimeout(picture, 1500)
 }
 async function connect() {
@@ -348,18 +366,22 @@ function adopt(s) {
   }
 }
 // A machine that is switched off leaves the page. When it was the one in use, the next one takes over.
-async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); leave() } else await pick() } catch (e) { app.event('say', '', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
+async function switchTo(id, on) { try { await enable(id, on); if (at?.id === id && !on) { localStorage.removeItem('blood:machine'); write(''); leave() } else await pick() } catch (e) { app.event('say', 'error', on ? 'Could not reconnect environment. ' + e.message : 'Could not disconnect server. ' + e.message) } }
 addEventListener('online', () => app.event('conn-net', '', 'on')); addEventListener('offline', () => app.event('conn-net', '', 'off')); if (!navigator.onLine) app.event('conn-net', '', 'off')
+// From one network to another, a phone never says it was offline. The same event also tells of a new guess of the speed.
+const net = navigator.connection; let road = net?.type; if (road !== undefined) net.addEventListener('change', () => { if (net.type !== road) { road = net.type; app.event('conn-wake') } })
 document.addEventListener('visibilitychange', () => { if (!document.hidden) app.event('conn-wake') }); window.desktopBridge?.onSystemResume?.(() => app.event('conn-wake'))
-hello.push(look, () => app.event('panel-server', '', window.bloodCodeServer ?? ''))
+// Before anything is drawn, as it decides how every shortcut is written.
+const system = () => app.event('set-mac', /mac|iphone|ipad|ipod/i.test(navigator.platform) ? 'yes' : 'no', /linux/i.test(navigator.platform) ? 'linux' : ''); system()
+hello.push(system, look, () => app.event('panel-server', '', window.bloodCodeServer ?? ''))
 if (front) { for (const f of ['talk', 'media', 'chat_page']) import(`./${f}.js`); fetch('./panel_icons.svg').then(r => r.text()).then(t => { const e = document.createElement('div'); e.innerHTML = t; e.firstElementChild.style.position = 'absolute'; document.body.append(e.firstElementChild) }).catch(() => {}); page.open({ pair, extra }) } else {
 connect()
 const core = Promise.allSettled([
   import('./talk.js'), import('./status_pill.js'), import('./menus.js'), import('./comp.js'), import('./snap.js'), import('./comp_mic.js'),
-  import('./panel.js'), import('./settings.js'), import('./work.js'), import('./git.js'), import('./fleet.js'),
+  import('./panel.js'), import('./settings.js'), import('./work.js'), import('./toasts.js'), import('./git.js'), import('./fleet.js'),
 ])
 core.then(() => { import('./desktop.js'); import('./browser.js') })
-import('./chat_page.js'); import('./media.js'); import('./sidebar.js'); import('./chat.js') }
+import('./chat_page.js'); import('./media.js'); import('./sidebar.js'); import('./crumb.js'); import('./chat.js') }
 // What the first picture does not need comes when the page has a moment. What Blood asks of it before that waits in `early`.
 const moment = new Promise(ok => window.requestIdleCallback ? requestIdleCallback(ok, { timeout: 2000 }) : setTimeout(ok, 400))
 moment.then(() => Promise.allSettled([import('./update.js'), import('./welcome.js'), import('./home.js'), import('./linked.js'),
@@ -374,4 +396,4 @@ marksPromise.then(t => { if (t) document.body.insertAdjacentHTML('beforeend', t)
 // edit_far.js puts its own part around what this one does, so it is here first.
 import('./places.js')
 // The account at T3 Connect. A sign-out takes its machines away; when the one in use was among them, the page starts over.
-Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; const again = async () => { const was = at?.id; await pick(); if (was && !list.some(m => m.id === was)) leave() }; l.listen(again); a.start(again) })
+Promise.all([import('./account.js'), import('./account_link.js')]).then(([a, l]) => { Object.assign(extra, a.acts, l.acts); if (front) return; l.listen(pick); a.start(pick) })

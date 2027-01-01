@@ -1,0 +1,2 @@
+/** The letter a shortcut goes by. Where the board has no Latin letters it is the one of the key's place; what AltGr types stays text. After T3 Code's surfaceShortcutKey.ts. */
+export const letter = e => e.getModifierState?.('AltGraph') && !/^[a-z0-9]$/i.test(e.key) ? null : (/^[\p{L}\p{M}]+$/u.test(e.key) && !/\p{Script=Latin}/u.test(e.key) && /^Key([A-Z])$/.exec(e.code)?.[1] || e.key).toLowerCase()

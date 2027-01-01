@@ -1,0 +1,264 @@
+/// WSL in the desktop app on Windows: its rows and questions in settings, and folders that lie in it.
+namespace blood_code
+
+/// In the app on Windows, on m1 with p1. m2 is this computer's WSL when `both`; with only WSL it is m1 itself.
+priv fn in_windows(both: bool) -> App fails { std.json.Bad } {
+    let s = App.new()
+    s.tick(iso_ms("2026-12-23T08:00:00.000Z"), 0)
+    s.start("test")
+    let first = if both { "\"back\":\"primary\"" } else { "\"back\":\"primary\",\"distro\":\"Ubuntu\"" }
+    let second = if both { ",\"about\":\"This device\",\"back\":\"wsl:Ubuntu\",\"distro\":\"Ubuntu\"" } else { ",\"about\":\"\"" }
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"about\":\"This device\",\"on\":true,$first},{\"id\":\"m2\",\"label\":\"Two\",\"on\":false$second}]")
+    s.event("fleet-ready", "", "")
+    s.event("desk-on", "", "")
+    s.event("desk-facts", "", "{\"platform\":\"win32\"}")
+    s.event("desk-near", "m1", "m1")
+    s.tick(s.now + 1000, 0)
+    s.frame(std.bytes.of_str(list_of("${s.shell}", "p1", "p1", ["a", "b"])))?
+    s.event("fleet-up", "m2", "")
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p2", "p2", ["c"])}"))?
+    s.event("mac-on", "", "{\"can\":\"local net wsl\",\"local\":true}")
+    s
+}
+
+priv fn wsl_is(more: str) -> str { "{\"available\":true,\"preflightError\":null,\"distros\":[{\"name\":\"Ubuntu\",\"isDefault\":true,\"version\":2},{\"name\":\"Debian 12\",\"isDefault\":false,\"version\":2}],$more}" }
+
+test "WSL has a row only where the app knows it" {
+    let s = in_windows(false)?
+    assert drain(mut s).contains("wsl-read") && s.v_wsl().is_empty() && !s.wsl_shows()
+    s.event("mac-wsl-now", "read", wsl_is("\"enabled\":false,\"distro\":null,\"wslOnly\":false"))
+    let row = s.v_wsl()
+    assert row.contains("id=\"wsl-backend\"") && row.contains("Run the selected WSL distro alongside Windows. Projects remain on their current filesystem.") && row.contains(">Off<") && !row.contains("WSL only")
+    s.share_show("m1")
+    assert s.v_access().contains("id=\"wsl-backend\"")
+    s.pages.settings.desktop = true
+    s.event("settings-find", "", "subsystem")
+    assert s.set_found().any { h => h.id == "wsl-backend" && h.page == "access" }
+    // A computer without it, and the same page on a Mac, say nothing and ask nothing.
+    s.event("mac-wsl-now", "read", "{\"available\":false,\"enabled\":false,\"wslOnly\":false,\"distro\":null,\"distros\":[],\"preflightError\":null}")
+    assert s.v_wsl().is_empty() && !(s.set_found().any { h => h.id == "wsl-backend" })
+    let mac = App.new()
+    mac.event("desk-on", "", "")
+    mac.event("mac-on", "", "{\"can\":\"local net\",\"local\":true}")
+    mac.mac_needs("settings/access")
+    assert !drain(mut mac).contains("wsl") && !mac.wsl_shows()
+}
+
+test "what WSL could not do is said in its row" {
+    let s = in_windows(false)?
+    s.event("mac-wsl-not", "read", "spawn failed")
+    let row = s.v_wsl()
+    assert row.contains("Couldn't load the WSL backend state.") && row.contains("Failed to load WSL state.") && row.contains(">Retry<")
+    let _ = drain(mut s)
+    s.event("mac-wsl-retry", "", "")
+    assert drain(mut s).contains("wsl-read") && s.v_wsl().contains("Retrying…")
+    s.event("mac-wsl-now", "read", wsl_is("\"enabled\":true,\"distro\":\"Ubuntu\",\"wslOnly\":false").replace("\"preflightError\":null", "\"preflightError\":\"node is missing\""))
+    assert s.v_wsl().contains("WSL backend couldn't start: node is missing")
+    s.event("mac-wsl-now", "read", wsl_is("\"enabled\":false,\"distro\":null,\"wslOnly\":true").replace("\"available\":true", "\"available\":false"))
+    assert s.v_wsl().contains("WSL is unavailable, so Windows is running instead. Turn WSL off to clear this preference.") && s.v_wsl().contains(">Switch to Windows<")
+}
+
+test "turning WSL on asks how, and starts it once with the whole choice" {
+    let s = in_windows(false)?
+    s.event("mac-wsl-now", "read", wsl_is("\"enabled\":false,\"distro\":null,\"wslOnly\":false"))
+    s.event("menu-mac-wsl", "", "")
+    let list = s.wsl_layer()
+    assert list.contains("Ubuntu (default)") && list.contains("Debian 12") && !list.contains("Default distro")
+    s.event("mac-wsl-pick", "Debian 12", "")
+    let ask = s.wsl_layer()
+    assert ask.contains("Start the WSL backend") && ask.contains(">Use only WSL<") && ask.contains(">Run both backends<")
+    let _ = drain(mut s)
+    s.event("mac-wsl-go", "alone", "")
+    let sent = drain(mut s)
+    assert sent.contains("[[\"setWslOnly\",true],[\"setWslDistro\",\"Debian 12\"],[\"setWslBackendEnabled\",true]]") && s.kit.layer.is_empty()
+    // The row waits, and a failure brings the old choice back.
+    assert s.v_wsl().contains("disabled=\"\"")
+    s.event("mac-wsl-not", "", "The app said no.")
+    assert s.pages.work.said.contains("Could not change WSL backend") && s.pages.work.said_more.contains("The app said no.") && s.v_wsl().contains("<span class=\"block text-destructive\">The app said no.</span>")
+    assert drain(mut s).contains("wsl-read")
+    // The default one is kept as the default.
+    s.event("mac-wsl-now", "read", wsl_is("\"enabled\":false,\"distro\":null,\"wslOnly\":false"))
+    s.event("mac-wsl-pick", ":default", "")
+    s.event("mac-wsl-go", "both", "")
+    assert drain(mut s).contains("[[\"setWslOnly\",false],[\"setWslBackendEnabled\",true]]")
+}
+
+test "a server in WSL is not stopped or changed without a question" {
+    let s = in_windows(true)?
+    s.event("mac-wsl-now", "read", wsl_is("\"enabled\":true,\"distro\":null,\"wslOnly\":false"))
+    assert s.v_wsl().contains(">Ubuntu<") && s.v_wsl().contains("aria-label=\"Run WSL only\"") && s.v_wsl().contains("bg-muted/20 pl-7 sm:pl-8")
+    // The default one by its name is the one that runs.
+    s.event("mac-wsl-pick", "Ubuntu", "")
+    assert s.kit.layer.is_empty()
+    s.event("mac-wsl-pick", "Debian 12", "")
+    assert s.wsl_layer().contains("Switch WSL distro?")
+    let _ = drain(mut s)
+    s.event("mac-wsl-go", "distro", "")
+    assert drain(mut s).contains("[[\"setWslDistro\",\"Debian 12\"]]")
+    s.event("mac-wsl-now", "", wsl_is("\"enabled\":true,\"distro\":\"Debian 12\",\"wslOnly\":false"))
+    s.event("menu-mac-wsl-only", "true", "")
+    assert s.wsl_layer().contains("Run only the WSL backend?") && s.wsl_layer().contains(">Restart and enable<")
+    s.event("mac-wsl-go", "only", "")
+    assert drain(mut s).contains("[[\"setWslOnly\",true]]")
+    s.event("mac-wsl-now", "", wsl_is("\"enabled\":true,\"distro\":\"Debian 12\",\"wslOnly\":true"))
+    s.event("menu-mac-wsl-only", "false", "")
+    assert s.wsl_layer().contains("Re-enable the Windows backend?") && s.wsl_layer().contains(">Restart and disable<")
+    // Off, when it ran alone: Windows comes back as the second step.
+    s.event("mac-wsl-pick", ":off", "")
+    assert s.wsl_layer().contains("Turn off WSL and switch back to Windows?")
+    s.event("mac-wsl-go", "off", "")
+    assert drain(mut s).contains("[[\"setWslBackendEnabled\",false]]")
+    s.event("mac-wsl-now", "", wsl_is("\"enabled\":false,\"distro\":\"Debian 12\",\"wslOnly\":true"))
+    assert drain(mut s).contains("[[\"setWslOnly\",false]]") && s.desk.own.wsl.busy
+    s.event("mac-wsl-now", "", wsl_is("\"enabled\":false,\"distro\":\"Debian 12\",\"wslOnly\":false"))
+    assert !drain(mut s).contains("wsl-do") && !s.desk.own.wsl.busy && s.v_wsl().contains(">Off<")
+}
+
+test "the t3 command is named with the Linux it is in" {
+    let at = "\"installedPath\":\"/home/ada/.local/bin/t3\",\"wslDistro\":\"Ubuntu\""
+    assert cli_said("{\"installedPath\":null,\"wslDistro\":\"Ubuntu\"}") == "Run T3 Code's CLI as `t3` from any terminal in WSL (Ubuntu)."
+    assert cli_said("{$at,\"onPath\":true}") == "Installed in WSL (Ubuntu) at /home/ada/.local/bin/t3. Open a new WSL terminal to use it."
+    assert cli_said("{$at,\"onPath\":false}") == "Installed in WSL (Ubuntu) at /home/ada/.local/bin/t3, which is not on your PATH yet. Add its folder to your PATH to run `t3`."
+}
+
+test "the path Windows gives a folder in WSL is read" {
+    assert wsl_unc("\\\\wsl.localhost\\Ubuntu\\home\\ada") == ("Ubuntu", "/home/ada")
+    assert wsl_unc("\\\\WSL$$\\My Distro\\") == ("My Distro", "/")
+    assert wsl_unc("//wsl.localhost/Ubuntu/srv/é ") == ("Ubuntu", "/srv/é ")
+    for not in ["C:\\work", "\\\\server\\share", "\\\\wsl.localhost\\", "\\\\wsl$$\\..\\x", "\\\\wsl$$\\a:b\\x", "/home/ada"] { assert wsl_unc(not).0.is_empty() }
+}
+
+test "a machine in WSL counts as this computer" {
+    let s = in_windows(true)?
+    assert s.desk_runs("m2") && s.desk_runs("m1") && !s.desk_runs("m3") && s.wsl_back("m2") == "wsl:Ubuntu" && s.wsl_back("m1").is_empty()
+    for m in s.machines.list { if m.id == "m2" { assert s.way_word(m) == "WSL" } else { assert s.way_word(m) == "This device" } }
+    s.sit("m2")
+    assert s.desk_local() && !s.desk_here() && s.edit_way() == "here" && s.attach_ids().contains("folder")
+    // Its pages load in the app, and without a tunnel.
+    s.panel.net.on = true
+    s.pages.settings.data.insert("config.environment", "{\"capabilities\":{\"serverBrowser\":true}}")
+    assert s.web_runtime().is_empty()
+    // The other way round: a machine elsewhere does not.
+    let far = in_windows(false)?
+    far.sit("m2")
+    assert !far.desk_local() && !far.attach_ids().contains("folder")
+}
+
+test "a folder for a message in WSL goes in by its path there" {
+    let s = in_windows(true)?
+    s.sit("m2")
+    s.event("open", "c", "")
+    let _ = drain(mut s)
+    s.event("menus-attach", "folder", "")
+    assert drain(mut s).contains("desk-pick-put")
+    s.event("desk-put", "", "C:\\work\nwork")
+    let sent = drain(mut s)
+    assert sent.contains("wsl-paths") && sent.contains("wsl:Ubuntu") && !sent.contains("put-all")
+    // The message waits for it. The window's own place is still kept as well, for it is not closed here.
+    let key = s.comp.prep[1].key.clone()
+    assert sent.contains(key) && !s.held_ready()
+    s.event("desk-put-in", "$key else", "/mnt/c/work\nwork")
+    assert !drain(mut s).contains("put-all")
+    s.event("desk-put-in", key, "/mnt/c/work\nwork")
+    let sent = drain(mut s)
+    assert sent.contains("put-all") && sent.contains("/mnt/c/work")
+    s.event("desk-put-in", key, "\nwork")
+    assert s.pages.work.said.contains("Couldn't get the path of \"work\"") && s.pages.work.said_more.contains("Type the folder path with @ instead.")
+}
+
+test "Open WSL folder lists the folders of WSL, and its window opens there" {
+    let s = in_windows(true)?
+    s.event("menu-palette", "", "")
+    s.event("menus-pal", "", "wsl")
+    assert s.pal_ids().contains("wsl-folder") && s.v_palette().contains("Open WSL folder")
+    s.event("menus-pal-pick", "wsl-folder", "")
+    assert s.menus.adding.host == "m2" && s.menus.pal.view() == "local" && s.v_palette().contains("Open in File Explorer")
+    let _ = drain(mut s)
+    s.event("desk-pick", "", "")
+    let sent = drain(mut s)
+    assert sent.contains("wsl-pick") && sent.contains("wsl:Ubuntu")
+    // Without a server in WSL there is no such entry, and the window is the system's.
+    let one = in_windows(false)?
+    one.event("menu-palette", "", "")
+    one.event("menus-pal", "", "wsl")
+    assert !one.pal_ids().contains("wsl-folder")
+}
+
+test "a chosen folder goes to the machine it lies on" {
+    let s = in_windows(true)?
+    s.event("menu-add-project", "", "")
+    s.event("menus-pal-pick", "at:m1", "")
+    s.event("menus-pal-pick", "src:local", "")
+    let _ = drain(mut s)
+    s.event("desk-picked", "", "\\\\wsl.localhost\\Debian\\srv")
+    assert s.pages.work.said.contains("Could not add WSL project") && s.pages.work.said_more.contains("Start the matching WSL backend, then choose the folder again.") && !drain(mut s).contains("project.create")
+    s.event("desk-picked", "", "\\\\wsl.localhost\\ubuntu\\home\\ada\\boat")
+    let sent = drain(mut s)
+    assert s.menus.adding.host == "m2" && sent.contains("project.create") && sent.contains("fleetSend") && sent.contains("/home/ada/boat")
+}
+
+test "with only WSL the app says which Linux the window opens in" {
+    let s = in_windows(false)?
+    s.event("menu-add-project", "", "")
+    s.event("menus-pal-pick", "at:m1", "")
+    s.event("menus-pal-pick", "src:local", "")
+    let _ = drain(mut s)
+    s.event("desk-pick", "", "")
+    let sent = drain(mut s)
+    assert sent.contains("wsl-read") && !sent.contains("wsl-pick")
+    s.event("mac-wsl-now", "pick", wsl_is("\"enabled\":true,\"distro\":\"ubuntu\",\"wslOnly\":true"))
+    let sent = drain(mut s)
+    assert sent.contains("wsl-pick") && sent.contains("wsl:Ubuntu")
+    s.event("desk-pick", "", "")
+    let _ = drain(mut s)
+    s.event("mac-wsl-not", "pick", "")
+    let sent = drain(mut s)
+    assert sent.contains("wsl-pick") && !sent.contains("wsl:")
+}
+
+test "a folder that is late goes into no other new thread, and into none on another machine" {
+    let s = in_windows(true)?
+    s.sit("m2")
+    s.home = "p2"
+    s.event("new", "", "")
+    s.event("desk-put", "", "C:\\work\nwork")
+    let key = s.comp.prep[0].key.clone()
+    // Nothing else is on that page, and it stays for what is on its way.
+    s.event("open", "c", "")
+    assert s.menus.unsent.list.len() == 1 && s.held_ready()
+    s.event("new", "", "")
+    let _ = drain(mut s)
+    s.event("desk-put-in", key, "/mnt/c/work\nwork")
+    s.event("comp-prep-off", key, "")
+    assert !drain(mut s).contains("put-all") && s.menus.unsent.list.is_empty() && s.held_ready()
+    // The page goes to another machine, which has no such path. What is written there waits for nothing that will not come.
+    s.event("draft", "", "Look at")
+    s.event("desk-put", "", "C:\\work\nwork")
+    let key = s.comp.prep[0].key.clone()
+    s.event("fleet-up", "m1", "")
+    s.event("menus-run-on", "m1", "")
+    assert s.machine_id() == "m1" && s.draft == "Look at" && !s.held_ready()
+    let _ = drain(mut s)
+    s.event("desk-put-in", key, "/mnt/c/work\nwork")
+    s.event("comp-prep-off", key, "")
+    assert !drain(mut s).contains("put-all") && s.held_ready()
+}
+
+test "a folder that is chosen after the list was left is taken by no other list" {
+    let s = in_windows(false)?
+    s.event("open", "a", "")
+    s.pal_open("folder", "local")
+    s.pal_type("/w/")
+    let _ = drain(mut s)
+    s.event("desk-pick", "", "")
+    s.menus_close()
+    s.event("open", "b", "")
+    s.pal_open("folder", "local")
+    s.pal_type("/w/")
+    let was = s.menus.pal.query.clone()
+    s.event("desk-picked", "", "/home/ada/boat")
+    assert s.menus.pal.query == was
+    s.event("desk-pick", "", "")
+    s.event("desk-picked", "", "/home/ada/boat")
+    assert s.menus.pal.query != was || s.menus.pal.busy
+}

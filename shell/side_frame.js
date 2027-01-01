@@ -25,6 +25,8 @@ export const setWide = on => { if (wide === on) return; hold?.(false); const s =
 const toggle = () => narrow.matches ? lay(!sheet) : setWide(!wide)
 extra.sidebar = toggle
 // Going somewhere from the sheet closes it: src/side.blood says when.
+// The words under the pointer for the buttons of the frame, by their name.
+extra['side-say'] = v => { for (const [name, say] of Object.entries(JSON.parse(v))) for (const e of document.querySelectorAll(`[data-app-sidebar] [aria-label="${name}"],[data-sidebar-control] [aria-label="${name}"]`)) e.dataset.say = say }
 extra['side-close'] = () => { if (up()) lay(false) }
 let hold
 narrow.addEventListener('change', () => { hold?.(false); draw(); if (up()) side()?.querySelector(TOGGLE)?.focus({ preventScroll: true }) })

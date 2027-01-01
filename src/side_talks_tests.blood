@@ -1,0 +1,356 @@
+/// The threads kept on this device: what is written and when, what a reload shows, what goes, and which finished threads are fetched.
+namespace blood_code
+
+priv fn talk_line(id: str, words: str, at: i64) -> str { "{\"id\":\"$id\",\"type\":\"assistant_message\",\"ordinal\":$at,\"text\":\"$words\",\"streaming\":false}" }
+
+priv fn talk_shot(seq: i64, words: str, more: str) -> str { "{\"kind\":\"snapshot\",\"snapshotSequence\":$seq,\"eventLogId\":\"log-1\",\"projection\":{\"thread\":{\"id\":\"x\"},\"runs\":[],\"turnItems\":[${talk_line("m", words, 1)}]$more}}" }
+
+priv fn talk_run(seq: i64, status: str) -> str { "{\"kind\":\"event\",\"sequence\":$seq,\"event\":{\"type\":\"run.updated\",\"payload\":{\"id\":\"r1\",\"ordinal\":1,\"status\":\"$status\"}}}" }
+
+/// The stream of the open thread says this. A thread told whole has the name of the one that is read.
+priv fn talk_hears(mut s: App, v: str) fails { std.json.Bad } { let all = talk_as(s.open, v); s.frame(std.bytes.of_str(chunk("${s.sub}", all)))? }
+
+priv fn talk_as(id: str, v: str) -> str { v.replace("\"thread\":{\"id\":\"x\"}", "\"thread\":{\"id\":\"$id\"}") }
+
+/// A copy of thread `id` of machine m1 as the device gives it back.
+priv fn talk_row_of(id: str, words: str, more: str) -> str { "{\"v\":1,\"of\":\"m1\\t$id\",\"seq\":5,\"log\":\"log-1\"}\n${talk_as(id, talk_shot(5, words, more))}" }
+
+/// What the device gives back later of a thread that is held now.
+priv fn talk_copy(s: App, key: str) -> str {
+    for k in s.connect.kept { if k.id == key { let all = talks_said(k, false).split("\n"); return joined([all[i].clone() for i in 2..all.len()], "\n") } }
+    ""
+}
+
+/// Two machines whose lists came, on a device that keeps the threads `has`.
+priv fn talk_seats(has: str) -> App fails { std.json.Bad } {
+    let s = two_seats()?
+    s.event("menus-lists", "", "")
+    s.event("menus-kept", "", has)
+    s.tick(s.now + 1000, 0)
+    let _ = drain(mut s)
+    s
+}
+
+/// A second goes by, and every quiet moment that was waited for comes. What was said meanwhile.
+priv fn talk_second(mut s: App, ms: i64) -> str { s.tick(s.now + ms, 0); let said = drain(mut s); if said.contains("kept-due") { s.event("menus-kept-write", "", ""); said = "$said${drain(mut s)}" }; said }
+
+test "a thread that is read is written between two runs, then not again for two minutes, and at once when it is left" {
+    let s = talk_seats("")?
+    s.event("open", "a", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    let said = talk_second(mut s, 1000)
+    assert said.contains("kept-put") && said.contains("m1\ta\n\n{\"v\":1,\"of\":\"m1\\ta\",\"seq\":5,\"log\":\"log-1\"}\n{\"kind\":\"snapshot\"")
+    assert !talk_second(mut s, 1000).contains("kept-")
+    // While a run works nothing is written, however long it takes.
+    talk_hears(mut s, talk_run(6, "running"))?
+    assert !talk_second(mut s, 300000).contains("kept-")
+    talk_hears(mut s, talk_run(7, "completed"))?
+    assert talk_second(mut s, 1000).contains("\"seq\":7")
+    talk_hears(mut s, talk_run(8, "completed"))?
+    assert !talk_second(mut s, 119000).contains("kept-") && talk_second(mut s, 1000).contains("\"seq\":8")
+    // One that is left is written as it is, also in the middle of a run.
+    talk_hears(mut s, talk_run(9, "running"))?
+    s.event("open", "b", "")
+    assert talk_second(mut s, 1000).contains("\"seq\":9") && !talk_second(mut s, 1000).contains("kept-")
+}
+
+test "a thread with its older part opened is not written" {
+    let s = talk_seats("")?
+    s.event("open", "a", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", "").replace("\"eventLogId\"", "\"hasMoreHistory\":true,\"historyCursor\":\"old\",\"eventLogId\""))?
+    let _ = talk_second(mut s, 1000)
+    s.window_back()
+    let tag = s.past_tag()
+    s.event("past", tag, "{\"items\":[],\"hasMoreHistory\":false,\"nextCursor\":null}")
+    assert !s.window.loading && !s.window_past()
+    talk_hears(mut s, talk_run(6, "completed"))?
+    assert !talk_second(mut s, 200000).contains("kept-put")
+    s.event("open", "b", "")
+    assert !talk_second(mut s, 1000).contains("kept-put")
+}
+
+test "after a reload the messages of a thread whose machine is away come from this device, and then only what is new is asked for" {
+    let s = talk_seats("")?
+    s.event("open", "c", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    talk_hears(mut s, "{\"kind\":\"text-delta\",\"sequence\":6,\"target\":\"turn-item\",\"id\":\"m\",\"offset\":3,\"chunk\":\" tide\"}")?
+    let list = s.list_said("m2")
+    let copy = talk_copy(s, "m2\tc")
+    let s = lists_page()
+    s.event("menus-list-had", "m2", list)
+    // It is asked for once, also when the device did not say yet what it has.
+    s.event("open", "c", "")
+    assert drain(mut s).contains("kept-read")
+    s.event("conn-miss", "m2", "{\"step\":\"host\"}")
+    s.event("menus-kept", "", "m2\tc")
+    assert s.lost && !drain(mut s).contains("kept-read")
+    s.event("menus-kept-had", "m2\tc", copy)
+    assert s.items.len() == 1 && s.items[0].text == "Ebb tide" && drain(mut s).contains("Ebb tide")
+    // It is not written again as long as nothing is new.
+    assert !talk_second(mut s, 1000).contains("kept-")
+    s.start("")
+    assert drain(mut s).contains("\"afterSequence\":6,\"requestCompletionMarker\":true,\"eventLogId\":\"log-1\"")
+    talk_hears(mut s, talk_shot(30, "Flood", ""))?
+    assert s.items.len() == 1 && s.items[0].text == "Flood"
+}
+
+test "a thread opens with its copy before it is followed, and is followed without one that does not come" {
+    let s = talk_seats("m1\ta\nm1\tb")?
+    s.event("open", "a", "")
+    let said = drain(mut s)
+    assert said.contains("kept-read") && !said.contains("subscribeThread") && s.sub == 0
+    s.event("menus-kept-had", "m1\ta", talk_row_of("a", "Ebb", ""))
+    let said = drain(mut s)
+    assert s.items[0].text == "Ebb" && said.contains("subscribeThread") && said.contains("\"afterSequence\":5")
+    s.event("open", "b", "")
+    assert s.sub == 0
+    s.tick(s.now + 1000, 0)
+    assert s.sub > 0 && drain(mut s).contains("subscribeThread")
+    // A thread without a copy does not wait.
+    let s = talk_seats("m1\ta")?
+    s.event("open", "b", "")
+    assert s.sub > 0 && !drain(mut s).contains("kept-read")
+}
+
+test "a copy that is read late never lands in another thread or over what came live" {
+    let copy = talk_row_of("a", "Ebb", "")
+    let s = talk_seats("m1\ta")?
+    s.event("open", "a", "")
+    s.event("open", "b", "")
+    s.event("menus-kept-had", "m1\ta", copy)
+    assert s.items.is_empty() && s.connect.kept.is_empty()
+    // The thread of the same name on another machine is another thread.
+    s.event("menus-kept-had", "m2\tb", copy)
+    assert s.items.is_empty()
+    talk_hears(mut s, talk_shot(9, "Live", ""))?
+    s.event("menus-kept-had", "m1\tb", copy.replace("m1\\ta", "m1\\tb"))
+    assert s.items[0].text == "Live"
+    // Another form and the name of another thread let it go.
+    // So does a body that is another thread's under the right name.
+    for wrong in [copy.replace("\"thread\":{\"id\":\"a\"}", "\"thread\":{\"id\":\"b\"}"), copy.replace("\"v\":1", "\"v\":0"), copy.replace("m1\\ta", "m2\\ta"), "?", "{}\n{\"kind\":\"event\"}"] {
+        let s = talk_seats("m1\ta")?
+        s.event("open", "a", "")
+        let _ = drain(mut s)
+        s.event("menus-kept-had", "m1\ta", wrong)
+        let said = drain(mut s)
+        assert s.items.is_empty() && said.contains("kept-drop") && said.contains("subscribeThread") && !said.contains("afterSequence")
+    }
+}
+
+test "a copy with a helper at work or a question without its card is shown, and the whole thread is asked for" {
+    for more in [",\"subagents\":[{\"id\":\"h\",\"status\":\"running\"}]", ",\"runtimeRequests\":[{\"id\":\"q\",\"kind\":\"user_input\",\"status\":\"pending\"}]"] {
+        let s = talk_seats("m1\ta")?
+        s.event("open", "a", "")
+        let _ = drain(mut s)
+        s.event("menus-kept-had", "m1\ta", talk_row_of("a", "Ebb", more))
+        let said = drain(mut s)
+        assert s.items[0].text == "Ebb" && said.contains("subscribeThread") && !said.contains("afterSequence")
+    }
+}
+
+test "a deleted thread and a removed machine leave nothing, and a thread that only left the list stays" {
+    let s = talk_seats("")?
+    s.event("open", "c", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    s.event("open", "a", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    s.event("open", "b", "")
+    let _ = talk_second(mut s, 1000)
+    let shell = "${s.shell}"
+    s.frame(std.bytes.of_str(chunk(shell, "{\"kind\":\"thread.removed\",\"threadId\":\"d\",\"sequence\":8}")))?
+    assert !drain(mut s).contains("kept-drop")
+    s.frame(std.bytes.of_str(chunk(shell, "{\"kind\":\"thread.removed\",\"threadId\":\"a\",\"deleted\":true,\"sequence\":9}")))?
+    assert drain(mut s).contains("kept-drop") && !(s.connect.kept.any { k => k.id == "m1\ta" }) && s.connect.kept.len() == 1
+    s.event("machine-forget", "m2", "")
+    assert drain(mut s).contains("kept-forget") && s.connect.kept.is_empty()
+    assert !talk_second(mut s, 1000).contains("kept-put")
+}
+
+test "a thread its machine does not have any more leaves no copy, and one that only fails keeps it" {
+    for (why, gone) in [("ProjectionStoreThreadNotFoundError: a", true), ("stream failed", false)] {
+        let s = talk_seats("m1\ta")?
+        s.event("open", "a", "")
+        s.event("menus-kept-had", "m1\ta", talk_row_of("a", "Ebb", ""))
+        let _ = drain(mut s)
+        s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"${s.sub}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"$why\"}}]}}"))?
+        assert drain(mut s).contains("kept-drop") == gone && s.connect.kept.is_empty() == gone
+    }
+}
+
+test "of a thread that is too much to hold the older copy goes, and its last part is fetched between two runs" {
+    let s = talk_seats("")?
+    s.event("open", "a", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    let _ = talk_second(mut s, 1000)
+    s.connect.kept[0].size = KEPT_ROOM
+    talk_hears(mut s, talk_run(6, "running"))?
+    assert drain(mut s).contains("kept-drop") && s.connect.kept.is_empty()
+    assert !talk_second(mut s, 1000).contains("kept-page")
+    talk_hears(mut s, talk_run(7, "completed"))?
+    assert talk_second(mut s, 1000).contains("kept-page") && !talk_second(mut s, 1000).contains("kept-page")
+    s.event("menus-kept-page", "m1\ta", "{\"snapshotSequence\":7,\"hasMoreHistory\":false,\"projection\":{\"thread\":{\"id\":\"a\"},\"runs\":[],\"turnItems\":[]}}")
+    assert drain(mut s).contains("m1\ta\nnewer\n")
+}
+
+// Threads that finish while nobody reads them
+
+priv fn talk_row(id: str, run: str, more: str) -> str { "{\"kind\":\"thread.updated\",\"thread\":{\"id\":\"$id\",\"projectId\":\"p1\",\"title\":\"$id\",\"createdAt\":\"2026-12-22T08:00:00.000Z\",\"updatedAt\":\"2026-12-23T07:00:00.000Z\",\"latestRunId\":\"$run\"$more}}" }
+
+priv const TALK_DONE: str = ",\"status\":\"completed\",\"latestRunCompletedAt\":\"2026-12-23T07:30:00.000Z\""
+
+priv fn talk_rows(mut s: App, rows: Vec<str>) -> str fails { std.json.Bad } { s.frame(std.bytes.of_str(chunk("${s.shell}", joined(rows, ","))))?; s.tick(s.now + 1000, 0); drain(mut s) }
+
+test "a thread that finishes while nobody reads it is fetched once, and one that is read, settled, asleep or listed first is not" {
+    let s = talk_seats("")?
+    s.event("open", "b", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    let run = ",\"status\":\"running\",\"activeRunId\":\"r1\""
+    assert !talk_rows(mut s, [talk_row(id, "r1", run) for id in ["a", "b", "e", "f"]])?.contains("kept-page")
+    let said = talk_rows(mut s, [talk_row("a", "r1", TALK_DONE), talk_row("b", "r1", TALK_DONE), talk_row("e", "r1", "$TALK_DONE,\"settledOverride\":\"settled\",\"settledAt\":\"2026-12-23T07:31:00.000Z\""), talk_row("f", "r1", "$TALK_DONE,\"snoozedUntil\":\"2026-12-25T07:31:00.000Z\"")])?
+    assert said.contains("m1\ta\n")
+    for id in ["b", "e", "f"] { assert !said.contains("m1\t$id\n") }
+    assert !talk_rows(mut s, [talk_row("a", "r1", TALK_DONE)])?.contains("kept-page")
+    // A whole run between two looks, and a thread that is new and done.
+    assert talk_rows(mut s, [talk_row("a", "r2", TALK_DONE)])?.contains("m1\ta\n") && talk_rows(mut s, [talk_row("g", "r1", TALK_DONE)])?.contains("m1\tg\n")
+    // A guest who waits does not rest the run.
+    assert !talk_rows(mut s, [talk_row("a", "r3", run)])?.contains("kept-page") && !talk_rows(mut s, [talk_row("a", "r3", "$run,\"pendingGuestMessageCount\":1")])?.contains("kept-page")
+}
+
+test "no more than eight threads are fetched at once, the last to finish first" {
+    let s = talk_seats("")?
+    let said = talk_rows(mut s, [talk_row("n$i", "r1", ",\"status\":\"completed\",\"latestRunCompletedAt\":\"2026-12-23T07:3$i:00.000Z\"") for i in 0..10])?
+    assert said.split("kept-page").len() == 9 && said.contains("m1\tn9\n") && !said.contains("m1\tn1\n") && !said.contains("m1\tn0\n")
+}
+
+test "a fetched thread is kept when nobody opened it, it rests, and the server says where it goes on" {
+    let s = talk_seats("")?
+    s.event("open", "a", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    s.event("open", "b", "")
+    let _ = talk_second(mut s, 1000)
+    let page = "{\"snapshotSequence\":9,\"eventLogId\":\"log-1\",\"hasMoreHistory\":true,\"historyCursor\":\"old\",\"projection\":{\"thread\":{\"id\":\"a\"},\"runs\":[{\"id\":\"r1\",\"status\":\"completed\"}],\"turnItems\":[${talk_line("m", "Flood", 1)}]}}"
+    for wrong in [page.replace("\"completed\"", "\"running\""), page.replace("\"hasMoreHistory\":true,", ""), page.replace("\"thread\":{\"id\":\"a\"}", "\"thread\":{\"id\":\"d\"}"), "[]", ""] { s.event("menus-kept-page", "m1\ta", wrong); assert !drain(mut s).contains("kept-put") }
+    s.event("menus-kept-page", "m1\tb", page)
+    s.event("menus-kept-page", "m1\tnone", page)
+    s.event("menus-kept-page", "m3\ta", page)
+    assert !drain(mut s).contains("kept-put")
+    s.event("menus-kept-page", "m1\ta", page)
+    assert drain(mut s).contains("m1\ta\nnewer\n{\"v\":1,\"of\":\"m1\\ta\",\"seq\":9,\"log\":\"log-1\"}\n{\"kind\":\"snapshot\",\"snapshotSequence\":9")
+    // What is held of it moves up too, and an older one changes nothing.
+    s.event("menus-kept-page", "m1\ta", page.replace("\"snapshotSequence\":9", "\"snapshotSequence\":3").replace("Flood", "Old"))
+    s.event("open", "a", "")
+    assert s.items[0].text == "Flood" && s.window_past() && drain(mut s).contains("\"afterSequence\":9")
+}
+
+// What was let go
+
+test "a thread that was deleted while this page was closed leaves with its messages, also when its copy comes late" {
+    let gone = "{\"kind\":\"event\",\"sequence\":9,\"event\":{\"type\":\"thread.deleted\",\"payload\":{}}}"
+    let s = talk_seats("m1\tz")?
+    // The list leaves it out.
+    s.event("open", "z", "")
+    s.event("menus-kept-had", "m1\tz", talk_row_of("z", "Ebb", ""))
+    assert s.items.len() == 1
+    let _ = drain(mut s)
+    talk_hears(mut s, gone)?
+    assert s.open.is_empty() && s.items.is_empty() && s.connect.kept.is_empty() && drain(mut s).contains("kept-drop")
+    s.event("menus-kept-had", "m1\tz", talk_row_of("z", "Ebb", ""))
+    assert s.items.is_empty() && s.connect.kept.is_empty()
+    // One that is still listed is empty until the list says the same, and a copy that was on its way fills nothing.
+    let s = talk_seats("m1\ta")?
+    s.event("open", "a", "")
+    s.tick(s.now + 1000, 0)
+    talk_hears(mut s, gone)?
+    s.event("menus-kept-had", "m1\ta", talk_row_of("a", "Ebb", ""))
+    assert s.open == "a" && s.items.is_empty() && s.connect.kept.is_empty()
+}
+
+test "a thread its machine does not know any more is not left on the page" {
+    let s = talk_seats("m1\tz")?
+    s.event("open", "z", "")
+    s.event("menus-kept-had", "m1\tz", talk_row_of("z", "Ebb", ""))
+    assert s.items.len() == 1
+    s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":\"${s.sub}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"message\":\"ProjectionStoreThreadNotFoundError: z\"}}]}}"))?
+    assert s.open.is_empty() && s.items.is_empty()
+}
+
+test "the first copy of a thread knows its log, and a server put back from a backup gives the whole thread anew" {
+    let s = talk_seats("")?
+    s.event("open", "a", "")
+    let said = drain(mut s)
+    assert said.contains("subscribeThread") && said.contains("\"requestCompletionMarker\":true") && !said.contains("afterSequence")
+    let bare = talk_shot(5, "Ebb", "").replace("\"eventLogId\":\"log-1\",", "")
+    talk_hears(mut s, "$bare,{\"kind\":\"synchronized\",\"eventLogId\":\"log-1\"}")?
+    assert talk_second(mut s, 1000).contains("\"seq\":5,\"log\":\"log-1\"}")
+    s.start("")
+    assert drain(mut s).contains("\"afterSequence\":5,\"requestCompletionMarker\":true,\"eventLogId\":\"log-1\"")
+    // The same number, and another thread behind it.
+    talk_hears(mut s, "${bare.replace("Ebb", "Flood")},{\"kind\":\"synchronized\",\"eventLogId\":\"log-2\"}")?
+    assert s.items.len() == 1 && s.items[0].text == "Flood"
+    assert talk_second(mut s, 120000).contains("\"seq\":5,\"log\":\"log-2\"}")
+    // A copy without one is shown and read whole.
+    let s = talk_seats("m1\ta")?
+    s.event("open", "a", "")
+    let _ = drain(mut s)
+    s.event("menus-kept-had", "m1\ta", talk_row_of("a", "Ebb", "").replace("\"log\":\"log-1\"", "\"log\":\"\""))
+    let said = drain(mut s)
+    assert s.items[0].text == "Ebb" && said.contains("subscribeThread") && !said.contains("afterSequence")
+}
+
+test "what was said of a deleted thread and of a removed machine is not remembered" {
+    let s = talk_seats("")?
+    let _ = talk_rows(mut s, [talk_row("a", "r1", TALK_DONE)])?
+    assert s.fleet.kept.talks.seen.contains("m1\ta") && s.fleet.kept.talks.seen.contains("m2\tc") && s.fleet.kept.talks.news.is_empty()
+    s.frame(std.bytes.of_str(chunk("${s.shell}", "{\"kind\":\"thread.removed\",\"threadId\":\"a\",\"deleted\":true,\"sequence\":9}")))?
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"on\":true}]")
+    s.tick(s.now + 1000, 0)
+    assert s.fleet.kept.talks.seen.keys() == ["m1\tb"] && s.fleet.kept.talks.hosts == ["m1"]
+}
+
+test "a sign-out takes what was read of its machine from the page too, and nothing of it comes back with the next one" {
+    let s = talk_seats("")?
+    s.event("open", "c", "")
+    talk_hears(mut s, talk_shot(5, "Ebb", ""))?
+    s.event("open", "a", "")
+    assert s.machine_id() == "m1" && s.connect.kept.any({ k => k.id == "m2\tc" })
+    // The page was on it for a moment, so it connects again beside the one in use.
+    s.event("fleet-up", "m2", "")
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p2", "copper", ["c", "d"])}"))?
+    // A row and a pull request of it, one of them still being read.
+    let row = far_row(7, "2026-12-07T10:00:00.000Z")
+    row.seat = .Some("m2")
+    row.projectId = "p2"
+    let what = s.pages.work.pulls.request("open", "all", true)
+    s.pulls_ask(what)
+    for p in mut s.pages.work.pulls.asked[0].parts { if p.seat == "m2" { p.page.entries = [row.clone()] } }
+    s.pages.work.pulls.asked[0].join()
+    let key = row.key()
+    assert joined([p.seat.clone() for p in s.pages.work.pulls.asked[0].parts], ",") == ",m2"
+    s.event("work-pull", key, "")
+    assert s.pages.work.one.key == key && s.fleet.kept.answers.open.contains("work:one:doings:$key")
+    assert s.one_seat(s.pages.work.one) == "m2"
+    let of = ask_far(s, "work:one:detail:")
+    s.pages.work.parts.insert(key.clone(), "{}")
+    let _ = drain(mut s)
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"on\":true}]")
+    let said = drain(mut s)
+    for part in ["list-drop", "kept-forget", "rows-forget"] { assert said.contains(part) }
+    assert !(s.connect.kept.any { k => k.id.starts_with("m2\t") })
+    assert s.pages.work.one.key == ""
+    assert !s.pages.work.tabs.contains(key)
+    assert !(s.pages.work.seen.any { o => o.key == key })
+    assert !(s.pages.work.pulls.asked[0].page.entries.any { e => e.key() == key }) && !s.pages.work.parts.contains(key) && !s.fleet.kept.answers.open.contains("work:one:doings:$key")
+    // What it still says, and what the device read before, arrives at nobody.
+    let d = pw_detail("github")?
+    s.far(std.bytes.of_str("m2\n${done_of(of, std.json.encode(d))}"))?
+    ans_had(mut s, "m2\tpullRequests.detail\tp2 $key", "1 ${s.now} 10", std.json.encode(d))
+    s.event("menus-kept-had", "m2\tc", "{\"v\":1,\"of\":\"m2\\tc\",\"seq\":5,\"log\":\"l\"}\n${talk_as("c", talk_shot(5, "Ebb", ""))}")
+    assert s.pages.work.one.key.is_empty() && !(s.connect.kept.any { k => k.id == "m2\tc" })
+    // Connected again under another sign-in, its thread of that name starts from nothing.
+    s.event("machines", "", "[{\"id\":\"m1\",\"label\":\"One\",\"on\":true},{\"id\":\"m2\",\"label\":\"Two\"}]")
+    s.tick(s.now + 1000, 0)
+    s.event("fleet-up", "m2", "")
+    s.far(std.bytes.of_str("m2\n${list_of("${s.fleet.links[0].shell}", "p2", "copper", ["c"])}"))?
+    s.event("open", "c", "")
+    assert s.machine_id() == "m2" && s.items.is_empty() && s.connect.kept.len() <= 1
+}

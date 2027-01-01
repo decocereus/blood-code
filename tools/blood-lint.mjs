@@ -14,7 +14,7 @@ const warnings = []
 const LAZY_ONLY_JS = [
   'device_stream.js', 'heic.js', 'panel_pdfjs.js', 'panel_pdfjs_worker.js',
   'diagram.js', 'diagram_math.js', 'panel_sql.js', 'device_view.js',
-  'panel_locks.js', 'panel_dmg.js', 'clip.js', 'device_solid.js', 'panel_pdf.js',
+  'panel_locks.js', 'panel_dmg.js', 'clip.js', 'device_solid.js', 'panel_pdf.js', 'panel_find_read.js', 'panel_legacy.js', 'panel_epub.js', 'panel_office.js', 'panel_grid.js',
 ]
 const LAZY_SET = new Set(LAZY_ONLY_JS)
 

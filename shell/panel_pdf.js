@@ -1,5 +1,5 @@
 // Draws a PDF with PDF.js (shell/panel_pdfjs.js, Mozilla, Apache-2.0) into <x-pdf>. The bar above it is Blood's (src/panel_look.blood).
-import * as lib from './panel_pdfjs.js'
+import * as lib from './panel_pdfjs.js'; import { pinch } from './panel_pinch.js'
 lib.GlobalWorkerOptions.workerSrc = new URL('./panel_pdfjs_worker.js', import.meta.url).href
 const css = new CSSStyleSheet(); css.replaceSync(`/* TextLayer geometry follows PDF.js' text layer contract (Apache-2.0). */
 [data-pdf-text]{position:absolute;inset:0;overflow:clip;line-height:1;text-align:initial;text-size-adjust:none;forced-color-adjust:none;transform-origin:0 0;--min-font-size:1;--text-scale-factor:calc(var(--total-scale-factor) * var(--min-font-size));--min-font-size-inv:calc(1 / var(--min-font-size));--scale-round-x:1px;--scale-round-y:1px}
@@ -50,6 +50,14 @@ export function show(e) {
   }
   const size = i => { const s = scale(i), b = v.boxes[i]; b.style.width = v.sizes[i].width * s + 'px'; b.style.height = v.sizes[i].height * s + 'px' }
   const lay = () => { const i = v.at, part = v.boxes[i] ? (e.scrollTop - top(i)) / (v.boxes[i].offsetHeight || 1) : 0; v.boxes.forEach((b, k) => { size(k); wipe(k); seen.unobserve(b); seen.observe(b) }); e.scrollTop = top(i) + part * v.boxes[i].offsetHeight; note = ''; tellAt() }
+  // What is under the fingers stays there.
+  const grow = (by, x, y) => {
+    if (!doc) return; const was = scale(v.at); if (by === 1 || (by < 1 ? was <= .25 : was >= 3)) return
+    const r = e.getBoundingClientRect(), px = x - r.left, py = y - r.top, i = Math.max(0, v.boxes.findLastIndex((_, k) => top(k) <= e.scrollTop + py)), b = v.boxes[i], fx = (e.scrollLeft + px - b.offsetLeft) / b.offsetWidth, fy = (e.scrollTop + py - b.offsetTop) / b.offsetHeight
+    v.zoom = Math.max(.25, Math.min(3, was * by)); v.boxes.forEach((_, k) => size(k)); e.scrollLeft = b.offsetLeft + fx * b.offsetWidth - px; e.scrollTop = b.offsetTop + fy * b.offsetHeight - py; note = ''; tellAt()
+    clearTimeout(v.sharp); v.sharp = setTimeout(() => { if (!gone) v.boxes.forEach((b, k) => { wipe(k); seen.unobserve(b); seen.observe(b) }) }, 150)
+  }
+  pinch(e, grow)
   const go = i => { if (v.boxes[i]) { e.scrollTop = top(i) - 16; tellAt() } }
   v.do = async q => {
     if (q.do === 'step') go(Math.max(0, Math.min(v.boxes.length - 1, v.at + q.n)))

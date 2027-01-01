@@ -40,15 +40,14 @@ pub fn App.far_mirror(mut s: App, k: u64, v: std.json.Cursor) fails { std.json.B
     match kind {
         "snapshot" => {
             if v.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { s.work_homes(host, v)?; return }
-            s.far_drop(host)
-            // A machine that was set up from a copy of another has the same threads. Those of the machine in use stand for both.
-            for i in 0..s.fleet.links[k].projects.len() { let p = s.fleet.links[k].projects[i].clone(); p.host = host.clone(); if s.project(p.id) == std.u64.MAX { s.projects.push(move p) } }
-            for i in 0..s.fleet.links[k].threads.len() { let t = s.fleet.links[k].threads[i].clone(); t.host = host.clone(); if s.thread_at(t.id) == std.u64.MAX { s.threads.push(move t) } }
+            s.far_shown(k)
+            s.triage_live(host)
         },
         "project.updated" => {
             let p = read_project(v.field("project")?)?
             p.host = host
             let at = s.project(p.id)
+            if at == std.u64.MAX || s.projects[at].host == p.host { s.work_home_in(p) }
             if at == std.u64.MAX { s.projects.push(move p) } else if s.projects[at].host == p.host { p.keep(s.projects[at]); s.projects[at] = move p }
         },
         "project.removed" => { let id = v.str_or("projectId", "")?; s.projects.retain { p => p.id != id || p.host != host } },
@@ -62,6 +61,16 @@ pub fn App.far_mirror(mut s: App, k: u64, v: std.json.Cursor) fails { std.json.B
     }
 }
 
+/// Lists what a machine that is not in use has, in place of what was listed of it, with what waits for it on top.
+pub fn App.far_shown(mut s: App, k: u64) {
+    let host = s.fleet.links[k].id.clone()
+    s.far_drop(host)
+    // A machine that was set up from a copy of another has the same threads. Those of the machine in use stand for both.
+    for i in 0..s.fleet.links[k].projects.len() { let p = s.fleet.links[k].projects[i].clone(); p.host = host.clone(); if s.project(p.id) == std.u64.MAX { s.work_home_in(p); s.projects.push(move p) } }
+    for i in 0..s.fleet.links[k].threads.len() { let t = s.fleet.links[k].threads[i].clone(); t.host = host.clone(); if s.thread_at(t.id) == std.u64.MAX { s.threads.push(move t) } }
+    s.triage_all()
+}
+
 pub fn App.far_thread(mut s: App, k: u64, id: str) {
     let from = s.fleet.links[k].thread_at(id)
     let at = s.thread_at(id)
@@ -69,11 +78,12 @@ pub fn App.far_thread(mut s: App, k: u64, id: str) {
     if from == std.u64.MAX { s.threads.retain { t => t.id != id }; return }
     let t = s.fleet.links[k].threads[from].clone()
     t.host = s.fleet.links[k].id.clone()
-    if at == std.u64.MAX { s.threads.push(move t); return }
+    if at == std.u64.MAX { s.threads.push(move t); s.triage_show(id); return }
     // What it learned from the others holds until they are asked again.
     let f = s.threads[at].facts.clone()
     t.facts = Facts { child: f.child.clone(), line: f.line.clone(), far: f.far, gone: f.gone, woke: f.woke, ..t.facts.clone() }
     s.threads[at] = move t
+    s.triage_show(id)
 }
 
 /// A machine's threads and projects leave the list.
@@ -88,6 +98,7 @@ pub fn App.far_drop(mut s: App, host: str) {
 pub fn App.sit(mut s: App, host: str) {
     let k = s.link_of(host)
     if k == std.u64.MAX { return }
+    s.triage_bare()
     // Never carry an open thread's draft or attachments onto another machine; only new-thread (`s.open == ""`) drafts move across `run_on`/`sit_home`.
     if !s.open.is_empty() {
         let had = s.box_stash()
@@ -120,8 +131,7 @@ pub fn App.sit(mut s: App, host: str) {
     to.editor = s.editor.clone()
     to.details = s.details
     to.search = s.search.clone()
-    to.notice = s.notice.clone()
-    to.notice_until = s.notice_until
+    s.toasts_move(mut to, s.seat_env_here())
     to.home = s.home.clone()
     to.draft = s.draft.clone()
     to.folded = std.mem.replace(mut s.folded, [])
@@ -145,7 +155,12 @@ pub fn App.sit(mut s: App, host: str) {
     for lk in 0..to.fleet.links.len() { to.far_quit(lk, ["route:", "set:one:did:host-save:"]) }
     to.desk = std.mem.replace(mut s.desk, Desk.new())
     to.desk.listed = false
+    to.menus.keys.closed = std.mem.replace(mut s.menus.keys.closed, [])
     to.comp = std.mem.replace(mut s.comp, Comp.new())
+    // Nobody answers what was asked about a skill. A rewind goes on without us, and its thread has the machine in its name.
+    to.comp.skill = SkillText.default()
+    to.comp.rewind.shots = []
+    to.comp.rewind.folder_at = ""
     to.threads = std.mem.replace(mut s.threads, [])
     to.projects = std.mem.replace(mut s.projects, [])
     to.kit.wide = s.kit.wide
@@ -167,6 +182,10 @@ pub fn App.sit(mut s: App, host: str) {
     // What the page itself says goes along: how the agent may work, and the group that begins with it. Models, folders and other groups are the machine's.
     if s.open.is_empty() { to.menus.mode = s.menus.mode.clone(); if to.menus.unsent.open.starts_with("group-draft-") { to.menus.grp.join = s.menus.grp.join.clone() } }
     to.menus.aid.boxes = std.mem.replace(mut s.menus.aid.boxes, Map.new())
+    s.parcels_move(mut to, was, host)
+    to.pages.settings.live.back = std.mem.replace(mut s.pages.settings.live.back, [])
+    // What is being spoken goes to its message. The page of a field that is spoken to is gone.
+    if s.mic_busy() { if s.pages.work.ear.field.is_empty() { to.menus.mic = Mic { setup: MicSetup.new(), ..s.menus.mic.clone() } } else { to.dom.tell('J', "mic-drop", "") } }
     to.panel.notes.list = std.mem.replace(mut s.panel.notes.list, [])
     // This browser's own settings hold on every machine.
     for (k, v) in s.pages.settings.vals.entries() { if k.starts_with("d:") { to.pages.settings.vals.insert(k.clone(), v.clone()) } }
@@ -175,6 +194,9 @@ pub fn App.sit(mut s: App, host: str) {
     to.menus.last_agent = s.menus.last_agent.clone()
     to.menus.known = std.mem.replace(mut s.menus.known, Map.new())
     to.cal.week = s.cal.week
+    // And its system, which decides how keys are written.
+    to.pages.settings.keys.mac = s.pages.settings.keys.mac
+    if s.pages.settings.data.get_view("system") is .Some(x) { to.pages.settings.data.insert("system", x.to_owned()) }
     // Its page on the new machine asks for that machine's voices and keys.
     to.pages.settings.live.aloud = Aloud { why: "", here: "", of: "", ..s.pages.settings.live.aloud.clone() }
     to.menus.seek.past = std.mem.replace(mut s.menus.seek.past, [])
@@ -188,6 +210,7 @@ pub fn App.sit(mut s: App, host: str) {
     to.talk.away = std.mem.replace(mut s.talk.away, [])
     to.pages.work.ties = std.mem.replace(mut s.pages.work.ties, Map.new())
     to.pages.work.homes = std.mem.replace(mut s.pages.work.homes, Map.new())
+    to.pages.work.follow.kinds = std.mem.replace(mut s.pages.work.follow.kinds, Map.new())
     // The machine left behind keeps its place in the list until its own second connection is there.
     let back = Tether.new(was, was_name)
     back.window = std.mem.replace(mut s.window, Window.new())
@@ -214,17 +237,21 @@ pub fn App.sit(mut s: App, host: str) {
             to.projects.push(move own_p)
         }
     }
-    back.known = true
+    // What was only read from this device is still to be heard.
+    back.known = !to.fleet.kept.shown.contains(was)
     if !was.is_empty() { to.fleet.links.push(move back) }
     for m in mut to.machines.list { m.on = m.id == host }
     s = move to
+    s.answers_sit()
+    s.conf_sit()
+    s.triage_all()
     s.list_old = true
     s.dom.paint("rows", "")
     s.dom.tell('J', "seat", host)
     s.held_seat_reset()
     if link.tie == .Up { let nonce = s.nonce.clone(); s.start(nonce) } else { s.lost = true }
     // The same connection goes on, and with it the answers about this machine's agents.
-    for (n, w) in link.asks.entries() { if ["act:", "do:", "say:", "wish:", "tale:", "up:load:"].any({ p => w.starts_with(p) }) { s.kit.asks.insert(n.clone(), "fleet:$w") } }
+    for (n, w) in link.asks.entries() { if ["act:", "do:", "say:", "wish:", "tale:", "up:load:", "up:parcel:", "site:"].any({ p => w.starts_with(p) }) { s.kit.asks.insert(n.clone(), "fleet:$w") } }
     // Nobody hears any more whether the new thread began. It waits in the list, with its own project.
     if starting { s.born_failed(G_CUT) }
     // What the search had found is of the machines as they were, so they are asked again.
