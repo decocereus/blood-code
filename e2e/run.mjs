@@ -50,7 +50,11 @@ class Page extends CDP {
     const freshUrl = `${base}${sep}_e2e=${++this.navSeq}${hashPart !== undefined ? '#' + hashPart : ''}`
     // Chrome now and then drops a load that follows right on another one, and never answers.
     const load = () => this.send('Page.navigate', { url: freshUrl }).then(() => true)
-    if (!await Promise.race([load(), pause(10000)])) { await this.send('Page.stopLoading'); await load() }
+    for (let n = 1; !await Promise.race([load(), pause(10000)]); n++) {
+      console.log(`Chrome did not answer load ${n} of ${freshUrl}`)
+      if (n === 5) throw new Error('Chrome answers no load')
+      await this.send('Page.stopLoading')
+    }
     for (let i = 0; i < 100; i++) {
       const ok = await this.eval(`!!(window.bloodCode && document.getElementById('root')?.children.length > 0)`).catch(() => false)
       if (ok) break
@@ -3117,7 +3121,7 @@ async function worker(others) {
       if (!externalUrl && !externalCdp) { await cdp.send('Page.navigate', { url: 'about:blank' }); await cdp.send('Storage.clearDataForOrigin', { origin: new URL(baseUrl).origin, storageTypes: 'all' }); await pause(250) }
       const t0 = performance.now()
       // One that never ends is named, and does not take the time of the whole job.
-      let late; const end = new Promise((_, no) => { late = setTimeout(no, 180000, new Error('no end after three minutes')) })
+      let late; const end = new Promise((_, no) => { late = setTimeout(() => no(new Error(`no end after three minutes, asked last: ${[...cdp.pending.values()].map(p => p.what).join(' | ') || 'nothing'}`)), 180000) })
       const result = await Promise.race([SUITES[name](cdp, baseUrl), end]).finally(() => clearTimeout(late)).catch(e => { throw new Error(`[${name}] broke off: ${e?.message ?? e}`, { cause: e }) })
       const ms = Math.round(performance.now() - t0)
       const noUncaught = cdp.pageErrors.length === 0

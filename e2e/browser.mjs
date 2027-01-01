@@ -119,7 +119,7 @@ export class CDP {
     const id = ++this.seq
     return new Promise((res, rej) => {
       const t = this.callMs && setTimeout(() => { this.pending.delete(id); rej(new Error(`CDP timeout on ${method}`)) }, this.callMs)
-      this.pending.set(id, { res: v => { clearTimeout(t); res(v) }, rej: e => { clearTimeout(t); rej(e) } })
+      this.pending.set(id, { what: `${method} ${JSON.stringify(params)}`.slice(0, 300), res: v => { clearTimeout(t); res(v) }, rej: e => { clearTimeout(t); rej(e) } })
       this.ws.send(JSON.stringify({ id, method, params }))
     })
   }
