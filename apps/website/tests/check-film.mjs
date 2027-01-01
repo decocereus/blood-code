@@ -8,14 +8,17 @@ try{
   const p=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true,reducedMotion:'reduce'})
   p.on('pageerror',e=>errors.push(e.message))
   p.setDefaultTimeout(5000)
-  let requests=0
+  let requests=0,widgets=0
+  const embed=['blocked','late-post','normal-post'].includes(scenario)
   await p.route('**/*',async route=>{
    const u=new URL(route.request().url())
-   if(scenario!=='network-error'&&u.pathname==='/config.js'){
-    return route.fulfill({contentType:'text/javascript',body:'window.BLOOD_CODE={announcement:"https://x.com/decocereus/status/123456",posthog:{token:"",host:""}}'})
+   if(embed&&u.pathname==='/config.js'){
+    const response=await route.fetch()
+    return route.fulfill({response,body:await response.text()+'\nwindow.BLOOD_CODE.embedAnnouncement=true'})
    }
    if(u.hostname==='platform.twitter.com'){
-    if(scenario==='blocked'||scenario==='delayed')return route.abort()
+    widgets++
+    if(scenario!=='normal-post'&&scenario!=='late-post')return route.abort()
     return route.fulfill({contentType:'text/javascript',body:`window.twttr={widgets:{createTweet:async (id,target)=>{
      const post=document.createElement('iframe');post.dataset.id=id;target.append(post)
      if('${scenario}'==='late-post')await new Promise(r=>window.completePost=r)
@@ -35,8 +38,11 @@ try{
   assert.equal(requests,0)
   await p.locator('#launch').evaluate(el=>el.scrollIntoView({behavior:'instant',block:'start'}))
   await p.waitForSelector('#launch')
+  assert(await p.locator('#post-link').isVisible())
+  assert.equal(await p.getAttribute('#post-link','href'),'https://x.com/decocereus/status/2136454793405341790')
   if(scenario==='normal-post'){
    await p.waitForSelector('#post iframe')
+   assert.equal(await p.getAttribute('#post iframe','data-id'),'2136454793405341790')
    assert(await p.locator('#fallback').isHidden())
    assert.equal(requests,0)
   }else{
@@ -56,6 +62,7 @@ try{
    }
    assert.equal(await p.locator('#install').evaluate(el=>el.offsetTop),initial)
   }
+  assert.equal(widgets,embed?1:0)
   console.log(scenario,'passed')
   await p.close()
  }

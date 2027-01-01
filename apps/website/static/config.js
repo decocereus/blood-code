@@ -1,2 +1,5 @@
-// Supply the public post URL once posted, then set the public PostHog project token and ingestion host.
-window.BLOOD_CODE={announcement:"",posthog:{token:"",host:""}}
+window.BLOOD_CODE={
+ announcement:"https://x.com/decocereus/status/2136454793405341790",
+ embedAnnouncement:false,
+ posthog:{token:"",host:""}
+}
