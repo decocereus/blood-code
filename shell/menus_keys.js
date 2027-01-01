@@ -34,7 +34,7 @@ const editor = e => /^panel-(pen|find|file)/.test(e.composedPath()[0]?.dataset?.
 // ⌘G steps through what was found, in the bar the reader is in or else in the thread's, and ⇧⌘G goes back. A shortcut on the same key waits meanwhile.
 window.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return
-  if (e.key === 'Enter' && e.target.dataset?.input === 'panel-look-find') { e.preventDefault(); e.stopImmediatePropagation(); return app.event('panel-look-next', e.shiftKey ? '-1' : '1') }
+  if (e.key === 'Enter' && e.target.dataset?.input === 'panel-look-find' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); return app.event('panel-look-next', e.shiftKey ? '-1' : '1') }
   if (e.altKey || e.metaKey !== mac || e.ctrlKey === mac || !(e.key.toLowerCase() === 'g' || (e.code === 'KeyG' && /[^\x00-\x7f]/.test(e.key)))) return
   const by = e.shiftKey ? '-1' : '1', own = e.target.closest?.('[data-web-find],[data-term-bar],[data-pdf-find],[data-thread-find-bar]'), t = deep()
   const bar = own ?? (!app.place('layer')?.firstElementChild && !t?.closest('[data-term],[data-preview-panel-mode],[data-set-pane]') && (t?.dataset.input === 'draft' || !t?.closest(WRITES)) ? find('[data-thread-find-bar]') : null)
@@ -44,7 +44,8 @@ window.addEventListener('keydown', e => {
   else if (bar.matches('[data-term-bar]')) app.event(e.shiftKey ? 'panel-term-back' : 'panel-term-ahead', bar.dataset.termBar)
   else app.event(bar.matches('[data-pdf-find]') ? 'panel-look-next' : 'menus-hunt-step', by)
 }, true)
-window.addEventListener('keydown', e => { if (extra.recentKey?.(e, here, spelled)) return; if (e.key !== 'Escape' && !own(e) && !editor(e)) take(e) }, true)
+// An input method puts its open word in after this press, so going to another thread now would take the word along.
+window.addEventListener('keydown', e => { if (e.isComposing || e.keyCode === 229) return; if (extra.recentKey?.(e, here, spelled)) return; if (e.key !== 'Escape' && !own(e) && !editor(e)) take(e) }, true)
 // Escape closes what is open first.
 window.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !own(e) && !app.place('layer')?.firstElementChild && !find('[role=dialog]:not([data-set-pane]),[role=alertdialog],[role=menu],[role=listbox]')) { if (find('[data-picked]')) { e.preventDefault(); app.event('menus-pick-off') } else take(e) } })
 

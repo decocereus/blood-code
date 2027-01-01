@@ -24,8 +24,8 @@ const end = to => {
 }
 addEventListener('pointerdown', e => {
   const edge = e.target.closest?.('[data-row-width]'), part = e.target.closest?.('[data-layout-key]')
-  if (edge) { edge.setPointerCapture(e.pointerId); pull = { x: e.clientX, w: wide(edge), edge } }
-  else if (part && e.isPrimary && e.button === 0) held = { key: part.dataset.layoutKey, id: e.pointerId, x: e.clientX, y: e.clientY, part, last: '' }
+  if (edge && !e.button) { edge.setPointerCapture(e.pointerId); pull = { x: e.clientX, w: wide(edge), edge } }
+  else if (!edge && part && e.isPrimary && e.button === 0) held = { key: part.dataset.layoutKey, id: e.pointerId, x: e.clientX, y: e.clientY, part, last: '' }
 }, true)
 addEventListener('pointermove', e => {
   if (pull) return fit(pull.edge, pull.w + (e.clientX - pull.x) * 2)

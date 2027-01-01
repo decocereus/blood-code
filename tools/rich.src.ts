@@ -4,7 +4,7 @@ import { Editor, Extension, InputRule, Node, wrappingInputRule } from "@tiptap/c
 import { Paragraph } from "@tiptap/extension-paragraph"
 import StarterKit from "@tiptap/starter-kit"
 import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands"
-import { closeHistory, isHistoryTransaction } from "@tiptap/pm/history"
+import { closeHistory, isHistoryTransaction, redoDepth } from "@tiptap/pm/history"
 import { AllSelection, EditorState, NodeSelection, Plugin, PluginKey, TextSelection } from "@tiptap/pm/state"
 import { Decoration, DecorationSet } from "@tiptap/pm/view"
 import { Fragment, Slice } from "@tiptap/pm/model"
@@ -14,12 +14,14 @@ import { inlineMarkdownUnitMarks, MARKDOWN_SOURCE_MARK } from "@t3tools/client-r
 import { collectComposerPromptInlineTokens, selectionTouchesMentionBoundary } from "@t3tools/client-runtime/composer-editor/mentions"
 import {
   buildDocJson, buildTiptapContent, ComposerBlockExtensions, ComposerBoldExtension, ComposerCodeBlockExtension, ComposerCodeExtension, ComposerItalicExtension, ComposerListExtensions, ComposerStrikeExtension,
-  ComposerTaskItemExtension, ComposerTaskListExtension, convertBulletItemToTask, flatToMarkdown, flatToPm, markdownToFlat, pmToFlat, renumberFollowingItems, serializedMarkdownOffset, serializeEditorDoc, serializeSelection,
+  ComposerTaskItemExtension, ComposerTaskListExtension, convertBulletItemToTask, flatToMarkdown, flatToPm, markdownToFlat, pmToFlat, serializedMarkdownOffset, serializeEditorDoc, serializeSelection,
   skillChipReplacements, splitOrLiftListItem, stepCaretAcrossStyledEdge, surroundSelectionWithMark,
 } from "@t3tools/client-runtime/composer-editor/rich-text-doc"
 import { convertCodeFenceOnEnter, exitCodeBlockOnClosingFence, exitCodeBlockOnTrailingBlankLines, indentCodeBlock, indentedNewlineInCodeBlock, selectionInOneCodeBlock } from "@t3tools/client-runtime/composer-editor/code-block"
 import { COMPOSER_UNDO_GROUP_DELAY, groupUndoByChangeKind, markAsClipboardEdit, markAsCompositionReplace } from "@t3tools/client-runtime/composer-editor/undo-grouping"
 import { restoreComposerDraftEditorState, saveComposerDraftEditorState } from "@t3tools/client-runtime/composer-editor/draft-history"
+import { listToPaste, pasteList } from "@t3tools/client-runtime/composer-editor/list-paste"
+import { readDraftSelection, saveDraftSelection } from "@t3tools/client-runtime/composer-editor/selection"
 import { listContinuationForEnter, listIndentForTab, listOutdentForTab } from "@t3tools/client-runtime/composer-editor/list-continuation"
 import { installMarkdownMathRanges } from "@t3tools/client-runtime/composer-editor/markdown-math"
 import { restorePastedMarkdownLinks } from "@t3tools/shared/markdownClipboard"
@@ -214,15 +216,10 @@ const clip = (d: DataTransfer, bare = false) => {
   const ids = new Set<string>(collectComposerContextReferences(text).map(r => r.contextId)); for (const r of f.records) if (r.kind === "preview-annotation" && ids.has(r.contextId) && r.screenshotContextId) ids.add(r.screenshotContextId)
   return { text, context: { ...f, records: f.records.filter((r: Any) => ids.has(r.contextId)) }, bare }
 }
-const indented = (n: Any, by: string): Any => !by ? n : { ...n, ...(n.type === "listItem" || n.type === "taskItem" ? { attrs: { ...n.attrs, indent: `${by}${n.attrs?.indent ?? ""}` } } : {}), ...(n.content ? { content: n.content.map((c: Any) => indented(c, by)) } : {}) }
-// Several lines pasted at the start of a list item go on with its list.
-function listPaste(blocks: Any[], list: Any, item: Any): Any {
-  const line = (p: Any, i: number) => ({ type: item.type.name, attrs: i > 0 && item.type.name === "taskItem" ? { ...item.attrs, checked: false } : item.attrs, content: [p] }), [first, ...lines] = blocks; let made: Any
-  if (first?.type === list.type.name && lines.every(l => l.type === "paragraph" && !l.content?.length)) made = { ...first, content: [...(indented(first, String(item.attrs.indent ?? "")).content ?? []), ...lines.map((l, i) => line(l, i + 1))] }
-  else if (blocks.every(b => b.type === "paragraph")) made = { type: list.type.name, content: blocks.map(line) }
-  if (!made?.content || made.content.length < 2) return; if (list.type.name !== "orderedList") return made
-  const [head, ...rest] = made.content; return { ...made, content: [{ ...head, attrs: { ...head?.attrs, marker: item.attrs.marker } }, ...rest] }
-}
+/** How words said at the end of the draft are set apart so that what is there keeps its form. */
+export { richTextAppendBoundary as boundary } from "@t3tools/client-runtime/composer-editor/rich-text-doc"
+// The caret stays with a thread's own draft, not with an answer.
+const lasts = (k: string) => !!k && !k.endsWith("\0answer")
 
 /** Takes an element over as the message box. `page` answers what only the page knows. */
 export function mount(el: HTMLElement, page: Any) {
@@ -247,13 +244,14 @@ export function mount(el: HTMLElement, page: Any) {
   const silently = (f: () => void) => { const was = quiet; quiet = true; try { f() } finally { quiet = was } }
   const tell = (kind = "", data: string | null = null) => { value = map().value; el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: kind, data })) }
   const swap = (all: Any[]) => { const tr = editor.state.tr.setMeta("addToHistory", false); for (const { from, to, node } of all) tr.replaceWith(from, to, node); editor.view.dispatch(tr) }
+  const keep = () => { if (lasts(key)) saveDraftSelection(key, map().value, range()) }
   const changed = ({ transaction }: Any) => {
     if (quiet) return
     if (!literal() && isHistoryTransaction(transaction)) { const old = skillChipReplacements(editor.state.doc, skillFor, isModel).filter(r => r.node.isText); if (old.length) return swap(old) }
-    const now = map().value; if (now !== value) { const t = typed; typed = {}; tell(t.kind, t.data) } else el.dispatchEvent(new CustomEvent("pen-moved", { bubbles: true }))
+    keep(); const now = map().value; if (now !== value) { const t = typed; typed = {}; tell(t.kind, t.data) } else el.dispatchEvent(new CustomEvent("pen-moved", { bubbles: true }))
   }
   // The whole text anew, as T3 Code writes a prompt it changed itself. One step back takes it off again.
-  const write = (text: string, start = text.length, end = start) => silently(() => { if (map().value !== text) editor.commands.setContent(json(text), { emitUpdate: false }); value = map().value; select(text, start, end); if (el.ownerDocument.activeElement === el) reveal() })
+  const write = (text: string, start = text.length, end = start) => silently(() => { if (map().value !== text) editor.commands.setContent(json(text), { emitUpdate: false }); value = map().value; select(text, start, end); keep(); if (el.ownerDocument.activeElement === el) reveal() })
   const edit = (start: number, end: number, text: string, caret = start + text.length, last = caret) => { const now = map().value; write(now.slice(0, start) + text + now.slice(end), caret, last); tell("insertReplacementText"); return true }
   const listEdit = (e: KeyboardEvent, f: Any) => { if (!styled() || e.isComposing) return false; const { start, end } = range(), x = f(map().value, start, end); return !!x && edit(x.start, x.end, x.replacement, x.cursorAfter) }
 
@@ -268,12 +266,12 @@ export function mount(el: HTMLElement, page: Any) {
     if (!fresh && isChip(tokens[0]) && tokens[0].start === 0) { const m = map(), at = mdAt(m, from); if (at > 0 && !/\s/.test(m.value[at - 1])) text = ` ${text}` }
     const literalLength = literal() || fresh || !page.path() || !/(^|\s)@\S*$/.test($from.parent.textBetween(0, $from.parentOffset, undefined, "\uFFFC")) ? 0 : /^\S*/.exec(text)![0].length
     const $at = fresh ? view.state.doc.resolve(lineAt!) : $from, nested = ["listItem", "taskItem", "blockquote"].some(n => has($at, n))
-    const list = !fresh && $at.parentOffset === 0 && $at.depth >= 3 && ["listItem", "taskItem"].includes($at.node(-1).type.name) ? listPaste(buildTiptapContent(text, skillFor, { ...options(), literalLength }) as Any[], $at.node(-2), $at.node(-1)) : undefined
+    const list = !fresh && $at.parentOffset === 0 && $at.depth >= 3 && ["listItem", "taskItem"].includes($at.node(-1).type.name) ? listToPaste(buildTiptapContent(text, skillFor, { ...options(), literalLength }) as Any[], $at.node(-2), $at.node(-1)) : undefined
     const made = buildTiptapContent(text, skillFor, { ...options(), blocks: !nested, literalLength } as Any) as Any[], content: Any = made.length === 1 && made[0]?.type === "paragraph" ? made[0].content ?? [] : made; if (!content.length) return true
     editor.chain().command(({ tr }: Any) => { markAsClipboardEdit(tr, "paste"); if (fresh) { tr.insert(lineAt!, tr.doc.type.schema.nodes.paragraph.create()); tr.setSelection(TextSelection.create(tr.doc, lineAt! + 1)) } return true })
       .command(collapseShownMarkdownSource)
       .command(({ tr, commands }: Any) => {
-        if (list) { const $s = tr.selection.$from, listPos = $s.before(-2), node = tr.doc.type.schema.nodeFromJSON(list); tr.replaceSelection(Slice.maxOpen(Fragment.from(node))); if (node.type.name === "orderedList") renumberFollowingItems(tr, listPos, $s.index(-2), String($s.node(-1).attrs.marker)); return true }
+        if (list) { pasteList(tr, list); return true }
         const nodes = content.map((c: Any) => tr.doc.type.schema.nodeFromJSON(c)); if (nodes.length < 2 || !nodes.every((n: Any) => n.isBlock)) return commands.insertContent(content)
         const open = (n: Any) => n.type.name === "paragraph" ? 1 : 0; tr.replaceSelection(new Slice(Fragment.from(nodes), open(nodes[0]), open(nodes.at(-1)))); return true
       })
@@ -323,6 +321,8 @@ export function mount(el: HTMLElement, page: Any) {
       if (item && splitOrLiftListItem(editor, collapseShownMarkdownSource)) return true
       if (styled() && has(view.state.selection.$from, "blockquote") && view.state.selection.$from.parent.content.size === 0 && editor.commands.lift("blockquote")) return true
       return editor.chain().command(collapseShownMarkdownSource).command(({ state, dispatch }: Any) => splitBlockKeepMarks(state, dispatch)).scrollIntoView().run()
+        // An empty bullet under a checkbox can do neither: it leaves the list.
+        || editor.chain().liftEmptyBlock().scrollIntoView().run()
     }
     if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey && listEdit(e, e.shiftKey ? listOutdentForTab : listIndentForTab)) { e.stopPropagation(); return done() }
     return false
@@ -335,9 +335,18 @@ export function mount(el: HTMLElement, page: Any) {
       editorProps: {
         attributes, handleKeyDown: keyDown,
         handleDOMEvents: {
-          beforeinput: (view: Any, e: Any) => { typed = { kind: e.inputType, data: e.data }; if (/^history(Undo|Redo)$/.test(e.inputType) && !view.hasFocus()) { e.preventDefault(); return true } return false },
+          beforeinput: (view: Any, e: Any) => { typed = { kind: e.inputType, data: e.data }; if (/^history(Undo|Redo)$/.test(e.inputType) && !view.hasFocus()) { e.preventDefault(); return true }
+            // Chromium leaves the caret one character early per new line when a dictation tool puts several lines in at once, so they go in one by one. A new line alone is read as Enter and stays as it is.
+            const { data } = e; if (e.inputType !== "insertText" || !data?.includes("\n") || !/\S/.test(data) || view.composing) return false
+            const page = view.dom.ownerDocument; let did = false
+            data.split(/\r\n?|\n/).forEach((line: string, i: number) => { if (i) did = page.execCommand("insertParagraph") || did; if (line) did = page.execCommand("insertText", false, line) || did })
+            // Firefox refuses these here; its own edit goes ahead.
+            if (did) e.preventDefault(); return did
+          },
           keydown: (view: Any, e: Any) => {
             typed = { kind: e.key.length === 1 ? "insertText" : e.key.startsWith("Backsp") || e.key === "Delete" ? "deleteContentBackward" : "", data: e.key.length === 1 ? e.key : null }
+            // With Caps Lock on, ⇧Z comes as a small z. ProseMirror would try an empty redo again without ⇧, and that undoes. The page has had its look at the key by now.
+            if (e.shiftKey && (e.ctrlKey || e.metaKey) && (e.key === "z" || e.key === "я") && redoDepth(view.state) === 0) return true
             if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return false
             if (view.composing) { e.stopPropagation(); return true } if (view.someProp("handleKeyDown", (h: Any) => h(view, e)) && !page.layer()) e.preventDefault(); return true
           },
@@ -414,10 +423,18 @@ export function mount(el: HTMLElement, page: Any) {
     // No menu opens for words in code or beside a chip.
     mute: () => literal() || inCode(editor.view) || [editor.state.selection.$from.nodeBefore, editor.state.selection.$from.nodeAfter].some((n: Any) => n?.isInline && n.isAtom && !n.isText && n.type.name !== "hardBreak"),
     set: (text: string) => write(text),
+    // The system's own Select All passes over Markdown at the start and over leading rules: to dictation the whole draft is selected then.
+    spoken: () => {
+      if (styled()) { const { doc, selection: s } = editor.state, all = TextSelection.between(doc.resolve(0), doc.resolve(doc.content.size)); if (s instanceof AllSelection || (s instanceof TextSelection && !s.empty && s.from === all.from && s.to === all.to)) return { start: 0, end: map().value.length } }
+      return range()
+    },
+    rich: styled,
     end: () => { el.focus(); const v = map().value; silently(() => { select(v, v.length); reveal() }) },
     paste: (text: string) => paste(editor.view, { text, context: null }),
     // A place in the text that moves along with what is typed around it.
     spot: () => { const { from, to } = editor.state.selection, s = { from, to, live: () => spots.includes(s), get: () => { const m = map(); return { start: mdAt(m, s.from), end: mdAt(m, s.to) } }, drop: () => { spots = spots.filter(x => x !== s) } }; spots.push(s); return s },
+    /** Ends when the input method has put its word in, or after ten seconds. Nothing when none is open. */
+    composed: () => { if (!editor.view.composing) return; return new Promise<void>(ok => { const end = () => { clearTimeout(t); el.removeEventListener("compositionend", end); setTimeout(ok) }, t = setTimeout(end, 10000); el.addEventListener("compositionend", end) }) },
     still: (yes: boolean) => { still = yes; editor.setEditable(!yes, false) },
     empty: () => map().value === "",
     edge: (up: boolean) => {
@@ -427,12 +444,12 @@ export function mount(el: HTMLElement, page: Any) {
     },
     // Another thread's text: its own steps back stay with it.
     turn: (next: string, text: string) => {
-      if (next === key) { if (map().value !== text) write(text); return } const lasts = (k: string) => k && !k.endsWith("\0answer"); silently(() => {
+      if (next === key) { if (map().value !== text) write(text); return } silently(() => {
         const was = editor.state; if (lasts(key)) saveComposerDraftEditorState(key, was, mode as Any); const set = aside; aside = !lasts(key) || next !== `${key}\0answer` ? null : { key, state: was }; key = next; spots = []
         let state: Any = lasts(next) ? restoreComposerDraftEditorState({ draftKey: next, mode: mode as Any, expectedValue: text, serialize: s => serializeEditorDoc(s.doc).value, targetSchema: editor.schema, targetPlugins: was.plugins }) : null
         if (!state && set?.key === next && serializeEditorDoc(set.state.doc).value === text) state = set.state.reconfigure({ plugins: was.plugins })
         if (state) { editor.view.updateState(state); editor.view.dispatch(closeHistory(editor.state.tr)) } else { editor.view.updateState(EditorState.create({ doc: editor.schema.nodeFromJSON(json(text)), plugins: was.plugins })) }
-        value = map().value; select(text, text.length)
+        value = map().value; const left = lasts(next) ? readDraftSelection(next, text) : null; select(text, left?.start ?? text.length, left?.end)
       })
     },
     mode: (next: string) => { if (next === mode) return; const had = editor.view.hasFocus(), { start, end } = range(); value = map().value; mode = next; spots = []; editor.destroy(); el.removeAttribute("data-composer-rich-text"); make(); silently(() => select(value, start, end)); if (had) el.focus() },

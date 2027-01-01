@@ -8,11 +8,13 @@ if (!popped && bridge?.allowThreadPopout && bridge.revealThreadPopout) {
   // What a page in such a window may do here. It runs in this page's own time, so it outlives that window.
   window.bloodMain = { bridge, for: key => { const o = outs.get(key); return o && {
     name: o.name, say: (...a) => void later(() => app.event(...a)), ask: (...a) => void later(() => { app.event(...a); quiet(bridge.revealWindow?.()) }),
-    ready: () => void later(() => { if (outs.get(key) === o) { o.on = true; app.event('pop-on', key) } }), front: on => void later(() => { if (on || front === key) { front = on ? key : ''; app.event('pop-front', front) } }),
+    ready: () => void later(() => { if (outs.get(key) === o) { o.on = true; app.event('pop-on', key) } }), front: on => { if (on) worked = key; else extra['snap-drop']?.(); later(() => { if (on || front === key) { front = on ? key : ''; app.event('pop-front', front) } }) },
     end: () => void later(() => extra['pop-close'](key)), title: t => { o.w.document.title = t },
   } } }
-  let front = ''
-  addEventListener('focus', () => { if (front) app.event('pop-front', front = '') })
+  // `worked` is the window the reader was in last, also while another program has the keyboard: what is captured there goes to it.
+  let front = '', worked = ''
+  extra['pop-working'] = () => outs.get(worked)
+  addEventListener('focus', () => { worked = ''; if (front) app.event('pop-front', front = '') })
   Object.assign(extra, {
     'pop-open': async v => {
       const { id, key: rawKey, place, title } = JSON.parse(v), key = rawKey || (place ? `${place}\t${id}` : id); if (outs.has(key)) return extra['pop-show'](key)

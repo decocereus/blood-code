@@ -7,7 +7,7 @@
   if (parent !== window) drop?.remove()
   addEventListener('pagehide', () => { try { if (parent === window && start.worn) localStorage.setItem('blood:boot-paper', JSON.stringify({ chosen: start.worn, dark: doc.classList.contains('dark'), paper: getComputedStyle(document.body).backgroundColor })) } catch { } })
   // What has to be the same for the picture to be right: the address, the window, the look, the machine and the account.
-  const same = chosen => JSON.stringify([location.href, innerWidth, innerHeight, devicePixelRatio, chosen, ...['blood:machine', 'blood:account', 'blood:icons', 'blood:sidebar', 'chat_thread_sidebar_width'].map(raw), ...['t3code:themes:v1', 't3code:environment-themes:v1'].map(k => raw(k)?.length)])
+  const same = chosen => JSON.stringify([location.href, innerWidth, innerHeight, devicePixelRatio, chosen, ...['blood:broadcast', 'blood:machine', 'blood:account', 'blood:icons', 'blood:sidebar', 'chat_thread_sidebar_width'].map(raw), ...['t3code:themes:v1', 't3code:environment-themes:v1'].map(k => raw(k)?.length)])
   let picture, who
   const gone = () => { picture?.remove(); picture = window.__bloodGhostSeen = window.__bloodGhostShow = undefined }
   // A row of the list that is not a draft: a thread, a heading, or the words that say there is none.
@@ -76,7 +76,7 @@
     // While a picture stands, the page under it is not there yet, and what was kept is still right.
     if (skip() || id && picture) return
     try {
-      const chosen = start.worn, html = id && chosen === start.chosen() ? draw() : ''
+      const chosen = start.worn, html = id && !raw('blood:broadcast') && chosen === start.chosen() ? draw() : ''
       if (!html) return sessionStorage.removeItem(KEY)
       const css = [...document.adoptedStyleSheets[0].cssRules].map(r => r.cssText).join('\n')
       const said = JSON.stringify({ t: Date.now(), who: id, same: same(chosen), css, html, root: [...doc.attributes].map(a => [a.name, a.value]) })

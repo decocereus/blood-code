@@ -57,6 +57,15 @@ pub fn Thread.stance(t: Thread) -> Stance {
 /// The latest run ended on tool calls the provider blocked itself, and the reader has not opened it since.
 pub fn Thread.denied_unseen(t: Thread) -> bool { t.facts.denied && t.finished > 0 && !(t.visited >= t.finished) }
 
+/// Whether the last run can be marked unread: it ended by itself, and had something to say.
+pub fn Thread.can_unread(t: Thread) -> bool { t.finished > 0 && t.run.is_empty() && !t.facts.quiet && !one_of("interrupted cancelled", t.status) }
+
+/// Whether the reader has not seen how the last run ended. A scheduled check that said nothing counts as the one before it.
+pub fn Thread.end_unseen(t: Thread) -> bool {
+    let at = if t.facts.quiet { t.facts.result_at } else { t.finished }
+    at > 0 && !one_of("interrupted cancelled", t.status) && t.visited > 0 && at > t.visited
+}
+
 pub fn Thread.fails_unseen(t: Thread) -> bool {
     if t.status != "failed" { return false }
     let at = if t.finished > 0 { t.finished } else if t.started > 0 { t.started } else { t.asked }
@@ -117,7 +126,9 @@ pub fn Thread.woke_at(t: Thread, now: i64) -> i64 {
 /// Whether it can be put to sleep. What waits for the reader would wake at once.
 pub fn Thread.can_nap(t: Thread, now: i64) -> bool {
     if t.request != "user_input" && !t.request.is_empty() || !t.facts.child.is_empty() || t.guests > 0 { return false }
-    if one_of("preparing queued starting", t.runs_as()) { return false }
+    let run = t.runs_as()
+    if one_of("preparing queued starting", run) { return false }
+    if run == "failed" || run == "error" { return true }
     // A message no run has taken up yet.
     if t.said == 0 || now - t.said > 120000 || t.said - now > 120000 { return true }
     t.asked >= t.said || t.started >= t.said || t.finished >= t.said
@@ -279,6 +290,57 @@ pub fn App.line_of(s: App, host: str) -> str {
     if s.connect.offline || c.phase == "blocked" { "offline" } else if c.phase == "connecting" && !c.failed && c.attempt <= 1 && c.away == 0 { "connecting" } else { "reconnecting" }
 }
 
+/// The thread this one goes on as, and its machine. Empty when it stayed.
+priv fn Thread.moved_to(t: Thread) -> (str, str) {
+    if !t.woe.handoff.contains("\"departed\"") || field(t.woe.handoff, "state") != "departed" { return ("", "") }
+    (field(t.woe.handoff, "environmentId"), field(t.woe.handoff, "threadId"))
+}
+
+/// Whether a machine that is heard said that this thread was archived or deleted.
+priv fn App.left_there(s: App, host: str, id: str) -> bool {
+    if s.is_here(host) { return !s.lost && s.connect.list.left.contains(id) }
+    let k = s.link_of(host)
+    k != std.u64.MAX && s.fleet.links[k].tie == .Up && s.fleet.links[k].list.left.contains(id)
+}
+
+/// The copies that a thread left behind on each move. Lists show the conversation once, where it goes on, and not at all once it was archived or deleted there.
+priv fn App.rows_moved(s: App, at: Map<str, u64>, own: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let named: Set<str> = Set.new()
+    // Each move: the thread it goes on as, and the copy before.
+    let before: Vec<(str, str)> = []
+    for t in s.threads {
+        if t.archived { continue }
+        if !t.facts.moved.is_empty() {
+            // A machine that went away before it told of the move still lists its copy, so the thread it goes on as says so.
+            let (host, id) = split_first(t.facts.moved, "\t")
+            let k = at.lookup(id) ?? std.u64.MAX
+            if id != t.id && (k == std.u64.MAX || host == (if s.threads[k].host.is_empty() { own.clone() } else { s.threads[k].host.clone() })) { named.insert(id.clone()); before.push((t.id.clone(), id)) }
+        }
+        let (_, to) = t.moved_to()
+        if !to.is_empty() && to != t.id { before.push((to, t.id.clone())) }
+    }
+    if before.is_empty() { return out }
+    let ended: Vec<str> = []
+    for t in s.threads {
+        if t.archived { continue }
+        if named.contains(t.id) { out.push(t.id.clone()) }
+        let (host, to) = t.moved_to()
+        if to.is_empty() || to == t.id { continue }
+        let k = at.lookup(to) ?? std.u64.MAX
+        // After a second move the last thread may name a copy in between that is on no connected machine.
+        if k != std.u64.MAX && !s.threads[k].archived || named.contains(to) { out.push(t.id.clone()) }
+        else if k != std.u64.MAX || s.left_there(host, to) { ended.push(t.id.clone()) }
+    }
+    let i: u64 = 0
+    while i < ended.len() {
+        for (to, copy) in before { if to == ended[i] && !ended.contains(copy) { ended.push(copy.clone()) } }
+        i += 1
+    }
+    for id in ended { out.push(id.clone()) }
+    out
+}
+
 /// Lets every thread know what its helpers ask, how its machine is reached and whether it woke. Runs before the list is drawn.
 pub fn App.rows_learn(mut s: App) {
     let at: Map<str, u64> = Map.new()
@@ -314,6 +376,7 @@ pub fn App.rows_learn(mut s: App) {
     let far: Vec<str> = []
     let gone: Vec<str> = []
     let own = s.machine_id()
+    for id in s.rows_moved(at, own) { gone.push(id.clone()) }
     for t in s.threads {
         if t.archived { continue }
         if !t.facts.from.is_empty() {
@@ -325,13 +388,6 @@ pub fn App.rows_learn(mut s: App) {
             if k != std.u64.MAX && !s.threads[k].archived { gone.push(t.id.clone()) }
             if host != here && run_goes(t.runs_as()) && !t.waits { far.push(id) }
         }
-        // A machine that went away before it told of the move still lists its copy, so the thread it goes on as says so.
-        if !t.facts.moved.is_empty() {
-            let (host, id) = split_first(t.facts.moved, "\t")
-            let k = at.lookup(id) ?? std.u64.MAX
-            if k != std.u64.MAX && id != t.id && host == (if s.threads[k].host.is_empty() { own.clone() } else { s.threads[k].host.clone() }) { gone.push(id) }
-        }
-        if t.woe.handoff.contains("\"departed\"") && field(t.woe.handoff, "state") == "departed" { let to = field(t.woe.handoff, "threadId"); if to != t.id { let k = at.lookup(to) ?? std.u64.MAX; if k != std.u64.MAX && !s.threads[k].archived { gone.push(t.id.clone()) } } }
     }
     for i in 0..s.threads.len() {
         let child = told.lookup(s.threads[i].id) ?? ""

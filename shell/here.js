@@ -8,5 +8,5 @@ const touch = () => { touched = Date.now(); if (touched - told > STALE) { told =
 document.addEventListener('visibilitychange', now)
 for (const on of ['focus', 'blur', 'online']) addEventListener(on, now)
 for (const on of ['pointermove', 'keydown', 'wheel', 'touchstart']) addEventListener(on, touch, { passive: true })
-const start = () => { app.event('here-who', who(), window.desktopBridge ? 'app' : ''); now() }
+const start = () => { app.event('here-who', who(), window.desktopBridge ? 'app' : navigator.userAgent + (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1 ? ' iPad' : '')); now() }
 start(); hello.push(start)

@@ -37,10 +37,18 @@ export async function ask(step, url, o = {}, more = {}) {
   return body
 }
 const post = (url, headers, form, more) => ask('host', url, { method: 'POST', headers, body: form && new URLSearchParams(form) }, more)
+// Tailscale can lose the first connection after a wake. After two seconds without an answer a second request goes out, and the first good answer counts.
+// Chrome holds the same request back behind the first one in its cache, so the second passes the cache by.
+async function twice(url, timeoutMs, more) {
+  const one = ask('host', url, { timeoutMs }, more), said = one.then(d => ({ d }), e => ({ e })); let wait
+  const soon = await Promise.race([said, new Promise(r => { wait = setTimeout(r, 2000) })]); clearTimeout(wait)
+  if (soon) { if (soon.e) throw soon.e; return soon.d }
+  return Promise.any([one, ask('host', url, { timeoutMs: timeoutMs - 2000, cache: 'no-store' }, more)]).catch(e => { throw e.errors[0] })
+}
 // Every machine says who it is and which protocol it speaks. It has to be the one that was saved, and one this page understands.
 export async function known(id, http, more, timeoutMs = 15000) {
   const targetUrl = new URL('/.well-known/t3/environment', http).href
-  const d = await ask('host', targetUrl, { timeoutMs }, { ...more, url: targetUrl })
+  const d = await twice(targetUrl, timeoutMs, { ...more, url: targetUrl })
   if (id && d.environmentId !== id) throw wrong('other', { ...more, url: targetUrl, actual: d.environmentId, expected: id })
   if ((d.orchestrationProtocolVersion ?? 1) !== 2) throw wrong('version', { ...more, url: targetUrl, body: d })
   about.set(id ?? d.environmentId, d); return d
@@ -134,12 +142,15 @@ function lend(id, theirs, direct, more) {
     return lentAs(id, { accessToken: got.access_token, expiresAtEpochMs: Date.now() + got.expires_in * 1000, endpoint: r.endpoint })
   })().finally(() => minting.delete(k)); minting.set(k, p); return p
 }
+// Sign-ins whose tunnel gave no answer, or only its own error page. Direct addresses go on with them; T3 Connect is asked for a new one, which can name another tunnel.
+const stuck = new Set()
 async function borrowed(id, theirs, direct, more) {
-  let t = [lent()[id], theirs].filter(x => x?.accessToken && x.expiresAtEpochMs > Date.now() + 30_000).sort((a, b) => b.expiresAtEpochMs - a.expiresAtEpochMs)[0]
+  let t = [lent()[id], theirs].filter(x => x?.accessToken && x.expiresAtEpochMs > Date.now() + 30_000 && (direct || !(x.tunnelFailed || stuck.has(x.accessToken)))).sort((a, b) => b.expiresAtEpochMs - a.expiresAtEpochMs)[0]
   for (let fresh = !t; ; fresh = true) {
     if (fresh) t = await lend(id, theirs, direct?.http, more)
     const http = direct?.http ?? t.endpoint.httpBaseUrl, ws = direct?.ws ?? t.endpoint.wsBaseUrl
     try { if (!fresh) await known(id, http, more); return await boundSocket(http, ws, t.accessToken, { ...more, bound: true }) } catch (e) {
+      if (!direct && e.why?.step === 'host' && !(e.why.status < 500)) stuck.add(t.accessToken)
       // An old token may have been taken back, and an old tunnel moved. A new code settles both.
       if (fresh || !(e.why?.status === 401 || (!direct && e.why?.step === 'host'))) throw e
       // It stays as one that ran out: while T3 Connect is out, the machine renews from it.
@@ -216,10 +227,14 @@ async function pairSocket(p) {
 }
 
 // The ways to one machine: the next one starts when the one before failed or has not answered for a second, and the first to answer wins.
-const first = (id, ways, none) => new Promise((ok, no) => {
+// Addresses that failed only because the sign-in had not loaded yet. Another that gives no answer may still be running: once the sign-in is there they are tried again beside it.
+const unsigned = new Set()
+export const signedIn = () => { const all = [...unsigned]; unsigned.clear(); for (const f of all) f() }
+const first = (id, list, none) => new Promise((ok, no) => {
+  const ways = [...list]
   let done, n = 0, open = 0, last = wrong('device', { kind: 'authentication', detail: none }), wait
   const next = () => { clearTimeout(wait); const way = ways[n++]; if (!way) { if (!open) no(last); return } open++; wait = setTimeout(next, 1000); const key = id + '\n' + way.id
-    way.go().then(v => { refused.delete(key); clearTimeout(wait); n = ways.length; if (!done) { done = true; used.set(id, way.id) } ok(v) }, e => { if (e.why?.status === 401 || (e.why?.kind === 'authentication' && ways.length > 1)) refused.add(key); open--; last = e; next() }) }
+    way.go().then(v => { refused.delete(key); clearTimeout(wait); n = ways.length; if (!done) { done = true; used.set(id, way.id) } ok(v) }, e => { if (e.why?.status === 401 || (e.why?.kind === 'authentication' && ways.length > 1)) refused.add(key); open--; last = e; if (e.why?.kind === 'session') unsigned.add(() => { if (done || !open) return; ways.splice(n, 0, way); next() }); next() }) }
   next()
 })
 export async function machines() {

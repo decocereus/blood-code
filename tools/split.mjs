@@ -17,7 +17,7 @@ const plain = n => n.replace(/\.llvm\.\d+$/, '').replace(/\$[0-9a-f]{32}$/, '').
 const ALWAYS = /_chip$|\.with_chips$|\.p_menus_token$|\.App\.(say|work_say|page_told|held_told|unsent_put|unsent_keep|unsent_do)$/
 // What hears, reads and draws a conversation, and says which theme it wears, comes with all it can call, but for what only the settings of another machine ask.
 // Nobody knows what the next thread holds, and one function that is not there keeps its reader waiting for the whole late part, 20 seconds on a slow line.
-const TALK = ['App.talk_shot', 'App.fact_in', 'App.paint_rows', 'App.looks_adopt'], APART = /\.App\.one_route$/
+const TALK = ['App.talk_shot', 'App.hear_item', 'App.paint_rows', 'App.looks_adopt'], APART = /\.App\.one_route$/
 // The names in a file of calls, with those that were there.
 const note = (calls, takes) => {
   const said = execFileSync('wasm-split', ['--print-profile=' + calls, '--mvp-features', ...KNOWS, whole], { maxBuffer: 1 << 28, encoding: 'utf8' })

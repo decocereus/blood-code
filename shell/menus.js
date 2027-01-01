@@ -28,7 +28,7 @@ Object.assign(extra, {
   // Files of a message that came back to the draft are read again, so they can leave with it once more.
   again: async v => { const all = await Promise.all(JSON.parse(v).map(async f => { try { const r = await fetch(new URL(f.url, window.bloodCodeServer ?? location.origin)); if (!r.ok) throw 0; const b = new File([await r.blob()], f.name, { type: f.mime }); held.set(f.key, b); stow(f.key, b); return { key: f.key, name: f.name, mime: f.mime, size: b.size, url: f.image ? URL.createObjectURL(b) : '' } } catch { return { key: f.key, name: f.name, lost: true } } })); app.event('menus-held-back', '', JSON.stringify(all)) },
   // The draft with its links drawn as chips.
-  'draft-chips': h => { const p = pen(); if (!p) return; p.set(p.known(h)); extra['chips-again'](); p.tell(); p.end() },
+  'draft-chips': h => { const p = pen(); if (!p) return; const t = p.known(h), had = p.said() === t; if (!had) p.set(t); extra['chips-again'](); p.tell(); if (had) draft().focus({ preventScroll: true }); else p.end() }, // a draft that is there already keeps its caret
   // A message that waits elsewhere now: its files are kept for it.
   unsend: () => { for (const [k, f] of sent?.files ?? []) { held.set(k, f); stow(k, f) } },
   undraft: () => { const p = pen(); if (!sent || !p?.empty()) return; for (const [k, f] of sent.files) { held.set(k, f); stow(k, f) } p.set(sent.text); extra['chips-again'](); p.tell() },
@@ -58,6 +58,9 @@ const dropVeil = () => '<div class="pointer-events-none absolute inset-2 z-40 fl
 const lit = e => { const on = e && e.target.closest?.('[data-chat-composer-surface]'); over_(!!on); veil(!!e && !on && !!e.target.closest?.('[data-chat-canvas]')) }
 document.addEventListener('dragover', e => { if (files(e)) { e.preventDefault(); lit(e) } })
 document.addEventListener('dragleave', e => { if (!e.relatedTarget) lit() })
+// A drag given up with Escape only ends in the window it began in, which another one of the app may not be.
+const ends = new BroadcastChannel('blood:drag-end'); ends.onmessage = () => lit()
+document.addEventListener('dragend', () => { lit(); ends.postMessage('') }, true)
 document.addEventListener('drop', e => { if (files(e)) { e.preventDefault(); lit(); hold(e.dataTransfer.files) } })
 const draft = () => aside('[data-input=draft]')
 const caret = edited => {
@@ -73,6 +76,8 @@ extra['fill-lurks'] = v => { lurks = v === 'true' }
 document.addEventListener('pen-moved', () => { if (fill() || lurks) caret(0) })
 // Tab or → takes the suggested prompt, Escape puts it away.
 window.addEventListener('keydown', e => { const to = { Tab: 'menus-tip', ArrowRight: 'menus-tip', Escape: 'menus-tip-off' }[e.key]; if (!to || e.target !== draft() || e.isComposing || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || !aside('[data-r=hint] [data-act=menus-tip]') || app.place('layer')?.firstElementChild) return; e.preventDefault(); e.stopImmediatePropagation(); app.event(to) }, true)
+// A screen reader can have the focus on that button: a letter begins the draft there and then, Space still presses it.
+document.addEventListener('keydown', e => { if (e.target.closest?.('[data-act=menus-tip]') && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey && e.key !== ' ' && /^.$/u.test(e.key)) pen()?.end() })
 addEventListener('resize', () => { if (fill()) caret(0) })
 document.addEventListener('mousedown', e => { if (e.target.closest('[data-fill]')) e.preventDefault() }, true)
 // The whole description of the row the highlight is on, when the row cuts it.
@@ -120,7 +125,7 @@ let marks = 0
 new MutationObserver(() => { if (hunted.query) marks ||= requestAnimationFrame(() => { marks = 0; mark(false) }) }).observe(document.getElementById('root'), { childList: true, subtree: true, characterData: true })
 window.addEventListener('keydown', e => {
   if (e.target.dataset?.input !== 'menus-hunt' || e.isComposing) return
-  if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-hunt-step', e.shiftKey ? '-1' : '1') } else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-hunt-close') }
+  if (e.key === 'Enter') { if (e.metaKey || e.ctrlKey || e.altKey) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-hunt-step', e.shiftKey ? '-1' : '1') } else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-hunt-close') }
 }, true)
 // The field that takes a script's shortcut down. The last script of each project is kept on this device.
 let ran = localStorage.getItem('blood:acts') ?? ''; if (ran) app.event('menus-act-last', '', ran)
@@ -135,6 +140,9 @@ window.addEventListener('keydown', e => {
   if (to) { if (e.key === 'Tab' || (e.key === 'Escape' && bare)) return; const k = (e.key === 'Backspace' || e.key === 'Delete') && bare ? '' : pressed(e); if (k || bare) stop(); if (k || e.key === 'Backspace' || e.key === 'Delete') app.event(to, '', k); return }
   if (e.target.matches?.('[data-r=layer] textarea') && /^(Enter|Arrow(Up|Down))$/.test(e.key)) return e.stopImmediatePropagation()
 }, true)
+let copied = false; extra['pal-copied'] = () => { copied = true }
+// Whether text in the palette's field is selected decides what its foot says of the copy key.
+document.addEventListener('selectionchange', () => { const t = document.activeElement; if (t?.dataset?.input !== 'menus-pal') return; const on = t.selectionStart !== t.selectionEnd; if (on !== !!t.palSelected) { t.palSelected = on; app.event('menus-pal-selected', on ? 'on' : '') } })
 // The palette's keys, before anything else sees them.
 window.addEventListener('keydown', e => {
   const cmd = e.metaKey || e.ctrlKey, stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
@@ -144,6 +152,13 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.repeat) return stop()
   if (e.key === 'Enter') { if (e.target.closest?.('button')) return e.stopImmediatePropagation(); stop(); return app.event('menus-pal-key', cmd ? 'Go' : 'Enter') }
   if (e.key === 'Backspace') { if (e.target.value === '') { stop(); app.event('menus-pal-key', 'Backspace') } return }
+  // The copy key takes the thread that is lit, unless text in the field is selected.
+  if (!e.repeat && !e.altKey && !e.shiftKey && (/mac|iphone|ipad|ipod/i.test(navigator.platform) ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && (e.key.toLowerCase() === 'c' || (e.code === 'KeyC' && /[^\x00-\x7f]/.test(e.key)))) {
+    const t = e.target; if (t.dataset?.input !== 'menus-pal' || t.selectionStart !== t.selectionEnd) return
+    copied = false; app.event('menus-pal-key', 'Copy'); if (copied) stop(); return
+  }
+  // With a key held the arrows move in the text, not in the list.
+  if (/^Arrow(Up|Down)$/.test(e.key) && (cmd || e.altKey || e.shiftKey)) return e.stopImmediatePropagation()
   if (['Escape', 'Tab', 'ArrowUp', 'ArrowDown'].includes(e.key) && !e.shiftKey) { stop(); app.event('menus-pal-key', e.key) }
 }, true)
 // Escape closes a menu inside a layer before the layer, and typing goes on where it was.
@@ -167,11 +182,27 @@ document.addEventListener('keydown', e => {
     e.stopImmediatePropagation(); if (e.key === 'Enter') return
     const all = [...box.querySelectorAll('button:not([tabindex="-1"]),input,select,textarea,[role=switch]:not([data-disabled])')].filter(x => !x.disabled), i = all.indexOf(document.activeElement); e.preventDefault(); all[(i + (e.shiftKey ? all.length - 1 : 1)) % all.length]?.focus(); return
   }
+  // The press that opened the menu beside a row goes on: it must not take the first line there as well.
+  if (e.repeat && (e.key === 'Enter' || e.key === ' ') && layer.querySelector('[data-context-menu]')) { e.preventDefault(); return e.stopImmediatePropagation() }
   if (/^Arrow(Left|Right)$/.test(e.key) && layer.querySelector('[data-context-menu]')) { e.preventDefault(); app.event('layer-key', e.key); return }
   if (e.key !== 'Escape') return
   if (layer.childElementCount > 1 || layer.querySelector('[data-level="1"]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-back') }
   setTimeout(() => { if (document.activeElement === document.body) app.place('draft', 'data-input')?.focus() })
 }, true)
+// A lit line that is scrolled out of view goes out, and what is open beside it closes: Enter would do something nobody sees.
+document.addEventListener('scroll', e => {
+  const m = e.target.closest?.('[data-r=layer] [data-context-menu]'); if (!m) return
+  const row = m.querySelector('[data-highlighted]') ?? m.querySelector('[aria-expanded=true]'); if (!row) return
+  const a = e.target.getBoundingClientRect(), b = row.getBoundingClientRect(); if (b.bottom > a.top && b.top < a.bottom) return
+  over = ''; app.event('menus-unlit')
+}, true)
+// A menu beside a line closes when the pointer goes off the line and off the menus, also when it leaves the page right at the edge.
+let gone = 0
+document.addEventListener('pointerout', e => {
+  clearTimeout(gone); const row = e.target.closest?.('[data-r=layer] [data-context-menu] [aria-expanded=true]')
+  if (row && !e.relatedTarget?.closest?.('[data-context-menu]')) gone = setTimeout(() => { over = ''; app.event('menus-sub-away', row.dataset.hover ?? row.dataset.id) }, 40)
+}, true)
+document.addEventListener('pointerover', e => { if (e.target.closest?.('[data-context-menu]')) clearTimeout(gone) }, true)
 // A right click on a thread's row opens its menu there.
 document.addEventListener('contextmenu', e => {
   const row = e.target.closest('[data-act=open][data-id],[data-act=menu-unsent-open]'); if (!row || e.target.matches('input')) return

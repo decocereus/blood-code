@@ -42,7 +42,7 @@ addEventListener('keydown', e => {
   if (!up() || e.isComposing || over()) return
   const s = side(), at = document.activeElement
   if (e.key === 'Escape') {
-    if (s.querySelector('[data-dragging]') || (e.target.matches?.('input,textarea') && (e.target.dataset.input !== 'search' || e.target.value.trim() || document.querySelector('#sidebar-thread-search-results')))) return
+    if (s.querySelector('[data-dragging]') || (e.target.matches?.('input,textarea') && (e.target.dataset.input !== 'search' || e.target.value || document.querySelector('#sidebar-thread-search-results')))) return
     e.preventDefault(); e.stopImmediatePropagation(); return lay(false)
   }
   if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return
@@ -52,9 +52,10 @@ addEventListener('keydown', e => {
 }, true)
 
 // The edge of the sidebar, and the handle that stands for it while it is away. Until the pointer is let go only the two boxes that make its
-// place are changed: the width that the whole page takes over is set once, at the end. Only an interruption takes a drag back; Escape does not.
+// place are changed: the width that the whole page takes over is set once, at the end. An interruption keeps the width that was reached; only a sidebar
+// that would go away, or come back, stays as it was. Escape does nothing.
 const AWAY = .25, BACK = 48
-let slid = false
+let slid = false, pulled = false
 const pull = (e, handle) => {
   const f = frame(), s = side(), gap = s?.querySelector(':scope > [data-slot=sidebar-gap]'), box = s?.querySelector(':scope > [data-slot=sidebar-container]'), knob = f?.querySelector('[data-sidebar-control]'); if (!gap || !box) return
   const grip = e.target, min = least(), max = most(min), from = handle ? 0 : Math.min(max, Math.max(min, box.getBoundingClientRect().width)), x0 = e.clientX
@@ -72,10 +73,10 @@ const pull = (e, handle) => {
     try { grip.releasePointerCapture(e.pointerId) } catch { }
     document.body.style.removeProperty('cursor'); document.body.style.removeProperty('user-select'); f.removeAttribute('data-sidebar-drag-state')
     for (const b of [gap, box]) for (const k of ['width', 'left', 'transition-duration']) b.style.removeProperty(k)
-    knob?.style.removeProperty('left'); slid = keeps && moved; if (!slid) return
+    knob?.style.removeProperty('left'); slid = pulled = keeps && moved; if (!slid) return
     if (shown || !handle) keep(width); setWide(shown)
   }
-  const off = m => { if (m.type === 'blur' ? m.target === window : m.pointerId === e.pointerId) end(false) }, ears = [['pointermove', move], ['pointerup', m => { if (m.pointerId !== e.pointerId) return; m.preventDefault(); x = m.clientX; end(true) }], ['pointercancel', off], ['lostpointercapture', off], ['blur', off]]
+  const off = m => { if (m.type === 'blur' ? m.target === window : m.pointerId === e.pointerId) { if (moved) show(); end(!handle && shown) } }, ears = [['pointermove', move], ['pointerup', m => { if (m.pointerId !== e.pointerId) return; m.preventDefault(); x = m.clientX; end(true) }], ['pointercancel', off], ['lostpointercapture', off], ['blur', off]]
   try { grip.setPointerCapture(e.pointerId) } catch { return }
   e.preventDefault(); e.stopPropagation(); hold = end
   for (const [t, l] of ears) (t === 'blur' ? window : document).addEventListener(t, l, true)
@@ -83,7 +84,8 @@ const pull = (e, handle) => {
   gap.style.transitionDuration = box.style.transitionDuration = '0ms'; if (!handle) show()
 }
 const RAIL = '[data-slot=sidebar-rail]', HANDLE = '[data-slot=sidebar-restore-handle]'
-document.addEventListener('pointerdown', e => { const h = e.target.matches?.(HANDLE); slid = false; if (e.button || hold || !(h ? e.pointerType === 'mouse' : e.target.matches?.(RAIL) && wide)) return; pull(e, h) }, true)
+document.addEventListener('pointerdown', e => { const h = e.target.matches?.(HANDLE); slid = pulled = false; if (e.button || hold || !(h ? e.pointerType === 'mouse' : e.target.matches?.(RAIL) && wide)) return; pull(e, h) }, true)
 document.addEventListener('click', e => { const h = e.target.matches?.(HANDLE); if (!h && !e.target.matches?.(RAIL)) return; e.preventDefault(); e.stopImmediatePropagation(); if (h && !slid) setWide(true); slid = false }, true)
-document.addEventListener('dblclick', e => { if (!e.target.matches?.(RAIL)) return; e.preventDefault(); e.stopImmediatePropagation(); keep(USUAL) }, true)
+// A drag that began with the second press of a double click ends in one too, and keeps its width.
+document.addEventListener('dblclick', e => { if (!e.target.matches?.(RAIL)) return; e.preventDefault(); e.stopImmediatePropagation(); if (!pulled) keep(USUAL) }, true)
 draw()

@@ -12,7 +12,7 @@ let was = null, scrolled = 0, room = 0, released = null, order = '', shelves = '
 const far = a => a.playState === 'finished' ? 1 : a.effect?.getComputedTiming().progress ?? 0
 const left = n => { const r = running.get(n), e = coming.get(n); return (r ? r.offset * (1 - far(r.animation)) : 0) + (e ? e.travel * (1 - far(e.animation)) : 0) }
 const stop = n => { running.get(n)?.animation.cancel(); running.delete(n) }
-const unfade = () => { for (const e of coming.values()) e.animation.cancel(); for (const [n, a] of leaving) { a.cancel(); n.remove() } coming.clear(); leaving.clear() }
+const unfade = () => { for (const e of coming.values()) e.animation.cancel(); for (const [n, x] of leaving) { x.animation.cancel(); n.remove() } coming.clear(); leaving.clear() }
 const rest = () => { for (const n of [...running.keys()]) stop(n); unfade(); was = null; released = null }
 const after = (map, n, a) => a.addEventListener('finish', () => { if (map.get(n)?.animation === a) map.delete(n) }, { once: true })
 const slide = (n, offset) => { stop(n); const e = coming.get(n); if (e) e.travel = 0; if (!offset && !e) return; const animation = n.animate([{ transform: `translateY(${offset}px)` }, { transform: 'translateY(0px)' }], time); running.set(n, { animation, offset }); after(running, n, animation) }
@@ -20,10 +20,16 @@ const pad = (l, n) => { room = n; l.style.paddingBottom = n > 0 ? `${n}px` : '' 
 const unpad = l => { const v = view(l); if (!v || !room) return; const top = v.scrollTop, kept = room - (v.scrollHeight - v.clientHeight - top); pad(l, 0); if (top > v.scrollHeight - v.clientHeight) { pad(l, kept); v.scrollTop = top } }
 const fade = (l, n, p, travel, shift) => {
   if (!p.height) return
-  const c = n.cloneNode(true), e = coming.get(n), from = e ? far(e.animation) : 1; for (const x of [c, ...c.querySelectorAll('*')]) for (const a of ['data-act', 'data-r', 'data-context', 'data-tip']) x.removeAttribute(a)
+  const c = n.cloneNode(true), e = coming.get(n), from = e ? e.from + (1 - e.from) * far(e.animation) : 1; for (const x of [c, ...c.querySelectorAll('*')]) for (const a of ['data-act', 'data-r', 'data-context', 'data-tip']) x.removeAttribute(a)
   c.ariaHidden = 'true'; c.inert = true
   Object.assign(c.style, { position: 'absolute', top: `${p.top + left(n) + shift}px`, left: `${p.left}px`, width: `${p.width}px`, height: `${p.height}px`, margin: 0, boxSizing: 'border-box', contentVisibility: 'visible', transform: 'none', transition: 'none', pointerEvents: 'none' })
-  const a = c.animate([{ opacity: from, transform: 'translateY(0px)' }, { opacity: 0, transform: `translateY(${travel}px)` }], time); leaving.set(c, a); l.append(c); a.addEventListener('finish', () => { c.remove(); leaving.delete(c) }, { once: true })
+  const a = c.animate([{ opacity: from, transform: 'translateY(0px)' }, { opacity: 0, transform: `translateY(${travel}px)` }], time); leaving.set(c, { animation: a, from, id: key(n) }); l.append(c); a.addEventListener('finish', () => { c.remove(); leaving.delete(c) }, { once: true })
+}
+// A group that opens again brings new rows while the pictures of the old ones still fade: each row takes the place of its picture and goes on from how clear that was.
+const resume = back => {
+  const clear = new Map, by = new Map(back.map(n => [key(n), n]))
+  for (const [c, x] of leaving) { const n = x.id && by.get(x.id); if (!n) continue; clear.set(n, x.from * (1 - far(x.animation))); x.animation.cancel(); c.remove(); leaving.delete(c) }
+  return clear
 }
 const crossed = (a, b) => a.section !== b.section && (a.section === 'working' || b.section === 'working')
 const settle = (l, move) => {
@@ -39,8 +45,10 @@ const settle = (l, move) => {
   const box = v?.getBoundingClientRect(), above = v ? box.top - l.getBoundingClientRect().top - box.height / 2 : -Infinity, below = v ? above + box.height * 2 : Infinity
   const seen = (p, d) => p.top + Math.max(d, 0) + p.height >= above && p.top + Math.min(d, 0) <= below
   const ride = (list, i, stays) => { while (--i >= 0) { const d = by.get(list[i]); if (d !== undefined) return d; if (stays(list[i])) return left(list[i]) } }
+  let clear = new Map
   if (!go) unfade()
   else {
+    if (leaving.size) clear = resume([...next.keys()].filter(n => !was.has(n) || jump.has(n)))
     for (const [n, p] of next) { const old = jump.has(n) ? undefined : was.get(n)?.top; if (old !== undefined && old + shift !== p.top) by.set(n, old + left(n) - p.top + shift) }
     const list = [...was.keys()]; for (const [n, p] of was) if (!kept(n)) { const d = ride(list, list.indexOf(n), kept); fade(l, n, p, d === undefined ? Math.min(p.height, 40) : -d, shift) }
     for (const n of jump) { stop(n); coming.get(n)?.animation.cancel(); coming.delete(n) }
@@ -51,13 +59,14 @@ const settle = (l, move) => {
     const p = next.get(n), d = by.get(n)
     if (was.has(n) && !jump.has(n)) { if (d !== undefined) seen(p, d) ? slide(n, d) : stop(n); continue }
     if (!p.height) continue
-    const r = ride(list, i, x => was.has(x) && !jump.has(x)), travel = r === undefined ? -Math.min(p.height, 40) : r, animation = n.animate([{ opacity: 0, transform: `translateY(${travel}px)` }, { opacity: 1, transform: 'translateY(0px)' }], time); coming.set(n, { animation, travel }); after(coming, n, animation)
+    const r = ride(list, i, x => was.has(x) && !jump.has(x)), from = clear.get(n) ?? 0, travel = (r === undefined ? -Math.min(p.height, 40) : r) * (1 - from), animation = n.animate([{ opacity: from, transform: `translateY(${travel}px)` }, { opacity: 1, transform: 'translateY(0px)' }], time); coming.set(n, { animation, travel, from }); after(coming, n, animation)
   } }
   if (released) { if (!still.matches) for (const [n, p] of next) { const top = released.tops.get(n); if (top !== undefined && seen(p, top - p.top)) slide(n, top - p.top) } released = null }
   was = next; if (v) scrolled = v.scrollTop
 }
 /** Remembers where the rows are at a release: from there they slide to where the drop puts them. */
-const release = (l, label) => { rest(); const v = view(l), by = Math.min(label, v?.scrollTop ?? 0), top = l.getBoundingClientRect().top + by; released = { tops: new Map(rows(l).map(n => [n, n.getBoundingClientRect().top - top])), scroll: (v?.scrollTop ?? 0) - by } }
+const release = (l, label) => { rest(); const v = view(l), by = Math.min(label, v?.scrollTop ?? 0); // Measured as `settle` does, for a theme can zoom the sidebar.
+  released = { tops: new Map(rows(l).map(n => [n, n.offsetTop + new DOMMatrixReadOnly(getComputedStyle(n).transform).m42 - by])), scroll: (v?.scrollTop ?? 0) - by } }
 
 // A press on a row that something else moved under the pointer half a second ago does nothing.
 let tops = new Map, movedAt = new WeakMap, input = -1e9, dropped = false

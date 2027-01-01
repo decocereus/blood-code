@@ -17,6 +17,9 @@ d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood-0.0.25-m
 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood-0.0.28-linux-x86_64.tar.gz
 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce  blood-0.0.28-linux-arm64.tar.gz
 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood-0.0.28-macos-arm64.tar.gz
+634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  blood-0.0.30-linux-x86_64.tar.gz
+db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387  blood-0.0.30-linux-arm64.tar.gz
+302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed  blood-0.0.30-macos-arm64.tar.gz
 '
 want=${1:-$(sed -n 's/.*toolchain: *"\([0-9.]*\)".*/\1/p' workspace.blood)}
 [ -n "$want" ] || { echo "workspace.blood names no toolchain." >&2; exit 1; }

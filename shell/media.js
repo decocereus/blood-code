@@ -49,6 +49,9 @@ const tallness = new ResizeObserver(all => {
 const measure = n => { for (const b of n.matches('[data-tall]') ? [n] : n.querySelectorAll('[data-tall]')) if (b.firstElementChild) tallness.observe(b.firstElementChild) }
 new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes) if (n.nodeType === 1) measure(n) }).observe(document.body, { childList: true, subtree: true }); measure(document.body)
 
+// The own icon of a website or a program takes the place of the one that stands for it once it has loaded.
+document.addEventListener('load', e => { const n = e.target; if (n.dataset?.lateIcon === undefined) return; n.classList.remove('invisible'); n.previousElementSibling?.classList.add('invisible') }, true)
+
 // The buttons of a code block. Wrapped lines light the button up; a copy shows a check mark for a moment.
 const CHECK = '<path d="M20 6 9 17l-5-5"/>', ticks = new WeakMap()
 export const ticked = b => {
@@ -110,6 +113,9 @@ function grow(to, x, y) {
 const pan = k => { const b = box(); if (!b || zoom <= 1 || (/Left|Right/.test(k) && b.scrollWidth <= b.offsetWidth)) return false; if (k === 'ArrowLeft') b.scrollLeft -= 40; else if (k === 'ArrowRight') b.scrollLeft += 40; else if (k === 'ArrowUp') b.scrollTop -= 40; else if (k === 'ArrowDown') b.scrollTop += 40; else return false; return true }
 const refit = () => { zoom = 1; const i = box()?.firstElementChild; if (i) fit(i) }
 addEventListener('resize', refit); extra.refit = refit
+let stay
+extra.zoomHold = () => { const b = box(); stay = b && zoom > 1 ? { zoom, x: b.scrollLeft, y: b.scrollTop } : undefined }
+extra.zoomBack = () => { const s = stay, b = box(), i = b?.firstElementChild; stay = undefined; if (!s || !i) return; zoom = s.zoom; fit(i); b.scrollLeft = s.x; b.scrollTop = s.y }
 function zoomWheel(e) { const b = e.target.closest?.('[data-media-zoom]'); if (!b || !e.ctrlKey || !e.deltaY) return; e.preventDefault(); grow(zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? b.clientHeight : 1) * .01), e.clientX, e.clientY) }
 document.addEventListener('pointerdown', e => {
   pressed = e.target.matches?.('[data-media-empty]'); const b = e.target.closest?.('[data-media-zoom]'); if (!b) return; moved = false
@@ -188,7 +194,7 @@ setTimeout(able); hello.push(able)
 Object.assign(extra, {
   'media-play': id => { const a = [...document.querySelectorAll('audio[data-media]')].find(e => key(e) === id); if (!a) return; if (a.paused) a.play().catch(e => { if (e.name !== 'AbortError') setTimeout(() => tell('media-failed', a)) }); else a.pause() },
   'media-view': v => {
-    zoom = 1
+    zoom = 1; stay = undefined
     if (v) requestAnimationFrame(() => find('[data-media-view] [data-act="media-close"]')?.focus({ focusVisible: false }))
     else if (opener?.e.isConnected) { const { e, lit } = opener; opener = undefined; setTimeout(() => e.focus({ preventScroll: true, focusVisible: lit })) }
   },

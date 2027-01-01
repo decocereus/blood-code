@@ -85,7 +85,7 @@ addEventListener('drop', e => {
   if (!folders.length) return
   e.preventDefault(); e.stopPropagation(); app.event('desk-put', '', folders.map(f => path(f) + '\n' + f.name).join('\0')); if (files.length) extra.hold?.(files)
 }, true)
-addEventListener('dragend', () => mark(), true)
+addEventListener('dragend', () => mark(), true); new BroadcastChannel('blood:drag-end').onmessage = () => mark()
 
 // A file named in a message can be dragged out of the window as the file itself.
 let let_go = false

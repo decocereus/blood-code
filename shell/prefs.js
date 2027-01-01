@@ -1,5 +1,5 @@
 // Device settings that act in the browser: what the page wears, when Enter sends, the window's title, and sounds and notes about threads. Decisions are in src/settings_live.blood.
-import { extra } from './main.js'; import { warm, want } from './aloud.js'
+import { extra } from './main.js'; import { warm, want } from './aloud.js'; import { broadcast } from './broadcast.js'
 const app = window.bloodCode, doc = document.documentElement, find = s => document.querySelector(s), bridge = window.desktopBridge
 let now = {}
 const pace = document.head.appendChild(document.createElement('style'))
@@ -10,6 +10,7 @@ const date = more => new Intl.DateTimeFormat(tag, { month: 'numeric', day: 'nume
 export const times = { '@clock': { locale: hours({}), '12-hour': hours({ hour12: true }), '24-hour': hours({ hour12: false }) }, '@date': date({}), '@dated': date({ year: 'numeric' }) }
 /// Puts the settings on the page. Called with all of them after each change.
 export const wear = all => {
+  broadcast(all.broadcastMode === true)
   now = all; want.set = all.readAloud ?? null; warm()
   doc.dataset.diffColorScheme = all.diffColorScheme ?? 'red-green'; doc.dataset.htmlPreviewWidth = all.htmlPreviewWidth ?? 'chat'
   modes()
@@ -23,15 +24,18 @@ extra.title = t => { document.title = t }
 // Sounds. A browser plays them only after the reader touched the page once.
 let ear, playing = {}; const sounds = {}
 const loud = m => m === 'sound' || m === 'notifications-and-sound', seen = m => m === 'notifications' || m === 'notifications-and-sound'
-const load = k => sounds[k] ??= fetch(new URL(`./${k}.mp3`, import.meta.url)).then(r => r.arrayBuffer()).then(b => ear.decodeAudioData(b)).catch(e => { delete sounds[k]; throw e })
+const load = k => sounds[k] ??= fetch(new URL(`./${k}.mp3`, import.meta.url)).then(r => r.arrayBuffer()).then(b => (ear ?? new OfflineAudioContext(1, 1, 48000)).decodeAudioData(b)).catch(e => { delete sounds[k]; throw e })
 const wake = () => {
   if (typeof AudioContext === 'undefined') return
-  if (ear?.state === 'running') return
-  ear ??= new AudioContext()
-  ear.resume().catch(() => {})
+  // The first AudioContext starts the audio process of the app, which then stays until the app quits. There no press is needed for a sound, so the first note starts it.
+  if (!bridge) {
+    if (ear?.state === 'running') return
+    ear ??= new AudioContext()
+    ear.resume().catch(() => {})
+  }
   if (loud(now.notificationMode)) for (const k of ['note-done', 'note-input']) load(k).catch(() => {})
 }
-const ring = async k => { if (ear?.state !== 'running') return; try { const b = await load('note-' + k); if (!loud(now.notificationMode) || ear.state !== 'running' || ear.currentTime < (playing[k] ?? 0)) return; const s = ear.createBufferSource(); s.buffer = b; s.connect(ear.destination); s.start(); playing[k] = ear.currentTime + b.duration; window.bloodCodeRang = k } catch { } }
+const ring = async k => { if (typeof AudioContext === 'undefined' || (!bridge && ear?.state !== 'running')) return; try { const b = await load('note-' + k); if (!loud(now.notificationMode)) return; ear ??= new AudioContext(); if (bridge) await ear.resume(); if (!loud(now.notificationMode) || ear.state !== 'running' || ear.currentTime < (playing[k] ?? 0)) return; const s = ear.createBufferSource(); s.buffer = b; s.connect(ear.destination); s.start(); playing[k] = ear.currentTime + b.duration; window.bloodCodeRang = k } catch { } }
 let mode = null
 const modes = () => {
   const m = now.notificationMode ?? 'off', wantsAudio = loud(m)

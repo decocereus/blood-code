@@ -1,5 +1,5 @@
 // The microphone: records, measures, and asks the chosen machine for the words. What is said and what comes next is decided in src/menus_voice.blood.
-import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { openMic } from './desktop.js'
+import { extra, hello } from './main.js'; import { take } from './menus.js'; import { live } from './livevoice.js'; import { pen } from './comp_rich.js'; import { boundary } from './comp_pen.js'; import { openMic } from './desktop.js'
 const app = window.bloodCode, find = s => document.querySelector(s), box = () => app.place('draft', 'data-input'), bridge = () => window.desktopBridge ?? (parent !== window ? parent.desktopBridge : undefined)
 const wrong = (code, act, say) => Object.assign(Error(say), { code, act }), LOST = 'Voice transcription failed. Check the destination in Settings → Voice.'
 let ear = null, kept = null
@@ -101,10 +101,11 @@ async function finish(m) {
   ear = null; app.event('menus-mic-text', '', text)
 }
 // Where the words go: the place of the caret when speaking began. It moves along with what is typed around it.
-let spot = null
+let spot = null, whole = null // and the whole text when all of it was selected: that is no wish to lose it, so the words go behind it
+const covers = (p, text) => { const r = p.spoken(); return r.end - r.start === text.length }
 const mark = m => {
-  const p = pen(); spot?.drop(); spot = null; m.draft = { text: '', selection: { start: 0, end: 0 } }; if (!p || m.field) return
-  spot = p.spot(); const text = p.said(); let { start, end } = spot.get(); if (text && end - start === text.length) { spot.from = spot.to; start = end }
+  const p = pen(); spot?.drop(); spot = whole = null; m.draft = { text: '', selection: { start: 0, end: 0 } }; if (!p || m.field) return
+  spot = p.spot(); const text = p.said(); let { start, end } = spot.get(); if (text && covers(p, text)) { spot.from = spot.to; start = end = text.length; whole = text }
   const from = Math.max(0, start - 1024), to = Math.min(end, start + 1024); m.draft = { text: text.slice(from, to) + text.slice(end, end + 1024), selection: { start: start - from, end: to - from } }
 }
 const LETTER = String.raw`\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Hangul}\p{Script=Bengali}\p{Script=Devanagari}\p{Script=Arabic}`
@@ -112,7 +113,7 @@ const L_END = RegExp(`(?:(?![\\p{M}\\p{Pd}])[${LETTER}0-9]\\p{M}*|[.!?,:;)\\]}'"
 // A percent or currency sign closes a value after a digit (`$HOME`, `€50` and `%s` stay whole); a degree sign or an emoji always ends a word.
 const SIGN = /(?:\p{N}(?:\p{Zs}?(?:[%‰‱٪]|(?!\$)\p{Sc})|[\u00A0\u202F]?\$)|[°℃℉]|[\p{Emoji_Presentation}\p{Extended_Pictographic}]\uFE0F?)$/u
 // A space where two words would touch, for scripts that part words at all.
-export const spaced = (left, text, right) => (T_HEAD.test(text) && (L_END.test(left) || SIGN.test(left)) && (!right || /^\s/.test(right)) ? ' ' : '') + text + (T_END.test(text) && R_HEAD.test(right) && (!left || /\s$/.test(left)) ? ' ' : '')
+export const spaced = (left, text, right, apart) => (T_HEAD.test(text) && (apart || L_END.test(left) || SIGN.test(left)) && (!right || /^\s/.test(right)) ? ' ' : '') + text + (T_END.test(text) && R_HEAD.test(right) && (!left || /\s$/.test(left)) ? ' ' : '')
 
 // A download of the model: the machine answers when it is there, and is asked every second how far it got.
 let load = null
@@ -139,10 +140,10 @@ Object.assign(extra, {
   'mic-key': () => app.event('menus-mic-key'),
   'mic-skip': () => ear?.skip?.(),
   'mic-put': v => {
-    const p = pen(); if (!p) return; const t = p.said(), now = p.range(), { start, end } = spot?.live() ? spot.get() : { start: t.length, end: t.length }; spot?.drop(); spot = null
-    const text = start === end ? spaced(t.slice(0, start).slice(-8), v, t.slice(end, end + 3)) : v, more = text.length - (end - start), after = n => n >= end ? n + more : n
+    const p = pen(); if (!p) return; const t = p.said(), now = p.range(), all = whole !== null && whole === t, { start, end } = !all && spot?.live() ? spot.get() : { start: t.length, end: t.length }; spot?.drop(); spot = whole = null
+    const how = p.rich() && start === end && end === t.length && boundary(t, v), text = how === 'line' ? `\n${v}` : how === 'space' ? ` ${v}` : start === end ? spaced(t.slice(0, start).slice(-8), v, t.slice(end, end + 3), how === 'mark') : v, more = text.length - (end - start), after = n => n >= end ? n + more : n
     // A caret that went elsewhere meanwhile stays there.
-    if (now.start === start && now.end === end) p.edit(start, end, text); else p.edit(start, end, text, after(now.start), after(now.end))
+    if ((now.start === start && now.end === end) || (all && covers(p, t))) p.edit(start, end, text); else p.edit(start, end, text, after(now.start), after(now.end))
   },
   'mic-models': async place => { try { app.event('menus-mic-models', own(), JSON.stringify((await list(place)).models)) } catch { app.event('menus-mic-models', own(), '') } },
   'mic-get': async v => {

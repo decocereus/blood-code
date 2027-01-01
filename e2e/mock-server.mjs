@@ -414,7 +414,7 @@ const server = Bun.serve({
               ...(plan ? [{ instanceId: 'codex', driver: 'codex', displayName: 'Codex', enabled: true, installed: true, status: 'ready', auth: { status: 'authenticated', type: 'chatgpt', email: 'reader@example.com', subscriptionSharing: true }, models: [] }] : []),
             ],
             settings: serverSettings,
-            keybindings: [{ command: 'sidebar.toggle', shortcut: { key: 'b', modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } }],
+            keybindings: [['sidebar.toggle', 'b'], ['chat.find', 'f']].map(([command, key]) => ({ command, shortcut: { key, modKey: true, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false } })),
             capabilities: { storageCleanupRun: true, storageCleanup: true, projectWorktreeCleanup: true, attachmentUploads: true },
           }
           sendJson(ws, tag === 'server.getConfig' ? okExit(id, cfg) : chunk(id, [{ type: 'snapshot', config: cfg }]))

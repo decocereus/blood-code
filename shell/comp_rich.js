@@ -20,7 +20,7 @@ export const pen = () => {
   const e = aside('[data-input=draft]'); if (!e) return; if (e.pen) return e.pen
   // What was typed or put in before the editor was there stays.
   const had = e.innerHTML, on = document.activeElement === e; e.textContent = ''; const p = e.pen = mount(e, page)
-  p.offer(offer.skills, offer.models); p.mode(mode); const text = p.known(had).replace(/\n$/, ''); if (turned) p.turn(turned, text); else if (text) p.set(text); if (on) p.end(); return p
+  p.offer(offer.skills, offer.models); p.mode(mode); const text = p.known(had).replace(/\n$/, ''); if (turned) p.turn(turned, text); else if (text) p.set(text); if (on) e.focus(); return p
 }
 extra.pen = pen
 Object.assign(extra, {
