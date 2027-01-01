@@ -1,4 +1,6 @@
 import './popped.js'; import { boot } from './shell.js'; import { load } from './program.js'; import { wearCss } from './themecss.js'; import { enable, coming, machines, pair, place, request, served, sit, unpair } from './link.js'; import { hash, usePaths, write } from './address.js'; import * as page from './front.js'; import { lights, reveal } from './reveal.js'; import { wear } from './side_width.js'
+// A reader who shares the screen is covered before anything is drawn.
+try { if (localStorage.getItem('blood:broadcast')) import('./broadcast.js') } catch { }
 const doc = document.documentElement, sheet = new CSSStyleSheet(); document.adoptedStyleSheets = [sheet]
 // How tall the message box and the status over it are. Only the space under the conversation and the way back to its end use this, so only they
 // are told: on the root element every line typed would restyle the whole page. So would a rule here that ends in `*`.
@@ -55,7 +57,7 @@ Object.assign(extra, {
     extra.here(''); queueMicrotask(() => { for (const f of hello) f() })
   },
   // The older part of a thread. It is long and Blood reads bytes, so it is never made into text.
-  past: async v => { const [id, from, env, gen] = v.split('\n'); let raw = ''; try { raw = await request(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}`, '', 'GET', '', true) } catch (e) { on.E(String(e)) } stick(() => app.event('past', `${env}\t${id}\t${gen}`, raw)) },
+  past: async v => { const [id, from, env, gen, to] = v.split('\n'); let raw = ''; try { raw = await request(`/api/orchestration/threads/${encodeURIComponent(id)}/history?cursor=${encodeURIComponent(from)}${to ? '&throughEntryId=' + encodeURIComponent(to) : ''}`, '', 'GET', '', true) } catch (e) { on.E(String(e)) } stick(() => app.event('past', `${env}\t${id}\t${gen}`, raw)) },
   'past-on': () => setTimeout(() => stick(() => app.event('past-on'))),
 })
 let ws
@@ -225,6 +227,8 @@ document.addEventListener('submit', e => { e.preventDefault(); app.event(e.targe
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && find('[data-machines]')) { e.preventDefault(); return app.event('machine-close') }
   if (layer() && e.key === 'Enter' && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && /^(menus-find|panel-find-ref)$/.test(e.target.dataset?.input)) return
+  if (layer() && /^Arrow(Up|Down)$/.test(e.key) && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && e.target.matches?.('input')) return
+  if (e.key === 'Escape' && (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && find('[data-page-big]')) return
   if (layer() && ['Escape', 'ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); return app.event(e.key === 'Escape' ? 'layer-close' : 'layer-key', e.key) }
   if (e.target.dataset?.input === 'draft' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && !extra.holds?.(e)) { e.preventDefault(); app.event('send') }
   if ((e.metaKey || e.ctrlKey) && e.key === 'n') { e.preventDefault(); app.event('new') }

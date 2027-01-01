@@ -5,9 +5,10 @@ const draft = () => app.place('draft', 'data-input'), calm = () => matchMedia('(
 const MOST = 8000, answer = id => find(`[data-r="text:${CSS.escape(id)}"], [data-cite-source="${CSS.escape(id)}"]`)
 let clip, watch, field, bar, picked, asked
 // What is selected in an answer, when some of it can be seen. The buttons may cover the message box, and text scrolled out of a code block does not push them away.
-function read(releaseX) {
+const named = () => { for (const e of all('[data-r^="text:"], [data-cite-source]')) e.dataset.assistantCitationSource = e.dataset.citeSource ?? e.dataset.r.slice(5) }
+function read(releaseX, touchClearance) {
   const picks = getSelection(); if (!field || !picks || picks.isCollapsed) return
-  for (const e of all('[data-r^="text:"], [data-cite-source]')) e.dataset.assistantCitationSource = e.dataset.citeSource ?? e.dataset.r.slice(5)
+  named()
   const got = clip.capture(field, picks); if (!got) return
   const bounds = field.getBoundingClientRect(), rect = got.range.getBoundingClientRect(); if (!clip.seen(rect, [bounds])) return
   const common = got.range.commonAncestorContainer, walk = document.createTreeWalker(common, NodeFilter.SHOW_TEXT)
@@ -16,11 +17,11 @@ function read(releaseX) {
     const part = document.createRange(); part.selectNodeContents(n); if (n === got.range.startContainer) part.setStart(n, got.range.startOffset); if (n === got.range.endContainer) part.setEnd(n, got.range.endOffset)
     const lines = [...part.getClientRects()]; if (!part.toString().trim() || !lines.some(l => clip.seen(l, [bounds]))) continue
     const clips = [bounds, ...clip.clips(n.parentElement, field)]
-    if (lines.some(l => clip.seen(l, clips))) return { ...got, item: got.source.dataset.assistantCitationSource, spot: { bounds: { left: bounds.left, top: bounds.top, right: bounds.right, bottom: innerHeight }, selection: clip.meet(rect, [bounds, ...clip.clips(common.nodeType === 1 ? common : common.parentElement, field)]), anchorLeft: got.source.getBoundingClientRect().left, releaseX } }
+    if (lines.some(l => clip.seen(l, clips))) return { ...got, item: got.source.dataset.assistantCitationSource, spot: { bounds: { left: bounds.left, top: bounds.top, right: bounds.right, bottom: innerHeight }, selection: clip.meet(rect, [bounds, ...clip.clips(common.nodeType === 1 ? common : common.parentElement, field)]), anchorLeft: got.source.getBoundingClientRect().left, releaseX, touchClearance } }
   }
 }
 const clear = () => { bar?.remove(); bar = picked = asked = null }
-const update = releaseX => { const now = read(releaseX); clear(); if (!now) return; asked = now; app.event('talk-cite-bar', now.item, String(now.selector.text.length)) }
+const update = (releaseX, touchClearance) => { const now = read(releaseX, touchClearance); clear(); if (!now) return; asked = now; app.event('talk-cite-bar', now.item, String(now.selector.text.length)) }
 extra['cite-bar'] = html => {
   if (!asked) return; picked = asked; asked = null; bar = node(html); document.body.append(bar)
   bar.style.left = '0px'; bar.style.maxWidth = clip.room({ bounds: picked.spot.bounds, viewport: view() }) + 'px'
@@ -29,6 +30,8 @@ extra['cite-bar'] = html => {
   bar.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); done(); draft()?.focus({ preventScroll: true }) } })
   bar.addEventListener('click', e => { e.stopPropagation(); const b = e.target.closest('[data-cite]'); if (b && picked) act(b.dataset.cite, e) })
 }
+// A long press on words of an answer shows the buttons beside the handles of the touch screen. Anywhere else it opens the menu that belongs there.
+const touched = n => { if (!(n instanceof Element) || n.closest('a, button, img, [role=button], input, textarea, [contenteditable=true]')) return false; named(); return clip.capture(field, getSelection())?.source.contains(n) === true }
 const done = () => { watch?.cancel(); clear() }
 function act(what, e) {
   const { item, selector, source, range } = picked, about = JSON.stringify(selector)
@@ -40,7 +43,7 @@ function act(what, e) {
 function attach() {
   if (!clip) return; const now = pane(); if (now === field) return
   watch?.dispose(); clear(); field = now; watch = null; if (!now) return
-  now.setAttribute('data-assistant-citation-viewport', ''); watch = clip.watch({ element: now, getActionElement: () => bar, restoreAfterScroll: true, immediateMultiClick: true, onSelection: update, onDismiss: clear })
+  now.setAttribute('data-assistant-citation-viewport', ''); watch = clip.watch({ element: now, getActionElement: () => bar, restoreAfterScroll: true, immediateMultiClick: true, canHandleTouchSelection: touched, onSelection: update, onDismiss: clear })
 }
 addEventListener('pointerdown', attach, true)
 document.addEventListener('selectionchange', () => { attach(); watch?.selectionChanged() })
@@ -134,9 +137,11 @@ function put() {
   el.style.top = tie && TIES ? `calc(${tie} + ${top})` : top
 }
 document.addEventListener('scroll', () => put(), true); addEventListener('resize', () => put())
+// The mark is on the quoted message, not on the page: its rule restyles everything under it.
 const NOTE = 't3-assistant-citation-comment'
-function ink(from) { if (from.page || typeof Highlight === 'undefined' || !CSS.highlights) return; if (!from.source.contains(from.range.startContainer) || from.range.collapsed) { const r = clip?.range(from.source, from.selector); if (!r) return; from.range = r } CSS.highlights.set(NOTE, new Highlight(from.range)); document.body.setAttribute('data-citation-comment-highlights', '') }
-function close() { if (!box) return; later(() => { if (!box) app.event('talk-cite-shut') }); untie(); box.el.remove(); box = null; CSS.highlights?.delete(NOTE); document.body.removeAttribute('data-citation-comment-highlights') }
+let inked
+function ink(from) { if (from.page || typeof Highlight === 'undefined' || !CSS.highlights) return; if (!from.source.contains(from.range.startContainer) || from.range.collapsed) { const r = clip?.range(from.source, from.selector); if (!r) return; from.range = r } CSS.highlights.set(NOTE, new Highlight(from.range)); inked = from.source; inked.setAttribute('data-citation-comment-highlights', '') }
+function close() { if (!box) return; later(() => { if (!box) app.event('talk-cite-shut') }); untie(); box.el.remove(); box = null; CSS.highlights?.delete(NOTE); inked?.removeAttribute('data-citation-comment-highlights'); inked = null }
 const rest = () => draft()?.focus({ preventScroll: true })
 const chipRangeOf = (d, chip, raw) => {
   const direct = chip && d.pen?.chipRange?.(chip)

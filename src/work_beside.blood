@@ -187,6 +187,18 @@ pub fn TicketTie.key(t: TicketTie) -> str { "i:${t.tracker}|${t.host}|${t.scope}
 /// Open, draft, merged or closed: open until the host said something else.
 pub fn PullTie.stand(t: PullTie) -> (str, bool) { if t.snapshot is .Some(l) { (l.state.clone(), l.isDraft ?? false) } else { ("open", false) } }
 
+/// What all of them have in common: open, draft only when each one is, merged or closed. Nothing when they differ or one is not known yet.
+pub fn tie_common(pulls: Vec<PullTie>) -> str {
+    let state = ""
+    let draft = true
+    for p in pulls {
+        let .Some(l) = p.snapshot else { return "" }
+        if !(l.isDraft ?? false) { draft = false }
+        if state.is_empty() { state = l.state.clone() } else if state != l.state { return "" }
+    }
+    if state == "open" && draft { "draft" } else { state }
+}
+
 /// Reads the links of a thread as the server lists it, or of a change to it that names them.
 pub fn App.work_ties(mut s: App, id: str, c: std.json.Cursor) fails { std.json.Bad } {
     s.branch_pull_read(id, c)?
@@ -314,19 +326,19 @@ pub fn App.work_marks(s: App, id: str) -> str { s.ties_marks(id, s.ties_shown(id
 pub fn App.ties_marks(s: App, id: str, t: Ties) -> str {
     let h = ""
     if t.pulls.len() > 0 {
-        let open = false
-        let draft = true
-        let merged = true
-        for p in t.pulls { let (state, d) = p.stand(); if state != "open" || !d { draft = false }; if state == "open" { open = true }; if state != "merged" { merged = false } }
-        let (mark, tone, word) = state_look(if draft || open { "open" } else if merged { "merged" } else { "closed" }, draft)
+        let common = tie_common(t.pulls)
+        let (mark, tone, word) = if common.is_empty() { ("git-pull-request-arrow", "text-muted-foreground", "") } else { state_look(if common == "draft" { "open" } else { common }, common == "draft") }
         let chains = tie_chains(t.pulls)
         let first = tie_front(t.pulls) ?? t.pulls[0].clone()
-        let (one_mark, one_tone, one_word) = { let (state, d) = first.stand(); state_look(state, d) }
+        let (one_mark, one_tone, one_word) = if first.snapshot is .Some(l) { state_look(l.state, l.isDraft ?? false) } else { ("git-pull-request-arrow", "text-muted-foreground", "") }
+        let merge = first.url.contains("/merge_requests/")
+        let (short, many) = if merge { ("MR", "merge requests") } else { ("PR", "pull requests") }
+        let counted = if merge { "Merge requests" } else { "Pull requests" }
         let title = if first.snapshot is .Some(l) { ": ${l.title ?? ""}" } else { "" }
-        let lead = "PR #${first.number} - $one_word$title"
-        if chains.len() == 1 && t.pulls.len() > 1 { h.push(w_mark("work-ties", id, "Stack of ${t.pulls.len()} pull requests, ${lower(word)}", "layers", tone, "${t.pulls.len()}", "shrink-0", " max-w-16")) }
+        let lead = if one_word.is_empty() { "$short #${first.number}, status pending" } else { "$short #${first.number} - $one_word$title" }
+        if chains.len() == 1 && t.pulls.len() > 1 { h.push(w_mark("work-ties", id, if common.is_empty() { "$counted in stack: ${t.pulls.len()}" } else { "Stack of ${t.pulls.len()} $many, ${lower(word)}" }, "layers", tone, "${t.pulls.len()}", "shrink-0", " max-w-16")) }
         else if t.pulls.len() == 1 { h.push(w_mark("work-tie", "$id ${first.key()}", lead, one_mark, one_tone, "${first.number}", "shrink-0", " max-w-16")) }
-        else { h.push(w_mark("work-ties", id, "$lead, and ${t.pulls.len() - 1} more linked; overall ${lower(word)}", mark, tone, "+${t.pulls.len()}", "shrink-0", " max-w-16")) }
+        else { h.push(w_mark("work-ties", id, if common.is_empty() { "$counted: ${t.pulls.len()}" } else { "$lead, and ${t.pulls.len() - 1} more linked; overall ${lower(word)}" }, mark, tone, "+${t.pulls.len()}", "shrink-0", " max-w-16")) }
     }
     if t.tickets.len() > 0 {
         let first: view TicketTie = t.tickets[0]
@@ -390,6 +402,23 @@ pub fn App.work_tied(s: App, plain: str) -> str {
     }
     if t.tickets.len() > 1 { if opened { h.push_str("</div>") }; h.push_str(w_more(t.tickets.len() - 1, opened, "issues")) }
     "${html[0..end]}${h.to_str() ?? ""}${html[end..html.len()]}"
+}
+
+/// Whether the next step of this pull request is to merge it.
+priv fn Detail.card_merges(d: Detail) -> bool {
+    let checks = checks_state(d.checks)
+    d.state == "open" && d.mergeability != "conflicting" && !d.isDraft && checks != "failing" && checks != "pending" && d.can("merge") && !(d.unresolvedThreadsBlockMerge ?? false)
+}
+
+/// Takes the question about a merge away when the details show another pull request by now, or this one cannot be merged any more.
+pub fn App.card_ask_keep(mut s: App) {
+    if s.kit.layer != "menu:work-card-merge" { return }
+    let key = s.kit.about.clone()
+    let pulls = s.ties_of(s.open).pulls
+    let here = if s.pages.work.tie_open.contains(s.open) { pulls.any({ p => p.key() == key }) } else if tie_front(pulls) is .Some(p) { p.key() == key } else { false }
+    if here { if s.pull_known(key) is .Some(d) { if d.card_merges() { return } } }
+    s.close_layer()
+    s.dom.paint("layer", "")
 }
 
 /// One pull request in the details: its title, and under it its checks, whether the agent watches it and the next step.
@@ -674,7 +703,7 @@ pub fn tie_of(t: str, home: str) -> (str, str, i64, str) {
     let w = pull_ref(t)
     if w.is_empty() { return none }
     let p = pull_place(w)
-    if p.number > 0 { return (p.host.clone(), p.repository.clone(), p.number, w) }
+    if p.number > 0 { return (host_port(w, p.host), p.repository.clone(), p.number, w) }
     let n = w.parse_i64() ?? 0
     let rest = home[(home.find("://") ?? return none) + 3..home.len()].clone()
     let cut = rest.find("/") ?? return none
@@ -682,7 +711,7 @@ pub fn tie_of(t: str, home: str) -> (str, str, i64, str) {
     let way = if data_center(home) is .Some(_) { "pull-requests" } else if host.contains("gitlab") { "-/merge_requests" } else if host.ends_with("bitbucket.org") { "pull-requests" } else if home.contains("/_git/") { "pullrequest" } else if host == "codeberg.org" || host.contains("forgejo") || host.contains("gitea") { "pulls" } else { "pull" }
     let url = "$home/$way/$n"
     let at = pull_place(url)
-    if at.number > 0 { (at.host.clone(), at.repository.clone(), n, url) } else { (rest[0..cut].clone(), rest[cut + 1..rest.len()].clone(), n, url) }
+    if at.number > 0 { (host_port(url, at.host), at.repository.clone(), n, url) } else { (rest[0..cut].clone(), rest[cut + 1..rest.len()].clone(), n, url) }
 }
 
 /// What is wrong with what was typed to be linked, or nothing.
@@ -784,6 +813,7 @@ pub fn App.ties_event(mut s: App, name: str, id: str, value: str) -> bool {
         "work-card-do" => {
             s.close_layer()
             let .Some(d) = s.pull_known(id) else { return true }
+            if !d.card_merges() { return true }
             let at = s.tie_where(id)
             if at.is_empty() || s.pages.work.pulls.busy.contains(id) { return true }
             s.pages.work.pulls.busy.push(id.clone())
@@ -868,7 +898,7 @@ pub fn App.ties_layer(s: App) -> str {
             } else { line }
             // What is wrong with the text is read out politely, what went wrong on the way at once.
             let bad = if n == 0 && !w.tie_new.trim().is_empty() { tie_wrong(w.tie_new, s.tie_home()) } else { "" }
-            w_dialog("Link pull request", "Paste a pull request URL or enter 123 / #123.", "<div class=\"flex flex-col gap-2\">${w_field("Pull request URL or #42", "Pull request URL or number", "work-tie-text", "").replace(w_icon("search", ""), w_icon("link-2", "")).replace("data-input=\"work-tie-text\"", "data-input=\"work-tie-text\" data-work-focus=\"\"")}<p aria-live=\"polite\" aria-atomic=\"true\" class=\"${if bad.is_empty() { "sr-only" } else { "mt-2 text-destructive text-xs" }}\">${esc(bad)}</p>$seen${if w.tie_error.is_empty() { "" } else { "<p role=\"alert\" class=\"text-destructive text-xs\">${esc(w.tie_error)}</p>" }}</div>", "work-tie-add", if w.tie_busy { "Linking..." } else { "Link" }, n == 0 || w.tie_busy).replace("max-w-lg", "max-w-110").replace(p_work_c_outline_free(), p_work_c_outline()).replace(p_work_c_dialog_ok(), p_work_c_i_save()).replace("rounded-[inherit]", "rounded-[inherit] font-mono")
+            w_dialog("Link pull request", "Paste a pull request URL or enter 123 / #123.", "<div class=\"flex flex-col gap-2\">${w_field("Pull request URL or #42", "Pull request URL or number", "work-tie-text", "").replace(w_icon("search", ""), w_icon("link-2", "")).replace("data-input=\"work-tie-text\"", "data-input=\"work-tie-text\" data-work-focus=\"\"${if bad.is_empty() { "" } else { " aria-invalid=\"true\" aria-describedby=\"work-tie-bad\"" }}")}<p id=\"work-tie-bad\" aria-live=\"polite\" aria-atomic=\"true\" class=\"${if bad.is_empty() { "sr-only" } else { "mt-2 text-destructive text-xs" }}\">${esc(bad)}</p>$seen${if w.tie_error.is_empty() { "" } else { "<p role=\"alert\" class=\"text-destructive text-xs\">${esc(w.tie_error)}</p>" }}</div>", "work-tie-add", if w.tie_busy { "Linking..." } else { "Link" }, n == 0 || w.tie_busy).replace("max-w-lg", "max-w-110").replace(p_work_c_outline_free(), p_work_c_outline()).replace(p_work_c_dialog_ok(), p_work_c_i_save()).replace("rounded-[inherit]", "rounded-[inherit] font-mono")
         },
         _ => "",
     }

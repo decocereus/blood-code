@@ -17,16 +17,21 @@ Object.assign(extra, {
   // As soon as they are in, for a frame before that would show another place.
   'talk-stay': () => { const s = scroller(); if (s) { stay = s.scrollHeight - s.scrollTop; queueMicrotask(keep) } },
 })
+// What lies over the conversation and closes with Escape: the numbers belong to it, not to the question behind.
+const OVER = '[role=dialog][aria-modal=true],[role=alertdialog],[data-command-palette],[data-slot$=dialog-popup],[data-slot=command-overlay-popup],[data-slot=sheet-popup],[data-slot=menu-popup],[data-slot=select-popup],[data-slot=popover-popup],[data-slot=combobox-popup],[data-slot=autocomplete-popup],[data-context-menu=true],[data-slot=sidebar][data-mobile=true],[data-composer-stash-drawer],[data-mcp-app-fullscreen]'
+// The sidebar of a narrow window stays a dialog while it is out of sight, past the edge.
+const covered = () => [...document.querySelectorAll(OVER)].some(e => { const r = e.getBoundingClientRect(); return !e.closest('[data-fill]') && r.right > 0 && r.left < innerWidth && e.checkVisibility({ visibilityProperty: true }) })
 const boxed = () => app.event('talk-box', '', document.activeElement === box() ? '1' : '')
 document.addEventListener('focusin', boxed); document.addEventListener('focusout', () => setTimeout(boxed)); boxed()
 document.addEventListener('keydown', e => {
   if (e.isComposing) return
   const n = /^Digit([1-9])$/.exec(e.code)?.[1]; if (!n || !find('[data-pending-user-input-options]') || e.metaKey || e.shiftKey) return
   const typing = e.target.closest?.('input,textarea,[contenteditable]'); if (typing ? !(e.target === box() && (e.altKey || e.ctrlKey)) : e.altKey || e.ctrlKey) return
-  e.preventDefault(); e.stopImmediatePropagation(); app.event('talk-digit', '', n)
+  if (covered()) return
+  e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) app.event('talk-digit', '', n)
 }, true)
 // Enter and space press a row that is not a button.
-document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role=button][data-act]')) { e.preventDefault(); e.target.click() } })
+document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[role=button][data-act]') && !(e.target.closest('[data-slot=sidebar]') && (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey))) { e.preventDefault(); e.target.click() } })
 // Which turns are on screen, whether the end is far, and how much room there is left of the text.
 let told = '', due = 0, moved = false
 // Older turns are drawn between two frames, well before the reader gets to the top.

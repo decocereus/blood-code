@@ -33,14 +33,15 @@ document.addEventListener('keydown', e => {
   if (e.target.matches?.('[data-flow-name]') && e.key === 'Escape') { e.preventDefault(); app.event('flow-file-unname'); return }
   const can = find('[data-flow-keys]')?.dataset.flowKeys; if (can === undefined || e.defaultPrevented || e.isComposing) return
   const area = areaOf(e.target), has = c => can.includes(c), key = /^Key[A-Z]$/.test(e.code) && /[^\x00-\x7f]/.test(e.key) ? e.code[3].toLowerCase() : e.key
-  const go = k => { e.preventDefault(); if (k !== 'Enter' || !e.repeat) app.event('flow-key', k, area) }
+  // A held Escape closes one thing, not one after another.
+  const go = k => { e.preventDefault(); if (!/^(Enter|Escape)$/.test(k) || !e.repeat) app.event('flow-key', k, area) }, back = () => { e.preventDefault(); if (!e.repeat) extra.flowFocus('[role=listbox]') }
   if (e.metaKey || e.ctrlKey || e.altKey) { if (key === 'Enter' && !e.altKey && !e.shiftKey && has('e') && e.target.matches?.('[data-flow-why]')) go('Enter'); return }
   if (area === 'outside' || area === 'viewer-widget' || e.target.closest?.('[role=dialog],[role=alertdialog]')) return
   const number = has('a') && /^[1-9]$/.test(key), on = key === 'j' || key === 'k' || (key === 'l' && has('l'))
   if (area === 'viewer-control') { if (key === 'Escape' || on) go(key); return }
-  if (area === 'field' || area === 'widget') { if (key === 'Escape') { e.preventDefault(); extra.flowFocus('[role=listbox]') } else if (e.target.matches('[data-flow-find]') && (key === 'Enter' || key === 'ArrowDown')) { e.preventDefault(); extra.flowFocus('[role=listbox]') } return }
+  if (area === 'field' || area === 'widget') { if (key === 'Escape') back(); else if (e.target.matches('[data-flow-find]') && (key === 'Enter' || key === 'ArrowDown')) { e.preventDefault(); extra.flowFocus('[role=listbox]') } return }
   if (area === 'page') { if (number || on) go(key); return }
-  if (area === 'control') { if (key === 'Escape') { e.preventDefault(); extra.flowFocus('[role=listbox]') } else if (number || on) go(key); return }
+  if (area === 'control') { if (key === 'Escape') back(); else if (number || on) go(key); return }
   if (area === 'viewer') { if (scrolls(e.target, e)) e.preventDefault(); else if (key === 'Escape' || on || number || (key === 'Enter' && has('e'))) go(key); return }
   if (key === 'PageDown' || key === 'PageUp') { const d = find('[data-flow-detail]'); if (d && scrolls(d, e)) e.preventDefault(); return }
   if (key === '/') { e.preventDefault(); find('[data-flow-find]')?.focus(); return }

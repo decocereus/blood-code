@@ -8,6 +8,11 @@ const later = {}, waits = {}
 // The last button that was pressed, and the one that waits for its second press.
 let pressedAct = '', sureOf = ''
 window.addEventListener('click', e => { pressedAct = e.target.closest?.('[data-act]')?.dataset.act ?? '' }, true)
+// A new repository opens in this computer's own browser with a modifier or the middle button.
+for (const k of ['click', 'auxclick']) addEventListener(k, e => {
+  const b = e.target.closest?.('[data-act=work-git-host-visit]'); if (!b || !(k === 'click' ? e.metaKey || e.ctrlKey || e.shiftKey || e.altKey : e.button === 1)) return
+  e.preventDefault(); e.stopImmediatePropagation(); app.event('work-git-host-visit', b.dataset.id, 'out')
+}, true)
 let toastEnd
 const levels = [], bars = c => {
   const w = c.clientWidth, h = c.clientHeight, k = devicePixelRatio || 1, g = c.getContext('2d'), pill = c.dataset.workLevel === 'pill', still = matchMedia('(prefers-reduced-motion: reduce)').matches, lift = v => Math.min(1, Math.max(0, v ?? 0)) ** .75, last = lift(levels.at(-1)), wide = k < 2 ? 2 : 2.15
@@ -57,6 +62,8 @@ Object.assign(extra, {
     if (!list.length || !/Arrow(Up|Down)/.test(k)) return
     const e = list[(i + (k === 'ArrowDown' ? 1 : i < 0 ? 0 : -1) + list.length) % list.length]; light(m, e); e.scrollIntoView({ block: 'nearest' })
   },
+  workCaret: q => requestAnimationFrame(() => find(q)?.focus()),
+  workBack: q => requestAnimationFrame(() => { if (document.activeElement === document.body) find(q)?.focus({ preventScroll: true }) }),
   workFocus: q => requestAnimationFrame(() => { const e = find(q); e?.focus({ preventScroll: true }); e?.select?.() }),
   workCopy: async v => { try { await navigator.clipboard.writeText(v) } catch { app.event('work-copy-bad', '', v) } },
   // Says something once the time after its name is over; a second call starts the wait again.
@@ -116,11 +123,14 @@ addEventListener('focusin', e => { if (writes(e.target)) held(false) }); for (co
 // A list says when its search scrolled away, so the bar on top can hold a small one.
 const marks = new IntersectionObserver(l => { for (const m of l) if (m.target.isConnected) app.event('work-marker', m.target.dataset.workMarker, m.isIntersecting ? '1' : '') }), marked = new WeakSet(), mark = () => { const m = find('[data-work-marker]'); if (m && !marked.has(m)) { marked.add(m); marks.observe(m) } }
 document.addEventListener('focusout', e => { if (e.target.dataset?.input === 'work-search' && e.target.closest('header')) app.event('work-find-shut') })
+// In a dialog, or under one, a key is the dialog's. The sidebar of a narrow window keeps its role while it is away.
+const under = e => e.target.closest?.('[role=dialog],[role=alertdialog]') || [...document.querySelectorAll('[role=dialog][aria-modal=true],[role=alertdialog]')].some(d => d.dataset.state !== 'collapsed' && d.getClientRects().length)
 document.addEventListener('keydown', e => {
   const f = e.target.dataset?.input, on = app.place('work-list'); if (!on || e.defaultPrevented || app.place('layer')?.firstElementChild) return
-  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { const i = find('[data-workspace-area] [data-input$=search]'); e.preventDefault(); if (i) { i.focus(); i.select() } else app.event('work-find-open') }
-  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && !under(e)) { const i = find('[data-workspace-area] [data-input$=search]'); e.preventDefault(); if (i) { i.focus(); i.select() } else app.event('work-find-open') }
+  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
   if (/^work-.*search$/.test(f) && e.target.value) { e.preventDefault(); return app.event(f + '-clear') }
+  if (under(e)) return
   if (!e.target.closest('input,textarea,[contenteditable]') || /search$/.test(f)) { e.preventDefault(); app.event('work-escape'); setTimeout(() => { if (!app.place('work-list')?.firstElementChild && document.activeElement === document.body) app.place('draft', 'data-input')?.focus({ preventScroll: true }) }, 60) }
 })
 // What rests under the pointer says more about itself: after 600 ms, or at once while another one is open or has just closed.
@@ -167,7 +177,7 @@ document.addEventListener('scroll', e => { if (peek && !peek.contains(e.target))
 document.addEventListener('keydown', e => { if (e.key === 'Escape') peekHide() }, true)
 document.addEventListener('click', e => {
   // A link with a key held opens where it points to; otherwise it opens here.
-  if (e.target.closest?.('a[href][data-act^=work-tie]') && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) e.stopImmediatePropagation()
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) { const a = e.target.closest?.('a[href]:is([data-act^=work-tie],[data-act^=work-i-],[data-act=work-open-url])'); if (a) { e.stopImmediatePropagation(); if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) { e.preventDefault(); extra.workOpen(a.href) } } }
   if (peek?.contains(e.target)) setTimeout(peekHide)
 }, true)
 // Words over the page wait while the pointer is on them, and go when dragged to the right or up.
@@ -230,7 +240,10 @@ new MutationObserver(list => {
   workDue ||= requestAnimationFrame(flushWork)
 }).observe(document.body, { childList: true, subtree: true })
 // Scrolled down, the head of a pull request gives its room to what is read.
-document.addEventListener('scroll', e => { const w = e.target; if (!w.dataset?.workScroll) return; const fold = find('[data-work-fold]')?.scrollHeight ?? 0, was = !!w.workDown, top = w.scrollTop, on = was ? !(top < 4 && fold) : fold > 0 && top > fold + 32
+document.addEventListener('scroll', e => { const w = e.target; if (!w.dataset?.workScroll) return; const was = !!w.workDown, top = w.scrollTop
+  // A folded head opens only at the top: until then nothing has to be measured.
+  if (was && top >= 4) return
+  const fold = find('[data-work-fold]')?.scrollHeight ?? 0, on = was ? !fold : fold > 0 && top > fold + 32
   if (on === was) return; w.workDown = on; app.event('work-scrolled', '', on ? '1' : ''); if (on) { const back = top - fold + (find('[data-work-thin]')?.scrollHeight ?? 0); requestAnimationFrame(() => { w.scrollTop = Math.max(0, back) }) } }, true)
 // An action that waits for its second click gives up when the pointer goes elsewhere.
 // So it does on Escape, when the window or the button loses the keyboard, and when the pointer goes to another line of its menu.
@@ -255,14 +268,15 @@ document.addEventListener('keydown', e => {
 }, true)
 // With Shift, all files from the last one ticked get the same tick.
 document.addEventListener('click', e => { const t = e.target.closest?.('[data-viewed-toggle]'); if (t && e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); app.event('work-viewed', t.dataset.id, 'far') } }, true)
-// Keys in the fields of a pull request or an issue: ⌘Enter sends, Enter saves a title, Escape leaves.
-const send = { 'work-note-text': 'work-note-add', 'work-comment': 'work-comment-send', 'work-review-text': 'work-review-send', 'work-i-comment': 'work-i-send', 'work-i-text': 'work-i-save' }, leave = { 'work-note-text': 'work-note-off', 'work-text': 'work-edit-off', 'work-comment': 'work-pen', 'work-review-text': 'work-pen', 'work-i-text': 'work-i-off', 'work-i-comment': '' }
+// Keys in the fields of a pull request or an issue: ⌘Enter sends, Enter saves a title, Escape leaves. Held down they stay the field's, but act once.
+const send = { 'work-note-text': 'work-note-add', 'work-comment': 'work-comment-send', 'work-review-text': 'work-review-send', 'work-i-comment': 'work-i-send', 'work-i-text': 'work-i-save', 'work-i-title': 'work-i-title-save' }, leave = { 'work-note-text': 'work-note-off', 'work-text': 'work-edit-off', 'work-comment': 'work-pen', 'work-review-text': 'work-pen', 'work-i-text': 'work-i-off', 'work-i-title': 'work-i-title-off', 'work-i-comment': '' }
 document.addEventListener('keydown', e => {
-  const n = e.target.dataset?.input; if (e.isComposing) return
+  const n = e.target.dataset?.input; if (e.isComposing || e.keyCode === 229) return
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && /^[ck]$/i.test(e.key) && find('[data-r=work-side] [data-workspace-area]')) { e.preventDefault(); return app.event('work-copy-it', e.key.toLowerCase()) }
   if (!(n in leave) || app.place('layer')?.firstElementChild) return
-  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || e.target.dataset.workSave)) { e.preventDefault(); e.stopImmediatePropagation(); app.event(send[n] ?? (e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]') ? 'work-reply' : 'work-edit-save'), e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]')?.dataset.id ?? '') }
-  if (e.key === 'Escape' && leave[n]) { e.preventDefault(); e.stopImmediatePropagation(); app.event(leave[n]) }
+  const held = e.shiftKey || e.altKey
+  if (e.key === 'Enter' && ((e.metaKey || e.ctrlKey) && !held || e.target.dataset.workSave)) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) app.event(send[n] ?? (e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]') ? 'work-reply' : 'work-edit-save'), e.target.closest('div:has(>div [data-act=work-reply])')?.querySelector('[data-act=work-reply]')?.dataset.id ?? '') }
+  if (e.key === 'Escape' && leave[n]) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat && !e.metaKey && !e.ctrlKey && !held) app.event(leave[n]) }
 }, true)
 // A button that must not take the caret from the box beside it; the key for dictation presses the one of the box in use.
 document.addEventListener('pointerdown', e => { if (e.target.closest?.('[data-work-hold]')) e.preventDefault() }); document.addEventListener('mousedown', e => { if (e.target.closest?.('[data-work-hold]')) e.preventDefault() })

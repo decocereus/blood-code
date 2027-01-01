@@ -84,7 +84,10 @@ async function finish() {
 
 extra['media-ink'] = v => {
   const was = key; key = v; marks = []; past = []; live = label = null; saving = failed = false; told = ''; layer = null
+  // Drawing fits the picture into the window. What was looked at before comes back afterwards.
+  if (v && !was) extra.zoomHold?.()
   extra.refit?.()
+  if (!v && was) requestAnimationFrame(() => extra.zoomBack?.())
   if (v) requestAnimationFrame(() => { const p = pad(), i = find('[data-media-zoom] img'); if (!p) return; size = { width: i?.naturalWidth || 1, height: i?.naturalHeight || 1 }; p.setAttribute('viewBox', `0 0 ${size.width} ${size.height}`); layer = node('g', {}, p); rest() })
   else if (was) requestAnimationFrame(() => find('[data-media-view] [data-act="media-ink"]')?.focus({ preventScroll: true }))
 }
@@ -127,6 +130,9 @@ addEventListener('keydown', e => {
   if (typing) { if (e.key !== 'Enter') return e.stopImmediatePropagation(); stop(); settle(); return rest() }
   const mac = /Mac/.test(navigator.platform), mod = mac ? e.metaKey : e.ctrlKey, other = mac ? e.ctrlKey : e.metaKey
   if (mod && !other && !e.altKey && !e.shiftKey && letter(e) === 'z') { stop(); return back() }
+  // In the row of colours the arrows pick the next one, and do not turn to another picture.
+  const dot = e.target.closest?.('[data-act="media-ink-color"]'), way = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key]
+  if (dot && way && !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)) { stop(); const row = [...dot.parentElement.querySelectorAll('[role=radio]')], to = row[(row.indexOf(dot) + way + row.length) % row.length]; to.focus(); return to.click() }
   if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || /^Arrow(Left|Right)$/.test(e.key)) return
   if (e.key === 'Enter' && e.target.localName !== 'button') { stop(); return finish() }
   const t = TOOLS[letter(e)]; if (t) { settle(); app.event('media-ink-tool', t) } if (e.key !== 'Enter' && e.key !== ' ') e.stopImmediatePropagation()

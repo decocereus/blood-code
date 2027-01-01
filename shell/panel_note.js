@@ -57,7 +57,9 @@ const seen = new WeakSet(), sizes = new ResizeObserver(list => { for (const { ta
 export const drawn = w => { for (const t of w.querySelectorAll('[data-note-slot]')) if (!seen.has(t)) { seen.add(t); sizes.observe(t) } if (held?.w === w) { const h = host(held); if (h && !busy(w)) mark(h, held.a, held.b) } if (over?.w === w) hover() }
 addEventListener('keydown', e => {
   if (e.target?.dataset?.input !== 'panel-note-text') return; if (e.isComposing || e.keyCode === 229) return e.stopImmediatePropagation()
-  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-note-add') } else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); app.event('panel-note-off') }
+  const more = e.shiftKey || e.altKey, main = e.metaKey || e.ctrlKey
+  // Held down, or with another key, they stay the field's and do nothing more.
+  if (e.key === 'Enter' && main && !more) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) app.event('panel-note-add') } else if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat && !main && !more) app.event('panel-note-off') }
 }, true)
 // The bar over selected text of an open file.
 const bar = document.createElement('div'); bar.style.display = 'contents'; document.body.append(bar)

@@ -41,17 +41,21 @@ priv fn App.cron_seat(s: App) -> CronSeat { let h = s.cron_place(); let all = s.
 
 priv fn App.cron_can(s: App, name: str) -> bool { s.host_can(s.cron_place(), name) }
 
-/// The projects of a machine, pinned first, narrowed to the one the settings are about.
-priv fn App.cron_projects(s: App, host: str) -> Vec<Project> {
+/// The projects of a machine that a task can go to, pinned first, narrowed to what the settings are about.
+priv fn App.cron_projects(s: App, host: str) -> Vec<Project> { s.cron_listed(host, []) }
+
+/// The same with those the form has to name: the project that is chosen and the one the task is in stay, also when they are archived or the settings are about another.
+pub fn App.cron_choices(s: App, host: str) -> Vec<Project> { s.cron_listed(host, [s.typed("task:project", ""), json_text(s.task_of(s.typed("task:id", "")), "projectId")]) }
+
+priv fn App.cron_listed(s: App, host: str, held: Vec<str>) -> Vec<Project> {
     let k = s.link_of(host)
     let all: Vec<Project> = if host.is_empty() { [p.clone() for p in s.projects if p.host.is_empty()] } else if k == std.u64.MAX { [] } else { s.fleet.links[k].projects.clone() }
-    let scope = s.pages.settings.scope.clone()
     let out: Vec<Project> = []
-    for first in [true, false] { for p in all { if p.pinned == first && (scope.is_empty() || p.id == scope) { out.push(p.clone()) } } }
+    for first in [true, false] { for p in all { if p.pinned == first && (held.contains(p.id) || (!p.archived && s.task_scoped(host, p.id))) { out.push(p.clone()) } } }
     out
 }
 
-priv fn App.cron_project(s: App) -> Option<Project> { let id = s.typed("task:project", ""); for p in s.cron_projects(s.cron_place()) { if p.id == id { return .Some(p.clone()) } }; .None }
+priv fn App.cron_project(s: App) -> Option<Project> { let id = s.typed("task:project", ""); for p in s.cron_choices(s.cron_place()) { if p.id == id { return .Some(p.clone()) } }; .None }
 
 priv fn App.cron_root(s: App) -> str { if s.cron_project() is .Some(p) { p.root.clone() } else { "" } }
 
@@ -169,7 +173,7 @@ priv fn App.v_cron_model(s: App, off: bool) -> str {
 
 // Branches
 
-priv fn App.cron_refs_name(s: App, find: str) -> str { "task:refs:${s.typed("task:project", "")}:$find" }
+pub fn App.cron_refs_name(s: App, find: str) -> str { "task:refs:${s.typed("task:project", "")}:$find" }
 
 /// The base a new worktree starts from when none was picked.
 pub fn cron_base(picked: str, raw: str) -> str {
@@ -191,11 +195,33 @@ priv fn App.cron_refs_ask(mut s: App, find: str, more: bool) {
     if more && next.is_empty() { return }
     s.type_put("task:refs-more", if more { name.clone() } else { "" })
     let h = s.cron_place()
+    // What was wrong stays on show until an answer comes.
+    let was = let_wrong(s, name)
     s.cron_do(h, name, "vcs.listRefs", "{\"cwd\":${quote(root)},\"limit\":100${if find.is_empty() { "" } else { ",\"query\":${quote(find)}" }}${if more { ",\"cursor\":$cursor" } else { "" }}}")
+    if !was.is_empty() && s.set_busy(name) { s.pages.settings.wrong.insert(name, was) }
+}
+
+/// Once a second: the branches that could not be read are asked for again, later each time. A page that failed ends the list until then.
+pub fn App.cron_refs_tick(mut s: App) {
+    if s.kit.layer != "menu:set-task-form" || !s.cron_seat().up { return }
+    let open = s.typed("over", "") == "own\t@ref"
+    let find = if open { cron_ref_find(s.typed("task:find", "")) } else { "" }
+    let name = s.cron_refs_name(find)
+    if s.set_busy(name) || let_wrong(s, name).is_empty() || !(open || s.cron_refs_wait()) { return }
+    let parts: Vec<str> = [p.clone() for p in s.typed("task:refs-again", "").split("\n")]
+    let same = parts.len() == 3 && parts[0] == name
+    let tries = if same { parts[1].parse_i64() ?? 0 } else { 0 }
+    let at = if same { parts[2].parse_i64() ?? 0 } else { 0 }
+    if at == 0 { s.type_put("task:refs-again", "$name\n${tries + 1}\n${s.now + again_after(tries + 1)}"); return }
+    if s.now < at { return }
+    s.type_put("task:refs-again", "$name\n$tries\n0")
+    s.cron_refs_ask(find, !s.set_data(name).is_empty())
 }
 
 pub fn App.cron_refs_came(mut s: App, name: str, raw: str) {
     let old = s.set_data(name)
+    let _ = s.pages.settings.wrong.remove(name)
+    s.type_put("task:refs-again", "")
     if s.typed("task:refs-more", "") != name || old.is_empty() { s.pages.settings.data.insert(name.clone(), raw.clone()); return }
     s.type_put("task:refs-more", "")
     let all: Vec<str> = [r.clone() for (_, r) in json_each(json_at(old, "refs"))]
@@ -203,10 +229,10 @@ pub fn App.cron_refs_came(mut s: App, name: str, raw: str) {
     s.pages.settings.data.insert(name.clone(), json_put(raw, "refs", "[${joined(all, ",")}]"))
 }
 
-/// True while the branch a save would use is not known yet. When the lookup failed, "main" is used.
-priv fn App.cron_refs_wait(s: App) -> bool {
+/// True while the branch a save would use is not known yet. A lookup that failed is tried again.
+pub fn App.cron_refs_wait(s: App) -> bool {
     let name = s.cron_refs_name("")
-    s.typed("task:place", "") == "worktree" && s.typed("task:base", "").trim().is_empty() && !s.cron_root().is_empty() && s.set_data(name).is_empty() && let_wrong(s, name).is_empty()
+    s.typed("task:place", "") == "worktree" && s.typed("task:base", "").trim().is_empty() && !s.cron_root().is_empty() && s.set_data(name).is_empty()
 }
 
 /// What the form needs from the server: the branches of its project, and the agents of its machine.
@@ -216,7 +242,7 @@ pub fn App.cron_form_needs(mut s: App) {
     let seat = s.cron_seat()
     if !seat.up { return }
     if s.typed("task:kind", "") == "webhook" && !s.pages.settings.data.contains("cron:base:${seat.host}") { s.pages.settings.data.insert("cron:base:${seat.host}", ""); s.dom.tell('J', "task-base", seat.host) }
-    if s.cron_refs_wait() { s.cron_refs_ask("", false) }
+    if s.cron_refs_wait() && let_wrong(s, s.cron_refs_name("")).is_empty() { s.cron_refs_ask("", false) }
     if seat.host.is_empty() || s.set_data("conf@${seat.host}") != "" || !let_wrong(s, "conf@${seat.host}").is_empty() { return }
     if s.far_asked(seat.link, "set:conf\t${seat.host}") { return }
     s.fleet_ask(seat.link, "set:conf\t${seat.host}", "subscribeServerConfig", "{\"omitKeybindings\":true,\"usageLimitSources\":true,\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true}")
@@ -282,7 +308,8 @@ pub fn App.task_start(mut s: App, id: str, example: str) {
 }
 
 // Changed elsewhere while the form is open. `task:~name` is what the server last said of a field while the reader had not
-// changed it, so a field that differs from it is the reader's.
+// changed it, so a field that differs from it is the reader's. `task:kept` names those that changed on both sides: such a field
+// stays the reader's also when they put it back to what the form opened with.
 
 /// The names of what a task holds, in groups that move together: the task, where it works, and its schedule.
 priv const CRON_TASK: str = "title prompt on runtime interaction send gate model"
@@ -315,7 +342,7 @@ priv fn App.cron_put_plan(mut s: App, plan: str, kept: bool) {
     s.type_put("task:low", if json_text(plan, "type") == "interval" && json_i64(plan, "everyMs") < 60000 { "yes" } else { "" })
     s.type_put("task:was-iso", if once { json_text(plan, "runAt") } else { "" })
     s.hook_take(if json_text(plan, "type") == "webhook" { plan.clone() } else { "" }, kept)
-    if !kept { s.type_put("task:~filters", s.hook_rows_text()) }
+    if !kept { s.type_put("task:~filters", s.hook_rows_text()); s.type_put("task:~rules", json_at(plan, "filters")) }
     // The browser says what the moment is in the reader's own time.
     if once && s.typed("task:iso", "") == json_text(plan, "runAt") { s.dom.tell('J', "task-once", "out\t${json_text(plan, "runAt")}\t") }
 }
@@ -330,36 +357,64 @@ priv fn App.cron_rebase(mut s: App) {
     let new: Map<str, str> = Map.new()
     for (k, v) in cron_fields(t) { new.insert(k.clone(), v.clone()) }
     let was = s.typed("task:~project", "")
+    let own = s.typed("task:project", "") == was
     s.cron_take(CRON_TASK, new)
+    let held = s.typed("task:kept", "")
     // A checkout belongs to its project, so a project changed on either side takes it along.
-    s.cron_take(if (new.get("project") ?? "") == was && s.typed("task:project", "") == was { CRON_PLACE.clone() } else { CRON_PLACE.replace(" ", ",") }, new)
+    s.cron_take(if (new.get("project") ?? "") == was && own { CRON_PLACE.clone() } else { CRON_PLACE.replace(" ", ",") }, new)
+    // A form in another project holds that one's thread and checkout, which are no changes of this one's.
+    if !own { let more = s.cron_kept("project"); s.cron_keep([k.clone() for k in held.split(" ")]); if more { s.cron_keep_more(["project"]) } }
     let plan = json_at(t, "schedule")
     let kind = s.typed("task:~kind", "")
-    let kept = s.hook_rows_text() != s.typed("task:~filters", "")
+    let moved = json_at(plan, "filters") != s.typed("task:~rules", "")
+    let mine = s.hook_rows_text() != s.typed("task:~filters", "")
+    let kept = mine || s.cron_kept("filters")
     // Fields of different kinds of schedule do not go together, so another kind takes all of them or none.
-    if s.typed("task:kind", "") == kind && json_text(plan, "type") == kind { s.cron_take(CRON_PLAN, new) }
+    if s.typed("task:kind", "") == kind && json_text(plan, "type") == kind { s.cron_take(CRON_PLAN, new); if mine && moved { s.cron_keep_more(["filters"]) } }
     else {
         let all = "kind,${CRON_PLAN.replace(" ", ",")}"
-        if kept || s.cron_touched(all) { return }
+        if kept || s.cron_kept(all) { return }
+        // A look at "Once" fills in a time that stays after the switch back. It is no change.
+        let edits = s.cron_edits(if s.typed("task:kind", "") == "once" { all } else { all.replace(",iso,", ",") })
+        if !edits.is_empty() {
+            // A kind that changed elsewhere goes against all that was changed here.
+            s.cron_keep_more(if json_text(plan, "type") == kind { [k.clone() for k in edits if s.typed("task:~$k", "") != (new.get(k) ?? "")] } else { ["kind"] })
+            return
+        }
         s.type_put("task:once", "")
+        s.type_put("task:iso", s.typed("task:~iso", ""))
         s.cron_take(all, new)
     }
     s.cron_put_plan(plan, kept)
 }
 
-/// Whether the reader changed one of a group's fields. A secret is only ever typed here.
-priv fn App.cron_touched(s: App, names: str) -> bool {
+/// Which of a group's fields the reader changed. A secret is only ever typed here.
+priv fn App.cron_edits(s: App, names: str) -> Vec<str> {
+    let out: Vec<str> = []
     for k in names.split(",") {
         if !s.pages.settings.drafts.contains("task:~$k") { continue }
-        if s.typed("task:$k", "") != s.typed("task:~$k", "") || (k == "sig" && !s.typed("task:sig-secret", "").is_empty()) { return true }
+        if s.typed("task:$k", "") != s.typed("task:~$k", "") || (k == "sig" && !s.typed("task:sig-secret", "").is_empty()) { out.push(k.clone()) }
     }
-    false
+    out
+}
+
+/// Whether one of a group's fields changed on both sides before.
+priv fn App.cron_kept(s: App, names: str) -> bool { let all = s.typed("task:kept", ""); for k in names.split(",") { if !k.is_empty() && one_of(all, k) { return true } }; false }
+
+priv fn App.cron_keep(mut s: App, names: Vec<str>) { s.type_put("task:kept", joined([k.clone() for k in names if !k.is_empty()], " ")) }
+
+priv fn App.cron_keep_more(mut s: App, names: Vec<str>) {
+    let all = [k.clone() for k in s.typed("task:kept", "").split(" ")]
+    for k in names { if !all.contains(k) { all.push(k.clone()) } }
+    s.cron_keep(all)
 }
 
 /// Each group of names takes what the server says, unless the reader changed one of them.
 priv fn App.cron_take(mut s: App, groups: str, new: Map<str, str>) {
     for g in [x.clone() for x in groups.split(" ")] {
-        if s.cron_touched(g) { continue }
+        if s.cron_kept(g) { continue }
+        let edits = s.cron_edits(g)
+        if !edits.is_empty() { s.cron_keep_more([k.clone() for k in edits if s.typed("task:~$k", "") != (new.get(k) ?? "")]); continue }
         for k in [x.clone() for x in g.split(",")] { let v = new.get(k) ?? ""; s.type_put("task:$k", v); s.type_put("task:~$k", v) }
     }
 }
@@ -428,7 +483,7 @@ pub fn App.cron_form_event(mut s: App, name: str, id: str, value: str) -> bool {
         },
         "set-task-thread" => { s.over_off(); s.type_put("task:thread", id); s.type_put("task:find", "") },
         "set-task-ref" => { s.over_off(); s.type_put("task:base", id); s.type_put("task:find", "") },
-        "set-task-refs" => s.cron_refs_ask(cron_ref_find(s.typed("task:find", "")), true),
+        "set-task-refs" => { let find = cron_ref_find(s.typed("task:find", "")); if let_wrong(s, s.cron_refs_name(find)).is_empty() { s.cron_refs_ask(find, true) } },
         "set-task-model" => {
             s.over_off()
             let cut = id.find("/") ?? return true
@@ -629,7 +684,7 @@ pub fn App.v_task_form(s: App) -> str {
     let gone = s.cron_gone()
     let hosts: Vec<(str, str)> = [(x.host.clone(), x.label.clone()) for x in s.cron_seats() if x.up || x.host == seat.host]
     let runs = dead_pick(v_pick("Runs on", "select", "w-full", "task:host", seat.host, seat.label, hosts), saving || !id.is_empty()).replace(">${esc(seat.label)}</span><span aria-hidden", "><span class=\"flex items-center gap-2\">${s.machine_icon(seat.host, "size-4")}<span dir=\"auto\">${esc(seat.label)}</span></span></span><span aria-hidden")
-    let all = s.cron_projects(seat.host)
+    let all = s.cron_choices(seat.host)
     let places: Vec<(str, str)> = []
     let chosen = "Select a project"
     for p in all { let twice = false; for o in all { if o.id != p.id && o.title == p.title { twice = true } }; places.push((p.id.clone(), if twice { "${p.title} · ${p.root}" } else { p.title.clone() })); if p.id == s.typed("task:project", "") { chosen = p.title.clone() } }

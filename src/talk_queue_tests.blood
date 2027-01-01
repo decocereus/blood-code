@@ -57,13 +57,13 @@ test "one request at a time, and a refusal says why" {
     let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(true), "")?
     s.event("talk-queue-down", "r2", "")
     let v = s.v_queue()
-    assert v.contains("disabled=\"\"") && s.talk.small.queue.busy == "r2"
+    assert v.contains("disabled=\"\"") && s.queue_busy() == "r2"
     let _ = drain(mut s)
     s.event("talk-queue-now", "r3", "")
     s.event("talk-queue-drop", "r3", "")
     assert !drain(mut s).contains("dispatchCommand")
     assert small_end(mut s, "talk:small:queue-move:r2", "The queue changed.")?
-    assert s.pages.work.said == "The queue changed." && s.talk.small.queue.busy.is_empty()
+    assert s.pages.work.said == "The queue changed." && s.queue_busy().is_empty()
     s.event("talk-queue-next", "", "")
     assert small_end(mut s, "talk:small:queue-send:r2", "")?
     assert s.pages.work.said == "Could not send queued message" && s.pages.work.said_more == "An error occurred."
@@ -154,4 +154,78 @@ test "the key that goes on stays in a thread that still waits for its answer" {
     assert d.menus.keys.during.is_empty() && d.menus.keys.was == ["t"]
     d.follow_back("t")
     assert d.menus.keys.during == ["t"]
+}
+
+priv const Q_SKILL: str = "{\"_tag\":\"Failure\",\"cause\":[{\"error\":{\"_tag\":\"OrchestrationV2DispatchCommandError\",\"code\":\"skill_requires_new_turn\",\"message\":\"Skills can't join a running turn; this message will run when the turn ends.\"}}]}"
+
+/// The server refuses to put the skill of `r2` into the running turn.
+priv fn q_skill(mut s: App) -> bool fails { std.json.Bad } {
+    s.event("talk-queue-now", "r2", "")
+    for k in s.kit.asks.keys() { if (s.kit.asks.get(k) ?? "") == "talk:small:queue-send:r2" { s.frame(std.bytes.of_str("{\"_tag\":\"Exit\",\"requestId\":${quote(k)},\"exit\":$Q_SKILL}"))?; return true } }
+    false
+}
+
+priv fn q_skilled(turn: str) -> App fails { std.json.Bad } { q_app("${turn},$Q_TWO", q_both(), q_can(true), "")? }
+
+test "a skill the running turn cannot take is offered a turn of its own" {
+    let on = q_turn("running").replace("}", ",\"activeAttemptId\":\"a1\"}")
+    let s = q_skilled(on)?
+    assert q_skill(mut s)?
+    assert s.pages.work.said == "Skill cannot be steered without a new turn" && s.pages.work.said_more == "This provider doesn't allow sending skills in a steer." && s.pages.work.said_as == "info"
+    assert s.pages.work.said_row.contains("Keep queued") && s.pages.work.said_row.contains("Stop turn and send")
+    let _ = drain(mut s)
+    // By the time of the click the turn is at another try: consent was for the one that ran then.
+    say_to(mut s, "{\"kind\":\"event\",\"event\":{\"type\":\"run.updated\",\"payload\":${on.replace("a1", "a2")}}}")?
+    s.event("talk-queue-skill", "r2", "")
+    let out = drain(mut s)
+    assert out.contains("queued-message.promote-to-steer") && out.contains("\"targetRunId\":\"r\",\"restartForSkillAttemptId\":\"a1\"") && s.pages.work.said.is_empty() && s.queue_busy() == "r2"
+    s.event("talk-queue-skill", "r2", "")
+    assert !drain(mut s).contains("dispatchCommand")
+    assert small_end(mut s, "talk:small:queue-send:r2", "The turn or queue changed. Check the queue and try again.")?
+    assert s.pages.work.said == "Could not send queued message" && s.pages.work.said_more.starts_with("The turn or queue changed.")
+}
+
+test "a skill stays queued when asked to, and while its words are being changed" {
+    let on = q_turn("running").replace("}", ",\"activeAttemptId\":\"a1\"}")
+    let s = q_skilled(on)?
+    assert q_skill(mut s)?
+    s.event("talk-queue-edit", "r2", "")
+    let _ = drain(mut s)
+    s.event("talk-queue-skill", "r2", "")
+    assert !drain(mut s).contains("dispatchCommand") && !s.pages.work.said.is_empty()
+    s.event("talk-queue-keep", "r2", "")
+    s.event("talk-queue-cancel", "r2", "")
+    s.event("talk-queue-skill", "r2", "")
+    assert !drain(mut s).contains("dispatchCommand") && s.pages.work.said.is_empty()
+    // Without a try to stop there is nothing to offer.
+    let bare = q_skilled(q_turn("running"))?
+    assert q_skill(mut bare)?
+    assert bare.pages.work.said == "Could not send queued message" && bare.pages.work.said_row.is_empty()
+}
+
+test "a request about the queue keeps its own thread waiting only" {
+    let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(true), "")?
+    s.event("talk-queue-down", "r2", "")
+    s.talk.thread_key = ""
+    let here = s.open.clone()
+    s.talk_reset_nav()
+    s.open = "elsewhere"
+    assert s.queue_busy().is_empty()
+    s.open = here
+    s.queue_shot()
+    assert s.queue_busy() == "r2"
+    assert small_end(mut s, "talk:small:queue-move:r2", "ok")?
+    assert s.queue_busy().is_empty()
+}
+
+test "a second queued message is not opened over an edit" {
+    let s = q_app("${q_turn("running")},$Q_TWO", q_both(), q_can(true), "")?
+    s.event("talk-queue-edit", "r2", "")
+    s.event("draft", "", "Then this, but louder")
+    assert s.v_queue().contains("Save or cancel the current edit to edit another message")
+    s.event("talk-queue-edit", "r3", "")
+    assert s.talk.editing == "r2" && s.draft == "Then this, but louder"
+    s.event("talk-queue-cancel", "r2", "")
+    s.event("talk-queue-edit", "r3", "")
+    assert s.talk.editing == "r3" && s.draft == "And that"
 }

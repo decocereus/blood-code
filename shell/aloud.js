@@ -122,6 +122,9 @@ const prime = () => { const a = sound ??= new Audio(); if (a.onended || typeof a
 const made = async (text, set, signal, from, shelf) => {
   const root = `/api/voice/synthesis/${set.provider}`, list = await (shelf.list ??= ask(set, root + '/models', null, signal)); if (list.error) throw Error(list.error)
   const model = set.model || list.defaultModel, one = list.models?.find(m => m.id === model), { token } = await ask(set, root + '/stream', { text, model, voice: set.voice ?? '', speed: set.speed, language: set.language ?? 'auto', ...(from ? { from } : {}) }, signal)
+  // Ends a stopped reading at once: a tunnel tells the machine late that nobody listens. One that does not know this answers 404 and ends it by itself.
+  const end = () => { const path = '/api/voice/synthesis/audio?token=' + encodeURIComponent(token); (far(set) ? apiAt(far(set), path, { method: 'POST' }) : api(path, { method: 'POST' })).catch(() => { }) }
+  if (signal.aborted) end(); else signal.addEventListener('abort', end, { once: true })
   const made = (one?.speedAppliedByProvider ?? list.speedAppliedByProvider) ? set.speed : 1, src = at => { const u = new URL('/api/voice/synthesis/audio', baseAt(far(set))); u.searchParams.set('token', token); if (at) u.searchParams.set('at', at); return u.href }
   signal.throwIfAborted(); const a = sound ??= new Audio(), quit = new AbortController(), heard = new Set(), measured = typeof a.captureStream !== 'function'; let ok, no, opens = 0, words = [], levels = [], rough = false, now = -1, timer
   const done = new Promise((x, y) => { ok = x; no = y }); a.crossOrigin = 'anonymous'; a.src = src(); a.defaultPlaybackRate = a.playbackRate = set.speed / made; a.onended = ok; a.onerror = () => no(Error('Could not play the generated speech.'))

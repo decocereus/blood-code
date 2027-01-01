@@ -45,12 +45,18 @@ new MutationObserver(lanes).observe(root, { attributes: true, attributeFilter: [
 
 customElements.define('x-html-page', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.isConnected && !this.box) this.begin() }) }
-  disconnectedCallback() { queueMicrotask(() => { if (this.isConnected || !this.box) return; all.delete(this); widths.unobserve(this.box); this.box = this.frame = undefined; clearTimeout(this.late); this.sight?.disconnect(); this.drop(); this.replaceChildren(); if (this.big) { opener?.isConnected && opener.focus({ preventScroll: true }); opener = undefined } }) }
+  disconnectedCallback() { queueMicrotask(() => { if (this.isConnected || !this.box) return; all.delete(this); widths.unobserve(this.box); this.box = this.frame = undefined; clearTimeout(this.late); this.sight?.disconnect(); this.drop(); this.replaceChildren(); if (this.big) { const s = getSelection(); if (this.cursor?.startContainer.isConnected && s?.rangeCount === 0) s.addRange(this.cursor); this.cursor = this.from = undefined; opener?.isConnected && opener.focus({ preventScroll: true }); opener = undefined } }) }
   begin() {
     this.big = 'big' in this.dataset; this.box = this.big ? this.closest('[data-page-wide]') : this.parentElement; this.n = ++count; if (!this.big && this.dataset.place) this.highs = new Map([...kept(), ...fresh]); all.add(this); look(this.dataset.hues)
+    if (this.big) this.calm()
     if (!this.big) { lane(this); const c = this.closest('[data-chat-canvas]'); if (c) widths.observe(c) }
     this.measure(this.box.clientWidth); widths.observe(this.box); say('want', this.dataset.item, this.big ? 'big' : '')
   }
+  // The window itself has the focus until the page is there: given to a frame before that, it stays with the blank page this one replaces, and Escape is lost.
+  // Safari types at the text cursor and not at the focus, so a cursor left in the message box goes until the window closes.
+  calm() { const s = getSelection(); this.cursor = s?.rangeCount ? s.getRangeAt(0) : undefined; s?.removeAllRanges(); this.from = document.activeElement; this.closest('[role=dialog]')?.focus({ preventScroll: true }) }
+  // A fast page tells its height while the focus is still where it was before.
+  enter() { const on = document.activeElement; if (on === this.closest('[role=dialog]') || on === this.from || on === document.body) this.frame?.focus({ preventScroll: true }) }
   key(w) { return JSON.stringify([this.dataset.place, this.dataset.page, Math.round(w)]) }
   measure(w) { this.wide = w; const high = this.highs?.get(this.key(w)) ?? 0; if (high) this.show(); say('size', this.dataset.item, `${this.n} ${Math.round(w)} 0 ${+this.big} ${high}`) }
   // Nobody sees the page at a height that was only guessed. One that never tells its own is shown after five seconds in sight.
@@ -64,7 +70,7 @@ customElements.define('x-html-page', class extends HTMLElement {
     const f = this.frame = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-forms'); f.allow = 'fullscreen'; f.loading = this.big ? 'eager' : 'lazy'; f.title = this.dataset.title; f.className = 'border-0 scheme-light block size-full' + (this.big ? ' outline-none' : '') + ' ' + (this.shown ? SHOWN.join(' ') : 'opacity-0')
     f.src = `${to.href.split('#', 1)[0]}#t3-theme=${encodeURIComponent(JSON.stringify(theme))}&t3-inert-links${this.big ? '' : '&t3-contain-scroll'}`
     f.onload = () => { f.style.colorScheme = theme?.appearance ?? ''; this.came = true; this.show(); this.drop(); this.whole(); if (this.big && document.activeElement === f) f.contentWindow?.focus(); this.dress(); this.teach() }
-    this.append(f); if (!this.shown) this.hide(); if (this.big) f.focus({ preventScroll: true })
+    this.append(f); if (!this.shown) this.hide()
   }
   // What can be done with the words selected in the page stands beside them, inside the frame's own box so that it moves along.
   pick(p) { this.drop(); if (!p.text.trim()) return; choosing = this; this.pickedAt = p; say('picked', this.dataset.item, p.text.length) }
@@ -99,14 +105,14 @@ customElements.define('x-html-page', class extends HTMLElement {
   hear(d) {
     if (typeof d !== 'object' || d === null || d.jsonrpc !== '2.0') return
     const p = typeof d.params === 'object' && d.params !== null ? d.params : {}, f = this.frame, item = this.dataset.item
-    if (d.method === 'ui/notifications/size-changed') { if (Number.isFinite(p.height) && p.height > 0) { this.told = true; this.whole(); if (this.highs) learn(this.key(Number.isSafeInteger(p.width) && p.width > 0 ? p.width : this.wide), p.height); say('size', item, `${this.n} 0 ${Math.ceil(Math.min(p.height, 1e6))} ${+this.big}`); this.show() } return }
+    if (d.method === 'ui/notifications/size-changed') { if (Number.isFinite(p.height) && p.height > 0) { if (this.big && !this.told) this.enter(); this.told = true; this.whole(); if (this.highs) learn(this.key(Number.isSafeInteger(p.width) && p.width > 0 ? p.width : this.wide), p.height); say('size', item, `${this.n} 0 ${Math.ceil(Math.min(p.height, 1e6))} ${+this.big}`); this.show() } return }
     if (d.method === 't3/notifications/selection' && this.picks) {
       if (typeof p.text !== 'string' || p.text.length > 8001 || ![p.left, p.top, p.bottom].every(Number.isFinite)) return
       const on = document.activeElement; if (p.text.trim() ? on === f : !this.bar?.contains(on)) this.pick(p); return
     }
     // The rest needs the reader in this frame, and something they just did: a page can take the focus by itself.
     if (document.activeElement !== f) return
-    if (d.method === 't3/notifications/keydown' && p.key === 'Escape') { if (this.big) app.event('layer-close'); return }
+    if (d.method === 't3/notifications/keydown' && p.key === 'Escape' && !MODS.some(m => p[m] === true)) { if (this.big) app.event('layer-close'); return }
     if (navigator.userActivation?.isActive === false) return
     if (d.method === 'ui/open-link' && (typeof d.id === 'string' || typeof d.id === 'number') && typeof p.url === 'string' && /^https?:\/\//i.test(p.url)) { say('link', p.metaKey === true || p.ctrlKey === true ? 'out' : '', p.url); this.post({ jsonrpc: '2.0', id: d.id, result: {} }) }
     else if (d.method === 't3/notifications/keydown' && typeof p.key === 'string' && typeof p.code === 'string') {
@@ -123,6 +129,8 @@ document.addEventListener('click', e => { const b = e.target.closest?.('[data-ac
 const large = () => aside('[data-page-big]')
 addEventListener('keydown', e => {
   const b = large(); if (!b || e.isComposing) return; const stop = () => { e.preventDefault(); e.stopImmediatePropagation() }
+  // With another key Escape can be a shortcut, which closes nothing here.
+  if (e.key === 'Escape' && MODS.some(m => e[m])) return
   if (e.key === 'Escape') { stop(); const p = [...all].find(x => x.bar?.contains(e.target)); return p ? p.drop() : app.event('layer-close') }
   if (e.key === 'Tab') { stop(); const list = [...b.querySelectorAll('button:not(:disabled),iframe')], i = list.indexOf(document.activeElement); return list.at((i + (e.shiftKey ? i < 0 ? 0 : -1 : 1)) % list.length)?.focus() }
   if (e.key === 'Enter' || e.key === ' ') e.stopImmediatePropagation()

@@ -14,12 +14,15 @@ const BARE = /^(t3code:theme|t3code:theme-appearance-mode|blood:look)$/, parse =
 const ADOPT = { theme: 't3code:default-theme-applied:v2:', mode: 't3code:default-appearance-applied:v1:' }
 const adopted = () => { const all = { theme: {}, mode: {} }; for (const [what, lead] of Object.entries(ADOPT)) for (const k of Object.keys(localStorage)) if (k.startsWith(lead)) all[what][k.slice(lead.length)] = localStorage.getItem(k); return all }
 const stored = async () => await bridge?.getClientSettings?.().catch(() => null) ?? parse(localStorage.getItem(KEY)) ?? {}
-const read = async () => { const all = { ...await stored() }; if (bridge && localStorage.getItem(OWN['@pins']) === null) try { all['@pins'] = JSON.parse(await bridge.getConnectionCatalog()).pinnedEnvironmentIds ?? [] } catch { } for (const k in OWN) { let v = own(k); if (k === '@voice' && v?.pending) { const kept = localStorage.getItem(OWN[k] + ':saved:' + v.pending.id); v = kept === null ? v.previous : kept === 'true' ? v.pending : 'off' } if (v !== undefined) all[k] = v } all['@adopted'] = adopted(); app.event('settings-device', bridge ? 'desktop' : '', JSON.stringify({ '@resize': true, '@zone': Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', ...times, ...all })) }
 // One change after another, so none is lost. When the desktop app cannot read what it keeps, nothing is written over it.
 let last = Promise.resolve()
+// Changes that are not kept yet. What is read or answered meanwhile is older than they are, so they are laid over it.
+let kept = 0
+const queued = [], fresh = all => Object.assign({ ...all }, ...queued)
+const read = async () => { const n = kept, all = { ...await stored() }; if (bridge && localStorage.getItem(OWN['@pins']) === null) try { all['@pins'] = JSON.parse(await bridge.getConnectionCatalog()).pinnedEnvironmentIds ?? [] } catch { } for (const k in OWN) { let v = own(k); if (k === '@voice' && v?.pending) { const kept = localStorage.getItem(OWN[k] + ':saved:' + v.pending.id); v = kept === null ? v.previous : kept === 'true' ? v.pending : 'off' } if (v !== undefined) all[k] = v } all['@adopted'] = adopted(); if (n !== kept) return read(); app.event('settings-device', bridge ? 'desktop' : '', JSON.stringify({ '@resize': true, '@zone': Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', ...times, ...fresh(all) })) }
 // An answer waits until the paint that asked is over: the painter cannot be entered twice.
 const answer = (...all) => setTimeout(() => app.event(...all))
-export const write = change => { const now = last.then(async () => { const all = { ...await bridge?.getClientSettings?.() ?? parse(localStorage.getItem(KEY)), ...change }; if (bridge?.setClientSettings) await bridge.setClientSettings(all); localStorage.setItem(KEY, JSON.stringify(all)); app.event('menus-settings', '', JSON.stringify(all)); await dress() }); last = now.catch(() => { }); return now }
+export const write = change => { queued.push(change); const done = () => { const i = queued.indexOf(change); if (i >= 0) { queued.splice(i, 1); kept++ } }; const now = last.then(async () => { try { const all = { ...await bridge?.getClientSettings?.() ?? parse(localStorage.getItem(KEY)), ...change }; if (bridge?.setClientSettings) await bridge.setClientSettings(all); localStorage.setItem(KEY, JSON.stringify(all)); done(); app.event('menus-settings', '', JSON.stringify(fresh(all))); await dress() } finally { done() } }); last = now.catch(() => { }); return now }
 const unsaved = e => app.event('say', '', `That could not be saved on this device: ${e.message ?? e}`)
 // A new look starts from a bare page, so nothing of the old one stays.
 const bare = () => { const d = document.documentElement; for (const k of [...d.style]) if (k.startsWith('--app-theme-')) d.style.removeProperty(k); d.style.removeProperty('background-color'); document.body.style.backgroundColor = ''; d.removeAttribute('data-theme-id'); d.removeAttribute('data-theme-selected'); document.adoptedStyleSheets[0]?.replaceSync('') }
@@ -48,6 +51,8 @@ Object.assign(extra, {
   'set-read': read,
   'blood-transition': prepareReveal,
   'look-adopted': v => { const { what, id, mark } = JSON.parse(v); try { localStorage.setItem(ADOPT[what] + id, mark) } catch { } },
+  // One choice of several that are kept together, over what is stored now.
+  'set-mix': v => { const { key, rest, change } = JSON.parse(v), now = own(key); extra['set-device'](JSON.stringify({ [key]: { ...rest, ...(now && typeof now === 'object' && !Array.isArray(now) ? now : {}), ...change } })) },
   'set-device': v => {
     if (lost) return
     const all = JSON.parse(v), rest = {}, was = {}
@@ -91,7 +96,7 @@ Object.assign(extra, {
   'set-notices': async () => { try { const r = await fetch(new URL('/third-party-licenses.json', base() || location.href), { signal: AbortSignal.timeout(30000) }); if (!r.ok) throw Error(`The machine answered ${r.status}.`); notices = (await r.json()).entries; answer('set-http', 'notices', JSON.stringify(notices.map(({ noticeText, ...e }) => e))) } catch (e) { answer('set-http-no', 'notices', e.message) } },
   'set-notice': i => answer('set-http', 'notice:' + i, JSON.stringify(notices[i]?.noticeText ?? '')),
   'set-base': () => answer('set-base', '', base()),
-  'set-copy-version': async v => { try { if (!navigator.clipboard) return answer('set-copied', '', 'Clipboard API is unavailable while copying version.'); await navigator.clipboard.writeText(v); answer('set-copied') } catch { answer('set-copied', '', 'Failed to copy version to the clipboard.') } },
+  'set-copy-version': async v => { try { if (!navigator.clipboard) return answer('set-copied', '', 'Clipboard API is unavailable while copying version.'); await navigator.clipboard.writeText(v); answer('set-copied', v) } catch { answer('set-copied', '', 'Failed to copy version to the clipboard.') } },
   'set-copy': v => navigator.clipboard.writeText(v),
   // Whether the machine is this computer: then its sign-in can end on its own localhost, unless T3's desktop app catches it here.
   'set-from': id => { const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(base() || location.href).hostname); answer('set-from', id, here ? 'server' : 'client') },
@@ -112,6 +117,8 @@ const round = e => {
   if (p.contains(on) && all.some(x => x !== on && on.compareDocumentPosition(x) & (e.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING) && !x.contains(on))) return
   e.preventDefault(); (all.at(e.shiftKey ? -1 : 0) ?? p).focus()
 }
+// Something lies over the page that is no menu or window of `layer`, or the key was pressed in it: the page's letters are not meant.
+const under = e => !!e.target.closest?.('[role=dialog]:not([data-app-modal]),[aria-modal=true]:not([data-app-modal]),[data-slot$=popup]:not([data-app-modal]),[data-context-menu=true]') || [...document.querySelectorAll('[aria-modal=true],[role=alertdialog],[data-context-menu=true]')].some(d => !d.hasAttribute('data-app-modal') && !d.closest('[inert]') && d.checkVisibility())
 document.addEventListener('keydown', e => {
   if (!page() || e.defaultPrevented || (layer() && !find('[data-set-record]'))) return
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName) || e.target.isContentEditable, box = input()
@@ -124,8 +131,8 @@ document.addEventListener('keydown', e => {
   if (e.target === box && box) { if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); app.event('set-find-key', e.key) } return }
   if (e.target.dataset?.age && !e.isComposing && e.keyCode !== 229 && age(e)) { e.preventDefault(); e.stopPropagation(); return }
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!typing) return app.event('page-close'); e.target.blur(); return page()?.focus({ preventScroll: true }) }
-  if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f'))) { e.preventDefault(); if (box.checkVisibility()) { box.focus(); box.select() } else app.event('set-find-open') }
-  if (app.place('use-head') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter') app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
+  if (box && ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key === 'f')) && !under(e)) { e.preventDefault(); if (box.checkVisibility()) { box.focus(); box.select() } else app.event('set-find-open') }
+  if (app.place('use-head') && !typing && !e.repeat && e.key !== 'Tab' && e.key !== ' ' && e.key !== 'Enter' && !under(e)) app.event('set-use-key', JSON.stringify([e.key, e.code, e.metaKey, e.ctrlKey, e.altKey, e.shiftKey, mac]))
   if (e.key === 'Enter' && e.target.dataset?.set && e.target.tagName === 'INPUT') { e.preventDefault(); e.target.blur() }
   if ((e.key === ' ' || e.key === 'Enter') && e.target.getAttribute?.('role') === 'switch') { e.preventDefault(); e.target.click() }
 }, true)
@@ -211,12 +218,17 @@ if (document.documentElement.matches('.electron.mac')) document.documentElement.
 // A window of the settings takes the focus when it opens, its first control first, as T3's do.
 // One that names its first control, by data-first, does so everywhere.
 let shown = null, opener = null, leads = false
+// Safari types where the caret was, not where the focus is, so the message box behind such a window takes no keys from the moment it opens.
+const shut = () => { const over = !!page(), box = find('[data-input=draft]')?.parentElement; if (!box || box.inert === over) return; box.inert = over
+  // What was told to take the focus while it was shut gets it now.
+  if (!over && !matchMedia('(pointer: coarse)').matches) requestAnimationFrame(() => { if (document.activeElement === document.body && !layer() && !page()) box.querySelector('[data-input=draft]')?.focus({ preventScroll: true }) }) }
+new MutationObserver(shut).observe(app.place('window') ?? document.body, { childList: true, subtree: !app.place('window') })
 new MutationObserver(() => { const lead = find('[data-r=layer] [data-first]'), d = page() || lead ? find('[data-r=layer] [role=dialog]:not([inert] *),[data-r=layer] [role=alertdialog]') : null; if (d === shown) return; if (!shown) opener = document.activeElement; shown = d; const led = leads; leads = !!lead
   // Closed, the focus goes back to what opened it.
   if (!d) { const from = opener; if ((page() || led) && from && from !== document.body) setTimeout(() => { if (from.isConnected && (page() || led) && !layer()) from.focus({ preventScroll: true }) }) }
   if (d) setTimeout(() => { if (d.isConnected && !d.contains(document.activeElement)) [...d.querySelectorAll('[data-first]'), ...d.querySelectorAll('button,input,textarea,select,a[href],[tabindex="0"]')].find(e => !e.disabled && e.tabIndex >= 0 && e.checkVisibility())?.focus({ preventScroll: true }) }, 60) }).observe(app.place('layer') ?? document.body, { childList: true, subtree: true })
 for (const [on, name] of [['focusin', 'set-key-hear'], ['focusout', 'set-key-quiet']]) document.addEventListener(on, e => { const id = e.target.dataset?.record; if (id !== undefined && (on === 'focusout' || !e.target.hasAttribute('data-set-record'))) answer(name, id) })
-const tellMac = () => app.event('set-mac', mac ? 'yes' : 'no')
+const tellMac = () => app.event('set-mac', mac ? 'yes' : 'no', /linux/i.test(navigator.platform) ? 'linux' : '')
 read(); fonts(); tellMac(); hello.push(read, tellMac)
 // Another tab, or T3 Code itself at this address, changed something.
 addEventListener('storage', e => { if (e.key === KEY || Object.values(OWN).includes(e.key)) { read(); dress() } })

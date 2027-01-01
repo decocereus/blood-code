@@ -26,7 +26,7 @@ pub fn read_parts(raw: str) -> PaperParts {
 }
 
 pub fn read_paper(kind: str, p: PaperParts) -> Paper {
-    match kind { "docx" | "docm" | "dotx" => read_word(p), "xlsx" | "xlsm" | "xltx" => read_book(p), "pptx" | "pptm" | "ppsx" | "potx" => read_deck(p), "odt" | "odp" | "ods" => read_open(kind, p), "epub" => read_epub(p), _ => Paper.bad("preview-failed") }
+    match kind { "docx" | "docm" | "dotx" => read_word(p), "xlsx" | "xlsm" | "xltx" => read_book(p), "pptx" | "pptm" | "ppsx" | "potx" => read_deck(p), "odt" | "odp" => read_odf(kind, p), "ods" => if p.text.lookup("content.xml") is .Some(t) { read_ods(t) } else { Paper.bad("odf-no-content") }, "epub" => read_epub(p), _ => Paper.bad("preview-failed") }
 }
 
 // Text that is put together paragraph by paragraph
@@ -375,67 +375,6 @@ priv fn read_slide(src: str, rels: Map<str, str>, spots: Map<str, SlideBox>, p: 
 
 // OpenDocument
 
-priv struct Dress { bold: bool, slant: bool, under: bool, gone: bool, caps: bool }
-
-priv fn read_open(kind: str, p: PaperParts) -> Paper {
-    let src = p.text.get("content.xml") ?? return Paper.bad("odf-no-content")
-    if kind == "ods" { return read_ods(src) }
-    let hands: Map<str, Dress> = Map.new()
-    let counts: Map<str, bool> = Map.new()
-    let k = Quill.new()
-    let out = Paper.new()
-    out.unit = if kind == "odp" { "slide" } else { "page" }
-    let x = Xml.of(src)
-    let (style, list, name) = ("", "", "")
-    let deep: i64 = 0
-    let runs: Vec<str> = []
-    let body = false
-    while x.next() {
-        match x.kind {
-            .Open => match x.name {
-                "body" => { body = true },
-                "style" => { style = x.of_tag("style:name") },
-                "text-properties" => { if !style.is_empty() && !body { hands.insert(style.clone(), Dress { bold: x.of_tag("fo:font-weight") == "bold", slant: x.of_tag("fo:font-style") == "italic", under: !x.of_tag("text-underline-style").is_empty() && x.of_tag("text-underline-style") != "none", gone: !x.of_tag("text-line-through-style").is_empty() && x.of_tag("text-line-through-style") != "none", caps: x.of_tag("text-transform") == "uppercase" }) } },
-                "list-style" => { list = x.of_tag("style:name") },
-                "list-level-style-number" => { if x.of_tag("level") == "1" { counts.insert(list.clone(), true) } },
-                "h" => { let n = x.of_tag("outline-level"); k.form = "h${if n.is_empty() || n.len() > 1 || n > "6" || n < "1" { "1" } else { n }}"; k.dress(hands, x.of_tag("style-name")) },
-                "p" => { k.form = if deep > 0 { "${if counts.get(list) ?? false { "ol" } else { "ul" }} ${deep - 1}" } else { "p" }; k.dress(hands, x.of_tag("style-name")); runs.clear(); runs.push(x.of_tag("style-name")) },
-                "span" => { runs.push(x.of_tag("style-name")); k.dress(hands, x.of_tag("style-name")) },
-                "list" => { if body { deep += 1; if !x.of_tag("style-name").is_empty() { list = x.of_tag("style-name") } } },
-                "a" => { let to = x.of_tag("href"); k.link = if may_link(to) { to } else { "" } },
-                "s" => { let n = std.num.parse_u64(x.of_tag("c")) ?? 1; for _ in 0..if n > 200 { 200 } else { n } { k.line.push_str("&nbsp;") } },
-                "tab" => { k.line.push_str("&nbsp;&nbsp;&nbsp; ") },
-                "line-break" => { k.line.push_str("<br>") },
-                "image" => { let src = p.pics.get(x.of_tag("href")) ?? ""; if !src.is_empty() { k.line.push_str(put_shot(src, "")) } },
-                "table" => k.raw("<table><tbody>"),
-                "table-row" => k.raw("<tr>"),
-                "table-cell" => k.raw("<td>"),
-                "page" => { if body && kind == "odp" { name = x.of_tag("draw:name"); k = Quill.new() } },
-                "notes" | "tracked-changes" | "annotation" => { let _ = x.inside() },
-                _ => { },
-            },
-            .Close => match x.name {
-                "h" | "p" => { k.end(); k.plain() },
-                "span" => { let _ = runs.pop() ?? ""; let was = if runs.is_empty() { "" } else { runs[runs.len() - 1].clone() }; k.dress(hands, was) },
-                "list" => { if body { deep -= 1 } },
-                "a" => { k.link = "" },
-                "table" => k.raw("</tbody></table>"),
-                "table-row" => k.raw("</tr>"),
-                "table-cell" => k.raw("</td>"),
-                "page" => { if body && kind == "odp" { out.pages.push(k.done()); out.names.push(if name.is_empty() { "Slide ${out.pages.len()}" } else { name.clone() }); k = Quill.new() } },
-                _ => { },
-            },
-            .Text => { if body { let t = spaces_joined(x.text); if t != " " || !k.line.is_empty() { k.say(t) } } },
-            .None => { },
-        }
-    }
-    if kind == "odt" { out.pages.push(k.done()); out.names.push("Page 1") }
-    if out.pages.is_empty() { return Paper.bad("odf-page-count") }
-    out
-}
-
-priv fn Quill.dress(mut k: Quill, hands: Map<str, Dress>, name: str) { k.plain(); if hands.get_view(name) is .Some(h) { k.bold = h.bold; k.slant = h.slant; k.under = h.under; k.gone = h.gone; k.caps = h.caps } }
-
 /// Line breaks and runs of blanks in XML count as one blank.
 pub fn spaces_joined(t: str) -> str {
     if !t.contains("\n") && !t.contains("  ") && !t.contains("\t") { return t.clone() }
@@ -634,7 +573,7 @@ priv fn rtf_kept(t: str, from: u64) -> bool {
 /// The signs of the font Symbol by the number of their byte, from 32 on. A blank stands for a piece of a sign.
 priv const SIGNS: str = " !∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_ αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…  ↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊〈®©™∑           〉∫⌠ ⌡          "
 
-priv fn rtf_sign(v: u32) -> str {
+pub fn rtf_sign(v: u32) -> str {
     // Nothing is drawn from 127 to 159.
     if v < 32u32 || (v > 126u32 && v < 160u32) { return win_letter(v) }
     let k: u32 = 32u32
@@ -847,6 +786,8 @@ pub fn read_notebook(t: str) -> Paper {
             let plain = raw_field(data, "text/plain")
             let saved = match plain.trim() { "<IPython.core.display.JSON object>" => "application/json", "<IPython.display.GeoJSON object>" => "application/geo+json", _ => "" }
             let html = raw_field(data, "text/html")
+            // fastai clears a finished progress bar by saving empty HTML, so there is nothing to show.
+            if plain.trim() == "<IPython.core.display.HTML object>" && html.trim().is_empty() && data.contains("\"text/html\"") && json_each(data).len() == 2 { continue }
             if !html.is_empty() { cell.outs.push(NoteBit { kind: "html", text: html }); continue }
             let md = raw_field(data, "text/markdown")
             if !md.is_empty() { cell.outs.push(NoteBit { kind: "markdown", text: md }); continue }

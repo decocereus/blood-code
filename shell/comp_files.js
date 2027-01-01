@@ -3,11 +3,24 @@
 import { extra, hello } from './main.js'; import { stow, drop } from './menus_keep.js'
 const app = window.bloodCode
 export const held = new Map()
+// Whether a page names its encoding. What stands in a comment, a script, a title or the value of another attribute does not count.
+const VALUE = String.raw`"[^"]*"|'[^']*'|[^\s"'<>][^\s<>]*(?=[\s<>]|$)`, BODY = String.raw`(?:[^=<>]|=\s*(?:${VALUE}|(?=>)))*`
+const MARKUP = new RegExp([String.raw`<!--(?:-?>|[\s\S]*?(?:--!?>|$))`, String.raw`<(title|textarea|script|style|xmp|iframe|noembed|noframes|noscript)(?=[\s/>])${BODY}>[\s\S]*?(?:<\/\1(?=[\s/>])[^>]*(?:>|$)|$)`, String.raw`<(\?xml|[a-z][^\s"'<>/]*)(?=[\s/>]|$)(${BODY})`].join('|'), 'gi')
+const ATTRIBUTE = new RegExp(String.raw`([^\s<>/=]+)(?:\s*=\s*(${VALUE}))?`, 'g')
+const attributes = body => { const all = new Map(); for (const [, name, value] of body.matchAll(ATTRIBUTE)) if (value !== undefined && !all.has(name.toLowerCase())) all.set(name.toLowerCase(), value.replace(/^(["'])([\s\S]*)\1$/, '$2')); return all }
+export const namesCharset = html => {
+  if (!/\b(?:charset|encoding)\s*=/i.test(html)) return false
+  for (const [, , name, body = ''] of html.matchAll(MARKUP)) {
+    const kind = name?.toLowerCase(), has = kind === 'meta' || kind === '?xml' ? attributes(body) : null
+    if (kind === 'meta' && (has.has('charset') || has.has('http-equiv') && /\bcharset\s*=/i.test(has.get('content') ?? '')) || kind === '?xml' && has.has('encoding')) return true
+  }
+  return false
+}
 // An address for a file of this page. A browser reads a page that names no encoding as Windows-1252, so one in UTF-8 gets the label it lacks.
 export const isPage = f => /^text\/html\b/i.test(f.type) || !f.type && /\.html?$/i.test(f.name)
 export const urlOf = async f => {
   let bare = false
-  if (isPage(f)) try { bare = ![...new TextDecoder('utf-8', { fatal: true }).decode(await f.arrayBuffer()).matchAll(/<(?:meta|\?xml)\b[^>]*/gi)].some(([tag]) => (tag[1] === '?' ? /\bencoding\s*=/i : /\bcharset\s*=/i).test(tag)) } catch { }
+  if (isPage(f)) try { bare = !namesCharset(new TextDecoder('utf-8', { fatal: true }).decode(await f.arrayBuffer())) } catch { }
   return URL.createObjectURL(bare ? f.slice(0, f.size, 'text/html;charset=utf-8') : f)
 }
 const GENERIC = /^(|application\/octet-stream|binary\/octet-stream|application\/unknown|video\/mp2t|video\/vnd\.dlna\.mpeg-tts)$/
@@ -71,7 +84,8 @@ export const hold = async list => {
     app.event('comp-prep', '', JSON.stringify(prep.map(p => ({ key: p.key, name: p.f.name, url: p.f.type === 'image/heic' ? '' : URL.createObjectURL(p.f) }))))
   }
   const fresh = []
-  if (files.length) { app.event('menus-busy', '', '1'); try { for (const f of files) if (!await twin(f)) fresh.push(f); take(fresh) } finally { app.event('menus-busy', '', '-1') } }
+  // A chip put into a word the input method still writes would repeat that word.
+  if (files.length) { app.event('menus-busy', '', '1'); try { await extra.pen?.()?.composed(); for (const f of files) if (!await twin(f)) fresh.push(f); take(fresh) } finally { app.event('menus-busy', '', '-1') } }
   if (prep.length) {
     // One after another, in the order they came, so they also stand in it.
     const done = prep.map(p => shrink(p.f).catch(e => e))
@@ -99,8 +113,8 @@ Object.assign(extra, {
     x.open('POST', new URL(url, window.bloodCodeServer ?? location.origin)); x.timeout = 30000; x.setRequestHeader('content-type', f.type || 'application/octet-stream')
     // The time runs from the start; every sign of progress moves its end, so a large file may take as long as it needs.
     x.upload.onprogress = e => { if (going.get(key) !== x) return; x.timeout = Math.ceil(performance.now() - at) + 30000; const n = e.total ? Math.min(99, Math.floor(e.loaded / e.total * 100)) : 0; if (n !== shown && Date.now() - from > 150) { shown = n; app.event('comp-up', key, String(n) + tag) } }
-    x.onload = () => { if (going.get(key) !== x) return; if (x.status < 200 || x.status > 299) return bad(`Upload rejected (${x.status})`); going.delete(key); app.event('menus-held-up', key, id + tag) }
-    x.onerror = () => bad('Upload failed'); x.ontimeout = () => bad('Upload timed out'); x.send(f)
+    x.onload = () => { if (going.get(key) !== x) return; if (x.status < 200 || x.status > 299) return bad(x.status === 413 ? 'File too large. Try a smaller file.' : x.status === 507 ? 'Not enough disk space. Free up space on the server and retry.' : `Upload rejected (${x.status})`); going.delete(key); app.event('menus-held-up', key, id + tag) }
+    x.onerror = () => bad('Check the connection and try again.'); x.ontimeout = () => bad('Upload timed out'); x.send(f)
   },
   'drop-file': k => { going.get(k)?.abort(); going.delete(k); held.delete(k); states.delete(k); drop([k]); extra.pen?.()?.cut(raw => raw.includes(`_${k})`)) },
   'unsend-file': k => { going.get(k)?.abort(); going.delete(k); states.delete(k) },

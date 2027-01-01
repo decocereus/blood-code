@@ -6,15 +6,6 @@ const paint = () => new Promise(ok => { const t = setTimeout(ok, 100); requestAn
 const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 const refused = new Set(), rung = new Set(), told = new Set(), flying = new Map()
 const ring = (id, s) => { if (s.snapShotPlaySound === false || rung.has(id)) return; rung.add(id); new Audio(s.snapShotSound === 'soft-pop' ? './snap-whoosh.mp3' : './snap-click.mp3').play().catch(() => { }) }
-// Says where the picture should fly to.
-const aim = (id, source) => {
-  const e = find(`[data-capture="${CSS.escape(id)}"]`); if (!e || !bridge.setSnapShotAnimationDestination || still()) return
-  e.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const r = e.getBoundingClientRect(), c = getComputedStyle(e); if (r.width <= 0 || r.height <= 0) return
-  flying.set(id, bridge.setSnapShotAnimationDestination({ id, viewportFrame: { x: r.x, y: r.y, width: r.width, height: r.height }, backgroundColor: c.backgroundColor, borderColor: c.borderTopColor, borderWidth: parseFloat(c.borderTopWidth) || 0, cornerRadius: parseFloat(c.borderTopLeftRadius) || 0, ...(source ? { details: { appName: source.appName, windowTitle: source.windowTitle, ...(source.appIconDataUrl ? { appIconDataUrl: source.appIconDataUrl } : {}) } } : {}) }).catch(() => { }))
-}
-const land = id => { flying.delete(id); app.event('menus-capture-here', id) }
-const drop = id => { if (!flying.has(id)) return; land(id); bridge.dismissSnapShotAnimation?.(id).catch(() => { }) }
-const dropAll = () => { for (const id of [...flying.keys()]) drop(id) }
 // The parts of the window are told in the picture's own pixels, so they shrink with it.
 const fit = (source, w, h) => {
   const a = source.accessibility; if (a?.format !== 'element-tree' || (a.imageSize.width === w && a.imageSize.height === h)) return source
@@ -23,16 +14,37 @@ const fit = (source, w, h) => {
   return { ...source, accessibility: { ...a, imageSize: { width: w, height: h }, root: node(a.root) } }
 }
 const file = c => { const s = atob(c.dataUrl.slice(c.dataUrl.indexOf(',') + 1)), b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return new File([b], c.name, { type: c.mimeType }) }
-const bring = async item => {
-  if (!held.has(item.id)) {
-    if (flying.has(item.id)) aim(item.id, item.source)
-    const shot = await bridge.readSnapShot(item.id), was = file(shot), f = await shrink(was)
-    let source = shot.source; if (f !== was) { const b = await createImageBitmap(f); source = fit(source, b.width, b.height); b.close() }
+// What a capture needs of the page it goes to. A thread in a window of its own has a page to itself (popout.js), which takes the picture there: a file made by another page is not one here.
+const own = {
+  ready: () => !!app.place('draft', 'data-input'), coming: id => app.event('menus-capture-coming', id), land: id => app.event('menus-capture-here', id), paint, has: id => held.has(id),
+  // Says where the picture should fly to.
+  aim: (id, source, to, popoutName) => {
+    const e = find(`[data-capture="${CSS.escape(id)}"]`); if (!e || !to.setSnapShotAnimationDestination || still()) return
+    e.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const r = e.getBoundingClientRect(), c = getComputedStyle(e); if (r.width <= 0 || r.height <= 0) return
+    return to.setSnapShotAnimationDestination({ id, ...(popoutName ? { popoutName } : {}), viewportFrame: { x: r.x, y: r.y, width: r.width, height: r.height }, backgroundColor: c.backgroundColor, borderColor: c.borderTopColor, borderWidth: parseFloat(c.borderTopWidth) || 0, cornerRadius: parseFloat(c.borderTopLeftRadius) || 0, ...(source ? { details: { appName: source.appName, windowTitle: source.windowTitle, ...(source.appIconDataUrl ? { appIconDataUrl: source.appIconDataUrl } : {}) } } : {}) }).catch(() => { })
+  },
+  take: async shot => {
+    const was = file(shot), f = await shrink(was); let source = shot.source; if (f !== was) { const b = await createImageBitmap(f); source = fit(source, b.width, b.height); b.close() }
     take([f], shot.id, source); await stow(shot.id, f)
     if (refused.delete(shot.id)) { held.delete(shot.id); throw Error('Remove an attachment, then try this capture again.') }
+  },
+  type: () => { if (app.place('draft', 'data-input') && !app.place('layer')?.firstElementChild) extra['caret-end']() },
+}
+window.bloodSnap = own
+// Where each capture goes: the window the reader last worked in when it was asked for, for bringing this one forward makes it that.
+const goals = new Map(), goal = id => { const o = goals.get(id), page = o && !o.w.closed && o.f.contentWindow?.bloodSnap; return page ? { page, name: o.name } : { page: own } }
+const aim = (id, source) => { const { page, name } = goal(id), p = page.aim(id, source, bridge, name); if (p) flying.set(id, p) }
+const land = id => { flying.delete(id); goal(id).page.land(id) }
+const drop = id => { if (!flying.has(id)) return; land(id); bridge.dismissSnapShotAnimation?.(id).catch(() => { }) }
+const dropAll = () => { for (const id of [...flying.keys()]) drop(id) }
+const bring = async item => {
+  const { page } = goal(item.id)
+  if (!page.has(item.id)) {
+    if (flying.has(item.id)) aim(item.id, item.source)
+    await page.take(await bridge.readSnapShot(item.id))
   }
-  if (flying.has(item.id)) { await paint(); await Promise.race([flying.get(item.id), new Promise(ok => setTimeout(ok, 2000))]); land(item.id); await paint() }
-  await bridge.acknowledgeSnapShot(item.id); if (app.place('draft', 'data-input') && !app.place('layer')?.firstElementChild) extra['caret-end']()
+  if (flying.has(item.id)) { await page.paint(); await Promise.race([flying.get(item.id), new Promise(ok => setTimeout(ok, 2000))]); land(item.id); await page.paint() }
+  await bridge.acknowledgeSnapShot(item.id); goals.delete(item.id); page.type()
 }
 extra['capture-no'] = id => refused.add(id)
 let busy, again = false
@@ -47,11 +59,13 @@ const drain = async () => {
 }
 if (bridge?.onSnapShotEvent && !alone) {
   bridge.onSnapShotEvent(async e => {
+    if (e.type === 'requested') { const o = extra['pop-working']?.(); if (o) goals.set(e.id, o); return }
     const s = await wants(); if (!s) return
-    if (e.type === 'started') { ring(e.id, s); if (s.snapShotAnimations !== false && !still() && app.place('draft', 'data-input')) { app.event('menus-capture-coming', e.id); flying.set(e.id, Promise.resolve()); aim(e.id) } }
+    if (e.type === 'started') { const { page } = goal(e.id); ring(e.id, s); if (s.snapShotAnimations !== false && !still() && page.ready()) { page.coming(e.id); flying.set(e.id, Promise.resolve()); aim(e.id) } }
     else if (e.type === 'ready') drain()
-    else if (e.type === 'failed') { if (e.id) drop(e.id); else dropAll(); const now = await bridge.getSnapShotState?.().catch(() => null); app.event('say', '', `Snapshot failed. ${now?.message ?? 'Try the capture again.'}`) }
+    else if (e.type === 'failed') { if (e.id) { drop(e.id); goals.delete(e.id) } else dropAll(); const now = await bridge.getSnapShotState?.().catch(() => null); app.event('say', '', `Snapshot failed. ${now?.message ?? 'Try the capture again.'}`) }
   })
+  extra['snap-drop'] = dropAll
   addEventListener('blur', dropAll); addEventListener('focus', drain)
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' ? dropAll() : drain())
   // Captures made while no page was there. The thread that was open is opened first.

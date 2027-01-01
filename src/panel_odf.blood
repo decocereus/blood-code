@@ -1,0 +1,529 @@
+/// Reads OpenDocument texts and slides into pages of plain HTML, as Writer and Impress lay them out: styles with what they inherit,
+/// hidden text, notes, frames, and lists that count on where the document says so.
+namespace blood_code
+
+/// An element or, as `#text`, the words between two. `head` holds its attributes as they are written.
+priv struct OdfNode { name: str, head: str, text: str, kids: Vec<u64> }
+
+/// The last number a lower level of a list came to. A level without numbers has none.
+priv struct OdfEnd { level: i64, style: str, last: Option<i64> }
+
+/// What the lists of one page have counted so far: by style and level, and the lower levels lists share, in the text and in its frames.
+priv struct OdfCounts { ends: Map<str, i64>, subs: Map<str, u64>, boxes: Map<str, u64> }
+
+/// What a style says about its letters. `.None` leaves it to what is around.
+priv struct OdfMarks { bold: bool, slant: bool, under: Option<bool>, gone: Option<bool>, script: Option<i64>, plain_weight: bool, plain_slant: bool, sign: Option<bool>, caps: Option<bool>, small: Option<bool> }
+
+/// Where a node stands: the list it is in, and the look it inherits. `subs` and `carried` are places in `shared`, `order` is the numbered level; -1 is none.
+priv struct OdfAt {
+    alt: str, again: bool, style: str, level: i64, subs: i64, carried: i64, order: i64
+    hidden: bool, script: i64, under: bool, gone: bool, sign: bool, caps: bool, small: bool, boxed: bool, deep: u64
+}
+
+priv struct Odf {
+    nodes: Vec<OdfNode>, styles: Map<str, u64>, marks: Map<str, OdfMarks>, pics: Map<str, str>, off: Map<str, bool>
+    shared: Vec<Vec<OdfEnd>>, counts: OdfCounts, notes: Vec<str>, slide: u64, title: str, size: u64, why: str
+}
+
+priv const ODF_MOST: u64 = 16777216
+
+priv fn OdfCounts.new() -> OdfCounts { OdfCounts { ends: Map.new(), subs: Map.new(), boxes: Map.new() } }
+
+priv fn OdfAt.new() -> OdfAt { OdfAt { alt: "", again: false, style: "", level: 0, subs: -1, carried: -1, order: -1, hidden: false, script: 0, under: false, gone: false, sign: false, caps: false, small: false, boxed: false, deep: 0 } }
+
+pub fn read_odf(kind: str, p: PaperParts) -> Paper {
+    let src = p.text.get("content.xml") ?? return Paper.bad("odf-no-content")
+    if src.is_empty() { return Paper.bad("odf-no-content") }
+    let o = Odf { nodes: [], styles: Map.new(), marks: Map.new(), pics: p.pics.clone(), off: Map.new(), shared: [], counts: OdfCounts.new(), notes: [], slide: 0, title: "", size: 0, why: "" }
+    let root = o.grow(src)
+    if !o.why.is_empty() { return Paper.bad(o.why) }
+    let pages = o.find(root, if kind == "odp" { "draw:page" } else { "office:text" }, "")
+    if pages.is_empty() || pages.len() > 500 { return Paper.bad("odf-page-count") }
+    // Named styles live in a part of their own. Without it only what the document itself says is known.
+    if p.text.lookup("styles.xml") is .Some(more) { let at = o.grow(more); if o.why.is_empty() { o.name_styles(at, true, kind == "odp") } else { o.why = "" } }
+    o.name_styles(root, false, false)
+    let out = Paper.new()
+    out.unit = if kind == "odp" { "slide" } else { "page" }
+    for page in pages {
+        o.slide = if kind == "odp" { out.pages.len() + 1 } else { 0 }
+        o.title = o.said(page, "draw:name").trim()
+        o.counts = OdfCounts.new()
+        let html = o.html(page, OdfAt.new())
+        if !o.why.is_empty() { return Paper.bad(o.why) }
+        if !o.notes.is_empty() { html.push("<hr>"); for n in o.notes { html.push(n) }; o.notes = [] }
+        out.pages.push(if html.trim().is_empty() { "" } else { html })
+        out.names.push(if !o.title.is_empty() { o.title.clone() } else if kind == "odp" { "Slide ${o.slide}" } else { "Page ${out.pages.len()}" })
+    }
+    out
+}
+
+// The tree
+
+/// Puts a document into `nodes` and gives the place of its root.
+priv fn Odf.grow(mut o: Odf, src: str) -> u64 {
+    let root = o.nodes.len()
+    o.nodes.push(OdfNode { name: "", head: "", text: "", kids: [] })
+    let up: Vec<u64> = [root]
+    let x = Xml.of(src)
+    while x.next() {
+        let over = up[up.len() - 1]
+        let at = o.nodes.len()
+        match x.kind {
+            .Open => {
+                if up.len() > 100 { o.why = "xml-too-deep"; return root }
+                if at - root > 100000 { o.why = "xml-too-much-content"; return root }
+                o.nodes.push(OdfNode { name: if x.pre.is_empty() { x.name.clone() } else { "${x.pre}:${x.name}" }, head: x.head.clone(), text: "", kids: [] })
+                o.nodes[over].kids.push(at)
+                up.push(at)
+            },
+            .Close => { if up.len() > 1 { let _ = up.pop() ?? 0 } },
+            .Text => { if !x.text.is_empty() { o.nodes.push(OdfNode { name: "#text", head: "", text: x.text.clone(), kids: [] }); o.nodes[over].kids.push(at) } },
+            .None => { },
+        }
+    }
+    root
+}
+
+priv fn Odf.has(o: Odf, i: u64, name: str) -> Option<str> { xml_attr(o.nodes[i].head, name) }
+priv fn Odf.said(o: Odf, i: u64, name: str) -> str { xml_attr(o.nodes[i].head, name) ?? "" }
+
+/// Everything called `name` below a node, outermost first, and nothing inside `skip`.
+priv fn Odf.find(o: Odf, i: u64, name: str, skip: str) -> Vec<u64> { let out: Vec<u64> = []; o.find_into(mut out, i, name, skip); out }
+
+priv fn Odf.find_into(o: Odf, mut out: Vec<u64>, i: u64, name: str, skip: str) {
+    for k in o.nodes[i].kids {
+        let it: view str = o.nodes[k].name
+        if it == name { out.push(k) } else if it != skip { o.find_into(mut out, k, name, skip) }
+    }
+}
+
+/// The words of a node without any look.
+priv fn Odf.words(o: Odf, i: u64) -> str {
+    match o.nodes[i].name {
+        "#text" => o.nodes[i].text.clone(),
+        "office:annotation" | "text:script" => "",
+        "text:s" => blanks(o.times(i, "text:c", 100, 0)),
+        "text:tab" => "\t",
+        "text:line-break" => "\n",
+        _ => {
+            let h = ""
+            for k in o.nodes[i].kids { h.push(o.words(k)) }
+            if o.nodes[i].name == "text:ruby-text" && !h.trim().is_empty() { "($h)" } else { h }
+        },
+    }
+}
+
+priv fn blanks(n: u64) -> str { let out = ""; for _ in 0..n { out.push(" ") }; out }
+
+/// How often something stands there, as its attribute says.
+priv fn Odf.times(o: Odf, i: u64, name: str, most: u64, least: u64) -> u64 {
+    let .Some(t) = o.has(i, name) else { return 1 }
+    let n = std.num.parse_u64(t.trim()) ?? return if least > 1 { least } else { 1 }
+    if n > most { most } else if n < least { least } else { n }
+}
+
+// Styles
+
+priv fn Odf.name_styles(mut o: Odf, root: u64, shared: bool, deck: bool) {
+    let parts: Vec<u64> = [root]
+    if shared { parts = o.find(root, "office:styles", "") }
+    for part in parts {
+        for i in o.find(part, "text:list-style", "office:body") { let name = o.said(i, "style:name"); if !name.is_empty() { o.styles.insert(name, i) } }
+        for i in o.find(part, "style:style", "office:body") {
+            let (family, name) = (o.said(i, "style:family"), o.said(i, "style:name"))
+            if !name.is_empty() { o.styles.insert("${if shared { "common" } else { "auto" }}\n${if family.is_empty() { "text" } else { family }}\n$name", i) }
+        }
+    }
+    for i in o.find(root, "style:font-face", "office:body") { let name = o.said(i, "style:name"); if !name.is_empty() { o.styles.insert("font\n$name", i) } }
+    // A layer is hidden once for the whole deck. Its objects only name it.
+    if deck { for i in o.find(root, "draw:layer", "") { let (name, how) = (o.said(i, "draw:name"), o.said(i, "draw:display").trim()); if !name.is_empty() && (how == "none" || how == "printer") { o.off.insert(name, true) } } }
+}
+
+/// A style and those it inherits from, the nearest first. A parent is always a named one.
+priv fn Odf.line(o: Odf, family: str, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = o.styles.lookup("auto\n$family\n$name")
+    if at is .None { at = o.styles.lookup("common\n$family\n$name") }
+    while at is .Some(i) {
+        if out.contains(i) { break }
+        out.push(i)
+        at = o.styles.lookup("common\n$family\n${o.said(i, "style:parent-style-name")}")
+    }
+    out
+}
+
+/// The letters of a style, without those of the bullets that may stand in it.
+priv fn Odf.letters(o: Odf, i: u64) -> Option<u64> { let all = o.find(i, "style:text-properties", "text:list-style"); if all.is_empty() { .None } else { .Some(all[0]) } }
+
+/// Whether a style hides its words. Without a word about it, what is around decides.
+priv fn Odf.veiled(o: Odf, family: str, name: str) -> Option<bool> {
+    for i in o.line(family, name) { if o.letters(i) is .Some(k) { let how = o.said(k, "text:display").trim(); if !how.is_empty() { return .Some(how == "none") } } }
+    .None
+}
+
+priv fn Odf.look(mut o: Odf, family: str, name: str) -> OdfMarks {
+    let key = "$family\n$name"
+    if o.marks.get_view(key) is .Some(m) { return m.to_owned() }
+    let first: Map<str, str> = Map.new()
+    let font = ""
+    for i in o.line(family, name) {
+        let .Some(k) = o.letters(i) else { continue }
+        for p in ["fo:font-weight", "fo:font-style", "style:text-underline-style", "style:text-line-through-style", "style:text-position", "fo:text-transform", "fo:font-variant"] { if !first.contains(p) { if o.has(k, p) is .Some(v) { first.insert(p.clone(), v.trim()) } } }
+        // Word turns a line off with its type alone, leaving out its style.
+        for p in ["style:text-underline", "style:text-line-through"] { if !first.contains("$p-style") { if o.has(k, "$p-type") is .Some(v) { first.insert("$p-style", v.trim()) } } }
+        // The name of a font is that of its declaration, which may be called something else.
+        if font.is_empty() {
+            font = o.said(k, "style:font-name")
+            if font.is_empty() { font = o.said(k, "fo:font-family") } else if o.styles.lookup("font\n$font") is .Some(f) { let real = o.said(f, "svg:font-family"); if !real.is_empty() { font = real } }
+            font = font.trim()
+        }
+    }
+    let weight = first.lookup("fo:font-weight") ?? ""
+    let slant = first.lookup("fo:font-style") ?? ""
+    let face = lower(font.replace("\"", "").replace("'", ""))
+    let m = OdfMarks {
+        bold: one_of("bold 600 700 800 900", weight), slant: !one_of("none normal", slant) && !slant.is_empty()
+        under: odf_line(first.lookup("style:text-underline-style")), gone: odf_line(first.lookup("style:text-line-through-style"))
+        script: if first.lookup("style:text-position") is .Some(p) { .Some(odf_raised(p)) } else { .None }
+        plain_weight: weight == "normal" || weight == "400", plain_slant: slant == "normal"
+        sign: if font.is_empty() { .None } else { .Some(face == "symbol") }
+        caps: if first.lookup("fo:text-transform") is .Some(t) { .Some(t == "uppercase") } else { .None }
+        small: if first.lookup("fo:font-variant") is .Some(t) { .Some(t == "small-caps") } else { .None }
+    }
+    o.marks.insert(key, m.clone())
+    m
+}
+
+/// A line under or through the letters: on, turned off, or not said.
+priv fn odf_line(v: Option<str>) -> Option<bool> { if v is .Some(t) { if t == "none" { .Some(false) } else if t.is_empty() || t == "normal" { .None } else { .Some(true) } } else { .None } }
+
+/// 1 for raised, -1 for lowered, 0 for the line itself. It is saved as a word or a signed share.
+priv fn odf_raised(p: str) -> i64 {
+    if p.starts_with("super") { return 1 }
+    if p.starts_with("sub") { return -1 }
+    let any = false
+    for i in 0..p.len() { let c = p.byte(i); if c >= '1' && c <= '9' { any = true }; if c == '%' || c == ' ' { break } }
+    if !any { 0 } else if p.starts_with("-") { -1 } else { 1 }
+}
+
+/// Writer works out its conditions when it opens a file, so only one that is written out can be decided here.
+priv fn Odf.field_off(o: Odf, i: u64) -> Option<bool> {
+    let said = o.said(i, "text:condition").trim().clone()
+    let t = if said.starts_with("ooow:") { after_prefix(said, "ooow:").trim().clone() } else { said }
+    if t.is_empty() || lower(t) == "false" { return .Some(false) }
+    if lower(t) == "true" { return .Some(true) }
+    let (any, much, dots): (bool, bool, i64) = (false, false, 0)
+    for k in if t.starts_with("+") || t.starts_with("-") { 1u64 } else { 0u64 }..t.len() { let c = t.byte(k); if c == '.' { dots += 1 } else if c >= '0' && c <= '9' { any = true; if c != '0' { much = true } } else { return .None } }
+    if any && dots < 2 { .Some(much) } else { .None }
+}
+
+// Lists
+
+priv fn Odf.starts(o: Odf, i: i64) -> Option<i64> {
+    if i < 0 { return .None }
+    let said = o.said(i.to_u64(), "text:start-value").trim().clone()
+    let t = if said.starts_with("+") { after_prefix(said, "+") } else { said }
+    let n = std.num.parse_i64(t) ?? return .None
+    if n >= 0 && n <= 2147483647 { .Some(n) } else { .None }
+}
+
+/// An item that only holds another list has no number of its own.
+priv fn Odf.bare(o: Odf, i: u64) -> bool {
+    if o.nodes[i].name != "text:list-item" { return false }
+    let list = false
+    for k in o.nodes[i].kids { let n: view str = o.nodes[k].name; if n == "text:p" || n == "text:h" { return false }; if n == "text:list" { list = true } }
+    list
+}
+
+priv fn Odf.ended(o: Odf, at: i64, level: i64) -> Option<OdfEnd> { if at >= 0 { for e in o.shared[at.to_u64()] { if e.level == level { return .Some(e.clone()) } } }; .None }
+
+/// Impress counts the lists of one shape or cell as one run, until something else breaks it.
+priv fn Odf.run_over(mut o: Odf) { let gone: Vec<str> = [k.clone() for k in o.counts.ends.keys_view() if k.starts_with("\nodp")]; for k in gone { let _ = o.counts.ends.remove(k) } }
+
+/// A number as a list writes it. `twice` goes on with aa, bb, cc after z, as Word does; without it aa, ab, ac follow.
+pub fn odf_number(value: i64, form: str, twice: bool) -> str {
+    let n = value
+    if n < 1 || !one_of("a A i I", form) { return "$n" }
+    let out = ""
+    if lower(form) == "i" {
+        if n > 3999 { return "$n" }
+        let steps: Vec<(i64, str)> = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+        for (v, t) in steps { while n >= v { out.push(t); n -= v } }
+    } else if twice {
+        if n > 2600 { return "$n" }
+        for _ in 0..(n - 1) / 26 + 1 { out.push(odf_letter((n - 1) % 26)) }
+    } else { while n > 0 { out = "${odf_letter((n - 1) % 26)}$out"; n = (n - 1) / 26 } }
+    if form == "A" || form == "I" { upper(out) } else { out }
+}
+
+priv fn odf_letter(n: i64) -> str { std.text.from_scalar(97u32 + n.to_u32()) }
+
+// Drawing
+
+priv const ODF_OUT: str = " office:annotation officeooo:annotation presentation:notes svg:title svg:desc text:tracked-changes office:scripts text:script draw:object draw:object-ole text:table-of-content-source text:illustration-index-source text:table-index-source text:object-index-source text:user-index-source text:alphabetical-index-source text:bibliography-source table:covered-table-cell "
+
+/// The letters of the font Symbol, which Writer keeps in a range of their own.
+priv fn odf_signed(t: str) -> str {
+    let out = ""
+    let (i, from): (u64, u64) = (0, 0)
+    while i + 2 < t.len() {
+        // U+F020 to U+F0FF take three bytes: EF, 80 to 83, and the rest.
+        if t.byte(i) != 239u8 || t.byte(i + 1) < 128u8 || t.byte(i + 1) > 131u8 { i += 1; continue }
+        let v = (t.byte(i + 1).to_u32() - 128u32) * 64u32 + t.byte(i + 2).to_u32() - 128u32
+        let sign = if v < 32u32 { "" } else { rtf_sign(v) }
+        if !sign.is_empty() && (sign != " " || v == 32u32) { out.push(t[from..i]); out.push(sign); from = i + 3 }
+        i += 3
+    }
+    out.push(t[from..t.len()])
+    out
+}
+
+/// Lines go around each piece of text and not around what holds them, so that a part can turn them off.
+priv fn OdfAt.put(c: OdfAt, t: str) -> str {
+    let out = if c.sign { t.clone() } else if c.caps { "<span class=\"uppercase\">$t</span>" } else if c.small { "<span style=\"font-variant-caps:small-caps\">$t</span>" } else { t.clone() }
+    if c.gone { out = "<s>$out</s>" }
+    if c.under { "<span class=\"underline\">$out</span>" } else { out }
+}
+
+priv fn Odf.keep(mut o: Odf, t: str) -> str { o.size += t.len(); if o.size > ODF_MOST { o.why = "rendered-too-large" }; t.clone() }
+
+/// The hidden fields of a paragraph itself. A frame or a note in it has paragraphs of its own.
+priv fn Odf.own_fields(o: Odf, mut out: Vec<u64>, i: u64) {
+    for k in o.nodes[i].kids { let n: view str = o.nodes[k].name; if n == "text:hidden-paragraph" { out.push(k) } else if n != "text:p" && n != "text:h" { o.own_fields(mut out, k) } }
+}
+
+priv fn Odf.html(mut o: Odf, i: u64, c: OdfAt) -> str {
+    if !o.why.is_empty() { return "" }
+    if c.deep > 120 { o.why = "xml-too-deep"; return "" }
+    let name = o.nodes[i].name.clone()
+    // Impress saves these as placeholders. A slide without a name is called "page2", which it shows as "Slide 2".
+    let slide = ""
+    if o.slide > 0 {
+        if name == "text:page-number" && o.words(i) == "<number>" { slide = "${o.slide}" }
+        else if (name == "loext:page-name" || name == "text:page-name") && o.words(i) == "<slide-name>" { slide = if !o.title.is_empty() && o.title != "page${o.slide}" { o.title.clone() } else { "Slide ${o.slide}" } }
+    }
+    if c.hidden && (!slide.is_empty() || one_of("#text text:s text:tab text:line-break text:note draw:image", name)) { return "" }
+    if name == "#text" || !slide.is_empty() {
+        let t = if !slide.is_empty() { slide } else if c.sign { odf_signed(o.nodes[i].text) } else { o.nodes[i].text.clone() }
+        if t.is_empty() { return "" }
+        let out = c.put(esc(t))
+        return o.keep(if c.script > 0 { "<sup>$out</sup>" } else if c.script < 0 { "<sub>$out</sub>" } else { out })
+    }
+    match name {
+        "text:s" | "text:tab" => { let gap = if name == "text:tab" { "\t" } else { blanks(o.times(i, "text:c", 100, 0)) }; return if gap.is_empty() { "" } else { o.keep(c.put("<span class=\"whitespace-pre-wrap\">$gap</span>")) } },
+        "text:line-break" => { return o.keep("<br>") },
+        "text:hidden-text" => {
+            let off = o.field_off(i)
+            if off == .Some(true) { return "" }
+            if off == .Some(false) { if o.has(i, "text:string-value") is .Some(v) { return if c.hidden { "" } else { o.keep(c.put(esc(v))) } } }
+        },
+        "text:note" => return o.note(i, c),
+        "draw:image" => return o.picture(i, c),
+        _ => { },
+    }
+    let paragraph = name == "text:p" || name == "text:h"
+    if paragraph {
+        let fields: Vec<u64> = []
+        o.own_fields(mut fields, i)
+        if !fields.is_empty() && !fields.any({ k => o.field_off(k) != .Some(true) }) { return "" }
+    }
+    if ODF_OUT.contains(" $name ") || (name == "text:section" && o.said(i, "text:display").trim() == "none") || one_of("none printer", o.said(i, "drawooo:display").trim()) && o.has(i, "drawooo:display") is .Some(_) || o.off.contains(o.said(i, "draw:layer")) { return "" }
+    o.element(i, name, paragraph, c)
+}
+
+priv fn Odf.note(mut o: Odf, i: u64, c: OdfAt) -> str {
+    let mark = "<sup>"
+    for k in o.find(i, "text:note-citation", "text:note-body") { mark.push(esc(o.words(k))) }
+    mark.push("</sup>")
+    let body = o.find(i, "text:note-body", "")
+    let html = ""
+    if !body.is_empty() {
+        // A note counts its own lists.
+        let was = std.mem.replace(mut o.counts, OdfCounts.new())
+        html = o.html(body[0], OdfAt { deep: c.deep + 1, ..OdfAt.new() }).trim_start()
+        o.counts = was
+    }
+    let end = if html.starts_with("<p>") || html.starts_with("<p ") { html.find(">") ?? html.len() } else { html.len() }
+    o.notes.push(if end < html.len() { "${html[0..end + 1]}$mark${html[end + 1..html.len()]}" } else { "<p>$mark</p>$html" })
+    o.keep(c.put(mark))
+}
+
+priv fn Odf.picture(mut o: Odf, i: u64, c: OdfAt) -> str {
+    let to = o.said(i, "xlink:href")
+    let src = if to.contains(":") || to.starts_with("/") { "" } else { o.pics.lookup(join_path("", to)) ?? "" }
+    let shot = if src.is_empty() { "" } else { o.keep(put_shot(src, c.alt)) }
+    // Words typed on a picture stand in it. Most pictures hold one empty paragraph.
+    let any = false
+    for k in o.nodes[i].kids { if o.nodes[k].name.starts_with("text:") && !o.words(k).trim().is_empty() { any = true } }
+    if !any { return shot }
+    "$shot${o.element(i, "draw:text-box", false, OdfAt { alt: "", again: false, order: -1, deep: c.deep + 1, style: c.style.clone(), ..c })}"
+}
+
+priv fn Odf.element(mut o: Odf, i: u64, name: str, paragraph: bool, c: OdfAt) -> str {
+    let drawn = name.starts_with("draw:")
+    let (is_list, is_item) = (name == "text:list", name == "text:list-item")
+    let alt = ""
+    if name == "draw:frame" { for of in ["svg:title", "svg:desc"] { for k in o.nodes[i].kids { if o.nodes[k].name == of { let t = o.words(k).trim(); if !t.is_empty() { alt = if alt.is_empty() { t } else { "$alt $t" } }; break } } } }
+    let styled = o.said(i, "text:style-name")
+    let hidden = c.hidden
+    if paragraph || name == "text:span" { hidden = o.veiled(if paragraph { "paragraph" } else { "text" }, styled) ?? hidden }
+    let again = if name == "table:table-row" { o.times(i, "table:number-rows-repeated", 2, 0) > 1 } else { c.again }
+    // A list inside an item goes one level down. One in a cell, a frame or a note starts at the first.
+    let in_list = is_list || is_item || name == "text:list-header"
+    let n = OdfAt { alt: alt, again: again, style: if !in_list { "" } else if is_list && !styled.is_empty() { styled.clone() } else { c.style.clone() }, level: if !in_list { 0 } else if is_list { c.level + 1 } else { c.level }, subs: if in_list { c.subs } else { -1 }, carried: if in_list { c.carried } else { -1 }, order: -1, hidden: hidden, script: 0, under: false, gone: false, sign: false, caps: false, small: false, boxed: c.boxed || drawn, deep: c.deep + 1 }
+    let on = o.has(i, "text:continue-numbering")
+    if is_list && c.level == 0 { o.join_lists(i, mut n, c.boxed, on == .Some("true")) }
+    let level: i64 = -1
+    if is_list { if o.styles.lookup(n.style) is .Some(st) { for k in o.nodes[st].kids { if level < 0 && o.nodes[k].name == "text:list-level-style-number" && o.said(k, "text:level") == "${n.level}" && o.has(k, "style:num-format") is .Some(_) { level = k.to_i64() } } } }
+    let form = if level < 0 { "" } else { o.said(level.to_u64(), "style:num-format") }
+    let counted = !form.is_empty()
+    if counted { n.order = level }
+    let look: Option<OdfMarks> = .None
+    if paragraph || name == "text:span" { look = .Some(o.look(if paragraph { "paragraph" } else { "text" }, styled)) }
+    else if drawn { for (at, family) in [("draw:style-name", "graphic"), ("presentation:style-name", "presentation")] { if look is .None { if o.has(i, at) is .Some(t) { if !t.is_empty() { look = .Some(o.look(family, t)) } } } } }
+    // A drawing does not take the look of the text it stands in. Its paragraphs take that of the shape.
+    let apart = drawn && name != "draw:text-box"
+    if !apart { n.script = c.script; n.under = c.under; n.gone = c.gone; n.sign = c.sign; n.caps = c.caps; n.small = c.small }
+    if look is .Some(m) { n.script = m.script ?? n.script; n.under = m.under ?? n.under; n.gone = m.gone ?? n.gone; n.sign = m.sign ?? n.sign; n.caps = m.caps ?? n.caps; n.small = m.small ?? n.small }
+    let inline = paragraph || name == "text:span"
+    if o.slide > 0 && (drawn || name == "table:table-cell") { o.run_over() }
+    // Lower levels start again under an item with its own number.
+    if is_item && !o.bare(i) { for at in [c.subs, c.carried] { if at >= 0 { o.shared[at.to_u64()].retain { e => e.level <= c.level } } } }
+    // A link holds text like any other, and a frame in it still stands on its own.
+    let kids: Vec<(u64, str)> = []
+    for k in o.nodes[i].kids { if inline && o.nodes[k].name == "text:a" { let to = o.said(k, "xlink:href"); for x in o.nodes[k].kids { kids.push((x, to.clone())) } } else { kids.push((k, "")) } }
+    let all = ""
+    let runs: Vec<(str, bool)> = []
+    for (k, to) in kids {
+        let html = o.html(k, n)
+        if html.is_empty() { continue }
+        let frame = inline && (o.nodes[k].name.starts_with("draw:") || (o.nodes[k].name == "text:span" && !o.nodes[k].kids.is_empty() && !o.nodes[k].kids.any({ x => !o.nodes[x].name.starts_with("draw:") })))
+        if !to.is_empty() && !frame && may_link(to) { html = "<a href=\"${esc(to)}\" target=\"_blank\" rel=\"noopener noreferrer\">$html</a>" }
+        all.push(html)
+        let last = runs.len()
+        if last > 0 && runs[last - 1].1 == frame { runs[last - 1].0.push(html) } else { runs.push((html, frame)) }
+    }
+    if (paragraph && hidden && all.is_empty()) || o.bare(i) { return all }
+    let tag = match name {
+        "text:p" => "p", "text:span" => "span", "text:list" => if counted { "ol" } else { "ul" }, "text:list-item" => "li", "text:ruby" => "ruby", "text:ruby-text" => "rt"
+        "text:h" => { let d = std.num.parse_u64(o.said(i, "text:outline-level").trim()) ?? 0; if d == 0 { "h2" } else if d > 6 { "h6" } else { "h$d" } },
+        "table:table" => "table", "table:table-row" => "tr", "table:table-cell" => "td", _ => "",
+    }
+    if tag == "span" && (hidden || all.is_empty()) { return all }
+    let (bold, slant, flat, upright) = if look is .Some(m) { (m.bold && name != "text:h", m.slant, m.plain_weight, m.plain_slant) } else { (false, false, false, false) }
+    let body = ""
+    for (html, frame) in runs { let t = if slant && !frame { "<em>$html</em>" } else { html.clone() }; body.push(if bold && !frame { "<strong>$t</strong>" } else { t }) }
+    if tag.is_empty() { return body }
+    let (given, style) = ("", "${if flat { "font-weight:400;" } else { "" }}${if upright { "font-style:normal;" } else { "" }}")
+    if is_list { let (items, start, how) = o.numbered(i, body, n, c, level, form); body = items; given = start; style = how }
+    else if is_item {
+        // The list puts an item's number where this stands.
+        given = "\u{1}"
+        if c.order < 0 { if o.box_mark(i, c) is .Some(t) { given = ""; style = "list-style-type:&quot;$t &quot;;" } }
+    }
+    let copies = if tag == "tr" { o.times(i, "table:number-rows-repeated", 500, 1) } else if tag == "td" { o.times(i, "table:number-columns-repeated", 50, 1) } else { 1 }
+    let wide = ""
+    if tag == "td" && copies == 1 { let spans: Vec<(str, str, u64)> = [("colspan", "table:number-columns-spanned", 50), ("rowspan", "table:number-rows-spanned", if c.again { 1 } else { 500 })]; for (at, from, most) in spans { let v = o.times(i, from, most, 1); if v > 1 { wide.push(" $at=\"$v\"") } } }
+    // A paragraph without words is a blank line, and a break at its end gives one more.
+    if paragraph && ((all.is_empty() && o.words(i).is_empty()) || ends_broken(body)) { body.push("<br>") }
+    if tag == "table" { body = "<tbody>$body</tbody>" }
+    let html = if tag == "span" && style.is_empty() { body } else { "<$tag$given${if style.is_empty() { "" } else { " style=\"$style\"" }}$wide>$body</$tag>" }
+    o.size += html.len() * copies - if all.len() < html.len() { all.len() } else { html.len() }
+    if o.size > ODF_MOST { o.why = "rendered-too-large"; return "" }
+    let out = ""
+    for _ in 0..copies { out.push(html) }
+    out
+}
+
+/// A list shares the last numbers of its lower levels with the lists that go on with it.
+priv fn Odf.join_lists(mut o: Odf, i: u64, mut n: OdfAt, boxed: bool, on: bool) {
+    let key = "\n${n.style}"
+    let want = if on { key.clone() } else { "" }
+    if o.has(i, "text:continue-list") is .Some(id) { want = id }
+    let at = (if boxed { o.counts.boxes.lookup(want) } else { o.counts.subs.lookup(want) }) ?? std.u64.MAX
+    if at == std.u64.MAX { at = o.shared.len(); o.shared.push([]) }
+    n.subs = at.to_i64()
+    o.shared.push(o.shared[at].clone())
+    n.carried = o.shared.len().to_i64() - 1
+    for k in [key, o.said(i, "xml:id")] { if !k.is_empty() { if boxed { o.counts.boxes.insert(k.clone(), at) } else { o.counts.subs.insert(k.clone(), at) } } }
+}
+
+/// ☐, ☑ or ☒ as the bullet of a task. An item can have another than its list.
+priv fn Odf.box_mark(o: Odf, i: u64, c: OdfAt) -> Option<str> {
+    let own = o.said(i, "text:style-override")
+    let .Some(st) = o.styles.lookup(if own.is_empty() { c.style } else { own }) else { return .None }
+    for k in o.nodes[st].kids { if o.nodes[k].name == "text:list-level-style-bullet" && o.said(k, "text:level") == "${c.level}" { let t = o.said(k, "text:bullet-char"); return if one_of("☐ ☑ ☒", t) { .Some(t) } else { .None } } }
+    .None
+}
+
+/// Gives a list and its items their numbers, and remembers where it ended. What comes back is its items, its attributes and its style.
+priv fn Odf.numbered(mut o: Odf, i: u64, body: str, n: OdfAt, c: OdfAt, level: i64, form: str) -> (str, str, str) {
+    let counted = !form.is_empty()
+    let key = "${n.style}\n${n.level}"
+    let on = o.has(i, "text:continue-numbering")
+    let first = o.slide > 0 && n.level == 1
+    let run = if level < 0 { "\nodp\n\n\n1" } else { let l = level.to_u64(); "\nodp$form\n${o.has(l, "style:num-prefix") ?? "\u{3}"}\n${o.has(l, "style:num-suffix") ?? "\u{3}"}\n${o.starts(level) ?? 1}" }
+    // Word marks every lower list as one that goes on, so it only counts on from the lists under its own item.
+    let under = on == .Some("true") && n.level > 1
+    let want = if on == .Some("true") && !under { key.clone() } else if first && on is .None { run.clone() } else { "" }
+    if o.has(i, "text:continue-list") is .Some(id) { want = id }
+    let before: Option<i64> = .None
+    if counted {
+        if !want.is_empty() { before = o.counts.ends.lookup(want) }
+        else if on != .Some("false") { if o.ended(if under { c.subs } else { c.carried }, n.level) is .Some(e) { if e.style == n.style { before = e.last } } }
+
+    }
+    let start: Option<i64> = if before is .Some(b) { .Some(b + 1) } else if counted { o.starts(level) } else { .None }
+    let own: Vec<(i64, bool)> = []
+    if counted {
+        let seen = before is .Some(_)
+        let last = (start ?? 1) - 1
+        for k in o.nodes[i].kids {
+            if o.nodes[k].name != "text:list-item" { continue }
+            if !o.bare(k) { let given = o.starts(k.to_i64()); last = given ?? last + 1; own.push((last, given is .Some(_))) } else if !seen { last += 1; start = .Some(last + 1) }
+            seen = true
+        }
+        o.counts.ends.insert(key.clone(), last)
+        if first { o.run_over(); o.counts.ends.insert(run, last) }
+        let id = o.said(i, "xml:id")
+        if !id.is_empty() { o.counts.ends.insert(id, last) }
+    }
+    if n.subs >= 0 {
+        let end = OdfEnd { level: n.level, style: n.style.clone(), last: if counted { o.counts.ends.lookup(key) } else { .None } }
+        o.shared[n.subs.to_u64()].retain { e => e.level != n.level }
+        o.shared[n.subs.to_u64()].push(end)
+        // Only the first lower list goes on from before the break.
+        if n.carried >= 0 { o.shared[n.carried.to_u64()].retain { e => e.level != n.level } }
+    }
+    if first && !counted { o.run_over() }
+    if !counted { return (body.replace("\u{1}", ""), "", if level >= 0 { "list-style-type:none;" } else { "" }) }
+    let kind = match form { "a" => "lower-alpha", "A" => "upper-alpha", "i" => "lower-roman", "I" => "upper-roman", _ => "decimal" }
+
+    let l = level.to_u64()
+    let (lead, tail) = (o.said(l, "style:num-prefix"), o.has(l, "style:num-suffix"))
+    let twice = lower(form) == "a" && o.said(l, "style:num-letter-sync").trim() == "true"
+    // The browser's own numbers end in a dot. Any other way of writing them is put in as words.
+    let spelled = twice || !lead.is_empty() || (tail ?? ".") != "."
+    let end = tail ?? if lead.is_empty() { "." } else { "" }
+    let out = ""
+    let part: u64 = 0
+    for t in body.split("\u{1}") {
+        if part > 0 && part <= own.len() { let (v, given) = own[part - 1]; if given { out.push(" value=\"$v\"") }; if spelled { out.push(" style=\"list-style-type:${esc("\"${css_words("$lead${odf_number(v, form, twice)}$end")} \"")}\"") } }
+        out.push(t)
+        part += 1
+    }
+    (out, if start is .Some(v) { " start=\"$v\"" } else { "" }, "list-style-type:$kind;")
+}
+
+/// Words inside the quotes of a style.
+priv fn css_words(t: str) -> str { t.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ") }
+
+/// Whether a paragraph ends with a break, whatever it is wrapped in. Such a break draws no line of its own.
+priv fn ends_broken(t: str) -> bool {
+    let at = t.len()
+    loop {
+        let any = false
+        for end in ["</span>", "</strong>", "</em>", "</s>", "</sub>", "</sup>", "</a>"] { if t[0..at].ends_with(end) { at -= end.len(); any = true } }
+        if !any { return t[0..at].ends_with("<br>") }
+    }
+}

@@ -1,9 +1,12 @@
 /// Messages that wait for the running turn: shown under it, edited in the message box, moved, sent now or removed.
 namespace blood_code
 
-/// What the queue needs to know beside its messages. `busy` is the run a request is on its way for: one at a time.
-/// Runs that need a turn of their own, that the server holds back, and that it queued by itself.
-pub struct QueueIn { busy: str, own: Vec<str>, held: Vec<str>, auto: Vec<str>, knows: bool, out: Vec<QOut> }
+/// What the queue needs to know beside its messages. `busy` holds the requests that are on their way, one at a time for each thread, and `skills` the messages
+/// that need a turn of their own and whose turn may be stopped for them. Runs that need a turn of their own, that the server holds back, and that it queued by itself.
+/// A request about the queued message `run` in the thread whose box is `box`. `into` is the turn that ran when it was sent and `turn` the try it was at.
+pub struct QAsk { box: str, thread: str, run: str, into: str, turn: str }
+
+pub struct QueueIn { busy: Vec<QAsk>, skills: Vec<QAsk>, own: Vec<str>, held: Vec<str>, auto: Vec<str>, knows: bool, out: Vec<QOut> }
 
 /// A message that was sent and that the server has not confirmed. `way` is "queue", or "start" and "steer" for one that shows in the conversation;
 /// for those `raw` is the message with what it carries, `agent` the one it goes to and `shots` its pictures by file, as this browser has them.
@@ -15,15 +18,20 @@ const QUEUE_MOST: i64 = 5000
 /// How the first message of the queue can go before its turn: not at all, as a turn of its own, by stopping a compaction, into the turn.
 enum QWay { Shut, Start, Skip, Steer }
 
-pub fn QueueIn.new() -> QueueIn { QueueIn { busy: "", own: [], held: [], auto: [], knows: false, out: [] } }
+pub fn QueueIn.new() -> QueueIn { QueueIn { busy: [], skills: [], own: [], held: [], auto: [], knows: false, out: [] } }
 
 // What is heard
 
-/// The thread is told anew: whatever was on its way has ended one way or the other.
+/// The thread is told anew. What still waits for its answer stays, also for a thread that is opened again meanwhile.
 pub fn App.queue_shot(mut s: App) {
     let out = s.talk.small.queue.out.clone()
+    let skills = s.talk.small.queue.skills.clone()
+    let busy: Vec<QAsk> = []
+    for b in s.talk.small.queue.busy { if s.kit.asks.values().any({ k => k.starts_with("talk:small:queue-") && k.ends_with(":${b.run}") }) { busy.push(b.clone()) } }
     s.talk.small.queue = QueueIn.new()
     s.talk.small.queue.out = out
+    s.talk.small.queue.busy = busy
+    s.talk.small.queue.skills = skills
     s.talk.small.led = []
     s.talk.held = false
 }
@@ -141,9 +149,16 @@ priv fn App.queue_goes(s: App, run: str, stop: bool) -> bool {
     }
 }
 
+/// The run a request of this thread is on its way for.
+pub fn App.queue_busy(s: App) -> str {
+    let box = s.open_box_key()
+    for b in s.talk.small.queue.busy { if b.box == box { return b.run.clone() } }
+    ""
+}
+
 /// The key for the last message is left alone when there is nothing it could edit.
 pub fn App.queue_edits(s: App) -> bool {
-    if s.talk.queue.is_empty() || !s.talk.editing.is_empty() || s.edit_saving() || s.asking() || !s.talk.small.queue.busy.is_empty() { return false }
+    if s.talk.queue.is_empty() || !s.talk.editing.is_empty() || s.edit_saving() || s.asking() || !s.queue_busy().is_empty() { return false }
     !s.queue_guest(s.talk.queue[s.talk.queue.len() - 1].run)
 }
 
@@ -242,7 +257,7 @@ priv fn App.v_queue_tools(s: App, i: u64, guest: bool, key: str, way: QWay) -> s
     let q: view Waiting = s.talk.queue[i]
     let n = s.talk.queue.len()
     if s.talk.editing == q.run { return "<span class=\"px-1 text-foreground\">Editing in the composer</span>${v_button("ghost:xs", "talk-queue-cancel", q.run, "aria-label=\"Cancel editing queued message\"${if s.edit_saving() { " disabled=\"\"" } else { "" }}", "Cancel")}" }
-    let busy = !s.talk.small.queue.busy.is_empty()
+    let busy = !s.queue_busy().is_empty()
     let out = ""
     if n > 1 && s.may_here("orchestration:operate") {
         let up = queue_tip("Move up", queue_tool("talk-queue-up", q.run, "Move up", "chevron-up", busy || i == 0))
@@ -257,9 +272,10 @@ priv fn App.v_queue_tools(s: App, i: u64, guest: bool, key: str, way: QWay) -> s
         if i == 0 && !key.is_empty() { about.push(" (${keys_said(key).replace("↵", "Enter")})"); button = button.replace("Send now", "Send now${queue_caps(key)}") }
         out.push(queue_tip(about, button))
     }
-    let edit = if s.asking() { "Answer the question to edit queued messages" } else { "Edit in the composer" }
-    if !s.asking() && i + 1 == n { let all = s.keys_live("thread.editQueuedMessage", " isMac composerFocus "); if !all.is_empty() { edit.push(" (${keys_said(all[0])})") } }
-    out.push(queue_tip(edit, queue_tool("talk-queue-edit", q.run, "Edit queued message", "pencil", guest || busy || s.edit_saving() || s.asking())))
+    let other = !s.talk.editing.is_empty()
+    let edit = if s.asking() { "Answer the question to edit queued messages" } else if other { "Save or cancel the current edit to edit another message" } else { "Edit in the composer" }
+    if !s.asking() && !other && i + 1 == n { let all = s.keys_live("thread.editQueuedMessage", " isMac composerFocus "); if !all.is_empty() { edit.push(" (${keys_said(all[0])})") } }
+    out.push(queue_tip(edit, queue_tool("talk-queue-edit", q.run, "Edit queued message", "pencil", guest || busy || other || s.asking())))
     out.push(queue_tip("Remove from queue", queue_tool("talk-queue-drop", q.run, "Remove queued message", "x", busy)))
     out
 }
@@ -318,26 +334,68 @@ pub fn App.v_queue(s: App) -> str {
 priv fn App.queue_ask(mut s: App, what: str, run: str, kind: str, more: str) {
     let thread = s.open.clone()
     if !s.host_of(thread).is_empty() { s.command(kind, thread, more); return }
-    s.talk.small.queue.busy = run.clone()
+    let at = s.queue_active()
+    let (into, turn) = if at == std.u64.MAX { ("", "") } else { (s.runs[at].id.clone(), s.led_turn(s.runs[at].id)) }
+    let box = s.open_box_key()
+    s.talk.small.queue.busy.push(QAsk { box, thread: thread.clone(), run: run.clone(), into, turn })
     let _ = s.ask("talk:small:$what:$run", "orchestration.dispatchCommand", "{\"type\":\"$kind\",\"commandId\":\"${s.fresh()}\",\"threadId\":${quote(thread)}$more}")
 }
 
 /// The answer, well or not. A message that could not be removed simply stays.
 pub fn App.queue_ended(mut s: App, what: str, run: str, why: str) {
-    if s.talk.small.queue.busy == run { s.talk.small.queue.busy = "" }
+    s.talk.small.queue.busy.retain { b => b.run != run }
     s.stale.push("queue:")
     if why.is_empty() { return }
     let because = small_why(why, "An error occurred.")
     if what == "queue-send" { s.work_tell("Could not send queued message\n$because", "error") } else if what == "queue-move" { s.work_tell(because, "error") }
 }
 
+/// The server will not put a skill into the running turn. False when that turn is not known, so the refusal is told as any other.
+pub fn App.queue_skill(mut s: App, run: str) -> bool {
+    let of: Option<QAsk> = .None
+    for b in s.talk.small.queue.busy { if b.run == run && !b.turn.is_empty() { of = .Some(b.clone()) } }
+    let .Some(ask) = of else { return false }
+    s.talk.small.queue.busy.retain { b => b.run != run }
+    s.talk.small.queue.skills.retain { b => b.run != run }
+    s.talk.small.queue.skills.push(ask)
+    s.stale.push("queue:")
+    s.work_tell("Skill cannot be steered without a new turn\nThis provider doesn't allow sending skills in a steer.", "info")
+    s.pages.work.said_row = "<div class=\"flex w-full flex-wrap items-center justify-end gap-1.5 pt-1.5\">${v_button("outline:xs", "talk-queue-keep", run, "", "Keep queued")}${v_button("default:xs", "talk-queue-skill", run, "", "Stop turn and send")}</div>"
+    s.dom.tell('J', "workLater", "work-unsaid 12000")
+    s.work_toast()
+    true
+}
+
+/// The reader lets the turn stop for it: only the try that was running when they were asked. The thread may be out of sight by now.
+priv fn App.queue_skill_go(mut s: App, run: str) {
+    let of: Option<QAsk> = .None
+    for b in s.talk.small.queue.skills { if b.run == run { of = .Some(b.clone()) } }
+    let .Some(ask) = of else { return }
+    if s.talk.small.queue.busy.any({ b => b.box == ask.box }) || s.comp.edits.any({ e => e.run == run && thread_box_key(e.env, e.thread) == ask.box }) { return }
+    s.queue_skill_off(run)
+    let more = ",\"queuedRunId\":${quote(run)},\"targetRunId\":${quote(ask.into)},\"restartForSkillAttemptId\":${quote(ask.turn)}"
+    let thread = ask.thread.clone()
+    // Asked once: a second refusal is told as it is.
+    ask.turn = ""
+    s.talk.small.queue.busy.push(move ask)
+    s.stale.push("queue:")
+    let _ = s.ask("talk:small:queue-send:$run", "orchestration.dispatchCommand", "{\"type\":\"queued-message.promote-to-steer\",\"commandId\":\"${s.fresh()}\",\"threadId\":${quote(thread)}$more}")
+}
+
+priv fn App.queue_skill_off(mut s: App, run: str) {
+    s.talk.small.queue.skills.retain { b => b.run != run }
+    if s.pages.work.said_row.contains("data-act=\"talk-queue-skill\" data-id=\"${esc(run)}\"") { s.pages.work.said = ""; s.work_toast() }
+}
+
 pub fn App.queue_event(mut s: App, name: str, id: str, value: str) -> bool {
     if name == "talk-resume" { if s.queue_live_here() { s.resume() }; return true }
     if name == "talk-sent-copy" { s.sent_copy(id); return true }
     if !name.starts_with("talk-queue") { return false }
+    if name == "talk-queue-skill" { s.queue_skill_go(id); return true }
+    if name == "talk-queue-keep" { s.queue_skill_off(id); return true }
     if !s.queue_live_here() { return true }
     s.stale.push("queue:")
-    let free = s.talk.small.queue.busy.is_empty()
+    let free = s.queue_busy().is_empty()
     if name == "talk-queue-next" {
         if free && !s.talk.queue.is_empty() && s.talk.queue[0].run != s.talk.editing { let first = s.talk.queue[0].run.clone(); if s.queue_goes(first, true) { return s.queue_event("talk-queue-now", first, "") } }
         return true

@@ -25,7 +25,7 @@ async function open(want, home) {
 }
 // A new page for the tab: the first one, or one in place of a page that crashed.
 function fill(t, url) {
-  t.view?.remove(); const v = t.view = document.createElement('webview'), c = t.config
+  t.view?.blur(); t.view?.remove(); const v = t.view = document.createElement('webview'), c = t.config
   v.setAttribute('allowpopups', 'true'); v.setAttribute('partition', c.partition); v.setAttribute('webpreferences', c.webPreferences); if (c.preloadUrl) v.setAttribute('preload', c.preloadUrl); v.setAttribute('src', url); v.dataset.previewTab = t.id; if (t.want.driven) v.dataset.previewServerTab = t.want.tab
   let known = 0; t.lost = () => { if (known) { known = 0; again() } }
   const here = () => line(t, async () => { if (t.view !== v) return; const n = v.getWebContentsId(); if (!(n > 0)) return; await bridge.registerWebview(t.id, n); known = n; if (t.want.driven) await bridge.setShown?.(t.id, t.shown) })
@@ -64,7 +64,8 @@ addEventListener('keydown', e => {
   }
 })
 addEventListener('focus', e => { if (e.target instanceof Element && !e.target.matches(GUARD)) tabbing = false }, true)
-function shut(t) { tabs.delete(t.id); clearTimeout(t.wait); t.wrap?.remove(); line(t, () => bridge.closeTab(t.id)) }
+// A page that had the keys gives them back before it goes, or the next page clicked does not get them.
+function shut(t) { tabs.delete(t.id); clearTimeout(t.wait); t.view?.blur(); t.wrap?.remove(); line(t, () => bridge.closeTab(t.id)) }
 const paintOn = (t, w) => { if (w.look !== t.look) { t.look = w.look; line(t, () => bridge.setColorScheme(t.id, w.look)) } if (w.zoom !== t.zoom) { t.zoom = w.zoom; line(t, () => bridge.setZoomFactor(t.id, w.zoom)) } }
 
 const sizeOf = t => { const w = t.want, by = w.by / zoom(); return w.mode === 'fill' ? t.size ?? { w: 1280, h: 800 } : { w: w.w * by, h: w.h * by } }
@@ -141,7 +142,7 @@ addEventListener('keydown', e => {
   if (pull && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); pull = null; app.event('web-pull', 'let', ''); follow(); return }
   const g = e.target.closest?.('[data-web-grip]'); if (g && /^Arrow/.test(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); app.event('web-pull-key', g.dataset.webGrip, e.key + (e.shiftKey ? '+' : '')); return }
   if (!e.target.closest?.('[data-web-find]')) return
-  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); app.event('web-find-end') } else if (e.key === 'Enter' && e.target.matches('input')) { e.preventDefault(); e.stopPropagation(); app.event(e.shiftKey ? 'web-find-last' : 'web-find-next') }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); app.event('web-find-end') } else if (e.key === 'Enter' && e.target.matches('input') && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); e.stopPropagation(); app.event(e.shiftKey ? 'web-find-last' : 'web-find-next') }
 }, true)
 addEventListener('error', e => { const at = e.target?.dataset?.webIcon; if (at) app.event('web-icon-no', at) }, true)
 

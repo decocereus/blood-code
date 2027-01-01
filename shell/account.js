@@ -1,6 +1,6 @@
 // T3 Connect: the sign-in the desktop app already keeps, the machines it opens, and Clerk's own windows.
 // What is shown of it, and in which words, is decided in src/account*.blood.
-import { ask, lender, proof, thumb, wrong } from './link.js'
+import { ask, lender, proof, signedIn, thumb, wrong } from './link.js'
 const late = (p, ms, no) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(no()), ms))]), wait = ms => new Promise(r => setTimeout(r, ms))
 const secure = v => { try { const u = new URL(String(v).trim()); return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash && /^\/+$/.test(u.pathname) ? u.origin : undefined } catch { } }
 // Only the desktop app says where T3 Connect is. Without it there is nothing to sign in to.
@@ -51,7 +51,7 @@ async function load() {
 let who
 function seen({ user }) {
   if (user === undefined) return; const id = user?.id ?? null; if (id === who && state !== 'loading') return
-  const before = who; who = id; state = id ? 'in' : 'out'; held = undefined; tokens.length = 0
+  const before = who; who = id; state = id ? 'in' : 'out'; held = undefined; tokens.length = 0; if (id) signedIn()
   // Tokens for machines belong to the account they were made for.
   if (id && localStorage.getItem('blood:account') !== id) { localStorage.removeItem('blood:relay'); localStorage.setItem('blood:account', id) }
   // Without an answer from Clerk itself nobody was signed out, so only a sign-out seen here takes machines away.

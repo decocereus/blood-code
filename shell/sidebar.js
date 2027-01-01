@@ -2,8 +2,12 @@
 import { extra, within } from './main.js'; import { hash } from './address.js'
 import './faces.js'
 const app = window.bloodCode, PAST = 't3code:thread-search-history:v1', box = () => document.querySelector('[data-input=search]'), soon = {}
-extra['seek-soon'] = v => { const [w, ms] = v.split(' '); clearTimeout(soon[w]); soon[w] = setTimeout(() => app.event('menus-seek-ask', w), +ms) }
-extra['seek-lock'] = v => { const [w, ms] = v.split(' '); setTimeout(() => app.event('menus-seek-lock', w), +ms) }
+extra['seek-soon'] = v => { const [w, ms] = v.split(' '); touched[w] = false; clearTimeout(soon[w]); soon[w] = setTimeout(() => app.event('menus-seek-ask', w), +ms) }
+const locks = {}, touched = {}
+extra['seek-lock'] = v => { const [w, ms] = v.split(' '); clearTimeout(locks[w]); touched[w] = false; locks[w] = setTimeout(() => app.event('menus-seek-lock', w), +ms) }
+// Results the reader points at, presses or scrolls keep their order until something else is typed.
+const touch = e => { const w = e.target.closest?.('#sidebar-thread-search-results') ? 0 : e.target.closest?.('[data-palette-mode=command] [role=listbox]') ? 1 : -1; if (w < 0 || touched[w]) return; touched[w] = true; app.event('menus-seek-lock', String(w), 'touch') }
+for (const k of ['mousemove', 'pointerdown', 'wheel']) document.addEventListener(k, touch, { passive: true, capture: true })
 extra['seek-put'] = v => { const e = box(); if (e) e.value = v }
 extra['seek-leave'] = () => box()?.blur()
 extra['seek-near'] = id => requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({ block: 'nearest' }))
@@ -13,8 +17,12 @@ const kept = localStorage.getItem(PAST); if (kept) app.event('menus-seek-past', 
 // What the results say goes on the box: whether there are any, and which is lit.
 extra['seek-box'] = v => { const e = box(), [list, lit] = v.split(' '), set = (k, v) => v ? e.setAttribute(k, v) : e.removeAttribute(k); if (!e) return; e.setAttribute('aria-expanded', !!list); set('aria-controls', list); set('aria-activedescendant', lit) }
 document.addEventListener('keydown', e => {
-  if (e.target !== box() || e.isComposing || e.keyCode === 229 || e.metaKey || e.ctrlKey || e.altKey) return
-  if (e.key === 'Escape' ? !(e.target.value.trim() || document.querySelector('#sidebar-thread-search-results')) : !['ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) return
+  if (e.target !== box()) return
+  const mods = e.metaKey || e.ctrlKey || e.altKey, full = e.key === 'Escape' && (e.target.value || document.querySelector('#sidebar-thread-search-results'))
+  // Escape in an input method, or with a key held, is not for what lies under the box either.
+  if (e.isComposing || e.keyCode === 229) { if (e.key === 'Escape') e.stopImmediatePropagation(); return }
+  if (full && (mods || e.shiftKey)) return e.stopImmediatePropagation()
+  if (mods || (e.key === 'Escape' ? !full : !['ArrowUp', 'ArrowDown', 'Enter'].includes(e.key))) return
   e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-seek-key', e.key)
 }, true)
 document.addEventListener('focusin', e => { if (e.target === box()) app.event('menus-seek-on') })
@@ -61,12 +69,20 @@ document.addEventListener('dblclick', e => {
   if (title ? e.target.closest('[data-thread-title-chevron]') : !row || (e.target.closest('button,a,input') ?? row) !== row) return
   e.preventDefault(); app.event('menus-rename', title ? '' : row.dataset.id)
 })
-document.addEventListener('keydown', e => { if (e.key !== 'F2' || !e.target.matches?.('[data-slot=sidebar] [data-act=open][data-id]')) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', e.target.dataset.id) }, true)
+const plain = e => !(e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)
+document.addEventListener('keydown', e => { if (e.key !== 'F2' || !plain(e) || !e.target.matches?.('[data-slot=sidebar] [data-act=open][data-id]')) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', e.target.dataset.id) }, true)
 // A click on the row of the open thread puts the focus elsewhere, so F2 as the next key still renames it.
 let ready = ''
 document.addEventListener('pointerdown', () => { ready = '' }, true)
 document.addEventListener('click', e => { const r = e.target.closest?.('[data-slot=sidebar] [data-act=open][data-id]'); ready = r && decodeURIComponent(hash()).endsWith('/' + r.dataset.id) && (e.target.closest('button,a,input,[role=button]') ?? r) === r ? r.dataset.id : '' }, true)
-document.addEventListener('keydown', e => { const id = ready; ready = ''; if (e.key !== 'F2' || !id || e.defaultPrevented) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', id) }, true)
+document.addEventListener('keydown', e => { const id = ready; ready = ''; if (e.key !== 'F2' || !id || e.defaultPrevented || !plain(e)) return; e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-rename', id) }, true)
+// Select All on a row would mark the conversation, and so would the window's own menu beside the rows.
+document.addEventListener('keydown', e => {
+  const mac = /mac|iphone|ipad|ipod/i.test(navigator.platform), list = e.target.closest?.('ul[data-r=list]')
+  if (!list || e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey || e.metaKey !== mac || e.ctrlKey === mac || e.target.closest('input,textarea,[contenteditable]')) return
+  if (e.key.toLowerCase() === 'a' || (e.code === 'KeyA' && /[^\x00-\x7f]/.test(e.key))) e.preventDefault()
+})
+document.addEventListener('contextmenu', e => { if (e.target.closest?.('ul[data-r=list] :is([data-k^="shelf:"],[data-drag-mark])')) e.preventDefault() })
 // The list's ends fade as soon as it is longer than its place, not only once it moves.
 const sized = new ResizeObserver(all => { for (const e of all) e.target.closest('[data-slot=scroll-area-viewport]')?.dispatchEvent(new Event('scroll', { bubbles: false })) })
 const size = () => { const v = document.querySelector('ul[data-r=list]')?.closest('[data-slot=scroll-area-viewport]'); if (!v) return false; for (const e of [v, v.querySelector('ul[data-r=list]')]) sized.observe(e); return true }

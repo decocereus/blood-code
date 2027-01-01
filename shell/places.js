@@ -15,6 +15,25 @@ export async function places() {
   for (const m of out.values()) { for (const r of m.routes) { r.used = r.id === used.get(m.id); r.refused = refused.has(m.id + '\n' + r.id) } }
   return [...out.values()]
 }
+// A name keeps whole signs when it gets too long: what is around the edit stays, and as much of what was put in as fits. What an input method writes is only measured once it is done.
+const MOST = 64, signs = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const cutSigns = (t, most) => { if (t.length <= most) return t; let end = 0; for (const { index, segment } of signs.segment(t)) { if (index + segment.length > most) break; end = index + segment.length } return t.slice(0, end) }
+/** What a name field takes of an edit from `text` to `next`, of which `after` units follow the caret. */
+export const nameEdit = (text, next, after) => {
+  const long = next.trim().length; if (long <= MOST || long <= text.trim().length) return next
+  const added = next.length - text.length; let end = text.length; while (end > 0 && text[end - 1] === next[end - 1 + added]) end--
+  end = Math.max(end, text.length - after); while (cutSigns(text, end).length !== end) end++
+  let start = 0; while (start < end && text[start] === next[start]) start++; start = cutSigns(text, start).length
+  const rest = text.slice(end), kept = cutSigns(next.slice(0, next.length - rest.length), next.length - next.trimStart().length + MOST - rest.trimEnd().length)
+  return (kept.length > start ? kept : text.slice(0, start)) + rest
+}
+let named = '', writing = null
+const nameBox = e => e.target?.dataset?.k === 'in:place-name'
+document.addEventListener('focusin', e => { if (nameBox(e)) { named = e.target.value; writing = null } }, true)
+document.addEventListener('compositionstart', e => { if (nameBox(e)) writing = e.target.value }, true)
+const fitName = (box, was) => { const next = box.value, after = next.length - (box.selectionEnd ?? next.length), fit = nameEdit(was, next, after); if (fit !== next) { box.value = fit; const at = Math.max(0, fit.length - after); box.setSelectionRange(at, at) } named = box.value; return fit !== next }
+document.addEventListener('input', e => { if (nameBox(e) && writing === null) fitName(e.target, named) }, true)
+document.addEventListener('compositionend', e => { if (!nameBox(e)) return; const was = writing ?? named; writing = null; if (fitName(e.target, was)) e.target.dispatchEvent(new InputEvent('input', { bubbles: true })) }, true)
 const normUrl = (raw, ok) => {
   try {
     const u = new URL(raw)

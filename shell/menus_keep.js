@@ -5,7 +5,7 @@ let base; const store = async mode => { base ??= (() => { const r = indexedDB.op
 /** Puts a file away under its key, or gives the one that lies there. */
 export const stow = async (key, file) => { try { if (file) { await done((await store('readwrite')).put(file, key)); app.event('menus-unkept', key, 'ok'); return undefined } return await done((await store('readonly')).get(key)) } catch { if (file) app.event('menus-unkept', key, 'bad'); return undefined } }
 export const drop = async keys => { if (!keys.length) return; try { const s = await store('readwrite'); for (const k of keys) s.delete(k) } catch { } }
-let next, soon; const write = () => { clearTimeout(soon); soon = 0; if (next === undefined) return; try { next ? localStorage.setItem(KEY, next) : localStorage.removeItem(KEY) } catch { } next = undefined }
+let next, soon, failing = false; const kept = ok => { if (!ok && !failing) app.event('menus-unsaved'); failing = !ok }, write = () => { clearTimeout(soon); soon = 0; if (next === undefined) return; try { next ? localStorage.setItem(KEY, next) : localStorage.removeItem(KEY); kept(true) } catch { return kept(false) } next = undefined } // told once for a run of failures
 extra.keep = v => { if (popped) return main.say('pop-kept', popKey, v); if (alone) return; next = v; soon ||= setTimeout(write, 300) }
 addEventListener('pagehide', write)
 if (!alone) queueMicrotask(async () => { const was = localStorage.getItem(KEY) ?? ''; app.event('menus-keep', '', was); try { const s = await store('readwrite'); for (const k of await done(s.getAllKeys())) if (!was.includes(k)) s.delete(k) } catch { } })

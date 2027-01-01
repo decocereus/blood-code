@@ -208,7 +208,7 @@ document.addEventListener('input', e => { const id = bar(e); if (id) { e.stopImm
 document.addEventListener('keydown', e => {
   const box = e.target.closest?.('[data-term-bar]'), id = box?.dataset.termBar; if (!id || e.isComposing) return
   const say = a => { e.preventDefault(); e.stopImmediatePropagation(); app.event(a, id) }
-  if (e.key === 'Escape') say('panel-term-shut'); else if (e.key === 'Enter' && e.target.localName === 'input') say(e.shiftKey ? 'panel-term-back' : 'panel-term-ahead'); else if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') say('panel-term-seek')
+  if (e.key === 'Escape') say('panel-term-shut'); else if (e.key === 'Enter' && e.target.localName === 'input') { if (!e.metaKey && !e.ctrlKey && !e.altKey) say(e.shiftKey ? 'panel-term-back' : 'panel-term-ahead') } else if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') say('panel-term-seek')
 }, true)
 Object.assign(extra, {
   'panel-term-bar': id => requestAnimationFrame(() => { const n = find(`[data-term-bar="${id}"] input`); n?.focus(); n?.select() }),

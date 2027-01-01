@@ -83,6 +83,9 @@ pub fn look_why(code: str) -> str {
         "database-too-many-tables" => "Database previews are limited to 100 tables.",
         "text-binary" => "This file contains binary data.",
         "xml-invalid" => "This document contains invalid or unsupported XML.",
+        "xml-too-deep" => "This document is nested too deeply to preview.",
+        "xml-too-much-content" => "This document has too much content to preview.",
+        "rendered-too-large" => "The rendered document is too large to preview.",
         "odf-no-content" => "This OpenDocument file has no readable content.",
         "ods-sheet-count" => "This workbook has no sheets or too many sheets to preview.",
         "odf-page-count" => "This document has no pages or too many pages to preview.",
@@ -168,24 +171,84 @@ priv fn refused_why(raw: str) -> str { let e = inner_error(raw); let why = field
 
 // Tables in text
 
-/// Which sign parts the columns: a tab, or whichever of comma, semicolon and tab the first lines hold most evenly.
+/// Which sign parts the columns: a tab where the first line has most of those, and else a comma or a semicolon.
 pub fn table_sign(path: str, t: str) -> str {
     if lang_of(path) == "tsv" { return "\t" }
-    let best = ","
-    let most: i64 = 0
-    for sign in [",", ";", "\t"] {
-        let n: i64 = 0
-        let quoted = false
-        for i in 0..t.len() {
-            let c = t.byte(i)
-            if c == '"' { quoted = !quoted }
-            if quoted { continue }
-            if c == '\n' { break }
-            if c == sign.byte(0) { n += 1 }
-        }
-        if n > most { most = n; best = sign.clone() }
+    let (commas_, semis, tabs, quoted): (i64, i64, i64, bool) = (0, 0, 0, false)
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == '\n' { break }
+        if c == ',' { commas_ += 1 } else if c == ';' { semis += 1 } else if c == '\t' { tabs += 1 }
     }
-    best
+    if tabs > commas_ && tabs > semis { return "\t" }
+    csv_sign(t)
+}
+
+/// Where a table begins: behind the mark of its encoding and empty lines.
+priv fn csv_start(t: str) -> u64 {
+    let at: u64 = if t.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while at < t.len() && (t.byte(at) == '\n' || t.byte(at) == '\r') { at += 1 }
+    at
+}
+
+priv struct CsvLine { commas: i64, semis: i64, decimal: i64, any: bool }
+
+/// Comma or semicolon. Every line is held against the first; where both counts stay the same, a quoted cell breaks the tie.
+priv fn csv_sign(t: str) -> str {
+    let n = t.len()
+    let at = csv_start(t)
+    for head in ["sep=;", "\"sep=;\""] { let e = at + head.len(); if e < n && lower(some_of(t, at, e)) == head && (t.byte(e) == '\n' || t.byte(e) == '\r') { return ";" } }
+    let (top, line) = (CsvLine { commas: 0, semis: 0, decimal: 0, any: false }, CsvLine { commas: 0, semis: 0, decimal: 0, any: false })
+    let (head, more, shut, open) = (true, false, false, false)
+    // What stood before this sign in the line, and the sign that a quoted cell was found to have beside it.
+    let (before, proof) = ("", "")
+    // 1 in a number, 2 behind its comma, 3 in the digits after that.
+    let digits: i64 = 0
+    loop {
+        if at >= n || (!open && (t.byte(at) == '\n' || t.byte(at) == '\r')) {
+            if at >= n && open { break }
+            if shut && !before.is_empty() && proof.is_empty() { proof = before.clone() }
+            let was = std.mem.replace(mut line, CsvLine { commas: 0, semis: 0, decimal: 0, any: false })
+            shut = false
+            before = ""
+            digits = 0
+            if was.any && head {
+                head = false
+                if was.semis == 0 { return "," }
+                top = was
+            } else if was.any {
+                more = true
+                // A title line can hold semicolons over a table of commas, but then those commas stand outside numbers.
+                if was.semis != top.semis { return if top.commas == 0 && was.semis > 0 && was.commas == was.decimal { ";" } else { "," } }
+                if top.commas == 0 || was.commas != top.commas { return ";" }
+            }
+            if at >= n { break }
+            at += 1
+            continue
+        }
+        let c = t.byte(at)
+        if open {
+            line.any = true
+            at = t.find_from("\"", at) ?? n
+            if at < n { at += 1; open = false; shut = true }
+            continue
+        }
+        if shut {
+            if c == '"' { open = true; shut = false; at += 1; continue }
+            shut = false
+            if before.is_empty() && (c == ',' || c == ';') { return if c == ',' { "," } else { ";" } }
+            if !before.is_empty() && c == before.byte(0) && proof.is_empty() { proof = before.clone() }
+        }
+        let first = !line.any
+        line.any = true
+        if c >= '0' && c <= '9' { if digits == 2 { line.decimal += 1; digits = 3 } else if digits == 0 { digits = 1 } } else { digits = if c == ',' && digits == 1 { 2 } else { 0 } }
+        at += 1
+        if c == '"' && (first || !before.is_empty()) { open = true; continue }
+        if c == ',' { line.commas += 1; before = "," } else if c == ';' { line.semis += 1; before = ";" } else { before = "" }
+    }
+    if !proof.is_empty() { proof } else if !more && !head && top.semis > top.commas { ";" } else { "," }
 }
 
 /// The rows of a table written as text, at most `limit` of them, and how many there are.
@@ -193,7 +256,7 @@ pub fn read_table(t: str, sign: str, limit: u64) -> (Vec<Vec<str>>, u64) {
     let out: Vec<Vec<str>> = []
     let n = t.len()
     let mark = sign.byte(0)
-    let at: u64 = if t.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let at = csv_start(t)
     let count: u64 = 0
     let row: Vec<str> = []
     while at < n {
@@ -231,11 +294,11 @@ pub fn column_name(n: u64) -> str {
 
 // XML
 
-/// Goes through XML piece by piece. Names come without their prefix. An empty tag opens and then closes.
-pub struct Xml { src: str, at: u64, name: str, kind: XmlBit, head: str, text: str, shut: bool }
+/// Goes through XML piece by piece. Names come without their prefix, which is in `pre`. An empty tag opens and then closes.
+pub struct Xml { src: str, at: u64, name: str, pre: str, kind: XmlBit, head: str, text: str, shut: bool }
 pub enum XmlBit { None, Open, Close, Text }
 
-pub fn Xml.of(src: str) -> Xml { Xml { src: src.clone(), at: 0, name: "", kind: .None, head: "", text: "", shut: false } }
+pub fn Xml.of(src: str) -> Xml { Xml { src: src.clone(), at: 0, name: "", pre: "", kind: .None, head: "", text: "", shut: false } }
 
 priv fn look_bare(name: str) -> str { let c = name.find(":") ?? std.u64.MAX; let t: str = name[c.wrapping_add(1)..name.len()].clone(); t }
 
@@ -267,6 +330,7 @@ pub fn Xml.next(mut x: Xml) -> bool {
         while stop < end && x.src.byte(stop) > 32u8 && x.src.byte(stop) != '/' { stop += 1 }
         let tag: str = x.src[from..stop].clone()
         x.name = look_bare(tag)
+        x.pre = if x.name.len() < tag.len() { tag[0..tag.len() - x.name.len() - 1].clone() } else { "" } // cut: the name is what stands behind the last colon, and that is one byte
         x.shut = x.src.byte(end - 1) == '/'
         let to = if x.shut { end - 1 } else { end }
         x.head = if stop < to { x.src[stop..to].clone() } else { "" }
@@ -278,16 +342,19 @@ pub fn Xml.next(mut x: Xml) -> bool {
 }
 
 /// An attribute of the tag just opened, by its name without prefix. `r:id` asks for exactly that.
-pub fn Xml.of_tag(x: Xml, name: str) -> str {
+pub fn Xml.of_tag(x: Xml, name: str) -> str { xml_attr(x.head, name) ?? "" }
+
+/// The same from the attributes as they are written, and whether it is there at all.
+pub fn xml_attr(head: str, name: str) -> Option<str> {
     let at: u64 = 0
     loop {
-        let i = x.head.find_from("$name=", at) ?? return ""
+        let i = head.find_from("$name=", at) ?? return .None
         let k = i + name.len() + 1
         at = k
-        if k >= x.head.len() || (x.head.byte(k) != '"' && x.head.byte(k) != 39u8) { continue }
-        if i > 0 { let c = x.head.byte(i - 1); if c > 32u8 && (c != ':' || name.contains(":")) { continue } }
-        let end = x.head.find_from(if x.head.byte(k) == '"' { "\"" } else { "'" }, k + 1) ?? return ""
-        return unescape(x.head[k + 1..end].clone())
+        if k >= head.len() || (head.byte(k) != '"' && head.byte(k) != 39u8) { continue }
+        if i > 0 { let c = head.byte(i - 1); if c > 32u8 && (c != ':' || name.contains(":")) { continue } }
+        let end = head.find_from(if head.byte(k) == '"' { "\"" } else { "'" }, k + 1) ?? return .None
+        return .Some(unescape(head[k + 1..end].clone()))
     }
 }
 

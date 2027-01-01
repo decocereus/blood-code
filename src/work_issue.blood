@@ -25,19 +25,29 @@ pub struct TicketDetail {
     writable: bool, capabilities: TicketPowers, viewerPermissions: TicketRights, states: Vec<TicketState>, body: str, reactions: Option<Vec<React>>, comments: Vec<TicketWord>, commentAudiences: Option<bool>, commentsCursor: Option<str>, commentsUnavailable: Option<bool>, events: Vec<TicketEvent>, linkedPullRequests: Vec<TicketPull>
 }
 
+/// The title or the description while it is edited, each for itself. `turn` counts its openings, so one that is opened during a save stays open;
+/// `sent` is the opening that is being saved.
+pub struct CaseField { on: bool, draft: str, turn: i64, sent: i64, saving: bool }
+
+pub fn CaseField.new() -> CaseField { CaseField { on: false, draft: "", turn: 0, sent: 0, saving: false } }
+
+priv fn CaseField.start(mut f: CaseField, text: str) { f.on = true; f.turn += 1; f.draft = text.clone() }
+
+/// What was typed stays. A field nobody typed in shows the news.
+priv fn CaseField.news(mut f: CaseField, had: str, now: str) { if f.draft == had { f.draft = now.clone() } }
+
 /// The issue in front.
 pub struct Case {
     id: str, project: str, tracker: str, host: str, scope: str, key: str
     row: Option<Ticket>, d: Option<TicketDetail>, error: str, busy: bool
     older: Vec<TicketWord>, cursor: str, loading: bool, linked: Vec<(str, str, bool)>, linked_known: bool, linked_bad: bool
-    /// `turn` counts the openings of a field, so one that is opened during a save stays open. `sent` is the opening that is being saved.
-    edit: str, turn: i64, sent: i64, draft: str, preview: bool, comment: str, audience: str, doing: str, flipped: Vec<str>
+    title: CaseField, body: CaseField, preview: bool, comment: str, audience: str, doing: str, flipped: Vec<str>
     tags: Vec<Tag>, people: Vec<Assignable>, picked: Vec<str>, asked: bool
     /// When the options were read, whether there are more, whether the tracker searches past them, why they could not be read, searches, and the set that went out last.
     options_at: i64, options_more: bool, options_bad: str, seeks_on: bool, seeks: Vec<Seek>, written: str
 }
 
-pub fn Case.new() -> Case { Case { id: "", project: "", tracker: "", host: "", scope: "", key: "", row: .None, d: .None, error: "", busy: false, older: [], cursor: "", loading: false, linked: [], linked_known: false, linked_bad: false, edit: "", turn: 0, sent: 0, draft: "", preview: false, comment: "", audience: "internal", doing: "", flipped: [], tags: [], people: [], picked: [], asked: false, options_at: 0, options_more: false, options_bad: "", seeks_on: false, seeks: [], written: "" } }
+pub fn Case.new() -> Case { Case { id: "", project: "", tracker: "", host: "", scope: "", key: "", row: .None, d: .None, error: "", busy: false, older: [], cursor: "", loading: false, linked: [], linked_known: false, linked_bad: false, title: CaseField.new(), body: CaseField.new(), preview: false, comment: "", audience: "internal", doing: "", flipped: [], tags: [], people: [], picked: [], asked: false, options_at: 0, options_more: false, options_bad: "", seeks_on: false, seeks: [], written: "" } }
 
 /// The fields that name it in every request.
 pub fn Case.where(c: Case) -> str { "\"projectId\":${quote(c.project)},\"tracker\":${quote(c.tracker)},\"host\":${quote(c.host)},\"scope\":${quote(c.scope)},\"key\":${quote(c.key)}" }
@@ -73,7 +83,8 @@ pub fn App.case_open(mut s: App, id: str, project: str) {
 pub fn App.case_park(mut s: App) {
     if s.pages.work.case.id.is_empty() { return }
     let was = s.pages.work.case.clone()
-    was.edit = ""
+    was.title.on = false
+    was.body.on = false
     // What is read for it while it is parked is dropped, so it does not wait for that. A change on its way does end: `case_past`.
     was.loading = false
     if was.asked { was.asked = false; was.options_at = 0 }
@@ -116,8 +127,7 @@ pub fn App.case_answer(mut s: App, kind: str, v: std.json.Cursor) fails { std.js
     match what[0..cut] {
         "detail" => {
             let d = std.json.decode<TicketDetail>(raw)?
-            // What was typed stays. A field nobody typed in shows the news.
-            if s.pages.work.case.d is .Some(had) { let field = s.pages.work.case.edit.clone(); if s.pages.work.case.draft == (if field == "title" { had.title.clone() } else { had.body.clone() }) { s.pages.work.case.draft = if field == "title" { d.title.clone() } else { d.body.clone() } } }
+            if s.pages.work.case.d is .Some(had) { s.pages.work.case.title.news(had.title, d.title); s.pages.work.case.body.news(had.body, d.body) }
             let seat = s.seat_of(d.projectId); s.summary_sync(seat, d.clone()); s.pages.work.case.cursor = d.commentsCursor.clone() ?? ""; s.pages.work.case.older = []; s.pages.work.case.d = .Some(d); s.pages.work.case.written = ""; if s.kit.layer != "menu:work-i-labels" && s.kit.layer != "menu:work-i-people" { s.pages.work.case.picked = [] }; s.pages.work.case.error = ""; s.pages.work.case.busy = false
         },
         "linked" => {
@@ -158,9 +168,10 @@ priv fn case_woe(what: str) -> str { match what { "comment" => "The comment coul
 
 /// The same for one that is not in front any more: its field is free again, and what was posted is not left standing in it.
 priv fn App.case_past(mut s: App, id: str, what: str, why: str) {
-    if !one_of("comment state text labels people react", what) { return }
+    if !one_of("comment state title body labels people react", what) { return }
     for c in mut s.pages.work.cases {
         if c.id != id { continue }
+        if what == "title" { c.title.saving = false } else if what == "body" { c.body.saving = false }
         if what == c.doing { c.doing = ""; if why.is_empty() && what == "comment" { c.comment = "" } }
         if !why.is_empty() && (what == "labels" || what == "people") { c.written = ""; c.picked = [] }
     }
@@ -169,7 +180,7 @@ priv fn App.case_past(mut s: App, id: str, what: str, why: str) {
 
 /// Something sent for this issue came back: `why` is empty when it worked.
 pub fn App.case_done(mut s: App, what: str, why: str) {
-    s.pages.work.case.doing = ""
+    if what == "title" { s.pages.work.case.title.saving = false } else if what == "body" { s.pages.work.case.body.saving = false } else if what == s.pages.work.case.doing { s.pages.work.case.doing = "" }
     if !why.is_empty() {
         let title = case_woe(what)
         if what == "labels" || what == "people" { s.pages.work.case.written = ""; if s.kit.layer != "menu:work-i-labels" && s.kit.layer != "menu:work-i-people" { s.pages.work.case.picked = [] } }
@@ -177,7 +188,9 @@ pub fn App.case_done(mut s: App, what: str, why: str) {
         return
     }
     if what == "comment" { s.pages.work.case.comment = ""; s.dom.tell('J', "workValue", "{\"input\":\"work-i-comment\",\"value\":\"\"}") }
-    if what == "text" && s.pages.work.case.turn == s.pages.work.case.sent { if s.pages.work.case.edit == "title" { s.dom.tell('J', "workFocus", "[data-act=work-i-edit][data-id=title]") }; s.pages.work.case.edit = "" }
+    if what == "body" && s.pages.work.case.body.turn == s.pages.work.case.body.sent { s.pages.work.case.body.on = false }
+    // The keyboard goes back to the pencil, but not away from where the reader went meanwhile.
+    if what == "title" && s.pages.work.case.title.turn == s.pages.work.case.title.sent { s.pages.work.case.title.on = false; s.dom.tell('J', "workBack", "[data-act=work-i-edit][data-id=title]") }
     s.case_ask(false)
     if what != "react" { s.tickets_reload() }
 }
@@ -185,8 +198,12 @@ pub fn App.case_done(mut s: App, what: str, why: str) {
 pub fn App.case_send(mut s: App, what: str, method: str, more: str) {
     let id = s.pages.work.case.id.clone()
     let at = s.pages.work.case.where()
-    if what != "react" && what != "labels" && what != "people" { s.pages.work.case.doing = what.clone() }
-    if what == "text" { s.pages.work.case.sent = s.pages.work.case.turn }
+    match what {
+        "title" => { s.pages.work.case.title.saving = true; s.pages.work.case.title.sent = s.pages.work.case.title.turn },
+        "body" => { s.pages.work.case.body.saving = true; s.pages.work.case.body.sent = s.pages.work.case.body.turn },
+        "react" | "labels" | "people" => {},
+        _ => { s.pages.work.case.doing = what.clone() },
+    }
     s.lane_send("work:case:$what:$id", method, "{$at$more}")
 }
 
@@ -261,16 +278,23 @@ pub fn App.case_event(mut s: App, name: str, id: str, value: str) -> bool {
     match name {
         "work-issue" => { if s.pages.work.case.id != id { s.case_open(id, "") }; s.close_layer() },
         "work-i-again" => s.case_ask(false),
-        "work-i-edit" => { s.pages.work.case.edit = id.clone(); s.pages.work.case.turn += 1; s.pages.work.case.preview = false; if s.pages.work.case.d is .Some(d) { s.pages.work.case.draft = if id == "title" { d.title.clone() } else { d.body.clone() } } },
-        "work-i-text" => { s.pages.work.case.draft = value.clone() },
-        "work-i-look" => { s.pages.work.case.preview = id == "preview" },
-        "work-i-off" => { s.dom.tell('J', "workFocus", "[data-act=work-i-edit][data-id=${s.pages.work.case.edit}]"); s.pages.work.case.edit = "" },
+        "work-i-edit" => { if s.pages.work.case.d is .Some(d) { if id == "title" { s.pages.work.case.title.start(d.title) } else { s.pages.work.case.preview = false; s.pages.work.case.body.start(d.body) } } },
+        "work-i-text" => { s.pages.work.case.body.draft = value.clone() },
+        "work-i-title" => { s.pages.work.case.title.draft = value.clone() },
+        "work-i-look" => { s.pages.work.case.preview = id == "preview"; if id == "write" { s.dom.tell('J', "workCaret", "[data-input=work-i-text]") } },
+        "work-i-off" => s.case_off("body"),
+        "work-i-title-off" => s.case_off("title"),
         "work-i-save" => {
             let .Some(d) = s.pages.work.case.d else { return true }
-            let t = s.pages.work.case.draft.clone()
-            if s.pages.work.case.edit == "title" { let one = t.trim().clone(); if one.is_empty() || one == d.title { s.pages.work.case.edit = "" } else { s.case_send("text", "issues.update", ",\"title\":${quote(one)}") } }
-            else if t == d.body { s.pages.work.case.edit = "" }
-            else { s.case_send("text", "issues.update", ",\"body\":${quote(t)}") }
+            if !s.pages.work.case.body.on || s.pages.work.case.body.saving { return true }
+            let t = s.pages.work.case.body.draft.clone()
+            if t == d.body { s.case_off("body") } else { s.case_send("body", "issues.update", ",\"body\":${quote(t)}") }
+        },
+        "work-i-title-save" => {
+            let .Some(d) = s.pages.work.case.d else { return true }
+            if !s.pages.work.case.title.on || s.pages.work.case.title.saving { return true }
+            let t = s.pages.work.case.title.draft.trim().clone()
+            if t.is_empty() || t == d.title { s.case_off("title") } else { s.case_send("title", "issues.update", ",\"title\":${quote(t)}") }
         },
         "work-i-comment" => { s.pages.work.case.comment = value.clone() },
         "work-i-audience" => { s.pages.work.case.audience = id.clone(); s.close_layer() },
@@ -296,6 +320,12 @@ pub fn App.case_event(mut s: App, name: str, id: str, value: str) -> bool {
         _ => { return false },
     }
     true
+}
+
+/// Leaves one field of the issue as it was. The keyboard goes back to its pencil.
+priv fn App.case_off(mut s: App, field: str) {
+    if field == "title" { if s.pages.work.case.title.saving { return }; s.pages.work.case.title.on = false } else { if s.pages.work.case.body.saving { return }; s.pages.work.case.body.on = false }
+    s.dom.tell('J', "workFocus", "[data-act=work-i-edit][data-id=$field]")
 }
 
 pub fn App.case_options(mut s: App, layer: str) {
@@ -354,19 +384,31 @@ pub fn ticket_says(e: TicketEvent) -> str {
 
 const QUIET: str = "cursor-pointer underline-offset-2 hover:underline text-muted-foreground hover:text-foreground"
 
+priv fn v_bar(size: str) -> str { "<span aria-hidden=\"true\" class=\"block rounded bg-muted-foreground/15 $size\"></span>" }
+
+/// What a row of the list knows of an issue, until the issue itself comes.
+pub fn v_case_ghost(r: Ticket, now: i64) -> str {
+    let (mark, tone, state) = r.state.look()
+    let bits = "<span>opened ${w_time(r.createdAt, now)}</span>${if r.closedAt is .Some(t) { "$W_DOT<span>closed ${w_time(t, now)}</span>" } else { "" }}"
+    let tags = if r.labels.is_empty() { "<span>none</span>" } else { let t = ""; for x in r.labels { t.push(x.chip(p_work_c_label(), "")) }; t }
+    let people = if r.assignees.is_empty() { "<span>none</span>" } else { let t = ""; for a in r.assignees { t.push(w_person(a.login)) }; t }
+    let line = "<div class=\"flex items-start gap-2\">${v_bar("size-5 shrink-0 rounded-full")}<div class=\"flex-1 space-y-1.5\">${v_bar("h-3 w-1/3")}${v_bar("h-3 w-full")}${v_bar("h-3 w-3/4")}</div></div>"
+    "<div role=\"status\" aria-label=\"Loading issue\" class=\"scrollbar-gutter-both flex h-full min-h-0 flex-col gap-4 overflow-hidden px-4 pt-3 pb-4\"><div class=\"flex min-h-7 min-w-0 items-center sm:min-h-6 gap-2\">${named_icon(mark, "size-4 shrink-0 $tone", state)}<span class=\"shrink-0 font-mono text-xs text-muted-foreground\">${esc(r.displayKey)}</span><span class=\"min-w-0 flex-1 truncate text-xs text-muted-foreground\">${w_forge(r.tracker, "mr-1 inline size-3 align-[-2px]")}${esc(r.scope)}</span>${w_link(p_work_c_ghost_icon(), "work-open-url", r.url, r.url, "Open on ${forge_name(r.tracker)}", "", w_icon("external-link", "size-3.5"))}</div><h2 class=\"pr-7 text-base font-semibold leading-snug\" dir=\"ltr\">${esc(r.title)}</h2><span class=\"flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground\">${w_person(r.login())}$W_DOT$bits</span><div class=\"flex min-h-6 flex-wrap items-center gap-1.5 text-xs text-muted-foreground\"><span class=\"shrink-0\">Labels</span>$tags</div><div class=\"flex min-h-6 flex-wrap items-center gap-1.5 text-xs text-muted-foreground\"><span class=\"shrink-0\">Assignees</span>$people</div><div class=\"flex flex-col gap-4 motion-safe:animate-skeleton\"><div class=\"flex flex-col gap-2.5 rounded-lg border border-border/60 p-3\">${v_bar("h-3 w-20")}${v_bar("h-3.5 w-full")}${v_bar("h-3.5 w-5/6")}${v_bar("h-3.5 w-2/3")}${v_bar("h-3.5 w-3/4")}</div>${v_bar("h-3 w-16")}$line$line</div></div>"
+}
+
 pub fn App.v_case(s: App, beside: bool) -> str {
     let c: view Case = s.pages.work.case
     let l = s.kit.layer.clone()
     let .Some(d) = c.d else {
         if !c.error.is_empty() { return w_failed("Could not load this issue", c.error, "work-i-again", c.busy, "circle-dot") }
-        let title = if c.row is .Some(r) { "<h2 class=\"mb-3 text-base font-semibold leading-snug\" dir=\"ltr\">${esc(r.title)}</h2>" } else { "" }
-        return "<div class=\"h-full overflow-y-auto px-4 py-4\">$title${w_ghost(5, "")}</div>"
+        if c.row is .Some(r) { return v_case_ghost(r, s.now) }
+        return "<div class=\"h-full overflow-y-auto px-4 py-4\">${w_ghost(5, "")}</div>"
     }
     let h = std.bytes.Bytes.with_capacity(65536)
     let (mark, tone, state) = d.state.look()
     let name = forge_name(d.tracker)
     let edits = d.writable && d.capabilities.edit && d.viewerPermissions.edit
-    h.push_str("<div class=\"relative flex h-full min-h-0 flex-col bg-background\"><div class=\"min-h-0 flex-1 overflow-y-auto${if d.capabilities.comment { " pb-32" } else { "" }}\" data-k=\"scroll\"><div class=\"px-4 pb-1\"><div class=\"flex min-h-7 min-w-0 items-center sm:min-h-6 h-7 gap-1 text-sm sm:text-xs\"><span class=\"min-w-0 truncate font-medium text-muted-foreground\">${esc(d.scope)}</span><button type=\"button\" data-act=\"work-open-url\" data-id=\"${esc(d.url)}\" class=\"inline-flex cursor-pointer items-center gap-0.5 underline-offset-2 hover:underline shrink-0 font-medium $tone\" aria-label=\"Open ${esc(d.displayKey)} on $name\">${esc(d.displayKey)}${w_icon("external-link", "size-2.5")}</button><span class=\"flex-1\"></span>")
+    h.push_str("<div class=\"relative flex h-full min-h-0 flex-col bg-background\"><div class=\"min-h-0 flex-1 scroll-pt-10 overflow-y-auto${if d.capabilities.comment { " pb-32" } else { "" }}\" data-k=\"scroll\"><div class=\"px-4 pb-1\"><div class=\"flex min-h-7 min-w-0 items-center sm:min-h-6 h-7 gap-1 text-sm sm:text-xs\"><span class=\"min-w-0 truncate font-medium text-muted-foreground\">${esc(d.scope)}</span><button type=\"button\" data-act=\"work-open-url\" data-id=\"${esc(d.url)}\" class=\"inline-flex cursor-pointer items-center gap-0.5 underline-offset-2 hover:underline shrink-0 font-medium $tone\" aria-label=\"Open ${esc(d.displayKey)} on $name\">${esc(d.displayKey)}${w_icon("external-link", "size-2.5")}</button><span class=\"flex-1\"></span>")
     let here = "${w_icon(mark, "size-3.5 shrink-0 $tone")}${esc(state)}"
     let moves = d.writable && d.viewerPermissions.setState && d.states.len() > 1
     h.push_str(if moves { w_btn(p_work_c_outline_sm(), "menu-work-i-state", "", "Issue state, $state", "${opened(l == "menu:work-i-state")}${if c.doing == "state" { " disabled" } else { "" }}", "$here${w_icon("chevron-down", "size-3")}") } else { "<span class=\"flex shrink-0 items-center gap-1 font-medium\">$here</span>" })
@@ -375,18 +417,20 @@ pub fn App.v_case(s: App, beside: bool) -> str {
     h.push_str(w_btn(p_work_c_ghost_icon(), "work-i-again", "", "Refresh issue", if c.busy { "disabled" } else { "" }, w_icon("refresh-cw", if c.busy { "size-3.5 animate-spin" } else { "size-3.5" })))
     h.push_str("</div>")
     if !c.error.is_empty() { h.push_str("<div class=\"mt-2 rounded-lg border border-destructive/32 bg-destructive/4 px-3 py-2 text-xs\"><p class=\"font-medium\">Could not refresh this issue</p><p class=\"text-muted-foreground\">${esc(c.error)}</p></div>") }
-    if c.edit == "title" { h.push_str("<form class=\"mt-1 flex items-center gap-2\" data-submit=\"work-i-save\"><span class=\"${p_work_c_line_sm()}\" data-size=\"default\" data-slot=\"input-control\"><input data-slot=\"input\" dir=\"ltr\" aria-label=\"Issue title\" data-input=\"work-i-text\" data-work-focus=\"\" class=\"h-8.5 w-full min-w-0 rounded-[inherit] px-[calc(--spacing(3)-1px)] leading-8.5 outline-none placeholder:text-placeholder sm:h-7.5 sm:leading-7.5\" value=\"${esc(d.title)}\"${if c.doing == "text" { " disabled" } else { "" }}></span>${w_btn(p_work_c_i_save(), "work-i-save", "", "", if c.doing == "text" { "disabled" } else { "" }, "Save")}${w_btn(p_work_c_outline_small(), "work-i-off", "", "", if c.doing == "text" { "disabled" } else { "" }, "Cancel")}</form>") }
+    if c.title.on { h.push_str("<form class=\"mt-1 flex items-center gap-2\" data-submit=\"work-i-title-save\"><span class=\"${p_work_c_line_sm()}\" data-size=\"default\" data-slot=\"input-control\"><input data-slot=\"input\" dir=\"ltr\" aria-label=\"Issue title\" data-input=\"work-i-title\" data-work-focus=\"\" class=\"h-8.5 w-full min-w-0 rounded-[inherit] px-[calc(--spacing(3)-1px)] leading-8.5 outline-none placeholder:text-placeholder sm:h-7.5 sm:leading-7.5\" value=\"${esc(c.title.draft)}\"${if c.title.saving { " disabled" } else { "" }}></span>${w_btn(p_work_c_i_save(), "work-i-title-save", "", "", if c.title.saving { "disabled" } else { "" }, "Save")}${w_btn(p_work_c_outline_small(), "work-i-title-off", "", "", if c.title.saving { "disabled" } else { "" }, "Cancel")}</form>") }
     else { h.push_str("<div class=\"flex min-h-7 min-w-0 items-center sm:min-h-6 group mt-1 gap-1\"><h2 class=\"min-w-0 flex-1 text-base font-semibold leading-snug\" dir=\"ltr\">${esc(d.title)}</h2>${if edits { v_pencil("title", "Edit title").replace("work-edit", "work-i-edit") } else { "" }}</div>") }
     let who = if d.author is .Some(a) { a.login.clone() } else { "ghost" }
     h.push_str("<span class=\"flex min-w-0 items-center gap-1.5 mt-2 min-h-5 text-xs text-muted-foreground\">${w_person(who)}$W_DOT<span>opened ${w_time(d.createdAt, s.now)}</span>${if d.closedAt is .Some(t) { "$W_DOT<span>closed ${w_time(t, s.now)}</span>" } else { "" }}${if d.writable { "" } else { "$W_DOT<span>Read-only</span>" }}</span>${s.v_flow_about("issue")}</div>")
     let react = d.writable && d.capabilities.reactions
-    let words = if c.edit == "body" {
+    let words = if c.body.on {
         let tabs = "${w_toggle("work-i-look", "write", !c.preview, p_work_c_toggle(), "", "Write")}${w_toggle("work-i-look", "preview", c.preview, p_work_c_toggle(), "", "Preview")}"
-        let body = if c.preview { "<div class=\"min-h-24 rounded-lg border border-border/60 px-3 py-2\">${w_prose(c.draft, d.url, "", false)}</div>" } else { w_area("work-i-text", "Description", "", c.draft, 6) }
-        let off = if c.doing == "text" { "disabled" } else { "" }
-        "<div class=\"space-y-2\"><div data-orientation=\"horizontal\" role=\"group\" data-size=\"segmented\" data-slot=\"toggle-group\" data-variant=\"segmented\" aria-label=\"Markdown editor mode\" class=\"${p_work_c_toggles_mode()}\">$tabs</div>$body<div class=\"flex justify-end gap-2\">${w_btn(p_work_c_ghost_sm(), "work-i-off", "", "", off, "Cancel")}${w_btn(p_work_c_outline_sm(), "work-i-save", "", "", off, if c.doing == "text" { "Saving..." } else { "Save" })}</div></div>"
+        let area = w_area("work-i-text", "Description", "", c.body.draft, 6)
+        if c.body.saving { area = area.replace("<textarea ", "<textarea disabled "); tabs = tabs.replace("<button ", "<button disabled ") }
+        let body = w_look(c.preview, c.body.draft, d.url, area)
+        let off = if c.body.saving { "disabled" } else { "" }
+        "<div class=\"space-y-2\"><div data-orientation=\"horizontal\" role=\"group\" data-size=\"segmented\" data-slot=\"toggle-group\" data-variant=\"segmented\" aria-label=\"Markdown editor mode\" class=\"${p_work_c_toggles_mode()}\">$tabs</div>$body<div class=\"flex justify-end gap-2\">${w_btn(p_work_c_ghost_sm(), "work-i-off", "", "", off, "Cancel")}${w_btn(p_work_c_outline_sm(), "work-i-save", "", "", off, if c.body.saving { "Saving..." } else { "Save" })}</div></div>"
     } else { w_prose(if d.body.trim().is_empty() { "_No description provided._" } else { d.body.clone() }, d.url, "", false) }
-    let pen = if edits && c.edit != "body" { v_pencil("body", "Edit description").replace("work-edit", "work-i-edit") } else { "" }
+    let pen = if edits && !c.body.on { v_pencil("body", "Edit description").replace("work-edit", "work-i-edit") } else { "" }
     let marks = if d.reactions is .Some(r) { w_reacts(s.reacts_now("issue", r), "issue", react, l == "menu:work-react" && s.kit.about == "issue", "") } else { "" }
     h.push_str(w_part("description", "Description", !c.flipped.contains("description"), pen, "<div class=\"flex flex-col gap-2\">$words$marks</div>").replace("<section data-k", "<section class=\"group\" data-k"))
     let tags = if d.labels.is_empty() { "<span class=\"text-muted-foreground\">None</span>" } else { let t = ""; for x in d.labels { t.push(x.chip(p_work_c_label(), "")) }; t }
@@ -398,7 +442,9 @@ pub fn App.v_case(s: App, beside: bool) -> str {
         let rows = ""
         for x in d.linkedPullRequests {
             let (i, tone, say) = state_look(x.state, x.isDraft)
-            rows.push("<button type=\"button\" data-act=\"${if beside || !git_host(d.tracker) { "work-open-url" } else { "work-i-pull" }}\" data-id=\"${if beside || !git_host(d.tracker) { esc(x.url) } else { "${esc(x.repository)}#${x.number}" }}\" class=\"flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent\"><span class=\"inline-flex shrink-0\">${named_icon(i, "size-4 shrink-0 $tone", say)}</span><span class=\"min-w-0 flex-1 truncate text-sm\" dir=\"ltr\">${esc(x.title)}</span><span class=\"flex min-w-0 items-center gap-1.5 shrink-0 text-xs text-muted-foreground\">${if x.closesIssue { "<span>Closes this issue</span>$W_DOT" } else { "" }}<span class=\"tabular-nums\">${if lower(x.repository) == lower(d.scope) { "" } else { esc(x.repository) }}#${x.number}</span></span></button>")
+            // One that opens beside the issue is a button. A link goes to its host.
+            let out = beside || !git_host(d.tracker)
+            rows.push("<${if out { "a href=\"${esc(x.url)}\" target=\"_blank\" rel=\"noopener noreferrer\" data-act=\"work-open-url\" data-id=\"${esc(x.url)}\"" } else { "button type=\"button\" data-act=\"work-i-pull\" data-id=\"${esc(x.repository)}#${x.number}\"" }} class=\"flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent\"><span class=\"inline-flex shrink-0\">${named_icon(i, "size-4 shrink-0 $tone", say)}</span><span class=\"min-w-0 flex-1 truncate text-sm\" dir=\"ltr\">${esc(x.title)}</span><span class=\"flex min-w-0 items-center gap-1.5 shrink-0 text-xs text-muted-foreground\">${if x.closesIssue { "<span>Closes this issue</span>$W_DOT" } else { "" }}<span class=\"tabular-nums\">${if lower(x.repository) == lower(d.scope) { "" } else { esc(x.repository) }}#${x.number}</span></span></${if out { "a" } else { "button" }}>")
         }
         h.push_str(w_part("linked", "Linked pull requests", !c.flipped.contains("linked"), "", "<div class=\"flex flex-col gap-1\">$rows</div>"))
     }
@@ -425,7 +471,7 @@ pub fn App.v_case_lines(s: App, d: TicketDetail, react: bool) -> str {
     for e in d.events {
         let who = if e.actor is .Some(a) { a.login.clone() } else { "ghost" }
         let says = esc(ticket_says(e))
-        if e.reference is .Some(r) { let what = esc(e.detail.clone() ?? ""); if !what.is_empty() { let to = if r.kind == "issue" { "data-act=\"work-i-source\" data-id=\"${esc(r.repository)}|${r.number}\"" } else { "data-act=\"work-i-pull\" data-id=\"${esc(r.repository)}#${r.number}\"" }; says = says.replace(what, "<button type=\"button\" $to class=\"$QUIET\">$what</button>") } }
+        if e.reference is .Some(r) { let what = esc(e.detail.clone() ?? ""); if !what.is_empty() { let to = if r.kind == "issue" { "data-act=\"work-i-source\" data-id=\"${esc(r.repository)}|${r.number}\"" } else { "data-act=\"work-i-pull\" data-id=\"${esc(r.repository)}#${r.number}\"" }; says = says.replace(what, "<a href=\"${esc(r.url)}\" target=\"_blank\" rel=\"noopener noreferrer\" $to class=\"$QUIET\">$what</a>") } }
         all.push((iso_ms(e.createdAt), "<span data-k=\"e-${esc(e.id)}\" class=\"flex min-w-0 items-center gap-1.5 px-1 text-xs text-muted-foreground\">${w_person(who)}$W_DOT<span>$says</span>$W_DOT<span>${w_time(e.createdAt, s.now)}</span></span>"))
     }
     all.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }

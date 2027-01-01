@@ -74,7 +74,7 @@ function rows(o, { table, page }) {
   let q; try { q = o.db.prepare(`select * from ${named(table)} limit 50 offset ${page * 50}`); const columns = q.getColumnNames().slice(0, 50), out = []; while (q.step()) out.push(q.get().slice(0, 50).map(c => c === null ? 'NULL' : c instanceof Uint8Array ? `[blob: ${c.length} byte${c.length === 1 ? '' : 's'}]` : String(c).slice(0, 1024))); say(o.key, 'rows', JSON.stringify({ table, page, columns, rows: out })) } catch { say(o.key, 'fail', 'table-unavailable 0') } finally { q?.free() }
 }
 // Documents made of XML in a zip. Only the parts that carry text or pictures are handed over.
-const PARTS = /(\.rels|\.opf|\.ncx|\.x?html?|^META-INF\/(container|manifest)\.xml|^mimetype|^content\.xml|^styles\.xml|^word\/(document|numbering|styles|footnotes)\.xml|^xl\/(workbook|sharedStrings|styles|worksheets\/[^/]+)\.xml|^ppt\/(presentation|slides\/[^/]+|notesSlides\/[^/]+|slideLayouts\/[^/]+|slideMasters\/[^/]+)\.xml)\s*$/i
+const PARTS = /(\.rels|\.css|\.opf|\.ncx|\.x?html?|^META-INF\/(container|manifest)\.xml|^mimetype|^content\.xml|^styles\.xml|^word\/(document|numbering|styles|footnotes)\.xml|^xl\/(workbook|sharedStrings|styles|worksheets\/[^/]+)\.xml|^ppt\/(presentation|slides\/[^/]+|notesSlides\/[^/]+|slideLayouts\/[^/]+|slideMasters\/[^/]+)\.xml)\s*$/i
 async function office(o) {
   let b = o.bytes; if (b[0] === 0xd0 && b[1] === 0xcf) b = (await locks()).office(b, o.word)
   let list; try { list = zip(b) } catch (e) { throw wrong(e.code === 'zip-unreadable' ? 'office-invalid' : e.code === 'archive-too-many-entries' ? 'office-too-many-entries' : e.code) }
@@ -103,6 +103,15 @@ Object.assign(extra, {
 // A page or a sample in a frame that can never reach this app: it has no origin of its own.
 customElements.define('x-box', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.f) return; const f = this.f = document.createElement('iframe'), d = this.dataset; if (d.pdf === undefined) f.setAttribute('sandbox', d.may ?? ''); else f.referrerPolicy = 'no-referrer'; if (d.src) { if (!/^(https?|blob):/.test(d.src)) return; f.src = d.src } else f.srcdoc = d.html ?? ''; f.title = this.title; f.style.cssText = 'flex:1;min-width:0;width:100%;border:0'; this.append(f) }) }
+})
+// A drawing in a book with pictures of the book in it. A picture may load nothing, so they are put into it first.
+customElements.define('x-art', class extends HTMLElement {
+  connectedCallback() { queueMicrotask(async () => {
+    if (this.f) return; const f = this.f = new Image(), d = this.dataset; f.alt = d.alt ?? ''; f.className = d.class ?? ''; this.append(f)
+    let t = decodeURIComponent(d.src.slice(d.src.indexOf(',') + 1))
+    for (const u of new Set(t.match(/blob:[^"]+/g))) { try { const b = await (await fetch(u)).blob(); t = t.replaceAll(u, await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(b) })) } catch { } }
+    f.src = 'data:image/svg+xml,' + encodeURIComponent(t)
+  }) }
 })
 customElements.define('x-sound', class extends HTMLElement {
   connectedCallback() { queueMicrotask(() => { if (this.a) return; const a = this.a = document.createElement('audio'); a.controls = true; a.preload = 'metadata'; a.title = this.title; a.style.width = '100%'; a.onerror = () => say(this.dataset.key, 'fail', 'read-failed 0'); a.src = this.dataset.src; this.append(a) }) }

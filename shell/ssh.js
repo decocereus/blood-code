@@ -2,7 +2,7 @@
 import { extra } from './main.js'; import { bearerSocket, catalog, keepCatalog, known, wrong } from './link.js'
 const app = window.bloodCode, bridge = window.desktopBridge, SCOPES = 'orchestration:read orchestration:operate settings:write providers:manage environment:maintain preview:operate diagnostics:read terminal:read terminal:operate source-control:write filesystem:read filesystem:write relay:read access:read access:write relay:write'.split(' ')
 export const canSsh = ['ensureSshEnvironment', 'fetchSshEnvironmentDescriptor', 'bootstrapSshBearerSession', 'fetchSshSessionState'].every(n => typeof bridge?.[n] === 'function')
-const words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^(?:Ssh[A-Za-z]+Error|Error):\s*/, '').trim() || 'Failed to connect SSH host.'
+const words = e => String(e?.message ?? e ?? '').replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^\w*Error:\s*/, '').trim() || 'Failed to connect SSH host.'
 const key = t => JSON.stringify([t.alias, t.hostname, t.username, t.port]), other = d => Error(`That host reaches ${d.label}, a different machine. Add it as its own environment instead.`)
 const ready = async (target, options) => { const r = await bridge.ensureSshEnvironment(target, options); if (r?.type === 'ssh-password-prompt-cancelled') throw Object.assign(Error(r.message), { stopped: true }); return r }
 

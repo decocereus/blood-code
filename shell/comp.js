@@ -6,10 +6,14 @@ let other = false; const mod = on => { if (on !== other) { other = on; app.event
 for (const n of ['keydown', 'keyup']) addEventListener(n, e => mod(e[key] && !/^(c|v|x|a|z|s)$/i.test(e.key)), true)
 addEventListener('blur', () => mod(false)); addEventListener('paste', () => mod(false), true)
 document.addEventListener('pointermove', e => { if (e.target.closest?.('[data-r=send]')) mod(e[key]) })
-let landed = 0
+let landed = 0, sent = null
+// Where and with what a click was made; nothing for the keyboard, which cannot repeat one.
+const press = e => e.detail ? { at: performance.now(), x: e.clientX, y: e.clientY, by: typeof e.pointerType === 'string' ? e.pointerType : null } : null
 document.addEventListener('click', e => {
   const b = e.target.closest?.('[data-r=send] button'); if (!b) return
   if (Date.now() - landed < 500) { e.preventDefault(); e.stopImmediatePropagation(); return }
+  // Stop takes the place of Send, so the second half of a double click would land on it.
+  const now = press(e); if (b.dataset.act !== 'stop') sent = now; else if (now && sent && now.at - sent.at < 500 && now.by === sent.by && Math.hypot(now.x - sent.x, now.y - sent.y) <= 10) { e.preventDefault(); e.stopImmediatePropagation(); return }
   if (b.type === 'submit' && e[key]) { e.preventDefault(); e.stopImmediatePropagation(); app.event('menus-other') }
 }, true)
 // Buttons above and in the message box leave the caret where it is.
@@ -91,14 +95,18 @@ document.addEventListener('paste', e => {
   const t = e.clipboardData.getData('text/plain'); if (!t) return
   // A line that may be an API key: Blood takes the keys out and says what is left. ⇧ pastes everything as it is.
   if (!page.bare() && KEYS.test(t)) { rest = null; app.event('comp-keys-paste', '', t); if (rest !== null) { e.preventDefault(); e.stopImmediatePropagation(); const { start, end } = pen().range(); if (rest) pen().paste(rest); else if (end > start) pen().edit(start, end, ''); return } }
-  paste = ''; app.event('comp-paste', `${t.length} ${(({ start, end }) => end - start)(pen().range())} ${page.bare() ? 1 : 0}`, String(t.length < 8000 ? t.length : new Blob([t]).size)); if (!paste) return
+  const ask = () => { paste = ''; app.event('comp-paste', `${t.length} ${(({ start, end }) => end - start)(pen().range())} ${page.bare() ? 1 : 0}`, String(t.length < 8000 ? t.length : new Blob([t]).size)) }; ask(); if (!paste) return
   e.preventDefault(); e.stopImmediatePropagation(); if (paste === 'no') return
-  const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); extra.hold([f]).then(() => app.event('comp-pasted', f.name, String(f.size)))
+  // While the input method writes a word the file waits, and another long paste may take its name meanwhile.
+  const first = paste, go = () => { if (!/^file /.test(paste)) { if (paste === 'no') return; paste = first } const f = new File([t], paste.slice(5), { type: 'text/plain;charset=utf-8' }); return extra.hold([f]).then(() => app.event('comp-pasted', f.name, f.size + (mac ? ' isMac' : ''))) }, waits = pen().composed()
+  if (waits) waits.then(() => { ask(); go() }); else go()
 }, true)
 // Enter in the search for a group's icon leaves the group as it is.
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset?.input === 'menus-grp-find') { e.preventDefault(); e.stopImmediatePropagation() } }, true)
 // Shift adds a model to the chosen ones of a new thread.
 document.addEventListener('click', e => { const r = e.shiftKey && e.target.closest?.('[data-model-picker-content] [data-act]'); if (r?.dataset?.act === 'menus-model') { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many', r.dataset.id) } }, true)
+// Held down, or with a key that changes them, Enter and Escape are not for the model picker's search.
+document.addEventListener('keydown', e => { if (/^(Enter|Escape)$/.test(e.key) && e.target.dataset?.input === 'menus-find' && find('[data-model-picker-content]') && (e.repeat || e.altKey || e.ctrlKey || e.metaKey || (e.key === 'Escape' && e.shiftKey))) e.stopImmediatePropagation() }, true)
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.shiftKey && !e.isComposing && e.target.dataset?.input === 'menus-find' && find('[data-model-picker-content]')) { e.preventDefault(); e.stopImmediatePropagation(); app.event('comp-many-hot') } }, true)
 
 // A notice whose words are cut off gets a button that shows them all. The words are in its `data-say`, see tip.js.

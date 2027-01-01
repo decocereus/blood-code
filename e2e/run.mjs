@@ -692,7 +692,12 @@ const SUITES = {
     if (cdp.pageErrors.length || !await open()) return {ok:false, reason:'Usage reload'}
     const failure = await check('cost', 30)
     await cdp.screenshot('usage-30-days')
-    return failure ?? {ok:await cdp.eval('window.bloodCodeErrors.length === 0'), days:[1, 7, 30, 90], metrics:['tokens','cost'], reloaded:true}
+    if (failure) return failure
+    // Another tab chose 7 days meanwhile. A choice made here keeps that.
+    await cdp.eval(`(() => { const k = 't3code:usage-page-preferences:v1'; localStorage.setItem(k, JSON.stringify({ ...JSON.parse(localStorage.getItem(k)), windowDays: 7 })) })()`)
+    await click('.f-report [data-act=set-use-metric][data-id=tokens]')
+    if (!await waitFor(`(() => { const now = JSON.parse(localStorage.getItem('t3code:usage-page-preferences:v1')); return now.metric === 'tokens' && now.windowDays === 7 })()`)) return {ok:false, reason:'A choice of another tab was overwritten'}
+    return {ok:await cdp.eval('window.bloodCodeErrors.length === 0'), days:[1, 7, 30, 90], metrics:['tokens','cost'], reloaded:true}
   },
 
   // All agents: only who works or waits is there. The machines stand below, each opens to what it does now, and nobody is asked once it is closed.
@@ -1029,6 +1034,22 @@ const SUITES = {
     return {ok, emptyDisabled, appeared, count:calls.length}
   },
 
+  // The find shortcut opens its bar, leaves a menu alone, and an Enter held with another key is no step in the bar.
+  async findKeys(cdp, baseUrl) {
+    const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(c)) bad.push(name) }, BAR = `!!document.querySelector('[data-input=menus-hunt]')`
+    const mod = await cdp.eval('/Mac/.test(navigator.platform)') ? 4 : 2, find = async () => { for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', {type, key:'f', code:'KeyF', windowsVirtualKeyCode:70, modifiers:mod}) }
+    await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+    if (!await waitFor(`!!document.querySelector('[data-r^="row:"]')`)) return {ok:false, reason:'No thread'}
+    await find(); await want('the bar opens', BAR)
+    await cdp.eval(`(() => { const real = window.bloodCode.event; window.__steps = 0; window.bloodCode.event = (name, ...rest) => { if (name === 'menus-hunt-step') window.__steps++; return real(name, ...rest) } })()`)
+    await cdp.eval(`document.querySelector('[data-input=menus-hunt]').focus()`); await press('Enter', mod); await press('Enter')
+    await want('only the plain Enter steps', 'window.__steps === 1')
+    await press('Escape'); await want('Escape closes it', `!(${BAR})`)
+    await click('[data-act=menu-model]'); await want('a menu is open', `!!document.querySelector('[data-r=layer]')?.firstElementChild`)
+    await find(); await new Promise(r => setTimeout(r, 200)); await want('no bar over a menu', `!(${BAR}) && !!document.querySelector('[data-r=layer]')?.firstElementChild`)
+    return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), reason:bad.join(', ')}
+  },
+
   // A color of the reader's own for a group: chosen by mouse and by hex, kept on this device, and told to the server by its nearest name.
   async groupColor(cdp, baseUrl) {
     const {click, waitFor, press} = controls(cdp), bad = [], want = async (name, c) => { if (!await waitFor(`(() => { try { return ${c} } catch { return false } })()`)) bad.push(name) }, q = s => `document.querySelector(${JSON.stringify(s)})`
@@ -1126,11 +1147,16 @@ const SUITES = {
       await cdp.eval(`(() => { const d = new DataTransfer(); d.setData('text/plain', '- one\\n- two\\n  - deeper'); ${q('[data-input=draft]')}.dispatchEvent(new ClipboardEvent('paste', { clipboardData:d, bubbles:true, cancelable:true })) })()`); await want('a pasted list', `${PEN}.said() === 'before \\n- one\\n- two\\n  - deeper' && document.querySelectorAll('[data-input=draft] li').length === 3`)
       const mac = await cdp.eval('/Mac/.test(navigator.platform)'); for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', {type, key:'z', code:'KeyZ', windowsVirtualKeyCode:90, modifiers:mac ? 4 : 2})
       await want('one step back', `${PEN}.said() === 'before '`); await cdp.eval(`${PEN}.set('')`)
+      // The caret stays where it was in a draft that is left and opened again, and the box takes no keys while settings are over it.
+      await cdp.eval(`${q('[data-input=draft]')}.focus(); ${PEN}.edit(0, 0, 'one two', 3, 3)`); await want('the caret is set', `${PEN}.range().start === 3`); await pause(300)
+      await click(row('t7')); await want('another thread', `!location.pathname.includes('e2e-thread-main') && ${PEN}.said() === ''`); await cdp.eval('history.back()'); await want('the caret is where it was', `${PEN}.said() === 'one two' && ${PEN}.range().start === 3 && ${PEN}.range().end === 3`)
+      await cdp.eval(`void window.bloodCode.event('page', 'settings', '')`); await want('the box is shut behind settings', `!!${q('[data-app-modal]')} && !!${q('[data-input=draft]')}.closest('[inert]')`)
+      await cdp.eval(`void window.bloodCode.event('page-close', '', '')`); await want('and open after them', `!${q('[data-app-modal]')} && !${q('[data-input=draft]')}.closest('[inert]')`); await cdp.eval(`${PEN}.set('')`)
       // The page behind a phrase.
       const FIND = '[data-input=settings-find]', type = async text => { await cdp.eval(`${q(FIND)}.focus(); ${q(FIND)}.select()`); await cdp.send('Input.insertText', {text}) }
       await cdp.goto(baseUrl + '/settings/labs'); await want('Labs', `!!${q(FIND)}`); if (await cdp.eval(`document.body.innerText.includes('Fold background updates')`)) bad.push('the hidden part is there')
       await type('i love slop'); await want('the phrase shows it', `JSON.parse(localStorage.getItem('t3code:client-settings:v1') ?? '{}').hiddenSettingsUnlocked === true`)
-      await cdp.goto(baseUrl + '/settings/labs'); await want('it is there', `document.body.innerText.includes('Slop') && document.body.innerText.includes('Hide again')`); await cdp.screenshot('labs-hidden')
+      await cdp.goto(baseUrl + '/settings/labs'); await want('it is there', `document.body.innerText.includes('REALLY EARLY BE WARNED') && document.body.innerText.includes('Hide again')`); await cdp.screenshot('labs-hidden')
       await click('[data-act=set-slop-hide]'); await want('hidden again', `!document.body.innerText.includes('Hide again')`)
       // Reading aloud goes on behind settings and ends when its thread is left, for another thread or a page. The voice only counts.
       await cdp.eval(`localStorage.setItem('t3code:client-settings:v1', '{"readAloud":{"provider":"system","voice":"","speed":1,"skipCodeBlocks":true}}')`)
@@ -2150,9 +2176,9 @@ const SUITES = {
       await drag(RAIL, -300); await want('500', wide(500)); await cdp.screenshot('sidebar-500')
       await drag(RAIL, -420); await want('at least 208', `${wide(208)} && ${kept(208)}`); await cdp.screenshot('sidebar-208')
       await size(1000); await drag(RAIL, 900); await want('at most 360 at 1000', wide(360)); await size(1440)
-      // Escape lets a drag go on. The window losing the focus takes it back.
+      // Escape lets a drag go on. The window losing the focus ends it where it is.
       await drag(RAIL, -60, 0, async () => { await press('Escape') }); await want('Escape does not stop it', wide(300))
-      await drag(RAIL, 80, 0, async () => { await cdp.eval(`dispatchEvent(new Event('blur'))`); await want('back after blur', `${wide(300)} && ${kept(300)}`) }); await want('and it stays', `${wide(300)} && ${kept(300)}`)
+      await drag(RAIL, 80, 0, async () => { await cdp.eval(`dispatchEvent(new Event('blur'))`); await want('kept after blur', `${wide(380)} && ${kept(380)}`) }); await want('and it stays', `${wide(380)} && ${kept(380)}`); await drag(RAIL, -80); await want('300 again', wide(300))
       // Far enough in, it goes away and its handle takes its place.
       await drag(RAIL, -240, 0, async () => { await want('60 is not far enough', `${state}.sidebarDragState === 'expanded' && Math.abs(${box}.width - 208) < 1`) }); await want('208 from 60', wide(208))
       const away = `(() => { const s = document.querySelector('#root [data-slot=sidebar]'); return ${state}.sidebarState === 'collapsed' && s.inert && ${box}.right <= 0 && document.querySelector('main').getBoundingClientRect().x === 0 && localStorage['blood:sidebar'] === 'closed' })()`, show = o => `(() => { const e = document.querySelector('${HANDLE}'), r = e.getBoundingClientRect(); return r.x === 8 && r.width === 16 && r.height === 64 && Math.abs(r.y + 32 - innerHeight / 2) < 1 && getComputedStyle(e).opacity === '${o}' })()`
@@ -2237,6 +2263,17 @@ const SUITES = {
       if (await size() !== was) bad.push('size changed')
       await click('[aria-label="Zoom in"]'); await want('Zoom in still makes it larger', `document.querySelector('${PICTURE} img').getBoundingClientRect().width > ${was.split(',')[0]}`)
       await press('Escape')
+      // A picture in the draft can be drawn on: the arrows pick a colour of the pen, and Escape ends only the drawing.
+      const INK = '[data-act="media-ink-color"]', HELD = '[aria-label="Preview shot.png"]'
+      await cdp.eval(`(async () => { const c = Object.assign(document.createElement('canvas'), {width:200, height:120}), g = c.getContext('2d'); g.fillRect(0, 0, 200, 120); const b = await new Promise(r => c.toBlob(r)), d = new DataTransfer()
+        d.items.add(new File([b], 'shot.png', {type:'image/png'})); document.querySelector('[data-input=draft]').dispatchEvent(new ClipboardEvent('paste', { clipboardData:d, bubbles:true, cancelable:true })) })()`)
+      if (!await waitFor(`!!document.querySelector('${HELD}')`)) { await cdp.screenshot('draft'); return {ok:false, bad:[...bad, 'no picture in the draft']} }
+      await click(HELD); await want('the pen can be picked', `${big} && document.querySelector('[aria-label="Draw on image"]')?.disabled === false`)
+      await click('[aria-label="Draw on image"]'); await want('the pen has one colour for Tab', `document.querySelectorAll('${INK}[tabindex="0"]').length === 1`)
+      await cdp.eval(`document.querySelector('${INK}[tabindex="0"]').focus()`); await press('ArrowRight'); await want('an arrow picks the next colour', `document.activeElement?.ariaLabel === 'Red' && document.activeElement.ariaChecked === 'true'`); await cdp.screenshot('draw-pen')
+      await press('ArrowLeft'); await want('and back', `document.activeElement?.ariaLabel === 'Theme color'`)
+      await press('Escape'); await want('Escape ends the drawing', `${big} && !document.querySelector('${INK}')`)
+      await press('Escape'); await want('Escape closes the draft picture', `!${big}`)
       return {ok:!bad.length, bad, was}
     } finally { await post(baseUrl + '/e2e/reads') }
   },
@@ -2340,6 +2377,32 @@ const SUITES = {
       if (sent.length !== 1) bad.push(`the answer was sent ${sent.length} times`)
       return {ok:!bad.length && await cdp.eval('window.bloodCodeErrors.length === 0'), bad}
     } finally { await plan(0); await cdp.eval(`['blood:look', '${KEY}'].forEach(k => localStorage.removeItem(k))`).catch(() => {}) }
+  },
+
+  // Broadcast mode covers what a viewer must not read, in text as it comes, across several spans, in fields and in what is private as a whole. The text itself stays.
+  async broadcast(cdp, baseUrl) {
+    const {waitFor} = controls(cdp), got = {}, KEYS = `['t3code:client-settings:v1', 'blood:broadcast'].forEach(k => localStorage.removeItem(k))`
+    const covered = `[...(CSS.highlights.get('broadcast') ?? [])].map(r => r.startContainer.textContent.slice(r.startOffset, r.endOffset)).sort().join('|')`
+    const draft = `document.querySelector('[data-input=draft]')`
+    try {
+      await cdp.eval(KEYS).catch(() => {}); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor(`!!${draft}?.pen`)) return {ok:false, reason:'Missing composer'}
+      await cdp.eval(`${draft}.pen.set('Mail demo@example.org'), 0`); got.off = await cdp.eval(`!CSS.highlights.has('broadcast')`)
+      await cdp.eval(`localStorage.setItem('t3code:client-settings:v1', '{"broadcastMode":true}')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      if (!await waitFor(`!!${draft}?.pen && CSS.highlights.has('broadcast')`)) return {ok:false, reason:'Not on', ...got}
+      await cdp.eval(`${draft}.pen.set('Mail demo@example.org or 192.0.2.1'), 0`); got.typed = await waitFor(`${covered} === '192.0.2.1|demo@example.org'`)
+      got.kept = await cdp.eval(`${draft}.innerText.trim() === 'Mail demo@example.org or 192.0.2.1'`)
+      await cdp.screenshot('broadcast'); await cdp.eval(`${draft}.pen.set(''), 0`); got.gone = await waitFor(`${covered} === ''`)
+      got.spans = await cdp.eval(`(async () => {
+        const box = document.body.appendChild(document.createElement('div')); box.innerHTML = '<p>demo@<b>example.org</b></p><input><input data-broadcast-field value="x"><i data-broadcast-private>x</i>'
+        const [field, whole] = box.querySelectorAll('input'); field.value = 'sk-ant-api03-fakeSecret'; field.dispatchEvent(new Event('input', { bubbles: true })); await new Promise(r => setTimeout(r, 50))
+        const dots = e => getComputedStyle(e).webkitTextSecurity === 'disc', all = ${covered}, ok = all === 'demo@|example.org' && dots(field) && dots(whole) && getComputedStyle(box.querySelector('i')).visibility === 'hidden'
+        box.remove(); await new Promise(r => setTimeout(r, 50)); return ok && ${covered} === '' })()`)
+      await cdp.eval(`localStorage.setItem('t3code:client-settings:v1', '{}')`); await cdp.goto(baseUrl + '/env-e2e-local/e2e-thread-main')
+      got.ends = await waitFor(`!!${draft}?.pen && !CSS.highlights.has('broadcast') && localStorage.getItem('blood:broadcast') === null`)
+      got.errors = await cdp.eval('window.bloodCodeErrors.length') === 0
+      return {ok:Object.values(got).every(v => v === true), ...got}
+    } finally { await cdp.eval(KEYS).catch(() => {}) }
   },
 
   async auth(cdp, baseUrl) {
